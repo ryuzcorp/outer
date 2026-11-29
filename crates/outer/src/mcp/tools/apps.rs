@@ -19,9 +19,8 @@ use crate::moderation::crawl::{self, EffectDeps, LoopbackFetch};
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAppInput {
     /// URL name: lowercase letters, digits and dashes, 1-48 chars. Brand and
-    /// account-page names (paypal, apple, bank, login, …) and flagged names
-    /// are refused; without a Jev client (localhost dev) the content check
-    /// is skipped.
+    /// account-page names (paypal, apple, bank, login, …) and names flagged
+    /// by the content check are refused.
     pub slug: String,
     /// Display name, 1–60 chars, no control chars (defaults to the slug
     /// title-cased: `kalkulator-pizzy` → `Kalkulator Pizzy`). Written to the
