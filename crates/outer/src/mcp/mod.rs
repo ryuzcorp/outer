@@ -42,10 +42,11 @@ use crate::store::Store;
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-11-25"];
 pub const LATEST_PROTOCOL: &str = "2025-11-25";
 
-/// What Outer is, in domain terms (Codex reads only this much). The length
-/// test pins it at or under 512 chars. It states facts about the domain —
-/// never workflow orders, and never how the model should behave.
-pub const INSTRUCTIONS: &str = "Outer is an app cloud for AI agents: each app is an Ilha + Void site at https://<slug>.outer.now, with code, a D1 database, files, secrets and scheduled jobs. Drafts stage edits, deploys build and publish, previews trial changes before going live. The docs tool lists the agent guides; /llms.txt is the full reference.";
+/// What Outer is, in domain terms (some clients read only this much). The
+/// length test pins it at or under 512 chars. It states what the server
+/// offers — never workflow orders, how the model should behave, or pointers
+/// to documents that can change without the connector changing.
+pub const INSTRUCTIONS: &str = "Outer is an app cloud for AI agents: each app is an Ilha + Void site at https://<slug>.outer.now, with code, a D1 database, files, secrets and scheduled jobs. Drafts stage edits, deploys build and publish, previews trial changes before going live. Tools also cover logs, errors and metrics, database queries and backups, sharing and visitor access, collaborators, custom domains, and account keys and connections.";
 
 /// The stable public asset the `initialize` icons point at (the square
 /// transparent master in `web/public/brand/mark.svg`).
