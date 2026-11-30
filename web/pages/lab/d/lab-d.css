@@ -85,6 +85,9 @@
   --soft: #8a857c;
   --line: #ddd8cc;
   --indigo: #3d2ef2;
+  /* Field color: deeper than the action indigo so buttons and accents still
+     read as the brightest blue on the page. */
+  --indigo-deep: #2519a6;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
@@ -997,7 +1000,7 @@ input:focus-visible {
 /* How it works: the one indigo field on the page. */
 .how {
   padding-block: 88px 96px;
-  background: var(--indigo);
+  background: var(--indigo-deep);
   color: #f4f2ff;
 }
 
