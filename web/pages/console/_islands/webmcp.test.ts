@@ -379,6 +379,7 @@ describe("console bridge", () => {
       always_on: false,
       adults_only: false,
       notify: true,
+      browser_telemetry: true,
       status: "running",
       last_request_at: null,
     },

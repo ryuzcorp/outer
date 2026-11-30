@@ -155,11 +155,15 @@ pub struct AppErrorsInput {
     /// Only issues with this status (`open`, `resolved` or `ignored`);
     /// unset returns every status.
     pub status: Option<String>,
+    /// Only issues from this capture source (`server` or `browser`);
+    /// unset returns every source.
+    pub source: Option<String>,
 }
 
 /// The app's grouped runtime errors, newest first: `ERROR` lines and
 /// uncaught-exception stacks from the fleet log stream, grouped by
-/// fingerprint, plus the proxy 5xx count over the trailing hour (reused
+/// fingerprint, plus the page beacon's browser-captured issues (`source`
+/// tells them apart) and the proxy 5xx count over the trailing hour (reused
 /// from `metric_minute`, never counted twice). Untrusted like `app_logs`:
 /// messages and frames can hold app or visitor text.
 pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
@@ -171,9 +175,21 @@ pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, T
             )));
         }
     }
-    let found = crate::observe::logs::issues(&ctx.state.pool, &app.id, input.status.as_deref())
-        .await
-        .map_err(super::internal)?;
+    if let Some(source) = input.source.as_deref() {
+        if !matches!(source, "server" | "browser") {
+            return Err(ToolError::invalid_argument(format!(
+                "unknown source {source:?}: expected server or browser"
+            )));
+        }
+    }
+    let found = crate::observe::logs::issues(
+        &ctx.state.pool,
+        &app.id,
+        input.status.as_deref(),
+        input.source.as_deref(),
+    )
+    .await
+    .map_err(super::internal)?;
     let s5xx =
         crate::observe::logs::s5xx_last_hour(&ctx.state.pool, &app.id, crate::apps::now_ms())
             .await
@@ -195,6 +211,7 @@ pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, T
                 "first_seen": issue.first_seen,
                 "last_seen": issue.last_seen,
                 "status": issue.status,
+                "source": issue.source,
                 "last_deploy_sha": last_deploy_sha,
             })
         })

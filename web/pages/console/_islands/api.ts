@@ -80,6 +80,8 @@ export interface ConsoleApp {
   access: string;
   /** Adults-only flag (18+): confirmed visitors only. */
   adults_only: boolean;
+  /** Browser error capture (F2): the page beacon reports crashes. Owner-only opt-out. */
+  browser_telemetry: boolean;
   /** Pro keep-warm flag; stored for every plan, ignored on Free. */
   always_on: boolean;
   /** Your own notification-email subscription for this app. */
@@ -156,6 +158,8 @@ export interface ErrorIssue {
   first_seen: number;
   last_seen: number;
   status: string;
+  /** Capture side: server (fleet log stream) or browser (page beacon). */
+  source: string;
   resolved_at: number | null;
   regressed: boolean;
 }

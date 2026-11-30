@@ -302,6 +302,7 @@ async fn api_error_detail(
             "last_seen": detail.issue.last_seen,
             "status": detail.issue.status,
             "resolved_at": detail.issue.resolved_at,
+            "source": detail.issue.source,
             "regressed": crate::observe::logs::is_regressed(&detail.issue),
         },
         "sparkline": detail.sparkline.iter().map(|b| json!({"start": b.start, "count": b.count})).collect::<Vec<_>>(),

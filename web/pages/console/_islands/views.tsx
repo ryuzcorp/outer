@@ -2328,6 +2328,7 @@ export function SettingsView({
       {app.role === "owner" && <VisibilityCard app={app} plan={plan} onRefresh={onRefresh} />}
       {app.role === "owner" && <VisitorAccessCard app={app} plan={plan} onRefresh={onRefresh} />}
       {app.role === "owner" && <AdultsOnlyCard app={app} onRefresh={onRefresh} />}
+      {app.role === "owner" && <BrowserTelemetryCard app={app} onRefresh={onRefresh} />}
       {app.role === "owner" && <KeepWarmCard app={app} plan={plan} onRefresh={onRefresh} />}
       {!app.admin && <NotifyCard app={app} onRefresh={onRefresh} />}
       {app.role === "owner" && (
@@ -2702,6 +2703,76 @@ function AdultsOnlyCard({
             />
             <span class="label-text min-w-0 break-words">
               {app.adults_only ? "18+ — visitors confirm their age" : "Everyone — no age check"}
+            </span>
+          </label>
+        </div>
+        {error() && (
+          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
+            <span class="min-w-0 break-words">{error()}</span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// Settings → Browser errors card: the page-beacon capture switch
+// (owner-only, every plan). When on, page crashes and failed page loads
+// land in Errors as `browser`-source issues; when off, the injection stops
+// and the beacon drops its reports.
+function BrowserTelemetryCard({
+  app,
+  onRefresh,
+}: {
+  app: AppDetail;
+  onRefresh: () => void;
+}) {
+  const pending = atom<boolean | null>(null);
+  const error = atom<string | null>(null);
+
+  async function change(on: boolean): Promise<void> {
+    if (on === app.browser_telemetry || pending() !== null) {
+      return;
+    }
+    pending.set(true);
+    error.set(null);
+    try {
+      await settingsActions.setBrowserTelemetry.run({ slug: app.slug, on });
+      onRefresh();
+    } catch (err: unknown) {
+      error.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      pending.set(null);
+    }
+  }
+
+  return (
+    <section class="card card-border bg-base-100 min-w-0" aria-label="Browser errors">
+      <div class="card-body min-w-0">
+        <h2 class="card-title min-w-0 truncate" title="Browser errors">
+          Browser errors
+          {app.browser_telemetry && (
+            <span class="badge badge-soft badge-info badge-sm shrink-0" title="The page beacon reports crashes">
+              On
+            </span>
+          )}
+          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+        </h2>
+        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+          When on, the app reports page crashes and failed page loads as browser-source issues in Errors. Turn it off to stop the capture.
+        </p>
+        <div class="form-control min-w-0">
+          <label class="label min-w-0 cursor-pointer justify-start gap-3">
+            <input
+              type="checkbox"
+              class="toggle shrink-0"
+              checked={app.browser_telemetry}
+              disabled={pending() !== null}
+              onchange={(e) => void change((e.target as HTMLInputElement).checked)}
+              aria-label="Capture browser errors from this app's pages"
+            />
+            <span class="label-text min-w-0 break-words">
+              {app.browser_telemetry ? "On — pages report crashes" : "Off — no browser capture"}
             </span>
           </label>
         </div>

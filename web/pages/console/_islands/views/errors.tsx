@@ -22,6 +22,9 @@ import { EmptyState, Err, Loading } from "../views.tsx";
 type Tab = "open" | "resolved" | "ignored";
 const TABS: Tab[] = ["open", "resolved", "ignored"];
 
+type Source = "all" | "server" | "browser";
+const SOURCES: Source[] = ["all", "server", "browser"];
+
 function issueBadge(status: string): string {
   if (status === "open") {
     return "badge-error";
@@ -76,6 +79,7 @@ export function ErrorsView({
 }) {
   const ready = panel.kind === "ready" ? panel.value : null;
   const tab = atom<Tab>("open");
+  const source = atom<Source>("all");
   const issues = atom<ErrorIssue[]>(ready ? ready.issues.filter((i) => i.status === "open") : []);
   const counts = atom<ErrorCounts>(ready ? ready.counts : { open: 0, resolved: 0, ignored: 0 });
   const s5xx = atom(ready ? ready.s5xx_last_hour : 0);
@@ -89,13 +93,16 @@ export function ErrorsView({
   const mutating = atom<string | null>(null);
   const jumpBusy = atom(false);
 
-  async function loadTab(next: Tab): Promise<void> {
+  async function loadTab(next: Tab, nextSource: Source = source()): Promise<void> {
     tab.set(next);
+    source.set(nextSource);
     busy.set(true);
     error.set(null);
     selected.set([]);
     try {
-      const summary = await action<ListErrorsInput, ErrorsSummary>("list_errors").run({ slug, status: next });
+      const summary = await action<ListErrorsInput, ErrorsSummary>("list_errors").run(
+        nextSource === "all" ? { slug, status: next } : { slug, status: next, source: nextSource },
+      );
       issues.set(summary.issues);
       counts.set(summary.counts);
       s5xx.set(summary.s5xx_last_hour);
@@ -228,6 +235,22 @@ export function ErrorsView({
                 </button>
               ))}
             </div>
+            <div class="join min-w-0 shrink-0" role="tablist" aria-label="Issue source">
+              {SOURCES.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  role="tab"
+                  aria-selected={source() === s}
+                  title={s === "all" ? "Every capture source" : s === "server" ? "Fleet log stream" : "Page beacon"}
+                  class={`btn btn-sm join-item ${source() === s ? "btn-neutral" : "btn-ghost"}`}
+                  disabled={busy()}
+                  onclick={() => void loadTab(tab(), s)}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
             <span
               class="min-w-0 flex-1 truncate text-right text-xs opacity-60"
               title={`${s5xx().toLocaleString()} proxy 5xx in the last hour`}
@@ -340,6 +363,11 @@ export function ErrorsView({
                               <span class={`badge badge-soft ${issueBadge(issue.status)} shrink-0`} title={issue.status}>
                                 {issue.status}
                               </span>
+                              {issue.source === "browser" && (
+                                <span class="badge badge-soft badge-info shrink-0" title="Captured by the page beacon, not the fleet log stream">
+                                  browser
+                                </span>
+                              )}
                               {issue.regressed && (
                                 <span class="badge badge-soft badge-warning shrink-0" title="Resolved before, then recurred">
                                   Regressed
@@ -400,6 +428,7 @@ export function ErrorsView({
                                     First seen <span title={when(detail()?.issue.first_seen ?? 0)}>{timeAgo(detail()?.issue.first_seen ?? 0)}</span>
                                     {" · "}last seen <span title={when(detail()?.issue.last_seen ?? 0)}>{timeAgo(detail()?.issue.last_seen ?? 0)}</span>
                                     {" · "}{detail()?.issue.count.toLocaleString()}×
+                                    {" · "}{detail()?.issue.source === "browser" ? "page beacon" : "server log"}
                                   </p>
                                   <div class="flex min-w-0 items-center gap-2">
                                     <Sparkline buckets={detail()?.sparkline ?? []} />
