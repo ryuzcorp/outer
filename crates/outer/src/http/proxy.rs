@@ -702,6 +702,9 @@ async fn custom_response(
         return badge_response(upstream, is_unlisted, gated, snippet, head).await;
     }
     let (mut parts, body) = upstream.into_parts();
+    // A non-UTF-8 or `strict-dynamic` policy fails the tag closed: the tag
+    // stays out and the headers (and the page) pass through untouched.
+    let telemetry = telemetry.filter(|_| csp_allows_telemetry_tag(&parts.headers));
     let bodyless = head
         || parts.status.is_informational()
         || matches!(
@@ -912,6 +915,9 @@ async fn isolated_response(
 ) -> Response {
     let (mut parts, body) = upstream.into_parts();
     crate::cookies::rewrite_set_cookie_headers(&mut parts.headers);
+    // A non-UTF-8 or `strict-dynamic` policy fails the tag closed: the tag
+    // stays out and the headers (and the page) pass through untouched.
+    let telemetry = telemetry.filter(|_| csp_allows_telemetry_tag(&parts.headers));
     let bodyless = head
         || parts.status.is_informational()
         || matches!(
@@ -1296,16 +1302,23 @@ fn inject_telemetry_tag(html: &[u8], tag: &[u8]) -> Vec<u8> {
 }
 
 /// Whether a script-directive token already allows an external script:
-/// `'self'`, any host (`*`), `'unsafe-inline'`, or a nonce/hash source.
+/// `'self'`, a host/scheme/wildcard source, or a nonce/hash source. Only
+/// quoted `'self'`/nonce/hash keywords cover; `'unsafe-inline'` alone does
+/// not (it gates inline scripts, never `src` loads), and neither does
+/// `'strict-dynamic'` (handled by skipping the tag: without a matching
+/// nonce our script can never run under it).
 fn token_covers_external_script(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    lower == "'self'"
-        || lower.contains('*')
-        || lower == "'unsafe-inline'"
-        || lower.starts_with("'nonce-")
-        || lower.starts_with("'sha256-")
-        || lower.starts_with("'sha384-")
-        || lower.starts_with("'sha512-")
+    if token.starts_with('\'') {
+        let lower = token.to_ascii_lowercase();
+        return lower == "'self'"
+            || lower.starts_with("'nonce-")
+            || lower.starts_with("'sha256-")
+            || lower.starts_with("'sha384-")
+            || lower.starts_with("'sha512-");
+    }
+    // Bare source: host, scheme, `*` or `data:`/`blob:` — all allow an
+    // external script load.
+    true
 }
 
 /// Append `'self'` to the winning script directive of one enforced policy,
@@ -1338,6 +1351,13 @@ fn allow_self_in_policy(policy: &str) -> String {
         Some(idx) if dirs[idx].1.iter().any(|t| token_covers_external_script(t)) => {
             policy.to_string()
         }
+        // Appending `'self'` to `default-src` would loosen `img-src`,
+        // `connect-src`, `frame-src` and the rest: mint a `script-src`
+        // instead and leave `default-src` byte-identical.
+        Some(idx) if dirs[idx].0.eq_ignore_ascii_case("default-src") => {
+            dirs.push(("script-src".to_string(), vec!["'self'".to_string()]));
+            join_policy(&dirs)
+        }
         Some(idx) => {
             dirs[idx].1.push("'self'".to_string());
             join_policy(&dirs)
@@ -1366,6 +1386,15 @@ fn join_policy(dirs: &[(String, Vec<String>)]) -> String {
 /// response (see [`allow_self_in_policy`]). Report-only policies never
 /// block, so they stay alone.
 fn allow_self_for_telemetry(headers: &mut HeaderMap) {
+    // Belt and braces behind the injection gate: a non-UTF-8 policy is
+    // never valid to rewrite, so leave every header byte-alone.
+    if headers
+        .get_all("content-security-policy")
+        .iter()
+        .any(|value| value.to_str().is_err())
+    {
+        return;
+    }
     let policies: Vec<String> = headers
         .get_all("content-security-policy")
         .iter()
@@ -1424,7 +1453,7 @@ fn origin_host_matches(origin: &str, bare_host: &str) -> bool {
 fn scrub_url_query(text: &str) -> String {
     text.split_whitespace()
         .map(|token| {
-            if !token.contains("://") {
+            if !token.contains("://") && !token.starts_with('/') {
                 return token;
             }
             match token.find(|c| ['?', '#'].contains(&c)) {
@@ -1480,6 +1509,22 @@ async fn beacon_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
         None
     };
     let now = apps::now_ms();
+    // Cheap drops first: a gated, bot, or opted-out beacon burns no rate
+    // budget. The 16 KiB body cap stays where it is, at read time below.
+    if app.access_mode != crate::access::AccessMode::Open
+        && !has_access_cookie(state, &headers, app, &bare)
+    {
+        return locked_plain();
+    }
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    if is_bot_ua(user_agent) {
+        return beacon_no_content();
+    }
+    if !app.browser_telemetry {
+        return beacon_no_content();
+    }
     let ip_subject = format!(
         "beacon-ip:{}:{}",
         app.id,
@@ -1533,20 +1578,6 @@ async fn beacon_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
                 .unwrap();
         }
         Ok(None) => {}
-    }
-    if app.access_mode != crate::access::AccessMode::Open
-        && !has_access_cookie(state, &headers, app, &bare)
-    {
-        return locked_plain();
-    }
-    let user_agent = headers
-        .get("user-agent")
-        .and_then(|value| value.to_str().ok());
-    if is_bot_ua(user_agent) {
-        return beacon_no_content();
-    }
-    if !app.browser_telemetry {
-        return beacon_no_content();
     }
     let (_parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, BEACON_MAX_BYTES + 1).await {
@@ -2859,6 +2890,35 @@ mod tests {
                         .header("content-type", "text/html")
                         .header("content-security-policy", "default-src 'none'")
                         .body(Body::from("<html><head></head><body>csp</body></html>"))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/telemetry-strict",
+                axum::routing::get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html")
+                        .header(
+                            "content-security-policy",
+                            "script-src 'self' 'strict-dynamic'",
+                        )
+                        .body(Body::from("<html><head></head><body>strict</body></html>"))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/telemetry-bin-csp",
+                axum::routing::get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html")
+                        .header(
+                            "content-security-policy",
+                            axum::http::HeaderValue::from_bytes(b"script-src \xff")
+                                .unwrap(),
+                        )
+                        .body(Body::from("<html><head></head><body>bin</body></html>"))
                         .unwrap()
                 }),
             )
@@ -6577,7 +6637,7 @@ mod tests {
             headers
                 .get("content-security-policy")
                 .and_then(|v| v.to_str().ok()),
-            Some("default-src 'none' 'self'"),
+            Some("default-src 'none'; script-src 'self'"),
         );
         let (_, headers, _) = body_text(
             router(state)
@@ -6846,16 +6906,21 @@ mod tests {
     }
 
     #[test]
-    fn beacon_scrub_strips_query_and_fragment_from_urls_only() {
+    fn beacon_scrub_strips_query_and_fragment_from_url_tokens() {
         let scrubbed = scrub_url_query("TypeError x at https://a.test/app.js?k=1#frag plain?x=1");
         assert_eq!(scrubbed, "TypeError x at https://a.test/app.js plain?x=1");
+        // Path-only tokens scrub too: query and fragment never persist.
+        assert_eq!(
+            scrub_url_query("at /app.js:10:5?k=1 and /img.png#frag ok"),
+            "at /app.js:10:5 and /img.png ok"
+        );
     }
 
     #[test]
     fn beacon_csp_policy_wins_and_loosens_nothing() {
         assert_eq!(
             allow_self_in_policy("default-src 'none'"),
-            "default-src 'none' 'self'"
+            "default-src 'none'; script-src 'self'"
         );
         assert_eq!(
             allow_self_in_policy("script-src 'self'; style-src 'none'"),
@@ -6870,5 +6935,11 @@ mod tests {
             "style-src 'none'; script-src 'self'"
         );
         assert_eq!(allow_self_in_policy("script-src *"), "script-src *");
+        // `'unsafe-inline'` alone never covers an external script: the tag
+        // still needs `'self'`.
+        assert_eq!(
+            allow_self_in_policy("script-src 'unsafe-inline'"),
+            "script-src 'unsafe-inline' 'self'"
+        );
     }
 }

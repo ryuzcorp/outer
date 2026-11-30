@@ -32,16 +32,29 @@ pub const MAX_PERSISTED_LINES: i64 = 2000;
 /// lives in [`crate::limits`]; see [`prune_errors`].
 /// Most issues one `app_errors` answer carries.
 pub const MAX_ISSUES: usize = 50;
-/// Most grouped issues kept per app (spec §13 flood bound): once an app
-/// reaches this many, existing fingerprints keep updating but new ones
-/// route into the single [`OVERFLOW_FINGERPRINT`] issue, so one noisy app
-/// can't bloat the shared SQLite and slow `flush_all` for every app.
+/// Most grouped server-side issues kept per app (spec §13 flood bound):
+/// once an app reaches this many, existing fingerprints keep updating but
+/// new ones route into the single [`OVERFLOW_FINGERPRINT`] issue, so one
+/// noisy app can't bloat the shared SQLite and slow `flush_all` for every
+/// app. Browser-captured issues have their own, smaller cap
+/// ([`MAX_BROWSER_ERROR_ISSUES`]): adversarial visitor input must never
+/// crowd out real server issues, and the other way round.
 pub const MAX_ERROR_ISSUES: usize = 500;
-/// Fingerprint of the per-app overflow issue (never collides: real
-/// fingerprints are sha256 hex).
+/// Most grouped browser-captured issues kept per app: past this many, new
+/// fingerprints fold into [`BROWSER_OVERFLOW_FINGERPRINT`]. Partitioned
+/// from the server cap, so a flood of fake browser errors can only ever
+/// fill its own budget.
+pub const MAX_BROWSER_ERROR_ISSUES: usize = 200;
+/// Fingerprint of the per-app server-side overflow issue (never collides:
+/// real fingerprints are sha256 hex).
 pub const OVERFLOW_FINGERPRINT: &str = "overflow";
-/// Message of the per-app overflow issue.
+/// Message of the per-app server-side overflow issue.
 pub const OVERFLOW_MESSAGE: &str = "More distinct errors than Outer keeps; showing the first 500";
+/// Fingerprint of the per-app browser-side overflow issue.
+pub const BROWSER_OVERFLOW_FINGERPRINT: &str = "overflow-browser";
+/// Message of the per-app browser-side overflow issue.
+pub const BROWSER_OVERFLOW_MESSAGE: &str =
+    "More distinct browser errors than Outer keeps; showing the first 200";
 /// Most stack lines kept in one grouped event (flood bound).
 const MAX_EVENT_LINES: usize = 40;
 /// Traceback header opening a Python exception block.
@@ -467,8 +480,8 @@ async fn upsert_issue(
          ON CONFLICT (app_id, fingerprint) DO UPDATE SET \
            count = error_issue.count + excluded.count, \
            last_seen = excluded.last_seen, \
-           message = excluded.message, \
-           frame = excluded.frame, \
+           message = CASE WHEN error_issue.source = excluded.source THEN excluded.message ELSE error_issue.message END, \
+           frame = CASE WHEN error_issue.source = excluded.source THEN excluded.frame ELSE error_issue.frame END, \
            status = CASE \
              WHEN error_issue.status = 'resolved' \
                AND excluded.last_seen > COALESCE(error_issue.resolved_at, 0) THEN 'open' \
@@ -490,9 +503,10 @@ async fn upsert_issue(
 /// Record one browser-captured error (the `/_outer/b` beacon path): group it
 /// into `error_issue` exactly like a server-side event, stamped
 /// `source = 'browser'`. The caller scrubs query/fragment material and
-/// truncates; this only fingerprints and upserts. Issues are capped at
-/// [`MAX_ERROR_ISSUES`] per app like the flush path: unknown fingerprints
-/// past the cap fold into the single [`OVERFLOW_FINGERPRINT`] issue.
+/// truncates; this only fingerprints and upserts. Browser issues have
+/// their own cap ([`MAX_BROWSER_ERROR_ISSUES`]): unknown fingerprints past
+/// it fold into [`BROWSER_OVERFLOW_FINGERPRINT`], never into the server
+/// budget.
 pub async fn record_browser_error(
     pool: &SqlitePool,
     app_id: &str,
@@ -527,19 +541,19 @@ pub async fn record_browser_error(
         return Ok(());
     }
     let issue_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND fingerprint != ?2",
+        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND source = 'browser' AND fingerprint != ?2",
     )
     .bind(app_id)
-    .bind(OVERFLOW_FINGERPRINT)
+    .bind(BROWSER_OVERFLOW_FINGERPRINT)
     .fetch_one(&mut *tx)
     .await?;
-    if issue_count as usize >= MAX_ERROR_ISSUES {
+    if issue_count as usize >= MAX_BROWSER_ERROR_ISSUES {
         upsert_issue(
             &mut tx,
             app_id,
             &NewIssue {
-                fingerprint: OVERFLOW_FINGERPRINT,
-                message: OVERFLOW_MESSAGE,
+                fingerprint: BROWSER_OVERFLOW_FINGERPRINT,
+                message: BROWSER_OVERFLOW_MESSAGE,
                 frame: None,
                 count: 1,
                 first_seen_ms: now_ms,
@@ -624,7 +638,7 @@ pub async fn flush_fleet(
         }
     }
     let issue_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND fingerprint != ?2",
+        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND source = 'server' AND fingerprint != ?2",
     )
     .bind(app_id)
     .bind(OVERFLOW_FINGERPRINT)
@@ -648,11 +662,12 @@ pub async fn flush_fleet(
             .await?;
         }
     } else {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT fingerprint FROM error_issue WHERE app_id = ?1")
-                .bind(app_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT fingerprint FROM error_issue WHERE app_id = ?1 AND source = 'server'",
+        )
+        .bind(app_id)
+        .fetch_all(&mut *tx)
+        .await?;
         let mut known: HashSet<String> = rows.into_iter().map(|(fp,)| fp).collect();
         // The overflow row itself must never consume the new-issue budget.
         known.remove(OVERFLOW_FINGERPRINT);
