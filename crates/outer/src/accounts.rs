@@ -412,6 +412,24 @@ pub async fn delete_account(
         .bind(normalize_email(&email))
         .execute(deps.pool)
         .await?;
+    // Collaborator rows survive the user delete below (`ON DELETE SET
+    // NULL`) and silently drop out of `recipients()`: bump every app this
+    // account touches (by id or email) so any copied token goes stale with
+    // the account instead of staying valid.
+    let touched: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT app_id FROM app_collaborator WHERE userId = ?1 OR email = ?2",
+    )
+    .bind(&id)
+    .bind(normalize_email(&email))
+    .fetch_all(deps.pool)
+    .await?;
+    for app_id in &touched {
+        crate::notify::bump_token_gen(deps.pool, app_id)
+            .await
+            .map_err(|err| {
+                AccountError::internal(format!("rotating notify tokens failed: {err:#}"))
+            })?;
+    }
     sqlx::query("DELETE FROM user WHERE id = ?1")
         .bind(&id)
         .execute(deps.pool)

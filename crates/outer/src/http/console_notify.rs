@@ -253,7 +253,20 @@ async fn api_notify_rotate(
         Err(res) => return *res,
     };
     match crate::notify::bump_token_gen(&mcp.pool, &authz.app.id).await {
-        Ok(gen) => ok_json(json!({"gen": gen})),
+        Ok(gen) => {
+            crate::mcp::actions::record_console(
+                &mcp.pool,
+                &authz.app.id,
+                &authz.account.id,
+                "rotate_notify_token",
+                &super::console::audit_summary(&authz.account, "rotate_notify_token", authz.admin),
+                "ok",
+                None,
+                0,
+            )
+            .await;
+            ok_json(json!({"gen": gen}))
+        }
         Err(_) => nostore_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unavailable",

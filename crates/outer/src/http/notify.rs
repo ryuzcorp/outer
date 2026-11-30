@@ -175,6 +175,10 @@ async fn post_notify(
     // room for sign-in. Checked before the per-owner claim (and recorded
     // sends below flow through the same ledger).
     let month_key = crate::auth::email::month_key(now);
+    // Fail open to 0 on a ledger hiccup: a failed read proceeds instead of
+    // refusing the platform's notify traffic. The per-owner daily cap and
+    // the burst still bound the worst case, and sign-in availability never
+    // hinges on this read — its own hard-cap check lives in the sender.
     let month_used = crate::auth::email::sent_in_month(&mcp.pool, &month_key).await;
     let notify_share = (crate::auth::email::EMAIL_MONTHLY_CAP as f64
         * crate::limits::NOTIFY_SHARE_OF_EMAIL_BUDGET) as u64;
