@@ -1,0 +1,265 @@
+---
+import { DeployTimeline } from "./_landing/deploy";
+import { CopyMcp, Ideas } from "./_landing/ideas";
+import "./_landing/landing.css";
+import markDither from "./_landing/mark-dither.png";
+
+const included = [
+  ["Saved data", "Sign-ups, orders and replies go into the app's own database."],
+  ["Sign-in", "Members get accounts, so the app knows who is who."],
+  ["File uploads", "Photos and documents, stored with the app."],
+  ["Email", "Confirmations and reminders go out on their own."],
+  ["Schedules", "Morning digests and weekly reminders run without you."],
+  ["Live updates", "Everyone looking at the page sees changes as they happen."],
+  ["Backups", "Every night, with restore. Pro keeps 30 days."],
+  ["Visitors and errors", "Counts and error reports, no tracking script."],
+  ["Undo", "Any deploy rolls back in one step."],
+  ["Your own address", "Use your domain on Pro, or keep name.outer.now."],
+];
+
+const plans = [
+  ["Apps", "2", "20"],
+  ["Who can visit", "Anyone with the link", "Public, and search engines can list it"],
+  ["When idle", "Sleeps after 15 minutes", "Stays warm"],
+  ["outer.now badge", "Small badge", "None"],
+  ["Database and files", "100 MB and 250 MB", "5 GB and 25 GB"],
+  ["Backups", "Nightly, last 3 kept", "Nightly, last 30 kept, restore any day"],
+  ["Logs", "24 hours", "30 days"],
+  ["Custom domain", "No", "Yes"],
+  ["PIN or password for visitors", "No", "Yes"],
+  ["Try changes on a preview copy", "No", "Yes"],
+];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Describe the app you need. Your AI agent builds it with a database, sign-in and email, and hands you a link that works."
+    />
+    <link rel="canonical" href="https://outer.now/" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Outer" />
+    <meta property="og:url" content="https://outer.now/" />
+    <meta property="og:title" content="Outer · Your agent builds it. Outer runs it." />
+    <meta
+      property="og:description"
+      content="Describe the app you need. Your AI agent builds it with a database, sign-in and email, and hands you a link that works."
+    />
+    <meta property="og:image" content="https://outer.now/og-image.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <title>Outer · Your agent builds it. Outer runs it.</title>
+  </head>
+  <body>
+    <a href="#main" class="skip-link">Skip to content</a>
+
+    <header class="site-head">
+      <div class="wrap site-head-row">
+        <a href="/" class="brand">
+          <img src="/logo.svg" alt="" width="22" height="22" />
+          <span>Outer</span>
+        </a>
+        <nav class="site-nav" aria-label="Main">
+          <a href="#ideas">Ideas</a>
+          <a href="#how">How it works</a>
+          <a href="#pricing">Pricing</a>
+          <a href="/docs">Docs</a>
+        </nav>
+        <div class="site-head-end">
+          <a href="/console" class="site-signin">Sign in</a>
+          <a href="/get-started/connect" class="btn btn-neutral btn-sm">Connect your agent</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="wrap hero-grid">
+          <div class="hero-copy">
+            <h1 id="hero-title" class="hero-title">
+              <span>Your agent builds it.</span>
+              <span class="hero-accent">Outer runs it.</span>
+            </h1>
+            <p class="hero-lede">
+              Describe the app you need. Your AI agent builds it with a
+              database, sign&#8209;in and email, and hands you a link that works.
+            </p>
+            <div class="hero-actions">
+              <a href="/get-started/connect" class="btn btn-primary btn-lg">Connect your agent</a>
+              <CopyMcp client:load id="hero-mcp" />
+            </div>
+            <p class="hero-note">
+              Works with Claude, ChatGPT, Codex and any MCP client. Free to
+              start with an email address.
+            </p>
+          </div>
+          <div class="hero-panel">
+            <DeployTimeline client:load />
+          </div>
+        </div>
+      </section>
+
+      <section id="ideas" class="ideas" aria-labelledby="ideas-title">
+        <div class="wrap">
+          <div class="ideas-intro">
+            <h2 id="ideas-title" class="h2">Every one of these started as one sentence.</h2>
+            <p class="lede">
+              People sign in, orders get saved, reminders go out. Below each
+              sentence is the app it turned into.
+            </p>
+          </div>
+          <Ideas client:load />
+        </div>
+      </section>
+
+      <section id="how" class="how" aria-labelledby="how-title">
+        <div class="wrap">
+          <h2 id="how-title" class="h2 how-title">How it works</h2>
+          <ol class="how-steps">
+            <li class="how-step">
+              <span class="how-num" aria-hidden="true">1</span>
+              <h3 class="how-h">Connect your agent</h3>
+              <p class="how-p">
+                Add Outer to Claude, ChatGPT, Codex or any MCP client. You sign
+                in once with your email.
+              </p>
+              <CopyMcp client:visible id="how-mcp" tone="dark" />
+            </li>
+            <li class="how-step">
+              <span class="how-num" aria-hidden="true">2</span>
+              <h3 class="how-h">Say what you want</h3>
+              <p class="how-p">
+                Plain words are enough. The agent asks what it needs to know,
+                then builds.
+              </p>
+              <div class="how-chat">
+                <p class="how-you">And email me when a spot opens up.</p>
+                <p class="how-agent">Done. Waitlist and email alerts are in.</p>
+              </div>
+            </li>
+            <li class="how-step">
+              <span class="how-num" aria-hidden="true">3</span>
+              <h3 class="how-h">Share the link</h3>
+              <p class="how-p">
+                The app is live at its own address. Send it to the family,
+                the team or your customers.
+              </p>
+              <p class="how-link">saturday-yoga.outer.now</p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section id="included" class="included" aria-labelledby="included-title">
+        <div class="wrap included-grid">
+          <div>
+            <h2 id="included-title" class="h2">What every app gets</h2>
+            <p class="lede">
+              A page shows words. These apps remember people, send them
+              things and keep working while you sleep.
+            </p>
+          </div>
+          <dl class="spec">
+            {
+              included.map(([term, desc]) => (
+                <div class="spec-row">
+                  <dt>{term}</dt>
+                  <dd>{desc}</dd>
+                </div>
+              ))
+            }
+          </dl>
+        </div>
+      </section>
+
+      <section id="pricing" class="pricing" aria-labelledby="pricing-title">
+        <div class="wrap">
+          <div class="pricing-intro">
+            <h2 id="pricing-title" class="h2">Start free. Upgrade when it matters.</h2>
+            <p class="lede">
+              Free covers two apps. Pro is $8 a month. Early users pay $4 a
+              month while the launch discount runs.
+            </p>
+          </div>
+
+          <table class="plans">
+            <caption class="sr-only">Free and Pro compared</caption>
+            <thead>
+              <tr>
+                <td></td>
+                <th scope="col">
+                  <span class="plan-name">Free</span>
+                  <span class="plan-price">$0</span>
+                </th>
+                <th scope="col" class="is-pro">
+                  <span class="plan-name">Pro</span>
+                  <span class="plan-price">$8<small>/month</small></span>
+                  <span class="plan-note">$4 for early users</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                plans.map(([row, free, pro]) => (
+                  <tr>
+                    <th scope="row">{row}</th>
+                    <td data-plan="Free">{free}</td>
+                    <td data-plan="Pro" class="is-pro">{pro}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+            <tfoot>
+              <tr>
+                <td></td>
+                <td><a href="/get-started/connect" class="btn btn-outline">Start free</a></td>
+                <td class="is-pro"><a href="/account/plans" class="btn btn-primary">Go Pro</a></td>
+              </tr>
+            </tfoot>
+          </table>
+          <p class="pricing-more">
+            Every limit is on the <a href="/account/plans">plans page</a>.
+          </p>
+        </div>
+      </section>
+
+      <section class="closing" aria-labelledby="closing-title">
+        <img class="closing-mark" src={markDither.src} alt="" aria-hidden="true" width="100" height="111" />
+        <div class="wrap">
+          <h2 id="closing-title" class="closing-title">
+            <span>Describe it tonight.</span>
+            <span class="closing-accent">Share the link tomorrow.</span>
+          </h2>
+          <a href="/get-started/connect" class="btn btn-primary btn-lg">Connect your agent</a>
+          <ul class="closing-facts">
+            <li>Your code is yours. Export it whenever you like.</li>
+            <li>Every deploy is checked before anyone sees it.</li>
+            <li>Any change can be undone in one step.</li>
+            <li>Apps stay unlisted until you share the link.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-foot">
+      <div class="wrap site-foot-row">
+        <a href="/" class="brand">
+          <img src="/logo.svg" alt="" width="18" height="18" />
+          <span>Outer</span>
+        </a>
+        <nav aria-label="Footer">
+          <a href="/docs">Docs</a>
+          <a href="/console">Console</a>
+          <a href="/terms">Terms</a>
+          <a href="/privacy">Privacy</a>
+        </nav>
+        <p>© 2026 Ryuz Corp</p>
+      </div>
+    </footer>
+  </body>
+</html>
