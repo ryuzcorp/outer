@@ -4353,6 +4353,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn console_notify_rotate_is_owner_only_and_bumps_the_gen() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_account(&pool, "bob@example.com").await;
+        seed_account(&pool, "cara@example.com").await;
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
+             VALUES ('app-groceries', 'cara@example.com', 'acct-cara@example.com', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ana = login(&pool, "ana@example.com").await;
+        let bob = login(&pool, "bob@example.com").await;
+        let cara = login(&pool, "cara@example.com").await;
+        let path = "/api/console/apps/groceries/notify/rotate";
+
+        // Owner rotates: the generation bumps and the answer says which.
+        let (status, _, body) = send(&app, post_json(path, &ana, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.parse::<serde_json::Value>().unwrap()["gen"], 1);
+        let gen: i64 =
+            sqlx::query_scalar("SELECT notify_token_gen FROM app WHERE slug = 'groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(gen, 1);
+
+        // A collaborator reads 403 (never 404: the slug is theirs); a
+        // non-member reads the owner-scoped 404.
+        let (status, _, body) = send(&app, post_json(path, &cara, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "forbidden"
+        );
+        let (status, _, body) = send(&app, post_json(path, &bob, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "not_found"
+        );
+        // Neither refusal bumps the generation.
+        let gen: i64 =
+            sqlx::query_scalar("SELECT notify_token_gen FROM app WHERE slug = 'groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(gen, 1);
+    }
+
+    #[tokio::test]
     async fn console_rollback_refuses_unknown_sha_without_spending_quota() {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
