@@ -901,7 +901,7 @@ export function MetricsView({
                 {summary.traffic.visitors.toLocaleString()} visitors. Script-free:
                 document loads only, no cookies, no script.
               </p>
-              <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+              <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
                 <TrafficList title="Pages" entries={summary.traffic.top.page} />
                 <TrafficList title="Referrers" entries={summary.traffic.top.referrer} />
                 <TrafficList title="UTM sources" entries={summary.traffic.top.utm_source} />
