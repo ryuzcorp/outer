@@ -141,6 +141,7 @@ mod tests {
             adults_only: false,
             notify_owner: true,
             notify_token_gen: 0,
+            browser_telemetry: false,
             preview_sha: None,
             preview_updated_at: None,
             preview_port: None,

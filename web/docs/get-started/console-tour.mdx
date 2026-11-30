@@ -28,7 +28,9 @@ cookies. Pageviews count document loads (GET, 2xx, not bots or platform
 paths) with top pages, referrer hosts (`(direct)` when absent or same-host),
 `utm_source` values, Cloudflare-derived countries, and device and browser
 classes. Visitor IPs are hashed with a daily salt kept only in memory and
-never stored.
+never stored. This is separate from the page beacon's browser error
+capture (see Errors above): Traffic has no opt-out; browser crash capture
+does, in Settings.
 
 ### Agent actions
 
@@ -67,6 +69,16 @@ Crashes grouped by fingerprint with counts and last-seen times. These are the sa
 groups your agent reads via `app_errors`. Triage (`resolve`, `ignore`,
 `reopen`) happens over MCP; the Console shows the state.
 
+Server issues come from the fleet log stream; `browser`-badged issues come
+from the page beacon, which reports page crashes and failed page loads with
+the message, a truncated stack, and the page path (URLs are scrubbed, no IP
+is stored). The beacon is a same-origin script, and the proxy appends
+`'self'` to the page's script directive (or adds `script-src 'self'` when
+it names none) so the script runs under the app's own CSP. Filter the list
+by source (All/Server/Browser) to see one side.
+To stop the browser capture, flip the Browser errors card off in Settings;
+the page beacon then stops reporting for the app.
+
 ### Secrets
 
 API keys and tokens the app reads as Worker env vars (`env.MY_KEY`).
@@ -82,9 +94,10 @@ Slug, URL, status, your role, and last request. Then, owner-only:
 
 - **Visibility** — Unlisted (anyone with the link) or Public. Public is Pro ([Who can see your app](/security/who-can-see)).
 - **Custom domain** — one hostname per app, Pro ([Custom domains](/deploy/custom-domains)).
-- **Collaborators** — invite by email, up to 10 per app, Pro. Pending until they sign in ([Collaborators](/collaboration/collaborators)).
-- **Danger zone** — rename (counts as a code change, redeploys; the old name redirects to the new one until someone claims it) and delete
   (code, data and files go; the name is free to claim again immediately).
+- **Browser errors** — the page beacon's crash capture (every plan). On, page
+  crashes and failed page loads land in Errors as `browser`-source issues.
+  Off stops the capture.
 
 ### Data
 

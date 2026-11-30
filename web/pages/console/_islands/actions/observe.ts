@@ -125,21 +125,30 @@ const query_logs: ConsoleAction<QueryLogsInput, LogsPage> = {
 export interface ListErrorsInput {
   slug: string;
   status?: string;
+  source?: string;
 }
 
 const list_errors: ConsoleAction<ListErrorsInput, ErrorsSummary> = {
   name: "list_errors",
   title: "List errors",
   description:
-    "An app's grouped runtime errors, newest first, with per-status counts for the Open/Resolved/Ignored tabs and the proxy 5xx count over the trailing hour.",
+    "An app's grouped runtime errors, newest first, with per-status counts for the Open/Resolved/Ignored tabs and the proxy 5xx count over the trailing hour. Pass source to narrow to server or browser-captured issues.",
   inputSchema: slugSchema({
     status: { type: "string", enum: ["open", "resolved", "ignored"], description: "Unset returns every status." },
+    source: { type: "string", enum: ["server", "browser"], description: "Unset returns every capture source." },
   }),
   readOnly: true,
   consequential: false,
   untrusted: true,
   run(input: ListErrorsInput, _ctx?: ActionContext, signal?: AbortSignal): Promise<ErrorsSummary> {
-    const qs = input.status ? `?status=${encodeURIComponent(input.status)}` : "";
+    const params = new URLSearchParams();
+    if (input.status) {
+      params.set("status", input.status);
+    }
+    if (input.source) {
+      params.set("source", input.source);
+    }
+    const qs = params.size > 0 ? `?${params.toString()}` : "";
     return request<ErrorsSummary>(`/api/console/apps/${encodeURIComponent(input.slug)}/errors${qs}`, undefined, signal);
   },
 };

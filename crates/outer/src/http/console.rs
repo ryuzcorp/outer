@@ -19,8 +19,10 @@
 //!   `metrics::summary`; `hours` is 24, 168 or 720).
 //! - `GET /api/console/apps/:slug/logs?since=&limit=`: the fleet's
 //!   in-memory log ring merged with persisted lines (same lines as MCP `app_logs`).
-//! - `GET /api/console/apps/:slug/errors?status=`: grouped runtime errors
-//!   plus the trailing-hour proxy 5xx (same rows as MCP `app_errors`).
+//! - `GET /api/console/apps/:slug/errors?status=&source=`: grouped runtime
+//!   errors plus the trailing-hour proxy 5xx (same rows as MCP `app_errors`).
+//! - `POST /api/console/apps/:slug/browser-telemetry {on}`: the browser
+//!   error-capture opt-out (every plan, owner only).
 //! - `GET /api/console/apps/:slug/secrets`: the app's secret names plus
 //!   `updated_at` (same rows as MCP `list_secrets`; values never leave the
 //!   server — they are injected as Worker env vars at deploy time).
@@ -89,6 +91,10 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
         .route("/api/console/apps/{slug}/metrics", get(api_metrics))
         .route("/api/console/apps/{slug}/logs", get(api_logs))
         .route("/api/console/apps/{slug}/errors", get(api_errors))
+        .route(
+            "/api/console/apps/{slug}/browser-telemetry",
+            post(api_browser_telemetry),
+        )
         .route("/api/console/apps/{slug}/secrets", get(api_secrets))
         .merge(super::console_actions::routes())
         .merge(super::console_code::routes())
@@ -929,6 +935,7 @@ async fn api_app(
         "visibility": app.visibility.as_str(),
         "access": app.access_mode.as_str(),
         "adults_only": app.adults_only,
+        "browser_telemetry": app.browser_telemetry,
         "status": status,
         "last_request_at": app.last_request_at,
         "deploys": deploys,
@@ -1114,10 +1121,11 @@ async fn api_logs(
         .into_response()
 }
 
-/// `GET /api/console/apps/:slug/errors?status=`: the app's grouped runtime
-/// errors, newest first, plus the proxy 5xx count over the trailing hour
-/// (same rows as MCP `app_errors`). `status` is `open`, `resolved` or
-/// `ignored`; unset returns every status, anything else is a 400.
+/// `GET /api/console/apps/:slug/errors?status=&source=`: the app's grouped
+/// runtime errors, newest first, plus the proxy 5xx count over the trailing
+/// hour (same rows as MCP `app_errors`). `status` is `open`, `resolved` or
+/// `ignored`; `source` is `server` or `browser`; unset returns every value,
+/// anything else is a 400.
 async fn api_errors(
     State(state): State<super::AppState>,
     headers: HeaderMap,
@@ -1144,7 +1152,17 @@ async fn api_errors(
             );
         }
     }
-    let found = match crate::observe::logs::issues(&mcp.pool, &app.id, status).await {
+    let source = query.get("source").map(String::as_str);
+    if let Some(source) = source {
+        if !matches!(source, "server" | "browser") {
+            return nostore_json(
+                StatusCode::BAD_REQUEST,
+                "bad_source",
+                "source must be one of server, browser",
+            );
+        }
+    }
+    let found = match crate::observe::logs::issues(&mcp.pool, &app.id, status, source).await {
         Ok(found) => found,
         Err(_) => {
             return nostore_json(
@@ -1200,12 +1218,87 @@ async fn api_errors(
                 "last_seen": issue.last_seen,
                 "status": issue.status,
                 "resolved_at": issue.resolved_at,
+                "source": issue.source,
                 "regressed": crate::observe::logs::is_regressed(issue),
             })
         }).collect::<Vec<_>>(),
         "counts": {"open": open, "resolved": resolved, "ignored": ignored},
         "s5xx_last_hour": s5xx,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserTelemetryBody {
+    on: bool,
+}
+
+/// `POST /api/console/apps/:slug/browser-telemetry {on}`: the browser
+/// error-capture opt-out (F2). Owner only, like the other settings cards;
+/// unlike keep-warm there is no Pro gate — the flag is every plan's.
+/// `on` keeps the page beacon injected and reporting;
+/// `off` removes the injection and the beacon drops its reports.
+async fn api_browser_telemetry(
+    State(state): State<super::AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    axum::Json(body): axum::Json<BrowserTelemetryBody>,
+) -> Response {
+    let mcp = &state.mcp;
+    let account = match guard(&mcp.auth, &headers).await {
+        Ok(account) => account,
+        Err(res) => return *res,
+    };
+    // Mutations audit themselves, so no read label.
+    let authz = match authorized_app(mcp, &account, &headers, &slug, None).await {
+        Ok(authz) => authz,
+        Err(res) => return *res,
+    };
+    if authz.role != crate::collaborators::Role::Owner {
+        return nostore_json_user(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("only the app owner may change {slug:?} this way"),
+            "Only the app owner can do that. Collaborators can read and deploy, but not change these settings.",
+        );
+    }
+    let app = authz.app;
+    let flag: i64 = if body.on { 1 } else { 0 };
+    let saved = sqlx::query("UPDATE app SET browser_telemetry = ?1 WHERE id = ?2")
+        .bind(flag)
+        .bind(&app.id)
+        .execute(&mcp.pool)
+        .await;
+    if saved.is_err() {
+        return nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not save that right now",
+        );
+    }
+    let summary = audit_summary(
+        &account,
+        &format!(
+            "set_browser_telemetry {}",
+            if body.on { "on" } else { "off" }
+        ),
+        authz.admin,
+    );
+    if let Err(res) = audit_mutation(
+        &mcp.pool,
+        &app.id,
+        &account,
+        "set_browser_telemetry",
+        &summary,
+        "ok",
+        None,
+        0,
+        authz.admin,
+    )
+    .await
+    {
+        return *res;
+    }
+    ok_json(json!({"browser_telemetry": body.on}))
 }
 /// `GET /api/console/apps/:slug/secrets`: the app's secret names plus
 /// `updated_at`, ordered by name. Values never leave the server. The caller
@@ -2800,11 +2893,20 @@ mod tests {
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         sqlx::query(
-            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status) \
-             VALUES ('app-groceries', 'fp1', 'Error: kaboom', 'at handler (x:1:2)', 3, ?1, ?2, 'open')",
+            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, source) \
+             VALUES ('app-groceries', 'fp1', 'Error: kaboom', 'at handler (x:1:2)', 3, ?1, ?2, 'open', 'server')",
         )
         .bind(now - 1_000)
         .bind(now - 500)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, source) \
+             VALUES ('app-groceries', 'fp-web', 'TypeError: null is not an object', 'at onClick (app.js:9:3)', 5, ?1, ?2, 'open', 'browser')",
+        )
+        .bind(now - 900)
+        .bind(now - 600)
         .execute(&pool)
         .await
         .unwrap();
@@ -2826,17 +2928,20 @@ mod tests {
         assert_eq!(body["s5xx_last_hour"], 2);
         assert_eq!(
             body["counts"],
-            serde_json::json!({"open": 1, "resolved": 0, "ignored": 0})
+            serde_json::json!({"open": 2, "resolved": 0, "ignored": 0})
         );
         let found = body["issues"].as_array().unwrap();
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.len(), 2);
         assert_eq!(found[0]["fingerprint"], "fp1");
         assert_eq!(found[0]["message"], "Error: kaboom");
         assert_eq!(found[0]["frame"], "at handler (x:1:2)");
         assert_eq!(found[0]["count"], 3);
         assert_eq!(found[0]["status"], "open");
+        assert_eq!(found[0]["source"], "server");
         assert!(found[0]["resolved_at"].is_null());
         assert_eq!(found[0]["regressed"], false);
+        assert_eq!(found[1]["fingerprint"], "fp-web");
+        assert_eq!(found[1]["source"], "browser");
         let (open_status, _, open_body) = send(
             &app,
             authed("/api/console/apps/groceries/errors?status=open", &session),
@@ -2848,7 +2953,37 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
+        );
+        // Source filter narrows to one capture side; a bad source refuses.
+        let (_, _, server_body) = send(
+            &app,
+            authed("/api/console/apps/groceries/errors?source=server", &session),
+        )
+        .await;
+        let server = server_body.parse::<serde_json::Value>().unwrap();
+        assert_eq!(server["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(server["issues"][0]["fingerprint"], "fp1");
+        let (_, _, browser_body) = send(
+            &app,
+            authed(
+                "/api/console/apps/groceries/errors?status=open&source=browser",
+                &session,
+            ),
+        )
+        .await;
+        let browser = browser_body.parse::<serde_json::Value>().unwrap();
+        assert_eq!(browser["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(browser["issues"][0]["fingerprint"], "fp-web");
+        let (bad_source, _, bad_source_body) = send(
+            &app,
+            authed("/api/console/apps/groceries/errors?source=cdn", &session),
+        )
+        .await;
+        assert_eq!(bad_source, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_source_body.parse::<serde_json::Value>().unwrap()["error"],
+            "bad_source"
         );
         let (resolved_status, _, _) = send(
             &app,
@@ -2877,15 +3012,17 @@ mod tests {
         status: &str,
         resolved_at: Option<i64>,
         now: i64,
+        source: &str,
     ) {
         sqlx::query(
-            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, resolved_at) \
-             VALUES ('app-groceries', ?1, 'Error: kaboom', 'at handler (x:1:2)', 2, ?2, ?3, ?4, ?5)",
+            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, source, resolved_at) \
+             VALUES ('app-groceries', ?1, 'Error: kaboom', 'at handler (x:1:2)', 2, ?2, ?3, ?4, ?5, ?6)",
         )
         .bind(fp)
         .bind(now - 60_000)
         .bind(now - 1_000)
         .bind(status)
+        .bind(source)
         .bind(resolved_at)
         .execute(pool)
         .await
@@ -2911,10 +3048,34 @@ mod tests {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        seed_issue(&pool, "fp-open", "open", None, now).await;
-        seed_issue(&pool, "fp-regressed", "open", Some(now - 30_000), now).await;
-        seed_issue(&pool, "fp-resolved", "resolved", Some(now - 30_000), now).await;
-        seed_issue(&pool, "fp-ignored", "ignored", Some(now - 30_000), now).await;
+        seed_issue(&pool, "fp-open", "open", None, now, "server").await;
+        seed_issue(
+            &pool,
+            "fp-regressed",
+            "open",
+            Some(now - 30_000),
+            now,
+            "server",
+        )
+        .await;
+        seed_issue(
+            &pool,
+            "fp-resolved",
+            "resolved",
+            Some(now - 30_000),
+            now,
+            "server",
+        )
+        .await;
+        seed_issue(
+            &pool,
+            "fp-ignored",
+            "ignored",
+            Some(now - 30_000),
+            now,
+            "server",
+        )
+        .await;
         let session = login(&pool, "ana@example.com").await;
         let (_, _, body) = send(&app, authed("/api/console/apps/groceries/errors", &session)).await;
         let body: serde_json::Value = body.parse().unwrap();
@@ -2949,7 +3110,7 @@ mod tests {
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "ben@example.com", "benblog", now).await;
-        seed_issue(&pool, "fp1", "open", None, now).await;
+        seed_issue(&pool, "fp1", "open", None, now, "server").await;
         let session = login(&pool, "ana@example.com").await;
         // Resolve moves the issue out of the open tab.
         let (status, _, body) = send(
@@ -3062,7 +3223,7 @@ mod tests {
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         for fp in ["fp1", "fp2", "fp3"] {
-            seed_issue(&pool, fp, "open", None, now).await;
+            seed_issue(&pool, fp, "open", None, now, "server").await;
         }
         let session = login(&pool, "ana@example.com").await;
         let bulk = |action: &str, fps: serde_json::Value| {
@@ -3115,7 +3276,7 @@ mod tests {
         crate::observe::logs::flush_fleet(&pool, "app-groceries", &ring.tail(10))
             .await
             .unwrap();
-        let fp = crate::observe::logs::issues(&pool, "app-groceries", None)
+        let fp = crate::observe::logs::issues(&pool, "app-groceries", None, None)
             .await
             .unwrap()[0]
             .fingerprint
@@ -3893,6 +4054,102 @@ mod tests {
             "{rows:?}"
         );
         assert!(rows.iter().any(|(_, outcome, _)| outcome == "ok"));
+    }
+
+    #[tokio::test]
+    async fn console_browser_telemetry_flips_without_a_pro_gate() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_app(&pool, "bob@example.com", "bobshop", now).await;
+        seed_account(&pool, "bruno@example.com").await;
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at) \
+             VALUES ('app-groceries', 'bruno@example.com', 'acct-bruno@example.com', ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ana = login(&pool, "ana@example.com").await;
+        let bob = login(&pool, "bob@example.com").await;
+        let bruno = login(&pool, "bruno@example.com").await;
+        let path = "/api/console/apps/groceries/browser-telemetry";
+
+        // Free owner: the flag defaults on and flips off with no Pro gate.
+        let flag: i64 =
+            sqlx::query_scalar("SELECT browser_telemetry FROM app WHERE slug = 'groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(flag, 1);
+        let (status, _, body) = send(
+            &app,
+            post_json(path, &ana, serde_json::json!({"on": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["browser_telemetry"],
+            false
+        );
+        let flag: i64 =
+            sqlx::query_scalar("SELECT browser_telemetry FROM app WHERE slug = 'groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(flag, 0);
+
+        // The detail builder carries the flag for the settings card.
+        let (status, _, detail) = send(&app, authed("/api/console/apps/groceries", &ana)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            detail.parse::<serde_json::Value>().unwrap()["browser_telemetry"],
+            false
+        );
+
+        // And back on.
+        let (status, _, body) =
+            send(&app, post_json(path, &ana, serde_json::json!({"on": true}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["browser_telemetry"],
+            true
+        );
+
+        // A collaborator reads 403 with the owner-only message.
+        let (status, _, refused) = send(
+            &app,
+            post_json(path, &bruno, serde_json::json!({"on": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            refused.parse::<serde_json::Value>().unwrap()["error"],
+            "forbidden"
+        );
+
+        // Another owner's slug answers 404, exactly like a missing one.
+        let (status, _, _) = send(
+            &app,
+            post_json(path, &bob, serde_json::json!({"on": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Every successful flip audited under the endpoint's tool name.
+        let rows = action_rows(&pool).await;
+        assert!(
+            rows.iter()
+                .all(|(tool, _, _)| tool == "set_browser_telemetry"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, outcome, _)| outcome == "ok")
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -4755,7 +5012,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        seed_issue(&pool, "fp1", "open", None, now).await;
+        seed_issue(&pool, "fp1", "open", None, now, "server").await;
         let bruno = login(&pool, "bruno@example.com").await;
         let stranger = login(&pool, "stranger@example.com").await;
 

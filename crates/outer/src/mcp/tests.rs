@@ -1814,6 +1814,80 @@ async fn app_errors_groups_scope_and_shape() {
 }
 
 #[tokio::test]
+async fn app_errors_filters_by_source() {
+    use crate::fleet::supervisor::{LogEntry, LogStream};
+
+    let (state, _) = setup().await;
+    let ana = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &ana, "groceries").await;
+    let app_id = app_id(&state, "groceries").await;
+    // One server issue from the fleet log stream.
+    let entries = vec![LogEntry {
+        seq: 0,
+        ts: 1_700_000_000,
+        stream: LogStream::Stderr,
+        line: "Error: server kaboom".to_string(),
+    }];
+    crate::observe::logs::flush_fleet(&state.pool, &app_id, &entries)
+        .await
+        .unwrap();
+    // One browser issue from a page beacon.
+    crate::observe::logs::record_browser_error(
+        &state.pool,
+        &app_id,
+        "TypeError: cannot read property of undefined",
+        Some("at render (https://groceries.outer.now/assets/app.js:1:100)"),
+        crate::apps::now_ms(),
+    )
+    .await
+    .unwrap();
+    // An unknown source is the caller's bug.
+    let (_, bad) = call(
+        &state,
+        Some(&ana),
+        "app_errors",
+        json!({"app": "groceries", "source": "bogus"}),
+    )
+    .await;
+    assert_eq!(is_error(&bad)["error"], "invalid_argument");
+    let (_, server_out) = call(
+        &state,
+        Some(&ana),
+        "app_errors",
+        json!({"app": "groceries", "source": "server"}),
+    )
+    .await;
+    let server = &result(&server_out)["structuredContent"]["issues"];
+    assert_eq!(server.as_array().unwrap().len(), 1);
+    assert_eq!(server[0]["source"], "server");
+    assert!(server[0]["message"].as_str().unwrap().contains("kaboom"));
+    let (_, browser_out) = call(
+        &state,
+        Some(&ana),
+        "app_errors",
+        json!({"app": "groceries", "source": "browser"}),
+    )
+    .await;
+    let browser = &result(&browser_out)["structuredContent"]["issues"];
+    assert_eq!(browser.as_array().unwrap().len(), 1);
+    assert_eq!(browser[0]["source"], "browser");
+    assert!(browser[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("undefined"));
+    // Unfiltered, both issues carry their source.
+    let (_, out) = call(
+        &state,
+        Some(&ana),
+        "app_errors",
+        json!({"app": "groceries"}),
+    )
+    .await;
+    let all = result(&out)["structuredContent"]["issues"].clone();
+    assert_eq!(all.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn concurrent_creates_race_app_quota() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;

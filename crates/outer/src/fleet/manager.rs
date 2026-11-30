@@ -1543,7 +1543,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(lines.len(), 2, "both unflushed lines persist");
-        let issues = crate::observe::logs::issues(&pool, "app1", None)
+        let issues = crate::observe::logs::issues(&pool, "app1", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1584,7 +1584,7 @@ mod tests {
                 .unwrap();
         assert!(lines.is_empty(), "preview lines are dropped: {lines:?}");
         assert!(
-            crate::observe::logs::issues(&pool, "app1", None)
+            crate::observe::logs::issues(&pool, "app1", None, None)
                 .await
                 .unwrap()
                 .is_empty(),

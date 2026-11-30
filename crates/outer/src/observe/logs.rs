@@ -32,16 +32,29 @@ pub const MAX_PERSISTED_LINES: i64 = 2000;
 /// lives in [`crate::limits`]; see [`prune_errors`].
 /// Most issues one `app_errors` answer carries.
 pub const MAX_ISSUES: usize = 50;
-/// Most grouped issues kept per app (spec §13 flood bound): once an app
-/// reaches this many, existing fingerprints keep updating but new ones
-/// route into the single [`OVERFLOW_FINGERPRINT`] issue, so one noisy app
-/// can't bloat the shared SQLite and slow `flush_all` for every app.
+/// Most grouped server-side issues kept per app (spec §13 flood bound):
+/// once an app reaches this many, existing fingerprints keep updating but
+/// new ones route into the single [`OVERFLOW_FINGERPRINT`] issue, so one
+/// noisy app can't bloat the shared SQLite and slow `flush_all` for every
+/// app. Browser-captured issues have their own, smaller cap
+/// ([`MAX_BROWSER_ERROR_ISSUES`]): adversarial visitor input must never
+/// crowd out real server issues, and the other way round.
 pub const MAX_ERROR_ISSUES: usize = 500;
-/// Fingerprint of the per-app overflow issue (never collides: real
-/// fingerprints are sha256 hex).
+/// Most grouped browser-captured issues kept per app: past this many, new
+/// fingerprints fold into [`BROWSER_OVERFLOW_FINGERPRINT`]. Partitioned
+/// from the server cap, so a flood of fake browser errors can only ever
+/// fill its own budget.
+pub const MAX_BROWSER_ERROR_ISSUES: usize = 200;
+/// Fingerprint of the per-app server-side overflow issue (never collides:
+/// real fingerprints are sha256 hex).
 pub const OVERFLOW_FINGERPRINT: &str = "overflow";
-/// Message of the per-app overflow issue.
+/// Message of the per-app server-side overflow issue.
 pub const OVERFLOW_MESSAGE: &str = "More distinct errors than Outer keeps; showing the first 500";
+/// Fingerprint of the per-app browser-side overflow issue.
+pub const BROWSER_OVERFLOW_FINGERPRINT: &str = "overflow-browser";
+/// Message of the per-app browser-side overflow issue.
+pub const BROWSER_OVERFLOW_MESSAGE: &str =
+    "More distinct browser errors than Outer keeps; showing the first 200";
 /// Most stack lines kept in one grouped event (flood bound).
 const MAX_EVENT_LINES: usize = 40;
 /// Traceback header opening a Python exception block.
@@ -73,6 +86,9 @@ pub struct Issue {
     pub first_seen: i64,
     pub last_seen: i64,
     pub status: String,
+    /// Where the issue was captured: `server` (fleet log stream) or
+    /// `browser` (the page beacon). Matches `error_issue.source`.
+    pub source: String,
     /// Ms of the last resolve/ignore; `None` when never triaged. A
     /// resolved issue that recurs flips back to `open` but keeps this,
     /// so readers can badge it regressed (see [`upsert_issue`]).
@@ -456,15 +472,16 @@ async fn upsert_issue(
     tx: &mut sqlx::SqliteConnection,
     app_id: &str,
     issue: &NewIssue<'_>,
+    source: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
-        "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, resolved_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', NULL) \
+        "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, resolved_at, source) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', NULL, ?8) \
          ON CONFLICT (app_id, fingerprint) DO UPDATE SET \
            count = error_issue.count + excluded.count, \
            last_seen = excluded.last_seen, \
-           message = excluded.message, \
-           frame = excluded.frame, \
+           message = CASE WHEN error_issue.source = excluded.source THEN excluded.message ELSE error_issue.message END, \
+           frame = CASE WHEN error_issue.source = excluded.source THEN excluded.frame ELSE error_issue.frame END, \
            status = CASE \
              WHEN error_issue.status = 'resolved' \
                AND excluded.last_seen > COALESCE(error_issue.resolved_at, 0) THEN 'open' \
@@ -477,8 +494,91 @@ async fn upsert_issue(
     .bind(issue.count)
     .bind(issue.first_seen_ms)
     .bind(issue.last_seen_ms)
+    .bind(source)
     .execute(tx)
     .await?;
+    Ok(())
+}
+
+/// Record one browser-captured error (the `/_outer/b` beacon path): group it
+/// into `error_issue` exactly like a server-side event, stamped
+/// `source = 'browser'`. The caller scrubs query/fragment material and
+/// truncates; this only fingerprints and upserts. Browser issues have
+/// their own cap ([`MAX_BROWSER_ERROR_ISSUES`]): unknown fingerprints past
+/// it fold into [`BROWSER_OVERFLOW_FINGERPRINT`], never into the server
+/// budget.
+pub async fn record_browser_error(
+    pool: &SqlitePool,
+    app_id: &str,
+    message: &str,
+    frame: Option<&str>,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    let fp = fingerprint(message, frame);
+    let mut tx = pool.begin().await?;
+    let known: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM error_issue WHERE app_id = ?1 AND fingerprint = ?2")
+            .bind(app_id)
+            .bind(&fp)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if known.is_some() {
+        upsert_issue(
+            &mut tx,
+            app_id,
+            &NewIssue {
+                fingerprint: &fp,
+                message,
+                frame,
+                count: 1,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+            },
+            "browser",
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    let issue_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND source = 'browser' AND fingerprint != ?2",
+    )
+    .bind(app_id)
+    .bind(BROWSER_OVERFLOW_FINGERPRINT)
+    .fetch_one(&mut *tx)
+    .await?;
+    if issue_count as usize >= MAX_BROWSER_ERROR_ISSUES {
+        upsert_issue(
+            &mut tx,
+            app_id,
+            &NewIssue {
+                fingerprint: BROWSER_OVERFLOW_FINGERPRINT,
+                message: BROWSER_OVERFLOW_MESSAGE,
+                frame: None,
+                count: 1,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+            },
+            "browser",
+        )
+        .await?;
+    } else {
+        upsert_issue(
+            &mut tx,
+            app_id,
+            &NewIssue {
+                fingerprint: &fp,
+                message,
+                frame,
+                count: 1,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+            },
+            "browser",
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -538,7 +638,7 @@ pub async fn flush_fleet(
         }
     }
     let issue_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND fingerprint != ?2",
+        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND source = 'server' AND fingerprint != ?2",
     )
     .bind(app_id)
     .bind(OVERFLOW_FINGERPRINT)
@@ -557,15 +657,17 @@ pub async fn flush_fleet(
                     first_seen_ms: event.first_ts * 1000,
                     last_seen_ms: event.last_ts * 1000,
                 },
+                "server",
             )
             .await?;
         }
     } else {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT fingerprint FROM error_issue WHERE app_id = ?1")
-                .bind(app_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT fingerprint FROM error_issue WHERE app_id = ?1 AND source = 'server'",
+        )
+        .bind(app_id)
+        .fetch_all(&mut *tx)
+        .await?;
         let mut known: HashSet<String> = rows.into_iter().map(|(fp,)| fp).collect();
         // The overflow row itself must never consume the new-issue budget.
         known.remove(OVERFLOW_FINGERPRINT);
@@ -602,6 +704,7 @@ pub async fn flush_fleet(
                     first_seen_ms: event.first_ts * 1000,
                     last_seen_ms: event.last_ts * 1000,
                 },
+                "server",
             )
             .await?;
         }
@@ -617,6 +720,7 @@ pub async fn flush_fleet(
                     first_seen_ms: overflow_first,
                     last_seen_ms: overflow_last,
                 },
+                "server",
             )
             .await?;
         }
@@ -885,9 +989,18 @@ const DETAIL_RECENT_LINES: usize = 30;
 /// The issue plus its sparkline and recent lines, or `None` for an
 /// unknown fingerprint.
 ///
-/// One `error_issue` row: message, frame, count, first/last seen, status
-/// and the triage stamp.
-type IssueDetailRow = (String, Option<String>, i64, i64, i64, String, Option<i64>);
+/// One `error_issue` row: message, frame, count, first/last seen, status,
+/// source and the triage stamp.
+type IssueDetailRow = (
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    Option<i64>,
+);
 
 pub async fn issue_detail(
     pool: &SqlitePool,
@@ -896,14 +1009,15 @@ pub async fn issue_detail(
     now_ms: i64,
 ) -> anyhow::Result<Option<IssueDetail>> {
     let row: Option<IssueDetailRow> = sqlx::query_as(
-        "SELECT message, frame, count, first_seen, last_seen, status, resolved_at \
+        "SELECT message, frame, count, first_seen, last_seen, status, source, resolved_at \
          FROM error_issue WHERE app_id = ?1 AND fingerprint = ?2",
     )
     .bind(app_id)
     .bind(wanted)
     .fetch_optional(pool)
     .await?;
-    let Some((message, frame, count, first_seen, last_seen, status, resolved_at)) = row else {
+    let Some((message, frame, count, first_seen, last_seen, status, source, resolved_at)) = row
+    else {
         return Ok(None);
     };
     let issue = Issue {
@@ -914,6 +1028,7 @@ pub async fn issue_detail(
         first_seen,
         last_seen,
         status,
+        source,
         resolved_at,
     };
     // Re-scan the retained lines with the same grouping core the flush
@@ -1030,12 +1145,26 @@ pub async fn read_merged(
 }
 
 /// The app's grouped issues, newest first (at most [`MAX_ISSUES`]).
-/// `status` filters to one of `open`/`resolved`/`ignored` when set.
+/// `status` filters to one of `open`/`resolved`/`ignored` when set;
+/// `source` filters to one of `server`/`browser` when set.
 pub async fn issues(
     pool: &SqlitePool,
     app_id: &str,
     status: Option<&str>,
+    source: Option<&str>,
 ) -> anyhow::Result<Vec<Issue>> {
+    if let Some(status) = status {
+        anyhow::ensure!(
+            matches!(status, "open" | "resolved" | "ignored"),
+            "unknown status {status:?}"
+        );
+    }
+    if let Some(source) = source {
+        anyhow::ensure!(
+            matches!(source, "server" | "browser"),
+            "unknown source {source:?}"
+        );
+    }
     type IssueRow = (
         String,
         String,
@@ -1044,15 +1173,23 @@ pub async fn issues(
         i64,
         i64,
         String,
+        String,
         Option<i64>,
     );
-    let rows: Vec<IssueRow> = if let Some(status) = status {
-        anyhow::ensure!(
-            matches!(status, "open" | "resolved" | "ignored"),
-            "unknown status {status:?}"
-        );
-        sqlx::query_as(
-            "SELECT fingerprint, message, frame, count, first_seen, last_seen, status, resolved_at \
+    let rows: Vec<IssueRow> = match (status, source) {
+        (Some(status), Some(source)) => sqlx::query_as(
+            "SELECT fingerprint, message, frame, count, first_seen, last_seen, status, source, resolved_at \
+             FROM error_issue WHERE app_id = ?1 AND status = ?2 AND source = ?3 \
+             ORDER BY last_seen DESC, fingerprint ASC LIMIT ?4",
+        )
+        .bind(app_id)
+        .bind(status)
+        .bind(source)
+        .bind(MAX_ISSUES as i64)
+        .fetch_all(pool)
+        .await?,
+        (Some(status), None) => sqlx::query_as(
+            "SELECT fingerprint, message, frame, count, first_seen, last_seen, status, source, resolved_at \
              FROM error_issue WHERE app_id = ?1 AND status = ?2 \
              ORDER BY last_seen DESC, fingerprint ASC LIMIT ?3",
         )
@@ -1060,22 +1197,41 @@ pub async fn issues(
         .bind(status)
         .bind(MAX_ISSUES as i64)
         .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT fingerprint, message, frame, count, first_seen, last_seen, status, resolved_at \
+        .await?,
+        (None, Some(source)) => sqlx::query_as(
+            "SELECT fingerprint, message, frame, count, first_seen, last_seen, status, source, resolved_at \
+             FROM error_issue WHERE app_id = ?1 AND source = ?2 \
+             ORDER BY last_seen DESC, fingerprint ASC LIMIT ?3",
+        )
+        .bind(app_id)
+        .bind(source)
+        .bind(MAX_ISSUES as i64)
+        .fetch_all(pool)
+        .await?,
+        (None, None) => sqlx::query_as(
+            "SELECT fingerprint, message, frame, count, first_seen, last_seen, status, source, resolved_at \
              FROM error_issue WHERE app_id = ?1 \
              ORDER BY last_seen DESC, fingerprint ASC LIMIT ?2",
         )
         .bind(app_id)
         .bind(MAX_ISSUES as i64)
         .fetch_all(pool)
-        .await?
+        .await?,
     };
     Ok(rows
         .into_iter()
         .map(
-            |(fingerprint, message, frame, count, first_seen, last_seen, status, resolved_at)| {
+            |(
+                fingerprint,
+                message,
+                frame,
+                count,
+                first_seen,
+                last_seen,
+                status,
+                source,
+                resolved_at,
+            )| {
                 Issue {
                     fingerprint,
                     message,
@@ -1084,6 +1240,7 @@ pub async fn issues(
                     first_seen,
                     last_seen,
                     status,
+                    source,
                     resolved_at,
                 }
             },
@@ -1426,10 +1583,11 @@ mod tests {
                 .unwrap();
         assert_eq!(seqs, vec![0, 1, 2, 3]);
         // Two issues grouped.
-        let found = issues(&pool, app_id, None).await.unwrap();
+        let found = issues(&pool, app_id, None, None).await.unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].count, 1);
         assert!(found.iter().all(|i| i.status == "open"));
+        assert!(found.iter().all(|i| i.source == "server"));
         // A repeat of the same failure upserts the same row.
         let mut ring2 = LogRing::new(2000);
         for line in [
@@ -1444,17 +1602,40 @@ mod tests {
         }
         let entries2: Vec<LogEntry> = ring2.tail(100);
         flush_fleet(&pool, app_id, &entries2).await.unwrap();
-        let found = issues(&pool, app_id, None).await.unwrap();
+        let found = issues(&pool, app_id, None, None).await.unwrap();
         assert_eq!(found.len(), 2, "same failures regroup: {found:?}");
         let kaboom = found.iter().find(|i| i.message.contains("kaboom")).unwrap();
         assert_eq!(kaboom.count, 2);
         // Status filter.
-        assert_eq!(issues(&pool, app_id, Some("open")).await.unwrap().len(), 2);
-        assert!(issues(&pool, app_id, Some("resolved"))
+        assert_eq!(
+            issues(&pool, app_id, Some("open"), None)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(issues(&pool, app_id, Some("resolved"), None)
             .await
             .unwrap()
             .is_empty());
-        assert!(issues(&pool, "missing", None).await.unwrap().is_empty());
+        assert!(issues(&pool, "missing", None, None)
+            .await
+            .unwrap()
+            .is_empty());
+        // Source filter: the fleet flush only ever writes server issues,
+        // so the browser tab is empty and a bad source refuses loudly.
+        assert!(issues(&pool, app_id, None, Some("browser"))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            issues(&pool, app_id, None, Some("server"))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(issues(&pool, app_id, None, Some("bogus")).await.is_err());
         // Prune keeps the plan window (no app row reads as Free: 24 h).
         let old: i64 = crate::apps::now_ms() - crate::limits::FREE_LOG_RETENTION_MS - 1;
         sqlx::query("UPDATE error_issue SET last_seen = ?1 WHERE app_id = ?2")
@@ -1464,7 +1645,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prune_errors(&pool, crate::apps::now_ms()).await.unwrap(), 2);
-        assert!(issues(&pool, app_id, None).await.unwrap().is_empty());
+        assert!(issues(&pool, app_id, None, None).await.unwrap().is_empty());
         pool.close().await;
     }
 
@@ -1556,6 +1737,94 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(msg, OVERFLOW_MESSAGE);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn browser_cap_never_crowds_out_server_issues() {
+        use crate::fleet::supervisor::{LogRing, LogStream};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let app_id = "app1";
+        let now_ms = 1_700_000_000_000;
+        // Fill the browser budget past its cap with distinct fake errors.
+        for i in 0..MAX_BROWSER_ERROR_ISSUES + 5 {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            record_browser_error(
+                &pool,
+                app_id,
+                &format!("Error: fake {ch} {}", "x".repeat(i / 26)),
+                None,
+                now_ms,
+            )
+            .await
+            .unwrap();
+        }
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT fingerprint, source FROM error_issue WHERE app_id = ?1")
+                .bind(app_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows.len(),
+            MAX_BROWSER_ERROR_ISSUES + 1,
+            "browser cap rows plus its own overflow"
+        );
+        assert!(rows.iter().all(|(_, source)| source == "browser"));
+        assert!(rows
+            .iter()
+            .any(|(fp, _)| fp == BROWSER_OVERFLOW_FINGERPRINT));
+        // A new server issue still gets its own row, outside both budgets.
+        let mut ring = LogRing::new(10);
+        ring.push(LogStream::Stderr, "Error: real server failure".to_string());
+        let entries: Vec<LogEntry> = ring.tail(10);
+        flush_fleet(&pool, app_id, &entries).await.unwrap();
+        let server_rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT fingerprint FROM error_issue WHERE app_id = ?1 AND source = 'server'",
+        )
+        .bind(app_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(server_rows.len(), 1, "the server issue gets its own row");
+        assert_ne!(server_rows[0].0, OVERFLOW_FINGERPRINT);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn upsert_keeps_text_unless_sources_match() {
+        use crate::fleet::supervisor::{LogRing, LogStream};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let app_id = "app1";
+        let now_ms = 1_700_000_000_000;
+        // A server issue first: same message+frame as the browser event
+        // below, so both hash to one fingerprint.
+        let mut ring = LogRing::new(10);
+        ring.push(LogStream::Stderr, "Error: shared failure".to_string());
+        let entries: Vec<LogEntry> = ring.tail(10);
+        flush_fleet(&pool, app_id, &entries).await.unwrap();
+        // The browser event bumps the shared row but must not rewrite its
+        // text: the stored row stays the server's record.
+        record_browser_error(&pool, app_id, "Error: shared failure", None, now_ms)
+            .await
+            .unwrap();
+        let row: (i64, String, Option<String>, String) = sqlx::query_as(
+            "SELECT count, message, frame, source FROM error_issue WHERE app_id = ?1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, 2, "both sources count the shared row");
+        assert_eq!(row.1, "Error: shared failure");
+        assert_eq!(row.2, None);
+        assert_eq!(row.3, "server", "the first writer keeps the source");
         pool.close().await;
     }
 
@@ -1653,7 +1922,7 @@ mod tests {
         let app_id = "app1";
         let entries = flush_lines(0, &["Error: kaboom"]);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let fp = issues(&pool, app_id, None).await.unwrap()[0]
+        let fp = issues(&pool, app_id, None, None).await.unwrap()[0]
             .fingerprint
             .clone();
         // Stamp the resolve a minute back: stored event times are
@@ -1662,14 +1931,14 @@ mod tests {
         set_status(&pool, app_id, &[&fp], "resolved", resolved_at)
             .await
             .unwrap();
-        let issue = issues(&pool, app_id, Some("resolved")).await.unwrap();
+        let issue = issues(&pool, app_id, Some("resolved"), None).await.unwrap();
         assert_eq!(issue.len(), 1);
         assert_eq!(issue[0].resolved_at, Some(resolved_at));
         // A new event after resolved_at reopens automatically but keeps
         // the stamp, so the console badges it regressed.
         let entries = flush_lines(1, &["Error: kaboom"]);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let open = issues(&pool, app_id, Some("open")).await.unwrap();
+        let open = issues(&pool, app_id, Some("open"), None).await.unwrap();
         assert_eq!(open.len(), 1, "resolved issue recurs reopens");
         assert_eq!(open[0].fingerprint, fp);
         assert_eq!(open[0].count, 2, "recurrence counts");
@@ -1679,7 +1948,7 @@ mod tests {
             "stamp kept for the regressed badge"
         );
         assert!(is_regressed(&open[0]));
-        assert!(issues(&pool, app_id, Some("resolved"))
+        assert!(issues(&pool, app_id, Some("resolved"), None)
             .await
             .unwrap()
             .is_empty());
@@ -1692,7 +1961,7 @@ mod tests {
         let app_id = "app1";
         let entries = flush_lines(0, &["Error: noisy"]);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let fp = issues(&pool, app_id, None).await.unwrap()[0]
+        let fp = issues(&pool, app_id, None, None).await.unwrap()[0]
             .fingerprint
             .clone();
         set_status(&pool, app_id, &[&fp], "ignored", crate::apps::now_ms())
@@ -1700,7 +1969,7 @@ mod tests {
             .unwrap();
         let entries = flush_lines(1, &["Error: noisy"]);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let ignored = issues(&pool, app_id, Some("ignored")).await.unwrap();
+        let ignored = issues(&pool, app_id, Some("ignored"), None).await.unwrap();
         assert_eq!(ignored.len(), 1, "ignored issues never reopen");
         assert_eq!(ignored[0].count, 2, "recurrences still count");
         assert!(!is_regressed(&ignored[0]), "ignored is not a regression");
@@ -1713,7 +1982,7 @@ mod tests {
         let app_id = "app1";
         let entries = flush_lines(0, &["Error: flip"]);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let fp = issues(&pool, app_id, None).await.unwrap()[0]
+        let fp = issues(&pool, app_id, None, None).await.unwrap()[0]
             .fingerprint
             .clone();
         let now = crate::apps::now_ms();
@@ -1723,7 +1992,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let resolved = issues(&pool, app_id, Some("resolved")).await.unwrap();
+        let resolved = issues(&pool, app_id, Some("resolved"), None).await.unwrap();
         assert_eq!(resolved[0].resolved_at, Some(now));
         // A manual reopen clears the stamp: only automatic reopens read
         // as regressed.
@@ -1733,7 +2002,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let open = issues(&pool, app_id, Some("open")).await.unwrap();
+        let open = issues(&pool, app_id, Some("open"), None).await.unwrap();
         assert_eq!(open[0].resolved_at, None);
         assert!(!is_regressed(&open[0]));
         assert_eq!(
@@ -1760,7 +2029,7 @@ mod tests {
         let app_id = "app1";
         let entries = flush_lines(0, &["Error: one", "Error: two", "Error: three"]);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let found = issues(&pool, app_id, None).await.unwrap();
+        let found = issues(&pool, app_id, None, None).await.unwrap();
         assert_eq!(found.len(), 3);
         set_status(&pool, app_id, &[&found[0].fingerprint], "resolved", 1)
             .await
@@ -1961,7 +2230,7 @@ mod tests {
         );
         let entries = ring.tail(10);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let fp = issues(&pool, app_id, None).await.unwrap()[0]
+        let fp = issues(&pool, app_id, None, None).await.unwrap()[0]
             .fingerprint
             .clone();
         let page = read_filtered(
@@ -2003,7 +2272,7 @@ mod tests {
         );
         let entries = ring.tail(10);
         flush_fleet(&pool, app_id, &entries).await.unwrap();
-        let fp = issues(&pool, app_id, None).await.unwrap()[0]
+        let fp = issues(&pool, app_id, None, None).await.unwrap()[0]
             .fingerprint
             .clone();
         let now = crate::apps::now_ms();
@@ -2012,6 +2281,7 @@ mod tests {
             .unwrap()
             .expect("issue exists");
         assert_eq!(detail.issue.fingerprint, fp);
+        assert_eq!(detail.issue.source, "server", "flush writes server issues");
         assert_eq!(detail.sparkline.len(), 24, "24 hourly buckets");
         assert_eq!(
             detail.sparkline.iter().map(|b| b.count).sum::<i64>(),
@@ -2029,6 +2299,48 @@ mod tests {
             .unwrap()
             .is_none());
         let _ = fleets;
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn issues_filters_by_source_and_detail_reports_it() {
+        let (_dir, pool) = triage_pool().await;
+        let app_id = "app1";
+        let now = crate::apps::now_ms();
+        for (fp, source) in [("fp-server", "server"), ("fp-browser", "browser")] {
+            sqlx::query(
+                "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, source) \
+                 VALUES (?1, ?2, 'Error: boom', NULL, 1, ?3, ?3, 'open', ?4)",
+            )
+            .bind(app_id)
+            .bind(fp)
+            .bind(now)
+            .bind(source)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let all = issues(&pool, app_id, None, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let server = issues(&pool, app_id, None, Some("server")).await.unwrap();
+        assert_eq!(server.len(), 1);
+        assert_eq!(server[0].fingerprint, "fp-server");
+        assert_eq!(server[0].source, "server");
+        let browser = issues(&pool, app_id, Some("open"), Some("browser"))
+            .await
+            .unwrap();
+        assert_eq!(browser.len(), 1);
+        assert_eq!(browser[0].fingerprint, "fp-browser");
+        assert_eq!(browser[0].source, "browser");
+        assert!(issues(&pool, app_id, Some("resolved"), Some("browser"))
+            .await
+            .unwrap()
+            .is_empty());
+        let detail = issue_detail(&pool, app_id, "fp-browser", now)
+            .await
+            .unwrap()
+            .expect("browser issue exists");
+        assert_eq!(detail.issue.source, "browser");
         pool.close().await;
     }
 }

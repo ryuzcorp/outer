@@ -272,7 +272,10 @@ const BOT_MARKERS: &[&str] = &[
     "httpclient",
 ];
 
-fn is_bot(user_agent: Option<&str>) -> bool {
+/// `true` for bots and non-browser fetches (matched case-insensitively
+/// against the whole User-Agent); an empty or missing UA is a bot too. The
+/// beacon handler drops these before recording anything.
+pub fn is_bot_ua(user_agent: Option<&str>) -> bool {
     let Some(ua) = user_agent else {
         return true;
     };
@@ -281,6 +284,10 @@ fn is_bot(user_agent: Option<&str>) -> bool {
     }
     let lower = ua.to_ascii_lowercase();
     BOT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn is_bot(user_agent: Option<&str>) -> bool {
+    is_bot_ua(user_agent)
 }
 
 /// Whether the navigation headers mark a document load: an explicit
@@ -295,8 +302,10 @@ fn is_document(dest: Option<&str>, accept: Option<&str>) -> bool {
     accept.is_some_and(|a| a.contains("text/html"))
 }
 
-/// Truncate to `max` bytes at a character boundary.
-fn truncate_bytes(mut text: String, max: usize) -> String {
+/// Truncate to `max` bytes at a character boundary. Shared with the beacon
+/// handler, which builds its pageview dims manually (a beacon POST carries
+/// none of the document signals [`classify_pageview`] reads).
+pub(crate) fn truncate_bytes(mut text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
     }

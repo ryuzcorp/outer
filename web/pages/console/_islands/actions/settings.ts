@@ -72,6 +72,15 @@ export interface SetAdultsOnlyOutput {
   adults_only: boolean;
 }
 
+export interface SetBrowserTelemetryInput {
+  slug: string;
+  on: boolean;
+}
+
+export interface SetBrowserTelemetryOutput {
+  browser_telemetry: boolean;
+}
+
 export interface RenameAppInput {
   slug: string;
   newSlug: string;
@@ -197,6 +206,32 @@ const setAdultsOnly: ConsoleAction<SetAdultsOnlyInput, SetAdultsOnlyOutput> = {
   },
 };
 
+const setBrowserTelemetry: ConsoleAction<SetBrowserTelemetryInput, SetBrowserTelemetryOutput> = {
+  name: "set_browser_telemetry",
+  title: "Toggle browser error capture",
+  description:
+    "Turn the page beacon's browser error capture on or off: on, the app reports page crashes and failed page loads as browser-source error issues; off stops the capture. Available on every plan. Returns {browser_telemetry}.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      slug: { type: "string" },
+      on: { type: "boolean" },
+    },
+    required: ["slug", "on"],
+  },
+  readOnly: false,
+  consequential: false,
+  untrusted: false,
+  run(input, _ctx, signal) {
+    return request<SetBrowserTelemetryOutput>(
+      "POST",
+      `/api/console/apps/${encodeURIComponent(input.slug)}/browser-telemetry`,
+      { on: input.on },
+      signal,
+    );
+  },
+};
+
 const renameApp: ConsoleAction<RenameAppInput, RenameAppOutput> = {
   name: "rename_app",
   title: "Rename app",
@@ -265,8 +300,9 @@ export const actions: ConsoleAction<unknown, unknown>[] = [
   setAlwaysOn as ConsoleAction<unknown, unknown>,
   setAccess as ConsoleAction<unknown, unknown>,
   setAdultsOnly as ConsoleAction<unknown, unknown>,
+  setBrowserTelemetry as ConsoleAction<unknown, unknown>,
   renameApp as ConsoleAction<unknown, unknown>,
   deleteApp as ConsoleAction<unknown, unknown>,
 ];
 
-export const settingsActions = { setVisibility, setAlwaysOn, setAccess, setAdultsOnly, renameApp, deleteApp };
+export const settingsActions = { setVisibility, setAlwaysOn, setAccess, setAdultsOnly, setBrowserTelemetry, renameApp, deleteApp };
