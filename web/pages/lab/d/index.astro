@@ -2,6 +2,7 @@
 import { DeployTimeline } from "./_islands/deploy";
 import { CopyMcp, Ideas } from "./_islands/ideas";
 import "./lab-d.css";
+import markDither from "./mark-dither.png";
 
 const included = [
   ["Saved data", "Sign-ups, orders and replies go into the app's own database."],
@@ -216,7 +217,7 @@ const plans = [
       </section>
 
       <section class="closing" aria-labelledby="closing-title">
-        <img class="closing-mark" src="/logo.svg" alt="" aria-hidden="true" width="308" height="343" />
+        <img class="closing-mark" src={markDither.src} alt="" aria-hidden="true" width="100" height="111" />
         <div class="wrap">
           <h2 id="closing-title" class="closing-title">
             <span>Describe it tonight.</span>

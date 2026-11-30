@@ -1312,7 +1312,7 @@ input:focus-visible {
 .closing {
   position: relative;
   overflow: hidden;
-  padding-block: 232px 72px;
+  padding-block: 272px 72px;
   background: var(--ink);
   color: var(--paper);
 }
@@ -1334,9 +1334,12 @@ input:focus-visible {
   position: absolute;
   top: 28px;
   right: -48px;
-  width: 176px;
+  width: 200px;
   height: auto;
   opacity: 0.5;
+  /* 100×111 ordered-dither raster (Bayer 8×8, logo palette), shown at
+     whole multiples (2× phones, 4× desktop) so every pixel stays square. */
+  image-rendering: pixelated;
   pointer-events: none;
   user-select: none;
 }
