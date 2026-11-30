@@ -1336,7 +1336,7 @@ input:focus-visible {
 .closing {
   position: relative;
   overflow: hidden;
-  padding-block: 96px 72px;
+  padding-block: 232px 72px;
   background: var(--ink);
   color: var(--paper);
 }
@@ -1351,27 +1351,24 @@ input:focus-visible {
   position: relative;
 }
 
-/* The Outer ring, oversized and cropped by the band, centered on the
-   headline so it never sits behind the trust row. */
-.closing-ring {
+/* The Outer mark, oversized and cropped by the band. Phones: it peeks in
+   from the top-right corner above the headline. Desktop: beside the
+   headline, ending above the trust row. */
+.closing-mark {
   position: absolute;
-  top: 0;
-  right: -320px;
-  width: 520px;
-  height: 520px;
-  translate: 0 -30%;
-  fill: none;
-  stroke: var(--indigo);
-  stroke-width: 46;
-  opacity: 0.55;
+  top: 28px;
+  right: -48px;
+  width: 176px;
+  height: auto;
+  pointer-events: none;
+  user-select: none;
 }
 
 @media (width >= 1024px) {
-  .closing-ring {
-    top: 38%;
-    right: -120px;
-    width: 540px;
-    height: 540px;
+  .closing-mark {
+    top: 32%;
+    right: -70px;
+    width: 400px;
     translate: 0 -50%;
   }
 }
