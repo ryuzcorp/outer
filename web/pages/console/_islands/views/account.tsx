@@ -568,11 +568,23 @@ function QuotaBar({
 export function UsageView({
   panel,
   onRetry,
+  startOpen,
+  onUpgradeClose,
 }: {
   panel: Panel<AccountSummary>;
   onRetry: () => void;
+  /** Open the Pro modal on mount: the sidebar Upgrade button links here. */
+  startOpen?: boolean;
+  /** The modal closed: the shell clears the `?upgrade=1` route flag. */
+  onUpgradeClose?: () => void;
 }) {
-  const upgradeOpen = atom(false);
+  const upgradeOpen = atom(startOpen ?? false);
+  function closeUpgrade(): void {
+    upgradeOpen.set(false);
+    if (onUpgradeClose) {
+      onUpgradeClose();
+    }
+  }
   const checkoutBusy = atom(false);
   const checkoutError = atom<string | null>(null);
   if (panel.kind === "loading") {
@@ -595,7 +607,7 @@ export function UsageView({
     const tab = globalThis.open("about:blank", "_blank");
     try {
       const session = await createCheckout.run(undefined);
-      upgradeOpen.set(false);
+      closeUpgrade();
       if (tab && !tab.closed) {
         tab.opener = null;
         tab.location.href = session.checkout_url;
@@ -765,7 +777,7 @@ export function UsageView({
         </div>
       </section>
       {upgradeOpen() && (
-        <ShellModal label="Outer Pro" onClose={() => upgradeOpen.set(false)}>
+        <ShellModal label="Outer Pro" onClose={closeUpgrade}>
           <ul class="m-0 min-w-0 list-disc space-y-1 pl-5 text-sm">
             <li>20 app slots, 1,000 code changes and 300 build minutes a day</li>
             <li>Public visibility, 10 collaborators and custom domains</li>
@@ -799,7 +811,7 @@ export function UsageView({
                   type="button"
                   class="btn"
                   disabled={checkoutBusy()}
-                  onclick={() => upgradeOpen.set(false)}
+                  onclick={closeUpgrade}
                 >
                   Not now
                 </button>
@@ -823,7 +835,7 @@ export function UsageView({
                 <button
                   type="button"
                   class="btn btn-neutral"
-                  onclick={() => upgradeOpen.set(false)}
+                  onclick={closeUpgrade}
                 >
                   Got it
                 </button>
