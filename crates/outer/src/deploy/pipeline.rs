@@ -1901,6 +1901,13 @@ impl Deployer {
         let obj = parsed
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("deploy config {} is not an object", path.display()))?;
+        // An asset-only project (no `main`) has no Worker to read `env.*`,
+        // and cello refuses any bindings on it, `vars` included. The
+        // always-minted auth secret alone would fail every static deploy.
+        if obj.get("main").is_none_or(serde_json::Value::is_null) {
+            tracing::info!(app = %app.slug, "asset-only deploy: no Worker reads env, skipping var injection");
+            return Ok(None);
+        }
         let vars = obj
             .entry("vars".to_string())
             .or_insert_with(|| serde_json::Value::Object(Default::default()));
@@ -5601,6 +5608,27 @@ exit 0
             .expect("platform vars alone still patch the config");
         assert_eq!(guard.injected, 2);
         drop(guard);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inject_skips_asset_only_configs() {
+        let (data, _, pool, app, config, _) = inject_harness(&[("MY_KEY", "s3cr3t")]).await;
+        let mut settings = test_settings(data.path().to_path_buf());
+        settings.notify_platform_url = Some("https://outer.now/v1/notify".to_string());
+        let deployer = Deployer::new(settings, 1);
+        let (root, _, _) = deployer.deploy_root(&app).unwrap();
+        // Absent and null `main` both mean asset-only: cello refuses any
+        // vars there, so the config must reach it byte-identical.
+        for raw in [
+            r#"{"name":"t","compatibility_date":"2026-01-01","assets":{"directory":"client"}}"#,
+            r#"{"name":"t","main":null,"assets":{"directory":"client"}}"#,
+        ] {
+            std::fs::write(&config, raw).unwrap();
+            let guard = deployer.inject_secrets(&pool, &app, &root).await.unwrap();
+            assert!(guard.is_none(), "asset-only config injected vars: {raw}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), raw);
+        }
     }
 
     #[cfg(unix)]
