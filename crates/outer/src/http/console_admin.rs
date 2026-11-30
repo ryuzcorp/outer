@@ -325,12 +325,13 @@ async fn api_ban(
     };
     let started = crate::auth::now_ms();
     let target = crate::auth::normalize_email(&body.email);
+    let reason = super::console::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
         return tool_response(&ToolError::forbidden(
             "administrator accounts cannot be banned".to_string(),
         ));
     }
-    let outcome = admin::ban_account(&mcp.pool, &target, &body.reason).await;
+    let outcome = admin::ban_account(&mcp.pool, &target, &reason).await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -359,10 +360,9 @@ async fn api_ban(
         &account.id,
         "admin_ban_account",
         &format!(
-            "admin_ban_account {} ({}): {}",
+            "admin_ban_account {} ({}): {reason}",
             outcome.email,
             outcome.app_slugs.len(),
-            body.reason.trim(),
         ),
         "ok",
         None,

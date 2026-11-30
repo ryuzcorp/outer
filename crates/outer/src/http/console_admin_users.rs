@@ -435,6 +435,43 @@ async fn check_list_rate_limit(
     }
 }
 
+/// Cap on account writes per admin per minute: bans, unbans and deletes
+/// share one ledger. Destructive calls stay cheap for the operator but
+/// expensive to abuse with a stolen session.
+const WRITE_LIMIT: u32 = 30;
+const WRITE_WINDOW_MS: i64 = 60_000;
+
+async fn check_write_rate_limit(
+    pool: &sqlx::SqlitePool,
+    admin_email: &str,
+) -> Result<(), Box<Response>> {
+    let now = crate::auth::now_ms();
+    match crate::auth::limits::check_and_record(
+        pool,
+        &format!("admin-users-write:{admin_email}"),
+        "console_admin_users_write",
+        WRITE_LIMIT,
+        WRITE_WINDOW_MS,
+        now,
+    )
+    .await
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(retry_after_s)) => Err(nostore_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            &format!("slow down and try again in {retry_after_s}s"),
+        )
+        .into()),
+        Err(_) => Err(nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not check the rate limit right now",
+        )
+        .into()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct UnbanBody {
     email: String,
@@ -457,13 +494,17 @@ async fn api_unban(
         Err(res) => return *res,
     };
     let started = crate::auth::now_ms();
+    if let Err(res) = check_write_rate_limit(&mcp.pool, &account.email).await {
+        return *res;
+    }
     let target = crate::auth::normalize_email(&body.email);
+    let reason = super::console::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
         return tool_response(&ToolError::forbidden(
             "administrator accounts cannot be unbanned".to_string(),
         ));
     }
-    let outcome = admin::unban_account(&mcp.pool, &target, &body.reason).await;
+    let outcome = admin::unban_account(&mcp.pool, &target, &reason).await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -491,11 +532,7 @@ async fn api_unban(
         &mcp.pool,
         &account.id,
         "admin_unban_account",
-        &format!(
-            "admin_unban_account {}: {}",
-            outcome.email,
-            body.reason.trim()
-        ),
+        &format!("admin_unban_account {}: {reason}", outcome.email,),
         "ok",
         None,
         started,
@@ -528,13 +565,6 @@ struct DeleteBody {
     billing_ack: Option<bool>,
 }
 
-/// A live subscription survives account deletion: the Stripe object keeps
-/// billing until someone cancels it in the dashboard. Deleting through here
-/// requires the admin to confirm that cancellation first.
-fn needs_billing_ack(plan_status: Option<&str>, stripe_subscription: Option<&str>) -> bool {
-    stripe_subscription.is_some() && matches!(plan_status, Some("active") | Some("past_due"))
-}
-
 /// `POST /api/console/admin/users/delete {email, confirm, reason,
 /// billing_ack?}`: delete the account through the SAME
 /// [`crate::accounts::delete_account`] domain path self-deletion uses —
@@ -554,8 +584,11 @@ async fn api_delete(
         Err(res) => return *res,
     };
     let started = crate::auth::now_ms();
+    if let Err(res) = check_write_rate_limit(&mcp.pool, &account.email).await {
+        return *res;
+    }
     let target = crate::auth::normalize_email(&body.email);
-    let reason: String = body.reason.trim().chars().take(500).collect();
+    let reason = super::console::admin_reason(&body.reason);
     if reason.is_empty() {
         return tool_response(&ToolError::invalid_argument(
             "a delete reason is required".to_string(),
@@ -584,7 +617,7 @@ async fn api_delete(
             "administrator accounts cannot be deleted".to_string(),
         ));
     }
-    if needs_billing_ack(plan_status.as_deref(), stripe_subscription.as_deref())
+    if crate::billing::has_live_subscription(&plan, stripe_subscription.as_deref())
         && !body.billing_ack.unwrap_or(false)
     {
         let mut err = ToolError::invalid_argument(format!(
@@ -1238,6 +1271,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_writes_are_rate_limited() {
+        let (app, _, admin, _) = harness().await;
+        // Unknown targets still consume the ledger: the limit answers
+        // before any lookup.
+        for _ in 0..WRITE_LIMIT {
+            let (status, _) = send(
+                &app,
+                post_json(
+                    "/api/console/admin/users/unban",
+                    &admin,
+                    serde_json::json!({"email": "ghost@example.com", "reason": "x"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/users/delete",
+                &admin,
+                serde_json::json!({"email": "ghost@example.com", "confirm": "ghost@example.com", "reason": "x"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body["error"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn admin_reason_truncates_to_500_chars_in_domain_and_audit() {
+        let (app, pool, admin, _) = harness().await;
+        let long = "x".repeat(600);
+        let (status, _) = send(
+            &app,
+            post_json(
+                "/api/console/admin/users/unban",
+                &admin,
+                serde_json::json!({"email": "banned@example.com", "reason": long}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (summary,): (String,) = sqlx::query_as(
+            "SELECT summary FROM account_action WHERE user_id = 'acct-owner@example.com' AND tool = 'admin_unban_account'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            summary,
+            format!(
+                "admin_unban_account banned@example.com: {}",
+                "x".repeat(500)
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn delete_runs_the_self_delete_path() {
         let (app, pool, admin, _) = harness().await;
         let gen_before: i64 =
@@ -1370,7 +1462,22 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 1);
-        // With the acknowledgment the delete goes through the shared path.
+        // Canceled at period end is still Pro with a live subscription, so
+        // the acknowledgment is still required.
+        sqlx::query("UPDATE user SET planStatus = 'canceled' WHERE email = 'pro@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, _) = send(
+            &app,
+            post_json(
+                "/api/console/admin/users/delete",
+                &admin,
+                serde_json::json!({"email": "pro@example.com", "confirm": "pro@example.com", "reason": "abuse"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, body) = send(
             &app,
             post_json(

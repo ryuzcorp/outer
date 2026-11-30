@@ -36,8 +36,14 @@ type SortKey = "created:desc" | "created:asc" | "active:desc" | "active:asc";
 interface PendingAction {
   kind: "ban" | "unban" | "delete";
   email: string;
-  has_subscription: boolean;
-  plan_status: string | null;
+  needsAck: boolean;
+}
+
+/** Mirrors the server's `billing::has_live_subscription`: Pro plus a live
+ * Stripe subscription — including canceled-at-period-end — still bills, so
+ * deleting needs the billing-cancelled acknowledgment. */
+function needsBillingAck(row: Pick<AdminUserRow, "plan" | "has_subscription">): boolean {
+  return row.plan === "pro" && row.has_subscription;
 }
 
 function sortParams(sort: SortKey): { sort: string; order: string } {
@@ -109,7 +115,7 @@ export function AdminUsersCard() {
         modalError.set("Type the account email exactly to confirm.");
         return;
       }
-      if (action.has_subscription && !billingAck()) {
+      if (action.needsAck && !billingAck()) {
         modalError.set("Tick the billing confirmation first.");
         return;
       }
@@ -134,7 +140,7 @@ export function AdminUsersCard() {
           email: action.email,
           confirm: confirm().trim(),
           reason: text,
-          billing_ack: action.has_subscription ? billingAck() : undefined,
+          billing_ack: action.needsAck ? billingAck() : undefined,
         });
         notice.set(`Deleted ${action.email} and its apps.`);
       }
@@ -348,7 +354,7 @@ export function AdminUsersCard() {
                           <button
                             class="btn btn-xs"
                             onclick={() =>
-                              openAction({ kind: "unban", email: row.email, has_subscription: row.has_subscription, plan_status: row.plan_status })
+                              openAction({ kind: "unban", email: row.email, needsAck: needsBillingAck(row) })
                             }
                           >
                             Unban
@@ -357,7 +363,7 @@ export function AdminUsersCard() {
                           <button
                             class="btn btn-xs btn-warning"
                             onclick={() =>
-                              openAction({ kind: "ban", email: row.email, has_subscription: row.has_subscription, plan_status: row.plan_status })
+                              openAction({ kind: "ban", email: row.email, needsAck: needsBillingAck(row) })
                             }
                           >
                             Ban
@@ -366,7 +372,7 @@ export function AdminUsersCard() {
                         <button
                           class="btn btn-xs btn-error btn-soft"
                           onclick={() =>
-                            openAction({ kind: "delete", email: row.email, has_subscription: row.has_subscription, plan_status: row.plan_status })
+                            openAction({ kind: "delete", email: row.email, needsAck: needsBillingAck(row) })
                           }
                         >
                           Delete
@@ -407,13 +413,13 @@ export function AdminUsersCard() {
                   ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
                   : "Removes the account, its apps, sessions and usage through the same path as self-deletion. This cannot be undone. Audited with your reason."}
             </p>
-            {action.kind === "delete" && action.has_subscription ? (
+            {action.kind === "delete" && action.needsAck ? (
               <div class="alert alert-warning alert-soft mt-3 min-w-0" role="alert">
                 <span class="min-w-0 break-words text-sm">
-                  This account holds a live Stripe subscription
-                  {action.plan_status !== null ? ` (${action.plan_status})` : ""}: deleting
-                  the Outer account does not cancel billing. Cancel the
-                  subscription in Stripe first, then tick the box below.
+                  This Pro account holds a live Stripe subscription (active,
+                  past-due, or canceled at period end): deleting the Outer
+                  account does not cancel billing. Cancel the subscription in
+                  Stripe first, then tick the box below.
                 </span>
               </div>
             ) : null}
@@ -444,7 +450,7 @@ export function AdminUsersCard() {
                 />
               </label>
             ) : null}
-            {action.kind === "delete" && action.has_subscription ? (
+            {action.kind === "delete" && action.needsAck ? (
               <label class="label mt-2 min-w-0 cursor-pointer justify-start gap-2">
                 <input
                   type="checkbox"

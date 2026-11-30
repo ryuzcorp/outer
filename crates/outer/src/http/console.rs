@@ -487,6 +487,13 @@ pub(crate) async fn admin_guard_fresh(
     }
     Ok(account)
 }
+
+/// The admin write reason, truncated once per handler: callers pass this
+/// value to both the domain function and the audit summary, so a long
+/// reason cannot land in full in one row and truncated in the other.
+pub(crate) fn admin_reason(raw: &str) -> String {
+    raw.trim().chars().take(500).collect()
+}
 /// Audit one console mutation, fail-closed on the admin-override path: when
 /// `admin` is true the audit insert must land — a failure logs loudly and
 /// the caller answers 500 instead of reporting success. Owner and
