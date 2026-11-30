@@ -103,6 +103,7 @@ import {
   type Registry,
   type ResourceId,
 } from "./state.ts";
+import { swr } from "./swr.ts";
 import {
   ACCOUNT_TABS,
   CopyButton,
@@ -367,19 +368,119 @@ export function Console() {
     }
   }
 
+  // Request URLs for one app's shell panels: the SWR cache keys.
+  function appUrls(slug: string, range: number): Record<ResourceId | "detail", string> {
+    const base = `/api/console/apps/${encodeURIComponent(slug)}`;
+    return {
+      detail: base,
+      metrics: `${base}/metrics?hours=${range}`,
+      actions: `${base}/actions?limit=20`,
+      errors: `${base}/errors`,
+      logs: `${base}/logs?limit=100`,
+      secrets: `${base}/secrets`,
+      collaborators: `${base}/collaborators`,
+      domains: `${base}/domains`,
+    };
+  }
+
+  // Render the target view's cached panels at once (no skeletons), or
+  // skeletons on a miss. Returns the resources that hit, so the caller
+  // revalidates those quietly instead of flashing loading. Forced
+  // (post-write) loads always take the skeleton path.
+  function primeViewPanels(slug: string, view: ViewId, range: number, force: boolean): Set<ResourceId> {
+    const hits = new Set<ResourceId>();
+    const urls = appUrls(slug, range);
+    for (const id of loadersFor(view)) {
+      switch (id) {
+        case "metrics": {
+          const hit = force ? null : swr.get<MetricsSummary>(urls.metrics);
+          if (hit !== null) {
+            hits.add(id);
+            metrics.set({ kind: "ready", value: { hours: range, summary: hit } });
+          } else {
+            metrics.set({ kind: "loading" });
+          }
+          break;
+        }
+        case "actions": {
+          const hit = force ? null : swr.get<ActionsPage>(urls.actions);
+          if (hit !== null) {
+            hits.add(id);
+            actions.set({ kind: "ready", state: { actions: hit.actions, next: hit.next, loadingMore: false, moreError: null } });
+          } else {
+            actions.set({ kind: "loading" });
+          }
+          break;
+        }
+        case "errors": {
+          const hit = force ? null : swr.get<ErrorsSummary>(urls.errors);
+          if (hit !== null) {
+            hits.add(id);
+            errors.set({ kind: "ready", value: hit });
+          } else {
+            errors.set({ kind: "loading" });
+          }
+          break;
+        }
+        case "logs": {
+          const hit = force ? null : swr.get<LogLine[]>(urls.logs);
+          if (hit !== null) {
+            hits.add(id);
+            logs.set({ kind: "ready", value: hit });
+          } else {
+            logs.set({ kind: "loading" });
+          }
+          break;
+        }
+        case "secrets": {
+          const hit = force ? null : swr.get<SecretsSummary>(urls.secrets);
+          if (hit !== null) {
+            hits.add(id);
+            secrets.set({ kind: "ready", value: hit });
+          } else {
+            secrets.set({ kind: "loading" });
+          }
+          break;
+        }
+        case "collaborators": {
+          const hit = force ? null : swr.get<CollaboratorsSummary>(urls.collaborators);
+          if (hit !== null) {
+            hits.add(id);
+            collaborators.set({ kind: "ready", value: hit });
+          } else {
+            collaborators.set({ kind: "loading" });
+          }
+          break;
+        }
+        case "domains": {
+          const hit = force ? null : swr.get<DomainsSummary>(urls.domains);
+          if (hit !== null) {
+            hits.add(id);
+            domains.set({ kind: "ready", value: hit });
+          } else {
+            domains.set({ kind: "loading" });
+          }
+          break;
+        }
+      }
+    }
+    return hits;
+  }
+
   async function loadViewData(
     slug: string,
     view: ViewId,
     range: number,
     myEpoch: number,
     quiet: boolean,
+    force = false,
   ): Promise<void> {
     // One key per invocation: a response lands only when slug, view, range
     // and epoch all still match, so a poll started before a range change or
     // a late page from another app can never repaint the panel.
     const key: DataKey = { slug, view, range, epoch: myEpoch };
-    const begin = (id: ResourceId): void => {
-      fetchReg.set(startFetch(fetchReg(), id, key, quiet).registry);
+    const begin = (id: ResourceId, background: boolean): void => {
+      fetchReg.set(startFetch(fetchReg(), id, key, background).registry);
     };
     // Write-through only when this invocation is still the resource's
     // current key. Success always repaints; failure repaints only a loud
@@ -403,20 +504,20 @@ export function Console() {
         settleFetch(reg, id, key, ok, message ?? "fetch failed", Date.now()),
       );
     };
+    const urls = appUrls(slug, range);
+    // Loud loads render the cached panels at once (no skeleton) and
+    // revalidate underneath; quiet polls never touch the panels.
+    const hits = quiet ? new Set<ResourceId>() : primeViewPanels(slug, view, range, force);
     const jobs: Array<Promise<void>> = [];
     if (loadersFor(view).includes("metrics")) {
-      begin("metrics");
-      if (!quiet) {
-        metrics.set({ kind: "loading" });
-      }
+      begin("metrics", quiet || hits.has("metrics"));
       jobs.push(
-        api<MetricsSummary>(
-          `/api/console/apps/${encodeURIComponent(slug)}/metrics?hours=${range}`,
-        )
+        api<MetricsSummary>(urls.metrics)
           .then((summary) => {
-            land("metrics", true, () =>
-              metrics.set({ kind: "ready", value: { hours: range, summary } }),
-            );
+            land("metrics", true, () => {
+              swr.set(urls.metrics, summary);
+              metrics.set({ kind: "ready", value: { hours: range, summary } });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -429,14 +530,14 @@ export function Console() {
       );
     }
     if (loadersFor(view).includes("actions")) {
-      begin("actions");
-      if (!quiet) {
-        actions.set({ kind: "loading" });
-      }
+      begin("actions", quiet || hits.has("actions"));
       jobs.push(
         loadActionsPage(slug, null)
           .then((page) => {
-            land("actions", true, () =>
+            land("actions", true, () => {
+              // First pages only: appended pages stay out of the cache so
+              // a revisit revalidates the same first page it primed.
+              swr.set(urls.actions, page);
               actions.set({
                 kind: "ready",
                 state: {
@@ -445,8 +546,8 @@ export function Console() {
                   loadingMore: false,
                   moreError: null,
                 },
-              }),
-            );
+              });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -463,18 +564,14 @@ export function Console() {
     const showErrors = loadersFor(view).includes("errors");
     const pollErrors = quiet && (view === "errors" || view === "overview");
     if (showErrors || pollErrors) {
-      begin("errors");
-      if (!quiet && showErrors) {
-        errors.set({ kind: "loading" });
-      }
+      begin("errors", quiet || hits.has("errors"));
       jobs.push(
-        api<ErrorsSummary>(
-          `/api/console/apps/${encodeURIComponent(slug)}/errors`,
-        )
+        api<ErrorsSummary>(urls.errors)
           .then((summary) => {
-            land("errors", true, () =>
-              errors.set({ kind: "ready", value: summary }),
-            );
+            land("errors", true, () => {
+              swr.set(urls.errors, summary);
+              errors.set({ kind: "ready", value: summary });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -487,18 +584,14 @@ export function Console() {
       );
     }
     if (loadersFor(view).includes("logs")) {
-      begin("logs");
-      if (!quiet) {
-        logs.set({ kind: "loading" });
-      }
+      begin("logs", quiet || hits.has("logs"));
       jobs.push(
-        api<{ lines: LogLine[] }>(
-          `/api/console/apps/${encodeURIComponent(slug)}/logs?limit=100`,
-        )
+        api<{ lines: LogLine[] }>(urls.logs)
           .then((data) => {
-            land("logs", true, () =>
-              logs.set({ kind: "ready", value: data.lines }),
-            );
+            land("logs", true, () => {
+              swr.set(urls.logs, data.lines);
+              logs.set({ kind: "ready", value: data.lines });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -511,17 +604,15 @@ export function Console() {
       );
     }
     if (loadersFor(view).includes("secrets")) {
-      begin("secrets");
-      if (!quiet) {
-        secrets.set({ kind: "loading" });
-      }
+      begin("secrets", quiet || hits.has("secrets"));
       jobs.push(
         secretsActions.listSecrets
           .run({ slug })
           .then((summary) => {
-            land("secrets", true, () =>
-              secrets.set({ kind: "ready", value: summary }),
-            );
+            land("secrets", true, () => {
+              swr.set(urls.secrets, summary);
+              secrets.set({ kind: "ready", value: summary });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -534,18 +625,14 @@ export function Console() {
       );
     }
     if (loadersFor(view).includes("collaborators")) {
-      begin("collaborators");
-      if (!quiet) {
-        collaborators.set({ kind: "loading" });
-      }
+      begin("collaborators", quiet || hits.has("collaborators"));
       jobs.push(
-        api<CollaboratorsSummary>(
-          `/api/console/apps/${encodeURIComponent(slug)}/collaborators`,
-        )
+        api<CollaboratorsSummary>(urls.collaborators)
           .then((summary) => {
-            land("collaborators", true, () =>
-              collaborators.set({ kind: "ready", value: summary }),
-            );
+            land("collaborators", true, () => {
+              swr.set(urls.collaborators, summary);
+              collaborators.set({ kind: "ready", value: summary });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -558,17 +645,15 @@ export function Console() {
       );
     }
     if (loadersFor(view).includes("domains")) {
-      begin("domains");
-      if (!quiet) {
-        domains.set({ kind: "loading" });
-      }
+      begin("domains", quiet || hits.has("domains"));
       jobs.push(
         domainActions.listDomains
           .run({ app: slug })
           .then((summary) => {
-            land("domains", true, () =>
-              domains.set({ kind: "ready", value: summary }),
-            );
+            land("domains", true, () => {
+              swr.set(urls.domains, summary);
+              domains.set({ kind: "ready", value: summary });
+            });
           })
           .catch((err: unknown) => {
             land(
@@ -587,46 +672,66 @@ export function Console() {
     return view === "account" || view === "admin" || view === "admin-users" || view === "admin-apps";
   }
 
-  async function loadAccountView(r: Route, myEpoch: number): Promise<void> {
+  async function loadAccountView(r: Route, myEpoch: number, force = false): Promise<void> {
     const fresh = () => epoch === myEpoch;
+    // Loud loads render the cached panels at once (no skeletons) and
+    // revalidate underneath. Forced (post-write) loads take the skeleton
+    // path; successes always refresh the cache.
+    const prime = <T,>(url: string, set: (panel: Panel<T>) => void): void => {
+      const hit = force ? null : swr.get<T>(url);
+      set(hit !== null ? { kind: "ready", value: hit } : { kind: "loading" });
+    };
     if (r.view === "admin") {
-      adminInvites.set({ kind: "loading" });
-      waitlist.set({ kind: "loading" });
-      moderationQueue.set({ kind: "loading" });
-      adminStats.set({ kind: "loading" });
-      telemetry.set({ kind: "loading" });
+      const invitesUrl = "/api/console/admin/invites?limit=50";
+      const waitlistUrl = "/api/console/admin/waitlist?limit=100";
+      const queueUrl = "/api/console/admin/moderation/queue";
+      const statsUrl = "/api/console/admin/stats";
+      const telemetryUrl = "/api/console/admin/telemetry";
+      prime<AdminInvitesPage>(invitesUrl, (p) => adminInvites.set(p));
+      prime<WaitlistSummary>(waitlistUrl, (p) => waitlist.set(p));
+      prime<ModerationQueue>(queueUrl, (p) => moderationQueue.set(p));
+      prime<AdminStats>(statsUrl, (p) => adminStats.set(p));
+      prime<TelemetrySummary>(telemetryUrl, (p) => telemetry.set(p));
       // Each panel stands alone: a failing moderation endpoint must not
       // wipe the invite-code or waitlist panels (or vice versa).
       const [page, list, queue, stats, calls] = await Promise.allSettled([
-        api<AdminInvitesPage>("/api/console/admin/invites?limit=50"),
-        api<WaitlistSummary>("/api/console/admin/waitlist?limit=100"),
-        api<ModerationQueue>("/api/console/admin/moderation/queue"),
-        api<AdminStats>("/api/console/admin/stats"),
+        api<AdminInvitesPage>(invitesUrl),
+        api<WaitlistSummary>(waitlistUrl),
+        api<ModerationQueue>(queueUrl),
+        api<AdminStats>(statsUrl),
         fetchTelemetry(),
       ]);
       if (fresh()) {
-        const settle = <T,>(res: PromiseSettledResult<T>): Panel<T> =>
-          res.status === "fulfilled"
-            ? { kind: "ready", value: res.value }
-            : { kind: "error", message: String(res.reason) };
-        adminInvites.set(settle(page));
-        waitlist.set(settle(list));
-        moderationQueue.set(settle(queue));
-        adminStats.set(settle(stats));
-        telemetry.set(settle(calls));
+        const settle = <T,>(res: PromiseSettledResult<T>, url: string, set: (panel: Panel<T>) => void): void => {
+          if (res.status === "fulfilled") {
+            swr.set(url, res.value);
+            set({ kind: "ready", value: res.value });
+          } else {
+            set({ kind: "error", message: String(res.reason) });
+          }
+        };
+        settle(page, invitesUrl, (p) => adminInvites.set(p));
+        settle(list, waitlistUrl, (p) => waitlist.set(p));
+        settle(queue, queueUrl, (p) => moderationQueue.set(p));
+        settle(stats, statsUrl, (p) => adminStats.set(p));
+        settle(calls, telemetryUrl, (p) => telemetry.set(p));
         setTitle(route(), null);
       }
       return;
     }
     if (r.acctab === "connections") {
-      connections.set({ kind: "loading" });
-      apiKeys.set({ kind: "loading" });
+      const connsUrl = "/api/console/connections";
+      const keysUrl = "/api/console/api-keys";
+      prime<ConnectionsSummary>(connsUrl, (p) => connections.set(p));
+      prime<ApiKeysSummary>(keysUrl, (p) => apiKeys.set(p));
       try {
         const [conns, keys] = await Promise.all([
-          api<ConnectionsSummary>("/api/console/connections"),
-          api<ApiKeysSummary>("/api/console/api-keys"),
+          api<ConnectionsSummary>(connsUrl),
+          api<ApiKeysSummary>(keysUrl),
         ]);
         if (fresh()) {
+          swr.set(connsUrl, conns);
+          swr.set(keysUrl, keys);
           connections.set({ kind: "ready", value: conns });
           apiKeys.set({ kind: "ready", value: keys });
           setTitle(route(), null);
@@ -641,10 +746,12 @@ export function Console() {
       return;
     }
     // The Account and Usage tabs share the summary endpoint.
-    accountSummary.set({ kind: "loading" });
+    const accountUrl = "/api/console/account";
+    prime<AccountSummary>(accountUrl, (p) => accountSummary.set(p));
     try {
-      const summary = await api<AccountSummary>("/api/console/account");
+      const summary = await api<AccountSummary>(accountUrl);
       if (fresh()) {
+        swr.set(accountUrl, summary);
         accountSummary.set({ kind: "ready", value: summary });
         setTitle(route(), null);
       }
@@ -660,7 +767,7 @@ export function Console() {
       count,
       note: note || undefined,
     });
-    await loadAccountView(route(), epoch);
+    await loadAccountView(route(), epoch, true);
   }
 
   async function revokeCode(code: string): Promise<void> {
@@ -668,7 +775,7 @@ export function Console() {
       `/api/console/admin/invites/${encodeURIComponent(code)}/revoke`,
       {},
     );
-    await loadAccountView(route(), epoch);
+    await loadAccountView(route(), epoch, true);
   }
 
   async function loadMoreAdminCodes(): Promise<void> {
@@ -694,11 +801,11 @@ export function Console() {
     }
   }
 
-  async function enter(r: Route, myEpoch: number): Promise<void> {
+  async function enter(r: Route, myEpoch: number, force = false): Promise<void> {
     scrollRailActive();
     if (isAccountView(r.view)) {
       setTitle(r, null);
-      await loadAccountView(r, myEpoch);
+      await loadAccountView(r, myEpoch, force);
       if (!r.app) {
         return;
       }
@@ -707,14 +814,16 @@ export function Console() {
       return;
     }
     const fresh = () => epoch === myEpoch;
-    detail.set({ kind: "loading" });
-    metrics.set({ kind: "loading" });
-    actions.set({ kind: "loading" });
-    errors.set({ kind: "loading" });
-    logs.set({ kind: "loading" });
-    secrets.set({ kind: "loading" });
-    collaborators.set({ kind: "loading" });
-    domains.set({ kind: "loading" });
+    const urls = appUrls(r.app, r.range);
+    // A visited app renders its cached detail and panels at once (no
+    // skeletons) while the fresh responses revalidate underneath.
+    const detailHit = force ? null : swr.get<AppDetail>(urls.detail);
+    if (detailHit !== null) {
+      detail.set({ kind: "ready", value: detailHit });
+    } else {
+      detail.set({ kind: "loading" });
+    }
+    primeViewPanels(r.app, r.view, r.range, force);
     try {
       const app = await api<AppDetail>(
         `/api/console/apps/${encodeURIComponent(r.app)}`,
@@ -722,9 +831,10 @@ export function Console() {
       if (!fresh()) {
         return;
       }
+      swr.set(urls.detail, app);
       detail.set({ kind: "ready", value: app });
       setTitle(r, app);
-      await loadViewData(r.app, r.view, r.range, myEpoch, false);
+      await loadViewData(r.app, r.view, r.range, myEpoch, false, force);
     } catch (err: unknown) {
       if (fresh()) {
         const message = String(err);
@@ -1115,7 +1225,7 @@ export function Console() {
       onRevoke={(code) => revokeCode(code)}
       onMoreCodes={() => void loadMoreAdminCodes()}
       onRetry={reloadAccount}
-      onMutated={reloadAccount}
+      onMutated={reloadFresh}
       onOpenCode={(slug, sha) => navigate({ app: slug, view: "code", sha })}
     />
   );
@@ -1179,13 +1289,26 @@ export function Console() {
     }
   }
 
+  // Reload the visible view's data from the server, skipping the SWR
+  // cache: post-write refreshes (secrets, deploys) show skeletons, then
+  // fresh responses that also refresh the cache.
+  function reloadFresh(): void {
+    const current = route();
+    if (current.app && !isAccountView(current.view)) {
+      void loadViewData(current.app, current.view, current.range, epoch, false, true);
+    } else if (isAccountView(current.view)) {
+      epoch += 1;
+      void loadAccountView(current, epoch, true);
+    }
+  }
+
   // rollback change what the detail carries, rename changes the slug, and
   // delete changes the rail.
   function refreshDetail(): void {
     const r = route();
     if (r.app && !isAccountView(r.view)) {
       epoch += 1;
-      void enter(r, epoch);
+      void enter(r, epoch, true);
     }
   }
 
@@ -1201,6 +1324,10 @@ export function Console() {
 
   // After a rename: refresh the rail, then move to the new slug.
   function afterRename(newSlug: string): void {
+    const gone = route().app;
+    if (gone) {
+      swr.invalidatePrefix(`/api/console/apps/${encodeURIComponent(gone)}`);
+    }
     void reloadApps().then(() => {
       navigate({ app: newSlug, view: "settings" });
     });
@@ -1210,6 +1337,9 @@ export function Console() {
   // the app, which renders the no-apps state).
   function afterDelete(): void {
     const gone = route().app;
+    if (gone) {
+      swr.invalidatePrefix(`/api/console/apps/${encodeURIComponent(gone)}`);
+    }
     void reloadApps().then((list) => {
       const next = list.find((a) => a.slug !== gone) ?? null;
       navigate({ app: next?.slug ?? null, view: "overview" });
@@ -1434,6 +1564,8 @@ export function Console() {
                   <button
                     type="button"
                     onclick={() => {
+                      // Never share cached reads with the next sign-in.
+                      swr.clear();
                       void fetch("/api/console/sign-out", {
                         method: "POST",
                       }).finally(() => {
@@ -1637,6 +1769,7 @@ export function Console() {
                             return;
                           }
                           logs.set({ kind: "ready", value: data.lines });
+                          swr.set(`/api/console/apps/${encodeURIComponent(slug)}/logs?limit=100`, data.lines);
                           fetchReg.set(
                             settleFetch(reg, "logs", key, true, undefined, Date.now()),
                           );
@@ -1660,6 +1793,7 @@ export function Console() {
                     jumpToIssue={pendingJump()}
                     onJumpConsumed={() => pendingJump.set(null)}
                     onRetry={reload}
+                    onSecretsChanged={reloadFresh}
                     onRefreshDetail={refreshDetail}
                     onRenamed={afterRename}
                     onDeleted={afterDelete}
@@ -1680,6 +1814,7 @@ export function Console() {
                       await domainActions.addDomain.run({ app: slug, hostname });
                       const summary = await domainActions.listDomains.run({ app: slug });
                       domains.set({ kind: "ready", value: summary });
+                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
                     }}
                     onRefreshDomains={async () => {
                       const slug = route().app;
@@ -1689,17 +1824,14 @@ export function Console() {
                       const res = await domainActions.refreshDomains.run({ app: slug });
                       const summary = await domainActions.listDomains.run({ app: slug });
                       // Refresh carries the live domain; `null` means removed.
-                      if (res.domain) {
-                        const current = domains();
-                        if (current.kind === "ready") {
-                          domains.set({
-                            kind: "ready",
-                            value: { ...summary, domains: [res.domain] },
-                          });
-                          return;
-                        }
+                      if (res.domain && domains().kind === "ready") {
+                        const merged = { ...summary, domains: [res.domain] };
+                        domains.set({ kind: "ready", value: merged });
+                        swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, merged);
+                        return;
                       }
                       domains.set({ kind: "ready", value: summary });
+                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
                     }}
                     onRemoveDomain={async () => {
                       const slug = route().app;
@@ -1709,6 +1841,7 @@ export function Console() {
                       await domainActions.removeDomain.run({ app: slug });
                       const summary = await domainActions.listDomains.run({ app: slug });
                       domains.set({ kind: "ready", value: summary });
+                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
                     }}
                   />
                   </>
@@ -2056,6 +2189,7 @@ function ViewBody(props: {
   onRefreshDomains: () => Promise<void>;
   onRemoveDomain: () => Promise<void>;
   onRetry: () => void;
+  onSecretsChanged: () => void;
   onRefreshDetail: () => void;
   onRenamed: (slug: string) => void;
   onDeleted: () => void;
@@ -2137,7 +2271,7 @@ function ViewBody(props: {
           slug={props.app.slug}
           panel={props.secrets}
           onRetry={props.onRetry}
-          onChanged={props.onRetry}
+          onChanged={props.onSecretsChanged}
         />
       );
     case "settings":

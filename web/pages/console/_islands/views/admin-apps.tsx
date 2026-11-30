@@ -10,6 +10,7 @@
 import { atom } from "ilha";
 
 import { api, when } from "../api.ts";
+import { swr } from "../swr.ts";
 import { adminAppsQuery, type AdminAppsParams } from "./admin-apps-query.ts";
 
 export interface AdminAppDeploy {
@@ -38,28 +39,61 @@ export interface AdminAppsPage {
 export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => void }) {
   const draft = atom("");
   const applied = atom({ q: "", state: "", plan: "" });
-  const rows = atom<AdminAppRow[]>([]);
-  const next = atom<string | null>(null);
-  const loading = atom(true);
+  // The card remounts on every visit, so the first paint primes from the
+  // SWR cache (no skeleton on revisits) and revalidates underneath.
+  // First pages only: appended pages stay out of the cache, so a revisit
+  // revalidates the same first page it primed. This directory is
+  // read-only; the shell drops these keys on sign-out.
+  const bootKey = `/api/console/admin/apps${adminAppsQuery({ q: "", state: "", plan: "", limit: 50 })}`;
+  const boot = swr.get<AdminAppsPage>(bootKey);
+  const rows = atom<AdminAppRow[]>(boot?.apps ?? []);
+  const next = atom<string | null>(boot?.next ?? null);
+  const loading = atom(boot === null);
+  const booted = atom(false);
+  // A generation per load: a slow page from superseded filters is dropped
+  // instead of appending to the new list.
+  const gen = atom(0);
   const loadingMore = atom(false);
   const error = atom<string | null>(null);
 
   async function load(params: AdminAppsParams, append: boolean): Promise<void> {
+    const url = `/api/console/admin/apps${adminAppsQuery({ ...params, limit: 50 })}`;
+    const my = gen() + 1;
+    gen.set(my);
     if (append) {
       loadingMore.set(true);
     } else {
-      loading.set(true);
+      const hit = swr.get<AdminAppsPage>(url);
+      if (hit !== null) {
+        rows.set(hit.apps);
+        next.set(hit.next);
+      } else {
+        loading.set(true);
+      }
     }
     error.set(null);
     try {
-      const page = await api<AdminAppsPage>(`/api/console/admin/apps${adminAppsQuery({ ...params, limit: 50 })}`);
-      rows.set(append ? [...rows(), ...page.apps] : page.apps);
+      const page = await api<AdminAppsPage>(url);
+      if (gen() !== my) {
+        return;
+      }
+      if (append) {
+        rows.set([...rows(), ...page.apps]);
+      } else {
+        rows.set(page.apps);
+        swr.set(url, page);
+      }
       next.set(page.next);
     } catch (err) {
+      if (gen() !== my) {
+        return;
+      }
       error.set(err instanceof Error ? err.message : "could not load the apps");
     } finally {
-      loading.set(false);
-      loadingMore.set(false);
+      if (gen() === my) {
+        loading.set(false);
+        loadingMore.set(false);
+      }
     }
   }
 
@@ -69,8 +103,11 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
     void load(params, false);
   }
 
-  // First paint. The shell mounts this card only for admins.
-  if (rows().length === 0 && next() === null && loading() && error() === null) {
+  // First paint (and every remount): revalidate the current filters. A
+  // cached first page already primed the rows above, so this stays quiet
+  // on revisits and shows the skeleton only on a true miss.
+  if (!booted()) {
+    booted.set(true);
     void load({ q: "", state: "", plan: "" }, false);
   }
 

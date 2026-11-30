@@ -3,22 +3,39 @@
 Owners and gaps for the implicit machines in `web/pages/console`. One line
 each: states, writer, known gap.
 
-## Shell loaders (this change)
+## Shell loaders (stale-while-revalidate)
 
+- Per-tab SWR cache (`_islands/swr.ts`, LRU of 100 entries, keyed by
+  request URL): successes write through, so revisits render instantly.
+- `loadViewData` primes its panels from the cache on loud loads (no
+  skeleton) and revalidates underneath as a quiet fetch; only a true miss
+  shows the skeleton. `force` skips the cache for post-write reloads
+  (secrets, rollback), refreshing the cache with the fresh response.
+- `enter` primes the detail panel and the target view's panels before the
+  detail fetch, so switching apps never flashes skeletons for visited
+  apps. `loadAccountView` primes the account/admin panels the same way
+  (epoch guard retained); invite-code writes reload forced.
 - `FetchState` per resource (`idle|loading|ready|stale|failed`): `loadViewData`
   writes via `startFetch`/`settleFetch` in `_islands/state.ts`; quiet failures
   keep the last value as `stale`, bannered above `.main-body`.
 - `DataKey` (`slug|view|range|epoch`) gate: every `put` lands only on key
-  match; late/cross-view/cross-range responses are dropped.
+  match; late/cross-view/cross-range responses are dropped before they can
+  repaint the panel or the cache.
 - Errors poll runs only on `errors`/`overview` (badge); other views skip it.
 - `loadMoreActions` page: dropped unless the full key still matches.
-- Inline logs refresh: same key check before writing `logs`.
-- Gap: account/admin panels still use bare `epoch` checks, not keys.
+- Inline logs refresh: same key check before writing `logs`; manual refresh
+  and domain writes refresh the cache with the fresh response.
+- Mutations refresh the cache, never read stale through it: domain and
+  collaborator writes go through the fresh response; secrets writes reload
+  forced; renames/deletes drop the app's cache prefix; sign-out clears it.
+- Gaps: admin panels still use bare `epoch` checks for landing, not keys.
 - Admin Users and Apps destinations (`loading|loadingMore|error`, `pending`
   action slot in `views/admin-users.tsx`, filter drafts in
   `views/admin-apps.tsx`): their own ADMIN_VIEWS entries; each card
-  fetches its own pages, `Load more` appends. Gap: no key gate — a slow
-  page from superseded filters can append to the new list.
+  fetches its own pages, `Load more` appends. Each card also keeps a
+  first-page SWR cache keyed by query URL (remounts reprime +
+  revalidate), a generation counter drops superseded filter pages, and
+  directory writes invalidate the list prefix.
 
 ## Later machines (untouched)
 
