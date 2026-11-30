@@ -14,6 +14,7 @@ import {
   type Route,
   type ViewId,
 } from "./common.tsx";
+import { ADMIN_VIEWS } from "./admin-nav.tsx";
 import type { ConsoleApp } from "./api.ts";
 import type { AnyAction } from "./actions/index.ts";
 import { allActions } from "./actions/index.ts";
@@ -206,13 +207,15 @@ export function buildGroups(props: PaletteProps): ItemGroup[] {
     acctab: t.id as AccountTabId,
   }));
   if (props.isAdmin) {
-    accountItems.push({
-      kind: "view" as const,
-      key: "view:admin",
-      title: "Admin",
-      sub: "Go to Admin",
-      view: "admin" as ViewId,
-    });
+    for (const entry of ADMIN_VIEWS) {
+      accountItems.push({
+        kind: "view" as const,
+        key: `view:${entry.id}`,
+        title: entry.label,
+        sub: `Go to ${entry.label}`,
+        view: entry.id as ViewId,
+      });
+    }
   }
   const actionItems: PaletteItem[] = allActions
     .filter((a) => !EXCLUDED_FROM_PALETTE[a.name] && (!a.adminOnly || props.isAdmin))

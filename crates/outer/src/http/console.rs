@@ -85,6 +85,7 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
         .route("/api/console/admin/waitlist", get(api_admin_waitlist))
         .merge(super::console_admin::routes())
         .merge(super::console_admin_telemetry::routes())
+        .merge(super::console_admin_users::routes())
         .route("/api/console/apps", get(api_apps))
         .route("/api/console/apps/{slug}", get(api_app))
         .route("/api/console/apps/{slug}/actions", get(api_actions))
@@ -446,6 +447,43 @@ pub(crate) async fn admin_guard(
     let account = guard(auth, headers).await?;
     if !crate::auth::is_admin(&auth.config, &account.email) {
         return Err(not_found().into());
+    }
+    Ok(account)
+}
+
+/// The `admin_guard` plus the step-up check from [`authorized_app`]: the
+/// admin's session started inside [`crate::auth::ADMIN_STEP_UP_MS`]. Console
+/// admin writes that act on accounts (bans, unbans, deletes) refuse stale
+/// sessions with 401 `reverify` — sign in again — exactly like acting on a
+/// foreign app does. Reads stay on [`admin_guard`].
+pub(crate) async fn admin_guard_fresh(
+    auth: &AuthState,
+    headers: &HeaderMap,
+) -> Result<AccountRow, Box<Response>> {
+    let account = admin_guard(auth, headers).await?;
+    let created_at = match crate::auth::session_from_headers(headers) {
+        Some(session) => crate::auth::session_created_at(&auth.pool, &session)
+            .await
+            .map_err(|_| {
+                Box::new(nostore_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "unavailable",
+                    "could not check the session right now",
+                ))
+            })?,
+        None => None,
+    };
+    let fresh = created_at.is_some_and(|created_at| {
+        crate::auth::now_ms() - created_at <= crate::auth::ADMIN_STEP_UP_MS
+    });
+    if !fresh {
+        return Err(nostore_json_user(
+            StatusCode::UNAUTHORIZED,
+            "reverify",
+            "admin session is stale; sign in again",
+            "Sign in again to manage accounts as an admin.",
+        )
+        .into());
     }
     Ok(account)
 }

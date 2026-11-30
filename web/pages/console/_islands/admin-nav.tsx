@@ -5,7 +5,7 @@
 import { hrefFor, linkTo, type Route } from "./common.tsx";
 
 /** Admin destinations, in display order. `id` must be a valid ViewId. */
-export const ADMIN_VIEWS = [{ id: "admin", label: "Admin" }] as const;
+export const ADMIN_VIEWS = [{ id: "admin", label: "Admin" }, { id: "admin-users", label: "Users" }] as const;
 
 export type AdminEntryId = (typeof ADMIN_VIEWS)[number]["id"];
 

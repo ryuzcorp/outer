@@ -427,6 +427,51 @@ pub async fn ban_account(
     })
 }
 
+/// The outcome of an unban: whose sign-in works again.
+#[derive(Debug, Clone)]
+pub struct UnbanOutcome {
+    pub user_id: String,
+    pub email: String,
+}
+
+/// Unban an account (spec §15.3): clear the flag so sign-in and sessions
+/// work again. Owned apps stay parked as `stopped` (the ban's operator
+/// stop): the admin restores each app through the existing per-app restore
+/// path after reviewing it — an unbanned account must not silently resume
+/// serving. Requires a reason so the audit row says why.
+pub async fn unban_account(
+    pool: &SqlitePool,
+    email_or_id: &str,
+    reason: &str,
+) -> Result<UnbanOutcome, ToolError> {
+    let reason: String = reason.trim().chars().take(500).collect();
+    if reason.is_empty() {
+        return Err(ToolError::invalid_argument(
+            "an unban reason is required".to_string(),
+        ));
+    }
+    let row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT id, email, banned FROM user WHERE email = ?1 OR id = ?1")
+            .bind(email_or_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|err| ToolError::internal(format!("unban lookup failed: {err:#}")))?;
+    let Some((user_id, email, banned)) = row else {
+        return Err(ToolError::not_found(format!("no account {email_or_id:?}")));
+    };
+    if banned == 0 {
+        return Err(ToolError::invalid_argument(format!(
+            "account {email:?} is not banned"
+        )));
+    }
+    sqlx::query("UPDATE user SET banned = 0, banReason = NULL WHERE id = ?1")
+        .bind(&user_id)
+        .execute(pool)
+        .await
+        .map_err(|err| ToolError::internal(format!("unban update failed: {err:#}")))?;
+    Ok(UnbanOutcome { user_id, email })
+}
+
 /// One plan row of the overview.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanCount {

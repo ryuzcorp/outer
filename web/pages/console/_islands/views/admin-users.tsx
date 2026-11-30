@@ -1,0 +1,490 @@
+// Admin Users view: the directory of every account on Outer. Its own
+// ADMIN_VIEWS destination next to Admin; it fetches its own data so the
+// shell's account loaders stay untouched.
+//
+// Reads go through GET /api/console/admin/users (404 for non-admins).
+// Ban reuses POST /api/console/admin/accounts/ban; unban and delete go
+// through POST /api/console/admin/users/unban and
+// POST /api/console/admin/users/delete. All three writes need a fresh
+// admin sign-in (15 min): a 401 here sends the admin through the sign-in
+// flow, exactly like a session expiry.
+import { atom } from "ilha";
+
+import { api, apiPost, when } from "../api.ts";
+import { adminUsersQuery, type AdminUsersParams } from "./admin-users-query.ts";
+
+export interface AdminUserRow {
+  email: string;
+  created_at: number;
+  last_active_at: number;
+  last_sign_in_at: number | null;
+  plan: string;
+  plan_status: string | null;
+  has_customer: boolean;
+  has_subscription: boolean;
+  apps_count: number;
+  banned: boolean;
+}
+
+export interface AdminUsersPage {
+  users: AdminUserRow[];
+  next: string | null;
+}
+
+type SortKey = "created:desc" | "created:asc" | "active:desc" | "active:asc";
+
+interface PendingAction {
+  kind: "ban" | "unban" | "delete";
+  email: string;
+  has_subscription: boolean;
+  plan_status: string | null;
+}
+
+function sortParams(sort: SortKey): { sort: string; order: string } {
+  const [s, order] = sort.split(":");
+  return { sort: s, order };
+}
+
+export function AdminUsersCard() {
+  const draft = atom("");
+  const applied = atom({ q: "", plan: "", status: "", created: "", sort: "created:desc" as SortKey });
+  const rows = atom<AdminUserRow[]>([]);
+  const next = atom<string | null>(null);
+  const loading = atom(true);
+  const loadingMore = atom(false);
+  const error = atom<string | null>(null);
+  const notice = atom<string | null>(null);
+  const pending = atom<PendingAction | null>(null);
+  const reason = atom("");
+  const confirm = atom("");
+  const billingAck = atom(false);
+  const busy = atom(false);
+  const modalError = atom<string | null>(null);
+
+  async function load(params: AdminUsersParams, append: boolean): Promise<void> {
+    if (append) {
+      loadingMore.set(true);
+    } else {
+      loading.set(true);
+    }
+    error.set(null);
+    try {
+      const page = await api<AdminUsersPage>(
+        `/api/console/admin/users${adminUsersQuery({ ...params, limit: 50 })}`,
+      );
+      rows.set(append ? [...rows(), ...page.users] : page.users);
+      next.set(page.next);
+    } catch (err) {
+      error.set(err instanceof Error ? err.message : "could not load the users");
+    } finally {
+      loading.set(false);
+      loadingMore.set(false);
+    }
+  }
+
+  function search(): void {
+    const params = { ...applied(), q: draft().trim() };
+    applied.set(params);
+    void load({ ...params, ...sortParams(params.sort) }, false);
+  }
+
+  function openAction(action: PendingAction): void {
+    pending.set(action);
+    reason.set("");
+    confirm.set("");
+    billingAck.set(false);
+    modalError.set(null);
+  }
+
+  async function runPending(): Promise<void> {
+    const action = pending();
+    if (action === null || busy()) return;
+    const text = reason().trim();
+    if (text === "") {
+      modalError.set("A reason is required: it lands in the audit row.");
+      return;
+    }
+    if (action.kind === "delete") {
+      if (confirm().trim().toLowerCase() !== action.email.toLowerCase()) {
+        modalError.set("Type the account email exactly to confirm.");
+        return;
+      }
+      if (action.has_subscription && !billingAck()) {
+        modalError.set("Tick the billing confirmation first.");
+        return;
+      }
+    }
+    busy.set(true);
+    modalError.set(null);
+    try {
+      if (action.kind === "ban") {
+        await apiPost<{ banned: boolean }>("/api/console/admin/accounts/ban", {
+          email: action.email,
+          reason: text,
+        });
+        notice.set(`Banned ${action.email}: sign-in refused, apps parked as stopped.`);
+      } else if (action.kind === "unban") {
+        await apiPost<{ unbanned: boolean }>("/api/console/admin/users/unban", {
+          email: action.email,
+          reason: text,
+        });
+        notice.set(`Unbanned ${action.email}: sign-in works again. Owned apps stay stopped until restored.`);
+      } else {
+        await apiPost<{ deleted: boolean }>("/api/console/admin/users/delete", {
+          email: action.email,
+          confirm: confirm().trim(),
+          reason: text,
+          billing_ack: action.has_subscription ? billingAck() : undefined,
+        });
+        notice.set(`Deleted ${action.email} and its apps.`);
+      }
+      pending.set(null);
+      const params = applied();
+      await load({ ...params, ...sortParams(params.sort) }, false);
+    } catch (err) {
+      modalError.set(err instanceof Error ? err.message : "the action failed");
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  // First paint. The shell mounts this card only for admins.
+  if (rows().length === 0 && next() === null && loading() && error() === null) {
+    const params = applied();
+    void load({ ...params, ...sortParams(params.sort) }, false);
+  }
+
+  const action = pending();
+  return (
+    <section class="card card-border bg-base-100 min-w-0" aria-label="Users">
+      <div class="card-body min-w-0">
+        <h2 class="card-title m-0 min-w-0 text-base">Users</h2>
+        <p class="text-sm opacity-70 min-w-0">
+          Every account on Outer. Bans refuse sign-in and park the owner's
+          apps as stopped; unbans restore sign-in only (apps stay stopped
+          until restored); deletes remove the account and its apps. Every
+          write is audited, and acting needs a fresh sign-in (15&nbsp;min) —
+          if the Console sends you through sign-in, come back and retry.
+        </p>
+        {notice() !== null ? (
+          <div class="alert alert-success alert-soft min-w-0" role="status">
+            <span class="min-w-0">{notice()}</span>
+          </div>
+        ) : null}
+        <div class="flex min-w-0 flex-wrap items-end gap-2">
+          <label class="form-control min-w-0 flex-1">
+            <span class="label">
+              <span class="label-text">Search email</span>
+            </span>
+            <input
+              type="search"
+              class="input input-bordered min-w-0"
+              placeholder="ana@example.com"
+              value={draft()}
+              oninput={(e) => draft.set((e.target as HTMLInputElement).value)}
+              onkeydown={(e) => {
+                if ((e as KeyboardEvent).key === "Enter") search();
+              }}
+            />
+          </label>
+          <label class="form-control w-28">
+            <span class="label">
+              <span class="label-text">Plan</span>
+            </span>
+            <select
+              class="select select-bordered"
+              value={applied().plan}
+              onchange={(e) => {
+                const params = { ...applied(), plan: (e.target as HTMLSelectElement).value };
+                applied.set(params);
+                void load({ ...params, ...sortParams(params.sort) }, false);
+              }}
+            >
+              <option value="">All plans</option>
+              <option value="free">free</option>
+              <option value="pro">pro</option>
+            </select>
+          </label>
+          <label class="form-control w-28">
+            <span class="label">
+              <span class="label-text">Status</span>
+            </span>
+            <select
+              class="select select-bordered"
+              value={applied().status}
+              onchange={(e) => {
+                const params = { ...applied(), status: (e.target as HTMLSelectElement).value };
+                applied.set(params);
+                void load({ ...params, ...sortParams(params.sort) }, false);
+              }}
+            >
+              <option value="">All</option>
+              <option value="active">active</option>
+              <option value="banned">banned</option>
+            </select>
+          </label>
+          <label class="form-control w-28">
+            <span class="label">
+              <span class="label-text">Signed up</span>
+            </span>
+            <select
+              class="select select-bordered"
+              value={applied().created}
+              onchange={(e) => {
+                const params = { ...applied(), created: (e.target as HTMLSelectElement).value };
+                applied.set(params);
+                void load({ ...params, ...sortParams(params.sort) }, false);
+              }}
+            >
+              <option value="">Any time</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+            </select>
+          </label>
+          <label class="form-control w-36">
+            <span class="label">
+              <span class="label-text">Sort</span>
+            </span>
+            <select
+              class="select select-bordered"
+              value={applied().sort}
+              onchange={(e) => {
+                const params = { ...applied(), sort: (e.target as HTMLSelectElement).value as SortKey };
+                applied.set(params);
+                void load({ ...params, ...sortParams(params.sort) }, false);
+              }}
+            >
+              <option value="created:desc">Newest</option>
+              <option value="created:asc">Oldest</option>
+              <option value="active:desc">Recently active</option>
+              <option value="active:asc">Least active</option>
+            </select>
+          </label>
+          <button class="btn btn-sm btn-neutral" onclick={search}>
+            Search
+          </button>
+          <button
+            class="btn btn-sm"
+            onclick={() => {
+              draft.set("");
+              const params = { q: "", plan: "", status: "", created: "", sort: "created:desc" as SortKey };
+              applied.set(params);
+              void load({ ...params, ...sortParams(params.sort) }, false);
+            }}
+          >
+            Reset
+          </button>
+        </div>
+        {loading() ? (
+          <div class="skeleton h-24 w-full" role="status" aria-label="Loading users" />
+        ) : error() !== null ? (
+          <div class="alert alert-error alert-soft min-w-0" role="alert">
+            <span class="min-w-0">{error()}</span>
+            <button class="btn btn-sm" onclick={search}>
+              Retry
+            </button>
+          </div>
+        ) : rows().length === 0 ? (
+          <div class="py-6 text-center text-sm opacity-70">No users match.</div>
+        ) : (
+          <div class="overflow-x-auto min-w-0">
+            <table class="table table-fixed w-full">
+              <colgroup>
+                <col style="width: 26%" />
+                <col style="width: 14%" />
+                <col style="width: 14%" />
+                <col style="width: 12%" />
+                <col style="width: 8%" />
+                <col style="width: 10%" />
+                <col style="width: 16%" />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Created</th>
+                  <th>Last active</th>
+                  <th>Plan</th>
+                  <th>Apps</th>
+                  <th>State</th>
+                  <th>
+                    <span class="sr-only">Actions</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows().map((row) => (
+                  <tr>
+                    <td class="truncate min-w-0 font-mono" title={row.email}>
+                      {row.email}
+                    </td>
+                    <td class="min-w-0">{when(row.created_at)}</td>
+                    <td class="min-w-0" title={row.last_sign_in_at === null ? "never signed in" : `last sign-in ${when(row.last_sign_in_at)}`}>
+                      {when(row.last_active_at)}
+                    </td>
+                    <td>
+                      <span class={row.plan === "pro" ? "badge badge-soft badge-info" : "badge badge-soft badge-ghost"}>{row.plan}</span>
+                      {row.plan_status !== null && row.plan_status !== "active" ? (
+                        <div class="mt-0.5 text-xs opacity-70" title={`plan status: ${row.plan_status}`}>
+                          {row.plan_status}
+                        </div>
+                      ) : null}
+                      {row.has_subscription ? (
+                        <div class="mt-0.5 text-xs opacity-70" title="holds a live Stripe subscription">
+                          billed
+                        </div>
+                      ) : null}
+                    </td>
+                    <td>{row.apps_count}</td>
+                    <td>
+                      {row.banned ? (
+                        <span class="badge badge-soft badge-error">banned</span>
+                      ) : (
+                        <span class="badge badge-soft badge-ghost">active</span>
+                      )}
+                    </td>
+                    <td class="min-w-0">
+                      <div class="flex min-w-0 flex-wrap gap-1">
+                        {row.banned ? (
+                          <button
+                            class="btn btn-xs"
+                            onclick={() =>
+                              openAction({ kind: "unban", email: row.email, has_subscription: row.has_subscription, plan_status: row.plan_status })
+                            }
+                          >
+                            Unban
+                          </button>
+                        ) : (
+                          <button
+                            class="btn btn-xs btn-warning"
+                            onclick={() =>
+                              openAction({ kind: "ban", email: row.email, has_subscription: row.has_subscription, plan_status: row.plan_status })
+                            }
+                          >
+                            Ban
+                          </button>
+                        )}
+                        <button
+                          class="btn btn-xs btn-error btn-soft"
+                          onclick={() =>
+                            openAction({ kind: "delete", email: row.email, has_subscription: row.has_subscription, plan_status: row.plan_status })
+                          }
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {next() !== null && !loading() ? (
+          <div class="mt-2">
+            <button
+              class="btn btn-sm"
+              disabled={loadingMore()}
+              onclick={() => {
+                const params = applied();
+                void load({ ...params, ...sortParams(params.sort), before: next() }, true);
+              }}
+            >
+              {loadingMore() ? "Loading…" : "Load more"}
+            </button>
+          </div>
+        ) : null}
+      </div>
+      {action !== null ? (
+        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Confirm ${action.kind} ${action.email}`}>
+          <div class="modal-box min-w-0">
+            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={`${action.kind} ${action.email}`}>
+              {action.kind === "ban" ? `Ban ${action.email}?` : action.kind === "unban" ? `Unban ${action.email}?` : `Delete ${action.email}?`}
+            </h3>
+            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+              {action.kind === "ban"
+                ? "Refuses sign-in and parks every owned app as stopped. Audited with your reason."
+                : action.kind === "unban"
+                  ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
+                  : "Removes the account, its apps, sessions and usage through the same path as self-deletion. This cannot be undone. Audited with your reason."}
+            </p>
+            {action.kind === "delete" && action.has_subscription ? (
+              <div class="alert alert-warning alert-soft mt-3 min-w-0" role="alert">
+                <span class="min-w-0 break-words text-sm">
+                  This account holds a live Stripe subscription
+                  {action.plan_status !== null ? ` (${action.plan_status})` : ""}: deleting
+                  the Outer account does not cancel billing. Cancel the
+                  subscription in Stripe first, then tick the box below.
+                </span>
+              </div>
+            ) : null}
+            <label class="form-control mt-3 min-w-0">
+              <span class="label">
+                <span class="label-text">Reason (audited)</span>
+              </span>
+              <input
+                type="text"
+                class="input input-bordered min-w-0"
+                placeholder="spam, chargeback, …"
+                value={reason()}
+                oninput={(e) => reason.set((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            {action.kind === "delete" ? (
+              <label class="form-control mt-2 min-w-0">
+                <span class="label">
+                  <span class="label-text">Type the account email to confirm</span>
+                </span>
+                <input
+                  type="text"
+                  class="input input-bordered min-w-0 font-mono"
+                  placeholder={action.email}
+                  autocomplete="off"
+                  value={confirm()}
+                  oninput={(e) => confirm.set((e.target as HTMLInputElement).value)}
+                />
+              </label>
+            ) : null}
+            {action.kind === "delete" && action.has_subscription ? (
+              <label class="label mt-2 min-w-0 cursor-pointer justify-start gap-2">
+                <input
+                  type="checkbox"
+                  class="checkbox checkbox-sm shrink-0"
+                  checked={billingAck()}
+                  onchange={(e) => billingAck.set((e.target as HTMLInputElement).checked)}
+                />
+                <span class="label-text min-w-0">I cancelled billing in Stripe</span>
+              </label>
+            ) : null}
+            {modalError() !== null ? (
+              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
+                <span class="min-w-0 break-words text-sm">{modalError()}</span>
+              </div>
+            ) : null}
+            <div class="modal-action">
+              <button
+                class="btn btn-sm"
+                disabled={busy()}
+                onclick={() => pending.set(null)}
+              >
+                Cancel
+              </button>
+              <button
+                class={action.kind === "delete" ? "btn btn-sm btn-error" : action.kind === "ban" ? "btn btn-sm btn-warning" : "btn btn-sm btn-neutral"}
+                disabled={busy()}
+                onclick={() => void runPending()}
+              >
+                {busy()
+                  ? "Working…"
+                  : action.kind === "ban"
+                    ? "Ban account"
+                    : action.kind === "unban"
+                      ? "Unban account"
+                      : "Delete account"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
