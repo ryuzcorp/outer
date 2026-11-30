@@ -11,6 +11,7 @@
 import { atom } from "ilha";
 
 import { api, apiPost, when } from "../api.ts";
+import { swr } from "../swr.ts";
 import { adminUsersQuery, type AdminUsersParams } from "./admin-users-query.ts";
 
 export interface AdminUserRow {
@@ -54,9 +55,20 @@ function sortParams(sort: SortKey): { sort: string; order: string } {
 export function AdminUsersCard() {
   const draft = atom("");
   const applied = atom({ q: "", plan: "", status: "", created: "", sort: "created:desc" as SortKey });
-  const rows = atom<AdminUserRow[]>([]);
-  const next = atom<string | null>(null);
-  const loading = atom(true);
+  // The card remounts on every visit, so the first paint primes from the
+  // SWR cache (no skeleton on revisits) and revalidates underneath.
+  // First pages only: appended pages stay out of the cache, so a revisit
+  // revalidates the same first page it primed.
+  const bootParams = { q: "", plan: "", status: "", created: "", ...sortParams("created:desc" as SortKey) };
+  const bootKey = `/api/console/admin/users${adminUsersQuery({ ...bootParams, limit: 50 })}`;
+  const boot = swr.get<AdminUsersPage>(bootKey);
+  const rows = atom<AdminUserRow[]>(boot?.users ?? []);
+  const next = atom<string | null>(boot?.next ?? null);
+  const loading = atom(boot === null);
+  const booted = atom(false);
+  // A generation per load: a slow page from superseded filters is dropped
+  // instead of appending to the new list.
+  const gen = atom(0);
   const loadingMore = atom(false);
   const error = atom<string | null>(null);
   const notice = atom<string | null>(null);
@@ -68,23 +80,43 @@ export function AdminUsersCard() {
   const modalError = atom<string | null>(null);
 
   async function load(params: AdminUsersParams, append: boolean): Promise<void> {
+    const url = `/api/console/admin/users${adminUsersQuery({ ...params, limit: 50 })}`;
+    const my = gen() + 1;
+    gen.set(my);
     if (append) {
       loadingMore.set(true);
     } else {
-      loading.set(true);
+      const hit = swr.get<AdminUsersPage>(url);
+      if (hit !== null) {
+        rows.set(hit.users);
+        next.set(hit.next);
+      } else {
+        loading.set(true);
+      }
     }
     error.set(null);
     try {
-      const page = await api<AdminUsersPage>(
-        `/api/console/admin/users${adminUsersQuery({ ...params, limit: 50 })}`,
-      );
-      rows.set(append ? [...rows(), ...page.users] : page.users);
+      const page = await api<AdminUsersPage>(url);
+      if (gen() !== my) {
+        return;
+      }
+      if (append) {
+        rows.set([...rows(), ...page.users]);
+      } else {
+        rows.set(page.users);
+        swr.set(url, page);
+      }
       next.set(page.next);
     } catch (err) {
+      if (gen() !== my) {
+        return;
+      }
       error.set(err instanceof Error ? err.message : "could not load the users");
     } finally {
-      loading.set(false);
-      loadingMore.set(false);
+      if (gen() === my) {
+        loading.set(false);
+        loadingMore.set(false);
+      }
     }
   }
 
@@ -145,6 +177,9 @@ export function AdminUsersCard() {
         notice.set(`Deleted ${action.email} and its apps.`);
       }
       pending.set(null);
+      // The write changed the directory: drop every cached filter page so
+      // the reload (and later revisits) list fresh data.
+      swr.invalidatePrefix("/api/console/admin/users");
       const params = applied();
       await load({ ...params, ...sortParams(params.sort) }, false);
     } catch (err) {
@@ -154,8 +189,11 @@ export function AdminUsersCard() {
     }
   }
 
-  // First paint. The shell mounts this card only for admins.
-  if (rows().length === 0 && next() === null && loading() && error() === null) {
+  // First paint (and every remount): revalidate the current filters. A
+  // cached first page already primed the rows above, so this stays quiet
+  // on revisits and shows the skeleton only on a true miss.
+  if (!booted()) {
+    booted.set(true);
     const params = applied();
     void load({ ...params, ...sortParams(params.sort) }, false);
   }
