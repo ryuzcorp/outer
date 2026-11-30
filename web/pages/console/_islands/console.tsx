@@ -63,10 +63,11 @@ import {
 } from "./views.tsx";
 import { CodeView } from "./views/code.tsx";
 import { D1Nav, D1View } from "./views/d1.tsx";
+import { AdminAllAppsCard } from "./views/admin-apps.tsx";
 import { AdminUsersCard } from "./views/admin-users.tsx";
 
 import type { ConsoleBridge } from "./actions/settings.ts";
-import { AdminSectionNav, ADMIN_VIEWS } from "./admin-nav.tsx";
+import { AdminSectionNav } from "./admin-nav.tsx";
 import { domainActions } from "./actions/domains.ts";
 import { Palette } from "./palette.tsx";
 import {
@@ -217,6 +218,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   d1: "D1",
   admin: "Admin",
   "admin-users": "Users",
+  "admin-apps": "Apps",
   connections: "Connections & keys",
   usage: "Usage & plan",
   account: "Account",
@@ -348,6 +350,7 @@ export function Console() {
       case "account":
       case "admin":
       case "admin-users":
+      case "admin-apps":
       case "r2":
       case "do":
         return [];
@@ -578,7 +581,7 @@ export function Console() {
   }
 
   function isAccountView(view: ViewId): boolean {
-    return view === "account" || view === "admin" || view === "admin-users";
+    return view === "account" || view === "admin" || view === "admin-users" || view === "admin-apps";
   }
 
   async function loadAccountView(r: Route, myEpoch: number): Promise<void> {
@@ -1100,7 +1103,6 @@ export function Console() {
       onRetry={reloadAccount}
       onMutated={reloadAccount}
       onOpenCode={(slug, sha) => navigate({ app: slug, view: "code", sha })}
-      onOpenApp={(slug) => navigate({ app: slug, view: "overview" })}
     />
   );
   // admin-users branch: its own destination in ADMIN_VIEWS, next to Admin.
@@ -1116,12 +1118,26 @@ export function Console() {
       </div>
     </div>
   );
+  // admin-apps branch: the all-apps directory, moved out of the Admin
+  // overview into its own destination. Same shape as the users branch:
+  // the card fetches its own pages; non-admins get the Admins-only note.
+  const adminAppsPanel = isAdmin() ? (
+    <AdminAllAppsCard onOpenApp={(slug) => navigate({ app: slug, view: "overview" })} />
+  ) : (
+    <div class="flex min-w-0 flex-col gap-3">
+      <div class="alert alert-warning alert-soft min-w-0" role="alert">
+        <span class="min-w-0">Admins only — this page lists every app.</span>
+      </div>
+    </div>
+  );
   const accountPanel = accountView
     ? r.view === "admin"
       ? adminPanel
       : r.view === "admin-users"
         ? usersPanel
-        : hubPanel
+        : r.view === "admin-apps"
+          ? adminAppsPanel
+          : hubPanel
     : null;
   const active =
     list.find((a) => a.slug === r.app) ??
@@ -1385,17 +1401,17 @@ export function Console() {
                     Usage & plan
                   </a>
                 </li>
-                {isAdmin() && ADMIN_VIEWS.map((entry) => (
-                  <li key={entry.id}>
+                {isAdmin() && (
+                  <li>
                     <a
-                      href={hrefFor(r, { view: entry.id })}
-                      onclick={(e: Event) => linkTo(e, () => navigate({ view: entry.id }))}
+                      href={hrefFor(r, { view: "admin" })}
+                      onclick={(e: Event) => linkTo(e, () => navigate({ view: "admin" }))}
                     >
                       <ShieldIcon size={16} />
-                      {entry.label}
+                      Admin
                     </a>
                   </li>
-                ))}
+                )}
                 <li>
                   <button
                     type="button"
@@ -1871,7 +1887,7 @@ export function Console() {
           </div>
         </div>
       )}
-      {(r.view === "admin" || r.view === "admin-users") && (
+      {(r.view === "admin" || r.view === "admin-users" || r.view === "admin-apps") && (
         <div class="drawer min-w-0">
           <div class="drawer-content min-w-0">
             <main class="main" id="console-main" tabindex={-1}>

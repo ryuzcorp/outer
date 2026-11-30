@@ -135,7 +135,7 @@ const openView: ConsoleAction<OpenViewInput, { slug: string | null; view: ViewId
   name: "open_view",
   title: "Open view",
   description:
-    "Navigate within the current app: views, the Account hub tabs (account, usage, connections, invites), admin, and D1/Code deep links (db, table, sha, codeTab). The app is the current one; pass an app-scoped view with no app open rejects. Returns the opened {slug, view, acctab}.",
+    "Navigate within the current app: views, the Account hub tabs (account, usage, connections, invites), the admin destinations (admin, admin-users, admin-apps), and D1/Code deep links (db, table, sha, codeTab). The app is the current one; pass an app-scoped view with no app open rejects. Returns the opened {slug, view, acctab}.",
   inputSchema: {
     type: "object",
     properties: {
