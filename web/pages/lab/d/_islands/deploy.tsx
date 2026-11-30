@@ -1,28 +1,13 @@
-// Lab D deploy-timeline island: a restyled take on concept C's timeline.
-// Six steps from request to live, auto-played once on hydration with an
-// unobtrusive Replay control. Reduced motion: renders the finished card
-// with no autoplay.
+// Lab D hero panel: one request, five build steps, one result pane.
+// Every region has a fixed size, so the panel never changes height while
+// it plays: steps are single lines, and the result pane swaps the build
+// log for the finished app in place. Plays once on load; reduced motion
+// renders the finished state.
 
 import { atom, h } from "ilha";
-import {
-  Check,
-  Database,
-  FileCheck,
-  GitCommitHorizontal,
-  LoaderCircle,
-  Rocket,
-  type IconNode,
-} from "lucide";
+import { Check, type IconNode } from "lucide";
 
-export function Lucide({
-  node,
-  size = 15,
-  cls,
-}: {
-  node: IconNode;
-  size?: number;
-  cls?: string;
-}) {
+function Icon({ node, size = 13 }: { node: IconNode; size?: number }) {
   return (
     <svg
       width={size}
@@ -30,11 +15,9 @@ export function Lucide({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="2.25"
       stroke-linecap="round"
       stroke-linejoin="round"
-      role="presentation"
-      class={cls}
       aria-hidden="true"
     >
       {node.map(([tag, attrs], i) => h(tag, { ...attrs, key: i }))}
@@ -42,67 +25,27 @@ export function Lucide({
   );
 }
 
-interface DeployStep {
-  id: string;
+interface Step {
   title: string;
-  detail: string;
   log: string;
   time: string;
-  icon: IconNode;
 }
 
-const STEPS: DeployStep[] = [
-  {
-    id: "request",
-    title: "Request received",
-    detail: "The agent sent the spec for a bakery booking app.",
-    log: "spec 14 fields · 2 roles",
-    time: "0:00",
-    icon: GitCommitHorizontal,
-  },
-  {
-    id: "created",
-    title: "App created",
-    detail: "Pages, the booking form and the pickup flow exist.",
-    log: "commit 9f3a2c1 · 12 files",
-    time: "0:09",
-    icon: Rocket,
-  },
-  {
-    id: "data",
-    title: "Database and sign-in added",
-    detail: "Tables for slots, bookings and accounts, with sign-in.",
-    log: "3 tables · magic-link sign-in",
-    time: "0:24",
-    icon: Database,
-  },
-  {
-    id: "checked",
-    title: "Checked",
-    detail: "Build and type check pass, and the agent screenshots its own work.",
-    log: "check passed · screenshot OK",
-    time: "0:41",
-    icon: FileCheck,
-  },
-  {
-    id: "deployed",
-    title: "Deployed",
-    detail: "Data, files and the nightly reminder job cut over together.",
-    log: "deploy d-214 · 0 downtime",
-    time: "0:52",
-    icon: Rocket,
-  },
-  {
-    id: "live",
-    title: "Live",
-    detail: "Serving at the app address.",
-    log: "https://booking.outer.now · 200",
-    time: "1:04",
-    icon: Check,
-  },
+const STEPS: Step[] = [
+  { title: "Read the request", log: "pre-order page · pickup slots · order email", time: "0:03" },
+  { title: "Created the app", log: "maple-street-bakery · 14 files", time: "0:12" },
+  { title: "Added a database and sign-in", log: "tables: loaves, slots, orders", time: "0:27" },
+  { title: "Checked the build", log: "check passed · screenshot looks right", time: "0:45" },
+  { title: "Deployed", log: "maple-street-bakery.outer.now · 200", time: "0:58" },
 ];
 
-const STEP_MS = 1500;
+const STEP_MS = 1100;
+
+const LOAVES = [
+  { name: "Country sourdough", price: "$9", left: "12 left" },
+  { name: "Seeded rye", price: "$10", left: "5 left" },
+  { name: "Morning buns, 4", price: "$12", left: null },
+];
 
 function reducedMotion(): boolean {
   return (
@@ -112,36 +55,23 @@ function reducedMotion(): boolean {
   );
 }
 
-function Preview() {
-  const slots = [
-    { time: "Sat 9:00", left: "4 slots left", open: true },
-    { time: "Sat 9:30", left: "2 slots left", open: true },
-    { time: "Sat 10:00", left: "sold out", open: false },
-  ];
+function BakeryApp() {
   return (
-    <div
-      class="mt-1 overflow-hidden rounded-lg border border-base-300"
-      aria-label="Preview of the deployed booking app"
-    >
-      <div class="flex items-baseline justify-between gap-2 border-b border-base-300 bg-base-200 px-3 py-2">
-        <p class="truncate text-[13px] font-semibold">Maple Street Bakery</p>
-        <p class="shrink-0 font-mono text-[11px] opacity-60">booking.outer.now</p>
+    <div class="bakery" aria-label="The finished app: Maple Street Bakery pre-orders">
+      <div class="bakery-head">
+        <p class="bakery-name">Maple Street Bakery</p>
+        <p class="bakery-sub">Saturday pickup, 9 to 12</p>
       </div>
-      <ul class="flex flex-col px-3 py-2">
-        {slots.map((s) => (
-          <li
-            key={s.time}
-            class="flex items-center justify-between gap-2 border-b border-base-300 py-1.5 text-[13px] last:border-b-0"
-          >
-            <span class="font-medium">{s.time}</span>
-            <span class="flex items-center gap-2">
-              <span class="text-xs opacity-60">{s.left}</span>
-              {s.open ? (
-                <span class="rounded-md bg-neutral px-2 py-0.5 text-[11px] font-semibold text-neutral-content">
-                  Book
-                </span>
-              ) : null}
-            </span>
+      <ul class="bakery-list">
+        {LOAVES.map((l) => (
+          <li key={l.name} class="bakery-row">
+            <span class="bakery-loaf">{l.name}</span>
+            <span class="bakery-price">{l.price}</span>
+            {l.left ? (
+              <span class="bakery-order">Order</span>
+            ) : (
+              <span class="bakery-sold">Sold out</span>
+            )}
           </li>
         ))}
       </ul>
@@ -150,138 +80,92 @@ function Preview() {
 }
 
 export function DeployTimeline() {
-  const active = atom(-1);
-  const playing = atom(false);
-  const kicked = atom(false);
+  // -1 before hydration; 0..STEPS.length-1 while building; STEPS.length when live.
+  const at = atom(STEPS.length);
+  const started = atom(false);
+  const token = atom(0);
 
-  function schedule(): void {
-    window.setTimeout(() => {
-      if (!playing()) {
+  function run(): void {
+    const mine = token() + 1;
+    token.set(mine);
+    at.set(0);
+    const tick = () => {
+      if (token() !== mine) {
         return;
       }
-      const next = active() + 1;
-      active.set(next);
-      if (next >= STEPS.length) {
-        playing.set(false);
-        return;
+      const next = at() + 1;
+      at.set(next);
+      if (next < STEPS.length) {
+        window.setTimeout(tick, STEP_MS);
       }
-      schedule();
-    }, STEP_MS);
+    };
+    window.setTimeout(tick, STEP_MS);
   }
 
-  function play(): void {
-    if (playing() || active() >= STEPS.length) {
-      return;
-    }
-    playing.set(true);
-    schedule();
-  }
-
-  function pause(): void {
-    playing.set(false);
-  }
-
-  function replay(): void {
-    pause();
-    active.set(0);
+  if (typeof window !== "undefined" && !started()) {
+    started.set(true);
     if (!reducedMotion()) {
-      play();
+      run();
     }
   }
 
-  if (typeof window !== "undefined" && !kicked()) {
-    kicked.set(true);
-    if (reducedMotion()) {
-      active.set(STEPS.length);
-    } else {
-      active.set(0);
-      play();
-    }
-  }
-
-  const finished = active() >= STEPS.length;
-  const shown = finished
-    ? STEPS.length - 1
-    : Math.min(Math.max(active(), 0), STEPS.length - 1);
+  const live = at() >= STEPS.length;
+  const done = STEPS.filter((_, i) => i < at());
 
   return (
-    <div>
-      <ol class="flex flex-col" aria-label="Sample deploy timeline">
-        {STEPS.map((step, i) => {
-          const isActive = !finished && i === active();
-          const isComplete = finished || i < active();
-          const state = isComplete ? "is-done" : isActive ? "is-active" : "is-todo";
+    <div class="panel">
+      <div class="panel-bar">
+        <span class="panel-label">Agent session</span>
+        <span class={live ? "panel-status is-live" : "panel-status"}>
+          <span class="panel-dot" aria-hidden="true" />
+          {live ? "Live" : "Building"}
+        </span>
+      </div>
+
+      <p class="panel-ask">
+        Make a pre-order page for Maple Street Bakery. Saturday pickup, 9 to 12.
+        Email me each order.
+      </p>
+
+      <ol class="panel-steps" aria-label="What the agent did">
+        {STEPS.map((s, i) => {
+          const state = i < at() ? "is-done" : i === at() ? "is-active" : "is-todo";
           return (
-            <li class={`tl-row flex gap-3 ${state}`}>
-              <div class="flex flex-col items-center">
-                <span class={`tl-node ${state}`} aria-hidden="true">
-                  {isComplete ? (
-                    <Lucide node={Check} />
-                  ) : isActive ? (
-                    <Lucide node={LoaderCircle} cls="spin" />
-                  ) : (
-                    <Lucide node={step.icon} />
-                  )}
-                </span>
-                {i < STEPS.length - 1 ? (
-                  <span
-                    class={"tl-rail" + (isComplete ? " is-done" : "")}
-                    aria-hidden="true"
-                  />
-                ) : null}
-              </div>
-              <div class="tl-body min-w-0 flex-1 pb-4">
-                <div class="flex items-baseline justify-between gap-2">
-                  <p class="text-sm font-semibold">{step.title}</p>
-                  <span class="font-mono text-xs opacity-60">{step.time}</span>
-                </div>
-                {(isComplete || isActive) && (
-                  <p class="text-sm opacity-75">{step.detail}</p>
-                )}
-                {(isComplete || isActive) && (
-                  <p class="mt-0.5 truncate font-mono text-xs opacity-60">
-                    {isActive ? "working…" : step.log}
-                  </p>
-                )}
-              </div>
+            <li key={s.title} class={`panel-step ${state}`}>
+              <span class="panel-mark" aria-hidden="true">
+                {state === "is-done" ? <Icon node={Check} /> : null}
+              </span>
+              <span class="panel-step-title">{s.title}</span>
+              <span class="panel-step-time">{state === "is-todo" ? "" : s.time}</span>
             </li>
           );
         })}
       </ol>
 
-      {finished ? (
-        <div>
-          <p
-            class="flex items-center gap-2 rounded-lg border border-success/40 bg-success/10 px-3 py-2"
-            role="status"
-          >
-            <span class="live-dot" aria-hidden="true" />
-            <span class="font-mono text-[13px] font-medium">
-              booking.outer.now is live
-            </span>
-          </p>
-          <Preview />
-        </div>
-      ) : (
-        <progress
-          class="progress progress-primary mt-1 w-full"
-          value={shown + 1}
-          max={STEPS.length + 1}
-          aria-label="Deploy progress"
-        />
-      )}
-      <p class="sr-only" aria-live="polite">
-        {finished
-          ? `Deploy finished: ${STEPS[STEPS.length - 1].title}.`
-          : `Deploy stage ${shown + 1} of ${STEPS.length}: ${STEPS[shown].title}.`}
-      </p>
+      <div class="panel-result" aria-live="polite">
+        {live ? (
+          <div class="panel-app">
+            <p class="panel-url">
+              <span class="panel-dot is-on" aria-hidden="true" />
+              maple-street-bakery.outer.now
+            </p>
+            <BakeryApp />
+          </div>
+        ) : (
+          <ul class="panel-log" aria-label="Build log">
+            {done.slice(-4).map((s) => (
+              <li key={s.log}>
+                <span class="panel-log-time">{s.time}</span> {s.log}
+              </li>
+            ))}
+            <li class="panel-log-now">{STEPS[Math.max(0, Math.min(at(), STEPS.length - 1))].title}…</li>
+          </ul>
+        )}
+      </div>
 
-      <div class="mt-3">
-        <button
-          type="button"
-          class="btn btn-sm btn-ghost gap-1.5"
-          onclick={replay}
-        >
+      <div class="panel-foot">
+        <span>Sample run, about a minute</span>
+        <button type="button" class="panel-replay" onclick={run}>
           Replay
         </button>
       </div>

@@ -1,10 +1,9 @@
-// Lab D ideas island: six prompt-built app mockups in a masonry column
-// layout, each led by the sentence that made it. Visitors filter by
-// category or cycle through the prompts; the cycled card is marked with
-// an ink border and its prompt reads out in the banner (aria-live).
+// Lab D ideas island: six apps, each led by the sentence that made it and
+// drawn in its own colors (real apps don't share Outer's palette).
+// Visitors filter by who the app is for. Also exports the MCP copy chip.
 
 import { atom, h } from "ilha";
-import { Check, Copy, Star, type IconNode } from "lucide";
+import { Check, Copy, type IconNode } from "lucide";
 
 function Glyph({ node, size = 14 }: { node: IconNode; size?: number }) {
   return (
@@ -14,10 +13,9 @@ function Glyph({ node, size = 14 }: { node: IconNode; size?: number }) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      stroke-width="1.5"
+      stroke-width="1.75"
       stroke-linecap="round"
       stroke-linejoin="round"
-      role="presentation"
       aria-hidden="true"
     >
       {node.map(([tag, attrs], i) => h(tag, { ...attrs, key: i }))}
@@ -31,6 +29,7 @@ interface Demo {
   id: string;
   name: string;
   slug: string;
+  tone: string;
   category: Category;
   prompt: string;
 }
@@ -40,137 +39,74 @@ const FILTERS: Array<"All" | Category> = ["All", "Home", "Work", "Community", "B
 const DEMOS: Demo[] = [
   {
     id: "chores",
-    name: "Family chore chart",
-    slug: "sunnyvale-chores",
+    name: "Chore chart",
+    slug: "okafor-chores",
+    tone: "t-sun",
     category: "Home",
     prompt: "Make a chore chart for our family where the kids earn stars each week.",
   },
   {
-    id: "standup",
-    name: "Team standup board",
-    slug: "acme-standup",
-    category: "Work",
-    prompt: "A standup board where our team posts an update every morning.",
-  },
-  {
-    id: "signup",
-    name: "Yoga class sign-up",
-    slug: "saturday-yoga",
-    category: "Community",
-    prompt: "A sign-up sheet for my Saturday yoga class with 20 spots.",
-  },
-  {
     id: "bakery",
-    name: "Bakery pre-orders",
+    name: "Maple Street Bakery",
     slug: "maple-street-bakery",
+    tone: "t-clay",
     category: "Business",
     prompt: "Take pre-orders for our bakery's Saturday sourdough run.",
   },
   {
-    id: "bookclub",
-    name: "Book-club tracker",
-    slug: "chapter-and-verse",
+    id: "signup",
+    name: "Saturday yoga",
+    slug: "saturday-yoga",
+    tone: "t-sage",
     category: "Community",
-    prompt: "Track what our book club is reading and who has finished.",
+    prompt: "A sign-up sheet for my Saturday yoga class with 20 spots and a waitlist.",
+  },
+  {
+    id: "standup",
+    name: "Standup",
+    slug: "fieldnotes-standup",
+    tone: "t-slate",
+    category: "Work",
+    prompt: "A board where our team posts what they did yesterday and what's next.",
   },
   {
     id: "rsvp",
-    name: "Wedding RSVP",
+    name: "Elena & Sam",
     slug: "elena-and-sam",
+    tone: "t-rose",
     category: "Home",
     prompt: "An RSVP page for our wedding with meal choices.",
   },
+  {
+    id: "bookclub",
+    name: "Chapter & Verse",
+    slug: "chapter-and-verse",
+    tone: "t-plum",
+    category: "Community",
+    prompt: "Track what our book club is reading and who has finished.",
+  },
 ];
-
-function Stars({ filled, total = 5 }: { filled: number; total?: number }) {
-  return (
-    <span class="inline-flex items-center gap-0.5" aria-label={`${filled} of ${total} stars`}>
-      {Array.from({ length: total }, (_, i) => (
-        <span key={i} class={i < filled ? "text-amber-500" : "text-base-300"} aria-hidden="true">
-          <Glyph node={Star} size={12} />
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function Frame({ demo, children }: { demo: Demo; children?: unknown }) {
-  return (
-    <div class="overflow-hidden rounded-lg border border-base-300 bg-base-100">
-      <div class="flex items-baseline justify-between gap-2 border-b border-base-300 bg-base-200/60 px-3 py-2">
-        <p class="truncate text-[13px] font-semibold">{demo.name}</p>
-        <p class="shrink-0 font-mono text-[11px] opacity-60">{demo.slug}.outer.now</p>
-      </div>
-      <div class="p-3">{children}</div>
-    </div>
-  );
-}
 
 function Mock({ id }: { id: string }) {
   if (id === "chores") {
     const rows = [
-      { name: "Maya", note: "tidy room ×3", stars: 4 },
-      { name: "Leo", note: "dishes ×2", stars: 3 },
-      { name: "Noah", note: "bins + dog walk", stars: 5 },
+      { name: "Maya", task: "Tidy room", stars: 4 },
+      { name: "Leo", task: "Dishes", stars: 3 },
+      { name: "Noah", task: "Walk Biscuit", stars: 5 },
     ];
     return (
-      <div>
-        <p class="mb-2 text-[11px] font-semibold">Week of Nov 24 · 12 stars so far</p>
-        <ul class="flex flex-col gap-1.5">
+      <div class="mock-body">
+        <p class="mock-caption">Week of Nov 24</p>
+        <ul class="mock-rows">
           {rows.map((r) => (
-            <li
-              key={r.name}
-              class="flex items-center justify-between gap-2 rounded-lg bg-base-200/70 px-2 py-1.5 text-[11px]"
-            >
+            <li key={r.name} class="mock-row">
               <span>
-                <span class="font-medium">{r.name}</span>
-                <span class="opacity-60"> · {r.note}</span>
+                <b>{r.name}</b> <span class="mock-dim">{r.task}</span>
               </span>
-              <Stars filled={r.stars} />
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  }
-  if (id === "standup") {
-    const cols = [
-      { title: "Yesterday", items: ["Shipped signup flow", "Fixed login redirect"] },
-      { title: "Today", items: ["RSVP page review", "Bakery slots copy"] },
-      { title: "Blocked", items: ["Waiting on logo file"] },
-    ];
-    return (
-      <div>
-        <p class="mb-2 text-[11px] font-semibold">Monday, Nov 30 · 6 people posted</p>
-        <div class="grid grid-cols-3 gap-1.5">
-          {cols.map((c) => (
-            <div key={c.title} class="rounded-lg bg-base-200/70 p-1.5">
-              <p class="mb-1 text-[9px] font-semibold uppercase tracking-wide opacity-60">{c.title}</p>
-              {c.items.map((t) => (
-                <p key={t} class="mb-1 rounded bg-base-100 px-1 py-0.5 text-[10px] leading-tight last:mb-0">
-                  {t}
-                </p>
-              ))}
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-  if (id === "signup") {
-    const names = ["Priya S.", "Tom H.", "Ana R.", "Jo K.", "Mara L.", "+ 9 more"];
-    return (
-      <div>
-        <div class="mb-2 flex items-center justify-between text-[11px]">
-          <span class="font-semibold">14 of 20 spots taken</span>
-          <span class="rounded-full bg-success/15 px-2 py-0.5 text-[10px] font-semibold text-success">6 left</span>
-        </div>
-        <progress class="progress progress-primary mb-2 h-1.5 w-full" value="14" max="20" aria-label="14 of 20 spots taken" />
-        <p class="mb-1.5 text-[11px] opacity-60">Next class: Saturday 9:00 AM, waitlist opens at 14</p>
-        <ul class="flex flex-wrap gap-1">
-          {names.map((n) => (
-            <li key={n} class="rounded-full bg-base-200 px-2 py-0.5 text-[10px] font-medium">
-              {n}
+              <span class="mock-stars" aria-label={`${r.stars} of 5 stars`}>
+                {"★".repeat(r.stars)}
+                <span class="mock-dim">{"★".repeat(5 - r.stars)}</span>
+              </span>
             </li>
           ))}
         </ul>
@@ -179,90 +115,96 @@ function Mock({ id }: { id: string }) {
   }
   if (id === "bakery") {
     const items = [
-      { name: "Country sourdough", note: "baked 6 AM", left: 12 },
-      { name: "Seeded rye", note: "baked 6 AM", left: 5 },
-      { name: "Morning buns ×4", note: "tomorrow", left: 0 },
+      { name: "Country sourdough", left: "12 left" },
+      { name: "Seeded rye", left: "5 left" },
+      { name: "Morning buns, 4", left: "Sold out" },
     ];
     return (
-      <div>
-        <p class="mb-2 text-[11px] font-semibold">Saturday run · pickup 9:00–12:00</p>
-        <ul class="flex flex-col gap-1.5">
+      <div class="mock-body">
+        <p class="mock-caption">Pickup Saturday, 9 to 12 · 17 orders</p>
+        <ul class="mock-rows">
           {items.map((t) => (
-            <li
-              key={t.name}
-              class="flex items-center justify-between gap-2 rounded-lg bg-base-200/70 px-2 py-1.5 text-[11px]"
-            >
-              <span>
-                <span class="font-medium">{t.name}</span>
-                <span class="opacity-60"> · {t.note}</span>
-              </span>
-              {t.left > 0 ? (
-                <span class="rounded-full bg-success/15 px-2 py-0.5 text-[10px] font-semibold text-success">{t.left} left</span>
-              ) : (
-                <span class="rounded-full bg-base-200 px-2 py-0.5 text-[10px] font-medium opacity-60">sold out</span>
-              )}
+            <li key={t.name} class="mock-row">
+              <b>{t.name}</b>
+              <span class={t.left === "Sold out" ? "mock-dim" : "mock-accent"}>{t.left}</span>
             </li>
           ))}
         </ul>
-        <p class="mt-2 text-[11px] opacity-60">17 orders in · pay at pickup</p>
       </div>
     );
   }
-  if (id === "bookclub") {
-    const books = [
-      { title: "The Berry Pickers", note: "8 of 8 finished", bar: "w-full bg-success" },
-      { title: "Martyr!", note: "5 of 8 finished", bar: "w-[62%] bg-primary" },
-      { title: "James", note: "up next · Dec 12", bar: "w-[12%] bg-primary" },
+  if (id === "signup") {
+    return (
+      <div class="mock-body">
+        <p class="mock-caption">Saturday 9:00 · Hall B</p>
+        <p class="mock-big">
+          14<span class="mock-dim">/20</span>
+        </p>
+        <div class="mock-meter" role="img" aria-label="14 of 20 spots taken">
+          <span class="mock-meter-fill w-[70%]" />
+        </div>
+        <p class="mock-foot">Priya, Tom, Ana, Jo and 10 more</p>
+      </div>
+    );
+  }
+  if (id === "standup") {
+    const posts = [
+      { who: "Ines", text: "Shipped the invoice export. Today: reminders." },
+      { who: "Dev", text: "Blocked on the logo file from Ana." },
     ];
     return (
-      <div>
-        <p class="mb-2 text-[11px] font-semibold">Chapter &amp; Verse · meets Dec 12</p>
-        <div class="flex flex-col gap-2">
-          {books.map((b) => (
-            <div key={b.title}>
-              <div class="mb-0.5 flex items-baseline justify-between gap-2 text-[11px]">
-                <span class="font-medium">{b.title}</span>
-                <span class="shrink-0 opacity-60">{b.note}</span>
-              </div>
-              <div class="h-1.5 overflow-hidden rounded-full bg-base-200" role="img" aria-label={`${b.title}: ${b.note}`}>
-                <div class={`h-full rounded-full ${b.bar}`} />
-              </div>
-            </div>
+      <div class="mock-body">
+        <p class="mock-caption">Monday · 6 of 7 posted</p>
+        <ul class="mock-posts">
+          {posts.map((p) => (
+            <li key={p.who}>
+              <b>{p.who}</b> {p.text}
+            </li>
           ))}
+        </ul>
+      </div>
+    );
+  }
+  if (id === "rsvp") {
+    return (
+      <div class="mock-body">
+        <p class="mock-caption">June 13 · 64 of 80 replied</p>
+        <div class="mock-choice">
+          <span class="is-on">Joyfully accepts</span>
+          <span>Regretfully declines</span>
+        </div>
+        <div class="mock-choice">
+          <span class="is-on">Chicken</span>
+          <span>Fish</span>
+          <span>Vegetarian</span>
         </div>
       </div>
     );
   }
-  // rsvp
+  const books = [
+    { title: "The Berry Pickers", note: "all 8 finished", fill: "w-full" },
+    { title: "James", note: "5 of 8", fill: "w-[62%]" },
+  ];
   return (
-    <div>
-      <p class="mb-1 text-[11px] font-semibold">Elena &amp; Sam · June 13, 4 PM</p>
-      <p class="mb-2 text-[11px] opacity-60">64 of 80 replied · deadline May 1</p>
-      <div class="mb-2 flex gap-1.5" aria-hidden="true">
-        <span class="rounded-full bg-neutral px-2.5 py-1 text-[10px] font-semibold text-neutral-content">
-          Joyfully accepts
-        </span>
-        <span class="rounded-full bg-base-200 px-2.5 py-1 text-[10px] font-medium opacity-70">
-          Regretfully declines
-        </span>
-      </div>
-      <div class="flex gap-1.5 text-[10px]" aria-hidden="true">
-        {["Chicken", "Fish", "Veg"].map((m, i) => (
-          <span
-            key={m}
-            class={`rounded-lg border px-2 py-1 ${i === 0 ? "border-neutral font-semibold" : "border-base-300 opacity-70"}`}
-          >
-            {m}
-          </span>
-        ))}
-      </div>
+    <div class="mock-body">
+      <p class="mock-caption">Next meeting Dec 12</p>
+      {books.map((b) => (
+        <div key={b.title} class="mock-book">
+          <p class="mock-row">
+            <b>{b.title}</b>
+            <span class="mock-dim">{b.note}</span>
+          </p>
+          <div class="mock-meter" role="img" aria-label={`${b.title}: ${b.note}`}>
+            <span class={`mock-meter-fill ${b.fill}`} />
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
 
 export function Ideas() {
   const filter = atom<"All" | Category>("All");
-
   const visible = () => {
     const f = filter();
     return f === "All" ? DEMOS : DEMOS.filter((d) => d.category === f);
@@ -270,7 +212,7 @@ export function Ideas() {
 
   return (
     <div>
-      <div class="mb-8 flex flex-wrap items-center gap-x-5 gap-y-2" role="group" aria-label="Filter ideas by category">
+      <div class="filters" role="group" aria-label="Filter ideas by who they're for">
         {FILTERS.map((f) => (
           <button
             key={f}
@@ -284,32 +226,44 @@ export function Ideas() {
         ))}
       </div>
 
-      <div class="masonry">
-        {visible().map((demo) => {
-          return (
-            <article
-              key={demo.id}
-              class="rounded-xl border border-base-300 bg-base-100 p-3"
-            >
-              <p class="prompt-quote mb-3 text-[15px] font-medium leading-snug">“{demo.prompt}”</p>
-              <Frame demo={demo}>
-                <Mock id={demo.id} />
-              </Frame>
-              <p class="mt-2 px-1 font-mono text-[11px] opacity-60">{demo.category}</p>
-            </article>
-          );
-        })}
+      <div class="ideas-grid">
+        {visible().map((d) => (
+          <article key={d.id} class={`idea ${d.tone}`}>
+            <p class="idea-prompt">
+              <span class="idea-q" aria-hidden="true">
+                “
+              </span>
+              {d.prompt}”
+            </p>
+            <div class="mock">
+              <div class="mock-head">
+                <span class="mock-name">{d.name}</span>
+                <span class="mock-slug">{d.slug}.outer.now</span>
+              </div>
+              <Mock id={d.id} />
+            </div>
+          </article>
+        ))}
       </div>
     </div>
   );
 }
 
-export function CopyMcp({ id }: { id?: string }) {
+export function CopyMcp({ id, tone = "light" }: { id?: string; tone?: "light" | "dark" }) {
   const MCP_URL = "https://outer.now/mcp";
   const copied = atom(false);
-  const inputId = id ?? "lab-d-mcp-url";
+  const inputId = id ?? "lab-d-mcp";
+  const copy = () => {
+    const done = () => {
+      copied.set(true);
+      window.setTimeout(() => copied.set(false), 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(MCP_URL).then(done, () => {});
+    }
+  };
   return (
-    <div class="mcp-row flex w-full max-w-xl flex-row items-center gap-2">
+    <div class={`mcp-chip ${tone === "dark" ? "is-dark" : ""}`}>
       <label class="sr-only" for={inputId}>
         The address your agent connects to
       </label>
@@ -318,32 +272,12 @@ export function CopyMcp({ id }: { id?: string }) {
         type="text"
         readonly
         value={MCP_URL}
-        class="input input-bordered min-w-0 flex-1 bg-base-100 font-mono text-sm"
+        class="mcp-input"
         onclick={(e: Event) => (e.target as HTMLInputElement).select()}
       />
-      <button
-        type="button"
-        class={copied() ? "btn btn-success shrink-0 px-4" : "btn btn-neutral shrink-0 px-4"}
-        onclick={() => {
-          const done = () => {
-            copied.set(true);
-            window.setTimeout(() => copied.set(false), 1600);
-          };
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(MCP_URL).then(done, () => {});
-          } else {
-            const area = document.createElement("textarea");
-            area.value = MCP_URL;
-            document.body.appendChild(area);
-            area.select();
-            document.execCommand("copy");
-            document.body.removeChild(area);
-            done();
-          }
-        }}
-      >
+      <button type="button" class="mcp-copy" onclick={copy}>
         <Glyph node={copied() ? Check : Copy} />
-        {copied() ? "Copied" : "Copy"}
+        <span>{copied() ? "Copied" : "Copy"}</span>
       </button>
     </div>
   );
