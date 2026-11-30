@@ -1,6 +1,6 @@
-// Admin All Apps view (admin-all-apps branch): the directory of every app
-// on Outer. Rendered inside the existing Admin account view; it fetches its
-// own data so the shell's account loaders stay untouched.
+// Admin All Apps view: the directory of every app on Outer. Its own
+// destination in ADMIN_VIEWS (`?t=admin-apps`, next to Admin and Users);
+// it fetches its own data so the shell's account loaders stay untouched.
 //
 // Reads go through GET /api/console/admin/apps (404 for non-admins). Opening
 // a row navigates to the normal Console app views, where the server grants

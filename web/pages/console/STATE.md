@@ -14,8 +14,9 @@ each: states, writer, known gap.
 - `loadMoreActions` page: dropped unless the full key still matches.
 - Inline logs refresh: same key check before writing `logs`.
 - Gap: account/admin panels still use bare `epoch` checks, not keys.
-- Admin Users destination (`loading|loadingMore|error`, `pending` action
-  slot in `views/admin-users.tsx`): its own ADMIN_VIEWS entry; the card
+- Admin Users and Apps destinations (`loading|loadingMore|error`, `pending`
+  action slot in `views/admin-users.tsx`, filter drafts in
+  `views/admin-apps.tsx`): their own ADMIN_VIEWS entries; each card
   fetches its own pages, `Load more` appends. Gap: no key gate — a slow
   page from superseded filters can append to the new list.
 
@@ -65,9 +66,10 @@ each: states, writer, known gap.
 ## Information architecture (user + agent friendly)
 
 - Admin destinations live in one list: `ADMIN_VIEWS` in
-  `_islands/admin-nav.tsx`, rendered both as account-menu entries and as
-  the admin branch section nav (`AdminSectionNav`; hidden until a second
-  entry lands, so the parallel Users view slots in with one line).
+  `_islands/admin-nav.tsx` (Admin, Users, Apps), rendered as the admin
+  branch section nav (`AdminSectionNav`) and the command palette entries.
+  The rail account menu shows only the single "Admin" entry; Users and
+  Apps stay reachable via the section tabs and the palette.
 - The rail account menu deep-links Connections & keys and Usage & plan
   (one click from anywhere), not just the Account hub tab.
 - Mobile tab rows (app views, account tabs) are `<nav>` with

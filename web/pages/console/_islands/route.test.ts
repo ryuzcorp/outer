@@ -69,10 +69,11 @@ describe("account hub routes", () => {
     expect(readRoute().acctab).toBe("account");
   });
 
-  test("admin stays its own view", () => {
-    stubSearch("?t=admin");
-    const r = readRoute();
-    expect(r.view).toBe("admin");
+  test("admin destinations stay their own views", () => {
+    for (const view of ["admin", "admin-users", "admin-apps"]) {
+      stubSearch(`?t=${view}`);
+      expect(readRoute().view).toBe(view);
+    }
   });
 
   test("an ?app= slug survives the legacy mapping", () => {
