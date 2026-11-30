@@ -150,6 +150,19 @@ pub async fn set_collaborators(
             "pass at least one of add, remove: there is nothing to change",
         ));
     }
+    // A repeated address would half-apply (the first add invites before
+    // the second fails Duplicate), so duplicates refuse up front.
+    for list in [&adds, &removes] {
+        let mut seen = std::collections::HashSet::new();
+        for email in list {
+            let normalized = crate::auth::normalize_email(email);
+            if !seen.insert(normalized.clone()) {
+                return Err(ToolError::invalid_argument(format!(
+                    "{normalized:?} is listed twice"
+                )));
+            }
+        }
+    }
     // Validate every address (format, no self-invite, no overlap) before
     // applying any: a bad entry changes nothing.
     for email in adds.iter().chain(removes.iter()) {

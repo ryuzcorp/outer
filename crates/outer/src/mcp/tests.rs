@@ -3953,6 +3953,44 @@ async fn set_collaborators_net_capacity_refuses_cleanly() {
     assert_eq!(structured["removed"], json!(["amy@example.com"]));
 }
 
+/// A repeated address in one call refuses before anything applies: the
+/// first add must not invite before the second fails, and the same holds
+/// for removes. Normalization counts: `BO@x` duplicates `bo@x`.
+#[tokio::test]
+async fn set_collaborators_duplicate_addresses_refuse_cleanly() {
+    let (state, _) = setup().await;
+    let owner = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &owner, "groceries").await;
+    set_plan(&state, "ana@example.com", "pro").await;
+    for field in ["add", "remove"] {
+        let mut args = serde_json::Map::new();
+        args.insert("app".to_string(), json!("groceries"));
+        args.insert(
+            field.to_string(),
+            json!(["bo@example.com", "BO@example.com"]),
+        );
+        let (_, body) = call(
+            &state,
+            Some(&owner),
+            "set_collaborators",
+            Value::Object(args),
+        )
+        .await;
+        let err = is_error(&body);
+        assert_eq!(err["error"], "invalid_argument", "{field}");
+        assert!(
+            err["message"].as_str().unwrap().contains("is listed twice"),
+            "{field}: {err}"
+        );
+    }
+    // Zero rows: neither the add invited nor anything else applied.
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_collaborator")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 /// A collaborator's `open_app` include of an owner-only section fails the
 /// whole call with the same `forbidden` the old list tools returned; the
 /// `secrets` section stays member-visible (names only, never values).

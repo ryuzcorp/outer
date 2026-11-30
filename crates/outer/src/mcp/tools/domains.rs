@@ -218,3 +218,31 @@ pub async fn set_domain(input: SetDomainInput, ctx: &Ctx<'_>) -> Result<Value, T
     }
     add_one(ctx, &app, &hostname).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SetDomainInput;
+
+    #[test]
+    fn set_input_requires_hostname_nullable() {
+        // `hostname` is required in the schema (missing is the caller's
+        // bug) but nullable: a string adds, an explicit null removes.
+        let schema = serde_json::to_value(schemars::schema_for!(SetDomainInput)).unwrap();
+        let names: Vec<&str> = schema
+            .pointer("/required")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            names.contains(&"hostname"),
+            "hostname must be required: {names:?}"
+        );
+        assert!(names.contains(&"app"), "app must be required: {names:?}");
+        assert_eq!(
+            schema.pointer("/properties/hostname/type"),
+            Some(&serde_json::json!(["string", "null"])),
+            "hostname must be a nullable string: {}",
+            schema.pointer("/properties/hostname").unwrap()
+        );
+    }
+}
