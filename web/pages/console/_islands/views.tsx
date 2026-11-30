@@ -326,7 +326,7 @@ function RequestsLine({
             />
           );
         })}
-        <polygon points={area} fill="currentColor" opacity="0.05" />
+        <polygon class="chart-data" points={area} fill="currentColor" opacity="0.08" />
         <polyline
           points={line((b) => b.s4xx + b.s5xx)}
           fill="none"
@@ -335,10 +335,13 @@ function RequestsLine({
           opacity="0.3"
         />
         <polyline
+          class="chart-data"
           points={line((b) => b.requests)}
           fill="none"
           stroke="currentColor"
           stroke-width="2"
+          stroke-linejoin="round"
+          stroke-linecap="round"
         />
         {first && last && (
           <g font-size="11" fill="currentColor" opacity="0.55">
@@ -438,10 +441,12 @@ function Bars({
           return (
             <g key={b.hour}>
               <rect
+                class="chart-data"
                 x={barX(i)}
                 y={padT + plotH - h}
                 width={bar}
                 height={h}
+                rx="1"
                 fill="currentColor"
               />
               <rect
@@ -710,7 +715,7 @@ function OverviewReady({
           <h2 class="card-title min-w-0 truncate" title="Requests">Requests</h2>
           <div class="flex shrink-0 items-center gap-4 text-xs opacity-60">
             <span class="flex min-w-0 items-center gap-1.5">
-              <span class="status status-neutral" aria-hidden="true" />
+              <span class="status status-primary" aria-hidden="true" />
               This period
             </span>
             <span class="flex min-w-0 items-center gap-1.5">
@@ -944,13 +949,13 @@ export function ActionsView({
     <section class="card card-border bg-base-100 min-w-0" aria-label="Agent actions">
       <div class="card-body min-w-0">
         <div class="min-w-0 overflow-x-auto">
-          <table class="table table-fixed w-full">
+          <table class="table table-fixed w-full min-w-[46rem]">
             <colgroup>
               <col class="w-20" />
-              <col class="w-24" />
-              <col class="w-28" />
+              <col class="w-36" />
+              <col class="w-36" />
               <col />
-              <col class="w-28" />
+              <col class="w-24" />
               <col class="w-20" />
             </colgroup>
             <thead>
@@ -1197,7 +1202,7 @@ export function DeploysView({
               {canRollback && (
                 <button
                   type="button"
-                  class="btn btn-xs btn-outline shrink-0"
+                  class="btn btn-sm btn-ghost border-base-300 shrink-0"
                   title={`Roll back to ${shortSha(d.sha)}`}
                   aria-label={`Roll back to ${shortSha(d.sha)}`}
                   onclick={() => confirmTarget.set(d)}

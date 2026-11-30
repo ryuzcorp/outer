@@ -6,12 +6,14 @@
    Vite does not see the island `.tsx` otherwise; verified: classes only
    appear with the explicit source). Nothing in this file reaches the docs:
    the shells link no Blume stylesheet.
-   Custom themes per https://daisyui.com/docs/themes/ : `outer` (default,
-   the reference look: soft light-gray base-200 canvas, white base-100
-   panels, near-black primary/neutral, large radii, zero depth/noise so
-   components never cast shadows) and `outer-dark` (follows the OS
-   preference). Surfaces below use the theme variables (`--color-base-*`),
-   so both themes apply with no extra rules.
+   Custom themes per https://daisyui.com/docs/themes/ : `outer` (default)
+   and `outer-dark` (follows the OS preference). Both share the marketing
+   site's palette: warm paper canvas (base-200), near-white panels
+   (base-100), warm hairlines (base-300), ink text and neutral buttons, and
+   one indigo for primary actions, the active nav icon and chart data.
+   Radii are tight (14px boxes, 8px fields) and nothing casts a shadow
+   (depth/noise 0). Surfaces below use the theme variables
+   (`--color-base-*`), so both themes apply with no extra rules.
    Component styling is daisyUI class names in the islands; what remains
    here is layout glue (the shell grid, rail, sidebar, scrolling main
    panel, charts, log viewer) plus the rail-tile frame and the status-dot
@@ -48,29 +50,29 @@
   name: "outer";
   default: true;
   color-scheme: light;
-  --color-base-100: oklch(100% 0 0);
-  --color-base-200: oklch(96.4% 0.0029 264.5);
-  --color-base-300: oklch(92.48% 0.0071 268.5);
-  --color-base-content: oklch(19.13% 0 0);
-  --color-primary: oklch(19.13% 0 0);
-  --color-primary-content: oklch(100% 0 0);
-  --color-secondary: oklch(46.02% 0.012 267.3);
-  --color-secondary-content: oklch(100% 0 0);
-  --color-accent: oklch(19.13% 0 0);
-  --color-accent-content: oklch(100% 0 0);
-  --color-neutral: oklch(19.13% 0 0);
-  --color-neutral-content: oklch(96.4% 0.0029 264.5);
-  --color-info: oklch(48.81% 0.1805 263);
-  --color-info-content: oklch(100% 0 0);
-  --color-success: oklch(51.16% 0.1271 150.3);
-  --color-success-content: oklch(100% 0 0);
-  --color-warning: oklch(50.78% 0.108 73.3);
-  --color-warning-content: oklch(100% 0 0);
-  --color-error: oklch(50.13% 0.1783 28.7);
-  --color-error-content: oklch(100% 0 0);
-  --radius-selector: 0.75rem;
-  --radius-field: 0.75rem;
-  --radius-box: 1.5rem;
+  --color-base-100: #fffefb;
+  --color-base-200: #f3f1ec;
+  --color-base-300: #e2ded5;
+  --color-base-content: #141310;
+  --color-primary: #3d2ef2;
+  --color-primary-content: #ffffff;
+  --color-secondary: #5d5a53;
+  --color-secondary-content: #ffffff;
+  --color-accent: #3d2ef2;
+  --color-accent-content: #ffffff;
+  --color-neutral: #141310;
+  --color-neutral-content: #f3f1ec;
+  --color-info: #2f5bd3;
+  --color-info-content: #ffffff;
+  --color-success: #1e7a4c;
+  --color-success-content: #ffffff;
+  --color-warning: #94620c;
+  --color-warning-content: #ffffff;
+  --color-error: #b4321f;
+  --color-error-content: #ffffff;
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.875rem;
   --size-selector: 0.25rem;
   --size-field: 0.25rem;
   --border: 1px;
@@ -82,29 +84,29 @@
   name: "outer-dark";
   prefersdark: true;
   color-scheme: dark;
-  --color-base-100: oklch(21.3% 0.0085 264.4);
-  --color-base-200: oklch(18.09% 0.0052 248.1);
-  --color-base-300: oklch(30.41% 0.0138 261.7);
-  --color-base-content: oklch(95.79% 0.0029 264.5);
-  --color-primary: oklch(95.79% 0.0029 264.5);
-  --color-primary-content: oklch(21.3% 0.0085 264.4);
-  --color-secondary: oklch(79.1% 0.0108 261.8);
-  --color-secondary-content: oklch(18.09% 0.0052 248.1);
-  --color-accent: oklch(95.79% 0.0029 264.5);
-  --color-accent-content: oklch(18.09% 0.0052 248.1);
-  --color-neutral: oklch(95.79% 0.0029 264.5);
-  --color-neutral-content: oklch(18.09% 0.0052 248.1);
-  --color-info: oklch(78.49% 0.0924 265.9);
-  --color-info-content: oklch(18.09% 0.0052 248.1);
-  --color-success: oklch(81.74% 0.1234 155);
-  --color-success-content: oklch(18.09% 0.0052 248.1);
-  --color-warning: oklch(82.93% 0.1155 86.5);
-  --color-warning-content: oklch(18.09% 0.0052 248.1);
-  --color-error: oklch(79.65% 0.0972 24.1);
-  --color-error-content: oklch(18.09% 0.0052 248.1);
-  --radius-selector: 0.75rem;
-  --radius-field: 0.75rem;
-  --radius-box: 1.5rem;
+  --color-base-100: #1b1a18;
+  --color-base-200: #121110;
+  --color-base-300: #2f2d29;
+  --color-base-content: #f2efe8;
+  --color-primary: #8b83ff;
+  --color-primary-content: #0f0c33;
+  --color-secondary: #b5b0a6;
+  --color-secondary-content: #121110;
+  --color-accent: #8b83ff;
+  --color-accent-content: #0f0c33;
+  --color-neutral: #f2efe8;
+  --color-neutral-content: #141310;
+  --color-info: #8fb0ff;
+  --color-info-content: #121110;
+  --color-success: #7fd9a8;
+  --color-success-content: #121110;
+  --color-warning: #e8c072;
+  --color-warning-content: #121110;
+  --color-error: #f0998a;
+  --color-error-content: #121110;
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.875rem;
   --size-selector: 0.25rem;
   --size-field: 0.25rem;
   --border: 1px;
@@ -129,6 +131,23 @@ body {
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-primary) 22%, transparent);
+}
+
+/* Figures line up in every table, stat and timestamp column. */
+.table,
+.stat-value,
+.stat-desc {
+  font-variant-numeric: tabular-nums;
+}
+
+/* daisyUI draws `card-border` in base-200, which nearly matches the panel
+   it sits on, so cards read as blurred shapes. One hairline everywhere. */
+.card-border {
+  border-color: var(--color-base-300);
 }
 
 /* --- App frame --------------------------------------------------------- */
@@ -378,7 +397,12 @@ a.rail-tile:hover {
 
 /* --- Charts ------------------------------------------------------------ */
 
+/* daisyUI lays `.card figure` out as a centered flex row, which put the
+   bar chart's axis caption beside the plot instead of under it. */
 .chart-block {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   margin: 0;
   min-width: 0;
   color: var(--color-base-content);
@@ -386,7 +410,14 @@ a.rail-tile:hover {
 
 .chart-block svg {
   display: block;
+  width: 100%;
   height: auto;
+}
+
+/* Data marks (lines, areas, bars) take the accent; axes and gridlines keep
+   the muted ink they inherit. */
+.chart-data {
+  color: var(--color-primary);
 }
 
 /* --- Logs -------------------------------------------------------------- */
@@ -593,15 +624,19 @@ a.rail-tile:hover {
   }
 }
 
-/* The reference's look: the brand tile is a dark rounded square, and the
-   selected sidebar row is a soft gray, not daisyUI's filled primary. */
+/* The brand tile is the bare mark at full strength; the selected sidebar
+   row is a soft fill with an indigo icon, not daisyUI's filled primary. */
 .rail-logo {
-  @apply bg-neutral text-neutral-content;
+  opacity: 1;
 }
 .side .menu :where(li > .menu-active),
 .side .menu :where(li > a.menu-active),
 .d1-rail .menu :where(li > .menu-active) {
   @apply bg-base-200 text-base-content font-medium;
+}
+.side .menu :where(li > a.menu-active) svg,
+.d1-rail .menu :where(li > .menu-active) svg {
+  color: var(--color-primary);
 }
 
 /* The mobile drawer still covers the rail (rail z-index 20 > daisyUI's 10). */

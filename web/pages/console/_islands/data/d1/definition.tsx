@@ -9,7 +9,7 @@ import type { D1TableSchema } from "./types.ts";
 export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
   <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
     <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold tracking-wide uppercase opacity-60">
+      <h2 class="m-0 text-sm font-semibold opacity-60">
         Columns
       </h2>
       <div class="overflow-x-auto">
@@ -47,7 +47,7 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
     </section>
 
     <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold tracking-wide uppercase opacity-60">
+      <h2 class="m-0 text-sm font-semibold opacity-60">
         Indexes
       </h2>
       {schema.indexes.length === 0 ? (
@@ -77,7 +77,7 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
     </section>
 
     <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold tracking-wide uppercase opacity-60">
+      <h2 class="m-0 text-sm font-semibold opacity-60">
         Foreign keys
       </h2>
       {schema.foreign_keys.length === 0 ? (
@@ -107,7 +107,7 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
     </section>
 
     <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold tracking-wide uppercase opacity-60">
+      <h2 class="m-0 text-sm font-semibold opacity-60">
         CREATE statement
       </h2>
       {schema.sql === null ? (
