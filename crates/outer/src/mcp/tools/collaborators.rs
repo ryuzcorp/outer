@@ -49,6 +49,36 @@ pub(crate) async fn list_data(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<V
     ))
 }
 
+/// The collaborator-cap refusal both the pre-check and the apply path
+/// report: same code, message and extras either way.
+fn quota_error(ctx: &Ctx<'_>, app: &crate::apps::App, limit: u64, used: u64) -> ToolError {
+    super::with_plans(
+        ToolError::quota_exceeded(
+            format!("app quota: {limit} collaborator(s) allowed on {}", app.slug),
+            if limit == crate::limits::FREE_COLLABORATORS {
+                format!(
+                    "{} already has its Free collaborator. Pro allows up to {} per app — plans: {plans_url}.",
+                    app.slug,
+                    crate::limits::PRO_COLLABORATORS,
+                    plans_url = ctx.state.plans_url(),
+                )
+            } else {
+                format!(
+                    "{} already has the maximum {} collaborators. Plans: {plans_url}.",
+                    app.slug,
+                    limit,
+                    plans_url = ctx.state.plans_url(),
+                )
+            },
+            "collaborators",
+            limit,
+            used,
+            None,
+        ),
+        &ctx.state.plans_url(),
+    )
+}
+
 async fn add_one(ctx: &Ctx<'_>, app: &crate::apps::App, email: &str) -> Result<Value, ToolError> {
     let caller = super::authed(ctx)?;
     match collaborators::add(
@@ -65,31 +95,7 @@ async fn add_one(ctx: &Ctx<'_>, app: &crate::apps::App, email: &str) -> Result<V
             "app": app.slug,
             "collaborator": collaborator_json(&collaborator),
         })),
-        Err(AddError::LimitReached { limit }) => Err(super::with_plans(
-            ToolError::quota_exceeded(
-                format!("app quota: {limit} collaborator(s) allowed on {}", app.slug),
-                if limit == crate::limits::FREE_COLLABORATORS {
-                    format!(
-                        "{} already has its Free collaborator. Pro allows up to {} per app — plans: {plans_url}.",
-                        app.slug,
-                        crate::limits::PRO_COLLABORATORS,
-                        plans_url = ctx.state.plans_url(),
-                    )
-                } else {
-                    format!(
-                        "{} already has the maximum {} collaborators. Plans: {plans_url}.",
-                        app.slug,
-                        limit,
-                        plans_url = ctx.state.plans_url(),
-                    )
-                },
-                "collaborators",
-                limit,
-                limit,
-                None,
-            ),
-            &ctx.state.plans_url(),
-        )),
+        Err(AddError::LimitReached { limit }) => Err(quota_error(ctx, app, limit, limit)),
         Err(AddError::InvalidEmail(_)) => Err(ToolError::invalid_argument(format!(
             "{email:?} is not an address that can be invited to {}",
             app.slug
@@ -195,16 +201,24 @@ pub async fn set_collaborators(
             )));
         }
     }
-    let mut added = Vec::with_capacity(adds.len());
-    for email in &adds {
-        let one = add_one(ctx, &app, email).await?;
-        let address = one["collaborator"]["email"].clone();
-        added.push(address);
+    // Net capacity before applying anything: an add over capacity sends
+    // no invite at all, and removes land first so a swap on a full Free
+    // app fits.
+    let plan = super::plan_of(&ctx.state.pool, &app.owner_id).await?;
+    let limit = crate::limits::collaborator_limit(&plan);
+    if current.len() + adds.len() > removes.len() + limit as usize {
+        return Err(quota_error(ctx, &app, limit, current.len() as u64));
     }
     let mut removed = Vec::with_capacity(removes.len());
     for email in &removes {
         let one = remove_one(ctx, &app, email).await?;
         removed.push(one["email"].clone());
+    }
+    let mut added = Vec::with_capacity(adds.len());
+    for email in &adds {
+        let one = add_one(ctx, &app, email).await?;
+        let address = one["collaborator"]["email"].clone();
+        added.push(address);
     }
     let list = list_data(ctx, &app).await?;
     let members = list

@@ -28,6 +28,7 @@ pub(crate) mod secrets;
 
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::error::ToolError;
@@ -131,6 +132,18 @@ pub fn frame_untrusted(structured: Value) -> Value {
         }
         data => json!({"untrusted_notice": UNTRUSTED_NOTICE, "data": data}),
     }
+}
+
+/// Absent vs null for merged set/unset tools (`set_secret value`,
+/// `set_domain hostname`): a missing field is the caller's bug, an
+/// explicit null unsets. `#[serde(default)]` covers the absent case (no
+/// deserializer call, so `None`); a present value — null or string —
+/// deserializes as `Option<String>` and wraps to `Some`.
+pub(crate) fn opt_opt_string<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
 }
 
 /// Parse `args` (which must be an object, or missing) into the tool's input.

@@ -12,11 +12,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{internal, ok, owner_app, Ctx};
+use super::{internal, ok, opt_opt_string, owner_app, Ctx};
 use crate::mcp::error::ToolError;
 use crate::secrets;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 pub struct SetSecretInput {
     /// The app slug.
     pub app: String,
@@ -24,9 +24,38 @@ pub struct SetSecretInput {
     /// characters; platform-reserved names refused.
     pub key: String,
     /// The secret value (at most 4 KiB). Encrypted at rest, never shown
-    /// again. Null unsets the key.
-    #[serde(default)]
-    pub value: Option<String>,
+    /// again. Required: pass a string to set, null to unset.
+    #[serde(default, deserialize_with = "opt_opt_string")]
+    pub value: Option<Option<String>>,
+}
+
+/// Manual schema: `value` stays required (a missing field is the caller's
+/// bug) but nullable. The derive would mark any `#[serde(default)]` field
+/// optional, which would let agents omit the field and delete secrets.
+impl JsonSchema for SetSecretInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SetSecretInput".into()
+    }
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "The app slug.",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Worker-env name: uppercase letters, digits and `_`, at most 64 characters; platform-reserved names refused.",
+                },
+                "value": {
+                    "type": ["string", "null"],
+                    "description": "The secret value (at most 4 KiB). Encrypted at rest, never shown again. Required: pass a string to set, null to unset.",
+                },
+            },
+            "required": ["app", "key", "value"],
+        })
+    }
 }
 
 /// Never formats the value: tool inputs can land in logs and error reports.
@@ -35,7 +64,14 @@ impl std::fmt::Debug for SetSecretInput {
         f.debug_struct("SetSecretInput")
             .field("app", &self.app)
             .field("key", &self.key)
-            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .field(
+                "value",
+                &match &self.value {
+                    None => "absent",
+                    Some(None) => "unset",
+                    Some(Some(_)) => "<redacted>",
+                },
+            )
             .finish()
     }
 }
@@ -114,9 +150,12 @@ async fn unset_one(ctx: &Ctx<'_>, app: &crate::apps::App, key: &str) -> Result<V
 
 pub async fn set_secret(input: SetSecretInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
-    match input.value.as_deref() {
-        Some(value) => set_one(ctx, &app, &input.key, value).await,
-        None => unset_one(ctx, &app, &input.key).await,
+    match input.value {
+        Some(Some(value)) => set_one(ctx, &app, &input.key, &value).await,
+        Some(None) => unset_one(ctx, &app, &input.key).await,
+        None => Err(ToolError::invalid_argument(
+            "pass value to set, null to unset",
+        )),
     }
 }
 
@@ -129,7 +168,7 @@ mod tests {
         let input = SetSecretInput {
             app: "grocery".to_string(),
             key: "API_KEY".to_string(),
-            value: Some("super-secret-value".to_string()),
+            value: Some(Some("super-secret-value".to_string())),
         };
         let shown = format!("{input:?}");
         assert!(shown.contains("grocery"), "keeps context: {shown}");
@@ -150,5 +189,16 @@ mod tests {
             .unwrap_or_default();
         assert!(names.contains(&"key"), "key must be required: {names:?}");
         assert!(names.contains(&"app"), "app must be required: {names:?}");
+        assert!(
+            names.contains(&"value"),
+            "value must be required: {names:?}"
+        );
+        // Required but nullable: a string sets, an explicit null unsets.
+        assert_eq!(
+            schema.pointer("/properties/value/type"),
+            Some(&serde_json::json!(["string", "null"])),
+            "value must be a nullable string: {}",
+            schema.pointer("/properties/value").unwrap()
+        );
     }
 }

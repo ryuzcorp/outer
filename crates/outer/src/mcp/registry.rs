@@ -106,13 +106,23 @@ impl Hints {
         idempotent: true,
         open_world: true,
     };
-    /// Ends access or data for good (a revoked credential, a deleted app, a
-    /// replaced collaborator set). Repeating it reaches the same end state.
+    /// Ends access or data for good (a revoked credential, a deleted app).
+    /// Repeating it reaches the same end state.
     const DESTRUCTIVE: Self = Self {
         read_only: false,
         destructive: true,
         idempotent: true,
         open_world: false,
+    };
+    /// Ends access or data for good, and the add path reaches outside the
+    /// account: inviting a collaborator sends them an email. Repeating the
+    /// same call refuses (an add that is already a member is an error), so
+    /// it is not idempotent.
+    const DESTRUCTIVE_PUBLIC: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
     };
     /// Deploys code to a live or preview URL: it replaces what serves,
     /// publishes to the open web, and every run creates a new commit.
@@ -181,7 +191,10 @@ pub fn hints_for(name: &str) -> Option<Hints> {
         "set_domain" => Hints::OVERWRITE_PUBLIC,
         // Ends access or data for good: the same call reaches the same end
         // state, so repeating it is a no-op.
-        "revoke_access" | "delete_app" | "set_collaborators" => Hints::DESTRUCTIVE,
+        "revoke_access" | "delete_app" => Hints::DESTRUCTIVE,
+        // Replaces the collaborator set, and inviting one sends an email
+        // outside the account: destructive and open-world.
+        "set_collaborators" => Hints::DESTRUCTIVE_PUBLIC,
         _ => return None,
     })
 }
@@ -430,7 +443,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool::<draft_inputs::CheckInput>(
             "check",
-            "Verify your draft in the build sandbox: install, build, typecheck (when the template has tsconfig), lint and tests. Never deploys, never spends a code change; charges build minutes. Returns pass/fail with structured diagnostics [{file, line, col, code, severity, message}]. diff: true also returns the draft's unified diff (untrusted).",
+            "Verify your draft in the build sandbox: install, build, typecheck (when the template has tsconfig), lint and tests. Never deploys, never spends a code change; charges build minutes. Returns pass/fail with structured diagnostics [{file, line, col, code, severity, message}]. diff: true also returns the draft's unified diff. Untrusted: the diff may hold visitor text.",
             Account, false,
         ),
         tool::<draft_inputs::ShipInput>(
@@ -440,7 +453,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool_out::<code_inputs::HistoryInput>(
             "history",
-            "An app's commits, newest first, with the next_skip cursor — or pass sha for one commit's metadata, changed files and unified patch (untrusted).",
+            "An app's commits, newest first, with the next_skip cursor — or pass sha for one commit's metadata, changed files and unified patch. Untrusted: the patch may hold visitor text.",
             Account, true,
             output_schema(
                 &[
@@ -468,7 +481,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool_out::<runtime_inputs::DeployStatusInput>(
             "deploy_status",
-            "A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. wait: true blocks until it finishes. Pass preview: true for preview runs. log: true adds the build log (untrusted).",
+            "A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. wait: true blocks until it finishes. Pass preview: true for preview runs. log: true adds the build log. Untrusted: the log may hold visitor text.",
             Account, false,
             output_schema(
                 &[
@@ -875,5 +888,8 @@ mod hint_tests {
         // `set_domain` retires the old custom hostname and serves the app
         // at the new one.
         assert!(hints_for("set_domain").is_some_and(|h| h.destructive && h.open_world));
+        // `set_collaborators` ends access for the removed and invites the
+        // added by email outside the account: destructive and open-world.
+        assert!(hints_for("set_collaborators").is_some_and(|h| h.destructive && h.open_world));
     }
 }

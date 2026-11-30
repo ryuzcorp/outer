@@ -933,20 +933,22 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
     Ok(ok(summary, structured))
 }
 
-/// One `include` section: the old list output, or — for owner-only
-/// sections on a collaborator's call — the same `forbidden` refusal the
-/// old tool returned, embedded per section instead of failing the call.
+/// One `include` section: the old list output. `secrets` is member-visible
+/// (names and set times only, never values — as `list_secrets` was through
+/// `visible_app`); `collaborators`, `domain` and `backups` are owner-only,
+/// and a refused section fails the whole call with the same `forbidden`
+/// the old owner-only list tools returned.
 async fn include_section(
     ctx: &Ctx<'_>,
     app: &crate::apps::App,
     role: crate::collaborators::Role,
     section: &str,
 ) -> Result<Value, ToolError> {
-    if role != crate::collaborators::Role::Owner {
-        let err = ToolError::forbidden(format!("only the app owner may do this to {:?}", app.slug));
-        return Ok(json!({
-            "error": {"code": err.code, "message": err.message},
-        }));
+    if role != crate::collaborators::Role::Owner && section != "secrets" {
+        return Err(ToolError::forbidden(format!(
+            "only the app owner may do this to {:?}",
+            app.slug
+        )));
     }
     let out = match section {
         "collaborators" => super::collaborators::list_data(ctx, app).await,
@@ -967,16 +969,8 @@ async fn include_section(
                 "unknown include section {other:?}: expected collaborators, domain, secrets or backups"
             )));
         }
-    };
-    match out {
-        Ok(value) => Ok(value
-            .get("structuredContent")
-            .cloned()
-            .unwrap_or(Value::Null)),
-        Err(err) => Ok(json!({
-            "error": {"code": err.code, "message": err.message},
-        })),
-    }
+    }?;
+    Ok(out.get("structuredContent").cloned().unwrap_or(Value::Null))
 }
 
 #[cfg(test)]

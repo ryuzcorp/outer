@@ -13,14 +13,41 @@ use super::{ok, owner_app, plan_of, Ctx};
 use crate::apps::domains;
 use crate::mcp::error::ToolError;
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 pub struct SetDomainInput {
     /// The app slug.
     pub app: String,
-    /// The full domain name, e.g. `groceries.silva.family`. Null removes
-    /// the app's custom domain. A string while a different domain is set
-    /// is refused: set null first, then add the new one.
-    pub hostname: Option<String>,
+    /// The full domain name, e.g. `groceries.silva.family`. Required:
+    /// pass a string to add, null to remove. A string while a different
+    /// domain is set is refused: set null first, then add the new one.
+    #[serde(default, deserialize_with = "super::opt_opt_string")]
+    pub hostname: Option<Option<String>>,
+}
+
+/// Manual schema: `hostname` stays required (a missing field is the
+/// caller's bug) but nullable. The derive would mark any
+/// `#[serde(default)]` field optional, which would let agents omit the
+/// field and remove domains.
+impl JsonSchema for SetDomainInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SetDomainInput".into()
+    }
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "The app slug.",
+                },
+                "hostname": {
+                    "type": ["string", "null"],
+                    "description": "The full domain name, e.g. `groceries.silva.family`. Required: pass a string to add, null to remove. A string while a different domain is set is refused: set null first, then add the new one.",
+                },
+            },
+            "required": ["app", "hostname"],
+        })
+    }
 }
 
 /// A [`domains::DomainError`] as the MCP [`ToolError`] the tool and the
@@ -157,6 +184,11 @@ async fn remove_one(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, Tool
 pub async fn set_domain(input: SetDomainInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     let Some(hostname) = input.hostname else {
+        return Err(ToolError::invalid_argument(
+            "pass hostname to add, null to remove",
+        ));
+    };
+    let Some(hostname) = hostname else {
         return remove_one(ctx, &app).await;
     };
     // One domain per app: a string while a different hostname is set is

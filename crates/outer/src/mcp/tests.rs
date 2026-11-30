@@ -3215,7 +3215,7 @@ async fn secrets_set_list_unset_roundtrip_without_values() {
         &state,
         Some(&token),
         "set_secret",
-        json!({"app": "groceries", "key": "MAIL_KEY"}),
+        json!({"app": "groceries", "key": "MAIL_KEY", "value": null}),
     )
     .await;
     assert_eq!(
@@ -3237,11 +3237,43 @@ async fn secrets_set_list_unset_roundtrip_without_values() {
         &state,
         Some(&token),
         "set_secret",
-        json!({"app": "groceries", "key": "MAIL_KEY"}),
+        json!({"app": "groceries", "key": "MAIL_KEY", "value": null}),
     )
     .await;
     assert_eq!(is_error(&missing)["error"], "not_found");
 }
+
+/// `set_secret` splits an omitted `value` from an explicit null: absent
+/// is the caller's bug, null unsets, a string sets.
+#[tokio::test]
+async fn set_secret_absent_value_is_invalid_argument() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "set_secret",
+        json!({"app": "groceries", "key": "MAIL_KEY"}),
+    )
+    .await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    assert_eq!(err["message"], "pass value to set, null to unset");
+    // Nothing was touched: the key is still absent.
+    let (_, list) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries", "include": ["secrets"]}),
+    )
+    .await;
+    assert_eq!(
+        result(&list)["structuredContent"]["secrets"]["secrets"],
+        json!([])
+    );
+}
+
 #[tokio::test]
 async fn secrets_refuse_bad_names_reserved_values_and_strangers() {
     let (state, _) = setup().await;
@@ -3868,8 +3900,62 @@ async fn set_collaborators_adds_and_removes_in_one_call() {
     assert_eq!(members, vec!["bo@example.com", "cara@example.com"]);
 }
 
-/// A collaborator's `open_app` include refuses the owner-only sections per
-/// section with the same `forbidden` the old list tools returned.
+/// An add over capacity refuses before anything is applied: no invite
+/// goes out and the member list is untouched. A swap (remove + add) on a
+/// full Free app fits, because removes land first.
+#[tokio::test]
+async fn set_collaborators_net_capacity_refuses_cleanly() {
+    let (state, _) = setup().await;
+    let owner = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &owner, "groceries").await;
+    // Free allows 1: fill it, then try to add a second with no remove.
+    let filled = invite(&state, &owner, "groceries", "amy@example.com").await;
+    assert!(filled.get("isError").is_none());
+    let (_, body) = call(
+        &state,
+        Some(&owner),
+        "set_collaborators",
+        json!({"app": "groceries", "add": ["bo@example.com"]}),
+    )
+    .await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "quota_exceeded");
+    assert_eq!(err["limit"], 1);
+    assert_eq!(err["used"], 1);
+    // Nothing applied: still exactly amy, and bo got no invite row.
+    let (_, list) = call(
+        &state,
+        Some(&owner),
+        "open_app",
+        json!({"app": "groceries", "include": ["collaborators"]}),
+    )
+    .await;
+    let members = &result(&list)["structuredContent"]["collaborators"]["collaborators"];
+    assert_eq!(members.as_array().unwrap().len(), 1);
+    assert_eq!(members[0]["email"], "amy@example.com");
+    let invited: Option<String> =
+        sqlx::query_scalar("SELECT email FROM app_collaborator WHERE email = 'bo@example.com'")
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(invited, None, "no invite row for the refused add");
+    // A swap on the full Free app succeeds: the remove lands first.
+    let (_, body) = call(
+        &state,
+        Some(&owner),
+        "set_collaborators",
+        json!({"app": "groceries", "add": ["bo@example.com"], "remove": ["amy@example.com"]}),
+    )
+    .await;
+    assert!(result(&body).get("isError").is_none(), "{body}");
+    let structured = &result(&body)["structuredContent"];
+    assert_eq!(structured["added"], json!(["bo@example.com"]));
+    assert_eq!(structured["removed"], json!(["amy@example.com"]));
+}
+
+/// A collaborator's `open_app` include of an owner-only section fails the
+/// whole call with the same `forbidden` the old list tools returned; the
+/// `secrets` section stays member-visible (names only, never values).
 #[tokio::test]
 async fn open_app_include_refuses_owner_only_sections_for_collaborators() {
     let (state, _) = setup().await;
@@ -3878,17 +3964,48 @@ async fn open_app_include_refuses_owner_only_sections_for_collaborators() {
     let invited = invite(&state, &owner, "groceries", "bruno@example.com").await;
     assert!(invited.get("isError").is_none());
     let bob = api_key_for(&state, "bruno@example.com").await;
+    for section in ["collaborators", "domain", "backups"] {
+        let (_, body) = call(
+            &state,
+            Some(&bob),
+            "open_app",
+            json!({"app": "groceries", "include": [section]}),
+        )
+        .await;
+        let err = is_error(&body);
+        assert_eq!(err["error"], "forbidden", "section {section}");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("only the app owner"),
+            "section {section}: {err}"
+        );
+    }
+    // Secrets stay member-visible: names and set times, never values.
+    let (_, body) = call(
+        &state,
+        Some(&owner),
+        "set_secret",
+        json!({"app": "groceries", "key": "MAIL_KEY", "value": "v"}),
+    )
+    .await;
+    assert!(result(&body).get("isError").is_none());
     let (_, body) = call(
         &state,
         Some(&bob),
         "open_app",
-        json!({"app": "groceries", "include": ["collaborators", "secrets"]}),
+        json!({"app": "groceries", "include": ["secrets"]}),
     )
     .await;
     assert!(result(&body).get("isError").is_none());
-    let structured = &result(&body)["structuredContent"];
-    assert_eq!(structured["collaborators"]["error"]["code"], "forbidden");
-    assert_eq!(structured["secrets"]["error"]["code"], "forbidden");
+    let members = &result(&body)["structuredContent"]["secrets"]["secrets"];
+    assert_eq!(members.as_array().unwrap().len(), 1);
+    assert_eq!(members[0]["name"], "MAIL_KEY");
+    assert!(
+        members[0].get("value").is_none(),
+        "no values leak: {members}"
+    );
 }
 
 #[tokio::test]
@@ -4154,6 +4271,39 @@ async fn configure_app_validates_all_before_applying_any() {
     assert_eq!(structured["results"]["adults_only"]["adults_only"], true);
     assert_eq!(structured["results"]["rename"]["slug"], "pantry");
     assert_eq!(structured["results"]["rename"]["old_slug"], "groceries");
+}
+
+/// A taken rename target refuses during validation: a valid visibility
+/// change plus a claimed slug applies nothing.
+#[tokio::test]
+async fn configure_app_taken_slug_changes_nothing() {
+    let (state, _) = setup().await;
+    let ana = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &ana, "groceries").await;
+    create_app(&state, &ana, "pantry").await;
+    set_plan(&state, "ana@example.com", "pro").await;
+    let (_, body) = call(
+        &state,
+        Some(&ana),
+        "configure_app",
+        json!({"app": "groceries", "visibility": "public", "slug": "pantry"}),
+    )
+    .await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    assert!(
+        err["message"].as_str().unwrap().contains("already taken"),
+        "{err}"
+    );
+    // Nothing applied: visibility and slug both kept.
+    let visibility: String =
+        sqlx::query_scalar("SELECT visibility FROM app WHERE slug = 'groceries'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(visibility, "unlisted");
+    let (_, got) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
+    assert!(result(&got).get("isError").is_none());
 }
 
 /// `on` is a Pro feature, gated in the shared domain function: a Free
@@ -5232,7 +5382,7 @@ async fn add_list_remove_domain_round_trip() {
         &state,
         Some(&token),
         "set_domain",
-        json!({"app": "groceries"}),
+        json!({"app": "groceries", "hostname": null}),
     )
     .await;
     assert_eq!(is_error(&body)["error"], "not_found");
@@ -5245,6 +5395,25 @@ async fn add_list_remove_domain_round_trip() {
     )
     .await;
     assert_eq!(is_error(&body)["error"], "not_found");
+}
+
+/// `set_domain` splits an omitted `hostname` from an explicit null:
+/// absent is the caller's bug, null removes, a string adds.
+#[tokio::test]
+async fn set_domain_absent_hostname_is_invalid_argument() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "set_domain",
+        json!({"app": "groceries"}),
+    )
+    .await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    assert_eq!(err["message"], "pass hostname to add, null to remove");
 }
 
 /// Deleting an app removes its domain at Cloudflare too (spec §7.7): the

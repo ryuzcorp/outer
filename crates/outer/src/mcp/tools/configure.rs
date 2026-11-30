@@ -167,6 +167,15 @@ async fn validate(
                 input.app
             )));
         }
+        if crate::apps::get_by_slug(&ctx.state.pool, target)
+            .await
+            .map_err(super::internal)?
+            .is_some()
+        {
+            return Err(ToolError::invalid_argument(format!(
+                "slug {target:?} is already taken; pick another name"
+            )));
+        }
         crate::apps::validate_slug(target)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
         crate::apps::check_slug_profanity(ctx.state.jev.as_ref(), target, None, None)
@@ -309,6 +318,9 @@ pub async fn configure_app(input: ConfigureAppInput, ctx: &Ctx<'_>) -> Result<Va
         applied.push("request_review");
     }
     let mut final_slug = slug.clone();
+    // Rename last: every other field is already applied, and the target
+    // was checked free in validation — but a concurrent claim can still
+    // win the race, so the apply refusal names the taken slug.
     if let Some(target) = input.slug {
         let out = app_inputs::rename_inner(
             app_inputs::RenameAppInput {

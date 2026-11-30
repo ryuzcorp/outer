@@ -214,7 +214,7 @@ async fn api_visibility(
         &account,
         &app,
         admin,
-        "set_visibility",
+        "configure_app",
         &summary,
         result,
     )
@@ -288,7 +288,16 @@ async fn api_access(
     // credentials.
     let summary = format!("set_access {}", mode.as_str());
     let result = set_app_access(mcp, &app, mode, body.secret.as_deref()).await;
-    audited(mcp, &account, &app, admin, "set_access", &summary, result).await
+    audited(
+        mcp,
+        &account,
+        &app,
+        admin,
+        "configure_app",
+        &summary,
+        result,
+    )
+    .await
 }
 
 /// The domain call, shared by the access endpoint's three modes.
@@ -346,7 +355,7 @@ async fn api_adults_only(
         &account,
         &app,
         admin,
-        "set_adults_only",
+        "configure_app",
         &summary,
         result,
     )
@@ -403,7 +412,7 @@ async fn api_always_on(
         &account,
         &app,
         admin,
-        "set_always_on",
+        "configure_app",
         &summary,
         result,
     )
@@ -638,8 +647,8 @@ async fn set_app_secret(
     Ok(json!({"name": name, "updated_at": now, "applies": "next deploy"}))
 }
 
-/// `DELETE /api/console/apps/:slug/secrets/:name`: the MCP `unset_secret`
-/// path. Answers `{name}` plus when the removal takes effect.
+/// `DELETE /api/console/apps/:slug/secrets/:name`: the MCP `set_secret`
+/// unset path. Answers `{name}` plus when the removal takes effect.
 async fn api_secret_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -665,7 +674,7 @@ async fn api_secret_delete(
         Ok(json!({"name": name, "applies": "next deploy"}))
     }
     .await;
-    audited(mcp, &account, &app, admin, "unset_secret", &summary, result).await
+    audited(mcp, &account, &app, admin, "set_secret", &summary, result).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -743,7 +752,7 @@ async fn api_preview_promote(
         &account,
         &app,
         admin,
-        "promote_preview",
+        "preview",
         "promote preview to live",
         result,
     )
@@ -751,7 +760,7 @@ async fn api_preview_promote(
 }
 
 /// `POST /api/console/apps/:slug/preview/discard`: the MCP
-/// `discard_preview` path. Audited under `discard_preview`.
+/// `preview` discard path. Audited under `preview`.
 async fn api_preview_discard(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -775,7 +784,7 @@ async fn api_preview_discard(
         &account,
         &app,
         admin,
-        "discard_preview",
+        "preview",
         "discard preview",
         result,
     )
@@ -783,7 +792,7 @@ async fn api_preview_discard(
 }
 
 /// `POST /api/console/apps/:slug/rename {slug: "<new>"}`: the console side
-/// of MCP `rename_app` — the same domain function, the same daily-changes
+/// of MCP `configure_app` (rename) — the same domain function, the same daily-changes
 /// quota, and the audit row under the `rename_app` tool name with the
 /// "Console" client label. Answers `{slug, url}` for the new name; the
 /// Settings UI navigates there (console reads stay slug-addressed).
@@ -816,7 +825,7 @@ async fn api_rename(
                     &pool,
                     &app_id,
                     &account,
-                    "rename_app",
+                    "configure_app",
                     &summary,
                     &outcome,
                     error_code.as_deref(),
@@ -829,7 +838,7 @@ async fn api_rename(
                     &pool,
                     &app_id,
                     &account,
-                    "rename_app",
+                    "configure_app",
                     &summary,
                     error_code.as_deref(),
                     duration_ms,
@@ -840,7 +849,7 @@ async fn api_rename(
             }
         }
     };
-    let summary_for = |old: &str, new: &str| format!("rename_app {old} to {new}");
+    let summary_for = |old: &str, new: &str| format!("configure_app slug {old} to {new}");
     let new_slug: Option<String> = body
         .get("slug")
         .and_then(|v| v.as_str())

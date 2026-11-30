@@ -729,7 +729,7 @@ mod tests {
             );
         }
         assert!(rows.iter().any(|(_, tool, _)| tool == "app"));
-        assert!(rows.iter().any(|(_, tool, _)| tool == "set_visibility"));
+        assert!(rows.iter().any(|(_, tool, _)| tool == "configure_app"));
         // The owner sees the audit in the app's activity log.
         let (status, body) = send(&app, authed("/api/console/apps/groceries/actions", &ana)).await;
         assert_eq!(status, StatusCode::OK);
@@ -738,7 +738,7 @@ mod tests {
             .unwrap()
             .clone();
         assert!(
-            actions.iter().any(|a| a["tool"] == "set_visibility"
+            actions.iter().any(|a| a["tool"] == "configure_app"
                 && a["summary"]
                     .as_str()
                     .unwrap()
