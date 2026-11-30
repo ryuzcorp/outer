@@ -54,12 +54,17 @@
 //!   synthetic answers — unknown-host 404s, 431s, wake-failure 503s, the
 //!   unlisted `robots.txt` override — and the cello health gate path are
 //!   never counted.
-//! - **Retention:** [`prune`] deletes `metric_minute`, `path_hour` and
-//!   `visitor_day` rows older than 24 h for Free apps and 30 d for Pro,
-//!   joining `app.owner_id` to `account.plan` (`visitor_day` compares the
-//!   UTC-day key against the retention cutoff's day). The exception is an
-//!   app's first week of `visitor_day` rows, which is kept forever: the
-//!   spec §1.3 sharing signal is computed from it long after the app exists.
+//! - **Traffic (script-free analytics):** pageviews the proxy already sees —
+//!   GET document navigations with a 2xx upstream status, minus bots, health
+//!   and `/.outer/` paths — aggregate per UTC day and dimension
+//!   (`total/page/referrer/utm_source/country/device/browser`) into
+//!   `traffic_day`. No client script, no cookies: visitors are the same
+//!   salted per-day IP keys as `visitor_day` (never stored), pageviews are
+//!   additive, visitor counts upsert with `max()` restart-safety, at most
+//!   100 keys per (app, day, dim) fold into `(other)`, and rows prune with
+//!   the same plan-based retention as `visitor_day`. [`MetricsAgg::record_pageview`]
+//!   is the F2 contract: a later beacon handler records SPA navigations
+//!   through the same path.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -92,6 +97,21 @@ pub const MAX_VISITORS_PER_APP_DAY: usize = 100_000;
 /// Absolute cap on in-memory path entries (flood guard; normal traffic keeps
 /// one entry per distinct normalized path of the current hour).
 pub const MAX_PATH_ENTRIES: usize = 50_000;
+/// Distinct keys kept per (app, UTC day, traffic dimension); further keys
+/// fold into `(other)`.
+pub const MAX_TRAFFIC_KEYS_PER_DIM: usize = 100;
+/// Overflow bucket for traffic-dimension cardinality.
+pub const OTHER_KEY: &str = "(other)";
+/// Distinct visitor keys kept per (app, UTC day, dim, key); further
+/// distinct visitors still count as pageviews, just not as new uniques.
+pub const MAX_VISITORS_PER_TRAFFIC_KEY: usize = 10_000;
+/// Longest traffic-dimension key kept, in bytes (pages and utm sources).
+pub const MAX_TRAFFIC_KEY_BYTES: usize = 200;
+/// Longest `utm_source` kept, in bytes.
+pub const MAX_UTM_BYTES: usize = 64;
+/// Marker for an absent or same-host referrer, and for an unknown country.
+pub const DIRECT_REFERRER: &str = "(direct)";
+pub const UNKNOWN_COUNTRY: &str = "(unknown)";
 
 /// Latency bucket edges in milliseconds; bucket `i` holds
 /// `(edge[i-1], edge[i]]`, bucket 0 holds `[0, edge[0]]`, the last bucket
@@ -271,13 +291,6 @@ struct FlushedMinute {
     hist: [u64; HISTOGRAM_BUCKETS],
     visitors: usize,
 }
-
-#[derive(Default, Clone, Copy)]
-struct PathAgg {
-    requests: u64,
-    s5xx: u64,
-}
-
 /// One path delta plus where it actually persisted (a raw key can fold into
 /// `(other)` while keeping its own memory entry for the watermark).
 struct PersistedPath {
@@ -285,6 +298,29 @@ struct PersistedPath {
     db_path: String,
     requests: u64,
     s5xx: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PathAgg {
+    requests: u64,
+    s5xx: u64,
+}
+
+/// One traffic delta plus where it actually persisted (a raw key can fold
+/// into `(other)` while keeping its own memory entry for the watermark).
+struct PersistedTraffic {
+    mem_key: (String, i64, String, String),
+    db_key: String,
+    pageviews: u64,
+    visitors: u64,
+}
+
+/// One traffic cell: additive pageviews plus the day's salted visitor keys
+/// for one (app, day, dim, key).
+#[derive(Default)]
+struct TrafficAgg {
+    pageviews: u64,
+    visitors: HashSet<u64>,
 }
 
 struct Inner {
@@ -303,6 +339,18 @@ struct Inner {
     /// Last flushed set size per (app, day): flush upserts the absolute
     /// count, so only growth since this watermark ships.
     flushed_days: HashMap<(String, i64), usize>,
+    /// Pageviews and distinct visitor keys per (app, UTC day, dim, key):
+    /// the in-memory half of `traffic_day`. Dropped for days before
+    /// yesterday once flushed.
+    traffic: HashMap<(String, i64, String, String), TrafficAgg>,
+    /// Last flushed (pageviews, visitors) per (app, day, dim, key): flush
+    /// ships additive pageview deltas and upserts absolute visitor counts,
+    /// so only growth since this watermark ships.
+    flushed_traffic: HashMap<(String, i64, String, String), (u64, usize)>,
+    /// Distinct traffic keys admitted per (app, day, dim): the in-memory
+    /// half of the cardinality cap (the flush re-checks SQLite for the
+    /// restart half). Pruned with the day.
+    traffic_card: HashMap<(String, i64, String), usize>,
 }
 
 impl Inner {
@@ -316,6 +364,9 @@ impl Inner {
             path_card: HashMap::new(),
             visitor_days: HashMap::new(),
             flushed_days: HashMap::new(),
+            traffic: HashMap::new(),
+            flushed_traffic: HashMap::new(),
+            traffic_card: HashMap::new(),
         }
     }
 }
@@ -392,10 +443,56 @@ impl MetricsAgg {
         }
     }
 
-    /// Drop per-day visitor sets (and their watermarks) for days before
-    /// yesterday. Only call once the surviving counts are durable: the
-    /// max() upsert makes re-creating a dropped day safe, but an unflushed
-    /// drop would lose uniques.
+    /// Record one pageview across the seven traffic dimensions. Takes one
+    /// brief mutex; never awaits, never touches SQLite (the flush task does
+    /// that). This is the F2 contract: the proxy calls it for proxied
+    /// document navigations, and a later beacon handler calls it for SPA
+    /// navigations through the same path.
+    pub fn record_pageview(&self, app_id: &str, pv: Pageview<'_>) {
+        let day = day_of(pv.now_ms);
+        let mut inner = self.inner.lock().unwrap();
+        let visitor_key = pv.client_ip.map(|ip| inner.salt.key(pv.now_ms, ip));
+        let mut rows: Vec<(&str, String)> = Vec::with_capacity(7);
+        rows.push(("total", String::new()));
+        rows.push(("page", pv.page));
+        rows.push(("referrer", pv.referrer));
+        if let Some(utm) = pv.utm_source {
+            rows.push(("utm_source", utm));
+        }
+        rows.push(("country", pv.country));
+        rows.push(("device", pv.device));
+        rows.push(("browser", pv.browser));
+        for (dim, key) in rows {
+            let mut mem_key = (app_id.to_string(), day, dim.to_string(), key);
+            if mem_key.3 != OTHER_KEY && !inner.traffic.contains_key(&mem_key) {
+                let distinct = inner
+                    .traffic_card
+                    .get(&(mem_key.0.clone(), mem_key.1, mem_key.2.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if distinct >= MAX_TRAFFIC_KEYS_PER_DIM {
+                    mem_key.3 = OTHER_KEY.to_string();
+                } else {
+                    inner.traffic_card.insert(
+                        (mem_key.0.clone(), mem_key.1, mem_key.2.clone()),
+                        distinct + 1,
+                    );
+                }
+            }
+            let entry = inner.traffic.entry(mem_key).or_default();
+            entry.pageviews += 1;
+            if let Some(key) = visitor_key {
+                if entry.visitors.len() < MAX_VISITORS_PER_TRAFFIC_KEY {
+                    entry.visitors.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Drop per-day visitor and traffic sets (and their watermarks) for days
+    /// before yesterday. Only call once the surviving counts are durable:
+    /// the max() upserts make re-creating a dropped day safe, but an
+    /// unflushed drop would lose uniques.
     fn evict_old_days(inner: &mut Inner, now_ms: i64) {
         let keep_from = day_of(now_ms) - 1;
         inner.visitor_days.retain(|(_, day), _| *day >= keep_from);
@@ -428,7 +525,15 @@ impl MetricsAgg {
             day: i64,
             visitors: u64,
         }
-        let (minute_deltas, path_deltas, day_deltas, now_ms) = {
+        struct TrafficDelta {
+            app_id: String,
+            day: i64,
+            dim: String,
+            key: String,
+            pageviews: u64,
+            visitors: u64,
+        }
+        let (minute_deltas, path_deltas, day_deltas, traffic_deltas, now_ms) = {
             let inner = self.inner.lock().unwrap();
             let now_ms = crate::apps::now_ms();
             let mut minutes = Vec::new();
@@ -484,9 +589,30 @@ impl MetricsAgg {
                     });
                 }
             }
-            (minutes, paths, days, now_ms)
+            let mut traffic = Vec::new();
+            for (key, agg) in inner.traffic.iter() {
+                let flushed = inner.flushed_traffic.get(key).copied().unwrap_or((0, 0));
+                let pageviews = agg.pageviews - flushed.0;
+                let visitors = agg.visitors.len();
+                if pageviews == 0 && visitors <= flushed.1 {
+                    continue;
+                }
+                traffic.push(TrafficDelta {
+                    app_id: key.0.clone(),
+                    day: key.1,
+                    dim: key.2.clone(),
+                    key: key.3.clone(),
+                    pageviews,
+                    visitors: visitors as u64,
+                });
+            }
+            (minutes, paths, days, traffic, now_ms)
         };
-        if minute_deltas.is_empty() && path_deltas.is_empty() && day_deltas.is_empty() {
+        if minute_deltas.is_empty()
+            && path_deltas.is_empty()
+            && day_deltas.is_empty()
+            && traffic_deltas.is_empty()
+        {
             let mut inner = self.inner.lock().unwrap();
             Self::evict_old_days(&mut inner, now_ms);
             return Ok(FlushStats::default());
@@ -599,11 +725,82 @@ impl MetricsAgg {
             .execute(&mut *tx)
             .await?;
         }
+        // The cardinality cap must survive restarts: every dirty (app, day,
+        // dim) loads the keys SQLite already holds, and a key outside a full
+        // set folds into `(other)`. One indexed query per dirty group per
+        // flush; the in-memory cap in `record_pageview` keeps the common
+        // case from ever reaching the fold. The `total` row never folds.
+        let mut traffic_siblings: HashMap<(String, i64, String), HashSet<String>> = HashMap::new();
+        // Grouped rows for SQLite, plus the per-memory-key provenance the
+        // watermarks need (several raw keys can fold into one `(other)`).
+        let mut traffic_folded: HashMap<(String, i64, String, String), (u64, u64)> = HashMap::new();
+        let mut traffic_persisted: Vec<PersistedTraffic> = Vec::new();
+        for delta in traffic_deltas {
+            let mut db_key = delta.key.clone();
+            if delta.dim != "total" && delta.key != OTHER_KEY {
+                let group = (delta.app_id.clone(), delta.day, delta.dim.clone());
+                if !traffic_siblings.contains_key(&group) {
+                    let rows: Vec<String> = sqlx::query_scalar(
+                        "SELECT key FROM traffic_day WHERE app_id = ?1 AND day = ?2 AND dim = ?3",
+                    )
+                    .bind(&delta.app_id)
+                    .bind(delta.day)
+                    .bind(&delta.dim)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    traffic_siblings.insert(group.clone(), rows.into_iter().collect());
+                }
+                let set = traffic_siblings.get_mut(&group).expect("just inserted");
+                if set.contains(&delta.key) || set.len() < MAX_TRAFFIC_KEYS_PER_DIM {
+                    set.insert(delta.key.clone());
+                } else {
+                    db_key = OTHER_KEY.to_string();
+                }
+            }
+            let mem_key = (
+                delta.app_id.clone(),
+                delta.day,
+                delta.dim.clone(),
+                delta.key.clone(),
+            );
+            traffic_persisted.push(PersistedTraffic {
+                mem_key,
+                db_key: db_key.clone(),
+                pageviews: delta.pageviews,
+                visitors: delta.visitors,
+            });
+            let entry = traffic_folded
+                .entry((delta.app_id, delta.day, delta.dim, db_key))
+                .or_insert((0, 0));
+            entry.0 += delta.pageviews;
+            entry.1 = entry.1.max(delta.visitors);
+        }
+        // Pageviews ship additive deltas; visitors upsert absolute distinct
+        // counts with max(), so a restart mid-day (which resets the
+        // in-memory salted sets) never rewinds the row.
+        for ((app_id, day, dim, key), (pageviews, visitors)) in &traffic_folded {
+            sqlx::query(
+                "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (app_id, day, dim, key) DO UPDATE SET \
+                 pageviews = traffic_day.pageviews + excluded.pageviews, \
+                 visitors = max(traffic_day.visitors, excluded.visitors)",
+            )
+            .bind(app_id)
+            .bind(*day)
+            .bind(dim)
+            .bind(key)
+            .bind(*pageviews as i64)
+            .bind(*visitors as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         let stats = FlushStats {
             minutes: minute_deltas.len(),
             paths: folded.len(),
             visitor_days: day_deltas.len(),
+            traffic: traffic_folded.len(),
         };
         {
             let mut inner = self.inner.lock().unwrap();
@@ -682,6 +879,51 @@ impl MetricsAgg {
             inner
                 .path_card
                 .retain(|(_, hour), _| *hour >= hour_of(now_ms));
+            // Advance traffic watermarks by what actually persisted. Every
+            // memory key's pageview watermark consumes its own delta while
+            // its visitor watermark jumps to the flushed absolute count. A
+            // delta folded into `(other)` additionally moves the `(other)`
+            // row: both its cumulative pageviews and its watermark grow by
+            // the same amount (and its visitor watermark takes the max), so
+            // its own delta is unchanged and folded counts are never
+            // re-persisted. The raw key stays in memory and keeps folding
+            // on later records.
+            for persisted in traffic_persisted {
+                let PersistedTraffic {
+                    mem_key,
+                    db_key,
+                    pageviews,
+                    visitors,
+                } = persisted;
+                let flushed = inner.flushed_traffic.entry(mem_key.clone()).or_default();
+                flushed.0 += pageviews;
+                flushed.1 = visitors as usize;
+                if db_key != mem_key.3 {
+                    debug_assert_eq!(db_key, OTHER_KEY);
+                    let other_key = (
+                        mem_key.0.clone(),
+                        mem_key.1,
+                        mem_key.2.clone(),
+                        OTHER_KEY.to_string(),
+                    );
+                    let agg = inner.traffic.entry(other_key.clone()).or_default();
+                    agg.pageviews += pageviews;
+                    let flushed = inner.flushed_traffic.entry(other_key).or_default();
+                    flushed.0 += pageviews;
+                    flushed.1 = flushed.1.max(visitors as usize);
+                }
+            }
+            for key in inner.traffic.keys().cloned().collect::<Vec<_>>() {
+                let agg = inner.traffic.get(&key);
+                let flushed = inner.flushed_traffic.get(&key).copied().unwrap_or((0, 0));
+                let idle =
+                    agg.is_some_and(|a| a.pageviews == flushed.0 && a.visitors.len() <= flushed.1);
+                if idle && key.1 < day_of(now_ms) {
+                    inner.traffic.remove(&key);
+                    inner.flushed_traffic.remove(&key);
+                }
+            }
+
             // Day watermarks track absolute counts, so they just jump to
             // what this flush upserted.
             for delta in day_deltas {
@@ -710,12 +952,15 @@ pub struct FlushStats {
     pub paths: usize,
     /// Day rows upserted.
     pub visitor_days: usize,
+    /// Traffic rows touched (after `(other)` folding).
+    pub traffic: usize,
 }
 
 /// Delete per-plan expired rows: older than 24 h for Free apps and 30 d for
 /// Pro (spec §3). The plan lives on the account that owns the app. Returns
-/// `(metric_minute rows, path_hour rows, visitor_day rows)` deleted.
-pub async fn prune(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<(u64, u64, u64)> {
+/// `(metric_minute rows, path_hour rows, visitor_day rows, traffic_day rows)`
+/// deleted.
+pub async fn prune(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<(u64, u64, u64, u64)> {
     let free_cutoff = now_ms - crate::limits::FREE_LOG_RETENTION_MS;
     let pro_cutoff = now_ms - crate::limits::PRO_LOG_RETENTION_MS;
     // Literal statements (sqlx 0.9 rejects dynamic SQL): one per
@@ -763,7 +1008,25 @@ pub async fn prune(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<(u64, u64, 
         .await?
         .rows_affected();
     }
-    Ok((minutes, paths, days))
+    let mut traffic_days = 0;
+    for (cutoff, plan) in [(day_of(free_cutoff), "free"), (day_of(pro_cutoff), "pro")] {
+        traffic_days += sqlx::query(
+            // `traffic_day` keeps the same first-week exception as
+            // `visitor_day`: the rows are the durable per-app sharing
+            // record, and seven small rows per app per dim cost nothing.
+            "DELETE FROM traffic_day WHERE day < ?1 AND app_id IN \
+             (SELECT a.id FROM app a JOIN user c ON c.id = a.owner_id WHERE c.plan = ?2) \
+             AND NOT EXISTS (SELECT 1 FROM app a WHERE a.id = traffic_day.app_id \
+                 AND traffic_day.day >= a.created_at / 86400000 \
+                 AND traffic_day.day < a.created_at / 86400000 + 7)",
+        )
+        .bind(cutoff)
+        .bind(plan)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok((minutes, paths, days, traffic_days))
 }
 
 /// Flush every [`FLUSH_EVERY`], prune at most every [`PRUNE_EVERY`].
@@ -828,12 +1091,120 @@ pub struct PathStat {
     pub s5xx: i64,
 }
 
+/// One top entry of a traffic dimension: the key plus its pageviews and
+/// distinct visitors over the window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficEntry {
+    pub key: String,
+    pub pageviews: i64,
+    pub visitors: i64,
+}
+
+/// The six per-dimension top lists of the traffic view, each sorted by
+/// pageviews descending and capped at [`MAX_TRAFFIC_TOP`] entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficTop {
+    pub page: Vec<TrafficEntry>,
+    pub referrer: Vec<TrafficEntry>,
+    pub utm_source: Vec<TrafficEntry>,
+    pub country: Vec<TrafficEntry>,
+    pub device: Vec<TrafficEntry>,
+    pub browser: Vec<TrafficEntry>,
+}
+
+/// Script-free visitor analytics over `hours` ∈ {24, 168, 720} ending now:
+/// the `total` row's pageviews and visitors plus the six top lists.
+/// `visitors` sums the daily unique counts of every UTC day the window
+/// touches (same caveat as [`Summary`]: a visitor active on N days counts
+/// N times).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficSummary {
+    pub pageviews: i64,
+    pub visitors: i64,
+    pub top: TrafficTop,
+}
+
+/// Most entries one traffic top list carries: the console shows the same
+/// compact lists (the legacy top-paths list stays at 20/10).
+pub const MAX_TRAFFIC_TOP: usize = 10;
+
+/// Traffic dimensions in row order; `total` holds the app's daily totals.
+pub const TRAFFIC_DIMS: &[&str] = &[
+    "total",
+    "page",
+    "referrer",
+    "utm_source",
+    "country",
+    "device",
+    "browser",
+];
+
+/// Read `traffic_day` over the window: totals from `dim = 'total'` plus the
+/// top [`MAX_TRAFFIC_TOP`] keys per dimension, sorted by pageviews desc.
+pub async fn traffic_summary(
+    pool: &SqlitePool,
+    app_id: &str,
+    hours: i64,
+) -> anyhow::Result<TrafficSummary> {
+    anyhow::ensure!(
+        matches!(hours, 24 | 168 | 720),
+        "traffic window must be 24, 168 or 720 hours"
+    );
+    let now_ms = crate::apps::now_ms();
+    let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT dim, key, SUM(pageviews), SUM(visitors) FROM traffic_day \
+         WHERE app_id = ?1 AND day >= ?2 AND day <= ?3 GROUP BY dim, key",
+    )
+    .bind(app_id)
+    .bind(day_of(now_ms - hours * 3_600_000))
+    .bind(day_of(now_ms))
+    .fetch_all(pool)
+    .await?;
+    let mut totals = (0i64, 0i64);
+    let mut by_dim: HashMap<String, Vec<TrafficEntry>> = HashMap::new();
+    for (dim, key, pageviews, visitors) in rows {
+        if dim == "total" {
+            totals.0 += pageviews;
+            totals.1 += visitors;
+        } else if TRAFFIC_DIMS.contains(&dim.as_str()) {
+            by_dim.entry(dim).or_default().push(TrafficEntry {
+                key,
+                pageviews,
+                visitors,
+            });
+        }
+    }
+    let mut take = |dim: &str| {
+        let mut entries = by_dim.remove(dim).unwrap_or_default();
+        entries.sort_by(|a, b| {
+            b.pageviews
+                .cmp(&a.pageviews)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        entries.truncate(MAX_TRAFFIC_TOP);
+        entries
+    };
+    Ok(TrafficSummary {
+        pageviews: totals.0,
+        visitors: totals.1,
+        top: TrafficTop {
+            page: take("page"),
+            referrer: take("referrer"),
+            utm_source: take("utm_source"),
+            country: take("country"),
+            device: take("device"),
+            browser: take("browser"),
+        },
+    })
+}
+
 /// The console metrics view (spec §13.1): totals, latency percentiles and
-/// per-hour buckets over the window, plus top paths. `visitors` sums the
-/// daily unique counts of every UTC day the window touches (a 24 h window
+/// per-hour buckets over the window, plus top paths and the script-free
+/// traffic slice. `visitors` sums the daily unique counts of every UTC day
+/// the window touches (a 24 h window
 /// ending mid-day covers today and yesterday), so a visitor active on N
 /// days counts N times. `p50_ms`/`p95_ms` come from the merged histogram
-/// at bucket resolution.
+/// at bucket resolution. `traffic` covers the same window (see [`traffic_summary`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub requests: i64,
@@ -844,6 +1215,7 @@ pub struct Summary {
     pub p95_ms: u64,
     pub buckets: Vec<HourBucket>,
     pub top_paths: Vec<PathStat>,
+    pub traffic: TrafficSummary,
 }
 
 /// Rows read by the console branch (no HTTP here): totals, `p50`/`p95`,
@@ -935,6 +1307,7 @@ pub async fn summary(pool: &SqlitePool, app_id: &str, hours: i64) -> anyhow::Res
         })
         .collect();
 
+    let traffic = traffic_summary(pool, app_id, hours).await?;
     Ok(Summary {
         requests,
         visitors: visitors.0,
@@ -944,6 +1317,7 @@ pub async fn summary(pool: &SqlitePool, app_id: &str, hours: i64) -> anyhow::Res
         p95_ms: percentile_ms(&merged, 0.95),
         buckets,
         top_paths,
+        traffic,
     })
 }
 
@@ -1150,6 +1524,7 @@ mod tests {
                 minutes: 0,
                 paths: 0,
                 visitor_days: 0,
+                traffic: 0,
             }
         );
         let again: (i64,) =
@@ -1345,11 +1720,19 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(
+                "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) VALUES (?1, ?2, 'total', '', 1, 1)",
+            )
+            .bind(id)
+            .bind(day_of(at))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
-        let (minutes, paths, days) = prune(&pool, now_ms).await.unwrap();
+        let (minutes, paths, days, traffic) = prune(&pool, now_ms).await.unwrap();
         assert_eq!(
-            (minutes, paths, days),
-            (2, 2, 2),
+            (minutes, paths, days, traffic),
+            (2, 2, 2, 2),
             "the 8 d free row and the 31 d pro row, in every table"
         );
         let left: Vec<(String, i64)> =
@@ -1374,6 +1757,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["free-app", "pro-app", "pro-app"],
             "visitor_day keeps the same rows per plan"
+        );
+        let traffic_left: Vec<(String, i64)> =
+            sqlx::query_as("SELECT app_id, day FROM traffic_day ORDER BY app_id, day")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            traffic_left
+                .iter()
+                .map(|(a, _)| a.as_str())
+                .collect::<Vec<_>>(),
+            ["free-app", "pro-app", "pro-app"],
+            "traffic_day keeps the same rows per plan"
         );
     }
 
@@ -1409,7 +1805,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let (_, _, days) = prune(&pool, now_ms).await.unwrap();
+        let (_, _, days, _) = prune(&pool, now_ms).await.unwrap();
         assert_eq!(
             days, 2,
             "the two days after the first week and past the Free 24 h retention go"

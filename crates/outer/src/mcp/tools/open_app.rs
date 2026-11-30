@@ -877,7 +877,7 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
         );
     }
     next.push(
-        "app_metrics {app} shows requests, visitors, errors and latency; db_query {app, sql} reads live D1 rows (single SELECT only)".to_string(),
+        "app_metrics {app} shows requests, visitors, errors, latency and the visitor slice (top pages, referrers, sources, countries, devices, browsers); db_query {app, sql} reads live D1 rows (single SELECT only)".to_string(),
     );
     next.push(
         "examples lists ready features; add_example {app, name} commits one (customise with commit). examples {name} shows the README and file list".to_string(),

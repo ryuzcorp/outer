@@ -188,6 +188,27 @@ export interface MetricsBucket {
   s5xx: number;
 }
 
+export interface TrafficEntry {
+  key: string;
+  pageviews: number;
+  visitors: number;
+}
+
+export interface TrafficTop {
+  page: TrafficEntry[];
+  referrer: TrafficEntry[];
+  utm_source: TrafficEntry[];
+  country: TrafficEntry[];
+  device: TrafficEntry[];
+  browser: TrafficEntry[];
+}
+
+export interface TrafficSummary {
+  pageviews: number;
+  visitors: number;
+  top: TrafficTop;
+}
+
 export interface PathStat {
   path: string;
   requests: number;
@@ -203,6 +224,7 @@ export interface MetricsSummary {
   p95_ms: number;
   buckets: MetricsBucket[];
   top_paths: PathStat[];
+  traffic: TrafficSummary;
 }
 
 export interface ActionEntry {

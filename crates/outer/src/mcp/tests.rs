@@ -7608,6 +7608,86 @@ async fn app_metrics_shape_matches_the_console_source() {
 }
 
 #[tokio::test]
+async fn app_metrics_traffic_reports_top_dims() {
+    let (state, _) = setup().await;
+    let ana = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &ana, "groceries").await;
+    let id = app_id(&state, "groceries").await;
+    let now = crate::apps::now_ms();
+    let today = now.div_euclid(86_400_000);
+    for (dim, key, pageviews, visitors) in [
+        ("total", "", 7, 3),
+        ("page", "/", 5, 3),
+        ("page", "/about", 2, 1),
+        ("referrer", "search.example", 4, 2),
+        ("referrer", "(direct)", 3, 2),
+        ("utm_source", "newsletter", 2, 1),
+        ("country", "US", 6, 3),
+        ("device", "mobile", 4, 2),
+        ("browser", "Safari", 4, 2),
+    ] {
+        sqlx::query(
+            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(&id)
+        .bind(today)
+        .bind(dim)
+        .bind(key)
+        .bind(pageviews)
+        .bind(visitors)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    let (_, out) = call(
+        &state,
+        Some(&ana),
+        "app_metrics",
+        json!({"app": "groceries"}),
+    )
+    .await;
+    let traffic = &result(&out)["structuredContent"]["traffic"];
+    assert_eq!(traffic["pageviews"], 7);
+    assert_eq!(traffic["visitors"], 3);
+    let top = &traffic["top"];
+    assert_eq!(top["page"][0]["key"], "/");
+    assert_eq!(top["page"][0]["pageviews"], 5);
+    assert_eq!(top["page"][0]["visitors"], 3);
+    assert_eq!(top["page"][1]["key"], "/about");
+    assert_eq!(top["referrer"][0]["key"], "search.example");
+    assert_eq!(top["utm_source"][0]["key"], "newsletter");
+    assert_eq!(top["country"][0]["key"], "US");
+    assert_eq!(top["device"][0]["key"], "mobile");
+    assert_eq!(top["browser"][0]["key"], "Safari");
+    // Twelve keys in: the list stays capped at ten, best first.
+    for i in 0..12 {
+        sqlx::query(
+            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
+             VALUES (?1, ?2, 'page', ?3, 1, 1)",
+        )
+        .bind(&id)
+        .bind(today)
+        .bind(format!("/extra-{i}"))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+    let (_, capped) = call(
+        &state,
+        Some(&ana),
+        "app_metrics",
+        json!({"app": "groceries"}),
+    )
+    .await;
+    let pages = result(&capped)["structuredContent"]["traffic"]["top"]["page"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(pages, 10);
+}
+
+#[tokio::test]
 async fn app_metrics_collaborator_may_read() {
     let (state, _) = setup().await;
     let owner = pro_app(&state, "ana@example.com", "groceries").await;

@@ -2726,6 +2726,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) VALUES \
+             ('app-groceries', ?1, 'total', '', 12, 5), \
+             ('app-groceries', ?1, 'page', '/', 9, 4), \
+             ('app-groceries', ?1, 'referrer', 'search.example', 3, 2)",
+        )
+        .bind(now.div_euclid(86_400_000))
+        .execute(&pool)
+        .await
+        .unwrap();
         let session = login(&pool, "ana@example.com").await;
         let (status, headers, body) = send(
             &app,

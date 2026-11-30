@@ -95,6 +95,18 @@ pub async fn app_metrics(input: AppMetricsInput, ctx: &Ctx<'_>) -> Result<Value,
             "p50_ms": summary.p50_ms,
             "p95_ms": summary.p95_ms,
             "top_paths": top_paths,
+            "traffic": {
+                "pageviews": summary.traffic.pageviews,
+                "visitors": summary.traffic.visitors,
+                "top": {
+                    "page": to_entries(summary.traffic.top.page),
+                    "referrer": to_entries(summary.traffic.top.referrer),
+                    "utm_source": to_entries(summary.traffic.top.utm_source),
+                    "country": to_entries(summary.traffic.top.country),
+                    "device": to_entries(summary.traffic.top.device),
+                    "browser": to_entries(summary.traffic.top.browser),
+                },
+            },
         }),
     ))
 }
