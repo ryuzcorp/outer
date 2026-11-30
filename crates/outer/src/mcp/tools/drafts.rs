@@ -1,4 +1,4 @@
-//! The draft tools: `stage`, `diff_draft`, `check`, `ship`, `discard_draft`
+//! The draft tools: `stage`, `check {diff?}` and `ship {discard?}`
 //! (spec §1.5).
 //!
 //! A draft is per account per app: the staged ops in the full `commit` shapes
@@ -17,6 +17,7 @@
 //! applies with exact context against the base it was written for. Ship the
 //! draft (or discard it) before staging a different kind.
 
+use super::{authed, check_build_quota, internal, ok, ok_untrusted, visible_app, Ctx};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,7 +25,6 @@ use sqlx::SqlitePool;
 
 use super::code::{CommitInput, EditInput, FileWriteInput, InsertInput, LineEditInput, MoveInput};
 use super::diagnostics::parse_diagnostics;
-use super::{authed, check_build_quota, internal, ok, visible_app, Ctx};
 use crate::git::{DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite};
 use crate::mcp::error::ToolError;
 use crate::ops::noreply_author;
@@ -51,32 +51,27 @@ pub struct StageInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct DraftAppInput {
-    /// The app slug.
-    pub app: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CheckInput {
     /// The app slug.
     pub app: String,
+    /// Also return the draft's unified diff (untrusted: the patch may
+    /// hold visitor text).
+    pub diff: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ShipInput {
     /// The app slug.
     pub app: String,
-    /// Commit message, 1-500 chars.
-    pub message: String,
+    /// Commit message, 1-500 chars. Required unless `discard` is true
+    /// (which ignores it).
+    pub message: Option<String>,
     /// Wait for the deploy (default true). False returns immediately;
-    /// poll deploy_status.
+    /// poll deploy_status. Ignored with `discard`.
     pub wait: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct DiscardDraftInput {
-    /// The app slug.
-    pub app: String,
+    /// Drop the staged draft without deploying. The deployed app is
+    /// untouched; `message` and `wait` are ignored.
+    pub discard: Option<bool>,
 }
 
 /// The stored draft: base head plus staged ops.
@@ -382,15 +377,19 @@ pub async fn stage(input: StageInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
         summary,
         json!({
             "draft": {"app": app.slug, "base": base, "staged": ops_summary(&ops)},
-            "next": "diff_draft {app} shows the staged diff; check {app} verifies it; ship {app, message} deploys it as one commit",
+            "next": "check {app, diff: true} shows the staged diff; check {app} verifies it; ship {app, message} deploys it as one commit",
         }),
     ))
 }
 
-/// Show the staged unified diff, base head to draft tree.
-pub async fn diff_draft(input: DraftAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
-    let caller = authed(ctx)?;
+/// The staged unified diff, base head to draft tree: the `check`
+/// `{diff: true}` branch. Returns the draft summary, the structured
+/// draft object and the patch text (untrusted: it may hold visitor text).
+async fn diff_data(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    caller: &crate::auth::Principal,
+) -> Result<(String, Value, String), ToolError> {
     let draft = load_draft(&ctx.state.pool, &app.id, &caller.account_id)
         .await?
         .ok_or_else(|| ToolError::not_found(format!("no draft for {:?}", app.slug)))?;
@@ -422,19 +421,17 @@ pub async fn diff_draft(input: DraftAppInput, ctx: &Ctx<'_>) -> Result<Value, To
             })
         })
         .collect();
-    Ok(ok(
+    Ok((
         format!("Draft for {}: {} file(s) changed.", app.slug, files.len()),
         json!({
-            "draft": {
-                "app": app.slug,
-                "base": from,
-                "tree": to,
-                "files": files,
-                "patch": patch,
-                "truncated": truncated,
-            },
-            "next": "check {app} verifies the draft; ship {app, message} deploys it as one commit",
+            "app": app.slug,
+            "base": from,
+            "tree": to,
+            "files": files,
+            "patch": patch,
+            "truncated": truncated,
         }),
+        patch,
     ))
 }
 
@@ -496,31 +493,47 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
             diagnostics.len()
         )
     };
-    Ok(ok(
-        summary,
-        json!({
-            "check": {
-                "app": app.slug,
-                "status": status,
-                "steps": output.steps,
-                "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
-                "log_tail": crate::mcp::tools::tail_8k(&output.log),
-                "build_ms_charged": charged_ms,
-            },
-            "next": if status == "pass" {
-                "ship {app, message} deploys the draft as one commit".to_string()
-            } else {
-                "read the diagnostics, stage corrections, check again; discard_draft {app} drops it".to_string()
-            },
-        }),
-    ))
+    let check_json = json!({
+        "app": app.slug,
+        "status": status,
+        "steps": output.steps,
+        "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
+        "log_tail": crate::mcp::tools::tail_8k(&output.log),
+        "build_ms_charged": charged_ms,
+    });
+    let next = if status == "pass" {
+        "ship {app, message} deploys the draft as one commit".to_string()
+    } else {
+        "read the diagnostics, stage corrections, check again; ship {app, discard: true} drops it"
+            .to_string()
+    };
+    // The diff rides behind the §8.4 notice: the patch may hold visitor
+    // text. The plain answer stays trusted, like the old tool.
+    if input.diff.unwrap_or(false) {
+        let (diff_summary, draft_json, patch) = diff_data(ctx, &app, caller).await?;
+        return Ok(ok_untrusted(
+            format!("{summary} {diff_summary}"),
+            patch,
+            json!({"check": check_json, "draft": draft_json, "next": next}),
+        ));
+    }
+    Ok(ok(summary, json!({"check": check_json, "next": next})))
 }
 
 /// Ship the draft as ONE commit through the normal commit path (gate,
-/// deploy, one code change), then clear it. A head that moved under the
-/// draft rebases when the ops still apply cleanly, else answers `conflict`
+/// deploy, one code change), then clear it — or, with `discard: true`,
+/// drop the draft without deploying. A head that moved under the draft
+/// rebases when the ops still apply cleanly, else answers `conflict`
 /// with `current_sha` and keeps the draft.
 pub async fn ship(input: ShipInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+    if input.discard.unwrap_or(false) {
+        return discard_data(ctx, &input.app).await;
+    }
+    let Some(message) = input.message else {
+        return Err(ToolError::invalid_argument(
+            "ship needs a commit message (1-500 chars), or discard: true to drop the draft instead",
+        ));
+    };
     let (app, _) = visible_app(ctx, &input.app).await?;
     let caller = authed(ctx)?;
     let draft = load_draft(&ctx.state.pool, &app.id, &caller.account_id)
@@ -556,7 +569,7 @@ pub async fn ship(input: ShipInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
         )));
     }
     let rebased = head != draft.base_sha;
-    let commit_input = ship_input(&app.slug, input.message, head, &draft.ops, input.wait);
+    let commit_input = ship_input(&app.slug, message, head, &draft.ops, input.wait);
     let mut result = super::code::commit(commit_input, ctx).await?;
     // The commit exists now (the deploy may still have failed): clear the
     // draft exactly once, so a retry ships nothing twice.
@@ -567,9 +580,9 @@ pub async fn ship(input: ShipInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     Ok(result)
 }
 
-/// Drop the caller's draft. Always allowed; idempotent.
-pub async fn discard_draft(input: DiscardDraftInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
+/// Drop the caller's draft without deploying. Always allowed; idempotent.
+async fn discard_data(ctx: &Ctx<'_>, slug: &str) -> Result<Value, ToolError> {
+    let (app, _) = visible_app(ctx, slug).await?;
     let caller = authed(ctx)?;
     let dropped = clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
     Ok(ok(

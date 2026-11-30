@@ -204,9 +204,9 @@ async fn api_connections(State(state): State<super::AppState>, headers: HeaderMa
 }
 
 /// `POST /api/console/connections/{id}/revoke`: same domain function as
-/// MCP `revoke_connection`. A foreign or unknown id 404s exactly like a
-/// missing one; the console's own web session is not a grant and is
-/// unaffected by construction.
+/// MCP `revoke_access` (the connection half). A foreign or unknown id 404s
+/// exactly like a missing one; the console's own web session is not a
+/// grant and is unaffected by construction.
 async fn api_revoke_connection(
     State(state): State<super::AppState>,
     headers: HeaderMap,
@@ -231,8 +231,8 @@ async fn api_revoke_connection(
     accounts::record_account_action(
         &mcp.pool,
         &account.id,
-        "revoke_connection",
-        &format!("revoke_connection {id}"),
+        "revoke_access",
+        &format!("revoke_access {id}"),
         outcome,
         error_code,
         started,
@@ -331,8 +331,8 @@ struct RevokeKey {
 }
 
 /// `POST /api/console/api-keys/revoke {prefix}`: same domain function as
-/// MCP `revoke_api_key`. Unknown prefixes 404; the console's web session
-/// is not a key and is unaffected by construction.
+/// MCP `revoke_access` (the key half). Unknown prefixes 404; the console's
+/// web session is not a key and is unaffected by construction.
 async fn api_revoke_key(
     State(state): State<super::AppState>,
     headers: HeaderMap,
@@ -370,8 +370,8 @@ async fn api_revoke_key(
     accounts::record_account_action(
         &mcp.pool,
         &account.id,
-        "revoke_api_key",
-        &format!("revoke_api_key {prefix}"),
+        "revoke_access",
+        &format!("revoke_access {prefix}"),
         outcome,
         error_code,
         started,
@@ -906,7 +906,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tokens, 0);
-        let rows = audit_rows(&pool, &ana, "revoke_connection").await;
+        let rows = audit_rows(&pool, &ana, "revoke_access").await;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|(_, outcome)| outcome == "error"));
         assert!(rows.iter().any(|(_, outcome)| outcome == "ok"));
@@ -969,7 +969,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(audit_rows(&pool, &id, "create_api_key").await.len(), 1);
-        assert_eq!(audit_rows(&pool, &id, "revoke_api_key").await.len(), 2);
+        assert_eq!(audit_rows(&pool, &id, "revoke_access").await.len(), 2);
     }
 
     #[tokio::test]
@@ -1251,56 +1251,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_delete_account_uses_the_same_domain_path() {
+    async fn mcp_no_longer_offers_delete_account() {
+        // Account deletion stays in the console only: the MCP surface
+        // removed `delete_account`, so a tools/call for it is an unknown
+        // tool (-32602), and the app is untouched.
         let (app, pool) = setup().await;
         let ana = account(&pool, "ana@example.com").await;
         let key = api_key(&pool, &ana).await;
         create_app_via_mcp(&app, &key, "anaapp").await;
-
-        let call = |args: serde_json::Value| {
+        let (status, body, _) = send(
+            &app,
             Request::post("/mcp")
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {key}"))
                 .body(Body::from(
                     serde_json::to_vec(&serde_json::json!({
                         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "delete_account", "arguments": args},
+                        "params": {"name": "delete_account", "arguments": {"confirm": "ana@example.com"}},
                     }))
                     .unwrap(),
                 ))
-                .unwrap()
-        };
-        let (status, body, _) = send(
-            &app,
-            call(serde_json::json!({"confirm": "nope@example.com"})),
+                .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["isError"], true);
-        assert_eq!(
-            body["result"]["structuredContent"]["error"],
-            "invalid_argument"
-        );
+        assert_eq!(body["error"]["code"], -32602, "{body}");
         let apps_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE slug = 'anaapp'")
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(apps_left, 1);
-
-        let (status, body, _) = send(
-            &app,
-            call(serde_json::json!({"confirm": "ana@example.com"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["result"]["structuredContent"]["deleted"], true);
-        // The key died with the account: the next call is unauthenticated.
-        let (status, _, _) = send(
-            &app,
-            call(serde_json::json!({"confirm": "ana@example.com"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

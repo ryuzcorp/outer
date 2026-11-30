@@ -360,8 +360,8 @@ async fn initialize_negotiates_and_pins_instructions() {
     )
     .await;
     assert!(result(&authed).get("error").is_none());
-    let (_, keys) = call(&state, Some(&token), "list_api_keys", json!({})).await;
-    assert!(result(&keys)["structuredContent"]["keys"]
+    let (_, keys) = call(&state, Some(&token), "whoami", json!({})).await;
+    assert!(result(&keys)["structuredContent"]["api_keys"]
         .as_array()
         .unwrap()
         .iter()
@@ -540,7 +540,7 @@ async fn tools_list_is_identical_per_caller() {
     )
     .await;
     let anon = list(&anon);
-    assert_eq!(anon.len(), 59);
+    assert_eq!(anon.len(), 32);
     assert!(anon.contains(&"create_app".to_string()));
     assert!(anon.contains(&"add_example".to_string()));
     // Sign-in and key minting moved to the web (`/keys`), never MCP tools.
@@ -560,7 +560,7 @@ async fn tools_list_is_identical_per_caller() {
     .await;
     let authed = list(&authed);
     assert_eq!(authed, anon, "authentication does not change the list");
-    assert!(authed.contains(&"set_access".to_string()));
+    assert!(authed.contains(&"configure_app".to_string()));
 
     // The test admin sees the same rows: M1 has no admin tools.
     let admin = api_key_for(&state, "owner@example.com").await;
@@ -584,6 +584,69 @@ async fn removed_sign_in_tools_answer_unknown_tool() {
             json!({"email": "ana@example.com", "code": "000000"}),
         ),
         ("create_api_key", json!({"name": "laptop"})),
+        ("about", json!({})),
+        ("list_api_keys", json!({})),
+        ("revoke_api_key", json!({"prefix": "x"})),
+        ("list_connections", json!({})),
+        ("revoke_connection", json!({"id": "x"})),
+        ("delete_account", json!({"confirm": "ana@example.com"})),
+        ("get_app", json!({"app": "groceries"})),
+        ("request_review", json!({"app": "groceries"})),
+        (
+            "set_visibility",
+            json!({"app": "groceries", "visibility": "public"}),
+        ),
+        (
+            "set_always_on",
+            json!({"app": "groceries", "always_on": true}),
+        ),
+        (
+            "set_access",
+            json!({"app": "groceries", "access": {"mode": "open"}}),
+        ),
+        (
+            "set_adults_only",
+            json!({"app": "groceries", "adults_only": true}),
+        ),
+        ("share_app", json!({"app": "groceries"})),
+        ("rename_app", json!({"app": "groceries", "slug": "new"})),
+        (
+            "add_collaborator",
+            json!({"app": "groceries", "email": "b@example.com"}),
+        ),
+        (
+            "remove_collaborator",
+            json!({"app": "groceries", "email": "b@example.com"}),
+        ),
+        ("list_collaborators", json!({"app": "groceries"})),
+        (
+            "add_domain",
+            json!({"app": "groceries", "hostname": "x.example.com"}),
+        ),
+        ("remove_domain", json!({"app": "groceries"})),
+        ("list_domains", json!({"app": "groceries"})),
+        ("list_files", json!({"app": "groceries"})),
+        ("diff_draft", json!({"app": "groceries"})),
+        ("discard_draft", json!({"app": "groceries"})),
+        ("show_commit", json!({"app": "groceries", "sha": "abc"})),
+        ("promote_preview", json!({"app": "groceries"})),
+        ("discard_preview", json!({"app": "groceries"})),
+        ("deploy_log", json!({"app": "groceries"})),
+        (
+            "resolve_error",
+            json!({"app": "groceries", "fingerprint": "x"}),
+        ),
+        (
+            "ignore_error",
+            json!({"app": "groceries", "fingerprint": "x"}),
+        ),
+        (
+            "reopen_error",
+            json!({"app": "groceries", "fingerprint": "x"}),
+        ),
+        ("list_secrets", json!({"app": "groceries"})),
+        ("unset_secret", json!({"app": "groceries", "key": "K"})),
+        ("list_backups", json!({"app": "groceries"})),
     ] {
         let (status, body) = call(&state, Some(&token), name, args).await;
         assert_eq!(status, StatusCode::OK);
@@ -602,7 +665,7 @@ async fn removed_sign_in_tools_answer_unknown_tool() {
 async fn lazy_auth_gates_account_tools() {
     let (state, _) = setup().await;
     // Public tools run anonymously.
-    let (_, about) = call(&state, None, "about", json!({})).await;
+    let (_, about) = call(&state, None, "docs", json!({})).await;
     assert!(result(&about).get("isError").is_none());
     let (_, docs) = call(&state, None, "docs", json!({"topic": "ilha"})).await;
     assert!(result(&docs)["structuredContent"]["markdown"]
@@ -638,6 +701,35 @@ async fn lazy_auth_gates_account_tools() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// `docs` with no topic returns the overview: what, connect, rules and the
+/// topic list.
+#[tokio::test]
+async fn docs_without_topic_returns_the_overview() {
+    let (state, _) = setup().await;
+    let (_, body) = call(&state, None, "docs", json!({})).await;
+    assert!(result(&body).get("isError").is_none());
+    let structured = &result(&body)["structuredContent"];
+    for key in ["what", "connect", "rules", "plans", "topics"] {
+        assert!(structured.get(key).is_some(), "overview lacks {key}");
+    }
+}
+
+/// `open_app` refuses an unknown include section without failing the call.
+#[tokio::test]
+async fn open_app_unknown_include_section_is_invalid_argument() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries", "include": ["nope"]}),
+    )
+    .await;
+    assert_eq!(is_error(&body)["error"], "invalid_argument");
+}
+
 #[tokio::test]
 async fn registry_schemas_are_valid_json_schema() {
     for tool in registry() {
@@ -662,9 +754,7 @@ async fn registry_schemas_are_valid_json_schema() {
         vec![
             "read_files",
             "search_code",
-            "diff_draft",
-            "show_commit",
-            "deploy_log",
+            "history",
             "app_logs",
             "app_errors",
             "app_metrics",
@@ -686,8 +776,8 @@ async fn create_commit_read_history_roundtrip() {
     let (_, list) = call(
         &state,
         Some(&token),
-        "list_files",
-        json!({"app": "groceries"}),
+        "read_files",
+        json!({"app": "groceries", "list": ""}),
     )
     .await;
     let files = &result(&list)["structuredContent"]["files"];
@@ -775,7 +865,7 @@ async fn create_commit_read_history_roundtrip() {
     let (_, shown) = call(
         &state,
         Some(&token),
-        "show_commit",
+        "history",
         json!({"app": "groceries", "sha": sha2}),
     )
     .await;
@@ -789,7 +879,13 @@ async fn create_commit_read_history_roundtrip() {
         "patch is text-only"
     );
 
-    let (_, get) = call(&state, Some(&token), "get_app", json!({"app": "groceries"})).await;
+    let (_, get) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(result(&get)["structuredContent"]["status"], "running");
 
     // `public` is a Pro feature: upgrade before flipping visibility.
@@ -801,20 +897,23 @@ async fn create_commit_read_history_roundtrip() {
     let (_, vis) = call(
         &state,
         Some(&token),
-        "set_visibility",
+        "configure_app",
         json!({"app": "groceries", "visibility": "public"}),
     )
     .await;
-    assert_eq!(result(&vis)["structuredContent"]["visibility"], "public");
+    assert_eq!(
+        result(&vis)["structuredContent"]["results"]["visibility"]["visibility"],
+        "public"
+    );
 
     let (_, share) = call(
         &state,
         Some(&token),
-        "share_app",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "share": true}),
     )
     .await;
-    let share = &result(&share)["structuredContent"];
+    let share = &result(&share)["structuredContent"]["share"];
     assert!(share["text"]
         .as_str()
         .unwrap()
@@ -920,13 +1019,12 @@ async fn strangers_app_is_not_found_never_forbidden() {
     create_app(&state, &ana, "groceries").await;
 
     for (tool, args) in [
-        ("get_app", json!({"app": "groceries"})),
+        ("open_app", json!({"app": "groceries"})),
         ("open_app", json!({"app": "groceries"})),
         (
             "read_files",
             json!({"app": "groceries", "files": [{"path": "pages/index.tsx"}]}),
         ),
-        ("list_files", json!({"app": "groceries"})),
         ("history", json!({"app": "groceries"})),
         ("deploy_status", json!({"app": "groceries"})),
         ("app_logs", json!({"app": "groceries"})),
@@ -935,7 +1033,8 @@ async fn strangers_app_is_not_found_never_forbidden() {
             json!({"app": "groceries", "message": "hijack",
                    "writes": [{"path": "x.txt", "content": "x"}]}),
         ),
-        ("share_app", json!({"app": "groceries"})),
+        ("read_files", json!({"app": "groceries", "list": ""})),
+        ("open_app", json!({"app": "groceries", "share": true})),
     ] {
         let (_, body) = call(&state, Some(&bob), tool, args).await;
         assert_eq!(is_error(&body)["error"], "not_found", "tool {tool}");
@@ -949,6 +1048,28 @@ async fn strangers_app_is_not_found_never_forbidden() {
             .len(),
         0
     );
+}
+
+/// `read_files` takes exactly one of `files`/`list`: a shape failure, so
+/// JSON-RPC `-32602`, never an `isError` row.
+#[tokio::test]
+async fn read_files_files_and_list_are_exclusive() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    for args in [
+        json!({"app": "groceries"}),
+        json!({"app": "groceries", "files": ["AGENTS.md"], "list": ""}),
+    ] {
+        let (_, _, body) = post(
+            &state,
+            Some(&token),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_files", "arguments": args}}),
+        )
+        .await;
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+    }
 }
 
 #[tokio::test]
@@ -1434,8 +1555,8 @@ async fn blocked_and_failed_deploys_are_results_not_errors() {
     let (_, log) = call(
         &state,
         Some(&token),
-        "deploy_log",
-        json!({"app": "groceries"}),
+        "deploy_status",
+        json!({"app": "groceries", "log": true}),
     )
     .await;
     assert!(result(&log)["content"].as_array().unwrap()[1]["text"]
@@ -1615,8 +1736,8 @@ async fn account_key_and_connection_tools() {
         .await
         .unwrap();
 
-    let (_, listed) = call(&state, Some(&key), "list_api_keys", json!({})).await;
-    let keys = result(&listed)["structuredContent"]["keys"]
+    let (_, listed) = call(&state, Some(&key), "whoami", json!({})).await;
+    let keys = result(&listed)["structuredContent"]["api_keys"]
         .as_array()
         .unwrap();
     assert_eq!(keys.len(), 2);
@@ -1626,8 +1747,8 @@ async fn account_key_and_connection_tools() {
     let (_, revoked) = call(
         &state,
         Some(&key),
-        "revoke_api_key",
-        json!({"prefix": prefix}),
+        "revoke_access",
+        json!({"key_prefix": prefix}),
     )
     .await;
     assert_eq!(result(&revoked)["structuredContent"]["revoked"], true);
@@ -1635,13 +1756,25 @@ async fn account_key_and_connection_tools() {
     let (_, gone) = call(
         &state,
         Some(&key),
-        "revoke_api_key",
-        json!({"prefix": prefix}),
+        "revoke_access",
+        json!({"key_prefix": prefix}),
     )
     .await;
     assert_eq!(is_error(&gone)["error"], "not_found");
 
-    let (_, conns) = call(&state, Some(&key), "list_connections", json!({})).await;
+    // Exactly one of the two credentials: both or neither is refused.
+    let (_, both) = call(
+        &state,
+        Some(&key),
+        "revoke_access",
+        json!({"key_prefix": prefix, "connection_id": "x"}),
+    )
+    .await;
+    assert_eq!(is_error(&both)["error"], "invalid_argument");
+    let (_, neither) = call(&state, Some(&key), "revoke_access", json!({})).await;
+    assert_eq!(is_error(&neither)["error"], "invalid_argument");
+
+    let (_, conns) = call(&state, Some(&key), "whoami", json!({})).await;
     assert_eq!(
         result(&conns)["structuredContent"]["connections"]
             .as_array()
@@ -1649,7 +1782,13 @@ async fn account_key_and_connection_tools() {
             .len(),
         0
     );
-    let (_, no_conn) = call(&state, Some(&key), "revoke_connection", json!({"id": "x"})).await;
+    let (_, no_conn) = call(
+        &state,
+        Some(&key),
+        "revoke_access",
+        json!({"connection_id": "x"}),
+    )
+    .await;
     assert_eq!(is_error(&no_conn)["error"], "not_found");
 }
 
@@ -2170,14 +2309,14 @@ async fn git_tools_reject_bad_revs_without_server_paths() {
     create_app(&state, &token, "groceries").await;
     for (tool, args) in [
         (
-            "list_files",
-            json!({"app": "groceries", "sha": "not-a-sha!!"}),
+            "read_files",
+            json!({"app": "groceries", "sha": "not-a-sha!!", "list": ""}),
         ),
         (
             "read_files",
             json!({"app": "groceries", "files": [{"path": "pages/index.tsx"}], "sha": "../../etc"}),
         ),
-        ("show_commit", json!({"app": "groceries", "sha": "-5"})),
+        ("history", json!({"app": "groceries", "sha": "-5"})),
         ("history", json!({"app": "groceries", "path": "../x"})),
         (
             "commit",
@@ -2509,7 +2648,7 @@ async fn delete_app_removes_everything_and_frees_the_slug() {
     assert_eq!(result(&gone)["structuredContent"]["deleted"], true);
     create_app(&state, &ana, "groceries").await;
     // And Bob's app still serves its summary.
-    let (_, kept) = call(&state, Some(&bob), "get_app", json!({"app": "bobapp"})).await;
+    let (_, kept) = call(&state, Some(&bob), "open_app", json!({"app": "bobapp"})).await;
     assert_eq!(result(&kept)["structuredContent"]["slug"], "bobapp");
 }
 #[tokio::test]
@@ -2731,7 +2870,7 @@ async fn agent_action_foreign_app_writes_nothing_and_failures_log_error() {
     create_app(&state, &ana, "groceries").await;
 
     // A stranger's slug answers not_found and writes nothing.
-    let (_, foreign) = call(&state, Some(&bob), "get_app", json!({"app": "groceries"})).await;
+    let (_, foreign) = call(&state, Some(&bob), "open_app", json!({"app": "groceries"})).await;
     assert_eq!(is_error(&foreign)["error"], "not_found");
     assert_eq!(action_rows(&state, "groceries").await.len(), 1);
 
@@ -2739,14 +2878,14 @@ async fn agent_action_foreign_app_writes_nothing_and_failures_log_error() {
     let (_, bad) = call(
         &state,
         Some(&ana),
-        "set_visibility",
+        "configure_app",
         json!({"app": "groceries", "visibility": "everyone"}),
     )
     .await;
     assert_eq!(is_error(&bad)["error"], "invalid_argument");
     let rows = action_rows(&state, "groceries").await;
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].tool, "set_visibility");
+    assert_eq!(rows[0].tool, "configure_app");
     assert_eq!(rows[0].outcome, "error");
     assert_eq!(rows[0].error_code.as_deref(), Some("invalid_argument"));
     assert!(rows[0].summary.contains("everyone"), "{}", rows[0].summary);
@@ -2784,15 +2923,15 @@ async fn agent_action_foreign_app_writes_nothing_and_failures_log_error() {
     let (_, odd) = call(
         &state,
         Some(&ana),
-        "list_files",
-        json!({"app": "groceries", "sha": "aéééééééé"}),
+        "read_files",
+        json!({"app": "groceries", "list": "", "sha": "aéééééééé"}),
     )
     .await;
     assert!(odd.get("result").is_some(), "{odd}");
     let (_, odd) = call(
         &state,
         Some(&ana),
-        "deploy_log",
+        "deploy_status",
         json!({"app": "groceries", "deploy_id": "dééééé"}),
     )
     .await;
@@ -2844,18 +2983,18 @@ async fn agent_action_oauth_caller_resolves_client_label() {
     let (_, got) = call(
         &state,
         Some(&access),
-        "get_app",
+        "open_app",
         json!({"app": "groceries"}),
     )
     .await;
-    assert_eq!(result(&got)["structuredContent"]["slug"], "groceries");
+    assert_eq!(result(&got)["structuredContent"]["app"], "groceries");
 
     let rows = action_rows(&state, "groceries").await;
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].tool, "get_app");
+    assert_eq!(rows[0].tool, "open_app");
     assert_eq!(rows[0].client_label, "Claude (claude.ai)");
     let grant_id: Option<String> =
-        sqlx::query_scalar("SELECT consent_id FROM agent_action WHERE tool = 'get_app'")
+        sqlx::query_scalar("SELECT consent_id FROM agent_action WHERE tool = 'open_app'")
             .fetch_one(&state.pool)
             .await
             .unwrap();
@@ -2878,7 +3017,7 @@ async fn agent_action_pagination_prune_and_delete_cascade() {
         .await
         .unwrap();
     for (row_id, tool, ts) in [
-        ("a", "get_app", 100),
+        ("a", "open_app", 100),
         ("b", "history", 200),
         ("c", "commit", 300),
     ] {
@@ -2913,7 +3052,7 @@ async fn agent_action_pagination_prune_and_delete_cascade() {
     .await
     .unwrap();
     assert_eq!(rest.len(), 1);
-    assert_eq!(rest[0].tool, "get_app");
+    assert_eq!(rest[0].tool, "open_app");
 
     // Prune keeps rows inside the Free 7-day retention and drops older ones.
     let now = 8 * 86_400_000i64;
@@ -2995,7 +3134,7 @@ async fn set_visibility_purges_the_app_host() {
     let (_, out) = call(
         &state,
         Some(&ana),
-        "set_visibility",
+        "configure_app",
         json!({"app": "groceries", "visibility": "public"}),
     )
     .await;
@@ -3028,11 +3167,11 @@ async fn secrets_set_list_unset_roundtrip_without_values() {
     let (_, list) = call(
         &state,
         Some(&token),
-        "list_secrets",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["secrets"]}),
     )
     .await;
-    let secrets = result(&list)["structuredContent"]["secrets"].clone();
+    let secrets = result(&list)["structuredContent"]["secrets"]["secrets"].clone();
     assert_eq!(secrets.as_array().unwrap().len(), 1);
     assert_eq!(secrets[0]["name"], "MAIL_KEY");
     assert!(
@@ -3061,12 +3200,12 @@ async fn secrets_set_list_unset_roundtrip_without_values() {
     let (_, list2) = call(
         &state,
         Some(&token),
-        "list_secrets",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["secrets"]}),
     )
     .await;
     assert_eq!(
-        result(&list2)["structuredContent"]["secrets"]
+        result(&list2)["structuredContent"]["secrets"]["secrets"]
             .as_array()
             .unwrap()
             .len(),
@@ -3075,7 +3214,7 @@ async fn secrets_set_list_unset_roundtrip_without_values() {
     let (_, unset) = call(
         &state,
         Some(&token),
-        "unset_secret",
+        "set_secret",
         json!({"app": "groceries", "key": "MAIL_KEY"}),
     )
     .await;
@@ -3086,15 +3225,18 @@ async fn secrets_set_list_unset_roundtrip_without_values() {
     let (_, empty) = call(
         &state,
         Some(&token),
-        "list_secrets",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["secrets"]}),
     )
     .await;
-    assert_eq!(result(&empty)["structuredContent"]["secrets"], json!([]));
+    assert_eq!(
+        result(&empty)["structuredContent"]["secrets"]["secrets"],
+        json!([])
+    );
     let (_, missing) = call(
         &state,
         Some(&token),
-        "unset_secret",
+        "set_secret",
         json!({"app": "groceries", "key": "MAIL_KEY"}),
     )
     .await;
@@ -3185,8 +3327,8 @@ async fn secrets_refuse_bad_names_reserved_values_and_strangers() {
     let (_, foreign_list) = call(
         &state,
         Some(&bob),
-        "list_secrets",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["secrets"]}),
     )
     .await;
     assert_eq!(is_error(&foreign_list)["error"], "not_found");
@@ -3278,8 +3420,8 @@ async fn invite(state: &McpState, token: &str, slug: &str, email: &str) -> Value
     let (_, body) = call(
         state,
         Some(token),
-        "add_collaborator",
-        json!({"app": slug, "email": email}),
+        "set_collaborators",
+        json!({"app": slug, "add": [email]}),
     )
     .await;
     body
@@ -3291,12 +3433,20 @@ async fn collaborator_invite_free_gets_one() {
     let owner = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &owner, "groceries").await;
 
-    // A Free owner may invite one collaborator.
-    let added = result(&invite(&state, &owner, "groceries", "Bruno@Example.com").await)
-        ["structuredContent"]
-        .clone();
-    assert_eq!(added["collaborator"]["email"], "bruno@example.com");
-    assert_eq!(added["collaborator"]["status"], "pending");
+    let invited = invite(&state, &owner, "groceries", "Bruno@Example.com").await;
+    let added_body = result(&invited);
+    assert_eq!(
+        added_body["structuredContent"]["added"],
+        json!(["bruno@example.com"])
+    );
+    assert_eq!(
+        added_body["structuredContent"]["collaborators"][0]["email"],
+        "bruno@example.com"
+    );
+    assert_eq!(
+        added_body["structuredContent"]["collaborators"][0]["status"],
+        "pending"
+    );
 
     // The second invite is refused: Free allows 1 per app.
     let refused = invite(&state, &owner, "groceries", "cara@example.com").await;
@@ -3314,11 +3464,19 @@ async fn collaborator_invite_free_gets_one() {
 
     set_plan(&state, "ana@example.com", "pro").await;
     // Pro raises the cap: the previously refused invite now lands.
-    let added = result(&invite(&state, &owner, "groceries", "cara@example.com").await)
-        ["structuredContent"]
-        .clone();
-    assert_eq!(added["collaborator"]["email"], "cara@example.com");
-    assert_eq!(added["collaborator"]["status"], "pending");
+    let pro_invited = invite(&state, &owner, "groceries", "cara@example.com").await;
+    let pro_body = result(&pro_invited);
+    assert_eq!(
+        pro_body["structuredContent"]["added"],
+        json!(["cara@example.com"])
+    );
+    assert_eq!(
+        pro_body["structuredContent"]["collaborators"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 
     // The invite allowlists the email and emails the spec wording.
     let allowlisted: Option<String> =
@@ -3369,11 +3527,11 @@ async fn collaborator_cap_is_ten_per_app() {
     let (_, list) = call(
         &state,
         Some(&owner),
-        "list_collaborators",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["collaborators"]}),
     )
     .await;
-    let collaborators = result(&list)["structuredContent"]["collaborators"]
+    let collaborators = result(&list)["structuredContent"]["collaborators"]["collaborators"]
         .as_array()
         .unwrap();
     assert_eq!(collaborators.len(), 10);
@@ -3445,12 +3603,12 @@ async fn collaborator_joins_through_the_closed_beta_without_invite_codes() {
     let (_, listed) = call(
         &state,
         Some(&owner),
-        "list_collaborators",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["collaborators"]}),
     )
     .await;
     assert_eq!(
-        result(&listed)["structuredContent"]["collaborators"][0]["status"],
+        result(&listed)["structuredContent"]["collaborators"]["collaborators"][0]["status"],
         "joined"
     );
     let (_, apps) = call(&state, Some(&key), "list_apps", json!({})).await;
@@ -3469,9 +3627,9 @@ async fn collaborator_calls_allowed_tools_and_is_refused_owner_only_ones() {
 
     // Reads, changes and deploys all answer: none of these is owner-only.
     for (name, args) in [
-        ("get_app", json!({"app": "groceries"})),
-        ("share_app", json!({"app": "groceries"})),
-        ("list_files", json!({"app": "groceries"})),
+        ("open_app", json!({"app": "groceries"})),
+        ("open_app", json!({"app": "groceries", "share": true})),
+        ("read_files", json!({"app": "groceries", "list": ""})),
         (
             "read_files",
             json!({"app": "groceries", "files": [{"path": "pages/index.tsx"}]}),
@@ -3484,7 +3642,10 @@ async fn collaborator_calls_allowed_tools_and_is_refused_owner_only_ones() {
         ("deploy_status", json!({"app": "groceries"})),
         ("app_logs", json!({"app": "groceries"})),
         ("app_errors", json!({"app": "groceries"})),
-        ("list_secrets", json!({"app": "groceries"})),
+        (
+            "open_app",
+            json!({"app": "groceries", "include": ["secrets"]}),
+        ),
     ] {
         let (_, body) = call(&state, Some(&bruno), name, args).await;
         assert!(result(&body).get("isError").is_none(), "{name}: {body}");
@@ -3521,39 +3682,44 @@ async fn collaborator_calls_allowed_tools_and_is_refused_owner_only_ones() {
     // Owner-only tools refuse a collaborator with forbidden.
     for (name, args) in [
         (
-            "set_visibility",
+            "configure_app",
             json!({"app": "groceries", "visibility": "public"}),
         ),
-        ("set_always_on", json!({"app": "groceries", "on": true})),
         (
-            "rename_app",
+            "configure_app",
+            json!({"app": "groceries", "always_on": true}),
+        ),
+        (
+            "configure_app",
             json!({"app": "groceries", "slug": "brand-new"}),
         ),
         (
             "set_secret",
             json!({"app": "groceries", "key": "K", "value": "v"}),
         ),
-        ("unset_secret", json!({"app": "groceries", "key": "K"})),
         (
             "delete_app",
             json!({"app": "groceries", "confirm": "groceries"}),
         ),
         (
-            "add_collaborator",
-            json!({"app": "groceries", "email": "x@example.com"}),
+            "set_collaborators",
+            json!({"app": "groceries", "add": ["x@example.com"]}),
         ),
         (
-            "remove_collaborator",
-            json!({"app": "groceries", "email": "bruno@example.com"}),
+            "set_collaborators",
+            json!({"app": "groceries", "remove": ["bruno@example.com"]}),
         ),
-        ("list_collaborators", json!({"app": "groceries"})),
+        (
+            "configure_app",
+            json!({"app": "groceries", "request_review": true}),
+        ),
     ] {
         let (_, body) = call(&state, Some(&bruno), name, args).await;
         assert_eq!(is_error(&body)["error"], "forbidden", "{name}: {body}");
     }
 
     // A slug with no role reads exactly like a missing one.
-    let (_, missing) = call(&state, Some(&bruno), "get_app", json!({"app": "nope"})).await;
+    let (_, missing) = call(&state, Some(&bruno), "open_app", json!({"app": "nope"})).await;
     assert_eq!(is_error(&missing)["error"], "not_found");
 }
 
@@ -3580,8 +3746,8 @@ async fn collaborator_may_triage_errors() {
     let (_, resolved) = call(
         &state,
         Some(&bruno),
-        "resolve_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "resolved"}),
     )
     .await;
     assert_eq!(
@@ -3591,16 +3757,16 @@ async fn collaborator_may_triage_errors() {
     let (_, ignored) = call(
         &state,
         Some(&bruno),
-        "ignore_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "ignored"}),
     )
     .await;
     assert_eq!(result(&ignored)["structuredContent"]["status"], "ignored");
     let (_, reopened) = call(
         &state,
         Some(&bruno),
-        "reopen_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "open"}),
     )
     .await;
     assert_eq!(result(&reopened)["structuredContent"]["status"], "open");
@@ -3608,8 +3774,8 @@ async fn collaborator_may_triage_errors() {
     let (_, refused) = call(
         &state,
         Some(&stranger),
-        "resolve_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "resolved"}),
     )
     .await;
     assert_eq!(is_error(&refused)["error"], "not_found");
@@ -3621,18 +3787,33 @@ async fn collaborator_removal_takes_effect_on_the_next_call() {
     let owner = pro_app(&state, "ana@example.com", "groceries").await;
     invite(&state, &owner, "groceries", "bruno@example.com").await;
     let bruno = api_key_for(&state, "bruno@example.com").await;
-    let (_, before) = call(&state, Some(&bruno), "get_app", json!({"app": "groceries"})).await;
+    let (_, before) = call(
+        &state,
+        Some(&bruno),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert!(result(&before).get("isError").is_none());
 
     let (_, removed) = call(
         &state,
         Some(&owner),
-        "remove_collaborator",
-        json!({"app": "groceries", "email": "bruno@example.com"}),
+        "set_collaborators",
+        json!({"app": "groceries", "remove": ["bruno@example.com"]}),
     )
     .await;
-    assert_eq!(result(&removed)["structuredContent"]["removed"], true);
-    let (_, after) = call(&state, Some(&bruno), "get_app", json!({"app": "groceries"})).await;
+    assert_eq!(
+        result(&removed)["structuredContent"]["removed"],
+        json!(["bruno@example.com"])
+    );
+    let (_, after) = call(
+        &state,
+        Some(&bruno),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(is_error(&after)["error"], "not_found");
     let (_, apps) = call(&state, Some(&bruno), "list_apps", json!({})).await;
     assert_eq!(
@@ -3646,11 +3827,68 @@ async fn collaborator_removal_takes_effect_on_the_next_call() {
     let (_, again) = call(
         &state,
         Some(&owner),
-        "remove_collaborator",
-        json!({"app": "groceries", "email": "bruno@example.com"}),
+        "set_collaborators",
+        json!({"app": "groceries", "remove": ["bruno@example.com"]}),
     )
     .await;
     assert_eq!(is_error(&again)["error"], "invalid_argument");
+}
+
+/// `set_collaborators` adds and removes in one call and returns the list.
+#[tokio::test]
+async fn set_collaborators_adds_and_removes_in_one_call() {
+    let (state, _) = setup().await;
+    let owner = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &owner, "groceries").await;
+    set_plan(&state, "ana@example.com", "pro").await;
+    let (_, invite) = call(
+        &state,
+        Some(&owner),
+        "set_collaborators",
+        json!({"app": "groceries", "add": ["amy@example.com", "bo@example.com"]}),
+    )
+    .await;
+    assert!(result(&invite).get("isError").is_none());
+    let (_, body) = call(
+        &state,
+        Some(&owner),
+        "set_collaborators",
+        json!({"app": "groceries", "add": ["cara@example.com"], "remove": ["amy@example.com"]}),
+    )
+    .await;
+    let structured = &result(&body)["structuredContent"];
+    assert_eq!(structured["added"], json!(["cara@example.com"]));
+    assert_eq!(structured["removed"], json!(["amy@example.com"]));
+    let members: Vec<String> = structured["collaborators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["email"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(members, vec!["bo@example.com", "cara@example.com"]);
+}
+
+/// A collaborator's `open_app` include refuses the owner-only sections per
+/// section with the same `forbidden` the old list tools returned.
+#[tokio::test]
+async fn open_app_include_refuses_owner_only_sections_for_collaborators() {
+    let (state, _) = setup().await;
+    let owner = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &owner, "groceries").await;
+    let invited = invite(&state, &owner, "groceries", "bruno@example.com").await;
+    assert!(invited.get("isError").is_none());
+    let bob = api_key_for(&state, "bruno@example.com").await;
+    let (_, body) = call(
+        &state,
+        Some(&bob),
+        "open_app",
+        json!({"app": "groceries", "include": ["collaborators", "secrets"]}),
+    )
+    .await;
+    assert!(result(&body).get("isError").is_none());
+    let structured = &result(&body)["structuredContent"];
+    assert_eq!(structured["collaborators"]["error"]["code"], "forbidden");
+    assert_eq!(structured["secrets"]["error"]["code"], "forbidden");
 }
 
 #[tokio::test]
@@ -3705,15 +3943,27 @@ async fn collaborator_access_follows_the_owner_plan() {
     invite(&state, &owner, "groceries", "cara@example.com").await;
     let bruno = api_key_for(&state, "bruno@example.com").await;
     let cara = api_key_for(&state, "cara@example.com").await;
-    let (_, seen) = call(&state, Some(&bruno), "get_app", json!({"app": "groceries"})).await;
+    let (_, seen) = call(
+        &state,
+        Some(&bruno),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert!(result(&seen).get("isError").is_none());
 
     // Downgrade: the rows stay, the oldest collaborator keeps access, the
     // second reads the app as missing (Free allows 1 per app).
     set_plan(&state, "ana@example.com", "free").await;
-    let (_, seen) = call(&state, Some(&bruno), "get_app", json!({"app": "groceries"})).await;
+    let (_, seen) = call(
+        &state,
+        Some(&bruno),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert!(result(&seen).get("isError").is_none(), "{seen}");
-    let (_, hidden) = call(&state, Some(&cara), "get_app", json!({"app": "groceries"})).await;
+    let (_, hidden) = call(&state, Some(&cara), "open_app", json!({"app": "groceries"})).await;
     assert_eq!(is_error(&hidden)["error"], "not_found");
     let (_, apps) = call(&state, Some(&cara), "list_apps", json!({})).await;
     assert_eq!(
@@ -3727,12 +3977,12 @@ async fn collaborator_access_follows_the_owner_plan() {
     let (_, listed) = call(
         &state,
         Some(&owner),
-        "list_collaborators",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["collaborators"]}),
     )
     .await;
     assert_eq!(
-        result(&listed)["structuredContent"]["collaborators"]
+        result(&listed)["structuredContent"]["collaborators"]["collaborators"]
             .as_array()
             .unwrap()
             .len(),
@@ -3741,7 +3991,7 @@ async fn collaborator_access_follows_the_owner_plan() {
 
     // Re-upgrade: access is back with no re-invite.
     set_plan(&state, "ana@example.com", "pro").await;
-    let (_, back) = call(&state, Some(&cara), "get_app", json!({"app": "groceries"})).await;
+    let (_, back) = call(&state, Some(&cara), "open_app", json!({"app": "groceries"})).await;
     assert!(result(&back).get("isError").is_none());
 }
 
@@ -3754,7 +4004,13 @@ async fn banned_owner_cuts_off_collaborators_over_mcp() {
     let owner = pro_app(&state, "ana@example.com", "groceries").await;
     invite(&state, &owner, "groceries", "bruno@example.com").await;
     let bruno = api_key_for(&state, "bruno@example.com").await;
-    let (_, seen) = call(&state, Some(&bruno), "get_app", json!({"app": "groceries"})).await;
+    let (_, seen) = call(
+        &state,
+        Some(&bruno),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert!(result(&seen).get("isError").is_none(), "{seen}");
     // The operator bans the owner and the app parks as stopped (what
     // `ban_account` writes): the collaborator reads the slug as missing
@@ -3767,7 +4023,13 @@ async fn banned_owner_cuts_off_collaborators_over_mcp() {
         .execute(&state.pool)
         .await
         .unwrap();
-    let (_, hidden) = call(&state, Some(&bruno), "get_app", json!({"app": "groceries"})).await;
+    let (_, hidden) = call(
+        &state,
+        Some(&bruno),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(is_error(&hidden)["error"], "not_found");
     let (_, apps) = call(&state, Some(&bruno), "list_apps", json!({})).await;
     assert_eq!(
@@ -3791,7 +4053,7 @@ async fn set_visibility_public_is_pro_gated() {
     let (_, refused) = call(
         &state,
         Some(&ana),
-        "set_visibility",
+        "configure_app",
         json!({"app": "groceries", "visibility": "public"}),
     )
     .await;
@@ -3810,12 +4072,12 @@ async fn set_visibility_public_is_pro_gated() {
     let (_, unlisted) = call(
         &state,
         Some(&ana),
-        "set_visibility",
+        "configure_app",
         json!({"app": "groceries", "visibility": "unlisted"}),
     )
     .await;
     assert_eq!(
-        result(&unlisted)["structuredContent"]["visibility"],
+        result(&unlisted)["structuredContent"]["results"]["visibility"]["visibility"],
         "unlisted"
     );
 
@@ -3826,11 +4088,72 @@ async fn set_visibility_public_is_pro_gated() {
     let (_, public) = call(
         &state,
         Some(&ana),
-        "set_visibility",
+        "configure_app",
         json!({"app": "groceries", "visibility": "public"}),
     )
     .await;
-    assert_eq!(result(&public)["structuredContent"]["visibility"], "public");
+    assert_eq!(
+        result(&public)["structuredContent"]["results"]["visibility"]["visibility"],
+        "public"
+    );
+}
+
+/// `configure_app` validates every field before applying any: a plan-gated
+/// field plus a valid field changes nothing. And the rename applies last,
+/// after every other field.
+#[tokio::test]
+async fn configure_app_validates_all_before_applying_any() {
+    let (state, _) = setup().await;
+    let ana = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &ana, "groceries").await;
+
+    // Free owner: public visibility is gated, adults_only is free. The
+    // gated field refuses, and the valid field is NOT applied.
+    let (_, refused) = call(
+        &state,
+        Some(&ana),
+        "configure_app",
+        json!({"app": "groceries", "visibility": "public", "adults_only": true}),
+    )
+    .await;
+    assert_eq!(is_error(&refused)["error"], "payment_required");
+    let flag: i64 = sqlx::query_scalar("SELECT adults_only FROM app WHERE slug = 'groceries'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(flag, 0, "a refused configure_app applies nothing");
+
+    // A malformed field also blocks a valid sibling.
+    let (_, refused) = call(
+        &state,
+        Some(&ana),
+        "configure_app",
+        json!({"app": "groceries", "visibility": "everyone", "adults_only": true}),
+    )
+    .await;
+    assert_eq!(is_error(&refused)["error"], "invalid_argument");
+    let flag: i64 = sqlx::query_scalar("SELECT adults_only FROM app WHERE slug = 'groceries'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(flag, 0, "a refused configure_app applies nothing");
+
+    // Rename applies last: a valid rename plus valid flags applies all of
+    // them, and the results name the rename under `rename`.
+    set_plan(&state, "ana@example.com", "pro").await;
+    let (_, body) = call(
+        &state,
+        Some(&ana),
+        "configure_app",
+        json!({"app": "groceries", "visibility": "public", "adults_only": true, "slug": "pantry"}),
+    )
+    .await;
+    let structured = &result(&body)["structuredContent"];
+    assert_eq!(structured["app"], "pantry");
+    assert_eq!(structured["results"]["visibility"]["visibility"], "public");
+    assert_eq!(structured["results"]["adults_only"]["adults_only"], true);
+    assert_eq!(structured["results"]["rename"]["slug"], "pantry");
+    assert_eq!(structured["results"]["rename"]["old_slug"], "groceries");
 }
 
 /// `on` is a Pro feature, gated in the shared domain function: a Free
@@ -3845,8 +4168,8 @@ async fn set_always_on_is_pro_gated() {
     let (_, refused) = call(
         &state,
         Some(&ana),
-        "set_always_on",
-        json!({"app": "groceries", "on": true}),
+        "configure_app",
+        json!({"app": "groceries", "always_on": true}),
     )
     .await;
     let err = is_error(&refused);
@@ -3864,21 +4187,27 @@ async fn set_always_on_is_pro_gated() {
     let (_, off) = call(
         &state,
         Some(&ana),
-        "set_always_on",
-        json!({"app": "groceries", "on": false}),
+        "configure_app",
+        json!({"app": "groceries", "always_on": false}),
     )
     .await;
-    assert_eq!(result(&off)["structuredContent"]["always_on"], false);
+    assert_eq!(
+        result(&off)["structuredContent"]["results"]["always_on"]["always_on"],
+        false
+    );
 
     set_plan(&state, "ana@example.com", "pro").await;
     let (_, on) = call(
         &state,
         Some(&ana),
-        "set_always_on",
-        json!({"app": "groceries", "on": true}),
+        "configure_app",
+        json!({"app": "groceries", "always_on": true}),
     )
     .await;
-    assert_eq!(result(&on)["structuredContent"]["always_on"], true);
+    assert_eq!(
+        result(&on)["structuredContent"]["results"]["always_on"]["always_on"],
+        true
+    );
     let flag: i64 = sqlx::query_scalar("SELECT always_on FROM app WHERE slug = 'groceries'")
         .fetch_one(&state.pool)
         .await
@@ -3899,8 +4228,8 @@ async fn set_access_is_pro_gated_and_never_echoes_the_secret() {
     let (_, refused) = call(
         &state,
         Some(&ana),
-        "set_access",
-        json!({"app": "groceries", "mode": "pin", "secret": "1234"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "pin", "secret": "1234"}}),
     )
     .await;
     let err = is_error(&refused);
@@ -3919,21 +4248,24 @@ async fn set_access_is_pro_gated_and_never_echoes_the_secret() {
     let (_, open) = call(
         &state,
         Some(&ana),
-        "set_access",
-        json!({"app": "groceries", "mode": "open"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "open"}}),
     )
     .await;
-    assert_eq!(result(&open)["structuredContent"]["mode"], "open");
+    assert_eq!(
+        result(&open)["structuredContent"]["results"]["access"]["mode"],
+        "open"
+    );
 
     // Shapes are refused before any row changes.
     for args in [
-        json!({"app": "groceries", "mode": "pin", "secret": "123"}),
-        json!({"app": "groceries", "mode": "pin"}),
-        json!({"app": "groceries", "mode": "password", "secret": "short"}),
-        json!({"app": "groceries", "mode": "open", "secret": "1234"}),
-        json!({"app": "groceries", "mode": "fingerprint"}),
+        json!({"app": "groceries", "access": {"mode": "pin", "secret": "123"}}),
+        json!({"app": "groceries", "access": {"mode": "pin"}}),
+        json!({"app": "groceries", "access": {"mode": "password", "secret": "short"}}),
+        json!({"app": "groceries", "access": {"mode": "open", "secret": "1234"}}),
+        json!({"app": "groceries", "access": {"mode": "fingerprint"}}),
     ] {
-        let (_, bad) = call(&state, Some(&ana), "set_access", args).await;
+        let (_, bad) = call(&state, Some(&ana), "configure_app", args).await;
         assert_eq!(is_error(&bad)["error"], "invalid_argument");
     }
 
@@ -3941,17 +4273,22 @@ async fn set_access_is_pro_gated_and_never_echoes_the_secret() {
     let (_, pin) = call(
         &state,
         Some(&ana),
-        "set_access",
-        json!({"app": "groceries", "mode": "pin", "secret": "1234"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "pin", "secret": "1234"}}),
     )
     .await;
     let summary = result(&pin)["content"][0]["text"].as_str().unwrap();
-    assert_eq!(
-        summary,
-        "groceries now asks visitors for a PIN. Share it with your family; changing it signs everyone out."
+    assert!(
+        summary.contains(
+            "groceries now asks visitors for a PIN. Share it with your family; changing it signs everyone out."
+        ),
+        "{summary}"
     );
     assert!(!summary.contains("1234"), "the secret is never echoed");
-    assert_eq!(result(&pin)["structuredContent"]["mode"], "pin");
+    assert_eq!(
+        result(&pin)["structuredContent"]["results"]["access"]["mode"],
+        "pin"
+    );
     let (mode, hash, version): (String, Option<String>, i64) = sqlx::query_as(
         "SELECT access_mode, access_hash, access_version FROM app WHERE slug = 'groceries'",
     )
@@ -3965,7 +4302,7 @@ async fn set_access_is_pro_gated_and_never_echoes_the_secret() {
     assert_eq!(version, 1, "open is a no-op; only pin bumps the version");
 
     // `get_app` shows the mode, never the hash.
-    let (_, got) = call(&state, Some(&ana), "get_app", json!({"app": "groceries"})).await;
+    let (_, got) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
     let app = &result(&got)["structuredContent"];
     assert_eq!(app["access"], "pin");
     assert!(app.get("access_hash").is_none(), "{app}");
@@ -3975,8 +4312,8 @@ async fn set_access_is_pro_gated_and_never_echoes_the_secret() {
     let (_, missing) = call(
         &state,
         Some(&bob),
-        "set_access",
-        json!({"app": "groceries", "mode": "open"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "open"}}),
     )
     .await;
     assert_eq!(is_error(&missing)["error"], "not_found");
@@ -3994,11 +4331,14 @@ async fn downgrade_keeps_the_gate_enforced() {
     let (_, pin) = call(
         &state,
         Some(&ana),
-        "set_access",
-        json!({"app": "groceries", "mode": "password", "secret": "correct horse!"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "password", "secret": "correct horse!"}}),
     )
     .await;
-    assert_eq!(result(&pin)["structuredContent"]["mode"], "password");
+    assert_eq!(
+        result(&pin)["structuredContent"]["results"]["access"]["mode"],
+        "password"
+    );
 
     set_plan(&state, "ana@example.com", "free").await;
     let mode: String = sqlx::query_scalar("SELECT access_mode FROM app WHERE slug = 'groceries'")
@@ -4010,8 +4350,8 @@ async fn downgrade_keeps_the_gate_enforced() {
     let (_, refused) = call(
         &state,
         Some(&ana),
-        "set_access",
-        json!({"app": "groceries", "mode": "pin", "secret": "9999"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "pin", "secret": "9999"}}),
     )
     .await;
     assert_eq!(is_error(&refused)["error"], "payment_required");
@@ -4019,11 +4359,14 @@ async fn downgrade_keeps_the_gate_enforced() {
     let (_, open) = call(
         &state,
         Some(&ana),
-        "set_access",
-        json!({"app": "groceries", "mode": "open"}),
+        "configure_app",
+        json!({"app": "groceries", "access": {"mode": "open"}}),
     )
     .await;
-    assert_eq!(result(&open)["structuredContent"]["mode"], "open");
+    assert_eq!(
+        result(&open)["structuredContent"]["results"]["access"]["mode"],
+        "open"
+    );
 }
 
 /// `set_adults_only` flips the flag on every plan (no Pro gate): `get_app`
@@ -4038,11 +4381,14 @@ async fn set_adults_only_flips_the_flag_on_every_plan() {
     let (_, on) = call(
         &state,
         Some(&ana),
-        "set_adults_only",
+        "configure_app",
         json!({"app": "groceries", "adults_only": true}),
     )
     .await;
-    assert_eq!(result(&on)["structuredContent"]["adults_only"], true);
+    assert_eq!(
+        result(&on)["structuredContent"]["results"]["adults_only"]["adults_only"],
+        true
+    );
     let flag: i64 = sqlx::query_scalar("SELECT adults_only FROM app WHERE slug = 'groceries'")
         .fetch_one(&state.pool)
         .await
@@ -4053,32 +4399,38 @@ async fn set_adults_only_flips_the_flag_on_every_plan() {
     let (_, again) = call(
         &state,
         Some(&ana),
-        "set_adults_only",
+        "configure_app",
         json!({"app": "groceries", "adults_only": true}),
     )
     .await;
-    assert_eq!(result(&again)["structuredContent"]["adults_only"], true);
+    assert_eq!(
+        result(&again)["structuredContent"]["results"]["adults_only"]["adults_only"],
+        true
+    );
 
     // `get_app` shows the flag.
-    let (_, got) = call(&state, Some(&ana), "get_app", json!({"app": "groceries"})).await;
+    let (_, got) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
     assert_eq!(result(&got)["structuredContent"]["adults_only"], true);
 
     // Clearing works too.
     let (_, off) = call(
         &state,
         Some(&ana),
-        "set_adults_only",
+        "configure_app",
         json!({"app": "groceries", "adults_only": false}),
     )
     .await;
-    assert_eq!(result(&off)["structuredContent"]["adults_only"], false);
+    assert_eq!(
+        result(&off)["structuredContent"]["results"]["adults_only"]["adults_only"],
+        false
+    );
 
     // A stranger's slug answers `not_found`, like every other app tool.
     let bob = api_key_for(&state, "bob@example.com").await;
     let (_, missing) = call(
         &state,
         Some(&bob),
-        "set_adults_only",
+        "configure_app",
         json!({"app": "groceries", "adults_only": true}),
     )
     .await;
@@ -4090,12 +4442,18 @@ async fn set_adults_only_flips_the_flag_on_every_plan() {
 async fn new_pro_apps_default_to_keep_warm() {
     let (state, _) = setup().await;
     let owner = pro_app(&state, "ana@example.com", "groceries").await;
-    let (_, warm) = call(&state, Some(&owner), "get_app", json!({"app": "groceries"})).await;
+    let (_, warm) = call(
+        &state,
+        Some(&owner),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(result(&warm)["structuredContent"]["always_on"], true);
 
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &bob, "bobshop").await;
-    let (_, cold) = call(&state, Some(&bob), "get_app", json!({"app": "bobshop"})).await;
+    let (_, cold) = call(&state, Some(&bob), "open_app", json!({"app": "bobshop"})).await;
     assert_eq!(result(&cold)["structuredContent"]["always_on"], false);
 }
 
@@ -4115,7 +4473,13 @@ async fn create_app_survives_flag_write_failure() {
     .await
     .unwrap();
     create_app(&state, &token, "groceries").await;
-    let (_, body) = call(&state, Some(&token), "get_app", json!({"app": "groceries"})).await;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(result(&body)["structuredContent"]["always_on"], false);
     let flag: i64 = sqlx::query_scalar("SELECT always_on FROM app WHERE slug = 'groceries'")
         .fetch_one(&state.pool)
@@ -4146,8 +4510,8 @@ async fn error_triage_tools_move_issues() {
     let (_, out) = call(
         &state,
         Some(&ana),
-        "resolve_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "resolved"}),
     )
     .await;
     assert_eq!(
@@ -4172,8 +4536,8 @@ async fn error_triage_tools_move_issues() {
     let (_, bob_body) = call(
         &state,
         Some(&bob),
-        "resolve_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "resolved"}),
     )
     .await;
     assert_eq!(is_error(&bob_body)["error"], "not_found");
@@ -4181,16 +4545,16 @@ async fn error_triage_tools_move_issues() {
     let (_, missing) = call(
         &state,
         Some(&ana),
-        "ignore_error",
-        json!({"app": "groceries", "fingerprint": "nobody"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "nobody", "status": "resolved"}),
     )
     .await;
     assert_eq!(is_error(&missing)["error"], "not_found");
     let (_, empty) = call(
         &state,
         Some(&ana),
-        "ignore_error",
-        json!({"app": "groceries", "fingerprint": ""}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "", "status": "resolved"}),
     )
     .await;
     assert_eq!(is_error(&empty)["error"], "invalid_argument");
@@ -4198,16 +4562,16 @@ async fn error_triage_tools_move_issues() {
     let (_, ignored) = call(
         &state,
         Some(&ana),
-        "ignore_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "ignored"}),
     )
     .await;
     assert_eq!(result(&ignored)["structuredContent"]["status"], "ignored");
     let (_, reopened) = call(
         &state,
         Some(&ana),
-        "reopen_error",
-        json!({"app": "groceries", "fingerprint": "fp1"}),
+        "triage_error",
+        json!({"app": "groceries", "fingerprint": "fp1", "status": "open"}),
     )
     .await;
     assert_eq!(result(&reopened)["structuredContent"]["status"], "open");
@@ -4215,7 +4579,7 @@ async fn error_triage_tools_move_issues() {
     let actions = crate::mcp::actions::list(&state.pool, &app_id, None, 10)
         .await
         .unwrap();
-    for tool in ["resolve_error", "ignore_error", "reopen_error"] {
+    for tool in ["triage_error", "triage_error", "triage_error"] {
         assert!(
             actions
                 .iter()
@@ -4289,13 +4653,13 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
     let (_, body) = call_and_await_outcome(
         &state,
         &ana,
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
         "pantry",
         false,
     )
     .await;
-    let structured = &result(&body)["structuredContent"];
+    let structured = &result(&body)["structuredContent"]["results"]["rename"];
     assert_eq!(structured["slug"], "pantry");
     assert_eq!(structured["url"], "http://pantry.outer.localhost");
     assert_eq!(structured["old_slug"], "groceries");
@@ -4392,7 +4756,7 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
     // a fresh account claims it at once — dropping the redirect — while
     // app_id-keyed history followed the rename. The claim is the pool's
     // third live app, so Bob's sibling goes first to free its ports.
-    let (_, missing) = call(&state, Some(&ana), "get_app", json!({"app": "groceries"})).await;
+    let (_, missing) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
     assert_eq!(is_error(&missing)["error"], "not_found");
     let (_, bye) = call(
         &state,
@@ -4410,7 +4774,13 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
             .await
             .unwrap();
     assert_eq!(dropped, None, "claiming the old slug drops its redirect");
-    let (_, claimed) = call(&state, Some(&carol), "get_app", json!({"app": "groceries"})).await;
+    let (_, claimed) = call(
+        &state,
+        Some(&carol),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(result(&claimed)["structuredContent"]["slug"], "groceries");
     let deploys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = ?1")
         .bind(&id_before)
@@ -4430,14 +4800,14 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
     assert_eq!(used, 1);
     // The MCP audit row logged old → new.
     let audit: (String, String, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT tool, summary, consent_id, apikey_id FROM agent_action WHERE app_id = ?1 AND tool = 'rename_app'",
+        "SELECT tool, summary, consent_id, apikey_id FROM agent_action WHERE app_id = ?1 AND tool = 'configure_app'",
     )
     .bind(&id_before)
     .fetch_one(&state.pool)
     .await
     .unwrap();
-    assert_eq!(audit.0, "rename_app");
-    assert_eq!(audit.1, "rename_app groceries to pantry");
+    assert_eq!(audit.0, "configure_app");
+    assert_eq!(audit.1, "configure_app slug=pantry");
 }
 
 #[tokio::test]
@@ -4451,11 +4821,14 @@ async fn rename_app_refusals_keep_the_app_and_refund_quota() {
     let (_, first) = call(
         &state,
         Some(&ana),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
-    assert_eq!(result(&first)["structuredContent"]["slug"], "pantry");
+    assert_eq!(
+        result(&first)["structuredContent"]["results"]["rename"]["slug"],
+        "pantry"
+    );
 
     // Taken (a live app), reserved, misshapen and same-slug targets are all
     // refused with the create_app messages; unknown and foreign slugs are
@@ -4471,7 +4844,7 @@ async fn rename_app_refusals_keep_the_app_and_refund_quota() {
         let (_, body) = call(
             &state,
             Some(&ana),
-            "rename_app",
+            "configure_app",
             json!({"app": app, "slug": slug}),
         )
         .await;
@@ -4486,7 +4859,7 @@ async fn rename_app_refusals_keep_the_app_and_refund_quota() {
     let (_, foreign) = call(
         &state,
         Some(&bob),
-        "rename_app",
+        "configure_app",
         json!({"app": "pantry", "slug": "bobbins"}),
     )
     .await;
@@ -4521,21 +4894,24 @@ async fn rename_app_reclaims_its_old_name() {
     let (_, first) = call(
         &state,
         Some(&ana),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
-    assert_eq!(result(&first)["structuredContent"]["slug"], "pantry");
+    assert_eq!(
+        result(&first)["structuredContent"]["results"]["rename"]["slug"],
+        "pantry"
+    );
     // Renaming back onto the redirected old name succeeds: the redirect
     // never blocks, and the flip consumes it.
     let (_, second) = call(
         &state,
         Some(&ana),
-        "rename_app",
+        "configure_app",
         json!({"app": "pantry", "slug": "groceries"}),
     )
     .await;
-    let structured = &result(&second)["structuredContent"];
+    let structured = &result(&second)["structuredContent"]["results"]["rename"];
     assert_eq!(structured["slug"], "groceries");
     // The redirect traded places: groceries → pantry is gone, and the new
     // old name redirects back.
@@ -4564,7 +4940,7 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     let (_, body) = call(
         &state,
         Some(&ana),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
@@ -4582,14 +4958,14 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     assert_eq!(used, 0, "a pre-commit failure must refund the claim");
     // The old identity is untouched, but the target rows were already
     // recorded (by design: the target is unclaimable from that moment on).
-    let (_, kept) = call(&state, Some(&ana), "get_app", json!({"app": "groceries"})).await;
+    let (_, kept) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
     assert_eq!(result(&kept)["structuredContent"]["slug"], "groceries");
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prefix_cleanup")
         .fetch_one(&state.pool)
         .await
         .unwrap();
     assert_eq!(jobs, 3, "the target rows block the slug until drained");
-    let (_, blocked) = call(&state, Some(&ana), "get_app", json!({"app": "pantry"})).await;
+    let (_, blocked) = call(&state, Some(&ana), "open_app", json!({"app": "pantry"})).await;
     assert_eq!(is_error(&blocked)["error"], "not_found");
     // The maintenance pass drains the abandoned copy; retry converges.
     let drained =
@@ -4600,11 +4976,14 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     let (_, again) = call(
         &state,
         Some(&ana),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
-    assert_eq!(result(&again)["structuredContent"]["slug"], "pantry");
+    assert_eq!(
+        result(&again)["structuredContent"]["results"]["rename"]["slug"],
+        "pantry"
+    );
 }
 #[tokio::test]
 async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
@@ -4617,7 +4996,7 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
     let (_, body) = call(
         &state,
         Some(&ana),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
@@ -4625,7 +5004,7 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
         result(&body).get("isError").is_none(),
         "a failed redeploy must not fail the rename: {body}"
     );
-    let structured = &result(&body)["structuredContent"];
+    let structured = &result(&body)["structuredContent"]["results"]["rename"];
     assert_eq!(structured["slug"], "pantry");
     assert_eq!(structured["deploy"]["status"], "failed");
     // The pipeline's detail stays server-side (see `internal`): the agent
@@ -4669,7 +5048,7 @@ async fn rename_app_waits_for_the_deploy_lock() {
         let (_, body) = call(
             &moved,
             Some(&token),
-            "rename_app",
+            "configure_app",
             json!({"app": "groceries", "slug": "pantry"}),
         )
         .await;
@@ -4692,7 +5071,10 @@ async fn rename_app_waits_for_the_deploy_lock() {
     assert!(redirect.is_none());
     drop(guard);
     let body = handle.await.unwrap();
-    assert_eq!(result(&body)["structuredContent"]["slug"], "pantry");
+    assert_eq!(
+        result(&body)["structuredContent"]["results"]["rename"]["slug"],
+        "pantry"
+    );
 }
 
 /// Point `state`'s zone client at the SaaS fake, so custom-hostname calls
@@ -4719,7 +5101,7 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&bob),
-        "add_domain",
+        "set_domain",
         json!({"app": "deli", "hostname": "shop.example.com"}),
     )
     .await;
@@ -4739,7 +5121,7 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "add_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "not a host!!"}),
     )
     .await;
@@ -4747,7 +5129,7 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "add_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "groceries.outer.localhost"}),
     )
     .await;
@@ -4756,7 +5138,7 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "add_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "shop.example.com"}),
     )
     .await;
@@ -4779,22 +5161,22 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "add_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "other.example.com"}),
     )
     .await;
     assert_eq!(is_error(&body)["error"], "invalid_argument");
     assert_eq!(fake.calls("POST").len(), 1);
-    // list_domains refreshes live: still pending until Cloudflare finishes.
+    // The domain include refreshes live: still pending until Cloudflare finishes.
     let (_, body) = call(
         &state,
         Some(&token),
-        "list_domains",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["domain"]}),
     )
     .await;
     assert_eq!(
-        result(&body)["structuredContent"]["domains"][0]["status"],
+        result(&body)["structuredContent"]["domain"]["domains"][0]["status"],
         "pending"
     );
     fake.state.lock().unwrap().status.insert(
@@ -4804,12 +5186,12 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "list_domains",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["domain"]}),
     )
     .await;
     assert_eq!(
-        result(&body)["structuredContent"]["domains"][0]["status"],
+        result(&body)["structuredContent"]["domain"]["domains"][0]["status"],
         "active"
     );
     // Removal drops the row and deletes the Cloudflare hostname. A wrong
@@ -4817,7 +5199,7 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "remove_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "other.example.com"}),
     )
     .await;
@@ -4826,8 +5208,8 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "remove_domain",
-        json!({"app": "groceries", "hostname": "shop.example.com"}),
+        "set_domain",
+        json!({"app": "groceries", "hostname": None::<String>}),
     )
     .await;
     assert_eq!(
@@ -4838,15 +5220,18 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "list_domains",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["domain"]}),
     )
     .await;
-    assert_eq!(result(&body)["structuredContent"]["domains"], json!([]));
+    assert_eq!(
+        result(&body)["structuredContent"]["domain"]["domains"],
+        json!([])
+    );
     let (_, body) = call(
         &state,
         Some(&token),
-        "remove_domain",
+        "set_domain",
         json!({"app": "groceries"}),
     )
     .await;
@@ -4855,8 +5240,8 @@ async fn add_list_remove_domain_round_trip() {
     let (_, body) = call(
         &state,
         Some(&bob),
-        "list_domains",
-        json!({"app": "groceries"}),
+        "open_app",
+        json!({"app": "groceries", "include": ["domain"]}),
     )
     .await;
     assert_eq!(is_error(&body)["error"], "not_found");
@@ -4873,7 +5258,7 @@ async fn delete_app_removes_the_custom_hostname() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "add_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "shop.example.com"}),
     )
     .await;
@@ -4901,8 +5286,9 @@ async fn delete_app_removes_the_custom_hostname() {
     assert_eq!(count, 0);
 }
 
-/// `delete_account` deletes owned apps through the `delete_app` path, so
-/// their custom hostnames go at Cloudflare too — not just the local rows.
+/// The console account-deletion domain path deletes owned apps through the
+/// `delete_app` path, so their custom hostnames go at Cloudflare too —
+/// not just the local rows. (MCP no longer offers account deletion.)
 #[tokio::test]
 async fn delete_account_removes_custom_hostnames() {
     let (mut state, _) = setup().await;
@@ -4912,7 +5298,7 @@ async fn delete_account_removes_custom_hostnames() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "add_domain",
+        "set_domain",
         json!({"app": "groceries", "hostname": "shop.example.com"}),
     )
     .await;
@@ -4920,18 +5306,25 @@ async fn delete_account_removes_custom_hostnames() {
         result(&body)["structuredContent"]["domains"][0]["hostname"],
         "shop.example.com"
     );
-    let (_, body) = call(
-        &state,
-        Some(&token),
-        "delete_account",
-        json!({"confirm": "ana@example.com"}),
-    )
-    .await;
-    assert_eq!(result(&body)["structuredContent"]["deleted"], true);
-    assert_eq!(
-        result(&body)["structuredContent"]["deleted_apps"],
-        json!(["groceries"])
-    );
+    let account_id: String =
+        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    let deps = crate::accounts::DeleteAccountDeps {
+        pool: &state.pool,
+        store: &state.store,
+        git: &state.git,
+        sync: &state.sync,
+        fleets: &state.fleets,
+        deploys: &state.deploys,
+        rollback_locks: &state.rollback_locks,
+        delete_cfg: &state.delete_cfg,
+    };
+    let out = crate::accounts::delete_account(&deps, &account_id, "ana@example.com")
+        .await
+        .unwrap();
+    assert_eq!(out.deleted_apps, vec!["groceries".to_string()]);
     assert_eq!(
         fake.calls("DELETE").len(),
         1,
@@ -5014,7 +5407,7 @@ mod slug_check_tests {
         let (_, body) = call(
             &state,
             Some(&token),
-            "rename_app",
+            "configure_app",
             json!({"app": "groceries", "slug": "secure-bank-verify"}),
         )
         .await;
@@ -5076,7 +5469,7 @@ mod slug_check_tests {
         let (_, body) = call(
             &state,
             Some(&token),
-            "rename_app",
+            "configure_app",
             json!({"app": "groceries", "slug": "flagme-shop"}),
         )
         .await;
@@ -5119,7 +5512,7 @@ mod slug_check_tests {
         let (_, body) = call(
             &state,
             Some(&token),
-            "rename_app",
+            "configure_app",
             json!({"app": "groceries", "slug": "clean-shop"}),
         )
         .await;
@@ -5131,7 +5524,7 @@ mod slug_check_tests {
         let (_, body) = call(
             &state,
             Some(&token),
-            "rename_app",
+            "configure_app",
             json!({"app": "groceries", "slug": "clean-shop"}),
         )
         .await;
@@ -5582,8 +5975,8 @@ async fn export_code_zip_matches_the_tree_at_sha() {
         let (_, listed) = call(
             &state,
             Some(&owner),
-            "list_files",
-            json!({"app": "groceries", "sha": sha}),
+            "read_files",
+            json!({"app": "groceries", "sha": sha, "list": ""}),
         )
         .await;
         let files = result(&listed)["structuredContent"]["files"]
@@ -5901,12 +6294,22 @@ async fn preview_commit_promote_discard_round_trip() {
     let (_, log) = call(
         &state,
         Some(&token),
-        "deploy_log",
-        json!({"app": "groceries"}),
+        "deploy_status",
+        json!({"app": "groceries", "log": true}),
     )
     .await;
     assert!(result(&log).get("isError").is_none());
-    let (_, get) = call(&state, Some(&token), "get_app", json!({"app": "groceries"})).await;
+    assert!(result(&log)["structuredContent"]["untrusted_notice"]
+        .as_str()
+        .unwrap()
+        .starts_with("The following was produced by your app and its visitors."));
+    let (_, get) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(
         result(&get)["structuredContent"]["preview"]["url"],
         json!(preview_url)
@@ -5916,8 +6319,8 @@ async fn preview_commit_promote_discard_round_trip() {
     let (_, promoted) = call_and_await_outcome(
         &state,
         &token,
-        "promote_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "promote"}),
         "groceries",
         false,
     )
@@ -5948,8 +6351,8 @@ async fn preview_commit_promote_discard_round_trip() {
     let second = call(
         &state,
         Some(&token),
-        "promote_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "promote"}),
     )
     .await;
     assert_eq!(is_error(&second.1)["error"], "not_found");
@@ -5958,8 +6361,8 @@ async fn preview_commit_promote_discard_round_trip() {
     let (_, missing) = call(
         &state,
         Some(&token),
-        "discard_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "discard"}),
     )
     .await;
     assert_eq!(is_error(&missing)["error"], "not_found");
@@ -6041,8 +6444,8 @@ async fn frozen_promote_refuses_before_the_fast_forward() {
     let (_, promoted) = call(
         &state,
         Some(&token),
-        "promote_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "promote"}),
     )
     .await;
     let err = is_error(&promoted);
@@ -6078,7 +6481,7 @@ async fn frozen_rename_refuses_before_the_move() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "corner"}),
     )
     .await;
@@ -6111,7 +6514,7 @@ async fn build_capped_rename_refunds_the_claimed_change() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "corner"}),
     )
     .await;
@@ -6159,8 +6562,8 @@ async fn preview_promote_resumes_a_cancelled_run() {
     let (_, promoted) = call(
         &state,
         Some(&token),
-        "promote_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "promote"}),
     )
     .await;
     assert!(result(&promoted).get("isError").is_none());
@@ -6190,8 +6593,8 @@ async fn preview_promote_resumes_a_cancelled_run() {
     let (_, resumed) = call(
         &state,
         Some(&token),
-        "promote_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "promote"}),
     )
     .await;
     assert!(result(&resumed).get("isError").is_none());
@@ -6231,8 +6634,8 @@ async fn preview_promote_needs_success_and_discard_cleans_up() {
     let (_, refused) = call(
         &state,
         Some(&token),
-        "promote_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "promote"}),
     )
     .await;
     let err = is_error(&refused);
@@ -6247,8 +6650,8 @@ async fn preview_promote_needs_success_and_discard_cleans_up() {
     let (_, discarded) = call(
         &state,
         Some(&token),
-        "discard_preview",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "discard"}),
     )
     .await;
     assert!(result(&discarded).get("isError").is_none());
@@ -6345,7 +6748,7 @@ async fn preview_guards_rename_and_slug_shape() {
     let (_, renamed) = call(
         &state,
         Some(&token),
-        "rename_app",
+        "configure_app",
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
@@ -7238,8 +7641,8 @@ async fn open_app_truncates_large_trees() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        next.contains("list_files"),
-        "truncation hints at list_files: {next}"
+        next.contains("read_files {app, list:"),
+        "truncation hints at read_files list: {next}"
     );
 }
 
@@ -7370,7 +7773,13 @@ async fn tools_show_deletes_at_on_free_and_hide_it_on_pro() {
     assert_eq!(apps.as_array().unwrap().len(), 1);
     assert_eq!(apps[0]["deletes_at"], deadline(&state).await);
     assert_eq!(apps[0]["status"], "running");
-    let (_, get) = call(&state, Some(&token), "get_app", json!({"app": "groceries"})).await;
+    let (_, get) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert_eq!(
         result(&get)["structuredContent"]["deletes_at"],
         deadline(&state).await
@@ -7388,7 +7797,13 @@ async fn tools_show_deletes_at_on_free_and_hide_it_on_pro() {
     let (_, list) = call(&state, Some(&token), "list_apps", json!({})).await;
     let apps = result(&list)["structuredContent"]["apps"].clone();
     assert!(apps[0].get("deletes_at").is_none(), "{apps}");
-    let (_, get) = call(&state, Some(&token), "get_app", json!({"app": "groceries"})).await;
+    let (_, get) = call(
+        &state,
+        Some(&token),
+        "open_app",
+        json!({"app": "groceries"}),
+    )
+    .await;
     assert!(
         result(&get)["structuredContent"]
             .get("deletes_at")
@@ -8136,8 +8551,8 @@ async fn draft_stage_accumulates_and_diffs_without_spending() {
     let (_, diff) = call(
         &state,
         Some(&token),
-        "diff_draft",
-        json!({"app": "groceries"}),
+        "check",
+        json!({"app": "groceries", "diff": true}),
     )
     .await;
     let shown = result(&diff)["structuredContent"]["draft"].clone();
@@ -8279,8 +8694,8 @@ async fn draft_ship_is_one_commit_and_clears() {
     let (_, diff) = call(
         &state,
         Some(&token),
-        "diff_draft",
-        json!({"app": "groceries"}),
+        "check",
+        json!({"app": "groceries", "diff": true}),
     )
     .await;
     assert_eq!(result(&diff)["structuredContent"]["error"], "not_found");
@@ -8375,8 +8790,8 @@ async fn draft_ship_conflict_keeps_the_draft() {
     let (_, diff) = call(
         &state,
         Some(&token),
-        "diff_draft",
-        json!({"app": "groceries"}),
+        "check",
+        json!({"app": "groceries", "diff": true}),
     )
     .await;
     assert!(result(&diff).get("isError").is_none());
@@ -8398,8 +8813,8 @@ async fn draft_discard_is_idempotent() {
     let (_, dropped) = call(
         &state,
         Some(&token),
-        "discard_draft",
-        json!({"app": "groceries"}),
+        "ship",
+        json!({"app": "groceries", "discard": true}),
     )
     .await;
     assert_eq!(
@@ -8409,8 +8824,8 @@ async fn draft_discard_is_idempotent() {
     let (_, dropped2) = call(
         &state,
         Some(&token),
-        "discard_draft",
-        json!({"app": "groceries"}),
+        "ship",
+        json!({"app": "groceries", "discard": true}),
     )
     .await;
     assert_eq!(
@@ -8427,13 +8842,13 @@ async fn draft_tools_refuse_strangers_but_serve_collaborators() {
     create_app(&state, &token, "groceries").await;
     let stranger = api_key_for(&state, "stranger@example.com").await;
 
-    for tool in ["stage", "diff_draft", "check", "ship", "discard_draft"] {
+    for tool in ["stage", "check", "ship"] {
         let args = if tool == "stage" {
             json!({"app": "groceries", "writes": [{"path": "x.txt", "content": "x\n"}]})
         } else if tool == "ship" {
             json!({"app": "groceries", "message": "x"})
         } else {
-            json!({"app": "groceries"})
+            json!({"app": "groceries", "diff": true})
         };
         let (_, denied) = call(&state, Some(&stranger), tool, args).await;
         assert_eq!(
@@ -8451,8 +8866,8 @@ async fn draft_tools_refuse_strangers_but_serve_collaborators() {
     let (_, _) = call(
         &state,
         Some(&token),
-        "add_collaborator",
-        json!({"app": "groceries", "email": "cara@example.com"}),
+        "set_collaborators",
+        json!({"app": "groceries", "add": ["cara@example.com"]}),
     )
     .await;
     let cara = api_key_for(&state, "cara@example.com").await;
@@ -8539,8 +8954,8 @@ async fn draft_stage_line_edits_and_inserts_ship() {
     let (_, diff) = call(
         &state,
         Some(&token),
-        "diff_draft",
-        json!({"app": "groceries"}),
+        "check",
+        json!({"app": "groceries", "diff": true}),
     )
     .await;
     let patch = result(&diff)["structuredContent"]["draft"]["patch"]
@@ -8637,8 +9052,8 @@ async fn draft_patch_refuses_mixing_and_second_patch() {
     let (_, _) = call(
         &state,
         Some(&token),
-        "discard_draft",
-        json!({"app": "groceries"}),
+        "ship",
+        json!({"app": "groceries", "discard": true}),
     )
     .await;
     let (_, _) = call(
@@ -8663,8 +9078,8 @@ async fn draft_patch_refuses_mixing_and_second_patch() {
     let (_, diff) = call(
         &state,
         Some(&token),
-        "diff_draft",
-        json!({"app": "groceries"}),
+        "check",
+        json!({"app": "groceries", "diff": true}),
     )
     .await;
     let paths: Vec<&str> = result(&diff)["structuredContent"]["draft"]["files"]
@@ -9077,7 +9492,7 @@ async fn create_app_unknown_example_refuses_before_creation() {
     let (_, missing) = call(
         &state,
         Some(&token),
-        "get_app",
+        "open_app",
         json!({"app": "familygram"}),
     )
     .await;
@@ -9243,7 +9658,7 @@ async fn show_commit_budget_stats_and_filter() {
     let (_, shown) = call(
         &state,
         Some(&token),
-        "show_commit",
+        "history",
         json!({"app": "groceries", "sha": root}),
     )
     .await;
@@ -9275,7 +9690,7 @@ async fn show_commit_budget_stats_and_filter() {
     let (_, shown) = call(
         &state,
         Some(&token),
-        "show_commit",
+        "history",
         json!({"app": "groceries", "sha": sha}),
     )
     .await;
@@ -9305,8 +9720,8 @@ async fn show_commit_budget_stats_and_filter() {
     let (_, shown) = call(
         &state,
         Some(&token),
-        "show_commit",
-        json!({"app": "groceries", "sha": sha, "path": "note.txt"}),
+        "history",
+        json!({"app": "groceries", "sha": sha, "paths": ["note.txt"]}),
     )
     .await;
     let shown = result(&shown);
@@ -9562,11 +9977,11 @@ async fn request_review_lifts_a_clean_held_app() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
-    let structured = &result(&body)["structuredContent"];
+    let structured = &result(&body)["structuredContent"]["results"]["request_review"];
     assert_eq!(structured["state"], "ok", "{body}");
     assert_eq!(structured["lifted"], true, "{body}");
     let text = result(&body)["content"][0]["text"].as_str().unwrap();
@@ -9597,11 +10012,11 @@ async fn request_review_keeps_a_flagged_held_app_queued() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
-    let structured = &result(&body)["structuredContent"];
+    let structured = &result(&body)["structuredContent"]["results"]["request_review"];
     assert_eq!(structured["state"], "held", "{body}");
     assert_eq!(structured["findings"][0]["page"], "/", "{body}");
     assert!(!structured["findings"][0]["excerpt"]
@@ -9630,8 +10045,8 @@ async fn request_review_rate_limits_a_fresh_held_crawl() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
     let err = is_error(&body);
@@ -9651,11 +10066,11 @@ async fn request_review_queues_a_suspended_app_without_crawling() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
-    let structured = &result(&body)["structuredContent"];
+    let structured = &result(&body)["structuredContent"]["results"]["request_review"];
     assert_eq!(structured["state"], "suspended", "{body}");
     assert_eq!(structured["queued"], true, "{body}");
     let text = result(&body)["content"][0]["text"].as_str().unwrap();
@@ -9685,11 +10100,11 @@ async fn request_review_queues_the_latest_blocked_deploy() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
-    let structured = &result(&body)["structuredContent"];
+    let structured = &result(&body)["structuredContent"]["results"]["request_review"];
     assert_eq!(structured["state"], "ok", "{body}");
     assert_eq!(structured["blocked_deploy"], "d-blocked/abc123", "{body}");
     assert_eq!(structured["queued"], true, "{body}");
@@ -9708,8 +10123,8 @@ async fn request_review_queues_the_latest_blocked_deploy() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
     assert_eq!(is_error(&body)["error"], "invalid_argument", "{body}");
@@ -9720,8 +10135,8 @@ async fn request_review_queues_the_latest_blocked_deploy() {
     let (_, body) = call(
         &state,
         Some(&token),
-        "request_review",
-        json!({"app": "pantry"}),
+        "configure_app",
+        json!({"app": "pantry", "request_review": true}),
     )
     .await;
     let err = is_error(&body);
@@ -9747,8 +10162,8 @@ async fn request_review_is_owner_only() {
     let (_, body) = call(
         &state,
         Some(&bruno),
-        "request_review",
-        json!({"app": "groceries"}),
+        "configure_app",
+        json!({"app": "groceries", "request_review": true}),
     )
     .await;
     assert_eq!(is_error(&body)["error"], "forbidden", "{body}");

@@ -1,7 +1,9 @@
-//! The app tools: `create_app`, `list_apps`, `get_app`, `set_visibility`,
-//! `share_app`, plus the collaborator tools (Pro, spec §7.4). Reads and
-//! `share_app` admit collaborators; visibility, collaborators and delete
-//! stay owner-only (spec §8.2 table).
+//! The app tools: `create_app`, `list_apps`, `delete_app`, plus the
+//! `configure_app` field handlers (visibility, keep-warm, visitor gate,
+//! adults-only, rename, review) and the `open_app` views
+//! (`app_summary`, the share card). Reads and the share card admit
+//! collaborators; configure fields and delete stay owner-only (spec §8.2
+//! table).
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -9,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::{
     authed, check_app_quota, internal, latest_deploy, latest_preview_deploy, ok, owner_app,
-    run_deploy, visible_app, Ctx, NoArgs,
+    run_deploy, Ctx, NoArgs,
 };
 use crate::apps::{self, App, ModerationState, Visibility};
 use crate::collaborators::Role;
@@ -47,12 +49,6 @@ pub struct CreateAppInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct GetAppInput {
-    /// The app slug.
-    pub app: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SetVisibilityInput {
     /// The app slug.
     pub app: String,
@@ -67,12 +63,6 @@ pub struct SetAlwaysOnInput {
     /// true keeps the fleet awake (Pro only); false lets it sleep on idle.
     pub on: bool,
 }
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ShareAppInput {
-    /// The app slug.
-    pub app: String,
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeleteAppInput {
     /// The app slug.
@@ -514,12 +504,54 @@ pub async fn list_apps(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError
     Ok(ok(format!("{} app(s).", out.len()), json!({"apps": out})))
 }
 
-pub async fn get_app(input: GetAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, role) = visible_app(ctx, &input.app).await?;
-    Ok(ok(
-        format!("{} ({})", app.slug, ctx.state.app_url(&app.slug)),
-        app_summary(ctx, &app, role).await?,
-    ))
+/// Validate a review request without side effects: a held app inside its
+/// re-crawl cooldown, or an app with nothing held, suspended or blocked,
+/// refuses here — before `configure_app` applies any other field.
+pub(crate) async fn check_reviewable(ctx: &Ctx<'_>, app: &App) -> Result<(), ToolError> {
+    match app.moderation_state {
+        ModerationState::Held => {
+            let last_crawl_at: Option<i64> =
+                sqlx::query_scalar("SELECT last_crawl_at FROM app WHERE id = ?1")
+                    .bind(&app.id)
+                    .fetch_optional(&ctx.state.pool)
+                    .await
+                    .map_err(internal)?;
+            let now = crate::apps::now_ms();
+            if let Some(last) = last_crawl_at {
+                let elapsed = now.saturating_sub(last);
+                if elapsed < crawl::REVIEW_COOLDOWN_MS {
+                    let retry_after_s =
+                        ((crawl::REVIEW_COOLDOWN_MS - elapsed) as u64).div_ceil(1000);
+                    return Err(ToolError::rate_limited(
+                        format!(
+                            "{} was crawled {} s ago; try again in {} s",
+                            app.slug,
+                            elapsed / 1000,
+                            retry_after_s
+                        ),
+                        retry_after_s,
+                    ));
+                }
+            }
+            Ok(())
+        }
+        ModerationState::Suspended => Ok(()),
+        ModerationState::Ok => {
+            let queue = crate::moderation::admin::queue(&ctx.state.pool)
+                .await
+                .map_err(internal)?;
+            let blocked = queue
+                .into_iter()
+                .any(|item| item.kind == "blocked_deploy" && item.app_id == app.id);
+            if !blocked {
+                return Err(ToolError::invalid_argument(format!(
+                    "nothing to review on {:?}",
+                    app.slug
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -532,7 +564,10 @@ pub struct RequestReviewInput {
 /// re-crawled now (woken first), a suspended app or a blocked deploy goes to
 /// the admin queue that already lists it. Owner only: a collaborator's call
 /// answers `forbidden` like every other owner-only tool.
-pub async fn request_review(input: RequestReviewInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub(crate) async fn request_review_inner(
+    input: RequestReviewInput,
+    ctx: &Ctx<'_>,
+) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     match app.moderation_state {
         ModerationState::Held => review_held(ctx, app).await,
@@ -659,7 +694,10 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
     ))
 }
 
-pub async fn set_visibility(input: SetVisibilityInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub(crate) async fn apply_visibility(
+    input: SetVisibilityInput,
+    ctx: &Ctx<'_>,
+) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     let visibility = match input.visibility.as_str() {
         "unlisted" => Visibility::Unlisted,
@@ -715,7 +753,10 @@ pub fn visibility_tool_error(
 /// Set the keep-warm flag (feature #6, owner only): `on` keeps the fleet
 /// awake on Pro (up to the host cap); a Free owner is refused with
 /// `payment_required`, and `off` is always allowed.
-pub async fn set_always_on(input: SetAlwaysOnInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub(crate) async fn apply_always_on(
+    input: SetAlwaysOnInput,
+    ctx: &Ctx<'_>,
+) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     // The Pro gate lives in the shared domain function, so the console
     // endpoint gating on the same function refuses identically.
@@ -756,8 +797,10 @@ pub fn always_on_tool_error(
     }
 }
 
-pub async fn share_app(input: ShareAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
+/// The share card, shared by `open_app {share: true}`: the app's url, a
+/// one-line share text and a QR code. Collaborators may share: it formats
+/// a URL, and the annotation stays read-only.
+pub(crate) async fn share_data(ctx: &Ctx<'_>, app: &App) -> Result<Value, ToolError> {
     let url = ctx.state.app_url(&app.slug);
     let name = app.name.as_deref().unwrap_or(&app.slug);
     let text = format!("{name} is live at {url}");
@@ -847,7 +890,7 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
 /// bucket prefix moves with the app. Counts one code change; a running app
 /// redeploys under the new name. A slug the caller has no role on answers
 /// `not_found`, exactly like a missing one.
-pub async fn rename_app(input: RenameAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     // `not_found` first: a foreign slug never reaches validation or quota.
     let app = owner_app(ctx, &input.app).await?;
     let caller = authed(ctx)?;

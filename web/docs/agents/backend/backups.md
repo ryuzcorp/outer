@@ -20,6 +20,6 @@ You get the same three operations over MCP. All are owner-only:
 
 | Tool | Effect | Args |
 | --- | --- | --- |
-| `list_backups` | Read the dump list | `binding` optional, defaults to the app's only D1 binding |
+| `open_app` | Read the dump list | `include: ["backups"]`; `binding` optional, defaults to the app's only D1 binding |
 | `backup_database` | Take a dump now | `binding` optional, defaults to the app's only D1 binding |
 | `restore_backup` | Replace live tables with a dump | `confirm` must equal the backup id; `binding` optional, defaults to the app's only D1 binding |

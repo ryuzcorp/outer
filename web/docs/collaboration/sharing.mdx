@@ -11,13 +11,13 @@ If you downgrade, public apps return to unlisted. An app access gate stays on un
 
 ## Lock your app with a PIN or password
 
-On Pro, the owner can put a visitor gate on the app in Console → Settings → Visitor access (or ask your agent to call `set_access`): a 4-8 digit PIN or a password (8-128 characters). The gate locks every address that serves the app — its page, preview links, and any custom domain — and every page, including assets. Visitors see an unlock form; after one correct entry they stay unlocked on that address for 30 days. Changing the secret signs everyone out.
+On Pro, the owner can put a visitor gate on the app in Console → Settings → Visitor access (or ask your agent to call `configure_app` with an `access` field): a 4-8 digit PIN or a password (8-128 characters). The gate locks every address that serves the app — its page, preview links, and any custom domain — and every page, including assets. Visitors see an unlock form; after one correct entry they stay unlocked on that address for 30 days. Changing the secret signs everyone out.
 
 Opening the app again is always free. If you downgrade, a gate you already set stays enforced — turn it off in Settings, but you can't set a new one until you resubscribe.
 
 ## Mark your app adults-only (18+)
 
-The owner can flag the app 18+ in Console → Settings → Adults only (or ask your agent to call `set_adults_only`). Visitors then meet a short interstitial — "This app is for adults (18+)" — and confirm they are an adult before the app serves them. The confirmation is one click, lasts 30 days per address (page, preview link, custom domain), and works on every plan.
+The owner can flag the app 18+ in Console → Settings → Adults only (or ask your agent to call `configure_app` with `adults_only: true`). Visitors then meet a short interstitial — "This app is for adults (18+)" — and confirm they are an adult before the app serves them. The confirmation is one click, lasts 30 days per address (page, preview link, custom domain), and works on every plan.
 
 When the app also has a PIN or password gate, visitors unlock first and confirm their age second. Preview links and the owner's own views follow the same rule, so check the interstitial reads the way you want before you share the link.
 

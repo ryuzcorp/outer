@@ -21,7 +21,10 @@ pub struct SetAdultsOnlyInput {
 /// interstitial — after the visitor gate, when the app has one — until they
 /// confirm on that host; the confirmation lasts 30 days. Available on every
 /// plan: confirming an age is not a Pro feature.
-pub async fn set_adults_only(input: SetAdultsOnlyInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub(crate) async fn apply_adults_only(
+    input: SetAdultsOnlyInput,
+    ctx: &Ctx<'_>,
+) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     let changed = crate::age::set_adults_only(&ctx.state.pool, &app.id, input.adults_only)
         .await

@@ -83,8 +83,7 @@ the page beacon then stops reporting for the app.
 
 API keys and tokens the app reads as Worker env vars (`env.MY_KEY`).
 Add, replace, or remove them here, or have your agent use
-`set_secret`/`unset_secret`. Names match `^[A-Z_][A-Z0-9_]{0,63}$`, values
-hold at most 4 KiB, 50 per app. Values are never shown again after saving.
+`set_secret` (`value: null` removes). Names match `^[A-Z_][A-Z0-9_]{0,63}$`, values hold at most 4 KiB, 50 per app. Values are never shown again after saving.
 Secrets apply on the next deploy. Setting one never touches the running
 fleet.
 

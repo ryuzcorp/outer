@@ -15,16 +15,6 @@ use crate::mcp::error::ToolError;
 use crate::mcp::McpState;
 use crate::ops::noreply_author;
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ListFilesInput {
-    /// The app slug.
-    pub app: String,
-    /// A commit sha (default: the tip of main).
-    pub sha: Option<String>,
-    /// Only files under this directory.
-    pub path_prefix: Option<String>,
-}
-
 /// One file inside a `read_files` call. Weak models send a bare path string;
 /// that means the whole file. The JSON Schema stays canonical (always an
 /// object) so stronger clients still learn one shape.
@@ -42,14 +32,21 @@ pub struct ReadFileEntry {
     pub symbol: Option<String>,
 }
 
+/// The `read_files` input: exactly one of `files` (1-20 entries to read;
+/// a bad file fails inline without failing the call) or `list` (a path
+/// prefix, listing the tree under it like the old `list_files`). The JSON
+/// Schema stays canonical (always objects) so stronger clients still learn
+/// one shape.
 #[derive(Debug, JsonSchema)]
 pub struct ReadFilesInput {
     /// The app slug.
     pub app: String,
     /// A commit sha (default: the tip of main).
     pub sha: Option<String>,
-    /// 1-20 files to read. A bad file fails inline without failing the call.
-    pub files: Vec<ReadFileEntry>,
+    /// 1-20 files to read. Exactly one of `files`, `list`.
+    pub files: Option<Vec<ReadFileEntry>>,
+    /// Only files under this directory. Exactly one of `files`, `list`.
+    pub list: Option<String>,
 }
 
 #[derive(Debug, JsonSchema)]
@@ -99,11 +96,37 @@ impl<'de> Deserialize<'de> for ReadFilesInput {
             file: Option<Value>,
             start_line: Option<u64>,
             end_line: Option<u64>,
+            list: Option<Value>,
         }
         let raw = Raw::deserialize(d)?;
         let app = raw.app.ok_or_else(|| {
             serde::de::Error::custom("read_files: `app` is required (the app slug)")
         })?;
+        let list = match raw.list {
+            None | Some(Value::Null) => None,
+            Some(Value::String(prefix)) => Some(prefix),
+            Some(other) => {
+                return Err(serde::de::Error::custom(format!(
+                    "read_files: `list` must be a path-prefix string; got {}",
+                    json_kind(&other),
+                )));
+            }
+        };
+        let fileish =
+            raw.files.is_some() || raw.paths.is_some() || raw.path.is_some() || raw.file.is_some();
+        if list.is_some() && fileish {
+            return Err(serde::de::Error::custom(
+                "read_files: pass exactly one of `files` (or `paths`, `path`, `file`) and `list`",
+            ));
+        }
+        if let Some(list) = list {
+            return Ok(Self {
+                app,
+                sha: raw.sha,
+                files: None,
+                list: Some(list),
+            });
+        }
         let files = if let Some(files) = raw.files {
             parse_files_value(&files).map_err(serde::de::Error::custom)?
         } else if let Some(paths) = raw.paths {
@@ -132,7 +155,7 @@ impl<'de> Deserialize<'de> for ReadFilesInput {
             }]
         } else {
             return Err(serde::de::Error::custom(
-                "read_files: `files` is required: an array of {path, start_line?, end_line?} (or `paths`, `path`, or `file`)",
+                "read_files: pass exactly one of `files` (an array of {path, start_line?, end_line?}, or `paths`, `path`, or `file`) and `list` (a path prefix)",
             ));
         };
         if files.is_empty() || files.len() > MAX_READ_FILES {
@@ -143,7 +166,8 @@ impl<'de> Deserialize<'de> for ReadFilesInput {
         Ok(Self {
             app,
             sha: raw.sha,
-            files,
+            files: Some(files),
+            list: None,
         })
     }
 }
@@ -400,23 +424,16 @@ pub struct CommitInput {
 pub struct HistoryInput {
     /// The app slug.
     pub app: String,
-    /// Only commits touching this path.
+    /// Only commits touching this path. Not with `sha`.
     pub path: Option<String>,
-    /// Commits to skip (the next_skip cursor).
+    /// Commits to skip (the next_skip cursor). Not with `sha`.
     pub skip: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ShowCommitInput {
-    /// The app slug.
-    pub app: String,
-    /// The commit sha to show.
-    pub sha: String,
-    /// Only these files' patch (repo-relative). The stat list still names
-    /// every changed file.
+    /// One commit to show, with its changed files and unified patch
+    /// (untrusted). Not with `path` or `skip`.
+    pub sha: Option<String>,
+    /// With `sha`: only these files' patch (repo-relative). The stat
+    /// list still names every changed file.
     pub paths: Option<Vec<String>>,
-    /// One file's patch (same as `paths` with one entry).
-    pub path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -442,12 +459,23 @@ pub(crate) async fn mirror_for(ctx: &Ctx<'_>, slug: &str) -> Result<std::path::P
     mirror(ctx, slug).await
 }
 
-pub async fn list_files(input: ListFilesInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+/// The `list` branch: the old `list_files` output, one entry per file
+/// under the prefix.
+async fn list_branch(
+    ctx: &Ctx<'_>,
+    input: &ReadFilesInput,
+    prefix: &str,
+) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     // Validate before git runs: bad shape is `invalid_argument` with a
     // message built only from agent input, so no server path can leak.
     // Anything the mirror itself reports after that is `internal`.
-    if let Some(prefix) = input.path_prefix.as_deref() {
+    let prefix = if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix)
+    };
+    if let Some(prefix) = prefix {
         crate::git::local::validate_read_path(prefix)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
@@ -455,14 +483,10 @@ pub async fn list_files(input: ListFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
         check_rev("sha", rev)?;
     }
     let bare = mirror(ctx, &app.slug).await?;
-    let (sha, files, truncated) = crate::git::local::list_files(
-        &bare,
-        input.sha.as_deref(),
-        input.path_prefix.as_deref(),
-        5000,
-    )
-    .await
-    .map_err(super::rev_err)?;
+    let (sha, files, truncated) =
+        crate::git::local::list_files(&bare, input.sha.as_deref(), prefix, 5000)
+            .await
+            .map_err(super::rev_err)?;
     let files: Vec<Value> = files
         .iter()
         .map(|f| json!({"path": f.path, "size": f.size}))
@@ -489,7 +513,15 @@ fn truncate_utf8(s: &str, cap: usize) -> &str {
 }
 
 pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    if input.files.is_empty() || input.files.len() > MAX_READ_FILES {
+    if let Some(prefix) = input.list.as_deref() {
+        return list_branch(ctx, &input, prefix).await;
+    }
+    let Some(entries) = input.files.as_ref() else {
+        return Err(ToolError::invalid_argument(
+            "pass exactly one of `files` and `list`",
+        ));
+    };
+    if entries.is_empty() || entries.len() > MAX_READ_FILES {
         return Err(ToolError::invalid_argument(format!(
             "files holds 1-{MAX_READ_FILES} entries"
         )));
@@ -507,9 +539,9 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
     let mut budget_spent = false;
     let mut truncated = false;
     let mut ok_count = 0usize;
-    let mut files = Vec::with_capacity(input.files.len());
-    let mut data = Vec::with_capacity(input.files.len());
-    for entry in &input.files {
+    let mut files = Vec::with_capacity(entries.len());
+    let mut data = Vec::with_capacity(entries.len());
+    for entry in entries {
         if budget_spent {
             files.push(json!({
                 "path": entry.path,
@@ -570,10 +602,10 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
     let summary = if truncated {
         format!(
             "{ok_count} of {} file(s) at {short} (truncated).",
-            input.files.len()
+            files.len()
         )
     } else {
-        format!("{ok_count} of {} file(s) at {short}.", input.files.len())
+        format!("{ok_count} of {} file(s) at {short}.", files.len())
     };
     Ok(ok_untrusted(
         summary,
@@ -1186,6 +1218,24 @@ async fn commit_to_preview(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, T
 }
 
 pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+    if let Some(sha) = input.sha.as_deref() {
+        if input.path.is_some() {
+            return Err(ToolError::invalid_argument(
+                "history: `sha` shows one commit; `path` lists commits touching a path. Pass one or the other.",
+            ));
+        }
+        if input.skip.is_some_and(|skip| skip > 0) {
+            return Err(ToolError::invalid_argument(
+                "history: `sha` shows one commit; `skip` pages the commit list. Pass one or the other.",
+            ));
+        }
+        return show_commit_data(ctx, &input.app, sha, input.paths.unwrap_or_default()).await;
+    }
+    if input.paths.is_some() {
+        return Err(ToolError::invalid_argument(
+            "history: `paths` filters one commit's patch; pass `sha` with it, or use `path` to list commits touching a path.",
+        ));
+    }
     let (app, _) = visible_app(ctx, &input.app).await?;
     if let Some(path) = input.path.as_deref() {
         crate::git::local::validate_read_path(path)
@@ -1208,8 +1258,20 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
             })
         })
         .collect();
-    Ok(ok(
+    // The list is framed like the `sha` branch: author names and messages
+    // travel with the notice, since the tool is advertised untrusted.
+    let data = entries
+        .iter()
+        .map(|e| format!("{} {}: {}", e.sha, e.author_name, e.message))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(ok_untrusted(
         format!("{} commit(s).", commits.len()),
+        if data.is_empty() {
+            "(no commits)".to_string()
+        } else {
+            data
+        },
         json!({"head": head, "commits": commits, "next_skip": next_skip}),
     ))
 }
@@ -1219,19 +1281,22 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
 /// never cut, so the call still names every file.
 pub const MAX_SHOW_PATCH_BYTES: usize = 20 * 1024;
 
-pub async fn show_commit(input: ShowCommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
-    check_rev("sha", &input.sha)?;
-    let mut paths = input.paths.unwrap_or_default();
-    if let Some(path) = input.path {
-        paths.push(path);
-    }
+/// The `sha` branch: one commit's metadata, changed files and unified
+/// patch (untrusted).
+async fn show_commit_data(
+    ctx: &Ctx<'_>,
+    slug: &str,
+    sha: &str,
+    paths: Vec<String>,
+) -> Result<Value, ToolError> {
+    let (app, _) = visible_app(ctx, slug).await?;
+    check_rev("sha", sha)?;
     for path in &paths {
         crate::git::local::validate_read_path(path)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
     let bare = mirror(ctx, &app.slug).await?;
-    let shown = crate::git::local::show(&bare, &input.sha, &paths)
+    let shown = crate::git::local::show(&bare, sha, &paths)
         .await
         .map_err(|e| {
             let msg = e.to_string();

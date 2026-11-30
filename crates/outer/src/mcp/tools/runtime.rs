@@ -1,5 +1,5 @@
-//! The deploy and runtime tools: `deploy_status`, `deploy_log`, `app_logs`,
-//! `app_errors`.
+//! The deploy and runtime tools: `deploy_status {log?}`, `app_logs`,
+//! `app_errors`, `triage_error`.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -18,16 +18,9 @@ pub struct DeployStatusInput {
     pub wait: Option<bool>,
     /// Look at preview runs instead of live ones (default false).
     pub preview: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct DeployLogInput {
-    /// The app slug.
-    pub app: String,
-    /// A deploy id (default: the latest deploy).
-    pub deploy_id: Option<String>,
-    /// Look at preview runs instead of live ones (default false).
-    pub preview: Option<bool>,
+    /// Also return the build log (untrusted: the log may hold visitor
+    /// text).
+    pub log: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -59,11 +52,42 @@ pub async fn deploy_status(input: DeployStatusInput, ctx: &Ctx<'_>) -> Result<Va
         kind,
     )
     .await?;
-    let status = deploy["status"].as_str().unwrap_or("");
+    let status = deploy["status"].as_str().unwrap_or("").to_string();
+    if input.log.unwrap_or(false) {
+        return deploy_status_with_log(ctx, &app, &deploy, &status, kind).await;
+    }
     Ok(super::ok_deploy(
         format!("Deploy is {status}."),
         &deploy.clone(),
         deploy,
+    ))
+}
+
+/// The `log` branch: the resolved deploy plus its full build log. The log
+/// may hold visitor text, so the answer rides behind the §8.4 notice.
+async fn deploy_status_with_log(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    deploy: &Value,
+    status: &str,
+    kind: crate::deploy::DeployKind,
+) -> Result<Value, ToolError> {
+    let deploy_id = deploy["deploy_id"].as_str();
+    let row = deploy_by(&ctx.state.pool, &app.id, deploy_id, kind).await?;
+    let Some(row) = row else {
+        return Err(ToolError::not_found("no deploys for this app yet"));
+    };
+    let log = row.log_tail.unwrap_or_default();
+    let mut merged = deploy.clone();
+    merged["log"] = json!(log);
+    Ok(ok_untrusted(
+        format!("Deploy is {status}."),
+        if log.is_empty() {
+            "(empty log)".to_string()
+        } else {
+            log.clone()
+        },
+        merged,
     ))
 }
 
@@ -76,32 +100,6 @@ fn kind_for(preview: Option<bool>) -> crate::deploy::DeployKind {
     }
 }
 
-pub async fn deploy_log(input: DeployLogInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
-    let row = deploy_by(
-        &ctx.state.pool,
-        &app.id,
-        input.deploy_id.as_deref(),
-        kind_for(input.preview),
-    )
-    .await?;
-    let Some(row) = row else {
-        return Err(ToolError::not_found("no deploys for this app yet"));
-    };
-    let log = row.log_tail.unwrap_or_default();
-    Ok(ok_untrusted(
-        format!(
-            "Build log for deploy {} ({}, {}).",
-            row.deploy_id, row.sha, row.status
-        ),
-        if log.is_empty() {
-            "(empty log)".to_string()
-        } else {
-            log.clone()
-        },
-        json!({"deploy_id": row.deploy_id, "sha": row.sha, "status": row.status, "log": log}),
-    ))
-}
 /// Lines from the persisted `app_log` merged with the fleet's live ring on
 /// one `seq` cursor: the newest `limit` tail, or — when `since` is set —
 /// the OLDEST `limit` after that sequence number, so the next poll from the
@@ -244,27 +242,16 @@ pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, T
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct ResolveErrorInput {
+pub struct TriageErrorInput {
     /// The app slug.
     pub app: String,
     /// The issue fingerprint from `app_errors`.
     pub fingerprint: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct IgnoreErrorInput {
-    /// The app slug.
-    pub app: String,
-    /// The issue fingerprint from `app_errors`.
-    pub fingerprint: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ReopenErrorInput {
-    /// The app slug.
-    pub app: String,
-    /// The issue fingerprint from `app_errors`.
-    pub fingerprint: String,
+    /// The new status: `open` reopens a resolved or ignored issue as a
+    /// fresh triage; `resolved` leaves the open list (a recurrence
+    /// reopens it as a regression); `ignored` keeps counting but stays
+    /// out of the open list and never reopens automatically.
+    pub status: String,
 }
 
 /// Move one grouped error issue to a new status. Shared with the console
@@ -277,7 +264,7 @@ pub struct ReopenErrorInput {
 /// `rollback`) — triage is in that second class. The answer carries no
 /// message or frame text, so the tool stays trusted (`Hints::ADDITIVE`):
 /// read the issue through `app_errors` instead.
-async fn set_issue_status(
+pub(crate) async fn set_issue_status(
     ctx: &Ctx<'_>,
     app_slug: &str,
     fingerprint: &str,
@@ -309,21 +296,29 @@ async fn set_issue_status(
     ))
 }
 
-/// Mark one grouped runtime error resolved: it leaves the open list, and
-/// a new event for the same fingerprint reopens it automatically as a
-/// regression.
-pub async fn resolve_error(input: ResolveErrorInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    set_issue_status(ctx, &input.app, &input.fingerprint, "resolved").await
+/// Move one grouped error issue to `open`, `resolved` or `ignored`.
+pub async fn triage_error(input: TriageErrorInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+    match input.status.as_str() {
+        "open" | "resolved" | "ignored" => {
+            set_issue_status(
+                ctx,
+                &input.app,
+                &input.fingerprint,
+                status_of(&input.status),
+            )
+            .await
+        }
+        other => Err(ToolError::invalid_argument(format!(
+            "unknown status {other:?}: expected open, resolved or ignored"
+        ))),
+    }
 }
 
-/// Ignore one grouped runtime error: it keeps counting but stays out of
-/// the open list. Ignored issues never reopen automatically.
-pub async fn ignore_error(input: IgnoreErrorInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    set_issue_status(ctx, &input.app, &input.fingerprint, "ignored").await
-}
-
-/// Reopen one resolved or ignored error issue: it returns to the open
-/// list as a fresh triage, not a regression.
-pub async fn reopen_error(input: ReopenErrorInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    set_issue_status(ctx, &input.app, &input.fingerprint, "open").await
+/// The `&'static str` the domain function takes for a validated status.
+fn status_of(status: &str) -> &'static str {
+    match status {
+        "open" => "open",
+        "resolved" => "resolved",
+        _ => "ignored",
+    }
 }
