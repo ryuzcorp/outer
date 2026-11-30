@@ -422,7 +422,7 @@ export function DoView({ slug }: { slug: string }) {
             class's instances and previews whatever the app's{" "}
             <code>?read=1</code> handler returns.
           </p>
-          <a class="btn btn-sm btn-neutral" href="/guides/storage">
+          <a class="btn btn-sm btn-neutral" href="/agents/backend/files" target="_blank" rel="noopener noreferrer">
             Read the storage guide
           </a>
         </div>

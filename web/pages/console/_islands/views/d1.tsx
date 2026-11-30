@@ -151,7 +151,7 @@ export function D1View({
               title="No D1 databases yet"
               hint="Add a d1_databases binding to the app config and deploy, then browse tables here. The D1 guide in Docs shows the config."
               action={
-                <a class="btn btn-sm" href="/docs/guides/d1">
+                <a class="btn btn-sm" href="/agents/backend/database" target="_blank" rel="noopener noreferrer">
                   D1 guide
                 </a>
               }
