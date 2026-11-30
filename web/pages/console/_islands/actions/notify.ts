@@ -41,8 +41,42 @@ const setNotifyPreference: ConsoleAction<SetNotifyPreferenceInput, SetNotifyPref
   },
 };
 
+export interface RotateNotifyTokenInput {
+  slug: string;
+}
+
+export interface RotateNotifyTokenOutput {
+  gen: number;
+}
+
+const rotateNotifyToken: ConsoleAction<RotateNotifyTokenInput, RotateNotifyTokenOutput> = {
+  name: "rotate_notify_token",
+  title: "Rotate notify token",
+  description:
+    "Invalidate every issued notify token for an app at once. Owner only. The app must redeploy to pick up the new token. Returns {gen}.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      slug: { type: "string" },
+    },
+    required: ["slug"],
+  },
+  readOnly: false,
+  consequential: true,
+  untrusted: false,
+  run(input, _ctx?: ActionContext, signal?: AbortSignal): Promise<RotateNotifyTokenOutput> {
+    return request<RotateNotifyTokenOutput>(
+      "POST",
+      `/api/console/apps/${encodeURIComponent(input.slug)}/notify/rotate`,
+      {},
+      signal,
+    );
+  },
+};
+
 export const actions: ConsoleAction<unknown, unknown>[] = [
   setNotifyPreference as ConsoleAction<unknown, unknown>,
+  rotateNotifyToken as ConsoleAction<unknown, unknown>,
 ];
 
-export const notifyActions = { setNotifyPreference };
+export const notifyActions = { setNotifyPreference, rotateNotifyToken };

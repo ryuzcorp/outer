@@ -36,7 +36,7 @@ export const action = defineHandler(async (c) => {
 });
 ```
 
-Rules: `subject` is one line (1–150 chars, no control characters), `text` is 1–10,000 chars, the request body caps at 16 KiB. The daily budget belongs to the owner's account and is shared across everyone subscribed: 20 emails on Free, 500 on Pro, counted per delivered recipient. Over the cap the call answers 429; unconfigured platforms answer 503. `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN` are platform-provided: never set them as secrets (refused with a clear message), never commit them. Unsubscribing happens in the console's Notification emails card, never in code.
+Rules: `subject` is one line (1–150 chars, no control characters), `text` is 1–10,000 chars, the request body caps at 16 KiB. Every email opens with the fixed line `This message was sent by the app <slug>.outer.now, not by Outer.` and signs as `<brand> via Outer` (a brand reaching for the platform's own name falls back to `<slug> via Outer`). The daily budget belongs to the owner's account and is shared across everyone subscribed: 20 emails on Free, 500 on Pro, counted per delivered recipient. Over the cap the call answers 429; past half the platform's monthly email budget (shared with sign-in codes) or on unconfigured platforms, 503 `notify_unavailable`. `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN` are platform-provided: never set them as secrets (refused with a clear message), never commit them. Tokens rotate when a collaborator leaves or the owner rotates in the console; the app must redeploy to pick up the fresh token, and a stale token answers `notify_token_rotated`. Unsubscribing happens in the console's Notification emails card, never in code.
 
 ## Everyone else: Resend with your own key
 

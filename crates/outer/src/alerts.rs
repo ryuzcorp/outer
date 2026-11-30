@@ -1070,6 +1070,7 @@ mod tests {
             access_version: 0,
             adults_only: false,
             notify_owner: true,
+            notify_token_gen: 0,
             created_at: 0,
             always_on: false,
             preview_sha: None,

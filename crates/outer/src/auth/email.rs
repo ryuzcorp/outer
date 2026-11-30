@@ -125,6 +125,18 @@ pub enum EmailError {
     },
 }
 
+impl EmailError {
+    /// The failure kind without any detail: safe for log lines (the
+    /// `Permanent` detail carries the recipient address).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Retryable(_) => "retryable",
+            Self::Permanent(_) => "permanent",
+            Self::BudgetExhausted { .. } => "budget_exhausted",
+        }
+    }
+}
+
 impl std::fmt::Display for EmailError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -638,6 +650,62 @@ mod tests {
         record_sent(&pool, "2026-12").await;
         assert_eq!(sent_in_month(&pool, "2026-11").await, 2);
         assert_eq!(sent_in_month(&pool, "2026-12").await, 1);
+    }
+
+    /// Notify stops at half the monthly email budget so sign-in codes keep
+    /// flowing: at notify's full share a code still sends, and only the
+    /// hard cap refuses it.
+    #[tokio::test]
+    async fn sign_in_codes_still_send_at_notifys_share_of_the_budget() {
+        use std::sync::{Arc, Mutex};
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let route_delivered = delivered.clone();
+        let app = axum::Router::new().route(
+            "/client/v4/accounts/{account_id}/email/sending/send",
+            axum::routing::post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    route_delivered
+                        .lock()
+                        .unwrap()
+                        .push(body["to"].as_str().unwrap_or("").to_string());
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "success": true, "errors": [],
+                            "result": { "delivered": ["x"], "permanent_bounces": [], "queued": [] },
+                        })),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .await
+                .unwrap();
+        });
+        let pool = crate::auth::test_support::test_pool().await;
+        let sender = EmailSender::cloudflare(
+            "acct-1".to_string(),
+            "cf-secret-token".to_string(),
+            EmailFrom::parse("Outer <hello@outer.now>"),
+        )
+        .with_api_base(base)
+        .with_budget(pool.clone());
+        let month = month_key(crate::auth::now_ms());
+        sqlx::query(
+            "INSERT INTO email_month (month, sent) VALUES (?1, ?2) \
+             ON CONFLICT(month) DO UPDATE SET sent = ?2",
+        )
+        .bind(&month)
+        .bind((EMAIL_MONTHLY_CAP as f64 * crate::limits::NOTIFY_SHARE_OF_EMAIL_BUDGET) as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sender.send_code("ana@example.com", "123456").await.unwrap();
+        assert_eq!(delivered.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[tokio::test]

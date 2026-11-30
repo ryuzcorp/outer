@@ -1001,6 +1001,7 @@ mod tests {
             access_version: 0,
             adults_only: false,
             notify_owner: true,
+            notify_token_gen: 0,
             preview_sha: None,
             preview_updated_at: None,
             preview_port: None,

@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 use super::console::nostore_json;
 use crate::apps::serving::{decide, Serving};
-use crate::notify::{self, BURST_PER_MINUTE, BURST_WINDOW_MS, IP_BURST_PER_MINUTE, MAX_BODY_BYTES};
+use crate::notify::{self, BURST_PER_MINUTE, BURST_WINDOW_MS, MAX_BODY_BYTES};
 
 pub fn routes() -> Router<super::AppState> {
     Router::new().route("/v1/notify", post(post_notify))
@@ -69,22 +69,9 @@ async fn post_notify(
             );
         }
     };
-    let parsed: NotifyBody = match serde_json::from_slice(&bytes) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            return nostore_json(
-                StatusCode::BAD_REQUEST,
-                "invalid_argument",
-                "body must be JSON {subject, text}",
-            );
-        }
-    };
-    if let Err(message) = notify::check_subject(&parsed.subject) {
-        return nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &message);
-    }
-    if let Err(message) = notify::check_text(&parsed.text) {
-        return nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &message);
-    }
+    // Authenticate first: the token resolves the app before any body
+    // parsing or validation runs, so unauthenticated callers learn nothing
+    // about the app's state and burn no quota or rate-limit budget.
     let Some(token) = bearer(&headers) else {
         return nostore_json(
             StatusCode::UNAUTHORIZED,
@@ -92,7 +79,7 @@ async fn post_notify(
             "a valid notify token is required",
         );
     };
-    let Some(app_id) = notify::verify_token(&mcp.secrets_key, token) else {
+    let Some((app_id, token_gen)) = notify::verify_token(&mcp.secrets_key, token) else {
         return nostore_json(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -111,6 +98,16 @@ async fn post_notify(
             "a valid notify token is required",
         );
     };
+    if token_gen != app.notify_token_gen {
+        // The token's MAC is valid but its generation is stale (a
+        // collaborator left, or the owner rotated): the running app must
+        // redeploy to pick up the fresh token.
+        return nostore_json(
+            StatusCode::UNAUTHORIZED,
+            "notify_token_rotated",
+            "redeploy the app to refresh OUTER_NOTIFY_TOKEN",
+        );
+    }
     if notify::owner_banned(&mcp.pool, &app.owner_id)
         .await
         .unwrap_or(true)
@@ -135,7 +132,26 @@ async fn post_notify(
             "notify email is not configured on this platform",
         );
     };
-    let recipients = match notify::recipients(&mcp.pool, &app).await {
+    let parsed: NotifyBody = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return nostore_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                "body must be JSON {subject, text}",
+            );
+        }
+    };
+    if let Err(message) = notify::check_subject(&parsed.subject) {
+        return nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &message);
+    }
+    if let Err(message) = notify::check_text(&parsed.text) {
+        return nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &message);
+    }
+    let plan = crate::mcp::tools::plan_of(&mcp.pool, &app.owner_id)
+        .await
+        .unwrap_or_else(|_| "free".to_string());
+    let recipients = match notify::recipients(&mcp.pool, &app, &plan).await {
         Ok(recipients) => recipients,
         Err(_) => {
             return nostore_json(
@@ -154,7 +170,23 @@ async fn post_notify(
             .into_response();
     }
     let now = crate::apps::now_ms();
-    // Per-app burst: 10 calls/minute, counted before the daily claim so a
+    // The monthly email budget is shared with sign-in codes: once notify's
+    // share is spent the endpoint stops until the next UTC month, leaving
+    // room for sign-in. Checked before the per-owner claim (and recorded
+    // sends below flow through the same ledger).
+    let month_key = crate::auth::email::month_key(now);
+    let month_used = crate::auth::email::sent_in_month(&mcp.pool, &month_key).await;
+    let notify_share = (crate::auth::email::EMAIL_MONTHLY_CAP as f64
+        * crate::limits::NOTIFY_SHARE_OF_EMAIL_BUDGET) as u64;
+    if month_used >= notify_share {
+        return nostore_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "notify_unavailable",
+            "notify email budget is spent for this month; try again next month",
+        );
+    }
+    // Per-app burst: 10 calls/minute, taken after authentication so
+    // unauthenticated callers burn nothing, and before the daily claim so a
     // burst never burns the day's budget one call at a time.
     match crate::auth::limits::check_and_record(
         &mcp.pool,
@@ -182,42 +214,6 @@ async fn post_notify(
             );
         }
     }
-    // Per-IP burst behind the tunnel, where the client IP is attested. On
-    // localhost dev there is no trustworthy client key, so only the per-app
-    // burst above applies.
-    if mcp.auth.config.behind_tunnel {
-        if let Some(ip) = crate::http::client_ip::cf_connecting_ip(&headers) {
-            match crate::auth::limits::check_and_record(
-                &mcp.pool,
-                &format!("notify-ip:{ip}"),
-                "notify_burst_ip",
-                IP_BURST_PER_MINUTE,
-                BURST_WINDOW_MS,
-                now,
-            )
-            .await
-            {
-                Ok(None) => {}
-                Ok(Some(retry_after_s)) => {
-                    return nostore_json(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        "rate_limited",
-                        &format!("slow down and try again in {retry_after_s}s"),
-                    );
-                }
-                Err(_) => {
-                    return nostore_json(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "unavailable",
-                        "could not check the rate limit right now",
-                    );
-                }
-            }
-        }
-    }
-    let plan = crate::mcp::tools::plan_of(&mcp.pool, &app.owner_id)
-        .await
-        .unwrap_or_else(|_| "free".to_string());
     let claim =
         match notify::claim_quota(&mcp.pool, &app.owner_id, &plan, recipients.len() as u64).await {
             Ok(claim) => claim,
@@ -237,14 +233,8 @@ async fn post_notify(
         );
     }
     let parsed_from = crate::auth::email::EmailFrom::parse(&notify_from);
-    let display = notify::sanitize_display(app.name.as_deref().unwrap_or(&app.slug));
-    let display = if display.is_empty() {
-        app.slug.clone()
-    } else {
-        display
-    };
     let from = crate::auth::email::EmailFrom {
-        name: format!("{display} via Outer"),
+        name: notify::from_display_name(app.name.as_deref(), &app.slug),
         address: parsed_from.address,
     };
     let text = notify::message_text(
@@ -363,7 +353,7 @@ mod tests {
         let pool = pool().await;
         seed(&pool, "shop", "app1", "owner1").await;
         let (app, codes) = test_router(pool.clone()).await;
-        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1");
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
         let (status, body) = post(
             &app,
             Some(&token),
@@ -378,10 +368,13 @@ mod tests {
         // the sender and the stop link (never a shared To list: one copy
         // per recipient, keyed by address).
         let stored = crate::auth::test_support::captured(&codes, "owner1@example.com");
+        assert!(
+            stored.starts_with("New signup\n\nThis message was sent by the app shop."),
+            "{stored}"
+        );
         assert!(stored.contains("someone signed up"), "{stored}");
         assert!(stored.contains("Sent by shop."), "{stored}");
         assert!(stored.contains("/console?app=shop"), "{stored}");
-        assert!(stored.contains("New signup"), "{stored}");
         // One delivered email burned one quota unit.
         assert_eq!(notify::sent_today(&pool, "owner1").await.unwrap(), 1);
     }
@@ -392,10 +385,10 @@ mod tests {
         seed(&pool, "shop", "app1", "owner1").await;
         let (app, _codes) = test_router(pool.clone()).await;
         let key = crate::secrets::SecretsKey::test_key();
-        let mut tampered = notify::derive_token(&key, "app1");
+        let mut tampered = notify::derive_token(&key, "app1", 0);
         tampered.pop();
         tampered.push('A');
-        let other_app = notify::derive_token(&key, "app2");
+        let other_app = notify::derive_token(&key, "app2", 0);
         let body = serde_json::json!({"subject": "Hi", "text": "hello"});
         // No header, empty bearer, truncated, tampered, and a token minted
         // for a different (here missing) app: all 401, all the same shape.
@@ -403,6 +396,7 @@ mod tests {
             None,
             Some(String::new()),
             Some("ont_app1_AAAA".to_string()),
+            Some("ont_app1_0_AAAA".to_string()),
             Some(tampered),
             Some(other_app),
         ];
@@ -416,7 +410,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let token = notify::derive_token(&key, "app1");
+        let token = notify::derive_token(&key, "app1", 0);
         let (status, body) = post(&app, Some(&token), body).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["error"], "unauthorized");
@@ -427,7 +421,7 @@ mod tests {
         let pool = pool().await;
         seed(&pool, "shop", "app1", "owner1").await;
         let (app, _codes) = test_router(pool.clone()).await;
-        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1");
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
         for subject in ["a\nb", "a\rb", "x".repeat(151).as_str()] {
             let (status, body) = post(
                 &app,
@@ -454,7 +448,7 @@ mod tests {
         let pool = pool().await;
         seed(&pool, "shop", "app1", "owner1").await;
         let (app, _codes) = test_router(pool.clone()).await;
-        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1");
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
         let make_body = || serde_json::json!({"subject": "Hi", "text": "hello"});
         sqlx::query("UPDATE app SET desired_state = 'stopped' WHERE id = 'app1'")
             .execute(&pool)
@@ -491,7 +485,7 @@ mod tests {
             site: site::SiteDir::new(std::path::Path::new("/nonexistent-site")),
             legal: crate::http::legal::LegalDir::missing(),
         });
-        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1");
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
         let (status, body) = post(
             &app,
             Some(&token),
@@ -511,7 +505,7 @@ mod tests {
             .await
             .unwrap();
         let (app, _codes) = test_router(pool.clone()).await;
-        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1");
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
         let (status, body) = post(
             &app,
             Some(&token),
@@ -535,7 +529,7 @@ mod tests {
             .await
             .unwrap();
         let (app, _codes) = test_router(pool.clone()).await;
-        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1");
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
         let (status, body) = post(
             &app,
             Some(&token),
@@ -547,5 +541,129 @@ mod tests {
             (StatusCode::OK, &serde_json::json!({"sent": 0}))
         );
         assert_eq!(notify::sent_today(&pool, "owner1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn notify_authenticates_before_validating_the_body() {
+        let pool = pool().await;
+        seed(&pool, "shop", "app1", "owner1").await;
+        let (app, _codes) = test_router(pool.clone()).await;
+        // A forged token with a body that would fail validation still
+        // answers 401: authentication runs before any body parsing.
+        for body in [
+            serde_json::json!({"subject": 123}),
+            serde_json::json!({"subject": "a\nb", "text": "hello"}),
+            serde_json::json!({"subject": "Hi"}),
+        ] {
+            let (status, body) = post(&app, Some("bogus"), body).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body["error"], "unauthorized");
+        }
+        // And a valid token with the same bodies answers 400: validation
+        // still runs, just after authentication.
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
+        let (status, body) = post(
+            &app,
+            Some(&token),
+            serde_json::json!({"subject": "a\nb", "text": "hello"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_argument");
+    }
+
+    #[tokio::test]
+    async fn notify_stops_at_half_the_monthly_email_budget() {
+        let pool = pool().await;
+        seed(&pool, "shop", "app1", "owner1").await;
+        // Spend notify's whole share (half the 3,000 monthly cap) before
+        // the call: the endpoint 503s, leaving the other half for sign-in.
+        let month = crate::auth::email::month_key(crate::apps::now_ms());
+        sqlx::query(
+            "INSERT INTO email_month (month, sent) VALUES (?1, ?2) \
+             ON CONFLICT(month) DO UPDATE SET sent = ?2",
+        )
+        .bind(&month)
+        .bind(
+            (crate::auth::email::EMAIL_MONTHLY_CAP as f64
+                * crate::limits::NOTIFY_SHARE_OF_EMAIL_BUDGET) as i64,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (app, _codes) = test_router(pool.clone()).await;
+        let token = notify::derive_token(&crate::secrets::SecretsKey::test_key(), "app1", 0);
+        let (status, body) = post(
+            &app,
+            Some(&token),
+            serde_json::json!({"subject": "Hi", "text": "hello"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], "notify_unavailable");
+        // The refused call sends nothing and spends nothing.
+        assert_eq!(notify::sent_today(&pool, "owner1").await.unwrap(), 0);
+        assert_eq!(
+            crate::auth::email::sent_in_month(&pool, &month).await,
+            (crate::auth::email::EMAIL_MONTHLY_CAP as f64
+                * crate::limits::NOTIFY_SHARE_OF_EMAIL_BUDGET) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_refuses_stale_generations_and_accepts_fresh_ones() {
+        let pool = pool().await;
+        seed(&pool, "shop", "app1", "owner1").await;
+        let (app, _codes) = test_router(pool.clone()).await;
+        let key = crate::secrets::SecretsKey::test_key();
+        let old = notify::derive_token(&key, "app1", 0);
+        sqlx::query(
+            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('c1', 'c1@example.com', 'free', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A collaborator removal bumps the generation: every issued token
+        // goes stale at once.
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
+             VALUES ('app1', 'c1@example.com', 'c1', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            crate::collaborators::remove(&pool, "app1", "c1@example.com")
+                .await
+                .unwrap()
+        );
+        let (status, body) = post(
+            &app,
+            Some(&old),
+            serde_json::json!({"subject": "Hi", "text": "hello"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "notify_token_rotated");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("redeploy the app"),
+            "{body}"
+        );
+        // The token the next deploy mints (current generation) works.
+        let fresh = notify::derive_token(&key, "app1", 1);
+        let (status, body) = post(
+            &app,
+            Some(&fresh),
+            serde_json::json!({"subject": "Hi", "text": "hello"}),
+        )
+        .await;
+        assert_eq!(
+            (status, &body),
+            (StatusCode::OK, &serde_json::json!({"sent": 1}))
+        );
     }
 }

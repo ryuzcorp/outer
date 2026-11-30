@@ -225,6 +225,12 @@ pub fn notify_limit(plan: &str) -> u64 {
     }
 }
 
+/// Share of the platform's monthly email budget (`EMAIL_MONTHLY_CAP`,
+/// shared with sign-in codes) notify may consume before it stops to leave
+/// room for sign-in: at half the cap the endpoint refuses with 503
+/// `notify_unavailable` until the next UTC month.
+pub const NOTIFY_SHARE_OF_EMAIL_BUDGET: f64 = 0.5;
+
 /// UTC day (`usage_day.day`).
 pub(crate) fn today_utc() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()

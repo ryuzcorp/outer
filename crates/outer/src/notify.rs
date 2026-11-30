@@ -22,7 +22,7 @@ use sqlx::SqlitePool;
 use crate::auth::EmailSender;
 use crate::secrets::SecretsKey;
 
-/// Token prefix: `ont_<app_id>_<base64url(mac)>`.
+/// Token prefix: `ont_<app_id>_<gen>_<base64url(mac)>`.
 pub const TOKEN_PREFIX: &str = "ont_";
 /// HKDF `info`, domain-separated from every other `OUTER_SECRET` use.
 pub const KEY_INFO: &[u8] = b"outer notify v1";
@@ -40,15 +40,18 @@ pub const MAX_TEXT_CHARS: usize = 10_000;
 pub const BURST_PER_MINUTE: u32 = 10;
 /// Window for [`BURST_PER_MINUTE`], in milliseconds.
 pub const BURST_WINDOW_MS: i64 = 60_000;
-/// Per-IP burst behind the tunnel, looser than the per-app one.
-pub const IP_BURST_PER_MINUTE: u32 = 30;
 
-/// The raw MAC behind [`derive_token`].
-fn derive_mac(key: &SecretsKey, app_id: &str) -> [u8; 32] {
-    let mut info = Vec::with_capacity(KEY_INFO.len() + 1 + app_id.len());
+/// The raw MAC behind [`derive_token`]. Binds the app id AND the token
+/// generation: bumping the generation (collaborator removal, owner
+/// rotation) invalidates every issued token without touching the secret.
+fn derive_mac(key: &SecretsKey, app_id: &str, gen: i64) -> [u8; 32] {
+    let gen_text = gen.to_string();
+    let mut info = Vec::with_capacity(KEY_INFO.len() + 2 + app_id.len() + gen_text.len());
     info.extend_from_slice(KEY_INFO);
     info.push(0);
     info.extend_from_slice(app_id.as_bytes());
+    info.push(0);
+    info.extend_from_slice(gen_text.as_bytes());
     let hk = Hkdf::<Sha256>::new(None, key.raw());
     let mut mac = [0u8; 32];
     hk.expand(&info, &mut mac)
@@ -56,36 +59,59 @@ fn derive_mac(key: &SecretsKey, app_id: &str) -> [u8; 32] {
     mac
 }
 
-/// Mint the app's notify token: `ont_<app_id>_<base64url(mac)>`. Derived,
-/// never stored; rotation rides `OUTER_SECRET` like every other derived
-/// value, and deleting the app invalidates it (no row, no send).
-pub fn derive_token(key: &SecretsKey, app_id: &str) -> String {
-    let mac = derive_mac(key, app_id);
-    format!("{TOKEN_PREFIX}{app_id}_{}", URL_SAFE_NO_PAD.encode(mac))
+/// Mint the app's notify token: `ont_<app_id>_<gen>_<base64url(mac)>`.
+/// Derived, never stored; rotation rides `OUTER_SECRET` like every other
+/// derived value, deleting the app invalidates it (no row, no send), and a
+/// bumped generation makes it stale (the endpoint answers
+/// `notify_token_rotated` until the next deploy mints a fresh one).
+pub fn derive_token(key: &SecretsKey, app_id: &str, gen: i64) -> String {
+    let mac = derive_mac(key, app_id, gen);
+    format!(
+        "{TOKEN_PREFIX}{app_id}_{gen}_{}",
+        URL_SAFE_NO_PAD.encode(mac)
+    )
 }
 
-/// Check a bearer token, returning the app id it was minted for. Anything
+/// Check a bearer token, returning the app id and the generation it was
+/// minted for. A stale generation still verifies here: the caller compares
+/// it against the row and answers `notify_token_rotated`. Anything
 /// malformed, truncated or forged is `None`: callers answer 401 without
 /// saying which half failed.
-pub fn verify_token(key: &SecretsKey, token: &str) -> Option<String> {
+pub fn verify_token(key: &SecretsKey, token: &str) -> Option<(String, i64)> {
     let rest = token.strip_prefix(TOKEN_PREFIX)?;
     // App ids are uuids (no `_`), while the base64url MAC may itself hold
-    // `_`: the first `_` splits id from MAC.
-    let (app_id, mac_b64) = rest.split_once('_')?;
+    // `_`: the app id ends at the first `_`, the generation at the next.
+    let (app_id, rest) = rest.split_once('_')?;
+    let (gen_text, mac_b64) = rest.split_once('_')?;
     if app_id.is_empty() || app_id.contains('_') || mac_b64.is_empty() {
         return None;
     }
+    let gen: i64 = gen_text.parse().ok()?;
     let got = URL_SAFE_NO_PAD.decode(mac_b64).ok()?;
-    let expected = derive_mac(key, app_id);
+    let expected = derive_mac(key, app_id, gen);
     if got.len() != expected.len() {
         return None;
     }
     // Constant time: a valid token cannot be forged byte by byte.
     if constant_time_eq::constant_time_eq(&got, &expected) {
-        Some(app_id.to_string())
+        Some((app_id.to_string(), gen))
     } else {
         None
     }
+}
+
+/// Bump the app's token generation (collaborator removal, owner rotation):
+/// every issued token goes stale at once. Returns the new generation.
+pub async fn bump_token_gen(pool: &SqlitePool, app_id: &str) -> anyhow::Result<i64> {
+    sqlx::query("UPDATE app SET notify_token_gen = notify_token_gen + 1 WHERE id = ?1")
+        .bind(app_id)
+        .execute(pool)
+        .await?;
+    let gen: Option<i64> = sqlx::query_scalar("SELECT notify_token_gen FROM app WHERE id = ?1")
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(gen.unwrap_or(0))
 }
 
 /// Check the subject shape: 1–150 chars, a single line (no CR/LF/control).
@@ -132,12 +158,27 @@ pub fn sanitize_display(raw: &str) -> String {
         .to_string()
 }
 
-/// The plain-text body: the caller's text plus the footer naming the sender
-/// and the stop link (the console app page, where the toggle lives).
+/// The plain-text body: a fixed first line naming the sending app, then the
+/// caller's text, then the footer naming the sender and the stop link (the
+/// console app page, where the toggle lives). The fixed line keeps a
+/// spoofed-looking subject honest about who sent it.
 pub fn message_text(caller_text: &str, slug: &str, apps_domain: &str, console_url: &str) -> String {
     format!(
-        "{caller_text}\n—\nSent by {slug}.{apps_domain} on Outer. Stop these emails: {console_url}"
+        "This message was sent by the app {slug}.{apps_domain}, not by Outer.\n\n{caller_text}\n—\nSent by {slug}.{apps_domain} on Outer. Stop these emails: {console_url}"
     )
+}
+
+/// The `From` display name for `app`: `<brand> via Outer`, sanitized. A
+/// brand reaching for the platform's own name (any case of "outer") falls
+/// back to the slug: only Outer signs as Outer.
+pub fn from_display_name(app_name: Option<&str>, slug: &str) -> String {
+    let display = sanitize_display(app_name.unwrap_or(slug));
+    let display = if display.is_empty() || display.to_lowercase().contains("outer") {
+        slug.to_string()
+    } else {
+        display
+    };
+    format!("{display} via Outer")
 }
 
 /// The console deep link behind the stop footer: the console's real app
@@ -146,11 +187,18 @@ pub fn console_url(platform_url: &str, slug: &str) -> String {
     format!("{platform_url}/console?app={slug}")
 }
 
-/// The subscribed recipient addresses for `app`, oldest first: the owner
-/// when their toggle is on, then collaborators who opted in themselves and
-/// have a linked account. Owner duplicates (an owner email also invited as
-/// a collaborator) send once.
-pub async fn recipients(pool: &SqlitePool, app: &crate::apps::App) -> anyhow::Result<Vec<String>> {
+/// The subscribed recipient addresses for `app` on the owner's `plan`,
+/// oldest first: the owner when their toggle is on, then collaborators who
+/// opted in themselves, have a linked account, AND still have access under
+/// the plan rule ([`crate::collaborators::role`]: on Free only the oldest
+/// collaborator keeps access, so a downgrade pauses the rest out of mail
+/// too). Owner duplicates (an owner email also invited as a collaborator)
+/// send once.
+pub async fn recipients(
+    pool: &SqlitePool,
+    app: &crate::apps::App,
+    plan: &str,
+) -> anyhow::Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     if app.notify_owner {
         let owner: Option<String> = sqlx::query_scalar("SELECT email FROM user WHERE id = ?1")
@@ -161,11 +209,27 @@ pub async fn recipients(pool: &SqlitePool, app: &crate::apps::App) -> anyhow::Re
             out.push(email);
         }
     }
+    // Free access is one collaborator wide: the oldest row. Pro admits
+    // every row. The oldest-row rule mirrors `role` (added_at, then
+    // insertion order), so mail and tool access never disagree.
+    let free_oldest: Option<String> = if crate::limits::is_pro(plan) {
+        None
+    } else {
+        sqlx::query_scalar(
+            "SELECT email FROM app_collaborator \
+             WHERE app_id = ?1 ORDER BY added_at ASC, rowid ASC LIMIT 1",
+        )
+        .bind(&app.id)
+        .fetch_optional(pool)
+        .await?
+    };
     let collabs: Vec<String> = sqlx::query_scalar(
         "SELECT email FROM app_collaborator \
-         WHERE app_id = ?1 AND notify = 1 AND userId IS NOT NULL ORDER BY email",
+         WHERE app_id = ?1 AND notify = 1 AND userId IS NOT NULL \
+         AND (?2 IS NULL OR email = ?2) ORDER BY email",
     )
     .bind(&app.id)
+    .bind(&free_oldest)
     .fetch_all(pool)
     .await?;
     out.extend(collabs);
@@ -264,8 +328,9 @@ pub async fn claim_quota(
 }
 
 /// Send one copy per recipient (no shared To list), counting successes. A
-/// failed copy warns without the address or body — those never reach a log
-/// line — and the call continues with the rest.
+/// failed copy warns with the error kind only — the detail carries the
+/// address, which never reaches a log line — and the call continues with
+/// the rest.
 pub async fn send_all(
     sender: &EmailSender,
     from: &crate::auth::email::EmailFrom,
@@ -288,7 +353,7 @@ pub async fn send_all(
             Ok(()) => sent += 1,
             Err(err) => tracing::warn!(
                 app = %app_slug,
-                error = %err.to_string(),
+                kind = err.kind(),
                 "notify send failed for a recipient"
             ),
         }
@@ -306,30 +371,46 @@ mod tests {
 
     #[test]
     fn token_round_trips_and_binds_the_app() {
-        let token = derive_token(&key(), "app-1");
+        let token = derive_token(&key(), "app-1", 0);
         assert!(token.starts_with(TOKEN_PREFIX));
-        assert_eq!(verify_token(&key(), &token), Some("app-1".to_string()));
+        assert_eq!(verify_token(&key(), &token), Some(("app-1".to_string(), 0)));
+        let rotated = derive_token(&key(), "app-1", 3);
+        assert_eq!(
+            verify_token(&key(), &rotated),
+            Some(("app-1".to_string(), 3))
+        );
     }
 
     #[test]
     fn token_rejects_tampered_and_malformed() {
-        let token = derive_token(&key(), "app-1");
+        let token = derive_token(&key(), "app-1", 0);
         // Tampered MAC.
         let mut bad = token.clone();
         bad.pop();
         bad.push(if bad.ends_with('A') { 'B' } else { 'A' });
         assert_eq!(verify_token(&key(), &bad), None);
+        // Flipped generation: the MAC binds the gen, so it reads as forged.
+        let flipped = token.replacen("_0_", "_1_", 1);
+        assert_eq!(verify_token(&key(), &flipped), None);
         // Wrong app: the MAC binds the id.
-        let other = derive_token(&key(), "app-2");
-        assert_ne!(verify_token(&key(), &other), Some("app-1".to_string()));
+        let other = derive_token(&key(), "app-2", 0);
+        assert_ne!(verify_token(&key(), &other), Some(("app-1".to_string(), 0)));
+        // A stale generation still verifies (the caller compares it against
+        // the row and answers `notify_token_rotated`).
+        assert_ne!(
+            derive_token(&key(), "app-1", 0),
+            derive_token(&key(), "app-1", 1)
+        );
         // Malformed shapes.
         for malformed in [
             "",
             "ont_",
             "ont_app-1",
-            "bogus_app-1_AAAA",
+            "ont_app-1_0",
+            "bogus_app-1_0_AAAA",
+            "ont_app-1_x_AAAA",
             "ont_app-1_!!!",
-            "ont_app-1_AA",
+            "ont_app-1_0_AA",
         ] {
             assert_eq!(verify_token(&key(), malformed), None, "{malformed}");
         }
@@ -337,8 +418,14 @@ mod tests {
 
     #[test]
     fn token_is_stable_per_app_and_secret() {
-        assert_eq!(derive_token(&key(), "app-1"), derive_token(&key(), "app-1"));
-        assert_ne!(derive_token(&key(), "app-1"), derive_token(&key(), "app-2"));
+        assert_eq!(
+            derive_token(&key(), "app-1", 0),
+            derive_token(&key(), "app-1", 0)
+        );
+        assert_ne!(
+            derive_token(&key(), "app-1", 0),
+            derive_token(&key(), "app-2", 0)
+        );
     }
 
     #[test]
@@ -418,7 +505,7 @@ mod tests {
     async fn recipients_select_owner_and_opted_in_linked() {
         let pool = pool().await;
         seed(&pool).await;
-        let got = recipients(&pool, &app(&pool).await).await.unwrap();
+        let got = recipients(&pool, &app(&pool).await, "free").await.unwrap();
         assert_eq!(got, vec!["owner@example.com", "c1@example.com"]);
     }
 
@@ -430,8 +517,75 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let got = recipients(&pool, &app(&pool).await).await.unwrap();
+        let got = recipients(&pool, &app(&pool).await, "free").await.unwrap();
         assert_eq!(got, vec!["c1@example.com"]);
+    }
+
+    #[tokio::test]
+    async fn recipients_follow_the_free_access_rule() {
+        let pool = pool().await;
+        seed(&pool).await;
+        // A second opted-in, linked collaborator joins after the first.
+        sqlx::query(
+            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('c2', 'c2@example.com', 'free', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
+             VALUES ('app1', 'c2@example.com', 'c2', 4, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Free admits only the oldest collaborator (c1): c2 keeps no access
+        // after the owner's plan, so they get no mail either.
+        let got = recipients(&pool, &app(&pool).await, "free").await.unwrap();
+        assert_eq!(got, vec!["owner@example.com", "c1@example.com"]);
+        // Pro admits every opted-in, linked collaborator.
+        let got = recipients(&pool, &app(&pool).await, "pro").await.unwrap();
+        assert_eq!(
+            got,
+            vec!["owner@example.com", "c1@example.com", "c2@example.com"]
+        );
+    }
+
+    #[test]
+    fn from_name_refuses_the_platform_name() {
+        assert_eq!(
+            from_display_name(Some("Grocery"), "shop"),
+            "Grocery via Outer"
+        );
+        assert_eq!(from_display_name(None, "shop"), "shop via Outer");
+        assert_eq!(from_display_name(Some(""), "shop"), "shop via Outer");
+        for brand in ["outer", "Outer", "OUTER", "my outer app", "Outerbounds"] {
+            assert_eq!(
+                from_display_name(Some(brand), "shop"),
+                "shop via Outer",
+                "{brand}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_text_opens_with_the_fixed_sender_line() {
+        let text = message_text(
+            "hello",
+            "shop",
+            "outer.now",
+            "https://outer.now/console?app=shop",
+        );
+        assert!(
+            text.starts_with("This message was sent by the app shop.outer.now, not by Outer.\n\n"),
+            "{text}"
+        );
+        assert!(text.contains("hello"), "{text}");
+        assert!(
+            text.contains("Stop these emails: https://outer.now/console?app=shop"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

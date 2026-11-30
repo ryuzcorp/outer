@@ -1845,7 +1845,11 @@ impl Deployer {
             platform.push((crate::notify::NOTIFY_URL_VAR.to_string(), url.clone()));
             platform.push((
                 crate::notify::NOTIFY_TOKEN_VAR.to_string(),
-                crate::notify::derive_token(&self.settings.secrets_key, &app.id),
+                crate::notify::derive_token(
+                    &self.settings.secrets_key,
+                    &app.id,
+                    app.notify_token_gen,
+                ),
             ));
         }
         if usable.is_empty() && platform.is_empty() {
@@ -3998,6 +4002,7 @@ mod tests {
             access_version: 0,
             adults_only: false,
             notify_owner: true,
+            notify_token_gen: 0,
             downgraded_stopped_at: None,
             created_at: 0,
             always_on: false,
@@ -5482,8 +5487,8 @@ exit 0
             .expect("token injects as a string");
         assert_eq!(
             crate::notify::verify_token(&crate::secrets::SecretsKey::test_key(), token),
-            Some(app.id.clone()),
-            "the injected token verifies for this app"
+            Some((app.id.clone(), 0)),
+            "the injected token verifies for this app and generation"
         );
         drop(guard);
         // With no user secrets at all the platform vars still inject: the
@@ -7499,6 +7504,7 @@ exit 0
             access_version: 0,
             adults_only: false,
             notify_owner: true,
+            notify_token_gen: 0,
             always_on: false,
             preview_sha: None,
             preview_updated_at: None,

@@ -2827,6 +2827,8 @@ function NotifyCard({
 }) {
   const pending = atom<boolean | null>(null);
   const error = atom<string | null>(null);
+  const rotating = atom<boolean | null>(null);
+  const rotateError = atom<string | null>(null);
   async function change(on: boolean): Promise<void> {
     if (on === app.notify || pending() !== null) {
       return;
@@ -2840,6 +2842,22 @@ function NotifyCard({
       error.set(err instanceof Error ? err.message : String(err));
     } finally {
       pending.set(null);
+    }
+  }
+
+  async function rotate(): Promise<void> {
+    if (rotating() !== null) {
+      return;
+    }
+    rotating.set(true);
+    rotateError.set(null);
+    try {
+      await notifyActions.rotateNotifyToken.run({ slug: app.slug });
+      onRefresh();
+    } catch (err: unknown) {
+      rotateError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      rotating.set(null);
     }
   }
 
@@ -2874,6 +2892,27 @@ function NotifyCard({
             </span>
           </label>
         </div>
+        {app.role === "owner" && (
+          <div class="min-w-0 border-t border-base-300 pt-3">
+            <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+              If a token leaks, rotate it. Every issued token stops working
+              at once; the app must redeploy to pick up the new one.
+            </p>
+            <button
+              type="button"
+              disabled={rotating() !== null}
+              onclick={() => void rotate()}
+              class="btn btn-outline btn-sm mt-2 min-h-11"
+            >
+              {rotating() ? "Rotating…" : "Rotate notify token"}
+            </button>
+            {rotateError() && (
+              <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
+                <span class="min-w-0 break-words">{rotateError()}</span>
+              </div>
+            )}
+          </div>
+        )}
         {error() && (
           <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
             <span class="min-w-0 break-words">{error()}</span>

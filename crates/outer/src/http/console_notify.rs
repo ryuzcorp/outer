@@ -1,4 +1,4 @@
-//! Console notification-email preference (feature F3).
+//! Console notification emails (feature F3).
 //!
 //! - `GET /api/console/apps/{slug}/notify`: the caller's own subscription
 //!   state (`{role, notify}`). Owners and collaborators read; anyone else
@@ -8,15 +8,18 @@
 //!   their own `app_collaborator.notify` row. The admin override reports
 //!   the owner role but owns no subscription, so it reads fine and refuses
 //!   the write.
+//! - `POST /api/console/apps/{slug}/notify/rotate` (owner only): bump the
+//!   token generation, invalidating every issued token at once. The app
+//!   must redeploy to pick up the fresh token.
 //!
 //! Session cookie only, same-origin only, role-scoped 404s — the same rules
-//! as the collaborators endpoints. A preference change is user-scoped, not
-//! an agent action, so it writes no audit row.
+//! as the collaborators endpoints. Preference changes are user-scoped, not
+//! agent actions, so they write no audit row.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
@@ -27,10 +30,15 @@ use crate::http::AppState;
 use crate::mcp::McpState;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/api/console/apps/{slug}/notify",
-        get(api_notify).post(api_notify_set),
-    )
+    Router::new()
+        .route(
+            "/api/console/apps/{slug}/notify",
+            get(api_notify).post(api_notify_set),
+        )
+        .route(
+            "/api/console/apps/{slug}/notify/rotate",
+            post(api_notify_rotate),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,4 +216,48 @@ async fn set_own_notify(
         )));
     }
     Ok(())
+}
+
+/// `POST /api/console/apps/:slug/notify/rotate` (owner only): bump the
+/// token generation, invalidating every issued token at once. Answers the
+/// new generation; the app must redeploy before the fresh token works.
+async fn api_notify_rotate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Response {
+    let mcp = &state.mcp;
+    let account = match guard(&mcp.auth, &headers).await {
+        Ok(account) => account,
+        Err(res) => return *res,
+    };
+    if !fetch_ok(&headers) {
+        return nostore_json(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "same-origin requests only",
+        );
+    }
+    // Owner-only: a collaborator reads 403 with the same code the MCP tool
+    // answers (never 404: the slug is theirs, only the write is refused).
+    // The admin override reports the owner role, so admins pass this check.
+    let authz = match authorized_app(mcp, &account, &headers, &slug, None).await {
+        Ok(authz) if authz.role == Role::Owner => authz,
+        Ok(_) => {
+            return nostore_json(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "only the app owner can rotate the notify token",
+            );
+        }
+        Err(res) => return *res,
+    };
+    match crate::notify::bump_token_gen(&mcp.pool, &authz.app.id).await {
+        Ok(gen) => ok_json(json!({"gen": gen})),
+        Err(_) => nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not rotate the token right now",
+        ),
+    }
 }
