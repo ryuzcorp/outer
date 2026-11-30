@@ -518,7 +518,7 @@ export function Palette(props: PaletteProps) {
                   class="min-w-0"
                 >
                   {header && (
-                    <h2 class="menu-title text-xs font-medium uppercase tracking-wider">
+                    <h2 class="menu-title text-xs font-medium">
                       {header}
                     </h2>
                   )}

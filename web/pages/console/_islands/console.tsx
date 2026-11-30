@@ -1721,20 +1721,19 @@ export function Console() {
             <aside class="side max-md:min-h-dvh min-w-0" aria-label="App navigation">
               <div class="side-head">
                 <div class="side-id">
-                  <p class="m-0 min-w-0 truncate text-base font-semibold" title={active.slug}>
+                  <p class="m-0 min-w-0 break-words text-base font-semibold leading-snug line-clamp-2" title={active.slug}>
                     {active.slug}
                   </p>
-                  <p class="m-0 min-w-0 truncate text-xs opacity-60" title={active.url}>
-                    {active.url.replace(/^https?:\/\//, "")}
-                  </p>
+                  <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">
+                    <span class={`badge badge-soft badge-sm ${statusBadge(active.status)}`} title={active.status}>{active.status}</span>
+                    {active.role === "collaborator" && (
+                      <span class="badge badge-soft badge-sm badge-info" title="Shared with you — you can change this app, but only the owner manages it">Shared</span>
+                    )}
+                    {active.admin === true && (
+                      <span class="badge badge-soft badge-sm badge-warning" title="Viewing as admin — every read and mutation is audited">Admin view</span>
+                    )}
+                  </div>
                 </div>
-                <span class={`badge badge-soft ${statusBadge(active.status)} shrink-0`} title={active.status}>{active.status}</span>
-                {active.role === "collaborator" && (
-                  <span class="badge badge-soft badge-info shrink-0" title="Shared with you — you can change this app, but only the owner manages it">Shared</span>
-                )}
-                {active.admin === true && (
-                  <span class="badge badge-soft badge-warning shrink-0" title="Viewing as admin — every read and mutation is audited">Admin view</span>
-                )}
                 <button
                   type="button"
                   class="btn btn-ghost btn-square btn-sm hidden shrink-0 md:inline-flex"
@@ -1746,7 +1745,7 @@ export function Console() {
                 </button>
               </div>
               <ul class="menu w-full min-w-0 gap-0.5 p-0">
-                <li class="menu-title text-xs font-medium uppercase tracking-wider">App</li>
+                <li class="menu-title text-xs font-medium">App</li>
                 {VIEWS.filter((v) => v.id !== "d1").map((v) => (
                   <li key={v.id} class="min-w-0">
                     <a
@@ -1765,7 +1764,7 @@ export function Console() {
                     </a>
                   </li>
                 ))}
-                <li class="menu-title text-xs font-medium uppercase tracking-wider">Data</li>
+                <li class="menu-title text-xs font-medium">Data</li>
                 {/* R2, Durable Objects and D1 are owner-only in v1 (every endpoint 403s for collaborators). */}
                 {active.role === "owner" && (
                   <>
@@ -1889,7 +1888,7 @@ export function Console() {
                 </button>
               </div>
               <ul class="menu w-full min-w-0 gap-0.5 p-0">
-                <li class="menu-title text-xs font-medium uppercase tracking-wider">Account</li>
+                <li class="menu-title text-xs font-medium">Account</li>
                 {ACCOUNT_TABS.map((t) => (
                   <li key={t.id} class="min-w-0">
                     <a
