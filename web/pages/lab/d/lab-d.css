@@ -275,9 +275,10 @@ input:focus-visible {
   font-weight: var(--w-strong);
 }
 
+/* Second line: same weight as the first, set back by tone (3:1 on paper). */
 .hero-light {
-  font-weight: var(--w-light);
-  color: #77726a;
+  font-weight: var(--w-strong);
+  color: #948d82;
 }
 
 /* A hand-drawn underline that sketches itself once. */
@@ -1386,8 +1387,8 @@ input:focus-visible {
 }
 
 .closing-light {
-  font-weight: var(--w-light);
-  color: #a9a49a;
+  font-weight: var(--w-strong);
+  color: #7a746b;
 }
 
 .closing-facts {
@@ -1436,6 +1437,10 @@ input:focus-visible {
 .site-foot .brand {
   font-size: var(--t-small);
   color: var(--paper);
+}
+
+.site-foot .brand img {
+  opacity: 0.5;
 }
 
 .site-foot nav {
