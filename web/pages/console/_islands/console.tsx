@@ -63,6 +63,7 @@ import {
 } from "./views.tsx";
 import { CodeView } from "./views/code.tsx";
 import { D1Nav, D1View } from "./views/d1.tsx";
+import { AdminUsersCard } from "./views/admin-users.tsx";
 
 import type { ConsoleBridge } from "./actions/settings.ts";
 import { AdminSectionNav, ADMIN_VIEWS } from "./admin-nav.tsx";
@@ -215,6 +216,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   settings: "Settings",
   d1: "D1",
   admin: "Admin",
+  "admin-users": "Users",
   connections: "Connections & keys",
   usage: "Usage & plan",
   account: "Account",
@@ -345,6 +347,7 @@ export function Console() {
         return ["collaborators", "domains"];
       case "account":
       case "admin":
+      case "admin-users":
       case "r2":
       case "do":
         return [];
@@ -575,7 +578,7 @@ export function Console() {
   }
 
   function isAccountView(view: ViewId): boolean {
-    return view === "account" || view === "admin";
+    return view === "account" || view === "admin" || view === "admin-users";
   }
 
   async function loadAccountView(r: Route, myEpoch: number): Promise<void> {
@@ -1100,7 +1103,26 @@ export function Console() {
       onOpenApp={(slug) => navigate({ app: slug, view: "overview" })}
     />
   );
-  const accountPanel = accountView ? (r.view === "admin" ? adminPanel : hubPanel) : null;
+  // admin-users branch: its own destination in ADMIN_VIEWS, next to Admin.
+  // The card fetches its own pages, so the shell has nothing to load;
+  // non-admins get the same Admins-only note as the Admin page (the
+  // server 404s their reads anyway).
+  const usersPanel = isAdmin() ? (
+    <AdminUsersCard />
+  ) : (
+    <div class="flex min-w-0 flex-col gap-3">
+      <div class="alert alert-warning alert-soft min-w-0" role="alert">
+        <span class="min-w-0">Admins only — this page lists every account.</span>
+      </div>
+    </div>
+  );
+  const accountPanel = accountView
+    ? r.view === "admin"
+      ? adminPanel
+      : r.view === "admin-users"
+        ? usersPanel
+        : hubPanel
+    : null;
   const active =
     list.find((a) => a.slug === r.app) ??
     (detailPanel.kind === "ready" ? detailPanel.value : null);
@@ -1849,7 +1871,7 @@ export function Console() {
           </div>
         </div>
       )}
-      {r.view === "admin" && (
+      {(r.view === "admin" || r.view === "admin-users") && (
         <div class="drawer min-w-0">
           <div class="drawer-content min-w-0">
             <main class="main" id="console-main" tabindex={-1}>

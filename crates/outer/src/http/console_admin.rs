@@ -20,7 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{admin_guard, audit_mutation, nostore_json, ok_json};
+use super::console::{admin_guard, admin_guard_fresh, audit_mutation, nostore_json, ok_json};
 use super::console_actions::tool_response;
 use super::AppState;
 use crate::auth::AccountRow;
@@ -309,26 +309,29 @@ struct BanBody {
 
 /// `POST /api/console/admin/accounts/ban {email, reason}`: the
 /// `admin_ban_account` path — refuse sign-in, park every owned app as
-/// `stopped`, stop the live fleets. Audited as `admin_ban_account` in
-/// `account_action` (it targets the account, not one app).
+/// `stopped`, stop the live fleets. Requires a fresh admin session (401
+/// `reverify` past the step-up window), like every admin account write.
+/// Audited as `admin_ban_account` in `account_action` (it targets the
+/// account, not one app), with the reason in the summary.
 async fn api_ban(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<BanBody>,
 ) -> Response {
     let mcp = &state.mcp;
-    let account = match admin_guard(&mcp.auth, &headers).await {
+    let account = match admin_guard_fresh(&mcp.auth, &headers).await {
         Ok(account) => account,
         Err(res) => return *res,
     };
     let started = crate::auth::now_ms();
     let target = crate::auth::normalize_email(&body.email);
+    let reason = super::console::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
         return tool_response(&ToolError::forbidden(
             "administrator accounts cannot be banned".to_string(),
         ));
     }
-    let outcome = admin::ban_account(&mcp.pool, &target, &body.reason).await;
+    let outcome = admin::ban_account(&mcp.pool, &target, &reason).await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -357,9 +360,9 @@ async fn api_ban(
         &account.id,
         "admin_ban_account",
         &format!(
-            "admin_ban_account {} ({})",
+            "admin_ban_account {} ({}): {reason}",
             outcome.email,
-            outcome.app_slugs.len()
+            outcome.app_slugs.len(),
         ),
         "ok",
         None,
@@ -622,6 +625,7 @@ mod tests {
         for (status, _) in [
             send(&app, authed("/api/console/admin/moderation/queue", &ana)).await,
             send(&app, authed("/api/console/admin/stats", &ana)).await,
+            send(&app, authed("/api/console/admin/users", &ana)).await,
             send(&app, authed("/api/console/admin/audit", &ana)).await,
         ] {
             assert_eq!(status, StatusCode::NOT_FOUND);
@@ -660,6 +664,24 @@ mod tests {
                     "/api/console/admin/accounts/ban",
                     &ana,
                     serde_json::json!({"email": "ana@example.com", "reason": "spam"}),
+                ),
+            )
+            .await,
+            send(
+                &app,
+                post_json(
+                    "/api/console/admin/users/unban",
+                    &ana,
+                    serde_json::json!({"email": "ana@example.com", "reason": "spam"}),
+                ),
+            )
+            .await,
+            send(
+                &app,
+                post_json(
+                    "/api/console/admin/users/delete",
+                    &ana,
+                    serde_json::json!({"email": "ana@example.com", "confirm": "ana@example.com", "reason": "spam"}),
                 ),
             )
             .await,

@@ -167,6 +167,21 @@ impl std::fmt::Debug for ReviewLogin {
     }
 }
 
+/// One `OUTER_ADMIN_EMAILS` entry, normalized exactly like
+/// [`crate::auth::normalize_email`](crate::auth::normalize_email): trim,
+/// ASCII-lowercase, and strip one trailing dot on the domain (a `config`
+/// helper because `auth` already depends on `config`, so the call cannot
+/// go the other way).
+fn normalize_admin_email(raw: &str) -> String {
+    let email = raw.trim().to_ascii_lowercase();
+    match email.rsplit_once('@') {
+        Some((local, domain)) => {
+            format!("{local}@{}", domain.strip_suffix('.').unwrap_or(domain))
+        }
+        None => email,
+    }
+}
+
 /// Read `OUTER_REVIEW_LOGINS_FILE` and parse it: one `email:phc` per line
 /// (PHC holds `$` and `,`; a newline separates entries). Blank lines and
 /// lines whose first non-space character is `#` are ignored and every line is
@@ -579,7 +594,7 @@ impl Config {
         let admin_emails = get("OUTER_ADMIN_EMAILS")
             .map(|raw| {
                 raw.split(',')
-                    .map(|part| part.trim().to_ascii_lowercase())
+                    .map(normalize_admin_email)
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
             })
@@ -1631,7 +1646,10 @@ mod tests {
             ("CLOUDFLARE_ACCOUNT_ID", "acct"),
             ("CLOUDFLARE_API_TOKEN", "cf-token"),
             ("OUTER_TERMS_VERSION", "2026-10-23"),
-            ("OUTER_ADMIN_EMAILS", " Owner@Example.com ,"),
+            (
+                "OUTER_ADMIN_EMAILS",
+                " Owner@Example.com , boss@Example.COM.",
+            ),
             ("OUTER_LEGAL_DIR", legal.as_str()),
             ("OUTER_SIGNUP", "closed"),
             ("OUTER_SECRET", "test-outer-secret"),
@@ -1649,7 +1667,10 @@ mod tests {
         assert_eq!(cf.account_id, "acct");
         assert_eq!(cf.credential_ttl, Duration::from_secs(604_800));
         assert_eq!(cf.credential_refresh_after, Duration::from_secs(518_400));
-        assert_eq!(cfg.admin_emails, vec!["owner@example.com"]);
+        assert_eq!(
+            cfg.admin_emails,
+            vec!["owner@example.com", "boss@example.com"]
+        );
         assert!(!cfg.signup_open);
         assert_eq!(cfg.terms_version, "2026-10-23");
         assert_eq!(cfg.oauth_access_ttl, Duration::from_secs(3600));

@@ -10,6 +10,7 @@ pub mod console_admin;
 pub mod console_admin_apps;
 pub mod console_admin_code;
 pub mod console_admin_telemetry;
+pub mod console_admin_users;
 pub mod console_billing;
 pub mod console_code;
 pub mod console_collaborators;

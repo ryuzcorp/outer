@@ -29,6 +29,7 @@ export const ACCOUNT_VIEWS = [
   { id: "usage", label: "Usage & plan" },
   { id: "account", label: "Account" },
   { id: "admin", label: "Admin" },
+  { id: "admin-users", label: "Users" },
 ] as const;
 
 export const DATA_VIEWS = [

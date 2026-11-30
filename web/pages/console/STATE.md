@@ -14,6 +14,10 @@ each: states, writer, known gap.
 - `loadMoreActions` page: dropped unless the full key still matches.
 - Inline logs refresh: same key check before writing `logs`.
 - Gap: account/admin panels still use bare `epoch` checks, not keys.
+- Admin Users destination (`loading|loadingMore|error`, `pending` action
+  slot in `views/admin-users.tsx`): its own ADMIN_VIEWS entry; the card
+  fetches its own pages, `Load more` appends. Gap: no key gate — a slow
+  page from superseded filters can append to the new list.
 
 ## Later machines (untouched)
 
