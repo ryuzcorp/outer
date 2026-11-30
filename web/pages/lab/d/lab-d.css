@@ -87,7 +87,7 @@
   --indigo: #3d2ef2;
   /* Field color: deeper than the action indigo so buttons and accents still
      read as the brightest blue on the page. */
-  --indigo-deep: #2519a6;
+  --indigo-deep: #1e1488;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 }
 
