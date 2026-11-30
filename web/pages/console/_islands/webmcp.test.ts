@@ -391,6 +391,7 @@ describe("console bridge", () => {
     range: 24,
     sha: null,
     codeTab: null,
+    upgrade: false,
     db: "",
     table: "",
     page: "",

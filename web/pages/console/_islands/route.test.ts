@@ -32,6 +32,7 @@ function route(over: Partial<Route>): Route {
     range: 24,
     sha: null,
     codeTab: null,
+    upgrade: false,
     db: "",
     table: "",
     page: "",
@@ -127,6 +128,22 @@ describe("account hub routes", () => {
     expect(href).toBe("/console?app=groceries&t=account&acctab=usage&r=24");
     stubSearch(new URL(href, "https://outer.now").search);
     expect(readRoute()).toMatchObject({ app: "groceries", view: "account", acctab: "usage" });
+  });
+
+  test("the upgrade flag rides ?upgrade=1 and defaults to off", () => {
+    const href = hrefFor(route({ app: "groceries", view: "overview" }), {
+      view: "account",
+      acctab: "usage",
+      upgrade: true,
+    });
+    expect(href).toBe("/console?app=groceries&t=account&acctab=usage&r=24&upgrade=1");
+    stubSearch(new URL(href, "https://outer.now").search);
+    expect(readRoute()).toMatchObject({ view: "account", acctab: "usage", upgrade: true });
+    expect(routeUrl(route({ view: "account", acctab: "usage" }))).toBe(
+      "/console?t=account&acctab=usage&r=24",
+    );
+    stubSearch("?t=account&acctab=usage&r=24");
+    expect(readRoute().upgrade).toBe(false);
   });
 });
 

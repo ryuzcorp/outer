@@ -66,6 +66,8 @@ export interface Route {
   // The Code view's section; null means files. The Deploys "what changed"
   // link sets it so the diff shows immediately.
   codeTab: "files" | "changes" | null;
+  /** Open the Pro upgrade modal on the Usage & plan tab (`?upgrade=1`). */
+  upgrade: boolean;
   /** D1 editor state (only read while `view` is `d1`; see `data/d1/state`). */
   db: string;
   table: string;
@@ -161,7 +163,7 @@ export function toRange(raw: string | null): number {
 
 export function readRoute(): Route {
   if (typeof window === "undefined") {
-    return { app: null, view: "overview", acctab: "account", range: 24, sha: null, codeTab: null, ...D1_DEFAULTS };
+    return { app: null, view: "overview", acctab: "account", range: 24, sha: null, codeTab: null, upgrade: false, ...D1_DEFAULTS };
   }
   const q = new URLSearchParams(window.location.search);
   const ct = q.get("ct");
@@ -177,6 +179,7 @@ export function readRoute(): Route {
     range: toRange(q.get("r")),
     sha: q.get("sha"),
     codeTab: ct === "changes" ? "changes" : ct === "files" ? "files" : null,
+    upgrade: q.get("upgrade") === "1",
     db: q.get("db") ?? "",
     table: q.get("table") ?? "",
     page: q.get("page") ?? "",
@@ -203,6 +206,9 @@ export function routeUrl(route: Route): string {
   }
   if (route.codeTab) {
     q.set("ct", route.codeTab);
+  }
+  if (route.upgrade) {
+    q.set("upgrade", "1");
   }
   // The D1 editor's deep-link state rides alongside; other views ignore it.
   for (const key of ["db", "table", "page", "size", "sort", "f", "q", "dview"] as const) {

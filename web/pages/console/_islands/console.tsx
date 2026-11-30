@@ -253,6 +253,9 @@ export function Console() {
   const apps = atom<Panel<ConsoleApp[]>>({ kind: "loading" });
   const email = atom("");
   const plan = atom("free");
+  // `/api/console/me` has answered: the Upgrade button renders only on a
+  // known free plan, never while loading and never for pro.
+  const planKnown = atom(false);
   const isAdmin = atom(false);
   const adminInvites = atom<Panel<AdminInvitesPage>>({ kind: "loading" });
   const waitlist = atom<Panel<WaitlistSummary>>({ kind: "loading" });
@@ -892,6 +895,7 @@ export function Console() {
           );
           email.set(me.email);
           plan.set(me.plan ?? "free");
+          planKnown.set(true);
           isAdmin.set(me.is_admin ?? false);
           syncWebMcp(me.email || null, webmcpCtx);
         } catch {
@@ -1084,7 +1088,17 @@ export function Console() {
         onRetry={reloadAccount}
       />
     ) : r.acctab === "usage" ? (
-      <UsageView panel={accountSummary()} onRetry={reloadAccount} />
+      <UsageView
+        key={r.upgrade ? "usage-upgrade" : "usage"}
+        panel={accountSummary()}
+        onRetry={reloadAccount}
+        startOpen={r.upgrade}
+        onUpgradeClose={() => {
+          if (route().upgrade) {
+            navigate({ upgrade: false }, true);
+          }
+        }}
+      />
     ) : (
       <AccountView panel={accountSummary()} onRetry={reloadAccount} />
     )
@@ -1147,6 +1161,10 @@ export function Console() {
     errorsPanel.kind === "ready"
       ? errorsPanel.value.issues.filter((i) => i.status === "open").length
       : 0;
+  // Sidebar Upgrade button: only on a known free plan (never while `/me`
+  // is loading, never for pro). It links to Usage & plan with the upgrade
+  // modal opened; the same aside renders in the mobile drawer.
+  const showUpgrade = planKnown() && plan() === "free";
 
   // (patchUi moved above `watch.once`; see the note there.)
 
@@ -1773,6 +1791,15 @@ export function Console() {
                 )}
               </ul>
               <div class="side-foot">
+                {showUpgrade && (
+                  <a
+                    class="btn btn-sm mb-1 w-full"
+                    href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
+                  >
+                    Upgrade to Pro
+                  </a>
+                )}
                 <div class="divider my-2" aria-hidden="true" />
                 <p class="m-0 min-w-0 truncate font-mono text-xs opacity-60" title={active.url}>
                   {active.url}
@@ -1878,6 +1905,15 @@ export function Console() {
                 ))}
               </ul>
               <div class="side-foot">
+                {showUpgrade && (
+                  <a
+                    class="btn btn-sm mb-1 w-full"
+                    href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
+                  >
+                    Upgrade to Pro
+                  </a>
+                )}
                 <div class="divider my-2" aria-hidden="true" />
                 <p class="m-0 min-w-0 truncate text-xs opacity-60" title={email()}>
                   {email()}

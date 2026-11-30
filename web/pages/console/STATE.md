@@ -33,7 +33,8 @@ each: states, writer, known gap.
   reuses the shell `reload`.
 - D1 grid/editor (`views/d1.tsx` local state); gap: no shell keying.
 - URL route + overlays (`route` atom, `mergeRoute`/`readRoute`, drawer,
-  palette, create/account modals); gap: overlays live outside the route.
+  palette, create/account modals, and the `?upgrade=1` flag that opens the
+  Pro modal on Usage & plan); gap: the other overlays live outside the route.
 
 ## Popovers and menus (shared dismiss contract)
 
