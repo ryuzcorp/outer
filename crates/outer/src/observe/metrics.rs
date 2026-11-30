@@ -183,6 +183,328 @@ pub fn normalize_path(raw: &str) -> String {
     out.truncate(end);
     out
 }
+/// One script-free pageview's dimensions, without the timestamp and visitor
+/// key the recorder stamps. Built by [`classify_pageview`]; the proxy calls
+/// it for candidate navigations and stamps the rest in the meter closure
+/// once the upstream status is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageviewDims {
+    /// Request path only (query stripped), truncated to
+    /// [`MAX_TRAFFIC_KEY_BYTES`] bytes.
+    pub page: String,
+    /// `Referer` host, or [`DIRECT_REFERRER`] when absent or same-host.
+    pub referrer: String,
+    /// Lowercased `utm_source` query value ([`MAX_UTM_BYTES`] bytes), or
+    /// `None` when absent or empty.
+    pub utm_source: Option<String>,
+    /// Uppercase `CF-IPCountry`, or [`UNKNOWN_COUNTRY`].
+    pub country: String,
+    /// `mobile` | `tablet` | `desktop`, from the User-Agent.
+    pub device: String,
+    /// `Chrome` | `Safari` | `Firefox` | `Edge` | `Opera` | `Samsung` |
+    /// `Other`, from the User-Agent.
+    pub browser: String,
+}
+
+/// The F2 recording contract: everything one pageview carries. The proxy
+/// builds it from the request it already proxied; a later beacon handler
+/// builds it from the beacon instead and calls the same
+/// [`MetricsAgg::record_pageview`].
+#[derive(Debug, Clone)]
+pub struct Pageview<'a> {
+    /// Unix milliseconds; keys the UTC-day bucket.
+    pub now_ms: i64,
+    pub page: String,
+    pub referrer: String,
+    pub utm_source: Option<String>,
+    pub country: String,
+    pub device: String,
+    pub browser: String,
+    /// The attested-or-peer client IP, hashed with the day's salt exactly
+    /// like `visitor_day` (never stored).
+    pub client_ip: Option<&'a str>,
+}
+
+impl PageviewDims {
+    /// Stamp the recorder-owned fields, for the proxy's meter closure and
+    /// the F2 beacon handler alike.
+    pub fn with<'a>(&self, now_ms: i64, client_ip: Option<&'a str>) -> Pageview<'a> {
+        Pageview {
+            now_ms,
+            page: self.page.clone(),
+            referrer: self.referrer.clone(),
+            utm_source: self.utm_source.clone(),
+            country: self.country.clone(),
+            device: self.device.clone(),
+            browser: self.browser.clone(),
+            client_ip,
+        }
+    }
+}
+
+/// The request headers classification reads. Plain `Option<&str>` (never a
+/// header map) so unit tests and the F2 beacon handler build it without
+/// HTTP types.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageviewHeaders<'a> {
+    pub sec_fetch_dest: Option<&'a str>,
+    pub accept: Option<&'a str>,
+    pub referer: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    /// `CF-IPCountry` as Cloudflare sent it.
+    pub country: Option<&'a str>,
+}
+
+/// Substrings marking a bot or a non-browser fetch. Matched case-insensitively
+/// against the whole User-Agent; an empty UA is a bot too.
+const BOT_MARKERS: &[&str] = &[
+    "bot",
+    "crawl",
+    "spider",
+    "slurp",
+    "headless",
+    "lighthouse",
+    "preview",
+    "curl",
+    "wget",
+    "python-requests",
+    "go-http-client",
+    "httpclient",
+];
+
+fn is_bot(user_agent: Option<&str>) -> bool {
+    let Some(ua) = user_agent else {
+        return true;
+    };
+    if ua.is_empty() {
+        return true;
+    }
+    let lower = ua.to_ascii_lowercase();
+    BOT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Whether the navigation headers mark a document load: an explicit
+/// `Sec-Fetch-Dest: document`, or no fetch metadata with an HTML `Accept`.
+fn is_document(dest: Option<&str>, accept: Option<&str>) -> bool {
+    if dest == Some("document") {
+        return true;
+    }
+    if dest.is_some() {
+        return false;
+    }
+    accept.is_some_and(|a| a.contains("text/html"))
+}
+
+/// Truncate to `max` bytes at a character boundary.
+fn truncate_bytes(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// Strip a trailing `:port` off a bare hostname for comparison. Bracketed
+/// IPv6 keeps its brackets without the port; anything else passes through.
+fn strip_host_port(host: &str) -> &str {
+    let host = host.strip_suffix(':').unwrap_or(host);
+    if let Some(inner) = host.strip_prefix('[') {
+        if let Some(end) = inner.find(']') {
+            return host[..end + 1].as_ref();
+        }
+        return host;
+    }
+    match host.rsplit_once(':') {
+        Some((bare, port)) if !bare.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            bare
+        }
+        _ => host,
+    }
+}
+
+/// The `Referer` host, or [`DIRECT_REFERRER`] when absent, relative or
+/// same-host (compared port-insensitively, case-insensitively).
+pub fn referrer_of(referer: Option<&str>, host: &str) -> String {
+    let Some(referer) = referer else {
+        return DIRECT_REFERRER.to_string();
+    };
+    let referer = referer.trim();
+    if referer.is_empty() {
+        return DIRECT_REFERRER.to_string();
+    }
+    let host_part = if let Some(after) = referer.split_once("://").map(|(_, rest)| rest) {
+        after
+    } else if referer.starts_with('/') {
+        return DIRECT_REFERRER.to_string();
+    } else {
+        referer
+    };
+    let end = host_part
+        .find(|c| ['/', '?', '#'].contains(&c))
+        .unwrap_or(host_part.len());
+    let ref_host = host_part[..end].trim_end_matches('.').to_ascii_lowercase();
+    if ref_host.is_empty() {
+        return DIRECT_REFERRER.to_string();
+    }
+    let want = strip_host_port(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if strip_host_port(&ref_host) == want {
+        return DIRECT_REFERRER.to_string();
+    }
+    ref_host
+}
+
+/// The first `utm_source` query value, lowercased and truncated, or `None`
+/// when absent or empty. Values pass through otherwise raw: Outer never
+/// decodes visitor-crafted bytes for a storage key.
+pub fn utm_source_of(path_query: &str) -> Option<String> {
+    let query = path_query.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == "utm_source" && !value.is_empty() {
+            return Some(truncate_bytes(value.to_ascii_lowercase(), MAX_UTM_BYTES));
+        }
+    }
+    None
+}
+
+/// Uppercase 2-letter `CF-IPCountry`, or [`UNKNOWN_COUNTRY`] for `XX`,
+/// `T1`, missing and malformed values.
+pub fn country_of(header: Option<&str>) -> String {
+    let Some(raw) = header else {
+        return UNKNOWN_COUNTRY.to_string();
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.len() == 2
+        && upper.bytes().all(|b| b.is_ascii_alphabetic())
+        && upper != "XX"
+        && upper != "T1"
+    {
+        return upper;
+    }
+    UNKNOWN_COUNTRY.to_string()
+}
+
+fn ua_contains(ua: &str, needle: &str) -> bool {
+    ua.contains(needle)
+}
+
+/// `mobile` | `tablet` | `desktop` from a real browser User-Agent. Tablet
+/// markers win over phone ones (an Android tablet carries `Android` but no
+/// `Mobile`); bots never reach here ([`is_bot`] filters them first).
+pub fn device_of(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ua_contains(&ua, "ipad")
+        || ua_contains(&ua, "tablet")
+        || ua_contains(&ua, "nexus 7")
+        || ua_contains(&ua, "nexus 9")
+        || ua_contains(&ua, "nexus 10")
+        || ua_contains(&ua, "sm-t")
+        || ua_contains(&ua, "kindle")
+        || ua_contains(&ua, "silk")
+        || ua_contains(&ua, "playbook")
+    {
+        return "tablet";
+    }
+    if ua_contains(&ua, "mobile")
+        || ua_contains(&ua, "iphone")
+        || ua_contains(&ua, "ipod")
+        || ua_contains(&ua, "android")
+        || ua_contains(&ua, "phone")
+        || ua_contains(&ua, "blackberry")
+        || ua_contains(&ua, "iemobile")
+        || ua_contains(&ua, "opera mini")
+        || ua_contains(&ua, "opera mobi")
+        || ua_contains(&ua, "windows phone")
+        || ua_contains(&ua, "fennec")
+    {
+        return "mobile";
+    }
+    "desktop"
+}
+
+/// `Chrome` | `Safari` | `Firefox` | `Edge` | `Opera` | `Samsung` | `Other`.
+/// Order matters: Edge, Opera and Samsung UAs all embed Chrome's token, and
+/// Chrome's embeds Safari's.
+pub fn browser_of(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ua_contains(&ua, "edg/")
+        || ua_contains(&ua, "edge/")
+        || ua_contains(&ua, "edgios")
+        || ua_contains(&ua, "edga")
+    {
+        return "Edge";
+    }
+    if ua_contains(&ua, "opr/") || ua_contains(&ua, "opera") {
+        return "Opera";
+    }
+    if ua_contains(&ua, "samsungbrowser") {
+        return "Samsung";
+    }
+    if ua_contains(&ua, "chrome/") || ua_contains(&ua, "crios") {
+        return "Chrome";
+    }
+    if ua_contains(&ua, "firefox/") || ua_contains(&ua, "fxios") {
+        return "Firefox";
+    }
+    if ua_contains(&ua, "safari/") {
+        return "Safari";
+    }
+    "Other"
+}
+
+/// Only 2xx upstream statuses count as pageviews. Checked at record time in
+/// the proxy's meter closure (the status is unknown when the request head
+/// is classified), so 101 upgrades, redirects and errors never count.
+pub fn is_pageview_status(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+/// Whether this request is a pageview candidate (the upstream status is
+/// checked later: only 2xx counts). A pageview is a GET whose headers mark
+/// a document load, on a real app path, from a non-bot client. Counts for
+/// every app host alike — traffic is per app.
+pub fn classify_pageview(
+    method: &str,
+    path_query: &str,
+    host: &str,
+    headers: PageviewHeaders<'_>,
+) -> Option<PageviewDims> {
+    if method != "GET" {
+        return None;
+    }
+    let path = path_query.split('?').next().unwrap_or("");
+    if path == "/.well-known/cello/health" || path == "/_outer" || path.starts_with("/_outer/") {
+        return None;
+    }
+    if !is_document(headers.sec_fetch_dest, headers.accept) {
+        return None;
+    }
+    let ua = headers.user_agent.unwrap_or("");
+    if is_bot(headers.user_agent) {
+        return None;
+    }
+    let page = truncate_bytes(path.to_string(), MAX_TRAFFIC_KEY_BYTES);
+    let page = if page.is_empty() {
+        "/".to_string()
+    } else {
+        page
+    };
+    Some(PageviewDims {
+        page,
+        referrer: referrer_of(headers.referer, host),
+        utm_source: utm_source_of(path_query),
+        country: country_of(headers.country),
+        device: device_of(ua).to_string(),
+        browser: browser_of(ua).to_string(),
+    })
+}
+
 /// Bucket index for a latency sample: the first edge `>=` the sample, or the
 /// overflow bucket.
 fn histogram_bucket(latency_ms: u64) -> usize {
@@ -497,6 +819,13 @@ impl MetricsAgg {
         let keep_from = day_of(now_ms) - 1;
         inner.visitor_days.retain(|(_, day), _| *day >= keep_from);
         inner.flushed_days.retain(|(_, day), _| *day >= keep_from);
+        inner.traffic.retain(|(_, day, _, _), _| *day >= keep_from);
+        inner
+            .flushed_traffic
+            .retain(|(_, day, _, _), _| *day >= keep_from);
+        inner
+            .traffic_card
+            .retain(|(_, day, _), _| *day >= keep_from);
     }
 
     /// Ship every unflushed delta to SQLite in one transaction. On success
@@ -1046,9 +1375,15 @@ pub fn spawn_sweep(pool: SqlitePool, agg: MetricsAgg) -> tokio::task::JoinHandle
             let due = last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY);
             if due {
                 match prune(&pool, crate::apps::now_ms()).await {
-                    Ok((minutes, paths, days)) => {
-                        if minutes + paths + days > 0 {
-                            tracing::info!(minutes, paths, days, "pruned expired metrics rows");
+                    Ok((minutes, paths, days, traffic_days)) => {
+                        if minutes + paths + days + traffic_days > 0 {
+                            tracing::info!(
+                                minutes,
+                                paths,
+                                days,
+                                traffic_days,
+                                "pruned expired metrics rows"
+                            );
                         }
                         last_prune = Some(tokio::time::Instant::now());
                     }
@@ -1986,5 +2321,443 @@ mod tests {
         let inner = agg.inner.lock().unwrap();
         assert!(inner.visitor_days.keys().all(|(_, day)| *day >= today - 1));
         assert!(inner.flushed_days.keys().all(|(_, day)| *day >= today - 1));
+    }
+    fn pv<'a>(now_ms: i64, page: &str, ip: Option<&'a str>) -> Pageview<'a> {
+        Pageview {
+            now_ms,
+            page: page.to_string(),
+            referrer: "(direct)".to_string(),
+            utm_source: None,
+            country: "US".to_string(),
+            device: "desktop".to_string(),
+            browser: "Chrome".to_string(),
+            client_ip: ip,
+        }
+    }
+
+    fn headers<'a>(
+        dest: Option<&'a str>,
+        accept: Option<&'a str>,
+        ua: Option<&'a str>,
+    ) -> PageviewHeaders<'a> {
+        PageviewHeaders {
+            sec_fetch_dest: dest,
+            accept,
+            referer: None,
+            user_agent: ua,
+            country: Some("US"),
+        }
+    }
+
+    const DESKTOP_CHROME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    const IPHONE_SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+
+    #[test]
+    fn pageview_status_gate_counts_only_2xx() {
+        assert!(is_pageview_status(200));
+        assert!(is_pageview_status(204));
+        assert!(is_pageview_status(299));
+        for status in [101, 199, 300, 301, 302, 404, 500] {
+            assert!(
+                !is_pageview_status(status),
+                "status {status} must not count"
+            );
+        }
+    }
+
+    #[test]
+    fn pageview_classification_table() {
+        let host = "shop.outer.now";
+        // An explicit document destination counts, whatever the Accept says.
+        let got = classify_pageview(
+            "GET",
+            "/",
+            host,
+            headers(
+                Some("document"),
+                Some("application/json"),
+                Some(DESKTOP_CHROME),
+            ),
+        )
+        .expect("document navigations count");
+        assert_eq!(got.page, "/");
+        assert_eq!(got.device, "desktop");
+        assert_eq!(got.browser, "Chrome");
+        // Without fetch metadata, an HTML Accept marks a document.
+        assert!(classify_pageview(
+            "GET",
+            "/about?x=1",
+            host,
+            headers(
+                None,
+                Some("text/html,application/xhtml+xml"),
+                Some(DESKTOP_CHROME)
+            ),
+        )
+        .is_some_and(|d| d.page == "/about"));
+        // Assets, API calls and form posts never count.
+        for (method, path, dest, accept, ua) in [
+            (
+                "GET",
+                "/app.js",
+                Some("script"),
+                Some("*/*"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/style.css",
+                Some("style"),
+                Some("text/css,*/*;q=0.1"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/api/items",
+                Some("empty"),
+                Some("text/html"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/img.png",
+                Some("image"),
+                Some("image/*"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/data",
+                None,
+                Some("application/json"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "POST",
+                "/",
+                Some("document"),
+                Some("text/html"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "HEAD",
+                "/",
+                Some("document"),
+                Some("text/html"),
+                DESKTOP_CHROME,
+            ),
+        ] {
+            assert!(
+                classify_pageview(method, path, host, headers(dest, accept, Some(ua))).is_none(),
+                "{method} {path} dest={dest:?} must not count"
+            );
+        }
+        // Bots, the health gate and proxy-owned pages never count, even as
+        // documents.
+        fn doc<'a>(ua: Option<&'a str>) -> PageviewHeaders<'a> {
+            headers(Some("document"), Some("text/html"), ua)
+        }
+        for (path, ua) in [
+            ("/.well-known/cello/health", Some(DESKTOP_CHROME)),
+            ("/_outer/report", Some(DESKTOP_CHROME)),
+            ("/_outer/unlock", Some(DESKTOP_CHROME)),
+            ("/", Some("curl/8.5.0")),
+            ("/", Some("Mozilla/5.0 (compatible; GPTBot/1.0)")),
+            (
+                "/",
+                Some("Mozilla/5.0 (iPhone; CPU iPhone OS) AppleWebKit HeadlessChrome/126 Safari/537.36"),
+            ),
+            ("/", Some("python-requests/2.31")),
+            ("/", Some("Wget/1.21")),
+            ("/", Some("")),
+            ("/", None),
+        ] {
+            assert!(
+                classify_pageview("GET", path, host, doc(ua)).is_none(),
+                "path {path} ua {ua:?} must not count"
+            );
+        }
+        // Long pages truncate to 200 bytes; the query never lands in `page`.
+        let long = format!("/{}/?utm_source=x", "p".repeat(300));
+        let got = classify_pageview("GET", &long, host, doc(Some(DESKTOP_CHROME))).unwrap();
+        assert_eq!(got.page.len(), MAX_TRAFFIC_KEY_BYTES);
+        assert_eq!(
+            got.utm_source.as_deref(),
+            Some("x"),
+            "utm lives in its own dim"
+        );
+    }
+
+    #[test]
+    fn referrer_same_host_is_direct() {
+        assert_eq!(referrer_of(None, "shop.outer.now"), "(direct)");
+        assert_eq!(referrer_of(Some(""), "shop.outer.now"), "(direct)");
+        assert_eq!(referrer_of(Some("/local"), "shop.outer.now"), "(direct)");
+        assert_eq!(
+            referrer_of(Some("https://shop.outer.now/pricing"), "shop.outer.now"),
+            "(direct)"
+        );
+        assert_eq!(
+            referrer_of(Some("https://shop.outer.now:443/pricing"), "shop.outer.now"),
+            "(direct)",
+            "ports never split a host"
+        );
+        assert_eq!(
+            referrer_of(Some("https://SHOP.outer.now/x"), "shop.outer.now"),
+            "(direct)",
+            "host comparison is case-insensitive"
+        );
+        assert_eq!(
+            referrer_of(Some("https://search.example/?q=x"), "shop.outer.now"),
+            "search.example"
+        );
+        assert_eq!(
+            referrer_of(Some("http://EXAMPLE.com/a#b"), "shop.outer.now"),
+            "example.com"
+        );
+    }
+
+    #[test]
+    fn utm_source_lowercases_truncates_and_omits() {
+        assert_eq!(
+            utm_source_of("/?utm_source=Newsletter&utm_medium=email"),
+            Some("newsletter".to_string())
+        );
+        assert_eq!(utm_source_of("/?a=1"), None);
+        assert_eq!(utm_source_of("/?utm_source="), None, "empty means omitted");
+        assert_eq!(utm_source_of("/plain"), None);
+        let long = "x".repeat(100);
+        let got = utm_source_of(&format!("/?utm_source={long}")).unwrap();
+        assert_eq!(got.len(), MAX_UTM_BYTES);
+    }
+
+    #[test]
+    fn country_defaults_to_unknown() {
+        assert_eq!(country_of(Some("US")), "US");
+        assert_eq!(country_of(Some("de")), "DE");
+        for raw in [
+            None,
+            Some(""),
+            Some("XX"),
+            Some("T1"),
+            Some("USA"),
+            Some("1A"),
+        ] {
+            assert_eq!(country_of(raw), "(unknown)", "country {raw:?}");
+        }
+    }
+
+    #[test]
+    fn device_and_browser_cover_real_user_agents() {
+        let cases = [
+            (DESKTOP_CHROME, "desktop", "Chrome"),
+            (IPHONE_SAFARI, "mobile", "Safari"),
+            (
+                "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
+                "desktop",
+                "Firefox",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+                "desktop",
+                "Edge",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36",
+                "mobile",
+                "Samsung",
+            ),
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 OPR/111.0.0.0",
+                "desktop",
+                "Opera",
+            ),
+            (
+                "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+                "tablet",
+                "Safari",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 13; SM-T733) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+                "tablet",
+                "Chrome",
+            ),
+            ("SomeGameClient/2.0", "desktop", "Other"),
+        ];
+        for (ua, device, browser) in cases {
+            assert_eq!(device_of(ua), device, "device for {ua}");
+            assert_eq!(browser_of(ua), browser, "browser for {ua}");
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_key_cap_folds_overflow_into_other() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let agg = MetricsAgg::new();
+        let now_ms = crate::apps::now_ms();
+        for i in 0..MAX_TRAFFIC_KEYS_PER_DIM + 5 {
+            agg.record_pageview("shop", pv(now_ms, &format!("/page-{i}"), Some("10.0.0.1")));
+        }
+        let stats = agg.flush(&pool).await.unwrap();
+        let count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM traffic_day WHERE app_id = 'shop' AND dim = 'page'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count.0, (MAX_TRAFFIC_KEYS_PER_DIM + 1) as i64);
+        let other: (i64,) = sqlx::query_as(
+            "SELECT pageviews FROM traffic_day WHERE app_id = 'shop' AND dim = 'page' AND key = '(other)'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(other.0, 5);
+        // The totals row never folds: one row with every pageview.
+        let total: (i64, i64) = sqlx::query_as(
+            "SELECT pageviews, visitors FROM traffic_day WHERE app_id = 'shop' AND dim = 'total'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(total, (MAX_TRAFFIC_KEYS_PER_DIM as i64 + 5, 1));
+        assert_eq!(stats.traffic, MAX_TRAFFIC_KEYS_PER_DIM + 6);
+    }
+
+    #[tokio::test]
+    async fn traffic_visitors_upsert_is_restart_safe() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let agg = MetricsAgg::new();
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.1")));
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.2")));
+        agg.flush(&pool).await.unwrap();
+        // Restart: a fresh salt hashes the same IPs differently, so the new
+        // process sees a smaller set — max() must keep the row monotonic.
+        let restarted = MetricsAgg::new();
+        restarted.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.2")));
+        restarted.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.3")));
+        restarted.flush(&pool).await.unwrap();
+        for dim in ["total", "page"] {
+            let row: (i64, i64) = sqlx::query_as(
+                "SELECT pageviews, visitors FROM traffic_day WHERE app_id = 'shop' AND dim = ?1",
+            )
+            .bind(dim)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row, (4, 2), "dim {dim}: pageviews add, visitors max");
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_pageviews_ship_additive_deltas() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let agg = MetricsAgg::new();
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.1")));
+        agg.flush(&pool).await.unwrap();
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.1")));
+        agg.record_pageview("shop", pv(now_ms, "/about", Some("10.0.0.9")));
+        agg.flush(&pool).await.unwrap();
+        // An idle flush touches nothing.
+        let idle = agg.flush(&pool).await.unwrap();
+        assert_eq!(idle.traffic, 0);
+        let total: (i64, i64) = sqlx::query_as(
+            "SELECT pageviews, visitors FROM traffic_day WHERE app_id = 'shop' AND dim = 'total'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(total, (3, 2));
+    }
+
+    #[tokio::test]
+    async fn traffic_summary_serves_totals_and_top_lists() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let today = day_of(now_ms);
+        let old = today - 40;
+        async fn seed(
+            pool: &SqlitePool,
+            day: i64,
+            dim: &str,
+            key: &str,
+            pageviews: i64,
+            visitors: i64,
+        ) {
+            sqlx::query(
+                "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
+                 VALUES ('shop', ?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(day)
+            .bind(dim)
+            .bind(key)
+            .bind(pageviews)
+            .bind(visitors)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        seed(&pool, today, "total", "", 10, 4).await;
+        seed(&pool, today - 1, "total", "", 6, 3).await;
+        seed(&pool, old, "total", "", 100, 50).await;
+        seed(&pool, today, "page", "/", 8, 3).await;
+        seed(&pool, today - 1, "page", "/", 2, 1).await;
+        seed(&pool, today, "page", "/about", 5, 2).await;
+        seed(&pool, today, "country", "US", 9, 3).await;
+        seed(&pool, today, "country", "DE", 1, 1).await;
+        let got = traffic_summary(&pool, "shop", 24).await.unwrap();
+        assert_eq!((got.pageviews, got.visitors), (16, 7));
+        assert_eq!(
+            got.top
+                .page
+                .iter()
+                .map(|e| (e.key.as_str(), e.pageviews, e.visitors))
+                .collect::<Vec<_>>(),
+            [("/", 10, 4), ("/about", 5, 2)],
+            "sums across the days the window touches, best first"
+        );
+        assert_eq!(got.top.country[0].key, "US");
+        assert!(got.top.utm_source.is_empty());
+        assert!(
+            traffic_summary(&pool, "shop", 7).await.is_err(),
+            "only 24/168/720 are served"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_pageview_end_to_end_feeds_traffic_summary() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let agg = MetricsAgg::new();
+        let dims = classify_pageview(
+            "GET",
+            "/pricing?utm_source=newsletter",
+            "shop.outer.now",
+            PageviewHeaders {
+                sec_fetch_dest: Some("document"),
+                accept: Some("text/html"),
+                referer: Some("https://search.example/"),
+                user_agent: Some(DESKTOP_CHROME),
+                country: Some("de"),
+            },
+        )
+        .unwrap();
+        agg.record_pageview("shop", dims.with(now_ms, Some("10.0.0.7")));
+        agg.flush(&pool).await.unwrap();
+        let got = traffic_summary(&pool, "shop", 24).await.unwrap();
+        assert_eq!((got.pageviews, got.visitors), (1, 1));
+        assert_eq!(got.top.page[0].key, "/pricing");
+        assert_eq!(got.top.referrer[0].key, "search.example");
+        assert_eq!(got.top.utm_source[0].key, "newsletter");
+        assert_eq!(got.top.country[0].key, "DE");
+        assert_eq!(got.top.device[0].key, "desktop");
+        assert_eq!(got.top.browser[0].key, "Chrome");
     }
 }

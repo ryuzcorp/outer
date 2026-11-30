@@ -27,7 +27,9 @@ use crate::http::client_ip::{cf_connecting_ip, client_ip};
 use crate::look_tokens::{LookTokens, LOOK_HEADER};
 use crate::moderation::crawl::{self, EffectDeps};
 use crate::moderation::JevClient;
-use crate::observe::metrics::{MetricsAgg, RequestRecord};
+use crate::observe::metrics::{
+    classify_pageview, is_pageview_status, MetricsAgg, PageviewHeaders, RequestRecord,
+};
 
 /// other than the platform host.
 #[derive(Clone)]
@@ -2039,6 +2041,13 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             bytes_out,
             client_ip: client_ip.as_deref(),
         });
+        if is_pageview_status(status) {
+            if let Some(dims) = pageview.as_ref() {
+                state
+                    .metrics
+                    .record_pageview(&app.id, dims.with(now_ms, client_ip.as_deref()));
+            }
+        }
     };
     let uri = format!("http://127.0.0.1:{}{path}", app.port);
     let mut outbound = hyper::Request::builder()

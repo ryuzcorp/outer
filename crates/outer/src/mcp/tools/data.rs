@@ -49,12 +49,20 @@ pub async fn app_metrics(input: AppMetricsInput, ctx: &Ctx<'_>) -> Result<Value,
     };
     let top_paths: Vec<Value> = summary
         .top_paths
+        .clone()
         .into_iter()
         .take(MAX_TOP_PATHS)
         .map(|p| json!({"path": p.path, "requests": p.requests, "errors": p.s5xx}))
         .collect();
-    // Paths name app routes, which visitor input can shape (`/evil<script>`
-    // is a real path row): the list rides behind the §8.4 notice.
+    let to_entries = |entries: Vec<crate::observe::metrics::TrafficEntry>| {
+        entries
+            .into_iter()
+            .map(|e| json!({"key": e.key, "pageviews": e.pageviews, "visitors": e.visitors}))
+            .collect::<Vec<_>>()
+    };
+    // Paths and referrers name app routes and link sources, which visitor
+    // input can shape (`/evil<script>` is a real path row): the lists ride
+    // behind the §8.4 notice as their own text block.
     let data = if top_paths.is_empty() {
         "(no traffic in this window)".to_string()
     } else {

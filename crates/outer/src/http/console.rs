@@ -2763,6 +2763,14 @@ mod tests {
         assert_eq!(paths[0]["path"], "/");
         assert_eq!(paths[0]["requests"], 10);
         assert_eq!(paths[0]["s5xx"], 1);
+        assert_eq!(body["traffic"]["pageviews"], 12);
+        assert_eq!(body["traffic"]["visitors"], 5);
+        assert_eq!(body["traffic"]["top"]["page"][0]["key"], "/");
+        assert_eq!(body["traffic"]["top"]["page"][0]["pageviews"], 9);
+        assert_eq!(
+            body["traffic"]["top"]["referrer"][0]["key"],
+            "search.example"
+        );
     }
 
     #[tokio::test]
