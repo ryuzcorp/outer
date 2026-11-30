@@ -176,7 +176,10 @@ export function readRoute(): Route {
   // flow) land on the matching hub tab; `invites` was the removed
   // invite-codes tab, so it lands on the hub itself. An explicit `?acctab=`
   // wins: the hub's own canonical URLs carry it.
-  const legacy = rawView === null ? undefined : LEGACY_ACCOUNT_TABS[rawView];
+  const legacy =
+    rawView === null || !Object.hasOwn(LEGACY_ACCOUNT_TABS, rawView)
+      ? undefined
+      : LEGACY_ACCOUNT_TABS[rawView];
   const mapped = view === "account" || legacy === undefined
     ? toAccountRoute(view)
     : { view: "account" as const, acctab: legacy };

@@ -2332,6 +2332,12 @@ async fn closed_signup_admits_known_emails_and_refuses_strangers() {
         codes.lock().unwrap().get("new@example.com").is_none(),
         "no code leaves while sign-up is closed"
     );
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM verification WHERE identifier = 'email-verification:new@example.com'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0, "refused strangers leave no verification row");
 }
 
 #[tokio::test]
@@ -3208,25 +3214,22 @@ async fn reviewer_password_limit_counts_only_failures_per_ip() {
 }
 
 #[tokio::test]
-async fn reviewer_password_sign_in_writes_no_signup_rows() {
+async fn reviewer_password_sign_in_works_while_signup_is_closed() {
     let pool = test_pool().await;
-    let (config, _) = test_config();
+    let (mut config, _) = test_config();
+    config.signup_open = false;
     let (account_id, _) =
         auth::reviewer_sign_in(&pool, &config, REVIEW_EMAIL, REVIEW_PASSWORD, None)
             .await
             .unwrap();
     assert!(!account_id.is_empty());
-    let waitlisted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM waitlist")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(waitlisted, 0, "review logins never touch the waitlist");
 }
 
 #[tokio::test]
 async fn send_code_refuses_a_review_email_with_no_code_or_row() {
     let pool = test_pool().await;
-    let (config, codes) = test_config();
+    let (mut config, codes) = test_config();
+    config.signup_open = false;
     let err = auth::send_code(&pool, &config, REVIEW_EMAIL, Some("10.0.0.8"))
         .await
         .unwrap_err();

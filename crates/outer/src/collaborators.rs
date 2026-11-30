@@ -247,8 +247,7 @@ async fn finish_invite(
     user_id: Option<String>,
     now: i64,
 ) -> Result<Collaborator, AddError> {
-    // A Pro invite admits the email for the closed beta (spec §7.4). The
-    // invite never grants codes: allowlisted emails join with none (§6.5.1).
+    // A Pro invite admits the email for the closed beta (spec §7.4).
     sqlx::query("INSERT INTO beta_allowlist (email, added_at) VALUES (?1, ?2) ON CONFLICT(email) DO NOTHING")
         .bind(email)
         .bind(now)

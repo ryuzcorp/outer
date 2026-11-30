@@ -1,6 +1,7 @@
 //! Accounts, sign-in (OAuth 2.1 + email OTP, plus password sign-in for
 //! operator-listed review accounts) and API keys.
 //!
+//! This module owns the Better Auth-shaped `user`, `session`, `account`,
 //! `verification`, `apikey` and `oauth*` tables plus Outer's `oauthRequest`
 //! and `beta_allowlist` tables. Secret columns hold ONLY sha256 hashes.
 //! The MCP handler only calls the functions below; names and shapes are binding.
@@ -272,18 +273,12 @@ const OTP_MAX_ATTEMPTS: i64 = 5;
 /// address.
 const OTP_VERIFY_IP_LIMIT: u32 = 30;
 
-/// Closed-signup gate: existing accounts, admin emails and allowlisted emails
-/// pass; any other new email is refused without recording it anywhere. Open
-/// signup admits everyone passing the abuse checks.
+/// Closed-signup gate: admin emails and allowlisted emails pass; any other
+/// email is refused without recording it anywhere. Open signup admits
+/// everyone passing the abuse checks. Callers only invoke this for addresses
+/// with no account yet: existing users sign straight back in.
 async fn check_signup(pool: &SqlitePool, cfg: &AuthConfig, email: &str) -> Result<(), AuthError> {
     if cfg.signup_open || is_admin(cfg, email) {
-        return Ok(());
-    }
-    if account_by_email(pool, email)
-        .await
-        .map_err(|err| AuthError::new("db", format!("account lookup failed: {err}")))?
-        .is_some()
-    {
         return Ok(());
     }
     let allowed: Option<(String,)> =
