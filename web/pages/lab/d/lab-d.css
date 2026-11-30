@@ -64,7 +64,7 @@
 }
 
 :root {
-  --t-display: clamp(2.75rem, 5vw, 4.25rem);
+  --t-display: clamp(2.5rem, 4.6vw, 3.75rem);
   --t-h2: clamp(2.25rem, 4vw, 3.25rem);
   --t-h3: 24px;
   --t-lede: 20px;
@@ -74,7 +74,7 @@
   --w-light: 300;
   --w-regular: 400;
   --w-strong: 600;
-  --track-display: -0.04em;
+  --track-display: -0.035em;
   --track-h2: -0.03em;
   --track-h3: -0.02em;
 
@@ -246,8 +246,11 @@ input:focus-visible {
   }
 }
 
+/* minmax(0, …) tracks: the build log's long unwrapped lines must never
+   widen the column (grid items default to min-width: auto). */
 .hero-grid {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 48px;
   align-items: center;
 }
@@ -259,10 +262,14 @@ input:focus-visible {
   }
 }
 
+/* Two short sentences, one per line, same weight. The second carries the
+   brand indigo (the closing repeats the pattern on ink). Desktop keeps
+   each sentence on one line; phones may wrap, balanced. */
 .hero-title {
   margin: 0;
   font-size: var(--t-display);
-  line-height: 1;
+  font-weight: var(--w-strong);
+  line-height: 1.06;
   letter-spacing: var(--track-display);
 }
 
@@ -271,55 +278,23 @@ input:focus-visible {
   text-wrap: balance;
 }
 
-.hero-strong {
-  font-weight: var(--w-strong);
-}
-
-/* Second line: same weight as the first, set back by tone (3:1 on paper). */
-.hero-light {
-  font-weight: var(--w-strong);
-  color: #948d82;
-}
-
-/* A hand-drawn underline that sketches itself once. */
-.scribble {
-  position: relative;
-  display: inline-block;
-  white-space: nowrap;
-}
-
-.scribble svg {
-  position: absolute;
-  left: -2%;
-  bottom: -0.14em;
-  width: 104%;
-  height: 0.3em;
-  overflow: visible;
-}
-
-.scribble path {
-  fill: none;
-  stroke: var(--indigo);
-  stroke-width: 4;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-  stroke-dasharray: 300;
-  stroke-dashoffset: 300;
-  animation: draw 700ms var(--ease-out) 500ms forwards;
-}
-
-@keyframes draw {
-  to {
-    stroke-dashoffset: 0;
+@media (width >= 1024px) {
+  .hero-title > span {
+    white-space: nowrap;
   }
+}
+
+.hero-accent {
+  color: var(--indigo);
 }
 
 .hero-lede {
   margin: 28px 0 0;
-  max-width: 40ch;
+  max-width: 38ch;
   font-size: var(--t-lede);
   line-height: 1.45;
   color: var(--muted);
+  text-wrap: pretty;
 }
 
 .hero-actions {
@@ -1378,17 +1353,17 @@ input:focus-visible {
   margin: 0 0 40px;
   font-size: var(--t-display);
   font-weight: var(--w-strong);
-  line-height: 1;
+  line-height: 1.06;
   letter-spacing: var(--track-display);
 }
 
 .closing-title span {
   display: block;
+  text-wrap: balance;
 }
 
-.closing-light {
-  font-weight: var(--w-strong);
-  color: #7a746b;
+.closing-accent {
+  color: #9d96ff;
 }
 
 .closing-facts {
@@ -1472,10 +1447,6 @@ input:focus-visible {
   .idea,
   .panel-step.is-done .panel-mark {
     animation: none;
-  }
-  .scribble path {
-    animation: none;
-    stroke-dashoffset: 0;
   }
   .btn,
   .filter-btn,
