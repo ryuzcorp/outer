@@ -1104,6 +1104,7 @@ fn domain_setup_page(host: &str, status: &str) -> Response {
 /// (spec §4.2) that never reach the fleet — apps cannot serve this prefix.
 fn outer_suffix(path: &str) -> Option<&str> {
     path.strip_prefix("/.outer/")
+        .or_else(|| path.strip_prefix("/_outer/"))
         .filter(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
@@ -4732,10 +4733,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let expected = String::from_utf8(crate::cookies::inject_cookie_shim(
-            b"<html><head><title>T</title></head><body>hi<!--ae: leaked:false--></body></html>",
-        ))
-        .unwrap();
+        let shimmed = crate::cookies::inject_cookie_shim(
+            b"<html><head><title>T</title></head><body>hi<!--ae:identity leaked:false--></body></html>",
+        );
+        let expected = String::from_utf8(inject_telemetry_tag(&shimmed, c_js_tag())).unwrap();
         assert_eq!(body, expected);
         assert_eq!(content_len(&headers), Some(body.len()));
     }
@@ -4800,10 +4801,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let expected = String::from_utf8(crate::cookies::inject_cookie_shim(
-            b"<html><head><title>T</title></head><body>hi<!--ae: leaked:false--></body></html>",
-        ))
-        .unwrap();
+        let shimmed = crate::cookies::inject_cookie_shim(
+            b"<html><head><title>T</title></head><body>hi<!--ae:identity leaked:false--></body></html>",
+        );
+        let expected = String::from_utf8(inject_telemetry_tag(&shimmed, c_js_tag())).unwrap();
         assert_eq!(body, expected);
     }
 
@@ -5097,7 +5098,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let expected = String::from_utf8(crate::cookies::inject_cookie_shim(
-            b"<html><head><title>T</title></head><body>hi<!--ae: leaked:false--></body></html>",
+            b"<html><head><title>T</title></head><body>hi<!--ae:identity leaked:false--></body></html>",
         ))
         .unwrap();
         assert_eq!(body, expected);
@@ -5242,10 +5243,17 @@ mod tests {
         assert!(head_body.is_empty());
         // The fake page echoes the encoding asked for: GET was forced to
         // `identity`, HEAD forwards none, so its own length is 8 bytes less.
-        // Neither HEAD nor the 304 carries the badge or the shim.
+        // Neither HEAD nor the 304 carries the badge, the shim or the
+        // telemetry tag (the tag rides the GET navigation only).
         assert_eq!(
             content_len(&headers),
-            Some(get_body.len() - shop_badge().len() - cookie_shim().len() - "identity".len()),
+            Some(
+                get_body.len()
+                    - shop_badge().len()
+                    - cookie_shim().len()
+                    - c_js_tag().len()
+                    - "identity".len()
+            ),
             "the page's own length, not the badged one"
         );
 
@@ -5293,7 +5301,11 @@ mod tests {
         let first_elapsed = started.elapsed();
         // The socket may split the injected prefix; any non-empty prefix of
         // it arriving now proves the stream wasn't held back.
-        let prefix = format!("<html><head>{}</head><body>slow-", cookie_shim());
+        let prefix = format!(
+            "<html><head>{}{}</head><body>slow-",
+            cookie_shim(),
+            String::from_utf8_lossy(c_js_tag())
+        );
         assert!(
             !first.is_empty() && prefix.as_bytes().starts_with(&first),
             "{first:?}"

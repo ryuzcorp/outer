@@ -110,6 +110,7 @@ pub fn preview_app(app: &App) -> Option<App> {
         preview_updated_at: None,
         preview_port: None,
         preview_internal_port: None,
+        browser_telemetry: app.browser_telemetry,
     })
 }
 
@@ -350,6 +351,7 @@ mod tests {
             adults_only: false,
             notify_owner: true,
             notify_token_gen: 0,
+            browser_telemetry: false,
             created_at: 500,
             always_on: false,
             preview_sha: Some("b".repeat(40)),
