@@ -2332,11 +2332,12 @@ async fn closed_signup_admits_known_emails_and_refuses_strangers() {
         codes.lock().unwrap().get("new@example.com").is_none(),
         "no code leaves while sign-up is closed"
     );
-    let pending: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM verification WHERE identifier = 'email-verification:new@example.com'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM verification WHERE identifier = 'email-verification:new@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(pending, 0, "refused strangers leave no verification row");
 }
 
