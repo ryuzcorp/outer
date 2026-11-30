@@ -43,11 +43,20 @@ each: states, writer, known gap.
 - The WebMCP confirm dialog closes on Escape/backdrop and takes focus on
   open — its tool names and confirm behaviour are unchanged.
 - Viewport: the rail-foot account menu opens upward on desktop
-  (`console.css`, `width >= 768px`) and below the top bar on mobile;
-  rail menus cap height and scroll on short screens; D1 filter/sort pin
-  to the viewport edges under 640px. No new dependency: daisyUI
-  dropdown classes + CSS + native `<details>`, with the pure placement
-  math (`placePopover`) unit-tested in `_islands/popover.test.ts`.
+  (`console.css`, `width >= 768px`); on mobile both rail menus are
+  `position: fixed` sheets below the top bar pinned to 8px gutters (the
+  mid-bar create trigger ran off the left edge with the old
+  `right: 0`-only rule); rail menus cap height and scroll on short
+  screens; D1 filter/sort pin to the viewport edges under 768px. No new
+  dependency: daisyUI dropdown classes + CSS + native `<details>`, with
+  the pure placement math (`placePopover`) and `ariaState` unit-tested
+  in `_islands/popover.test.ts`.
+- ARIA states: Ilha renders boolean props as `""`/removed, so every
+  boolean `aria-expanded`/`aria-pressed`/`aria-selected` in the islands
+  goes through `ariaState()` → literal `"true"`/`"false"` (shell menus,
+  range join, palette options, code tabs, deploy and error toggles,
+  secrets eye buttons, R2 view switch; D1 toolbar summaries sync the
+  same strings in `syncPopoverSummary`).
 
 ## Information architecture (user + agent friendly)
 

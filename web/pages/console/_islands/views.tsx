@@ -13,6 +13,8 @@
 // Tables are `table-fixed` with column widths. `break-words` is reserved
 // for text that should wrap: log lines and the expanded deploy message.
 import { atom } from "ilha";
+import { ariaState } from "./popover.ts";
+
 import {
   liveDeploySha,
   shortSha,
@@ -1184,7 +1186,7 @@ export function DeploysView({
               <button
                 type="button"
                 class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                aria-expanded={open}
+                aria-expanded={ariaState(open)}
                 onclick={() => onToggle(d.deploy_id)}
               >
                 <span class={`badge badge-soft ${statusBadge(d.status)} shrink-0`} title={d.status}>{d.status}</span>
@@ -1559,7 +1561,7 @@ export function SecretsView({
                   type="button"
                   class="btn btn-square join-item shrink-0"
                   aria-label={showValue() ? "Hide value" : "Show value"}
-                  aria-pressed={showValue()}
+                  aria-pressed={ariaState(showValue())}
                   disabled={busy()}
                   onclick={() => showValue.set(!showValue())}
                 >
@@ -1699,7 +1701,7 @@ export function SecretsView({
                   type="button"
                   class="btn btn-square join-item shrink-0"
                   aria-label={showReplace() ? "Hide value" : "Show value"}
-                  aria-pressed={showReplace()}
+                  aria-pressed={ariaState(showReplace())}
                   disabled={busy()}
                   onclick={() => showReplace.set(!showReplace())}
                 >

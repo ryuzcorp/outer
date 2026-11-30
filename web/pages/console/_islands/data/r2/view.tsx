@@ -6,6 +6,7 @@
 // both deletes confirm in the shared daisyUI modal.
 
 import { atom, watch } from "ilha";
+import { ariaState } from "../../popover.ts";
 
 import {
   r2Actions,
@@ -50,7 +51,7 @@ function ViewSwitch({
           key={option}
           type="button"
           class={`btn btn-sm join-item ${view === option ? "btn-active" : ""}`}
-          aria-pressed={view === option}
+          aria-pressed={ariaState(view === option)}
           onclick={() => {
             onPick(option);
           }}

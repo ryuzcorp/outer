@@ -4,6 +4,8 @@
 // the same confirm modal as WebMCP. New file, so the parallel polish
 // branch's console.tsx edits stay trivial to merge.
 import { atom } from "ilha";
+import { ariaState } from "./popover.ts";
+
 import {
   ACCOUNT_TABS,
   DATA_VIEWS,
@@ -509,7 +511,7 @@ export function Palette(props: PaletteProps) {
                   key={entry.item.key}
                   role="option"
                   id={`palette-item-${i}`}
-                  aria-selected={selected}
+                  aria-selected={ariaState(selected)}
                   class="min-w-0"
                 >
                   {header && (
