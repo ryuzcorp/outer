@@ -26,6 +26,7 @@ import {
   type InviteEntry,
   type MetricsBucket,
   type MetricsSummary,
+  type TrafficEntry,
   type SecretsSummary,
   type WaitlistSummary,
 } from "./api.ts";
@@ -730,6 +731,47 @@ function OverviewReady({
   );
 }
 
+function TrafficList({ title, entries }: { title: string; entries: TrafficEntry[] }) {
+  return (
+    <div class="min-w-0">
+      <h3 class="mb-1 min-w-0 truncate text-sm font-semibold" title={title}>
+        {title}
+      </h3>
+      {entries.length === 0 ? (
+        <p class="m-0 text-xs opacity-60">Nothing yet.</p>
+      ) : (
+        <div class="min-w-0 overflow-x-auto">
+          <table class="table table-fixed w-full">
+            <colgroup>
+              <col />
+              <col class="w-20" />
+              <col class="w-20" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">{title}</th>
+                <th scope="col">Views</th>
+                <th scope="col">Visitors</th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map((e) => (
+                <tr key={e.key}>
+                  <td class="truncate font-mono" title={e.key}>
+                    {e.key}
+                  </td>
+                  <td class="whitespace-nowrap">{e.pageviews.toLocaleString()}</td>
+                  <td class="whitespace-nowrap">{e.visitors.toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // --- Metrics -------------------------------------------------------------------
 export function MetricsView({
   metrics,
@@ -836,6 +878,34 @@ export function MetricsView({
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+        </div>
+      </section>
+      <section class="card card-border bg-base-100 min-w-0" aria-label="Traffic">
+        <div class="card-body min-w-0">
+          <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
+            <h2 class="card-title min-w-0 truncate" title="Traffic">Traffic</h2>
+          </div>
+          {summary.traffic.pageviews === 0 ? (
+            <EmptyState plain title="No pageviews in this range">
+              Document loads your app serves will show up here.
+            </EmptyState>
+          ) : (
+            <div class="flex min-w-0 flex-col gap-3">
+              <p class="m-0 text-sm opacity-60">
+                {summary.traffic.pageviews.toLocaleString()} pageviews ·{" "}
+                {summary.traffic.visitors.toLocaleString()} visitors. Script-free:
+                document loads only, no cookies, no script.
+              </p>
+              <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                <TrafficList title="Pages" entries={summary.traffic.top.page} />
+                <TrafficList title="Referrers" entries={summary.traffic.top.referrer} />
+                <TrafficList title="UTM sources" entries={summary.traffic.top.utm_source} />
+                <TrafficList title="Countries" entries={summary.traffic.top.country} />
+                <TrafficList title="Devices" entries={summary.traffic.top.device} />
+                <TrafficList title="Browsers" entries={summary.traffic.top.browser} />
+              </div>
             </div>
           )}
         </div>

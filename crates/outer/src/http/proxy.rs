@@ -27,7 +27,9 @@ use crate::http::client_ip::{cf_connecting_ip, client_ip};
 use crate::look_tokens::{LookTokens, LOOK_HEADER};
 use crate::moderation::crawl::{self, EffectDeps};
 use crate::moderation::JevClient;
-use crate::observe::metrics::{MetricsAgg, RequestRecord};
+use crate::observe::metrics::{
+    classify_pageview, is_pageview_status, MetricsAgg, PageviewHeaders, RequestRecord,
+};
 
 /// other than the platform host.
 #[derive(Clone)]
@@ -1709,6 +1711,13 @@ fn expired_outer_page() -> Response {
     )
 }
 
+/// One request header as text, for pageview classification: missing and
+/// non-ASCII values read as absent (a crafted encoding never becomes a
+/// storage key; [`crate::observe::metrics`] truncates the rest).
+fn header_str<'h>(headers: &'h HeaderMap, name: &'static str) -> Option<&'h str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
 /// Route `<slug>.<apps_domain>` — and Pro custom hostnames from `app_domain`
 /// (spec §7.7) — to the app's fleet on loopback. Only `active` custom
 /// domains forward; a `pending`/`failed` one gets a setup page explaining
@@ -1999,15 +2008,32 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
     // wake path probes directly is excluded even when it arrives here.
     let raw_path = parts.uri.path();
     let metered = raw_path != "/.well-known/cello/health";
+    // A pageview candidate from the head just split off: the cheap checks
+    // (method, document signal, path, bot) run once here, the 2xx gate at
+    // record time. Non-candidates allocate nothing.
+    let pageview = classify_pageview(
+        parts.method.as_str(),
+        path,
+        &raw_host,
+        PageviewHeaders {
+            sec_fetch_dest: header_str(&parts.headers, "sec-fetch-dest"),
+            accept: header_str(&parts.headers, "accept"),
+            referer: header_str(&parts.headers, "referer"),
+            user_agent: header_str(&parts.headers, "user-agent"),
+            country: header_str(&parts.headers, "cf-ipcountry"),
+        },
+    );
     // Recorded iff forwarded: only requests that reach the fleet's port
     // (or fail connecting to it) count. Outer's synthetic answers above
-    // return before this closure can run.
+    // return before this closure can run. Pageviews additionally need the
+    // 2xx the classification could not see yet.
     let meter = |status: u16, latency_ms: u64, bytes_out: u64| {
         if !metered {
             return;
         }
+        let now_ms = apps::now_ms();
         state.metrics.record(RequestRecord {
-            now_ms: apps::now_ms(),
+            now_ms,
             app_id: &app.id,
             path: raw_path,
             status,
@@ -2015,6 +2041,13 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             bytes_out,
             client_ip: client_ip.as_deref(),
         });
+        if is_pageview_status(status) {
+            if let Some(dims) = pageview.as_ref() {
+                state
+                    .metrics
+                    .record_pageview(&app.id, dims.with(now_ms, client_ip.as_deref()));
+            }
+        }
     };
     let uri = format!("http://127.0.0.1:{}{path}", app.port);
     let mut outbound = hyper::Request::builder()

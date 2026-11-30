@@ -2726,6 +2726,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) VALUES \
+             ('app-groceries', ?1, 'total', '', 12, 5), \
+             ('app-groceries', ?1, 'page', '/', 9, 4), \
+             ('app-groceries', ?1, 'referrer', 'search.example', 3, 2)",
+        )
+        .bind(now.div_euclid(86_400_000))
+        .execute(&pool)
+        .await
+        .unwrap();
         let session = login(&pool, "ana@example.com").await;
         let (status, headers, body) = send(
             &app,
@@ -2753,6 +2763,14 @@ mod tests {
         assert_eq!(paths[0]["path"], "/");
         assert_eq!(paths[0]["requests"], 10);
         assert_eq!(paths[0]["s5xx"], 1);
+        assert_eq!(body["traffic"]["pageviews"], 12);
+        assert_eq!(body["traffic"]["visitors"], 5);
+        assert_eq!(body["traffic"]["top"]["page"][0]["key"], "/");
+        assert_eq!(body["traffic"]["top"]["page"][0]["pageviews"], 9);
+        assert_eq!(
+            body["traffic"]["top"]["referrer"][0]["key"],
+            "search.example"
+        );
     }
 
     #[tokio::test]

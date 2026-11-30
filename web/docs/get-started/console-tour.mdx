@@ -22,6 +22,14 @@ Requests over time with errors for comparison, daily or hourly buckets, top
 paths, and the same stat cards as Overview. Pick the range (`?r=`) to match
 the incident window.
 
+Below the request tables, **Traffic** shows script-free visitor analytics
+built from the requests your app already serves — no tracking script, no
+cookies. Pageviews count document loads (GET, 2xx, not bots or platform
+paths) with top pages, referrer hosts (`(direct)` when absent or same-host),
+`utm_source` values, Cloudflare-derived countries, and device and browser
+classes. Visitor IPs are hashed with a daily salt kept only in memory and
+never stored.
+
 ### Agent actions
 
 Every tool call your agent made on this app: who ran it, what it did, and

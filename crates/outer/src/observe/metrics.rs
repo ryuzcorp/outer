@@ -54,12 +54,17 @@
 //!   synthetic answers — unknown-host 404s, 431s, wake-failure 503s, the
 //!   unlisted `robots.txt` override — and the cello health gate path are
 //!   never counted.
-//! - **Retention:** [`prune`] deletes `metric_minute`, `path_hour` and
-//!   `visitor_day` rows older than 24 h for Free apps and 30 d for Pro,
-//!   joining `app.owner_id` to `account.plan` (`visitor_day` compares the
-//!   UTC-day key against the retention cutoff's day). The exception is an
-//!   app's first week of `visitor_day` rows, which is kept forever: the
-//!   spec §1.3 sharing signal is computed from it long after the app exists.
+//! - **Traffic (script-free analytics):** pageviews the proxy already sees —
+//!   GET document navigations with a 2xx upstream status, minus bots, health
+//!   and `/.outer/` paths — aggregate per UTC day and dimension
+//!   (`total/page/referrer/utm_source/country/device/browser`) into
+//!   `traffic_day`. No client script, no cookies: visitors are the same
+//!   salted per-day IP keys as `visitor_day` (never stored), pageviews are
+//!   additive, visitor counts upsert with `max()` restart-safety, at most
+//!   100 keys per (app, day, dim) fold into `(other)`, and rows prune with
+//!   the same plan-based retention as `visitor_day`. [`MetricsAgg::record_pageview`]
+//!   is the F2 contract: a later beacon handler records SPA navigations
+//!   through the same path.
 
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
@@ -92,6 +97,21 @@ pub const MAX_VISITORS_PER_APP_DAY: usize = 100_000;
 /// Absolute cap on in-memory path entries (flood guard; normal traffic keeps
 /// one entry per distinct normalized path of the current hour).
 pub const MAX_PATH_ENTRIES: usize = 50_000;
+/// Distinct keys kept per (app, UTC day, traffic dimension); further keys
+/// fold into `(other)`.
+pub const MAX_TRAFFIC_KEYS_PER_DIM: usize = 100;
+/// Overflow bucket for traffic-dimension cardinality.
+pub const OTHER_KEY: &str = "(other)";
+/// Distinct visitor keys kept per (app, UTC day, dim, key); further
+/// distinct visitors still count as pageviews, just not as new uniques.
+pub const MAX_VISITORS_PER_TRAFFIC_KEY: usize = 10_000;
+/// Longest traffic-dimension key kept, in bytes (pages and utm sources).
+pub const MAX_TRAFFIC_KEY_BYTES: usize = 200;
+/// Longest `utm_source` kept, in bytes.
+pub const MAX_UTM_BYTES: usize = 64;
+/// Marker for an absent or same-host referrer, and for an unknown country.
+pub const DIRECT_REFERRER: &str = "(direct)";
+pub const UNKNOWN_COUNTRY: &str = "(unknown)";
 
 /// Latency bucket edges in milliseconds; bucket `i` holds
 /// `(edge[i-1], edge[i]]`, bucket 0 holds `[0, edge[0]]`, the last bucket
@@ -163,6 +183,328 @@ pub fn normalize_path(raw: &str) -> String {
     out.truncate(end);
     out
 }
+/// One script-free pageview's dimensions, without the timestamp and visitor
+/// key the recorder stamps. Built by [`classify_pageview`]; the proxy calls
+/// it for candidate navigations and stamps the rest in the meter closure
+/// once the upstream status is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageviewDims {
+    /// Request path only (query stripped), truncated to
+    /// [`MAX_TRAFFIC_KEY_BYTES`] bytes.
+    pub page: String,
+    /// `Referer` host, or [`DIRECT_REFERRER`] when absent or same-host.
+    pub referrer: String,
+    /// Lowercased `utm_source` query value ([`MAX_UTM_BYTES`] bytes), or
+    /// `None` when absent or empty.
+    pub utm_source: Option<String>,
+    /// Uppercase `CF-IPCountry`, or [`UNKNOWN_COUNTRY`].
+    pub country: String,
+    /// `mobile` | `tablet` | `desktop`, from the User-Agent.
+    pub device: String,
+    /// `Chrome` | `Safari` | `Firefox` | `Edge` | `Opera` | `Samsung` |
+    /// `Other`, from the User-Agent.
+    pub browser: String,
+}
+
+/// The F2 recording contract: everything one pageview carries. The proxy
+/// builds it from the request it already proxied; a later beacon handler
+/// builds it from the beacon instead and calls the same
+/// [`MetricsAgg::record_pageview`].
+#[derive(Debug, Clone)]
+pub struct Pageview<'a> {
+    /// Unix milliseconds; keys the UTC-day bucket.
+    pub now_ms: i64,
+    pub page: String,
+    pub referrer: String,
+    pub utm_source: Option<String>,
+    pub country: String,
+    pub device: String,
+    pub browser: String,
+    /// The attested-or-peer client IP, hashed with the day's salt exactly
+    /// like `visitor_day` (never stored).
+    pub client_ip: Option<&'a str>,
+}
+
+impl PageviewDims {
+    /// Stamp the recorder-owned fields, for the proxy's meter closure and
+    /// the F2 beacon handler alike.
+    pub fn with<'a>(&self, now_ms: i64, client_ip: Option<&'a str>) -> Pageview<'a> {
+        Pageview {
+            now_ms,
+            page: self.page.clone(),
+            referrer: self.referrer.clone(),
+            utm_source: self.utm_source.clone(),
+            country: self.country.clone(),
+            device: self.device.clone(),
+            browser: self.browser.clone(),
+            client_ip,
+        }
+    }
+}
+
+/// The request headers classification reads. Plain `Option<&str>` (never a
+/// header map) so unit tests and the F2 beacon handler build it without
+/// HTTP types.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageviewHeaders<'a> {
+    pub sec_fetch_dest: Option<&'a str>,
+    pub accept: Option<&'a str>,
+    pub referer: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    /// `CF-IPCountry` as Cloudflare sent it.
+    pub country: Option<&'a str>,
+}
+
+/// Substrings marking a bot or a non-browser fetch. Matched case-insensitively
+/// against the whole User-Agent; an empty UA is a bot too.
+const BOT_MARKERS: &[&str] = &[
+    "bot",
+    "crawl",
+    "spider",
+    "slurp",
+    "headless",
+    "lighthouse",
+    "preview",
+    "curl",
+    "wget",
+    "python-requests",
+    "go-http-client",
+    "httpclient",
+];
+
+fn is_bot(user_agent: Option<&str>) -> bool {
+    let Some(ua) = user_agent else {
+        return true;
+    };
+    if ua.is_empty() {
+        return true;
+    }
+    let lower = ua.to_ascii_lowercase();
+    BOT_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Whether the navigation headers mark a document load: an explicit
+/// `Sec-Fetch-Dest: document`, or no fetch metadata with an HTML `Accept`.
+fn is_document(dest: Option<&str>, accept: Option<&str>) -> bool {
+    if dest == Some("document") {
+        return true;
+    }
+    if dest.is_some() {
+        return false;
+    }
+    accept.is_some_and(|a| a.contains("text/html"))
+}
+
+/// Truncate to `max` bytes at a character boundary.
+fn truncate_bytes(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// Strip a trailing `:port` off a bare hostname for comparison. Bracketed
+/// IPv6 keeps its brackets without the port; anything else passes through.
+fn strip_host_port(host: &str) -> &str {
+    let host = host.strip_suffix(':').unwrap_or(host);
+    if let Some(inner) = host.strip_prefix('[') {
+        if let Some(end) = inner.find(']') {
+            return host[..end + 1].as_ref();
+        }
+        return host;
+    }
+    match host.rsplit_once(':') {
+        Some((bare, port)) if !bare.contains(':') && port.bytes().all(|b| b.is_ascii_digit()) => {
+            bare
+        }
+        _ => host,
+    }
+}
+
+/// The `Referer` host, or [`DIRECT_REFERRER`] when absent, relative or
+/// same-host (compared port-insensitively, case-insensitively).
+pub fn referrer_of(referer: Option<&str>, host: &str) -> String {
+    let Some(referer) = referer else {
+        return DIRECT_REFERRER.to_string();
+    };
+    let referer = referer.trim();
+    if referer.is_empty() {
+        return DIRECT_REFERRER.to_string();
+    }
+    let host_part = if let Some(after) = referer.split_once("://").map(|(_, rest)| rest) {
+        after
+    } else if referer.starts_with('/') {
+        return DIRECT_REFERRER.to_string();
+    } else {
+        referer
+    };
+    let end = host_part
+        .find(|c| ['/', '?', '#'].contains(&c))
+        .unwrap_or(host_part.len());
+    let ref_host = host_part[..end].trim_end_matches('.').to_ascii_lowercase();
+    if ref_host.is_empty() {
+        return DIRECT_REFERRER.to_string();
+    }
+    let want = strip_host_port(host)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if strip_host_port(&ref_host) == want {
+        return DIRECT_REFERRER.to_string();
+    }
+    ref_host
+}
+
+/// The first `utm_source` query value, lowercased and truncated, or `None`
+/// when absent or empty. Values pass through otherwise raw: Outer never
+/// decodes visitor-crafted bytes for a storage key.
+pub fn utm_source_of(path_query: &str) -> Option<String> {
+    let query = path_query.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == "utm_source" && !value.is_empty() {
+            return Some(truncate_bytes(value.to_ascii_lowercase(), MAX_UTM_BYTES));
+        }
+    }
+    None
+}
+
+/// Uppercase 2-letter `CF-IPCountry`, or [`UNKNOWN_COUNTRY`] for `XX`,
+/// `T1`, missing and malformed values.
+pub fn country_of(header: Option<&str>) -> String {
+    let Some(raw) = header else {
+        return UNKNOWN_COUNTRY.to_string();
+    };
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.len() == 2
+        && upper.bytes().all(|b| b.is_ascii_alphabetic())
+        && upper != "XX"
+        && upper != "T1"
+    {
+        return upper;
+    }
+    UNKNOWN_COUNTRY.to_string()
+}
+
+fn ua_contains(ua: &str, needle: &str) -> bool {
+    ua.contains(needle)
+}
+
+/// `mobile` | `tablet` | `desktop` from a real browser User-Agent. Tablet
+/// markers win over phone ones (an Android tablet carries `Android` but no
+/// `Mobile`); bots never reach here ([`is_bot`] filters them first).
+pub fn device_of(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ua_contains(&ua, "ipad")
+        || ua_contains(&ua, "tablet")
+        || ua_contains(&ua, "nexus 7")
+        || ua_contains(&ua, "nexus 9")
+        || ua_contains(&ua, "nexus 10")
+        || ua_contains(&ua, "sm-t")
+        || ua_contains(&ua, "kindle")
+        || ua_contains(&ua, "silk")
+        || ua_contains(&ua, "playbook")
+    {
+        return "tablet";
+    }
+    if ua_contains(&ua, "mobile")
+        || ua_contains(&ua, "iphone")
+        || ua_contains(&ua, "ipod")
+        || ua_contains(&ua, "android")
+        || ua_contains(&ua, "phone")
+        || ua_contains(&ua, "blackberry")
+        || ua_contains(&ua, "iemobile")
+        || ua_contains(&ua, "opera mini")
+        || ua_contains(&ua, "opera mobi")
+        || ua_contains(&ua, "windows phone")
+        || ua_contains(&ua, "fennec")
+    {
+        return "mobile";
+    }
+    "desktop"
+}
+
+/// `Chrome` | `Safari` | `Firefox` | `Edge` | `Opera` | `Samsung` | `Other`.
+/// Order matters: Edge, Opera and Samsung UAs all embed Chrome's token, and
+/// Chrome's embeds Safari's.
+pub fn browser_of(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ua_contains(&ua, "edg/")
+        || ua_contains(&ua, "edge/")
+        || ua_contains(&ua, "edgios")
+        || ua_contains(&ua, "edga")
+    {
+        return "Edge";
+    }
+    if ua_contains(&ua, "opr/") || ua_contains(&ua, "opera") {
+        return "Opera";
+    }
+    if ua_contains(&ua, "samsungbrowser") {
+        return "Samsung";
+    }
+    if ua_contains(&ua, "chrome/") || ua_contains(&ua, "crios") {
+        return "Chrome";
+    }
+    if ua_contains(&ua, "firefox/") || ua_contains(&ua, "fxios") {
+        return "Firefox";
+    }
+    if ua_contains(&ua, "safari/") {
+        return "Safari";
+    }
+    "Other"
+}
+
+/// Only 2xx upstream statuses count as pageviews. Checked at record time in
+/// the proxy's meter closure (the status is unknown when the request head
+/// is classified), so 101 upgrades, redirects and errors never count.
+pub fn is_pageview_status(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+/// Whether this request is a pageview candidate (the upstream status is
+/// checked later: only 2xx counts). A pageview is a GET whose headers mark
+/// a document load, on a real app path, from a non-bot client. Counts for
+/// every app host alike — traffic is per app.
+pub fn classify_pageview(
+    method: &str,
+    path_query: &str,
+    host: &str,
+    headers: PageviewHeaders<'_>,
+) -> Option<PageviewDims> {
+    if method != "GET" {
+        return None;
+    }
+    let path = path_query.split('?').next().unwrap_or("");
+    if path == "/.well-known/cello/health" || path == "/_outer" || path.starts_with("/_outer/") {
+        return None;
+    }
+    if !is_document(headers.sec_fetch_dest, headers.accept) {
+        return None;
+    }
+    let ua = headers.user_agent.unwrap_or("");
+    if is_bot(headers.user_agent) {
+        return None;
+    }
+    let page = truncate_bytes(path.to_string(), MAX_TRAFFIC_KEY_BYTES);
+    let page = if page.is_empty() {
+        "/".to_string()
+    } else {
+        page
+    };
+    Some(PageviewDims {
+        page,
+        referrer: referrer_of(headers.referer, host),
+        utm_source: utm_source_of(path_query),
+        country: country_of(headers.country),
+        device: device_of(ua).to_string(),
+        browser: browser_of(ua).to_string(),
+    })
+}
+
 /// Bucket index for a latency sample: the first edge `>=` the sample, or the
 /// overflow bucket.
 fn histogram_bucket(latency_ms: u64) -> usize {
@@ -271,13 +613,6 @@ struct FlushedMinute {
     hist: [u64; HISTOGRAM_BUCKETS],
     visitors: usize,
 }
-
-#[derive(Default, Clone, Copy)]
-struct PathAgg {
-    requests: u64,
-    s5xx: u64,
-}
-
 /// One path delta plus where it actually persisted (a raw key can fold into
 /// `(other)` while keeping its own memory entry for the watermark).
 struct PersistedPath {
@@ -285,6 +620,29 @@ struct PersistedPath {
     db_path: String,
     requests: u64,
     s5xx: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PathAgg {
+    requests: u64,
+    s5xx: u64,
+}
+
+/// One traffic delta plus where it actually persisted (a raw key can fold
+/// into `(other)` while keeping its own memory entry for the watermark).
+struct PersistedTraffic {
+    mem_key: (String, i64, String, String),
+    db_key: String,
+    pageviews: u64,
+    visitors: u64,
+}
+
+/// One traffic cell: additive pageviews plus the day's salted visitor keys
+/// for one (app, day, dim, key).
+#[derive(Default)]
+struct TrafficAgg {
+    pageviews: u64,
+    visitors: HashSet<u64>,
 }
 
 struct Inner {
@@ -303,6 +661,18 @@ struct Inner {
     /// Last flushed set size per (app, day): flush upserts the absolute
     /// count, so only growth since this watermark ships.
     flushed_days: HashMap<(String, i64), usize>,
+    /// Pageviews and distinct visitor keys per (app, UTC day, dim, key):
+    /// the in-memory half of `traffic_day`. Dropped for days before
+    /// yesterday once flushed.
+    traffic: HashMap<(String, i64, String, String), TrafficAgg>,
+    /// Last flushed (pageviews, visitors) per (app, day, dim, key): flush
+    /// ships additive pageview deltas and upserts absolute visitor counts,
+    /// so only growth since this watermark ships.
+    flushed_traffic: HashMap<(String, i64, String, String), (u64, usize)>,
+    /// Distinct traffic keys admitted per (app, day, dim): the in-memory
+    /// half of the cardinality cap (the flush re-checks SQLite for the
+    /// restart half). Pruned with the day.
+    traffic_card: HashMap<(String, i64, String), usize>,
 }
 
 impl Inner {
@@ -316,6 +686,9 @@ impl Inner {
             path_card: HashMap::new(),
             visitor_days: HashMap::new(),
             flushed_days: HashMap::new(),
+            traffic: HashMap::new(),
+            flushed_traffic: HashMap::new(),
+            traffic_card: HashMap::new(),
         }
     }
 }
@@ -392,14 +765,67 @@ impl MetricsAgg {
         }
     }
 
-    /// Drop per-day visitor sets (and their watermarks) for days before
-    /// yesterday. Only call once the surviving counts are durable: the
-    /// max() upsert makes re-creating a dropped day safe, but an unflushed
-    /// drop would lose uniques.
+    /// Record one pageview across the seven traffic dimensions. Takes one
+    /// brief mutex; never awaits, never touches SQLite (the flush task does
+    /// that). This is the F2 contract: the proxy calls it for proxied
+    /// document navigations, and a later beacon handler calls it for SPA
+    /// navigations through the same path.
+    pub fn record_pageview(&self, app_id: &str, pv: Pageview<'_>) {
+        let day = day_of(pv.now_ms);
+        let mut inner = self.inner.lock().unwrap();
+        let visitor_key = pv.client_ip.map(|ip| inner.salt.key(pv.now_ms, ip));
+        let mut rows: Vec<(&str, String)> = Vec::with_capacity(7);
+        rows.push(("total", String::new()));
+        rows.push(("page", pv.page));
+        rows.push(("referrer", pv.referrer));
+        if let Some(utm) = pv.utm_source {
+            rows.push(("utm_source", utm));
+        }
+        rows.push(("country", pv.country));
+        rows.push(("device", pv.device));
+        rows.push(("browser", pv.browser));
+        for (dim, key) in rows {
+            let mut mem_key = (app_id.to_string(), day, dim.to_string(), key);
+            if mem_key.3 != OTHER_KEY && !inner.traffic.contains_key(&mem_key) {
+                let distinct = inner
+                    .traffic_card
+                    .get(&(mem_key.0.clone(), mem_key.1, mem_key.2.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if distinct >= MAX_TRAFFIC_KEYS_PER_DIM {
+                    mem_key.3 = OTHER_KEY.to_string();
+                } else {
+                    inner.traffic_card.insert(
+                        (mem_key.0.clone(), mem_key.1, mem_key.2.clone()),
+                        distinct + 1,
+                    );
+                }
+            }
+            let entry = inner.traffic.entry(mem_key).or_default();
+            entry.pageviews += 1;
+            if let Some(key) = visitor_key {
+                if entry.visitors.len() < MAX_VISITORS_PER_TRAFFIC_KEY {
+                    entry.visitors.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Drop per-day visitor and traffic sets (and their watermarks) for days
+    /// before yesterday. Only call once the surviving counts are durable:
+    /// the max() upserts make re-creating a dropped day safe, but an
+    /// unflushed drop would lose uniques.
     fn evict_old_days(inner: &mut Inner, now_ms: i64) {
         let keep_from = day_of(now_ms) - 1;
         inner.visitor_days.retain(|(_, day), _| *day >= keep_from);
         inner.flushed_days.retain(|(_, day), _| *day >= keep_from);
+        inner.traffic.retain(|(_, day, _, _), _| *day >= keep_from);
+        inner
+            .flushed_traffic
+            .retain(|(_, day, _, _), _| *day >= keep_from);
+        inner
+            .traffic_card
+            .retain(|(_, day, _), _| *day >= keep_from);
     }
 
     /// Ship every unflushed delta to SQLite in one transaction. On success
@@ -428,7 +854,15 @@ impl MetricsAgg {
             day: i64,
             visitors: u64,
         }
-        let (minute_deltas, path_deltas, day_deltas, now_ms) = {
+        struct TrafficDelta {
+            app_id: String,
+            day: i64,
+            dim: String,
+            key: String,
+            pageviews: u64,
+            visitors: u64,
+        }
+        let (minute_deltas, path_deltas, day_deltas, traffic_deltas, now_ms) = {
             let inner = self.inner.lock().unwrap();
             let now_ms = crate::apps::now_ms();
             let mut minutes = Vec::new();
@@ -484,9 +918,30 @@ impl MetricsAgg {
                     });
                 }
             }
-            (minutes, paths, days, now_ms)
+            let mut traffic = Vec::new();
+            for (key, agg) in inner.traffic.iter() {
+                let flushed = inner.flushed_traffic.get(key).copied().unwrap_or((0, 0));
+                let pageviews = agg.pageviews - flushed.0;
+                let visitors = agg.visitors.len();
+                if pageviews == 0 && visitors <= flushed.1 {
+                    continue;
+                }
+                traffic.push(TrafficDelta {
+                    app_id: key.0.clone(),
+                    day: key.1,
+                    dim: key.2.clone(),
+                    key: key.3.clone(),
+                    pageviews,
+                    visitors: visitors as u64,
+                });
+            }
+            (minutes, paths, days, traffic, now_ms)
         };
-        if minute_deltas.is_empty() && path_deltas.is_empty() && day_deltas.is_empty() {
+        if minute_deltas.is_empty()
+            && path_deltas.is_empty()
+            && day_deltas.is_empty()
+            && traffic_deltas.is_empty()
+        {
             let mut inner = self.inner.lock().unwrap();
             Self::evict_old_days(&mut inner, now_ms);
             return Ok(FlushStats::default());
@@ -599,11 +1054,82 @@ impl MetricsAgg {
             .execute(&mut *tx)
             .await?;
         }
+        // The cardinality cap must survive restarts: every dirty (app, day,
+        // dim) loads the keys SQLite already holds, and a key outside a full
+        // set folds into `(other)`. One indexed query per dirty group per
+        // flush; the in-memory cap in `record_pageview` keeps the common
+        // case from ever reaching the fold. The `total` row never folds.
+        let mut traffic_siblings: HashMap<(String, i64, String), HashSet<String>> = HashMap::new();
+        // Grouped rows for SQLite, plus the per-memory-key provenance the
+        // watermarks need (several raw keys can fold into one `(other)`).
+        let mut traffic_folded: HashMap<(String, i64, String, String), (u64, u64)> = HashMap::new();
+        let mut traffic_persisted: Vec<PersistedTraffic> = Vec::new();
+        for delta in traffic_deltas {
+            let mut db_key = delta.key.clone();
+            if delta.dim != "total" && delta.key != OTHER_KEY {
+                let group = (delta.app_id.clone(), delta.day, delta.dim.clone());
+                if !traffic_siblings.contains_key(&group) {
+                    let rows: Vec<String> = sqlx::query_scalar(
+                        "SELECT key FROM traffic_day WHERE app_id = ?1 AND day = ?2 AND dim = ?3",
+                    )
+                    .bind(&delta.app_id)
+                    .bind(delta.day)
+                    .bind(&delta.dim)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    traffic_siblings.insert(group.clone(), rows.into_iter().collect());
+                }
+                let set = traffic_siblings.get_mut(&group).expect("just inserted");
+                if set.contains(&delta.key) || set.len() < MAX_TRAFFIC_KEYS_PER_DIM {
+                    set.insert(delta.key.clone());
+                } else {
+                    db_key = OTHER_KEY.to_string();
+                }
+            }
+            let mem_key = (
+                delta.app_id.clone(),
+                delta.day,
+                delta.dim.clone(),
+                delta.key.clone(),
+            );
+            traffic_persisted.push(PersistedTraffic {
+                mem_key,
+                db_key: db_key.clone(),
+                pageviews: delta.pageviews,
+                visitors: delta.visitors,
+            });
+            let entry = traffic_folded
+                .entry((delta.app_id, delta.day, delta.dim, db_key))
+                .or_insert((0, 0));
+            entry.0 += delta.pageviews;
+            entry.1 = entry.1.max(delta.visitors);
+        }
+        // Pageviews ship additive deltas; visitors upsert absolute distinct
+        // counts with max(), so a restart mid-day (which resets the
+        // in-memory salted sets) never rewinds the row.
+        for ((app_id, day, dim, key), (pageviews, visitors)) in &traffic_folded {
+            sqlx::query(
+                "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (app_id, day, dim, key) DO UPDATE SET \
+                 pageviews = traffic_day.pageviews + excluded.pageviews, \
+                 visitors = max(traffic_day.visitors, excluded.visitors)",
+            )
+            .bind(app_id)
+            .bind(*day)
+            .bind(dim)
+            .bind(key)
+            .bind(*pageviews as i64)
+            .bind(*visitors as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         let stats = FlushStats {
             minutes: minute_deltas.len(),
             paths: folded.len(),
             visitor_days: day_deltas.len(),
+            traffic: traffic_folded.len(),
         };
         {
             let mut inner = self.inner.lock().unwrap();
@@ -682,6 +1208,51 @@ impl MetricsAgg {
             inner
                 .path_card
                 .retain(|(_, hour), _| *hour >= hour_of(now_ms));
+            // Advance traffic watermarks by what actually persisted. Every
+            // memory key's pageview watermark consumes its own delta while
+            // its visitor watermark jumps to the flushed absolute count. A
+            // delta folded into `(other)` additionally moves the `(other)`
+            // row: both its cumulative pageviews and its watermark grow by
+            // the same amount (and its visitor watermark takes the max), so
+            // its own delta is unchanged and folded counts are never
+            // re-persisted. The raw key stays in memory and keeps folding
+            // on later records.
+            for persisted in traffic_persisted {
+                let PersistedTraffic {
+                    mem_key,
+                    db_key,
+                    pageviews,
+                    visitors,
+                } = persisted;
+                let flushed = inner.flushed_traffic.entry(mem_key.clone()).or_default();
+                flushed.0 += pageviews;
+                flushed.1 = visitors as usize;
+                if db_key != mem_key.3 {
+                    debug_assert_eq!(db_key, OTHER_KEY);
+                    let other_key = (
+                        mem_key.0.clone(),
+                        mem_key.1,
+                        mem_key.2.clone(),
+                        OTHER_KEY.to_string(),
+                    );
+                    let agg = inner.traffic.entry(other_key.clone()).or_default();
+                    agg.pageviews += pageviews;
+                    let flushed = inner.flushed_traffic.entry(other_key).or_default();
+                    flushed.0 += pageviews;
+                    flushed.1 = flushed.1.max(visitors as usize);
+                }
+            }
+            for key in inner.traffic.keys().cloned().collect::<Vec<_>>() {
+                let agg = inner.traffic.get(&key);
+                let flushed = inner.flushed_traffic.get(&key).copied().unwrap_or((0, 0));
+                let idle =
+                    agg.is_some_and(|a| a.pageviews == flushed.0 && a.visitors.len() <= flushed.1);
+                if idle && key.1 < day_of(now_ms) {
+                    inner.traffic.remove(&key);
+                    inner.flushed_traffic.remove(&key);
+                }
+            }
+
             // Day watermarks track absolute counts, so they just jump to
             // what this flush upserted.
             for delta in day_deltas {
@@ -710,12 +1281,15 @@ pub struct FlushStats {
     pub paths: usize,
     /// Day rows upserted.
     pub visitor_days: usize,
+    /// Traffic rows touched (after `(other)` folding).
+    pub traffic: usize,
 }
 
 /// Delete per-plan expired rows: older than 24 h for Free apps and 30 d for
 /// Pro (spec §3). The plan lives on the account that owns the app. Returns
-/// `(metric_minute rows, path_hour rows, visitor_day rows)` deleted.
-pub async fn prune(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<(u64, u64, u64)> {
+/// `(metric_minute rows, path_hour rows, visitor_day rows, traffic_day rows)`
+/// deleted.
+pub async fn prune(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<(u64, u64, u64, u64)> {
     let free_cutoff = now_ms - crate::limits::FREE_LOG_RETENTION_MS;
     let pro_cutoff = now_ms - crate::limits::PRO_LOG_RETENTION_MS;
     // Literal statements (sqlx 0.9 rejects dynamic SQL): one per
@@ -763,7 +1337,25 @@ pub async fn prune(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<(u64, u64, 
         .await?
         .rows_affected();
     }
-    Ok((minutes, paths, days))
+    let mut traffic_days = 0;
+    for (cutoff, plan) in [(day_of(free_cutoff), "free"), (day_of(pro_cutoff), "pro")] {
+        traffic_days += sqlx::query(
+            // `traffic_day` keeps the same first-week exception as
+            // `visitor_day`: the rows are the durable per-app sharing
+            // record, and seven small rows per app per dim cost nothing.
+            "DELETE FROM traffic_day WHERE day < ?1 AND app_id IN \
+             (SELECT a.id FROM app a JOIN user c ON c.id = a.owner_id WHERE c.plan = ?2) \
+             AND NOT EXISTS (SELECT 1 FROM app a WHERE a.id = traffic_day.app_id \
+                 AND traffic_day.day >= a.created_at / 86400000 \
+                 AND traffic_day.day < a.created_at / 86400000 + 7)",
+        )
+        .bind(cutoff)
+        .bind(plan)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok((minutes, paths, days, traffic_days))
 }
 
 /// Flush every [`FLUSH_EVERY`], prune at most every [`PRUNE_EVERY`].
@@ -783,9 +1375,15 @@ pub fn spawn_sweep(pool: SqlitePool, agg: MetricsAgg) -> tokio::task::JoinHandle
             let due = last_prune.is_none_or(|at| at.elapsed() >= PRUNE_EVERY);
             if due {
                 match prune(&pool, crate::apps::now_ms()).await {
-                    Ok((minutes, paths, days)) => {
-                        if minutes + paths + days > 0 {
-                            tracing::info!(minutes, paths, days, "pruned expired metrics rows");
+                    Ok((minutes, paths, days, traffic_days)) => {
+                        if minutes + paths + days + traffic_days > 0 {
+                            tracing::info!(
+                                minutes,
+                                paths,
+                                days,
+                                traffic_days,
+                                "pruned expired metrics rows"
+                            );
                         }
                         last_prune = Some(tokio::time::Instant::now());
                     }
@@ -828,12 +1426,120 @@ pub struct PathStat {
     pub s5xx: i64,
 }
 
+/// One top entry of a traffic dimension: the key plus its pageviews and
+/// distinct visitors over the window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficEntry {
+    pub key: String,
+    pub pageviews: i64,
+    pub visitors: i64,
+}
+
+/// The six per-dimension top lists of the traffic view, each sorted by
+/// pageviews descending and capped at [`MAX_TRAFFIC_TOP`] entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficTop {
+    pub page: Vec<TrafficEntry>,
+    pub referrer: Vec<TrafficEntry>,
+    pub utm_source: Vec<TrafficEntry>,
+    pub country: Vec<TrafficEntry>,
+    pub device: Vec<TrafficEntry>,
+    pub browser: Vec<TrafficEntry>,
+}
+
+/// Script-free visitor analytics over `hours` ∈ {24, 168, 720} ending now:
+/// the `total` row's pageviews and visitors plus the six top lists.
+/// `visitors` sums the daily unique counts of every UTC day the window
+/// touches (same caveat as [`Summary`]: a visitor active on N days counts
+/// N times).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficSummary {
+    pub pageviews: i64,
+    pub visitors: i64,
+    pub top: TrafficTop,
+}
+
+/// Most entries one traffic top list carries: the console shows the same
+/// compact lists (the legacy top-paths list stays at 20/10).
+pub const MAX_TRAFFIC_TOP: usize = 10;
+
+/// Traffic dimensions in row order; `total` holds the app's daily totals.
+pub const TRAFFIC_DIMS: &[&str] = &[
+    "total",
+    "page",
+    "referrer",
+    "utm_source",
+    "country",
+    "device",
+    "browser",
+];
+
+/// Read `traffic_day` over the window: totals from `dim = 'total'` plus the
+/// top [`MAX_TRAFFIC_TOP`] keys per dimension, sorted by pageviews desc.
+pub async fn traffic_summary(
+    pool: &SqlitePool,
+    app_id: &str,
+    hours: i64,
+) -> anyhow::Result<TrafficSummary> {
+    anyhow::ensure!(
+        matches!(hours, 24 | 168 | 720),
+        "traffic window must be 24, 168 or 720 hours"
+    );
+    let now_ms = crate::apps::now_ms();
+    let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT dim, key, SUM(pageviews), SUM(visitors) FROM traffic_day \
+         WHERE app_id = ?1 AND day >= ?2 AND day <= ?3 GROUP BY dim, key",
+    )
+    .bind(app_id)
+    .bind(day_of(now_ms - hours * 3_600_000))
+    .bind(day_of(now_ms))
+    .fetch_all(pool)
+    .await?;
+    let mut totals = (0i64, 0i64);
+    let mut by_dim: HashMap<String, Vec<TrafficEntry>> = HashMap::new();
+    for (dim, key, pageviews, visitors) in rows {
+        if dim == "total" {
+            totals.0 += pageviews;
+            totals.1 += visitors;
+        } else if TRAFFIC_DIMS.contains(&dim.as_str()) {
+            by_dim.entry(dim).or_default().push(TrafficEntry {
+                key,
+                pageviews,
+                visitors,
+            });
+        }
+    }
+    let mut take = |dim: &str| {
+        let mut entries = by_dim.remove(dim).unwrap_or_default();
+        entries.sort_by(|a, b| {
+            b.pageviews
+                .cmp(&a.pageviews)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        entries.truncate(MAX_TRAFFIC_TOP);
+        entries
+    };
+    Ok(TrafficSummary {
+        pageviews: totals.0,
+        visitors: totals.1,
+        top: TrafficTop {
+            page: take("page"),
+            referrer: take("referrer"),
+            utm_source: take("utm_source"),
+            country: take("country"),
+            device: take("device"),
+            browser: take("browser"),
+        },
+    })
+}
+
 /// The console metrics view (spec §13.1): totals, latency percentiles and
-/// per-hour buckets over the window, plus top paths. `visitors` sums the
-/// daily unique counts of every UTC day the window touches (a 24 h window
+/// per-hour buckets over the window, plus top paths and the script-free
+/// traffic slice. `visitors` sums the daily unique counts of every UTC day
+/// the window touches (a 24 h window
 /// ending mid-day covers today and yesterday), so a visitor active on N
 /// days counts N times. `p50_ms`/`p95_ms` come from the merged histogram
-/// at bucket resolution.
+/// at bucket resolution. `traffic` covers the same window (see [`traffic_summary`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     pub requests: i64,
@@ -844,6 +1550,7 @@ pub struct Summary {
     pub p95_ms: u64,
     pub buckets: Vec<HourBucket>,
     pub top_paths: Vec<PathStat>,
+    pub traffic: TrafficSummary,
 }
 
 /// Rows read by the console branch (no HTTP here): totals, `p50`/`p95`,
@@ -935,6 +1642,7 @@ pub async fn summary(pool: &SqlitePool, app_id: &str, hours: i64) -> anyhow::Res
         })
         .collect();
 
+    let traffic = traffic_summary(pool, app_id, hours).await?;
     Ok(Summary {
         requests,
         visitors: visitors.0,
@@ -944,6 +1652,7 @@ pub async fn summary(pool: &SqlitePool, app_id: &str, hours: i64) -> anyhow::Res
         p95_ms: percentile_ms(&merged, 0.95),
         buckets,
         top_paths,
+        traffic,
     })
 }
 
@@ -1150,6 +1859,7 @@ mod tests {
                 minutes: 0,
                 paths: 0,
                 visitor_days: 0,
+                traffic: 0,
             }
         );
         let again: (i64,) =
@@ -1345,11 +2055,19 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
+            sqlx::query(
+                "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) VALUES (?1, ?2, 'total', '', 1, 1)",
+            )
+            .bind(id)
+            .bind(day_of(at))
+            .execute(&pool)
+            .await
+            .unwrap();
         }
-        let (minutes, paths, days) = prune(&pool, now_ms).await.unwrap();
+        let (minutes, paths, days, traffic) = prune(&pool, now_ms).await.unwrap();
         assert_eq!(
-            (minutes, paths, days),
-            (2, 2, 2),
+            (minutes, paths, days, traffic),
+            (2, 2, 2, 2),
             "the 8 d free row and the 31 d pro row, in every table"
         );
         let left: Vec<(String, i64)> =
@@ -1374,6 +2092,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["free-app", "pro-app", "pro-app"],
             "visitor_day keeps the same rows per plan"
+        );
+        let traffic_left: Vec<(String, i64)> =
+            sqlx::query_as("SELECT app_id, day FROM traffic_day ORDER BY app_id, day")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            traffic_left
+                .iter()
+                .map(|(a, _)| a.as_str())
+                .collect::<Vec<_>>(),
+            ["free-app", "pro-app", "pro-app"],
+            "traffic_day keeps the same rows per plan"
         );
     }
 
@@ -1409,7 +2140,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let (_, _, days) = prune(&pool, now_ms).await.unwrap();
+        let (_, _, days, _) = prune(&pool, now_ms).await.unwrap();
         assert_eq!(
             days, 2,
             "the two days after the first week and past the Free 24 h retention go"
@@ -1590,5 +2321,443 @@ mod tests {
         let inner = agg.inner.lock().unwrap();
         assert!(inner.visitor_days.keys().all(|(_, day)| *day >= today - 1));
         assert!(inner.flushed_days.keys().all(|(_, day)| *day >= today - 1));
+    }
+    fn pv<'a>(now_ms: i64, page: &str, ip: Option<&'a str>) -> Pageview<'a> {
+        Pageview {
+            now_ms,
+            page: page.to_string(),
+            referrer: "(direct)".to_string(),
+            utm_source: None,
+            country: "US".to_string(),
+            device: "desktop".to_string(),
+            browser: "Chrome".to_string(),
+            client_ip: ip,
+        }
+    }
+
+    fn headers<'a>(
+        dest: Option<&'a str>,
+        accept: Option<&'a str>,
+        ua: Option<&'a str>,
+    ) -> PageviewHeaders<'a> {
+        PageviewHeaders {
+            sec_fetch_dest: dest,
+            accept,
+            referer: None,
+            user_agent: ua,
+            country: Some("US"),
+        }
+    }
+
+    const DESKTOP_CHROME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+    const IPHONE_SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+
+    #[test]
+    fn pageview_status_gate_counts_only_2xx() {
+        assert!(is_pageview_status(200));
+        assert!(is_pageview_status(204));
+        assert!(is_pageview_status(299));
+        for status in [101, 199, 300, 301, 302, 404, 500] {
+            assert!(
+                !is_pageview_status(status),
+                "status {status} must not count"
+            );
+        }
+    }
+
+    #[test]
+    fn pageview_classification_table() {
+        let host = "shop.outer.now";
+        // An explicit document destination counts, whatever the Accept says.
+        let got = classify_pageview(
+            "GET",
+            "/",
+            host,
+            headers(
+                Some("document"),
+                Some("application/json"),
+                Some(DESKTOP_CHROME),
+            ),
+        )
+        .expect("document navigations count");
+        assert_eq!(got.page, "/");
+        assert_eq!(got.device, "desktop");
+        assert_eq!(got.browser, "Chrome");
+        // Without fetch metadata, an HTML Accept marks a document.
+        assert!(classify_pageview(
+            "GET",
+            "/about?x=1",
+            host,
+            headers(
+                None,
+                Some("text/html,application/xhtml+xml"),
+                Some(DESKTOP_CHROME)
+            ),
+        )
+        .is_some_and(|d| d.page == "/about"));
+        // Assets, API calls and form posts never count.
+        for (method, path, dest, accept, ua) in [
+            (
+                "GET",
+                "/app.js",
+                Some("script"),
+                Some("*/*"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/style.css",
+                Some("style"),
+                Some("text/css,*/*;q=0.1"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/api/items",
+                Some("empty"),
+                Some("text/html"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/img.png",
+                Some("image"),
+                Some("image/*"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "GET",
+                "/data",
+                None,
+                Some("application/json"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "POST",
+                "/",
+                Some("document"),
+                Some("text/html"),
+                DESKTOP_CHROME,
+            ),
+            (
+                "HEAD",
+                "/",
+                Some("document"),
+                Some("text/html"),
+                DESKTOP_CHROME,
+            ),
+        ] {
+            assert!(
+                classify_pageview(method, path, host, headers(dest, accept, Some(ua))).is_none(),
+                "{method} {path} dest={dest:?} must not count"
+            );
+        }
+        // Bots, the health gate and proxy-owned pages never count, even as
+        // documents.
+        fn doc<'a>(ua: Option<&'a str>) -> PageviewHeaders<'a> {
+            headers(Some("document"), Some("text/html"), ua)
+        }
+        for (path, ua) in [
+            ("/.well-known/cello/health", Some(DESKTOP_CHROME)),
+            ("/_outer/report", Some(DESKTOP_CHROME)),
+            ("/_outer/unlock", Some(DESKTOP_CHROME)),
+            ("/", Some("curl/8.5.0")),
+            ("/", Some("Mozilla/5.0 (compatible; GPTBot/1.0)")),
+            (
+                "/",
+                Some("Mozilla/5.0 (iPhone; CPU iPhone OS) AppleWebKit HeadlessChrome/126 Safari/537.36"),
+            ),
+            ("/", Some("python-requests/2.31")),
+            ("/", Some("Wget/1.21")),
+            ("/", Some("")),
+            ("/", None),
+        ] {
+            assert!(
+                classify_pageview("GET", path, host, doc(ua)).is_none(),
+                "path {path} ua {ua:?} must not count"
+            );
+        }
+        // Long pages truncate to 200 bytes; the query never lands in `page`.
+        let long = format!("/{}/?utm_source=x", "p".repeat(300));
+        let got = classify_pageview("GET", &long, host, doc(Some(DESKTOP_CHROME))).unwrap();
+        assert_eq!(got.page.len(), MAX_TRAFFIC_KEY_BYTES);
+        assert_eq!(
+            got.utm_source.as_deref(),
+            Some("x"),
+            "utm lives in its own dim"
+        );
+    }
+
+    #[test]
+    fn referrer_same_host_is_direct() {
+        assert_eq!(referrer_of(None, "shop.outer.now"), "(direct)");
+        assert_eq!(referrer_of(Some(""), "shop.outer.now"), "(direct)");
+        assert_eq!(referrer_of(Some("/local"), "shop.outer.now"), "(direct)");
+        assert_eq!(
+            referrer_of(Some("https://shop.outer.now/pricing"), "shop.outer.now"),
+            "(direct)"
+        );
+        assert_eq!(
+            referrer_of(Some("https://shop.outer.now:443/pricing"), "shop.outer.now"),
+            "(direct)",
+            "ports never split a host"
+        );
+        assert_eq!(
+            referrer_of(Some("https://SHOP.outer.now/x"), "shop.outer.now"),
+            "(direct)",
+            "host comparison is case-insensitive"
+        );
+        assert_eq!(
+            referrer_of(Some("https://search.example/?q=x"), "shop.outer.now"),
+            "search.example"
+        );
+        assert_eq!(
+            referrer_of(Some("http://EXAMPLE.com/a#b"), "shop.outer.now"),
+            "example.com"
+        );
+    }
+
+    #[test]
+    fn utm_source_lowercases_truncates_and_omits() {
+        assert_eq!(
+            utm_source_of("/?utm_source=Newsletter&utm_medium=email"),
+            Some("newsletter".to_string())
+        );
+        assert_eq!(utm_source_of("/?a=1"), None);
+        assert_eq!(utm_source_of("/?utm_source="), None, "empty means omitted");
+        assert_eq!(utm_source_of("/plain"), None);
+        let long = "x".repeat(100);
+        let got = utm_source_of(&format!("/?utm_source={long}")).unwrap();
+        assert_eq!(got.len(), MAX_UTM_BYTES);
+    }
+
+    #[test]
+    fn country_defaults_to_unknown() {
+        assert_eq!(country_of(Some("US")), "US");
+        assert_eq!(country_of(Some("de")), "DE");
+        for raw in [
+            None,
+            Some(""),
+            Some("XX"),
+            Some("T1"),
+            Some("USA"),
+            Some("1A"),
+        ] {
+            assert_eq!(country_of(raw), "(unknown)", "country {raw:?}");
+        }
+    }
+
+    #[test]
+    fn device_and_browser_cover_real_user_agents() {
+        let cases = [
+            (DESKTOP_CHROME, "desktop", "Chrome"),
+            (IPHONE_SAFARI, "mobile", "Safari"),
+            (
+                "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
+                "desktop",
+                "Firefox",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+                "desktop",
+                "Edge",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/25.0 Chrome/121.0.0.0 Mobile Safari/537.36",
+                "mobile",
+                "Samsung",
+            ),
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 OPR/111.0.0.0",
+                "desktop",
+                "Opera",
+            ),
+            (
+                "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+                "tablet",
+                "Safari",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 13; SM-T733) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+                "tablet",
+                "Chrome",
+            ),
+            ("SomeGameClient/2.0", "desktop", "Other"),
+        ];
+        for (ua, device, browser) in cases {
+            assert_eq!(device_of(ua), device, "device for {ua}");
+            assert_eq!(browser_of(ua), browser, "browser for {ua}");
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_key_cap_folds_overflow_into_other() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let agg = MetricsAgg::new();
+        let now_ms = crate::apps::now_ms();
+        for i in 0..MAX_TRAFFIC_KEYS_PER_DIM + 5 {
+            agg.record_pageview("shop", pv(now_ms, &format!("/page-{i}"), Some("10.0.0.1")));
+        }
+        let stats = agg.flush(&pool).await.unwrap();
+        let count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM traffic_day WHERE app_id = 'shop' AND dim = 'page'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count.0, (MAX_TRAFFIC_KEYS_PER_DIM + 1) as i64);
+        let other: (i64,) = sqlx::query_as(
+            "SELECT pageviews FROM traffic_day WHERE app_id = 'shop' AND dim = 'page' AND key = '(other)'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(other.0, 5);
+        // The totals row never folds: one row with every pageview.
+        let total: (i64, i64) = sqlx::query_as(
+            "SELECT pageviews, visitors FROM traffic_day WHERE app_id = 'shop' AND dim = 'total'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(total, (MAX_TRAFFIC_KEYS_PER_DIM as i64 + 5, 1));
+        assert_eq!(stats.traffic, MAX_TRAFFIC_KEYS_PER_DIM + 6);
+    }
+
+    #[tokio::test]
+    async fn traffic_visitors_upsert_is_restart_safe() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let agg = MetricsAgg::new();
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.1")));
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.2")));
+        agg.flush(&pool).await.unwrap();
+        // Restart: a fresh salt hashes the same IPs differently, so the new
+        // process sees a smaller set — max() must keep the row monotonic.
+        let restarted = MetricsAgg::new();
+        restarted.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.2")));
+        restarted.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.3")));
+        restarted.flush(&pool).await.unwrap();
+        for dim in ["total", "page"] {
+            let row: (i64, i64) = sqlx::query_as(
+                "SELECT pageviews, visitors FROM traffic_day WHERE app_id = 'shop' AND dim = ?1",
+            )
+            .bind(dim)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row, (4, 2), "dim {dim}: pageviews add, visitors max");
+        }
+    }
+
+    #[tokio::test]
+    async fn traffic_pageviews_ship_additive_deltas() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let agg = MetricsAgg::new();
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.1")));
+        agg.flush(&pool).await.unwrap();
+        agg.record_pageview("shop", pv(now_ms, "/", Some("10.0.0.1")));
+        agg.record_pageview("shop", pv(now_ms, "/about", Some("10.0.0.9")));
+        agg.flush(&pool).await.unwrap();
+        // An idle flush touches nothing.
+        let idle = agg.flush(&pool).await.unwrap();
+        assert_eq!(idle.traffic, 0);
+        let total: (i64, i64) = sqlx::query_as(
+            "SELECT pageviews, visitors FROM traffic_day WHERE app_id = 'shop' AND dim = 'total'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(total, (3, 2));
+    }
+
+    #[tokio::test]
+    async fn traffic_summary_serves_totals_and_top_lists() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let today = day_of(now_ms);
+        let old = today - 40;
+        async fn seed(
+            pool: &SqlitePool,
+            day: i64,
+            dim: &str,
+            key: &str,
+            pageviews: i64,
+            visitors: i64,
+        ) {
+            sqlx::query(
+                "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
+                 VALUES ('shop', ?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(day)
+            .bind(dim)
+            .bind(key)
+            .bind(pageviews)
+            .bind(visitors)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        seed(&pool, today, "total", "", 10, 4).await;
+        seed(&pool, today - 1, "total", "", 6, 3).await;
+        seed(&pool, old, "total", "", 100, 50).await;
+        seed(&pool, today, "page", "/", 8, 3).await;
+        seed(&pool, today - 1, "page", "/", 2, 1).await;
+        seed(&pool, today, "page", "/about", 5, 2).await;
+        seed(&pool, today, "country", "US", 9, 3).await;
+        seed(&pool, today, "country", "DE", 1, 1).await;
+        let got = traffic_summary(&pool, "shop", 24).await.unwrap();
+        assert_eq!((got.pageviews, got.visitors), (16, 7));
+        assert_eq!(
+            got.top
+                .page
+                .iter()
+                .map(|e| (e.key.as_str(), e.pageviews, e.visitors))
+                .collect::<Vec<_>>(),
+            [("/", 10, 4), ("/about", 5, 2)],
+            "sums across the days the window touches, best first"
+        );
+        assert_eq!(got.top.country[0].key, "US");
+        assert!(got.top.utm_source.is_empty());
+        assert!(
+            traffic_summary(&pool, "shop", 7).await.is_err(),
+            "only 24/168/720 are served"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_pageview_end_to_end_feeds_traffic_summary() {
+        let (pool, _dir) = pool().await;
+        app(&pool, "shop", "free").await;
+        let now_ms = crate::apps::now_ms();
+        let agg = MetricsAgg::new();
+        let dims = classify_pageview(
+            "GET",
+            "/pricing?utm_source=newsletter",
+            "shop.outer.now",
+            PageviewHeaders {
+                sec_fetch_dest: Some("document"),
+                accept: Some("text/html"),
+                referer: Some("https://search.example/"),
+                user_agent: Some(DESKTOP_CHROME),
+                country: Some("de"),
+            },
+        )
+        .unwrap();
+        agg.record_pageview("shop", dims.with(now_ms, Some("10.0.0.7")));
+        agg.flush(&pool).await.unwrap();
+        let got = traffic_summary(&pool, "shop", 24).await.unwrap();
+        assert_eq!((got.pageviews, got.visitors), (1, 1));
+        assert_eq!(got.top.page[0].key, "/pricing");
+        assert_eq!(got.top.referrer[0].key, "search.example");
+        assert_eq!(got.top.utm_source[0].key, "newsletter");
+        assert_eq!(got.top.country[0].key, "DE");
+        assert_eq!(got.top.device[0].key, "desktop");
+        assert_eq!(got.top.browser[0].key, "Chrome");
     }
 }

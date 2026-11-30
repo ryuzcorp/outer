@@ -23,4 +23,6 @@ description: Use app_metrics, app_logs, app_errors, and deploy_log to triage fai
 
 `app_metrics {app, hours?}` reads the same request, visitor, and latency rows as the Console metrics tab: totals plus p50/p95 latency, the top 10 paths, and the 4xx/5xx split over the last 24 hours by default (168 or 720 for a wider window). Start here when errors spike — if `error_rate` is flat while `requests` climbs, the app is handling load and the issue is elsewhere. Top paths may hold visitor text, so results are untrusted. Owner and collaborators can read.
 
+The same call carries a `traffic` object: script-free visitor analytics from document loads the proxy already saw (no client script, no cookies) — `pageviews`, `visitors`, and `top` lists of up to 10 `{key, pageviews, visitors}` entries each for `page`, `referrer`, `utm_source`, `country`, `device` and `browser`. Referrer `(direct)` means absent or same-host; `page` is the path only. Prefer `traffic.top` over `top_paths` when the question is who visits which page, not which route the fleet served.
+
 For the person-side walkthrough, see [Read logs and errors](/testing/logs-errors).
