@@ -27,7 +27,7 @@ when it names none) so it runs under the app's own CSP. Filter by source
 turns the beacon capture off (every plan); Traffic analytics are script-free
 and separate, with no opt-out.
 
-Ask your agent for `app_logs`, `deploy_log`, or `app_errors` when you prefer chat. Triage (resolve, ignore, reopen) happens through your agent. Outer also emails you about failed deploys and error spikes: [Get email alerts](/account/email-alerts). How agents read them: [Read logs and errors after deploys](/agents/testing/logs).
+Ask your agent for `app_logs`, `deploy_status` (`log: true`), or `app_errors` when you prefer chat. Triage (open, resolved, ignored) happens through your agent's `triage_error`. Outer also emails you about failed deploys and error spikes: [Get email alerts](/account/email-alerts). How agents read them: [Read logs and errors after deploys](/agents/testing/logs).
 
 :::note
 A failed deploy names the file and line in its log tail. Paste it back to your agent and ask for the fix.

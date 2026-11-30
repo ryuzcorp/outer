@@ -336,11 +336,7 @@ async fn triage(
             // Only an actual mutation audits: an unknown fingerprint moves
             // nothing, and the 404 already says so.
             if updated > 0 {
-                let tool = match status {
-                    "resolved" => "resolve_error",
-                    "ignored" => "ignore_error",
-                    _ => "reopen_error",
-                };
+                let tool = "triage_error";
                 let summary = if fingerprints.len() == 1 {
                     format!(
                         "{tool} {}",

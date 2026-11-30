@@ -1,4 +1,4 @@
-//! Public tools (`about`, `docs`) and the account tools (`whoami`, API keys,
+//! Public tools (`docs`) and the account tools (`whoami`, API keys,
 //! OAuth connections).
 
 use schemars::JsonSchema;
@@ -12,33 +12,34 @@ use super::{
 use crate::auth;
 use crate::mcp::docs;
 use crate::mcp::error::ToolError;
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DocsInput {
-    /// Which agent guide to read: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, custom-domains, export, previews or look.
-    pub topic: String,
+    /// Which agent guide to read: omit for the Outer overview plus the
+    /// topic list, or pick quickstart, templates, ilha, void, website,
+    /// cello, d1, storage, backups, kv, auth, cron, queues, websockets,
+    /// sse, email, sandboxes, limits, moderation, custom-domains, export,
+    /// previews or look. The ilha guide covers writing code.
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct RevokeApiKeyInput {
-    /// The key prefix shown by `list_api_keys` (the first characters).
-    pub prefix: String,
+pub struct RevokeAccessInput {
+    /// The key prefix shown by `whoami` (the key's first characters).
+    /// Exactly one of `key_prefix`, `connection_id`.
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+    /// The grant id shown by `whoami`. Exactly one of `key_prefix`,
+    /// `connection_id`.
+    #[serde(default)]
+    pub connection_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct RevokeConnectionInput {
-    /// The grant id shown by `list_connections`.
-    pub id: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct DeleteAccountInput {
-    /// Type your account email again to confirm: must equal it exactly.
-    pub confirm: String,
-}
-
-pub async fn about(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+/// The about overview, shared by `docs` without a topic.
+fn about_structured(ctx: &Ctx<'_>) -> Value {
     let keys_url = format!("{}/keys", ctx.state.platform_url());
-    let structured = json!({
+    json!({
         "what": "Outer is an agent's app cloud, built on Ilha. An agent talks to Outer, Outer builds the app and serves it at https://<slug>.outer.now.",
         "connect": format!(
             "MCP clients that support OAuth sign in automatically. Clients without OAuth: sign in at {keys_url} and send `Authorization: Bearer <key>`."
@@ -49,25 +50,28 @@ pub async fn about(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
             "New apps are empty shells until built.",
         ],
         "plans": "Free: 2 apps, 40 code changes and 30 build minutes/day. Pro: 20 apps, 1,000 changes and 300 build minutes/day. See docs {topic: \"limits\"}.",
-    });
-    Ok(ok(
-        format!(
-            "Outer hosts Ilha apps at https://<slug>.outer.now. OAuth sign-in is automatic (or get a key at {keys_url}); create_app seeds an app, commit changes it."
-        ),
-        structured,
-    ))
+    })
 }
-
-pub async fn docs(input: DocsInput, _ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let topic = input.topic.trim().to_ascii_lowercase();
+pub async fn docs(input: DocsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+    let topic = input.topic.clone().map(|t| t.trim().to_ascii_lowercase());
+    let Some(topic) = topic else {
+        let mut structured = about_structured(ctx);
+        structured["topics"] = json!(docs::topic_list());
+        return Ok(ok(
+            format!(
+                "Outer hosts Ilha apps at https://<slug>.outer.now. OAuth sign-in is automatic (or get a key at {}/keys); create_app seeds an app, commit changes it. Pick a docs topic for more.",
+                ctx.state.platform_url(),
+            ),
+            structured,
+        ));
+    };
     match docs::get(&topic) {
         Some(markdown) => Ok(ok(
             format!("Outer guide: {topic}"),
             json!({"topic": topic, "markdown": markdown}),
         )),
         None => Err(ToolError::invalid_argument(format!(
-            "unknown docs topic {:?}; pick one of: {}",
-            input.topic,
+            "unknown docs topic {topic:?}; omit topic for the overview, or pick one of: {}",
             docs::topic_list().join(", ")
         ))),
     }
@@ -90,6 +94,50 @@ struct Limits {
     collaborators_per_app: u64,
     d1_bytes_max: u64,
     r2_bytes_max: u64,
+}
+
+async fn api_keys_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, ToolError> {
+    let keys = auth::list_api_keys(&ctx.state.pool, account_id)
+        .await
+        .map_err(internal)?;
+    Ok(keys
+        .iter()
+        .map(|k| {
+            let client = match (&k.client_name, &k.client_version) {
+                (Some(name), Some(version)) => Some(format!("{name}/{version}")),
+                (Some(name), None) => Some(name.clone()),
+                _ => None,
+            };
+            json!({
+                "id": k.id,
+                "name": k.name,
+                "prefix": k.prefix,
+                "created_at": k.created_at,
+                "last_used_at": k.last_used_at,
+                "client": client,
+            })
+        })
+        .collect())
+}
+
+async fn connections_data(ctx: &Ctx<'_>, account_id: &str) -> Result<Vec<Value>, ToolError> {
+    let grants = auth::list_connections(&ctx.state.pool, account_id)
+        .await
+        .map_err(internal)?;
+    Ok(grants
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.grant_id,
+                "client_id": g.client_id,
+                "client_name": g.client_name,
+                "host": g.client_host,
+                "scope": g.scope,
+                "created_at": g.created_at,
+                "last_used_at": g.last_used_at,
+            })
+        })
+        .collect())
 }
 
 pub async fn whoami(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
@@ -131,6 +179,8 @@ pub async fn whoami(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
         ctx.state.inactivity,
     )
     .await;
+    let keys = api_keys_data(ctx, &caller.account_id).await?;
+    let connections = connections_data(ctx, &caller.account_id).await?;
     Ok(ok(
         format!("{} on the {} plan.", caller.email, plan),
         json!({
@@ -141,123 +191,50 @@ pub async fn whoami(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
             "resets_at": resets_at_utc(),
             "stopped_apps": [],
             "deletes_at": deletes_at,
+            "api_keys": keys,
+            "connections": connections,
         }),
     ))
 }
 
-pub async fn list_api_keys(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let caller = authed(ctx)?;
-    let keys = auth::list_api_keys(&ctx.state.pool, &caller.account_id)
-        .await
-        .map_err(internal)?;
-    let keys: Vec<Value> = keys
-        .iter()
-        .map(|k| {
-            let client = match (&k.client_name, &k.client_version) {
-                (Some(name), Some(version)) => Some(format!("{name}/{version}")),
-                (Some(name), None) => Some(name.clone()),
-                _ => None,
-            };
-            json!({
-                "id": k.id,
-                "name": k.name,
-                "prefix": k.prefix,
-                "created_at": k.created_at,
-                "last_used_at": k.last_used_at,
-                "client": client,
-            })
-        })
-        .collect();
-    Ok(ok(
-        format!("{} API key(s).", keys.len()),
-        json!({"keys": keys}),
-    ))
-}
-
-pub async fn revoke_api_key(input: RevokeApiKeyInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let caller = authed(ctx)?;
-    let revoked = auth::revoke_api_key(&ctx.state.pool, &caller.account_id, &input.prefix)
-        .await
-        .map_err(ToolError::from_auth)?;
-    if !revoked {
-        return Err(ToolError::not_found(format!(
-            "no API key with prefix {:?}",
-            input.prefix
-        )));
+/// Revoke one credential: an API key by prefix, or an OAuth grant by id.
+/// Exactly one of the two.
+pub async fn revoke_access(input: RevokeAccessInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+    match (input.key_prefix, input.connection_id) {
+        (Some(prefix), None) => {
+            let caller = authed(ctx)?;
+            let revoked =
+                auth::revoke_api_key(&ctx.state.pool, &caller.account_id, &prefix)
+                    .await
+                    .map_err(ToolError::from_auth)?;
+            if !revoked {
+                return Err(ToolError::not_found(format!(
+                    "no API key with prefix {prefix:?}"
+                )));
+            }
+            Ok(ok(
+                "API key revoked.".to_string(),
+                json!({"revoked": true}),
+            ))
+        }
+        (None, Some(id)) => {
+            let caller = authed(ctx)?;
+            let revoked = auth::revoke_connection(&ctx.state.pool, &caller.account_id, &id)
+                .await
+                .map_err(ToolError::from_auth)?;
+            if !revoked {
+                return Err(ToolError::not_found(format!("no connection {id:?}")));
+            }
+            Ok(ok(
+                "OAuth connection revoked.".to_string(),
+                json!({"revoked": true}),
+            ))
+        }
+        (Some(_), Some(_)) => Err(ToolError::invalid_argument(
+            "pass exactly one of key_prefix, connection_id: a key and a connection cannot be revoked in one call",
+        )),
+        (None, None) => Err(ToolError::invalid_argument(
+            "pass exactly one of key_prefix (from whoami api_keys) or connection_id (from whoami connections)",
+        )),
     }
-    Ok(ok("API key revoked.".to_string(), json!({"revoked": true})))
-}
-
-pub async fn list_connections(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let caller = authed(ctx)?;
-    let grants = auth::list_connections(&ctx.state.pool, &caller.account_id)
-        .await
-        .map_err(internal)?;
-    let grants: Vec<Value> = grants
-        .iter()
-        .map(|g| {
-            json!({
-                "id": g.grant_id,
-                "client_id": g.client_id,
-                "client_name": g.client_name,
-                "host": g.client_host,
-                "scope": g.scope,
-                "created_at": g.created_at,
-                "last_used_at": g.last_used_at,
-            })
-        })
-        .collect();
-    Ok(ok(
-        format!("{} OAuth connection(s).", grants.len()),
-        json!({"connections": grants}),
-    ))
-}
-
-pub async fn revoke_connection(
-    input: RevokeConnectionInput,
-    ctx: &Ctx<'_>,
-) -> Result<Value, ToolError> {
-    let caller = authed(ctx)?;
-    let revoked = auth::revoke_connection(&ctx.state.pool, &caller.account_id, &input.id)
-        .await
-        .map_err(ToolError::from_auth)?;
-    if !revoked {
-        return Err(ToolError::not_found(format!(
-            "no connection {:?}",
-            input.id
-        )));
-    }
-    Ok(ok(
-        "OAuth connection revoked.".to_string(),
-        json!({"revoked": true}),
-    ))
-}
-
-/// Delete the caller's account (spec §8.2): the same
-/// [`crate::accounts::delete_account`] domain path the console uses.
-/// `confirm` must equal the account email exactly. Deletes owned apps
-/// through the `delete_app` path, leaves apps the caller only
-/// collaborates on, and signs every session out.
-pub async fn delete_account(input: DeleteAccountInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let caller = authed(ctx)?;
-    let deps = crate::accounts::DeleteAccountDeps {
-        pool: &ctx.state.pool,
-        store: &ctx.state.store,
-        git: &ctx.state.git,
-        sync: &ctx.state.sync,
-        fleets: &ctx.state.fleets,
-        deploys: &ctx.state.deploys,
-        rollback_locks: &ctx.state.rollback_locks,
-        delete_cfg: &ctx.state.delete_cfg,
-    };
-    let out = crate::accounts::delete_account(&deps, &caller.account_id, &input.confirm)
-        .await
-        .map_err(|err| ToolError::new(err.code, err.message).with_user(err.user_message))?;
-    // Owned apps (and their uids) are gone: reinstall at once (best-effort;
-    // the sweep tick is the backstop).
-    ctx.state.egress.refresh(&ctx.state.pool).await;
-    Ok(ok(
-        format!("Account {} deleted.", out.email),
-        json!({"deleted": true, "email": out.email, "deleted_apps": out.deleted_apps}),
-    ))
 }

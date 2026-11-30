@@ -18,22 +18,20 @@
 //!   (write bytes are UTF-8/base64-decoded body lengths, edit bytes the
 //!   replacement lengths; paths only, never contents)
 //! - `rollback`: `rollback to <sha>`
-//! - `set_visibility`: `set_visibility <value>`
-//! - `set_always_on`: `set_always_on <on|off>`
-//! - `share_app`: `share_app`
-//! - `get_app`: `get_app`
-//! - `list_files`: `list_files [prefix=<p>] [sha=<short>]`
-//! - `read_files`: `read_files <n> file(s) [paths...]`
+//! - `configure_app`: `configure_app <set fields...>`
+//! - `open_app`: `open_app [include=<sections>] [share]`
+//! - `read_files`: `read_files <n> file(s) [paths...]` or
+//!   `read_files list <prefix>`
 //! - `search_code`: `search_code "<query, 200 chars>" [regex]`
-//! - `history`: `history [path=<p>] [skip=<n>]`
-//! - `show_commit`: `show_commit <sha>`
-//! - `deploy_status` / `deploy_log`: `<tool> [deploy <id-short>]`
+//! - `history`: `history [path=<p>] [skip=<n>]` or `history <sha-short>`
+//! - `deploy_status`: `deploy_status [deploy <id-short>] [log]`
 //! - `app_logs`: `app_logs [limit=<n>] [since=<seq>]`
 //! - `app_errors`: `app_errors [status=<s>]`
 //! - `look_at_app`: `look_at_app [path=<p>] [width=<w>] [full]`
-//! - `resolve_error` / `ignore_error` / `reopen_error`: `<tool> <fp-short>`
-//! - `list_secrets`: `list_secrets`
-//! - `set_secret` / `unset_secret`: `<tool> <name>` (never the value)
+//! - `triage_error`: `triage_error <status> <fp-short>`
+//! - `set_secret`: `set_secret <name>` (never the value)
+//! - `set_collaborators`: `set_collaborators +<n> -<n>`
+//! - `set_domain`: `set_domain <hostname|null>`
 
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -47,32 +45,18 @@ const LOGGED_TOOLS: &[&str] = &[
     "create_app",
     "commit",
     "rollback",
-    "rename_app",
-    "set_visibility",
-    "set_always_on",
-    "share_app",
-    "get_app",
-    "list_files",
+    "configure_app",
+    "open_app",
     "read_files",
     "search_code",
     "history",
-    "show_commit",
     "deploy_status",
-    "deploy_log",
     "app_logs",
     "app_errors",
-    "resolve_error",
-    "ignore_error",
-    "reopen_error",
-    "list_secrets",
+    "triage_error",
     "set_secret",
-    "unset_secret",
-    "add_collaborator",
-    "remove_collaborator",
-    "list_collaborators",
-    "add_domain",
-    "remove_domain",
-    "list_domains",
+    "set_collaborators",
+    "set_domain",
     "look_at_app",
     "backup_database",
     "restore_backup",
@@ -188,43 +172,63 @@ fn summary_for(tool: &str, args: &Value) -> Option<String> {
             )
         }
         "rollback" => format!("rollback to {}", arg_str(args, "sha").unwrap_or("?")),
-        "set_visibility" => format!(
-            "set_visibility {}",
-            arg_str(args, "visibility").unwrap_or("?")
-        ),
-        "set_always_on" => format!(
-            "set_always_on {}",
-            args.get("on")
-                .and_then(serde_json::Value::as_bool)
-                .map(|b| if b { "on" } else { "off" })
-                .unwrap_or("?")
-        ),
-        "rename_app" => format!(
-            "rename_app {} to {}",
-            arg_str(args, "app").unwrap_or("?"),
-            arg_str(args, "slug").unwrap_or("?")
-        ),
-        "share_app" | "get_app" => tool.to_string(),
-        "list_secrets" | "list_collaborators" | "list_domains" | "remove_domain" => {
-            tool.to_string()
+        "configure_app" => {
+            // The set fields with their scalar values (visibility, flags,
+            // rename target, review): failures log what was refused, like
+            // the old per-field summaries. The gate itself never logs: an
+            // `access` field is only marked as set, never its secret.
+            let mut fields = Vec::new();
+            for field in [
+                "visibility",
+                "always_on",
+                "adults_only",
+                "slug",
+                "request_review",
+            ] {
+                if let Some(value) = args.get(field) {
+                    let shown = value.as_str().unwrap_or(if value.as_bool() == Some(true) {
+                        "true"
+                    } else {
+                        "?"
+                    });
+                    fields.push(format!("{field}={shown}"));
+                }
+            }
+            if args.get("access").is_some() {
+                fields.push("access=(set)".to_string());
+            }
+            format!("configure_app {}", fields.join(" "))
         }
-        "backup_database" | "restore_backup" => {
-            let mut s = format!("{} {}", tool, arg_str(args, "app").unwrap_or("?"));
-            // Two restores of one app must be distinguishable in the log.
-            if tool == "restore_backup" {
-                s.push_str(&format!(
-                    " backup {}",
-                    arg_str(args, "backup_id").unwrap_or("?")
-                ));
+        "open_app" => {
+            let mut s = "open_app".to_string();
+            if let Some(include) = args.get("include").and_then(Value::as_array) {
+                let names: Vec<&str> = include.iter().filter_map(Value::as_str).collect();
+                if !names.is_empty() {
+                    s.push_str(&format!(" include={}", names.join(",")));
+                }
+            }
+            if args.get("share").and_then(Value::as_bool) == Some(true) {
+                s.push_str(" share");
             }
             s
         }
-        "add_domain" => format!("add_domain {}", arg_str(args, "hostname").unwrap_or("?")),
-        "add_collaborator" | "remove_collaborator" => {
-            format!("{} {}", tool, arg_str(args, "email").unwrap_or("?"))
+        "set_collaborators" => {
+            let adds = args
+                .get("add")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let removes = args
+                .get("remove")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!("set_collaborators +{adds} -{removes}")
         }
-        "set_secret" | "unset_secret" => {
-            format!("{} {}", tool, arg_str(args, "key").unwrap_or("?"),)
+        "set_domain" => match args.get("hostname").and_then(Value::as_str) {
+            Some(hostname) => format!("set_domain {hostname}"),
+            None => "set_domain null".to_string(),
+        },
+        "set_secret" => {
+            format!("set_secret {}", arg_str(args, "key").unwrap_or("?"),)
         }
         "search_code" => {
             let mut s = format!(
@@ -236,17 +240,14 @@ fn summary_for(tool: &str, args: &Value) -> Option<String> {
             }
             s
         }
-        "list_files" => {
-            let mut s = "list_files".to_string();
-            if let Some(prefix) = arg_str(args, "path_prefix") {
-                s.push_str(&format!(" prefix={prefix}"));
-            }
-            if let Some(sha) = arg_str(args, "sha") {
-                s.push_str(&format!(" sha={}", prefix_chars(sha, 12)));
-            }
-            s
-        }
         "read_files" => {
+            if let Some(prefix) = arg_str(args, "list") {
+                let mut s = format!("read_files list {prefix}");
+                if let Some(sha) = arg_str(args, "sha") {
+                    s.push_str(&format!(" sha={}", prefix_chars(sha, 12)));
+                }
+                return Some(s);
+            }
             // Lenient shapes (`paths`, `path`, `file`, string entries)
             // count like the canonical `files` array.
             let files = args.get("files").and_then(Value::as_array);
@@ -279,6 +280,9 @@ fn summary_for(tool: &str, args: &Value) -> Option<String> {
             s
         }
         "history" => {
+            if let Some(sha) = arg_str(args, "sha") {
+                return Some(format!("history {}", prefix_chars(sha, 12)));
+            }
             let mut s = "history".to_string();
             if let Some(path) = arg_str(args, "path") {
                 s.push_str(&format!(" path={path}"));
@@ -290,11 +294,16 @@ fn summary_for(tool: &str, args: &Value) -> Option<String> {
             }
             s
         }
-        "show_commit" => format!("show_commit {}", arg_str(args, "sha").unwrap_or("?")),
-        "deploy_status" | "deploy_log" => {
-            let mut s = tool.to_string();
+        "deploy_status" => {
+            let mut s = "deploy_status".to_string();
             if let Some(id) = arg_str(args, "deploy_id") {
                 s.push_str(&format!(" deploy {}", prefix_chars(id, 8)));
+            }
+            if args.get("preview").and_then(Value::as_bool) == Some(true) {
+                s.push_str(" preview");
+            }
+            if args.get("log").and_then(Value::as_bool) == Some(true) {
+                s.push_str(" log");
             }
             s
         }
@@ -328,10 +337,10 @@ fn summary_for(tool: &str, args: &Value) -> Option<String> {
             }
             s
         }
-        "resolve_error" | "ignore_error" | "reopen_error" => {
+        "triage_error" => {
             format!(
-                "{} {}",
-                tool,
+                "triage_error {} {}",
+                arg_str(args, "status").unwrap_or("?"),
                 prefix_chars(arg_str(args, "fingerprint").unwrap_or("?"), 12)
             )
         }
@@ -691,7 +700,7 @@ mod tests {
         let args = serde_json::json!({"app": "grocery"});
         assert!(summary_for("list_apps", &args).is_none());
         assert!(summary_for("delete_app", &args).is_none());
-        assert!(summary_for("about", &args).is_none());
+        assert!(summary_for("docs", &args).is_none());
         assert!(summary_for("nope", &args).is_none());
     }
 

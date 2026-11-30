@@ -34,7 +34,7 @@ impl std::fmt::Debug for SetAccessInput {
 /// Set the app's visitor gate (owner only). `pin`/`password` need Pro;
 /// `open` never does. Every change bumps the access version, so a new
 /// secret signs every issued cookie out.
-pub async fn set_access(input: SetAccessInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub(crate) async fn apply_access(input: SetAccessInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     let mode = match input.mode.as_str() {
         "open" => AccessMode::Open,

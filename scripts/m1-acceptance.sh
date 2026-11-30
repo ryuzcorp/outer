@@ -69,7 +69,7 @@ PASS_N=0; FAIL_N=0; COMMITS_N=0
 
 cleanup() {
     if [ "$VIS_CHANGED" = "1" ] && [ -n "$ORIG_VIS" ]; then
-        mcp_set_visibility "$APP" "$ORIG_VIS" >/dev/null 2>&1 || true
+        mcp_configure_visibility "$APP" "$ORIG_VIS" >/dev/null 2>&1 || true
         VIS_CHANGED=0
     fi
     rm -f "$OUT" "$HDR" "$ARGS" "$RESP" "$RESULTS" "$BOD1" "$BOD2"
@@ -111,12 +111,12 @@ print("1" if (sc is not None and not v.get("result", {}).get("isError")) else "0
 EOF
 }
 
-mcp_set_visibility() {
+mcp_configure_visibility() {
     M1_APP=$1 M1_VIS=$2 python3 >"$ARGS" <<'EOF'
 import json, os
 print(json.dumps({"app": os.environ["M1_APP"], "visibility": os.environ["M1_VIS"]}))
 EOF
-    mcp_call "set_visibility" >/dev/null
+    mcp_call "configure_app" >/dev/null
 }
 
 commit_edits() { # app message path old new
@@ -213,8 +213,8 @@ M1_APP=$APP python3 >"$ARGS" <<'EOF'
 import json, os
 print(json.dumps({"app": os.environ["M1_APP"]}))
 EOF
-code=$(mcp_call "get_app")
-if [ "$code" != "200" ] || [ "$(jok "$RESP")" != "1" ]; then fail "setup" "get_app HTTP $code"; exit 1; fi
+code=$(mcp_call "open_app")
+if [ "$code" != "200" ] || [ "$(jok "$RESP")" != "1" ]; then fail "setup" "open_app HTTP $code"; exit 1; fi
 APP_URL=$(jget "$RESP" 'v["result"]["structuredContent"]["url"]')
 ORIG_VIS=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
 BASE_SHA=$(jget "$RESP" 'v["result"]["structuredContent"].get("last_deploy", {}).get("sha", "")')
@@ -229,22 +229,22 @@ info "setup" "baseline body sha256=$BASE_HASH"
 
 pick_page() { # echoes the page path to probe
     if [ -n "$PAGE_OVERRIDE" ]; then echo "$PAGE_OVERRIDE"; return 0; fi
-    M1_APP=$APP python3 >"$ARGS" <<'EOF'
+M1_APP=$APP python3 >"$ARGS" <<'EOF'
 import json, os
-print(json.dumps({"app": os.environ["M1_APP"]}))
+print(json.dumps({"app": os.environ["M1_APP"], "list": ""}))
 EOF
-    code=$(mcp_call "list_files")
+    code=$(mcp_call "read_files")
     if [ "$code" != "200" ] || [ "$(jok "$RESP")" != "1" ]; then echo ""; return 1; fi
     jget "$RESP" '(([(f["path"]) for f in v["result"]["structuredContent"]["files"] if f["path"] == "pages/index.tsx"] + [f["path"] for f in v["result"]["structuredContent"]["files"] if f["path"].endswith(".tsx")] + [f["path"] for f in v["result"]["structuredContent"]["files"] if f["path"].endswith((".ts", ".jsx", ".js", ".mjs"))]) or ["None"])[0]'
 }
 read_page() { # $1 path -> prints file text to stdout
     M1_APP=$APP M1_P=$1 python3 >"$ARGS" <<'EOF'
 import json, os
-print(json.dumps({"app": os.environ["M1_APP"], "path": os.environ["M1_P"]}))
+print(json.dumps({"app": os.environ["M1_APP"], "files": [{"path": os.environ["M1_P"]}]}))
 EOF
-    code=$(mcp_call "read_file")
+    code=$(mcp_call "read_files")
     if [ "$code" != "200" ] || [ "$(jok "$RESP")" != "1" ]; then return 1; fi
-    jget "$RESP" 'v["result"]["structuredContent"]["text"]'
+    jget "$RESP" 'v["result"]["structuredContent"]["files"][0]["text"]'
 }
 
 # ================= check 1: failing build =================
@@ -442,10 +442,10 @@ fi
 
 # ================= check 4: visibility (no commits) =================
 if want visibility; then
-    mcp_set_visibility "$APP" "unlisted" >/dev/null
+    mcp_configure_visibility "$APP" "unlisted" >/dev/null
     VIS_CHANGED=1
-    code=$(mcp_call "get_app"); V=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
-    [ "$V" = "unlisted" ] || fail "visibility:unlisted-set" "get_app visibility=$V, want unlisted"
+    code=$(mcp_call "open_app"); V=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
+    [ "$V" = "unlisted" ] || fail "visibility:unlisted-set" "open_app visibility=$V, want unlisted"
     HDRS=$(curl -sS --max-time 60 -D - -o /dev/null "$APP_URL")
     RT=$(curl -sS --max-time 60 "$APP_URL/robots.txt")
     if printf '%s' "$HDRS" | grep -qi '^x-robots-tag:.*noindex'; then
@@ -458,9 +458,9 @@ if want visibility; then
     else
         fail "visibility:unlisted-robots" "robots.txt: $(printf '%s' "$RT" | head -c 200)"
     fi
-    mcp_set_visibility "$APP" "public" >/dev/null
-    code=$(mcp_call "get_app"); V=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
-    [ "$V" = "public" ] || fail "visibility:public-set" "get_app visibility=$V, want public"
+    mcp_configure_visibility "$APP" "public" >/dev/null
+    code=$(mcp_call "open_app"); V=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
+    [ "$V" = "public" ] || fail "visibility:public-set" "open_app visibility=$V, want public"
     HDRS=$(curl -sS --max-time 60 -D - -o /dev/null "$APP_URL")
     RT=$(curl -sS --max-time 60 "$APP_URL/robots.txt")
     if printf '%s' "$HDRS" | grep -qi '^x-robots-tag:'; then
@@ -479,7 +479,7 @@ if want visibility; then
         if printf '%s' "$CB_RT" | grep -q 'Disallow: /'; then
             fail "visibility:public-robots" "robots.txt still disallows: $(printf '%s' "$RT" | head -c 200)"
         else
-            fail "visibility:public-robots" "edge serves STALE unlisted override ($CB_CS; origin already passes through) — set_visibility purges no host cache"
+            fail "visibility:public-robots" "edge serves STALE unlisted override ($CB_CS; origin already passes through) — configure_app purges no host cache"
         fi
         rm -f /tmp/m1cb.hdr
     else
@@ -488,9 +488,9 @@ if want visibility; then
     if [ "$ORIG_VIS" != "unlisted" ] && [ "$ORIG_VIS" != "public" ]; then
         fail "visibility:restore" "unexpected original visibility: $ORIG_VIS"
     else
-        mcp_set_visibility "$APP" "$ORIG_VIS" >/dev/null
+        mcp_configure_visibility "$APP" "$ORIG_VIS" >/dev/null
         VIS_CHANGED=0
-        code=$(mcp_call "get_app"); V2=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
+        code=$(mcp_call "open_app"); V2=$(jget "$RESP" 'v["result"]["structuredContent"]["visibility"]')
         if [ "$V2" = "$ORIG_VIS" ]; then pass "visibility:restore" "restored $ORIG_VIS"; else fail "visibility:restore" "got $V2, want $ORIG_VIS"; fi
     fi
 fi

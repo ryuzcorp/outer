@@ -3,7 +3,7 @@ title: Store API keys as secrets
 description: Set, list, and unset encrypted per-app secrets outside code.
 ---
 
-Keep keys outside code with three tools: `set_secret {app, key, value}`, `list_secrets {app}`, `unset_secret {app, key}`. Values rest encrypted (AES-256-GCM, one key per app).
+Keep keys outside code with `set_secret {app, key, value}`: `value` is required, a string sets, `null` unsets. Read the key list with `open_app {app, include: ["secrets"]}`. Values rest encrypted (AES-256-GCM, one key per app).
 
 ## Follow the secret rules
 

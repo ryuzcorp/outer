@@ -1,6 +1,6 @@
 ---
 title: Read logs and errors after deploys
-description: Use app_metrics, app_logs, app_errors, and deploy_log to triage failures.
+description: Use app_metrics, app_logs, app_errors, and deploy_status to triage failures.
 ---
 
 ## Pick the right log tool
@@ -9,7 +9,7 @@ description: Use app_metrics, app_logs, app_errors, and deploy_log to triage fai
 | --- | --- | --- |
 | `app_logs` | Fleet stdout/stderr, last 2000 lines. | Debug runtime behavior and server-side capture gaps. |
 | `app_errors` | Fingerprint-grouped runtime errors. | Read after every deploy that touches server code. |
-| `deploy_log` | Build output for one deploy. | Debug a failed build step. |
+| `deploy_status` | Build output for one deploy. | Pass `log: true`; debug a failed build step. |
 | `app_metrics` | Requests, visitors, errors, and p50/p95 latency over 24, 168, or 720 hours. | Check whether an error spike matches traffic before digging into logs. |
 
 `app_errors` issues carry a `source`: `server` for fleet-log grouping,
@@ -26,7 +26,7 @@ Settings card; there is no MCP switch.
 1. Read `app_errors` after every deploy that touches server code.
 2. Triage `console.error` output over MCP when the page reports errors.
 3. Open `app_logs` for the last 2000 lines of fleet stdout/stderr.
-4. Open `deploy_log` for build output when the failure sits in the pipeline.
+4. Open `deploy_status` with `log: true` for build output when the failure sits in the pipeline.
 
 ## Check traffic with app_metrics
 

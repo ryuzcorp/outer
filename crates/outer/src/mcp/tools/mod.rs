@@ -13,6 +13,7 @@ pub(crate) mod apps;
 pub(crate) mod backups;
 pub(crate) mod code;
 pub(crate) mod collaborators;
+pub(crate) mod configure;
 pub(crate) mod data;
 pub(crate) mod diagnostics;
 pub(crate) mod domains;
@@ -27,6 +28,7 @@ pub(crate) mod secrets;
 
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::error::ToolError;
@@ -130,6 +132,18 @@ pub fn frame_untrusted(structured: Value) -> Value {
         }
         data => json!({"untrusted_notice": UNTRUSTED_NOTICE, "data": data}),
     }
+}
+
+/// Absent vs null for merged set/unset tools (`set_secret value`,
+/// `set_domain hostname`): a missing field is the caller's bug, an
+/// explicit null unsets. `#[serde(default)]` covers the absent case (no
+/// deserializer call, so `None`); a present value — null or string —
+/// deserializes as `Option<String>` and wraps to `Some`.
+pub(crate) fn opt_opt_string<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
 }
 
 /// Parse `args` (which must be an object, or missing) into the tool's input.
@@ -1149,28 +1163,13 @@ async fn recent_deploys(
 /// Route one `tools/call` to its handler.
 pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<Value, CallError> {
     match tool {
-        "about" => account::about(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
         "docs" => account::docs(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "whoami" => account::whoami(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "list_api_keys" => account::list_api_keys(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "revoke_api_key" => account::revoke_api_key(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "list_connections" => account::list_connections(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "revoke_connection" => account::revoke_connection(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "delete_account" => account::delete_account(parse_args(args)?, ctx)
+        "revoke_access" => account::revoke_access(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "create_app" => apps::create_app(parse_args(args)?, ctx)
@@ -1179,58 +1178,22 @@ pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<
         "list_apps" => apps::list_apps(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "get_app" => apps::get_app(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "request_review" => apps::request_review(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "set_visibility" => apps::set_visibility(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "set_always_on" => apps::set_always_on(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "set_access" => access::set_access(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "set_adults_only" => age::set_adults_only(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "share_app" => apps::share_app(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
         "delete_app" => apps::delete_app(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "rename_app" => apps::rename_app(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "add_collaborator" => collaborators::add_collaborator(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "remove_collaborator" => collaborators::remove_collaborator(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "list_collaborators" => collaborators::list_collaborators(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "add_domain" => domains::add_domain(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "remove_domain" => domains::remove_domain(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "list_domains" => domains::list_domains(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "open_app" => open_app::open_app_impl(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "list_files" => code::list_files(parse_args(args)?, ctx)
+        "configure_app" => configure::configure_app(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "export_code" => export::export_code(parse_args(args)?, ctx)
+        "set_collaborators" => collaborators::set_collaborators(parse_args(args)?, ctx)
+            .await
+            .map_err(CallError::from),
+        "set_domain" => domains::set_domain(parse_args(args)?, ctx)
+            .await
+            .map_err(CallError::from),
+        "set_secret" => secrets::set_secret(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "read_files" => code::read_files(parse_args(args)?, ctx)
@@ -1239,10 +1202,10 @@ pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<
         "search_code" => code::search_code(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "stage" => drafts::stage(parse_args(args)?, ctx)
+        "commit" => code::commit(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "diff_draft" => drafts::diff_draft(parse_args(args)?, ctx)
+        "stage" => drafts::stage(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "check" => drafts::check(parse_args(args)?, ctx)
@@ -1251,31 +1214,16 @@ pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<
         "ship" => drafts::ship(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "discard_draft" => drafts::discard_draft(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "commit" => code::commit(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
         "history" => code::history(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "show_commit" => code::show_commit(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "rollback" => code::rollback(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "promote_preview" => preview::promote_preview(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "discard_preview" => preview::discard_preview(parse_args(args)?, ctx)
+        "preview" => preview::preview(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "deploy_status" => runtime::deploy_status(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "deploy_log" => runtime::deploy_log(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "app_logs" => runtime::app_logs(parse_args(args)?, ctx)
@@ -1284,13 +1232,7 @@ pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<
         "app_errors" => runtime::app_errors(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "resolve_error" => runtime::resolve_error(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "ignore_error" => runtime::ignore_error(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "reopen_error" => runtime::reopen_error(parse_args(args)?, ctx)
+        "triage_error" => runtime::triage_error(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "app_metrics" => data::app_metrics(parse_args(args)?, ctx)
@@ -1302,16 +1244,7 @@ pub async fn dispatch(tool: &str, args: Option<Value>, ctx: &Ctx<'_>) -> Result<
         "look_at_app" => look::look_at_app(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
-        "list_secrets" => secrets::list_secrets(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "set_secret" => secrets::set_secret(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "unset_secret" => secrets::unset_secret(parse_args(args)?, ctx)
-            .await
-            .map_err(CallError::from),
-        "list_backups" => backups::list_backups(parse_args(args)?, ctx)
+        "export_code" => export::export_code(parse_args(args)?, ctx)
             .await
             .map_err(CallError::from),
         "backup_database" => backups::backup_database(parse_args(args)?, ctx)

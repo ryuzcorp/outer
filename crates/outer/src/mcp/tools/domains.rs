@@ -1,7 +1,7 @@
-//! The custom-domain tools: `add_domain`, `remove_domain`, `list_domains`
-//! (spec §7.7, §8.2; Pro, one per app, owner only in M1).
+//! The custom-domain tool: `set_domain` (spec §7.7, §8.2; Pro, one
+//! per app, owner only in M1).
 //!
-//! Every handler runs [`owner_app`] first (a foreign slug answers
+//! The handler runs [`owner_app`] first (a foreign slug answers
 //! `not_found`, exactly like a missing one), then the shared functions in
 //! [`crate::apps::domains`] — the same functions the console endpoints call.
 
@@ -13,27 +13,41 @@ use super::{ok, owner_app, plan_of, Ctx};
 use crate::apps::domains;
 use crate::mcp::error::ToolError;
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct AddDomainInput {
+#[derive(Debug, Deserialize)]
+pub struct SetDomainInput {
     /// The app slug.
     pub app: String,
-    /// The full domain name, e.g. `groceries.silva.family`.
-    pub hostname: String,
+    /// The full domain name, e.g. `groceries.silva.family`. Required:
+    /// pass a string to add, null to remove. A string while a different
+    /// domain is set is refused: set null first, then add the new one.
+    #[serde(default, deserialize_with = "super::opt_opt_string")]
+    pub hostname: Option<Option<String>>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct RemoveDomainInput {
-    /// The app slug.
-    pub app: String,
-    /// The hostname to remove. Optional: the app holds at most one, so it
-    /// defaults to that; when given it must match or the call is refused.
-    pub hostname: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ListDomainsInput {
-    /// The app slug.
-    pub app: String,
+/// Manual schema: `hostname` stays required (a missing field is the
+/// caller's bug) but nullable. The derive would mark any
+/// `#[serde(default)]` field optional, which would let agents omit the
+/// field and remove domains.
+impl JsonSchema for SetDomainInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SetDomainInput".into()
+    }
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "The app slug.",
+                },
+                "hostname": {
+                    "type": ["string", "null"],
+                    "description": "The full domain name, e.g. `groceries.silva.family`. Required: pass a string to add, null to remove. A string while a different domain is set is refused: set null first, then add the new one.",
+                },
+            },
+            "required": ["app", "hostname"],
+        })
+    }
 }
 
 /// A [`domains::DomainError`] as the MCP [`ToolError`] the tool and the
@@ -79,8 +93,44 @@ fn dns_help(view: &domains::DomainView) -> String {
     out
 }
 
-pub async fn add_domain(input: AddDomainInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let app = owner_app(ctx, &input.app).await?;
+/// The live domain row, shared by `set_domain` and the `open_app` include:
+/// the GET endpoint is the source of truth, so the agent sees `active` as
+/// soon as Cloudflare finishes (or the failure reason). A Cloudflare
+/// outage falls back to the stored status.
+pub(crate) async fn domain_data(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
+    let view =
+        match domains::refresh_domain(&ctx.state.pool, cf(ctx).as_ref(), &ctx.state.domain, app)
+            .await
+        {
+            Ok(view) => Some(view),
+            Err(domains::DomainError::NotFound(_, _)) => None,
+            Err(domains::DomainError::Unavailable(_)) => {
+                match domains::list_domains(&ctx.state.pool, &ctx.state.domain, app).await {
+                    Ok(rows) => rows.into_iter().next(),
+                    Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
+                }
+            }
+            Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
+        };
+    let out: Vec<Value> = view.iter().map(domain_json).collect();
+    let summary = match view.as_ref() {
+        None => format!("{} has no custom domain.", app.slug),
+        Some(v) => format!(
+            "{}: {} ({}). {}",
+            app.slug,
+            v.hostname,
+            v.status,
+            dns_help(v)
+        ),
+    };
+    Ok(ok(summary, json!({"domains": out})))
+}
+
+async fn add_one(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    hostname: &str,
+) -> Result<Value, ToolError> {
     let plan = plan_of(&ctx.state.pool, &app.owner_id).await?;
     let view = match domains::add_domain(
         &ctx.state.pool,
@@ -88,8 +138,8 @@ pub async fn add_domain(input: AddDomainInput, ctx: &Ctx<'_>) -> Result<Value, T
         &ctx.state.domain,
         &ctx.state.apps_domain,
         &plan,
-        &app,
-        &input.hostname,
+        app,
+        hostname,
     )
     .await
     {
@@ -111,14 +161,13 @@ pub async fn add_domain(input: AddDomainInput, ctx: &Ctx<'_>) -> Result<Value, T
     ))
 }
 
-pub async fn remove_domain(input: RemoveDomainInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let app = owner_app(ctx, &input.app).await?;
+async fn remove_one(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
     let hostname = match domains::remove_domain(
         &ctx.state.pool,
         cf(ctx).as_ref(),
         ctx.state.delete_cfg.cache_purge.as_ref(),
-        &app,
-        input.hostname.as_deref(),
+        app,
+        None,
     )
     .await
     {
@@ -132,12 +181,19 @@ pub async fn remove_domain(input: RemoveDomainInput, ctx: &Ctx<'_>) -> Result<Va
     ))
 }
 
-pub async fn list_domains(input: ListDomainsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+pub async fn set_domain(input: SetDomainInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
-    // Live refresh: the GET endpoint is the source of truth, so the agent
-    // sees `active` as soon as Cloudflare finishes (or the failure reason).
-    // A Cloudflare outage falls back to the stored status.
-    let view =
+    let Some(hostname) = input.hostname else {
+        return Err(ToolError::invalid_argument(
+            "pass hostname to add, null to remove",
+        ));
+    };
+    let Some(hostname) = hostname else {
+        return remove_one(ctx, &app).await;
+    };
+    // One domain per app: a string while a different hostname is set is
+    // refused before anything is applied — set null first.
+    let current =
         match domains::refresh_domain(&ctx.state.pool, cf(ctx).as_ref(), &ctx.state.domain, &app)
             .await
         {
@@ -151,16 +207,42 @@ pub async fn list_domains(input: ListDomainsInput, ctx: &Ctx<'_>) -> Result<Valu
             }
             Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
         };
-    let out: Vec<Value> = view.iter().map(domain_json).collect();
-    let summary = match view.as_ref() {
-        None => format!("{} has no custom domain.", app.slug),
-        Some(v) => format!(
-            "{}: {} ({}). {}",
-            app.slug,
-            v.hostname,
-            v.status,
-            dns_help(v)
-        ),
-    };
-    Ok(ok(summary, json!({"domains": out})))
+    if let Some(view) = current {
+        if view.hostname != hostname {
+            return Err(ToolError::invalid_argument(format!(
+                "{} already serves {:?}: set hostname to null first to remove it, then add {:?}",
+                app.slug, view.hostname, hostname
+            )));
+        }
+        return domain_data(ctx, &app).await;
+    }
+    add_one(ctx, &app, &hostname).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SetDomainInput;
+
+    #[test]
+    fn set_input_requires_hostname_nullable() {
+        // `hostname` is required in the schema (missing is the caller's
+        // bug) but nullable: a string adds, an explicit null removes.
+        let schema = serde_json::to_value(schemars::schema_for!(SetDomainInput)).unwrap();
+        let names: Vec<&str> = schema
+            .pointer("/required")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            names.contains(&"hostname"),
+            "hostname must be required: {names:?}"
+        );
+        assert!(names.contains(&"app"), "app must be required: {names:?}");
+        assert_eq!(
+            schema.pointer("/properties/hostname/type"),
+            Some(&serde_json::json!(["string", "null"])),
+            "hostname must be a nullable string: {}",
+            schema.pointer("/properties/hostname").unwrap()
+        );
+    }
 }

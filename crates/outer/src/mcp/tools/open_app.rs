@@ -25,6 +25,14 @@ pub struct OpenAppInput {
     /// Only files changed since this sha (a commit sha on main): the tree
     /// lists just those, each with `status` added/modified/deleted.
     pub changed_since: Option<String>,
+    /// Extra sections: any of `collaborators`, `domain`, `secrets`,
+    /// `backups`. Owner-only sections (collaborators, domain, backups)
+    /// refuse a collaborator's call per section with the same `forbidden`
+    /// error the old tool returned; `secrets` lists names, never values.
+    pub include: Option<Vec<String>>,
+    /// Also return the share card: the app's url, a one-line share text
+    /// and a QR code.
+    pub share: Option<bool>,
 }
 
 /// Most files the tree reports: ls-tree order is already sorted, this only
@@ -652,7 +660,12 @@ async fn read_small(
 }
 
 pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
+    let (app, role) = visible_app(ctx, &input.app).await?;
+    // The old `get_app` view merges in: `app_summary` already returns the
+    // structured object (the old handler wrapped it in `ok`), so it merges
+    // directly — everything the orientation snapshot lacks (url, role,
+    // visibility, access, flags, status, deadlines, last deploy, preview).
+    let summary_view = super::apps::app_summary(ctx, &app, role).await?;
     if let Some(rev) = input.sha.as_deref() {
         check_rev("sha", rev)?;
     }
@@ -869,7 +882,7 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
     )];
     if truncated {
         next.push(
-            "list_files {app, path_prefix} to page the tree: open_app truncated it".to_string(),
+            "read_files {app, list: \"<dir>\"} pages the tree: open_app truncated it".to_string(),
         );
     } else {
         next.push(
@@ -884,24 +897,80 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
     );
 
     let summary = format!("{} at {}.", app.slug, &head[..head.len().min(12)]);
-    Ok(ok(
-        summary,
-        json!({
-            "app": app.slug,
-            "head": head,
-            "tree": tree,
-            "truncated": truncated,
-            "routes": routes,
-            "database": database,
-            "bindings": bindings,
-            "brand": brand,
-            "rules": rules,
-            "deploy": deploy,
-            "errors_open": errors_open,
-            "quota": quota,
-            "next": next,
-        }),
-    ))
+    let mut structured = json!({
+        "app": app.slug,
+        "head": head,
+        "tree": tree,
+        "truncated": truncated,
+        "routes": routes,
+        "database": database,
+        "bindings": bindings,
+        "brand": brand,
+        "rules": rules,
+        "deploy": deploy,
+        "errors_open": errors_open,
+        "quota": quota,
+        "next": next,
+    });
+    if let Some(view) = summary_view.as_object() {
+        for (key, value) in view {
+            if key != "app" {
+                structured[key.as_str()] = value.clone();
+            }
+        }
+    }
+    for section in input.include.unwrap_or_default() {
+        let value = include_section(ctx, &app, role, &section).await?;
+        structured[section.as_str()] = value;
+    }
+    if input.share.unwrap_or(false) {
+        structured["share"] = super::apps::share_data(ctx, &app)
+            .await?
+            .get("structuredContent")
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    Ok(ok(summary, structured))
+}
+
+/// One `include` section: the old list output. `secrets` is member-visible
+/// (names and set times only, never values — as `list_secrets` was through
+/// `visible_app`); `collaborators`, `domain` and `backups` are owner-only,
+/// and a refused section fails the whole call with the same `forbidden`
+/// the old owner-only list tools returned.
+async fn include_section(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    role: crate::collaborators::Role,
+    section: &str,
+) -> Result<Value, ToolError> {
+    if role != crate::collaborators::Role::Owner && section != "secrets" {
+        return Err(ToolError::forbidden(format!(
+            "only the app owner may do this to {:?}",
+            app.slug
+        )));
+    }
+    let out = match section {
+        "collaborators" => super::collaborators::list_data(ctx, app).await,
+        "domain" => super::domains::domain_data(ctx, app).await,
+        "secrets" => super::secrets::list_data(ctx, app).await,
+        "backups" => {
+            super::backups::list_backups(
+                super::backups::ListBackupsInput {
+                    app: app.slug.clone(),
+                    binding: None,
+                },
+                ctx,
+            )
+            .await
+        }
+        other => {
+            return Err(ToolError::invalid_argument(format!(
+                "unknown include section {other:?}: expected collaborators, domain, secrets or backups"
+            )));
+        }
+    }?;
+    Ok(out.get("structuredContent").cloned().unwrap_or(Value::Null))
 }
 
 #[cfg(test)]

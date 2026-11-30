@@ -196,12 +196,12 @@ async fn seed_apps(client: &SeedMcp, owner_email: &str) -> anyhow::Result<Vec<Se
     let mut seeded = Vec::with_capacity(DEMO_APPS.len());
     for demo in &DEMO_APPS {
         let slug = demo_slug(local, demo.suffix)?;
-        match client.get_app(&slug).await {
+        match client.open_app(&slug).await {
             Ok(info) => {
                 let role = info
                     .get("role")
                     .and_then(Value::as_str)
-                    .with_context(|| format!("get_app {slug:?} returned no role"))?;
+                    .with_context(|| format!("open_app {slug:?} returned no role"))?;
                 let latest = info.pointer("/last_deploy/status").and_then(Value::as_str);
                 let demo_files = role == "owner" && client.has_demo_migration(&slug).await?;
                 match decide(&slug, Some(role), latest, demo_files)? {
@@ -211,13 +211,13 @@ async fn seed_apps(client: &SeedMcp, owner_email: &str) -> anyhow::Result<Vec<Se
                         client.wait_deploy(&slug).await?;
                     }
                     SeedStep::Create => {
-                        anyhow::bail!("get_app {slug:?} answered but the seed planned no create")
+                        anyhow::bail!("open_app {slug:?} answered but the seed planned no create")
                     }
                 }
                 let url = info
                     .get("url")
                     .and_then(Value::as_str)
-                    .with_context(|| format!("get_app {slug:?} returned no url"))?
+                    .with_context(|| format!("open_app {slug:?} returned no url"))?
                     .to_string();
                 seeded.push(SeededApp { slug, url });
             }
@@ -309,7 +309,7 @@ enum SeedStep {
     Skip,
 }
 
-/// The idempotency decision. `role` is `get_app`'s role (`None` when the app
+/// The idempotency decision. `role` is `open_app`'s role (`None` when the app
 /// is not visible to the account); `latest` is its last deploy's status;
 /// `demo_files` says the demo migration is at the head.
 fn decide(
@@ -456,16 +456,13 @@ impl SeedMcp {
             .unwrap_or(Value::Null))
     }
 
-    async fn get_app(&self, slug: &str) -> Result<Value, McpError> {
-        self.call("get_app", json!({"app": slug})).await
+    async fn open_app(&self, slug: &str) -> Result<Value, McpError> {
+        self.call("open_app", json!({"app": slug})).await
     }
 
     async fn has_demo_migration(&self, slug: &str) -> Result<bool, McpError> {
         let listed = self
-            .call(
-                "list_files",
-                json!({"app": slug, "path_prefix": "db/migrations"}),
-            )
+            .call("read_files", json!({"app": slug, "list": "db/migrations"}))
             .await?;
         Ok(listed
             .get("files")
@@ -1032,10 +1029,10 @@ mod tests {
 
     #[test]
     fn rpc_request_is_one_tools_call() {
-        let request = rpc_request("get_app", &json!({"app": "notes"}));
+        let request = rpc_request("open_app", &json!({"app": "notes"}));
         assert_eq!(request["jsonrpc"], "2.0");
         assert_eq!(request["method"], "tools/call");
-        assert_eq!(request["params"]["name"], "get_app");
+        assert_eq!(request["params"]["name"], "open_app");
         assert_eq!(request["params"]["arguments"]["app"], "notes");
         assert!(request["id"].is_number());
     }

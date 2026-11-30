@@ -1,4 +1,5 @@
-//! The preview tools: `promote_preview` and `discard_preview` (Pro).
+//! The preview tool: `preview {action: promote|discard}`. Promoting is Pro;
+//! discarding never is.
 //!
 //! Both share their domain path with the console endpoints, so the plan
 //! checks, the git fast-forward and the cleanup behave identically from
@@ -15,18 +16,17 @@ use crate::mcp::McpState;
 use crate::preview::{self, preview_of};
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct PromotePreviewInput {
+pub struct PreviewInput {
     /// The app slug.
     pub app: String,
+    /// `promote` fast-forwards main to the preview commit and deploys it
+    /// (Pro; needs a successful preview deploy). `discard` stops the
+    /// preview fleet and removes its trial state; live is untouched, and
+    /// cleanup is always allowed, even off Pro.
+    pub action: String,
     /// Wait for the live deploy (default true). False returns immediately;
-    /// poll deploy_status.
+    /// poll deploy_status. Ignored when discarding.
     pub wait: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct DiscardPreviewInput {
-    /// The app slug.
-    pub app: String,
 }
 /// The Pro gate for preview creation and promotion: the owner's plan pays,
 /// whoever calls. A plan-lookup failure propagates as `internal`: a transient
@@ -74,12 +74,17 @@ fn capitalize(s: &str) -> String {
         None => String::new(),
     }
 }
-pub async fn promote_preview(
-    input: PromotePreviewInput,
-    ctx: &Ctx<'_>,
-) -> Result<Value, ToolError> {
+/// Promote the app's preview to live, or discard it. The Pro gate applies
+/// to promotion only.
+pub async fn preview(input: PreviewInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
-    promote_preview_to(ctx.state, &app, input.wait.unwrap_or(true)).await
+    match input.action.as_str() {
+        "promote" => promote_preview_to(ctx.state, &app, input.wait.unwrap_or(true)).await,
+        "discard" => discard_preview_for(ctx.state, &app).await,
+        other => Err(ToolError::invalid_argument(format!(
+            "unknown preview action {other:?}: expected promote or discard"
+        ))),
+    }
 }
 
 /// The shared promote path: the MCP tool and the console endpoint both run
@@ -178,7 +183,7 @@ async fn map_promote_err(state: &McpState, slug: &str, err: &anyhow::Error) -> T
             &current,
         )
         .with_user(
-            "Someone committed to the live site after the preview branched. Run discard_preview, then commit a fresh preview from the new live version and promote that.",
+            "Someone committed to the live site after the preview branched. Run preview {action: \"discard\"}, then commit a fresh preview from the new live version and promote that.",
         );
     }
     if text.contains("no preview to promote") || text.contains("preview moved") {
@@ -188,17 +193,6 @@ async fn map_promote_err(state: &McpState, slug: &str, err: &anyhow::Error) -> T
     }
     tracing::warn!("promote_preview internal: {text}");
     ToolError::internal("the promote failed on our side; try again in a minute")
-}
-
-/// Discard the app's preview: the preview fleet stops and the trial state
-/// goes away; live is untouched. Cleanup is never plan-gated: a downgraded
-/// account can always shed its preview.
-pub async fn discard_preview(
-    input: DiscardPreviewInput,
-    ctx: &Ctx<'_>,
-) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
-    discard_preview_for(ctx.state, &app).await
 }
 
 /// The shared discard path: the MCP tool and the console endpoint both run

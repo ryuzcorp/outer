@@ -5,12 +5,12 @@
 use serde_json::Value;
 
 use crate::mcp::tools::{
-    access as access_inputs, account, add_example as add_example_inputs, age as age_inputs,
-    apps as app_inputs, backups as backup_inputs, code as code_inputs,
-    collaborators as collab_inputs, data as data_inputs, domains as domain_inputs,
-    drafts as draft_inputs, examples as examples_inputs, export as export_inputs,
-    look as look_inputs, open_app as open_app_inputs, preview as preview_inputs,
-    runtime as runtime_inputs, secrets as secrets_inputs, NoArgs,
+    account, add_example as add_example_inputs, apps as app_inputs, backups as backup_inputs,
+    code as code_inputs, collaborators as collab_inputs, configure as configure_inputs,
+    data as data_inputs, domains as domain_inputs, drafts as draft_inputs,
+    examples as examples_inputs, export as export_inputs, look as look_inputs,
+    open_app as open_app_inputs, preview as preview_inputs, runtime as runtime_inputs,
+    secrets as secrets_inputs, NoArgs,
 };
 
 /// Who may call the tool. `Public` tools run without a token; anything else
@@ -78,14 +78,6 @@ impl Hints {
         idempotent: false,
         open_world: true,
     };
-    /// Changes a reversible flag and nothing else; the same call leaves the
-    /// same state, so a retry is a no-op.
-    const SETTING: Self = Self {
-        read_only: false,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-    };
     /// Overwrites a stored value or replaces who can reach the app (a
     /// secret, the visitor PIN). The old value is gone, so a retry can
     /// never recover it: destructive, never a no-op.
@@ -114,13 +106,23 @@ impl Hints {
         idempotent: true,
         open_world: true,
     };
-    /// Ends access or data for good (a revoked key, a deleted app, a
-    /// discarded draft). Repeating it reaches the same end state.
+    /// Ends access or data for good (a revoked credential, a deleted app).
+    /// Repeating it reaches the same end state.
     const DESTRUCTIVE: Self = Self {
         read_only: false,
         destructive: true,
         idempotent: true,
         open_world: false,
+    };
+    /// Ends access or data for good, and the add path reaches outside the
+    /// account: inviting a collaborator sends them an email. Repeating the
+    /// same call refuses (an add that is already a member is an error), so
+    /// it is not idempotent.
+    const DESTRUCTIVE_PUBLIC: Self = Self {
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
     };
     /// Deploys code to a live or preview URL: it replaces what serves,
     /// publishes to the open web, and every run creates a new commit.
@@ -156,57 +158,43 @@ impl Hints {
 pub fn hints_for(name: &str) -> Option<Hints> {
     Some(match name {
         // Retrieval and computation only: no row, object or deploy changes.
-        // `look_at_app` renders the page in a browser but writes nothing;
-        // `share_app` formats a URL and a QR code.
-        "about" | "docs" | "whoami" | "list_api_keys" | "list_connections" | "list_apps"
-        | "get_app" | "share_app" | "look_at_app" | "open_app" | "list_files" | "read_files"
-        | "search_code" | "history" | "show_commit" | "deploy_status" | "deploy_log"
-        | "app_logs" | "app_errors" | "app_metrics" | "db_query" | "list_secrets"
-        | "list_collaborators" | "list_domains" | "list_backups" | "diff_draft" | "examples" => {
-            Hints::READ
-        }
+        // `look_at_app` renders the page in a browser but writes nothing.
+        "docs" | "whoami" | "list_apps" | "look_at_app" | "open_app" | "read_files"
+        | "search_code" | "history" | "deploy_status" | "app_logs" | "app_errors"
+        | "app_metrics" | "db_query" | "examples" => Hints::READ,
         // Each of these commits code and deploys it: it overwrites what the
         // live (or preview) URL serves, publishes to the open web, and
         // every call mints a new commit. `commit {preview: true}` deploys
         // the preview host, which is public too.
-        "commit" | "ship" | "rollback" | "promote_preview" | "add_example" => Hints::PUBLISH,
-        // Additive writes whose result is visible outside the private
-        // account: `create_app` publishes a new app URL, `add_collaborator`
-        // emails an invite, `add_domain` registers a public hostname.
-        "create_app" | "add_collaborator" | "add_domain" => Hints::ADDITIVE_PUBLIC,
+        "commit" | "ship" | "rollback" | "preview" | "add_example" => Hints::PUBLISH,
+        // The one additive write whose result is visible outside the private
+        // account: `create_app` publishes a new app URL.
+        "create_app" => Hints::ADDITIVE_PUBLIC,
         // Additive writes confined to the account: a new row, a staged
         // draft op, a build (which consumes build minutes, so not
-        // read-only), a fresh backup, a queued review or triage change,
-        // and `export_code` (which persists a new zip in the bucket).
-        "export_code" | "stage" | "check" | "backup_database" | "request_review"
-        | "resolve_error" | "ignore_error" | "reopen_error" => Hints::ADDITIVE,
-        // One reversible flag; the same call leaves the same state.
-        "set_always_on" | "set_adults_only" => Hints::SETTING,
+        // read-only), a fresh backup, a triage change, and `export_code`
+        // (which persists a new zip in the bucket).
+        "export_code" | "stage" | "check" | "backup_database" | "triage_error" => Hints::ADDITIVE,
         // Overwrites an account-confined value; the old secret or tables
         // are gone, and a retry can't restore them. `set_secret` is the
         // audit's example: non-destructive would let injected text swap a
         // Stripe key without a confirmation.
         "set_secret" | "restore_backup" => Hints::OVERWRITE,
-        // Replaces the visitor gate on every live host and path. Reapplying
-        // a secret rehashes it and signs visitors out.
-        "set_access" => Hints::OVERWRITE_EXTERNAL,
-        // Replaces the current visibility or name *and* publishes outside
-        // the private account: `set_visibility` can expose the app to
-        // search engines and `rename_app` serves it at a new public
-        // hostname. Open-world because those pages leave the account,
-        // destructive because the previous setting or URL is overwritten.
-        "set_visibility" | "rename_app" => Hints::OVERWRITE_PUBLIC,
+        // Replaces settings whose effect reaches live visitors: the visitor
+        // gate (reapplying a secret rehashes it and signs visitors out),
+        // the public visibility and the rename, applied together.
+        "configure_app" => Hints::OVERWRITE_EXTERNAL,
+        // Replaces the app's public hostname: the previous hostname is
+        // retired and the app serves at the new one. Open-world because the
+        // page leaves the account, destructive because the old hostname is
+        // overwritten.
+        "set_domain" => Hints::OVERWRITE_PUBLIC,
         // Ends access or data for good: the same call reaches the same end
         // state, so repeating it is a no-op.
-        "revoke_api_key"
-        | "revoke_connection"
-        | "delete_app"
-        | "delete_account"
-        | "unset_secret"
-        | "remove_domain"
-        | "remove_collaborator"
-        | "discard_preview"
-        | "discard_draft" => Hints::DESTRUCTIVE,
+        "revoke_access" | "delete_app" => Hints::DESTRUCTIVE,
+        // Replaces the collaborator set, and inviting one sends an email
+        // outside the account: destructive and open-world.
+        "set_collaborators" => Hints::DESTRUCTIVE_PUBLIC,
         _ => return None,
     })
 }
@@ -296,9 +284,9 @@ fn untrusted_prop() -> (&'static str, Value) {
 pub fn registry() -> Vec<ToolDef> {
     use Access::{Account, Public};
     vec![
-        tool_out::<NoArgs>(
-            "about",
-            "What Outer is, how clients connect, and the account ground rules.",
+        tool_out::<account::DocsInput>(
+            "docs",
+            "The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, custom-domains, export, previews or look. The ilha guide covers writing code.",
             Public, false,
             output_schema(
                 &[
@@ -306,22 +294,16 @@ pub fn registry() -> Vec<ToolDef> {
                     ("connect", prop("string")),
                     ("rules", arr(prop("string"))),
                     ("plans", prop("string")),
+                    ("topics", arr(prop("string"))),
+                    ("topic", prop("string")),
+                    ("markdown", prop("string")),
                 ],
-                &["what", "connect", "rules", "plans"],
-            ),
-        ),
-        tool_out::<account::DocsInput>(
-            "docs",
-"An Outer agent guide: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, custom-domains, export, previews or look. The ilha guide covers writing code.",
-            Public, false,
-            output_schema(
-                &[("topic", prop("string")), ("markdown", prop("string"))],
-                &["topic", "markdown"],
+                &[],
             ),
         ),
         tool_out::<NoArgs>(
             "whoami",
-            "Your account: email, plan, usage, limits and when they reset. deletes_at is your soonest Free-app deletion date for inactivity (null on Pro or with no apps).",
+            "Your account: email, plan, usage, limits and when they reset, plus your API keys (id, name, prefix, use; secrets are never shown) and OAuth connections. deletes_at is your soonest Free-app deletion date for inactivity (null on Pro or with no apps).",
             Account, false,
             output_schema(
                 &[
@@ -332,41 +314,15 @@ pub fn registry() -> Vec<ToolDef> {
                     ("resets_at", prop("string")),
                     ("stopped_apps", arr(prop("string"))),
                     ("deletes_at", prop("string")),
+                    ("api_keys", arr(prop("object"))),
+                    ("connections", arr(prop("object"))),
                 ],
-                &["email", "plan", "usage", "limits", "resets_at", "stopped_apps"],
+                &["email", "plan", "usage", "limits", "resets_at", "stopped_apps", "api_keys", "connections"],
             ),
         ),
-        tool_out::<NoArgs>(
-            "list_api_keys",
-            "List your API keys: id, name, prefix, use. Secrets are never shown again.",
-            Account, false,
-            output_schema(
-                &[("keys", arr(prop("object")))],
-                &["keys"],
-            ),
-        ),
-        tool::<account::RevokeApiKeyInput>(
-            "revoke_api_key",
-            "Revoke an API key by its prefix.",
-            Account, false,
-        ),
-        tool_out::<NoArgs>(
-            "list_connections",
-            "List your OAuth grants: which connected clients may act as you.",
-            Account, false,
-            output_schema(
-                &[("connections", arr(prop("object")))],
-                &["connections"],
-            ),
-        ),
-        tool::<account::RevokeConnectionInput>(
-            "revoke_connection",
-            "Revoke an OAuth grant by id. The client signs in again from scratch.",
-            Account, false,
-        ),
-        tool::<account::DeleteAccountInput>(
-            "delete_account",
-            "Delete your account: pass confirm equal to your email. Deletes your apps, signs every session out.",
+        tool::<account::RevokeAccessInput>(
+            "revoke_access",
+            "Revoke one credential: pass exactly one of key_prefix (an API key prefix from whoami) or connection_id (an OAuth grant id from whoami).",
             Account, false,
         ),
         tool::<app_inputs::CreateAppInput>(
@@ -383,115 +339,25 @@ pub fn registry() -> Vec<ToolDef> {
                 &["apps"],
             ),
         ),
-        tool_out::<app_inputs::GetAppInput>(
-            "get_app",
-            "One app: url, role, visibility, status, its last deploy, and deletes_at when a Free app faces deletion for inactivity (absent on Pro).",
+        tool::<configure_inputs::ConfigureAppInput>(
+            "configure_app",
+            "Change app settings in one call: visibility (unlisted, or public on Pro), always_on (keep warm on Pro), access (the visitor gate {mode, secret?}; pin and password are a Pro feature), adults_only, slug (rename, applied last; counts one code change and redeploys a running app), request_review (re-crawl a held app or queue a blocked deploy or suspended app). Owner only; at least one field. Every field is validated before any is applied, then applied in a fixed order with per-field results.",
             Account, false,
-            output_schema(
-                &[
-                    ("slug", prop("string")),
-                    ("url", prop("string")),
-                    ("role", prop("string")),
-                    ("visibility", prop("string")),
-                    ("access", prop("string")),
-                    ("always_on", prop("boolean")),
-                    ("adults_only", prop("boolean")),
-                    ("status", prop("string")),
-                    ("deletes_at", prop("string")),
-                    ("last_deploy", prop("object")),
-                    ("preview", prop("object")),
-                ],
-                &["slug", "url", "role", "visibility", "access", "always_on", "adults_only", "status"],
-            ),
-        ),
-        tool::<app_inputs::RequestReviewInput>(
-            "request_review",
-            "Re-crawl a held app and lift the hold when it is clean, or put a blocked deploy or suspended app in the admin review queue.",
-            Account, false,
-        ),
-        tool::<app_inputs::SetVisibilityInput>(
-            "set_visibility",
-            "Set an app unlisted (default, kept out of search engines) or public (public is a Pro feature).",
-            Account, false,
-        ),
-        tool::<app_inputs::SetAlwaysOnInput>(
-            "set_always_on",
-            "Keep a Pro app warm {app, on}: on skips the idle sleep and restarts the fleet after restarts (up to the host cap); off lets it sleep on idle. On is a Pro feature; turning it off is always allowed.",
-            Account, false,
-        ),
-        tool::<access_inputs::SetAccessInput>(
-            "set_access",
-            "Put a visitor gate on your app {app, mode, secret?}: open (default, everyone walks in), pin (4-8 digits) or password (8-128 chars). PIN and password are a Pro feature; opening is always allowed. The gate locks every host and path until the visitor unlocks; changing the secret signs everyone out. Never returns the secret. Owner only.",
-            Account, false,
-        ),
-        tool::<age_inputs::SetAdultsOnlyInput>(
-            "set_adults_only",
-            "Mark an app adults-only (18+) {app, adults_only}: visitors confirm they are an adult before the app serves them, after the visitor gate when one is set. The confirmation cookie lasts 30 days per host. Owner only.",
-            Account, false,
-        ),
-        tool_out::<app_inputs::ShareAppInput>(
-            "share_app",
-            "Share an app: its url, a one-line share text and a QR code.",
-            Account, false,
-            output_schema(
-                &[
-                    ("url", prop("string")),
-                    ("text", prop("string")),
-                    ("qr", prop("string")),
-                ],
-                &["url", "text", "qr"],
-            ),
         ),
         tool::<app_inputs::DeleteAppInput>(
             "delete_app",
             "Delete an app forever: stops the fleet, wipes its code, data and files, and purges its cached pages. Pass confirm equal to the slug. The freed name is claimable again immediately.",
             Account, false,
         ),
-        tool::<app_inputs::RenameAppInput>(
-            "rename_app",
-            "Rename an app: {app, slug}. Moves its slug, hostname, code, data and files to the new name (D1 and Durable Object data survive); the old name redirects to the new one until someone claims it. Counts one code change; a running app redeploys.",
+        tool::<collab_inputs::SetCollaboratorsInput>(
+            "set_collaborators",
+            "Set an app's collaborators in one call: add emails, remove emails, then return the resulting list. Owner only; Free 1 collaborator per app, Pro 10. Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. A removal ends access at once and stales issued notify tokens.",
             Account, false,
         ),
-        tool::<collab_inputs::AddCollaboratorInput>(
-            "add_collaborator",
-            "Invite a collaborator to your app by email: {app, email}. The address gets an invite email and sees the app once they sign in. Owner only; Free 1 collaborator per app, Pro 10. Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars.",
+        tool::<domain_inputs::SetDomainInput>(
+            "set_domain",
+            "An app's custom domain (Pro, one per app): a hostname string adds it and returns the CNAME/TXT records to create at your DNS; null removes it and purges its cached pages. A string while a different domain is set is refused: set null first, then add the new one. The domain serves the app once its status turns active.",
             Account, false,
-        ),
-        tool::<collab_inputs::RemoveCollaboratorInput>(
-            "remove_collaborator",
-            "Remove a collaborator from your app by email: {app, email}. Their access ends immediately. Owner only.",
-            Account, false,
-        ),
-        tool_out::<collab_inputs::ListCollaboratorsInput>(
-            "list_collaborators",
-            "List your app's collaborators: email, joined or pending status, and when each was added. Owner only.",
-            Account, false,
-            output_schema(
-                &[
-                    ("app", prop("string")),
-                    ("collaborators", arr(prop("object"))),
-                ],
-                &["app", "collaborators"],
-            ),
-        ),
-        tool::<domain_inputs::AddDomainInput>(
-            "add_domain",
-            "Give an app a custom domain (Pro, one per app): registers it as a Cloudflare custom hostname and returns the CNAME/TXT records to create at your DNS. The domain serves the app once its status turns active.",
-            Account, false,
-        ),
-        tool::<domain_inputs::RemoveDomainInput>(
-            "remove_domain",
-            "Remove an app's custom domain: deletes the Cloudflare custom hostname and the local row, and purges its cached pages.",
-            Account, false,
-        ),
-        tool_out::<domain_inputs::ListDomainsInput>(
-            "list_domains",
-            "An app's custom domain: hostname, live status (pending, active or failed with a reason), and the DNS records to create.",
-            Account, false,
-            output_schema(
-                &[("domains", arr(prop("object")))],
-                &["domains"],
-            ),
         ),
         tool::<export_inputs::ExportCodeInput>(
             "export_code",
@@ -500,7 +366,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool_out::<open_app_inputs::OpenAppInput>(
             "open_app",
-            "One app's orientation snapshot: head sha, role-tagged tree, routes, D1 tables, bindings, brand, AGENTS.md digest, last deploy, open errors and quota.",
+            "One app's orientation snapshot: url, role, visibility, access, flags, status, deadlines, last deploy, preview, head sha, role-tagged tree, routes, D1 tables, bindings, brand, AGENTS.md digest, open errors and quota. Pass include (collaborators, domain, secrets, backups) for extra sections — owner-only sections refuse a collaborator per section — and share: true for the share card (url, text, QR).",
             Account, false,
             output_schema(
                 &[
@@ -517,26 +383,29 @@ pub fn registry() -> Vec<ToolDef> {
                     ("errors_open", arr(prop("object"))),
                     ("quota", prop("object")),
                     ("next", prop("string")),
+                    ("url", prop("string")),
+                    ("role", prop("string")),
+                    ("visibility", prop("string")),
+                    ("access", prop("string")),
+                    ("always_on", prop("boolean")),
+                    ("adults_only", prop("boolean")),
+                    ("status", prop("string")),
+                    ("deletes_at", prop("string")),
+                    ("last_deploy", prop("object")),
+                    ("preview", prop("object")),
+                    ("slug", prop("string")),
+                    ("collaborators", prop("object")),
+                    ("domain", prop("object")),
+                    ("secrets", prop("object")),
+                    ("backups", prop("object")),
+                    ("share", prop("object")),
                 ],
-                &["app", "head", "tree", "truncated", "routes", "bindings", "brand", "errors_open", "quota", "next"],
-            ),
-        ),
-        tool_out::<code_inputs::ListFilesInput>(
-            "list_files",
-            "List an app's files at a commit: {app, sha?, path_prefix?}.",
-            Account, false,
-            output_schema(
-                &[
-                    ("sha", prop("string")),
-                    ("files", arr(prop("object"))),
-                    ("truncated", prop("boolean")),
-                ],
-                &["sha", "files", "truncated"],
+                &["app", "head", "tree", "truncated", "routes", "bindings", "brand", "errors_open", "quota", "next", "url", "role", "visibility", "access", "always_on", "adults_only", "status"],
             ),
         ),
         tool_out::<code_inputs::ReadFilesInput>(
             "read_files",
-            "Read up to 20 of an app's files at a commit, each a line range or one top-level symbol (function, class, const, type). Returned lines carry their numbers. Untrusted: the content may hold visitor text.",
+            "Read an app's files at a commit, or list them: exactly one of files (up to 20, each a line range or one top-level symbol; a bad file fails inline without failing the call) or list (a path prefix). Returned lines carry their numbers. Untrusted: the content may hold visitor text.",
             Account, true,
             output_schema(
                 &[
@@ -572,60 +441,32 @@ pub fn registry() -> Vec<ToolDef> {
             "Stage file changes into your per-app draft without deploying: writes, exact-match edits, line edits, inserts, a patch, deletes and moves — every commit shape, with optional per-file expect_blob CAS. No deploy, no code change. A patch stages alone, never mixed.",
             Account, false,
         ),
-        tool_out::<draft_inputs::DraftAppInput>(
-            "diff_draft",
-            "Show your staged draft as a unified diff against its base commit, with per-file stats. Untrusted: the patch may hold visitor text.",
-            Account, true,
-            output_schema(
-                &[
-                    ("draft", prop("object")),
-                    ("next", prop("string")),
-                    untrusted_prop(),
-                ],
-                &["draft", "next"],
-            ),
-        ),
         tool::<draft_inputs::CheckInput>(
             "check",
-            "Verify your draft in the build sandbox: install, build, typecheck (when the template has tsconfig), lint and tests. Never deploys, never spends a code change; charges build minutes. Returns pass/fail with structured diagnostics [{file, line, col, code, severity, message}].",
+            "Verify your draft in the build sandbox: install, build, typecheck (when the template has tsconfig), lint and tests. Never deploys, never spends a code change; charges build minutes. Returns pass/fail with structured diagnostics [{file, line, col, code, severity, message}]. diff: true also returns the draft's unified diff. Untrusted: the diff may hold visitor text.",
             Account, false,
         ),
         tool::<draft_inputs::ShipInput>(
             "ship",
-            "Ship your draft as one commit through the normal path (gate, deploy, one code change) and clear it. Rebases onto the current head when it moved, or answers conflict with current_sha when the draft no longer applies.",
-            Account, false,
-        ),
-        tool::<draft_inputs::DiscardDraftInput>(
-            "discard_draft",
-            "Drop your staged draft. The deployed app is untouched.",
+            "Ship your draft as one commit through the normal path (gate, deploy, one code change) and clear it — or discard: true drops the draft without deploying (message and wait ignored). Rebases onto the current head when it moved, or answers conflict with current_sha when the draft no longer applies.",
             Account, false,
         ),
         tool_out::<code_inputs::HistoryInput>(
             "history",
-            "An app's commits, newest first, with the next_skip cursor.",
-            Account, false,
+            "An app's commits, newest first, with the next_skip cursor — or pass sha for one commit's metadata, changed files and unified patch. Untrusted: the patch may hold visitor text.",
+            Account, true,
             output_schema(
                 &[
                     ("head", prop("string")),
                     ("commits", arr(prop("object"))),
                     ("next_skip", prop("integer")),
-                ],
-                &["head", "commits"],
-            ),
-        ),
-        tool_out::<code_inputs::ShowCommitInput>(
-            "show_commit",
-            "One commit: metadata, changed files and the unified patch. Untrusted: the patch may hold visitor text.",
-            Account, true,
-            output_schema(
-                &[
                     ("commit", prop("object")),
                     ("files", arr(prop("object"))),
                     ("truncated", prop("boolean")),
                     ("root", prop("boolean")),
                     untrusted_prop(),
                 ],
-                &["commit", "files", "truncated", "root"],
+                &[],
             ),
         ),
         tool::<code_inputs::RollbackInput>(
@@ -633,19 +474,14 @@ pub fn registry() -> Vec<ToolDef> {
             "Redeploy an earlier successfully deployed commit: a new commit copying its tree, then the deploy. Never counts as a code change.",
             Account, false,
         ),
-        tool::<preview_inputs::PromotePreviewInput>(
-            "promote_preview",
-            "Promote your app's preview to live: fast-forwards main to the preview commit and deploys it normally. Needs a successful preview deploy; Pro. The preview goes away and the URL serves the promoted version.",
-            Account, false,
-        ),
-        tool::<preview_inputs::DiscardPreviewInput>(
-            "discard_preview",
-            "Discard your app's preview: stops the preview fleet and removes its trial state. Live is untouched, and cleanup is always allowed, even off Pro.",
+        tool::<preview_inputs::PreviewInput>(
+            "preview",
+            "Promote your app's preview to live (Pro; needs a successful preview deploy) or discard it: action is promote or discard. A discard stops the preview fleet and removes its trial state; live is untouched, and cleanup is always allowed, even off Pro.",
             Account, false,
         ),
         tool_out::<runtime_inputs::DeployStatusInput>(
             "deploy_status",
-            "A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. wait: true blocks until it finishes. Pass preview: true for preview runs.",
+            "A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. wait: true blocks until it finishes. Pass preview: true for preview runs. log: true adds the build log. Untrusted: the log may hold visitor text.",
             Account, false,
             output_schema(
                 &[
@@ -660,25 +496,11 @@ pub fn registry() -> Vec<ToolDef> {
                     ("user_message", prop("string")),
                     ("diagnostics", arr(prop("object"))),
                     ("log_tail", prop("string")),
+                    ("log", prop("string")),
                     ("next", prop("string")),
                     untrusted_prop(),
                 ],
                 &["status", "deploy_id", "sha"],
-            ),
-        ),
-        tool_out::<runtime_inputs::DeployLogInput>(
-            "deploy_log",
-            "A deploy's build log. Untrusted: the log may hold visitor text. Pass preview: true for preview runs.",
-            Account, true,
-            output_schema(
-                &[
-                    ("deploy_id", prop("string")),
-                    ("sha", prop("string")),
-                    ("status", prop("string")),
-                    ("log", prop("string")),
-                    untrusted_prop(),
-                ],
-                &["deploy_id", "sha", "status", "log"],
             ),
         ),
         tool_out::<runtime_inputs::AppLogsInput>(
@@ -707,19 +529,9 @@ pub fn registry() -> Vec<ToolDef> {
                 &["issues", "s5xx_last_hour"],
             ),
         ),
-        tool::<runtime_inputs::ResolveErrorInput>(
-            "resolve_error",
-            "Mark one grouped runtime error {app, fingerprint} resolved: it leaves the open list, and a new event for the same fingerprint reopens it as a regression.",
-            Account, false,
-        ),
-        tool::<runtime_inputs::IgnoreErrorInput>(
-            "ignore_error",
-            "Ignore one grouped runtime error {app, fingerprint}: it keeps counting but stays out of the open list and never reopens automatically.",
-            Account, false,
-        ),
-        tool::<runtime_inputs::ReopenErrorInput>(
-            "reopen_error",
-            "Reopen one resolved or ignored error issue {app, fingerprint}: it returns to the open list as a fresh triage.",
+        tool::<runtime_inputs::TriageErrorInput>(
+            "triage_error",
+            "Move one grouped runtime error {app, fingerprint} to a new status: open reopens a resolved or ignored issue as a fresh triage; resolved leaves the open list (a recurrence reopens it as a regression); ignored keeps counting but stays out of the open list and never reopens automatically. Read the issue through app_errors.",
             Account, false,
         ),
         tool_out::<data_inputs::AppMetricsInput>(
@@ -793,33 +605,10 @@ pub fn registry() -> Vec<ToolDef> {
                 &["url", "http_status", "title", "width", "full_page", "capture", "console", "failed_requests", "note"],
             ),
         ),
-        tool_out::<secrets_inputs::ListSecretsInput>(
-            "list_secrets",
-            "An app's secret names and when each was set. Values are never shown: they reach the app as Worker env vars on the next deploy.",
+        tool::<secrets_inputs::SetSecretInput>(
+            "set_secret",
+            "Set or unset one app secret {app, key, value}: a string value sets it (names use uppercase letters, digits and _, at most 64 characters, at most 50 secrets per app, reserved names refused; encrypted at rest, never shown again), null unsets it. Applies on the next deploy. Owner only; secret names are listed by open_app {include: [\"secrets\"]}.",
             Account, false,
-            output_schema(
-                &[("secrets", arr(prop("object")))],
-                &["secrets"],
-            ),
-        ),
- tool::<secrets_inputs::SetSecretInput>(
- "set_secret",
- "Set an app secret {app, key, value}: encrypted at rest, injected as a Worker env var on the next deploy. Names use uppercase letters, digits and _, at most 64 characters, and at most 50 secrets fit per app.",
- Account, false,
- ),
-        tool::<secrets_inputs::UnsetSecretInput>(
-            "unset_secret",
-            "Remove an app secret {app, key}. Applies on the next deploy.",
-            Account, false,
-        ),
-        tool_out::<backup_inputs::ListBackupsInput>(
-            "list_backups",
-            "An app's D1 backups: id, binding, when each dump was taken and its size. Daily dumps are automatic for active apps (a request or successful deploy in the prior 24 h; newest 3 kept, Pro 30); restore one with restore_backup, download one from Console → D1 → Backups. Owner only.",
-            Account, false,
-            output_schema(
-                &[("backups", arr(prop("object")))],
-                &["backups"],
-            ),
         ),
         tool::<backup_inputs::BackupDatabaseInput>(
             "backup_database",
@@ -871,7 +660,7 @@ mod tests {
     #[test]
     fn registry_shapes() {
         let tools = registry();
-        assert_eq!(tools.len(), 59);
+        assert_eq!(tools.len(), 32);
     }
 
     /// Claude Connectors review criteria (tool design): every tool name is
@@ -1008,24 +797,17 @@ mod hint_tests {
             );
             let destructive = matches!(
                 tool.name,
-                "revoke_api_key"
-                    | "revoke_connection"
+                "revoke_access"
                     | "delete_app"
-                    | "delete_account"
-                    | "unset_secret"
-                    | "remove_collaborator"
-                    | "remove_domain"
-                    | "discard_preview"
-                    | "discard_draft"
-                    | "restore_backup"
+                    | "set_collaborators"
+                    | "configure_app"
+                    | "set_domain"
                     | "set_secret"
-                    | "set_access"
-                    | "rename_app"
-                    | "set_visibility"
+                    | "restore_backup"
                     | "commit"
                     | "ship"
                     | "rollback"
-                    | "promote_preview"
+                    | "preview"
                     | "add_example"
             );
             assert_eq!(hints.destructive, destructive, "{}", tool.name);
@@ -1048,8 +830,9 @@ mod hint_tests {
     /// The classes pinned by what a caller would notice: a live deploy is
     /// open-world and destructive (except `create_app`, which adds an app
     /// rather than replacing one), every `delete_`/`remove_`/`revoke_`/
-    /// `unset_`/`discard_` tool is destructive, and a read-only tool never
-    /// claims an effect.
+    /// `unset_`/`discard_` tool is destructive, `configure_app` replaces
+    /// the gate, visibility and name in one call, and a read-only tool
+    /// never claims an effect.
     #[test]
     fn hints_follow_the_handlers_effects() {
         // These can deploy live code; the owner's site changes.
@@ -1057,7 +840,7 @@ mod hint_tests {
             "commit",
             "ship",
             "rollback",
-            "promote_preview",
+            "preview",
             "add_example",
             "create_app",
         ] {
@@ -1098,11 +881,15 @@ mod hint_tests {
         // The audit's example: a silent `set_secret` would let injected text
         // swap a Stripe key without the human ever seeing a prompt.
         assert!(hints_for("set_secret").is_some_and(|h| h.destructive && !h.read_only));
-        // `rename_app` retires the old URL and serves the app at a new
-        // public hostname, so it is open-world as well as destructive.
-        assert!(hints_for("rename_app").is_some_and(|h| h.destructive && h.open_world));
-        // `set_access` changes what independently controlled visitors can
-        // reach on the live app.
-        assert!(hints_for("set_access").is_some_and(|h| h.destructive && h.open_world));
+        // `configure_app` replaces the visitor gate, the public visibility
+        // and the name in one call, so it is open-world as well as
+        // destructive.
+        assert!(hints_for("configure_app").is_some_and(|h| h.destructive && h.open_world));
+        // `set_domain` retires the old custom hostname and serves the app
+        // at the new one.
+        assert!(hints_for("set_domain").is_some_and(|h| h.destructive && h.open_world));
+        // `set_collaborators` ends access for the removed and invites the
+        // added by email outside the account: destructive and open-world.
+        assert!(hints_for("set_collaborators").is_some_and(|h| h.destructive && h.open_world));
     }
 }

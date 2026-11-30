@@ -196,7 +196,7 @@ async fn api_invite(
         Err(res) => return *res,
     };
     if admin {
-        return refuse_admin_access_change(mcp, &account, &app, "add_collaborator", &body.email)
+        return refuse_admin_access_change(mcp, &account, &app, "set_collaborators", &body.email)
             .await;
     }
     match collaborators::add(
@@ -214,7 +214,7 @@ async fn api_invite(
                 &mcp.pool,
                 &app.id,
                 &account.id,
-                "add_collaborator",
+                "set_collaborators",
                 &super::console::audit_summary(
                     &account,
                     &format!("add_collaborator {}", collaborator.email),
@@ -296,7 +296,7 @@ async fn api_remove(
         Err(res) => return *res,
     };
     if admin {
-        return refuse_admin_access_change(mcp, &account, &app, "remove_collaborator", &body.email)
+        return refuse_admin_access_change(mcp, &account, &app, "set_collaborators", &body.email)
             .await;
     }
     let email = crate::auth::normalize_email(&body.email);
@@ -306,7 +306,7 @@ async fn api_remove(
                 &mcp.pool,
                 &app.id,
                 &account.id,
-                "remove_collaborator",
+                "set_collaborators",
                 &super::console::audit_summary(
                     &account,
                     &format!("remove_collaborator {email}"),

@@ -2747,7 +2747,7 @@ mod tests {
             &pool,
             "app-groceries",
             "a1",
-            "get_app",
+            "open_app",
             "success",
             now - 3000,
         )
@@ -3245,7 +3245,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(row.0, "reopen_error");
+        assert_eq!(row.0, "triage_error");
         assert_eq!((row.1, row.2), (None, None));
         let (_, _, actions) = send(
             &app,
@@ -3257,7 +3257,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|a| a["tool"] == "reopen_error")
+            .find(|a| a["tool"] == "triage_error")
             .expect("console triage is in the action log");
         assert_eq!(reopened["by"], "Console");
     }
@@ -3857,7 +3857,7 @@ mod tests {
         let rows = action_rows(&pool).await;
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(
-            rows.iter().all(|(tool, _, _)| tool == "set_visibility"),
+            rows.iter().all(|(tool, _, _)| tool == "configure_app"),
             "{rows:?}"
         );
         assert!(rows.iter().any(|(_, outcome, _)| outcome == "ok"));
@@ -3942,7 +3942,7 @@ mod tests {
         let rows = action_rows(&pool).await;
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(
-            rows.iter().all(|(tool, _, _)| tool == "set_always_on"),
+            rows.iter().all(|(tool, _, _)| tool == "configure_app"),
             "{rows:?}"
         );
         assert!(rows.iter().any(|(_, outcome, _)| outcome == "ok"));
@@ -4027,14 +4027,14 @@ mod tests {
         // ever carries the secret.
         let rows = action_rows(&pool).await;
         assert!(
-            rows.iter().all(|(tool, _, _)| tool == "set_access"),
+            rows.iter().all(|(tool, _, _)| tool == "configure_app"),
             "{rows:?}"
         );
         assert!(rows.iter().any(|(_, outcome, _)| outcome == "ok"));
         assert!(rows.iter().any(|(_, outcome, code)| outcome == "error"
             && *code == Some("payment_required".to_string())));
         let summaries: Vec<String> =
-            sqlx::query_scalar("SELECT summary FROM agent_action WHERE tool = 'set_access'")
+            sqlx::query_scalar("SELECT summary FROM agent_action WHERE tool = 'configure_app' AND summary LIKE '%access%'")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
@@ -4095,7 +4095,7 @@ mod tests {
         // Every attempt audited under the MCP tool name.
         let rows = action_rows(&pool).await;
         assert!(
-            rows.iter().all(|(tool, _, _)| tool == "set_adults_only"),
+            rows.iter().all(|(tool, _, _)| tool == "configure_app"),
             "{rows:?}"
         );
         assert!(rows.iter().any(|(_, outcome, _)| outcome == "ok"));
@@ -4283,12 +4283,12 @@ mod tests {
         // The audit row is the MCP tool name with both credential columns
         // NULL, and the action log reads that pair as "Console".
         let audit: (String, String, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT tool, summary, consent_id, apikey_id FROM agent_action WHERE app_id = 'app-groceries' AND tool = 'rename_app'",
+            "SELECT tool, summary, consent_id, apikey_id FROM agent_action WHERE app_id = 'app-groceries' AND tool = 'configure_app' AND summary LIKE '%slug groceries to pantry%'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(audit.1, "rename_app groceries to pantry");
+        assert_eq!(audit.1, "configure_app slug groceries to pantry");
         assert!(audit.2.is_none() && audit.3.is_none());
         let (status, _, body) =
             send(&app, authed("/api/console/apps/pantry/actions", &cookie)).await;
@@ -4298,10 +4298,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|a| a["tool"] == "rename_app")
+            .find(|a| a["tool"] == "configure_app")
             .expect("rename audit row listed");
         assert_eq!(entry["by"], "Console");
-        assert_eq!(entry["summary"], "rename_app groceries to pantry");
+        assert_eq!(entry["summary"], "configure_app slug groceries to pantry");
     }
 
     #[tokio::test]
@@ -4484,7 +4484,7 @@ mod tests {
         let rows = action_rows(&pool).await;
         let tools: Vec<&str> = rows.iter().map(|(tool, _, _)| tool.as_str()).collect();
         assert!(tools.contains(&"set_secret"), "{tools:?}");
-        assert!(tools.contains(&"unset_secret"), "{tools:?}");
+        assert!(tools.contains(&"set_secret"), "{tools:?}");
     }
 
     #[tokio::test]
@@ -4808,7 +4808,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].tool, "add_collaborator");
+        assert_eq!(rows[0].tool, "set_collaborators");
         assert_eq!(rows[0].client_label, "Console");
 
         let (status, _, body) = send(
@@ -5342,7 +5342,7 @@ mod tests {
         assert_eq!(count.0, 0, "no collaborator row is created");
         // ... and the refusal is audited with the admin prefix.
         let refused: Vec<(String,)> = sqlx::query_as(
-            "SELECT summary FROM agent_action WHERE tool = 'add_collaborator' AND outcome = 'error'",
+            "SELECT summary FROM agent_action WHERE tool = 'set_collaborators' AND outcome = 'error'",
         )
         .fetch_all(&pool)
         .await
