@@ -1,10 +1,20 @@
 /* Lab D: combined landing (C's agent panel hero, B's body).
    Standalone like the console: Tailwind v4 + daisyUI 5, `@source "."` pins
    the class scan to this folder. No `style=` attributes.
-   System: bone paper, warm ink, one indigo used as a color field (How it
-   works) and for primary actions; each sample app carries its own palette.
-   Weight contrast (650 vs 300) instead of gradient text. Motion: ease-out
-   cubic-bezier(0.23, 1, 0.32, 1), under 300ms, never from scale(0). */
+
+   Type system: every size, weight and tracking value comes from the tokens
+   below; nothing else is allowed in this file.
+     display  hero, closing, step numerals   600 / 300   -0.04em
+     h2       section titles, prices          600         -0.03em
+     h3       step titles, mock figures       600         -0.02em
+     lede     intros, idea sentences          400
+     body     running text                    400 / 600
+     small    UI, nav, mocks, panel           400 / 600
+     micro    Geist Mono only: URLs, times, slugs
+   Color: bone paper, warm ink, one indigo used as a field and for actions;
+   each sample app carries its own palette. Motion: ease-out
+   cubic-bezier(0.23, 1, 0.32, 1), under 300ms except the one-time
+   hero scribble, never from scale(0). */
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 @import "tailwindcss";
@@ -54,10 +64,25 @@
 }
 
 :root {
+  --t-display: clamp(2.75rem, 5vw, 4.25rem);
+  --t-h2: clamp(2.25rem, 4vw, 3.25rem);
+  --t-h3: 24px;
+  --t-lede: 20px;
+  --t-body: 17px;
+  --t-small: 14px;
+  --t-micro: 12px;
+  --w-light: 300;
+  --w-regular: 400;
+  --w-strong: 600;
+  --track-display: -0.04em;
+  --track-h2: -0.03em;
+  --track-h3: -0.02em;
+
   --paper: #f2efe8;
   --surface: #fbfaf6;
   --ink: #141310;
   --muted: #5d5a53;
+  --soft: #8a857c;
   --line: #ddd8cc;
   --indigo: #3d2ef2;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -72,10 +97,21 @@ body {
   background: var(--paper);
   color: var(--ink);
   font-family: var(--font-sans);
-  font-size: 17px;
+  font-size: var(--t-body);
+  font-weight: var(--w-regular);
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--indigo);
+  color: #fff;
+}
+
+b,
+strong {
+  font-weight: var(--w-strong);
 }
 
 .wrap {
@@ -99,6 +135,7 @@ body {
   color: var(--paper);
   padding: 8px 14px;
   border-radius: 0 0 10px 10px;
+  font-size: var(--t-small);
 }
 
 .skip-link:focus {
@@ -114,8 +151,8 @@ input:focus-visible {
 
 /* Buttons */
 .btn {
-  font-weight: 600;
-  letter-spacing: -0.005em;
+  font-size: var(--t-small);
+  font-weight: var(--w-strong);
   border-radius: 10px;
   box-shadow: none;
   transition:
@@ -133,7 +170,7 @@ input:focus-visible {
   height: 52px;
   min-height: 52px;
   padding-inline: 22px;
-  font-size: 16.5px;
+  font-size: var(--t-body);
 }
 
 /* Header */
@@ -157,8 +194,9 @@ input:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
+  font-size: var(--t-body);
+  font-weight: var(--w-strong);
+  letter-spacing: var(--track-h3);
   color: inherit;
   text-decoration: none;
 }
@@ -166,7 +204,7 @@ input:focus-visible {
 .site-nav {
   display: none;
   gap: 24px;
-  font-size: 15px;
+  font-size: var(--t-small);
 }
 
 .site-nav a,
@@ -194,7 +232,7 @@ input:focus-visible {
   display: flex;
   align-items: center;
   gap: 18px;
-  font-size: 15px;
+  font-size: var(--t-small);
 }
 
 /* Hero */
@@ -223,30 +261,63 @@ input:focus-visible {
 
 .hero-title {
   margin: 0;
-  font-size: clamp(2.5rem, 4.6vw, 4rem);
+  font-size: var(--t-display);
   line-height: 1;
-  letter-spacing: -0.04em;
+  letter-spacing: var(--track-display);
 }
 
-.hero-title span {
+.hero-title > span {
   display: block;
   text-wrap: balance;
 }
 
 .hero-strong {
-  font-weight: 650;
+  font-weight: var(--w-strong);
 }
 
 .hero-light {
-  font-weight: 300;
+  font-weight: var(--w-light);
   color: #77726a;
+}
+
+/* A hand-drawn underline that sketches itself once. */
+.scribble {
+  position: relative;
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.scribble svg {
+  position: absolute;
+  left: -2%;
+  bottom: -0.14em;
+  width: 104%;
+  height: 0.3em;
+  overflow: visible;
+}
+
+.scribble path {
+  fill: none;
+  stroke: var(--indigo);
+  stroke-width: 4;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  stroke-dasharray: 300;
+  stroke-dashoffset: 300;
+  animation: draw 700ms var(--ease-out) 500ms forwards;
+}
+
+@keyframes draw {
+  to {
+    stroke-dashoffset: 0;
+  }
 }
 
 .hero-lede {
   margin: 28px 0 0;
   max-width: 40ch;
-  font-size: 19px;
-  line-height: 1.5;
+  font-size: var(--t-lede);
+  line-height: 1.45;
   color: var(--muted);
 }
 
@@ -259,14 +330,13 @@ input:focus-visible {
 
 .hero-note {
   margin: 22px 0 0;
-  font-size: 14.5px;
-  color: #8a857c;
+  font-size: var(--t-small);
+  line-height: 1.45;
+  color: var(--soft);
 }
 
 @media (width < 520px) {
-  .hero-actions .btn {
-    width: 100%;
-  }
+  .hero-actions .btn,
   .hero-actions .mcp-chip {
     width: 100%;
   }
@@ -291,7 +361,7 @@ input:focus-visible {
   background: transparent;
   padding: 0 14px;
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: var(--t-small);
   color: inherit;
 }
 
@@ -305,8 +375,8 @@ input:focus-visible {
   gap: 6px;
   padding: 0 16px;
   border-left: 1px solid var(--line);
-  font-size: 14px;
-  font-weight: 550;
+  font-size: var(--t-small);
+  font-weight: var(--w-strong);
   color: inherit;
   cursor: pointer;
   transition: background-color 160ms ease;
@@ -348,6 +418,8 @@ input:focus-visible {
   border-radius: 18px;
   box-shadow: 0 40px 80px -40px rgb(20 19 16 / 0.55);
   overflow: hidden;
+  font-size: var(--t-small);
+  line-height: 1.45;
 }
 
 .panel-bar {
@@ -357,7 +429,7 @@ input:focus-visible {
   padding: 13px 18px;
   border-bottom: 1px solid #2b2930;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--t-micro);
   color: #8e8a84;
 }
 
@@ -390,7 +462,6 @@ input:focus-visible {
   padding: 12px 14px;
   border-radius: 12px;
   background: #232228;
-  font-size: 15px;
   line-height: 1.5;
   color: #f4f1ea;
 }
@@ -407,7 +478,6 @@ input:focus-visible {
   align-items: center;
   gap: 10px;
   height: 31px;
-  font-size: 14px;
   color: #6e6a63;
   transition: color 200ms ease;
 }
@@ -454,8 +524,9 @@ input:focus-visible {
 
 .panel-step-time {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--t-micro);
   color: #8e8a84;
+  font-variant-numeric: tabular-nums;
 }
 
 .panel-result {
@@ -472,8 +543,8 @@ input:focus-visible {
   padding: 14px 16px;
   list-style: none;
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.95;
+  font-size: var(--t-micro);
+  line-height: 2;
   color: #a7a39b;
 }
 
@@ -508,7 +579,7 @@ input:focus-visible {
   background: #efe7da;
   border-bottom: 1px solid #e3d8c6;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--t-micro);
   color: #6b5f4f;
 }
 
@@ -518,15 +589,14 @@ input:focus-visible {
 
 .bakery-name {
   margin: 0;
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.015em;
+  font-size: var(--t-body);
+  font-weight: var(--w-strong);
+  letter-spacing: var(--track-h3);
   color: #7a3418;
 }
 
 .bakery-sub {
-  margin: 1px 0 6px;
-  font-size: 12.5px;
+  margin: 0 0 6px;
   color: #8a7b68;
 }
 
@@ -538,16 +608,11 @@ input:focus-visible {
 
 .bakery-row {
   display: grid;
-  grid-template-columns: 1fr auto 64px;
+  grid-template-columns: 1fr auto 72px;
   align-items: center;
   gap: 12px;
-  padding: 5px 0;
+  padding: 4px 0;
   border-top: 1px solid #ebe0cf;
-  font-size: 13.5px;
-}
-
-.bakery-loaf {
-  font-weight: 550;
 }
 
 .bakery-price {
@@ -558,15 +623,14 @@ input:focus-visible {
 .bakery-order,
 .bakery-sold {
   justify-self: end;
-  font-size: 12px;
 }
 
 .bakery-order {
-  padding: 3px 11px;
+  padding: 1px 12px;
   border-radius: 999px;
   background: #b8552f;
   color: #fff;
-  font-weight: 600;
+  font-weight: var(--w-strong);
 }
 
 .bakery-sold {
@@ -578,13 +642,13 @@ input:focus-visible {
   align-items: center;
   justify-content: space-between;
   padding: 12px 18px 14px;
-  font-size: 12.5px;
+  font-family: var(--font-mono);
+  font-size: var(--t-micro);
   color: #8e8a84;
 }
 
 .panel-replay {
   color: #c9c5bc;
-  font-size: 12.5px;
   cursor: pointer;
   text-underline-offset: 3px;
 }
@@ -612,18 +676,18 @@ input:focus-visible {
 .h2 {
   margin: 0;
   max-width: 18ch;
-  font-size: clamp(2rem, 3.6vw, 3.1rem);
-  font-weight: 650;
-  line-height: 1.04;
-  letter-spacing: -0.035em;
+  font-size: var(--t-h2);
+  font-weight: var(--w-strong);
+  line-height: 1.05;
+  letter-spacing: var(--track-h2);
   text-wrap: balance;
 }
 
 .lede {
   margin: 0;
   max-width: 44ch;
-  font-size: 18px;
-  line-height: 1.55;
+  font-size: var(--t-lede);
+  line-height: 1.45;
   color: var(--muted);
 }
 
@@ -658,14 +722,14 @@ input:focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 44px 0 32px;
+  margin: 44px 0 36px;
 }
 
 .filter-btn {
   padding: 7px 15px;
   border: 1px solid var(--line);
   border-radius: 999px;
-  font-size: 14.5px;
+  font-size: var(--t-small);
   color: var(--muted);
   cursor: pointer;
   transition:
@@ -694,7 +758,7 @@ input:focus-visible {
 
 .ideas-grid {
   columns: 1;
-  column-gap: 28px;
+  column-gap: 32px;
 }
 
 @media (width >= 640px) {
@@ -715,22 +779,20 @@ input:focus-visible {
   display: inline-block;
   width: 100%;
   break-inside: avoid;
-  margin-bottom: 36px;
+  margin-bottom: 40px;
   animation: rise 240ms var(--ease-out);
 }
 
 .idea-prompt {
-  margin: 0 0 14px;
-  font-size: 19px;
-  font-weight: 520;
-  line-height: 1.32;
-  letter-spacing: -0.014em;
+  margin: 0 0 16px;
+  font-size: var(--t-lede);
+  line-height: 1.35;
   text-wrap: pretty;
 }
 
 .idea-q {
   color: var(--app-strong);
-  font-weight: 700;
+  font-weight: var(--w-strong);
 }
 
 .t-sun {
@@ -781,12 +843,34 @@ input:focus-visible {
   --app-strong: #5b3a73;
 }
 
+/* Each app sits slightly askew, like notes pinned to a board. */
 .mock {
   overflow: hidden;
   border: 1px solid var(--app-line);
   border-radius: 14px;
   background: var(--app-bg);
   box-shadow: 0 18px 30px -24px rgb(20 19 16 / 0.4);
+  font-size: var(--t-small);
+  line-height: 1.45;
+  rotate: -0.6deg;
+  transition:
+    rotate 220ms var(--ease-out),
+    translate 220ms var(--ease-out);
+}
+
+.idea:nth-child(3n + 2) .mock {
+  rotate: 0.5deg;
+}
+
+.idea:nth-child(3n) .mock {
+  rotate: -0.3deg;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .idea:hover .mock {
+    rotate: 0deg;
+    translate: 0 -3px;
+  }
 }
 
 .mock-head {
@@ -800,14 +884,13 @@ input:focus-visible {
 }
 
 .mock-name {
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-weight: var(--w-strong);
+  white-space: nowrap;
 }
 
 .mock-slug {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--t-micro);
   opacity: 0.75;
   white-space: nowrap;
   overflow: hidden;
@@ -816,12 +899,10 @@ input:focus-visible {
 
 .mock-body {
   padding: 12px 14px 14px;
-  font-size: 13.5px;
 }
 
 .mock-caption {
-  margin: 0 0 6px;
-  font-size: 12px;
+  margin: 0 0 4px;
   color: var(--muted);
 }
 
@@ -845,18 +926,13 @@ input:focus-visible {
   border-top: 0;
 }
 
-.mock-row b,
-.mock-posts b {
-  font-weight: 600;
-}
-
 .mock-dim {
   opacity: 0.45;
 }
 
 .mock-accent {
   color: var(--app-strong);
-  font-weight: 600;
+  font-weight: var(--w-strong);
 }
 
 .mock-stars {
@@ -867,10 +943,11 @@ input:focus-visible {
 
 .mock-big {
   margin: 2px 0 0;
-  font-size: 36px;
-  font-weight: 650;
-  line-height: 1;
-  letter-spacing: -0.03em;
+  font-size: var(--t-h3);
+  font-weight: var(--w-strong);
+  line-height: 1.2;
+  letter-spacing: var(--track-h3);
+  font-variant-numeric: tabular-nums;
 }
 
 .mock-meter {
@@ -890,7 +967,6 @@ input:focus-visible {
 
 .mock-foot {
   margin: 0;
-  font-size: 12.5px;
   color: var(--muted);
 }
 
@@ -903,7 +979,6 @@ input:focus-visible {
 .mock-posts li {
   padding: 7px 0;
   border-top: 1px solid var(--app-line);
-  line-height: 1.45;
 }
 
 .mock-posts li:first-child {
@@ -922,11 +997,10 @@ input:focus-visible {
 }
 
 .mock-choice span {
-  padding: 4px 10px;
+  padding: 3px 11px;
   border: 1px solid var(--app-line);
   border-radius: 999px;
   background: #fff;
-  font-size: 12.5px;
 }
 
 .mock-choice .is-on {
@@ -983,26 +1057,27 @@ input:focus-visible {
 
 .how-num {
   display: block;
-  margin-bottom: 28px;
-  font-size: 104px;
-  font-weight: 200;
-  line-height: 0.8;
-  letter-spacing: -0.06em;
+  margin-bottom: 24px;
+  font-size: var(--t-display);
+  font-weight: var(--w-light);
+  line-height: 1;
+  letter-spacing: var(--track-display);
   color: rgb(255 255 255 / 0.55);
+  font-variant-numeric: tabular-nums;
 }
 
 .how-h {
   margin: 0;
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-size: var(--t-h3);
+  font-weight: var(--w-strong);
+  line-height: 1.2;
+  letter-spacing: var(--track-h3);
   color: #fff;
 }
 
 .how-p {
   margin: 8px 0 0;
   max-width: 34ch;
-  font-size: 16.5px;
   color: rgb(244 242 255 / 0.82);
 }
 
@@ -1011,7 +1086,8 @@ input:focus-visible {
   flex-direction: column;
   gap: 6px;
   margin-top: 20px;
-  font-size: 14.5px;
+  font-size: var(--t-small);
+  line-height: 1.45;
 }
 
 .how-you,
@@ -1041,7 +1117,7 @@ input:focus-visible {
   border-radius: 8px;
   background: rgb(10 6 60 / 0.3);
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: var(--t-small);
   color: #fff;
 }
 
@@ -1090,13 +1166,11 @@ input:focus-visible {
 }
 
 .spec dt {
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: var(--w-strong);
 }
 
 .spec dd {
-  margin: 3px 0 0;
-  font-size: 15.5px;
+  margin: 2px 0 0;
   color: var(--muted);
 }
 
@@ -1118,7 +1192,7 @@ input:focus-visible {
   margin-top: 56px;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 15.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .plans th,
@@ -1134,7 +1208,7 @@ input:focus-visible {
 }
 
 .plans tbody th {
-  font-weight: 500;
+  font-weight: var(--w-regular);
   color: var(--muted);
   width: 30%;
 }
@@ -1142,7 +1216,6 @@ input:focus-visible {
 .plans thead th {
   padding-top: 22px;
   padding-bottom: 20px;
-  vertical-align: top;
 }
 
 .plans .is-pro {
@@ -1168,23 +1241,23 @@ input:focus-visible {
 
 .plan-name {
   display: block;
-  font-size: 15px;
-  font-weight: 600;
+  font-size: var(--t-small);
+  font-weight: var(--w-strong);
 }
 
 .plan-price {
   display: block;
   margin-top: 4px;
-  font-size: 40px;
-  font-weight: 650;
+  font-size: var(--t-h2);
+  font-weight: var(--w-strong);
   line-height: 1;
-  letter-spacing: -0.035em;
+  letter-spacing: var(--track-h2);
 }
 
 .plan-price small {
-  margin-left: 2px;
-  font-size: 15px;
-  font-weight: 400;
+  margin-left: 4px;
+  font-size: var(--t-small);
+  font-weight: var(--w-regular);
   letter-spacing: 0;
   color: var(--muted);
 }
@@ -1192,14 +1265,14 @@ input:focus-visible {
 .plan-note {
   display: block;
   margin-top: 8px;
-  font-size: 13.5px;
-  font-weight: 550;
+  font-size: var(--t-small);
+  font-weight: var(--w-strong);
   color: var(--indigo);
 }
 
 .pricing-more {
   margin: 20px 0 0;
-  font-size: 14.5px;
+  font-size: var(--t-small);
   color: var(--muted);
 }
 
@@ -1228,7 +1301,7 @@ input:focus-visible {
     grid-column: 1 / -1;
     width: auto;
     padding: 14px 0 2px;
-    font-size: 14px;
+    font-size: var(--t-small);
   }
   .plans tbody td {
     border-top: 0;
@@ -1252,18 +1325,17 @@ input:focus-visible {
     border-top: 0;
     background: transparent;
     color: #2a1fc4;
-    font-weight: 550;
+    font-weight: var(--w-strong);
   }
   .plans tfoot .btn {
     width: 100%;
-  }
-  .plan-price {
-    font-size: 32px;
   }
 }
 
 /* Closing and footer share the ink field. */
 .closing {
+  position: relative;
+  overflow: hidden;
   padding-block: 96px 72px;
   background: var(--ink);
   color: var(--paper);
@@ -1275,12 +1347,41 @@ input:focus-visible {
   }
 }
 
+.closing .wrap {
+  position: relative;
+}
+
+/* The Outer ring, oversized and cropped by the band, centered on the
+   headline so it never sits behind the trust row. */
+.closing-ring {
+  position: absolute;
+  top: 0;
+  right: -320px;
+  width: 520px;
+  height: 520px;
+  translate: 0 -30%;
+  fill: none;
+  stroke: var(--indigo);
+  stroke-width: 46;
+  opacity: 0.55;
+}
+
+@media (width >= 1024px) {
+  .closing-ring {
+    top: 38%;
+    right: -120px;
+    width: 540px;
+    height: 540px;
+    translate: 0 -50%;
+  }
+}
+
 .closing-title {
   margin: 0 0 40px;
-  font-size: clamp(2.4rem, 5vw, 4.4rem);
-  font-weight: 650;
+  font-size: var(--t-display);
+  font-weight: var(--w-strong);
   line-height: 1;
-  letter-spacing: -0.04em;
+  letter-spacing: var(--track-display);
 }
 
 .closing-title span {
@@ -1288,7 +1389,7 @@ input:focus-visible {
 }
 
 .closing-light {
-  font-weight: 300;
+  font-weight: var(--w-light);
   color: #a9a49a;
 }
 
@@ -1299,7 +1400,8 @@ input:focus-visible {
   padding: 24px 0 0;
   list-style: none;
   border-top: 1px solid #2e2c28;
-  font-size: 15px;
+  font-size: var(--t-small);
+  line-height: 1.45;
   color: #bdb8ae;
 }
 
@@ -1323,7 +1425,7 @@ input:focus-visible {
   background: var(--ink);
   color: #8e8a84;
   border-top: 1px solid #2e2c28;
-  font-size: 14px;
+  font-size: var(--t-small);
 }
 
 .site-foot-row {
@@ -1335,6 +1437,7 @@ input:focus-visible {
 }
 
 .site-foot .brand {
+  font-size: var(--t-small);
   color: var(--paper);
 }
 
@@ -1368,8 +1471,13 @@ input:focus-visible {
   .panel-step.is-done .panel-mark {
     animation: none;
   }
+  .scribble path {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
   .btn,
-  .filter-btn {
+  .filter-btn,
+  .mock {
     transition: none;
   }
 }
