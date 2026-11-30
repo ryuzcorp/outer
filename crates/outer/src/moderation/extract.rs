@@ -67,6 +67,12 @@ pub fn collect(work: &Path, slug: &str, name: Option<&str>) -> Result<Vec<Chunk>
         if files >= MAX_FILES {
             return Err(TooLarge { files, bytes });
         }
+        // Classify first: the caps bound what the gate reads, so a file it
+        // never reviews (sourcemaps, client bundles under dist/) can't block.
+        let display = rel.replace('\\', "/");
+        let Some(kind) = classify(&display) else {
+            continue;
+        };
         let full = work.join(rel);
         let meta = match std::fs::metadata(&full) {
             Ok(m) => m,
@@ -78,10 +84,6 @@ pub fn collect(work: &Path, slug: &str, name: Option<&str>) -> Result<Vec<Chunk>
                 bytes,
             });
         }
-        let display = rel.replace('\\', "/");
-        let Some(kind) = classify(&display) else {
-            continue;
-        };
         files += 1;
         let raw = match std::fs::read(&full) {
             Ok(b) => b,
@@ -750,6 +752,21 @@ mod tests {
         let refs: Vec<(&str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let dir = worktree(&refs);
         assert!(collect(dir.path(), "s", None).is_err());
+    }
+
+    #[test]
+    fn unreviewed_build_files_never_hit_the_size_cap() {
+        // A hidden sourcemap and a client chunk over the per-file cap: the
+        // gate never reads either, so the deploy must not block on them.
+        let big = "x".repeat(300 * 1024);
+        let dir = worktree(&[
+            ("dist/client/assets/dist-abc.js.map", &big),
+            ("dist/client/assets/dist-abc.js", &big),
+            ("dist/ssr/assets/server.js", &big),
+            ("pages/ok.ts", "const a = 'clean';"),
+        ]);
+        let got = collect(dir.path(), "s", None).unwrap();
+        assert!(texts(&got).contains(&("pages/ok.ts", 1, "clean")));
     }
 
     #[test]
