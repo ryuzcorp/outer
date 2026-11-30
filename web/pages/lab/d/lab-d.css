@@ -1336,6 +1336,7 @@ input:focus-visible {
   right: -48px;
   width: 176px;
   height: auto;
+  opacity: 0.5;
   pointer-events: none;
   user-select: none;
 }
@@ -1412,10 +1413,6 @@ input:focus-visible {
 .site-foot .brand {
   font-size: var(--t-small);
   color: var(--paper);
-}
-
-.site-foot .brand img {
-  opacity: 0.5;
 }
 
 .site-foot nav {
