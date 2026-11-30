@@ -14,6 +14,7 @@ import {
   SearchIcon,
   SortIcon,
 } from "../../icons.tsx";
+import { onPopoverToggle, syncPopoverSummary } from "../../popover.ts";
 import type { D1Column, D1Filter, D1FilterOp, D1RowsQuery } from "./types.ts";
 import {
   FILTER_OP_LABELS,
@@ -24,7 +25,12 @@ import {
 } from "./state.ts";
 
 const closePopover = (id: string) => {
-  document.getElementById(id)?.removeAttribute("open");
+  const details = document.getElementById(id);
+  // Runtime-checked: only a `<details>` popover has this id.
+  if (details instanceof HTMLDetailsElement) {
+    details.removeAttribute("open");
+    syncPopoverSummary(details);
+  }
 };
 
 const FilterPopover = ({
@@ -39,10 +45,12 @@ const FilterPopover = ({
   const rows = atom<D1Filter[]>(applied);
 
   return (
-    <details class="dropdown" id="d1-filter-popover">
+    <details class="dropdown" id="d1-filter-popover" data-popover ontoggle={(e: Event) => onPopoverToggle(e)}>
       <summary
         class="btn btn-sm btn-ghost gap-1"
         aria-label="Filter rows"
+        aria-expanded="false"
+        aria-controls="d1-filter-menu"
         title="Filter rows"
       >
         <FilterIcon />
@@ -51,7 +59,7 @@ const FilterPopover = ({
           <span class="badge badge-sm">{applied.length}</span>
         ) : null}
       </summary>
-      <div class="dropdown-content bg-base-100 border-base-300 rounded-box z-50 mt-1 w-[30rem] max-w-[92vw] border p-3 shadow-lg">
+      <div id="d1-filter-menu" class="dropdown-content bg-base-100 border-base-300 rounded-box z-50 mt-1 w-[30rem] max-w-[92vw] border p-3 shadow-lg">
         <div class="flex flex-col gap-2">
           {rows().map((row, index) => (
             <div
@@ -194,10 +202,12 @@ const SortPopover = ({
   const desc = atom(applied?.desc ?? false);
 
   return (
-    <details class="dropdown" id="d1-sort-popover">
+    <details class="dropdown" id="d1-sort-popover" data-popover ontoggle={(e: Event) => onPopoverToggle(e)}>
       <summary
         class="btn btn-sm btn-ghost gap-1"
         aria-label="Sort rows"
+        aria-expanded="false"
+        aria-controls="d1-sort-menu"
         title="Sort rows"
       >
         <SortIcon />
@@ -208,7 +218,7 @@ const SortPopover = ({
           </span>
         ) : null}
       </summary>
-      <div class="dropdown-content bg-base-100 border-base-300 rounded-box z-50 mt-1 flex w-72 flex-col gap-3 border p-3 shadow-lg">
+      <div id="d1-sort-menu" class="dropdown-content bg-base-100 border-base-300 rounded-box z-50 mt-1 flex w-72 flex-col gap-3 border p-3 shadow-lg">
         <label class="flex flex-col gap-1 text-sm">
           Column
           <select

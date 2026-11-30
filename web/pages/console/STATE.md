@@ -29,3 +29,42 @@ each: states, writer, known gap.
 - D1 grid/editor (`views/d1.tsx` local state); gap: no shell keying.
 - URL route + overlays (`route` atom, `mergeRoute`/`readRoute`, drawer,
   palette, create/account modals); gap: overlays live outside the route.
+
+## Popovers and menus (shared dismiss contract)
+
+- One open at a time: shell rail menus share `Ui.openMenu`
+  (`create`|`account`|null, toggled via `togglePopover` in
+  `_islands/popover.ts`); D1 filter/sort are native `<details
+  data-popover>` and close each other in `onPopoverToggle`. A
+  `outer:popover-opened` event bridges the two kinds both ways (shell
+  open closes details; details open closes the shell menu).
+- Outside pointer down, Escape (focus returns to the trigger), item
+  select, and route change (`navigate` + `popstate`) close every popover.
+- The WebMCP confirm dialog closes on Escape/backdrop and takes focus on
+  open — its tool names and confirm behaviour are unchanged.
+- Viewport: the rail-foot account menu opens upward on desktop
+  (`console.css`, `width >= 768px`) and below the top bar on mobile;
+  rail menus cap height and scroll on short screens; D1 filter/sort pin
+  to the viewport edges under 640px. No new dependency: daisyUI
+  dropdown classes + CSS + native `<details>`, with the pure placement
+  math (`placePopover`) unit-tested in `_islands/popover.test.ts`.
+
+## Information architecture (user + agent friendly)
+
+- Admin destinations live in one list: `ADMIN_VIEWS` in
+  `_islands/admin-nav.tsx`, rendered both as account-menu entries and as
+  the admin branch section nav (`AdminSectionNav`; hidden until a second
+  entry lands, so the parallel Users view slots in with one line).
+- The rail account menu deep-links Connections & keys and Usage & plan
+  (one click from anywhere), not just the Account hub tab.
+- Mobile tab rows (app views, account tabs) are `<nav>` with
+  `aria-current`, not fake tablists; Errors status/source filters are
+  `role="group"` with `aria-pressed` (they filter one list, they are not
+  tabs); deploy rows keep one toggle button each with `aria-expanded`,
+  and the header Roll-back button is no longer nested inside it.
+- Audited, unchanged on purpose: one `<h1>` per view (shell `main-title`;
+  views render `h2` card titles / `h3` subheads only), sidebar group
+  order (App, Data), overview card order (deploy → actions → errors →
+  stats), per-panel loading skeletons / empty states / `role="alert"`
+  errors, labelled controls and descriptive button text throughout; no
+  WebMCP tool renamed.
