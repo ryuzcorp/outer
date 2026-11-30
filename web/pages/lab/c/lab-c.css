@@ -1,0 +1,306 @@
+/* Lab C — "Your agent ships. Outer runs it."
+   Standalone landing prototype (no Blume stylesheet): Tailwind v4 plus
+   daisyUI 5, installed per https://daisyui.com/docs/install/astro/ —
+   `@import "tailwindcss"` plus the Vite plugin Blume already wires, and
+   `@source "."` pins Tailwind's content scan to this directory (the same
+   setup as pages/console/console.css).
+   Custom themes per https://daisyui.com/docs/themes/ : `shipyard`
+   (default, dark console aesthetic: deep-navy canvas, indigo panels,
+   brand-gradient accents) and `shipyard-light` (same layout on a soft
+   light canvas). Surfaces use theme variables (`--color-base-*`), so
+   both themes apply with no extra rules.
+   Component styling is daisyUI class names in the Astro markup and the
+   islands; what remains here is brand glue (gradient text/buttons, hero
+   backdrop, terminal frame, timeline rails, chips) plus a11y helpers.
+   No `style=` attributes anywhere. */
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "tailwindcss";
+
+@source ".";
+
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+@plugin "daisyui" {
+  themes: false;
+  exclude: scrollbar;
+}
+
+@plugin "daisyui/theme" {
+  name: "shipyard";
+  default: true;
+  color-scheme: dark;
+  --color-base-100: oklch(24% 0.035 275);
+  --color-base-200: oklch(17.5% 0.028 275);
+  --color-base-300: oklch(30% 0.045 275);
+  --color-base-content: oklch(94% 0.015 275);
+  --color-primary: oklch(72% 0.16 280);
+  --color-primary-content: oklch(17.5% 0.028 275);
+  --color-secondary: oklch(70% 0.04 280);
+  --color-secondary-content: oklch(17.5% 0.028 275);
+  --color-accent: oklch(72% 0.13 245);
+  --color-accent-content: oklch(17% 0.03 260);
+  --color-neutral: oklch(94% 0.015 275);
+  --color-neutral-content: oklch(20% 0.03 275);
+  --color-info: oklch(72% 0.13 245);
+  --color-info-content: oklch(17% 0.03 260);
+  --color-success: oklch(75% 0.15 155);
+  --color-success-content: oklch(17% 0.03 160);
+  --color-warning: oklch(80% 0.14 80);
+  --color-warning-content: oklch(20% 0.03 80);
+  --color-error: oklch(70% 0.17 25);
+  --color-error-content: oklch(17% 0.02 25);
+  --radius-selector: 0.625rem;
+  --radius-field: 0.625rem;
+  --radius-box: 1.25rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 1;
+  --noise: 0;
+}
+
+@plugin "daisyui/theme" {
+  name: "shipyard-light";
+  color-scheme: light;
+  --color-base-100: oklch(100% 0 0);
+  --color-base-200: oklch(96% 0.008 280);
+  --color-base-300: oklch(91% 0.015 280);
+  --color-base-content: oklch(24% 0.04 275);
+  --color-primary: oklch(48% 0.24 275);
+  --color-primary-content: oklch(100% 0 0);
+  --color-secondary: oklch(48% 0.03 280);
+  --color-secondary-content: oklch(100% 0 0);
+  --color-accent: oklch(60% 0.16 245);
+  --color-accent-content: oklch(100% 0 0);
+  --color-neutral: oklch(24% 0.04 275);
+  --color-neutral-content: oklch(96% 0.008 280);
+  --color-info: oklch(60% 0.16 245);
+  --color-info-content: oklch(100% 0 0);
+  --color-success: oklch(55% 0.14 155);
+  --color-success-content: oklch(100% 0 0);
+  --color-warning: oklch(65% 0.14 80);
+  --color-warning-content: oklch(24% 0.04 80);
+  --color-error: oklch(55% 0.19 25);
+  --color-error-content: oklch(100% 0 0);
+  --radius-selector: 0.625rem;
+  --radius-field: 0.625rem;
+  --radius-box: 1.25rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 1;
+  --noise: 0;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: var(--color-base-200);
+  color: var(--color-base-content);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* --- Brand ----------------------------------------------------------- */
+
+.grad-text {
+  background: linear-gradient(92deg, #7c86ff 0%, #34a5ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+[data-theme="shipyard-light"] .grad-text {
+  background: linear-gradient(92deg, #4634ff 0%, #1f8fe8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.btn-grad {
+  background: linear-gradient(92deg, #4634ff 0%, #2f7df6 100%);
+  border-color: transparent;
+  color: #fff;
+}
+
+.btn-grad:hover {
+  filter: brightness(1.1);
+}
+
+.brand-mark {
+  background: linear-gradient(135deg, #4634ff 0%, #34a5ff 100%);
+}
+
+/* --- Hero backdrop: faint console grid + indigo glow ------------------ */
+
+.hero-bg {
+  background-image:
+    radial-gradient(ellipse 60% 45% at 50% -5%, oklch(55% 0.2 275 / 0.22), transparent 70%),
+    linear-gradient(var(--color-base-300) 1px, transparent 1px),
+    linear-gradient(90deg, var(--color-base-300) 1px, transparent 1px);
+  background-size: 100% 100%, 44px 44px, 44px 44px;
+  mask-image: linear-gradient(to bottom, black 55%, transparent 100%);
+  opacity: 0.5;
+}
+
+[data-theme="shipyard-light"] .hero-bg {
+  background-image:
+    radial-gradient(ellipse 60% 45% at 50% -5%, oklch(65% 0.18 275 / 0.25), transparent 70%),
+    linear-gradient(var(--color-base-300) 1px, transparent 1px),
+    linear-gradient(90deg, var(--color-base-300) 1px, transparent 1px);
+  opacity: 0.6;
+}
+
+/* --- Terminal + console cards ----------------------------------------- */
+
+.term-frame {
+  background: var(--color-base-100);
+  border: 1px solid var(--color-base-300);
+  border-radius: var(--radius-box);
+  box-shadow: 0 24px 64px -24px oklch(40% 0.18 275 / 0.45);
+}
+
+.term-bar {
+  border-bottom: 1px solid var(--color-base-300);
+}
+
+.term-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 9999px;
+}
+
+/* --- Deploy timeline rails -------------------------------------------- */
+
+.tl-node {
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--color-base-300);
+  background: var(--color-base-200);
+  color: var(--color-secondary);
+  flex-shrink: 0;
+}
+
+.tl-node.is-done {
+  background: var(--color-success);
+  border-color: var(--color-success);
+  color: var(--color-success-content);
+}
+
+.tl-node.is-active {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-content);
+}
+
+.tl-rail {
+  width: 2px;
+  flex: 1;
+  min-height: 14px;
+  background: var(--color-base-300);
+  border-radius: 2px;
+}
+
+.tl-rail.is-done {
+  background: var(--color-success);
+}
+
+.live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: var(--color-success);
+  animation: live-ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+@keyframes live-ping {
+  0% {
+    box-shadow: 0 0 0 0 oklch(75% 0.15 155 / 0.6);
+  }
+  70% {
+    box-shadow: 0 0 0 9px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* --- Misc -------------------------------------------------------------- */
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  background: var(--color-base-100);
+  color: var(--color-base-content);
+  padding: 8px 12px;
+  border-radius: 0 0 8px 8px;
+  z-index: 100;
+}
+
+.skip-link:focus {
+  left: 12px;
+}
+
+.card-lift {
+  transition: transform 160ms ease, border-color 160ms ease;
+}
+
+.card-lift:hover {
+  transform: translateY(-2px);
+  border-color: var(--color-primary);
+}
+
+.tick-yes {
+  color: var(--color-success);
+}
+
+.tick-no {
+  color: var(--color-secondary);
+  opacity: 0.7;
+}
+
+/* Visible keyboard focus on custom interactive pieces (daisyUI covers
+   its own components). */
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .live-dot,
+  .spin {
+    animation: none;
+  }
+  .card-lift {
+    transition: none;
+  }
+  .card-lift:hover {
+    transform: none;
+  }
+}

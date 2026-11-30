@@ -18,11 +18,11 @@ export default defineConfig({
       mono: "geist-mono",
     },
   },
-  // Ilha islands in the console pages (`pages/console/`): Astro renders
-  // them server-side and hydrates them in the browser (`client:load`).
-  // The islands use the automatic JSX runtime (`jsxImportSource: ilha`,
-  // see web/tsconfig.json).
-  integrations: [ilha({ include: ["**/console/**"] })],
+  // Ilha islands in the console pages (`pages/console/`) and the landing
+  // prototypes (`pages/lab/`): Astro renders them server-side and hydrates
+  // them in the browser (`client:load`). The islands use the automatic JSX
+  // runtime (`jsxImportSource: ilha`, see web/tsconfig.json).
+  integrations: [ilha({ include: ["**/console/**", "**/lab/**"] })],
   // The console islands are Ilha, not React: the project-wide React
   // Compiler pass (oxc-transform-react) would otherwise compile their JSX
   // against React's runtime and break hydration. Blume's own React islands

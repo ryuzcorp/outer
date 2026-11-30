@@ -1,0 +1,352 @@
+---
+import { Mosaic } from "./_islands/mosaic";
+import { CopyUrl } from "./_islands/copyurl";
+import {
+  ClipboardIcon,
+  DatabaseIcon,
+  DownloadIcon,
+  EyeOffIcon,
+  GlobeIcon,
+  MailIcon,
+  MessageIcon,
+  ShareIcon,
+  ShieldIcon,
+  SparkleIcon,
+  UndoIcon,
+  UsersIcon,
+  ClockIcon,
+} from "./_islands/icons";
+import "./lab-b.css";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Outer is an app cloud your AI agent builds on. Describe the app you need and get back a live link in minutes."
+    />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>Made by asking · Outer</title>
+  </head>
+  <body>
+    <a href="#main" class="skip-link">Skip to content</a>
+
+    <header class="sticky top-0 z-40 border-b border-base-300/70 bg-base-100/90 backdrop-blur">
+      <div class="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3 sm:px-6">
+        <a href="#top" class="flex items-center gap-2 font-semibold">
+          <img src="/logo.svg" alt="Outer" class="size-7" width="28" height="28" />
+          <span>Outer</span>
+        </a>
+        <nav class="ml-4 hidden items-center gap-5 text-sm md:flex" aria-label="Page">
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="#ideas">Ideas</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="#how">How it works</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="#included">What&apos;s included</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="#pricing">Pricing</a>
+        </nav>
+        <div class="ml-auto flex items-center gap-2">
+          <a href="/console" class="btn btn-ghost btn-sm max-sm:hidden">Open Console</a>
+          <a href="/get-started/connect" class="btn brand-btn btn-sm">Connect your agent</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero -->
+      <section id="top" class="relative overflow-hidden">
+        <div class="hero-dots absolute inset-0" aria-hidden="true"></div>
+        <div class="relative mx-auto max-w-6xl px-4 pb-10 pt-14 text-center sm:px-6 sm:pt-20">
+          <p class="badge badge-accent badge-soft mb-5 gap-1.5 px-3 py-3 text-xs font-semibold">
+            <SparkleIcon size={14} /> Made by asking · Open beta
+          </p>
+          <h1 class="mx-auto max-w-3xl text-4xl font-bold leading-[1.08] tracking-tight sm:text-5xl lg:text-6xl">
+            The little apps your life needs, <span class="brand-text">built by just asking.</span>
+          </h1>
+          <p class="mx-auto mt-5 max-w-2xl text-lg leading-relaxed opacity-80">
+            Outer is an app cloud your AI agent builds on. Describe what you want — a sign-up
+            sheet, a family chore chart, a booking page — and your agent builds it and hands
+            back a live link in minutes. No code, no setup.
+          </p>
+          <div class="mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row">
+            <a href="/get-started/connect" class="btn brand-btn btn-lg w-full sm:w-auto">Connect your agent</a>
+            <a href="#ideas" class="btn btn-outline btn-lg w-full sm:w-auto">See what people ask for</a>
+          </div>
+          <p class="mt-4 text-sm opacity-60">Free to start — all you need is an email address.</p>
+
+          <div
+            class="float-slow mx-auto mt-8 flex max-w-xl items-start gap-3 rounded-box border border-base-300 bg-base-100 px-4 py-3 text-left lift"
+            aria-label="Example: a short conversation that ends with a live app link"
+          >
+            <span class="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-base-200">
+              <MessageIcon size={16} />
+            </span>
+            <div class="min-w-0 text-sm">
+              <p class="rounded-2xl rounded-tl-md bg-base-200 px-3 py-2">
+                I need a sign-up sheet for Saturday yoga, 20 spots, with a waitlist…
+              </p>
+              <p class="mt-2 rounded-2xl rounded-tl-md border border-primary/30 bg-primary/5 px-3 py-2">
+                Done — <span class="font-mono text-[13px] font-medium">saturday-yoga.outer.now</span> is
+                live. Say the word and I&apos;ll add reminders.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Mosaic -->
+      <section id="ideas" aria-labelledby="ideas-heading" class="mx-auto max-w-6xl scroll-mt-20 px-4 py-14 sm:px-6">
+        <div class="mx-auto mb-8 max-w-2xl text-center">
+          <h2 id="ideas-heading" class="text-3xl font-bold tracking-tight sm:text-4xl">Every one of these started as a single sentence.</h2>
+          <p class="mt-3 text-lg opacity-75">
+            Real apps with sign-ins, saved data and daily backups — not mockups. Filter by who
+            they&apos;re for, or step through the prompts that made them.
+          </p>
+        </div>
+        <Mosaic client:load />
+      </section>
+
+      <!-- How it works -->
+      <section id="how" aria-labelledby="how-heading" class="scroll-mt-20 border-y border-base-300/70 bg-base-200/60">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
+          <div class="mx-auto mb-10 max-w-2xl text-center">
+            <h2 id="how-heading" class="text-3xl font-bold tracking-tight sm:text-4xl">From sentence to live link in three steps.</h2>
+            <p class="mt-3 text-lg opacity-75">If you can describe it, you can ship it.</p>
+          </div>
+          <ol class="grid gap-5 md:grid-cols-3">
+            <li class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift">
+              <span class="flex size-10 items-center justify-center rounded-full bg-primary font-mono text-sm font-bold text-primary-content" aria-hidden="true">1</span>
+              <h3 class="text-xl font-semibold">Connect your AI</h3>
+              <p class="text-[15px] opacity-75">
+                Point your agent at Outer. Works with Claude, ChatGPT, Codex, or any MCP client —
+                your agent signs in and gets building.
+              </p>
+              <div class="mt-auto pt-2">
+                <CopyUrl client:load id="lab-b-how-copy" />
+                <a href="/get-started/connect" class="link link-primary mt-3 inline-block text-sm">Setup guide →</a>
+              </div>
+            </li>
+            <li class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift">
+              <span class="flex size-10 items-center justify-center rounded-full bg-primary font-mono text-sm font-bold text-primary-content" aria-hidden="true">2</span>
+              <h3 class="text-xl font-semibold">Describe what you want</h3>
+              <p class="text-[15px] opacity-75">
+                Plain words are the whole spec. Your agent asks follow-ups, then builds the app,
+                the database, and the emails around it.
+              </p>
+              <div class="mt-auto rounded-xl bg-base-200/80 p-3 pt-2 text-[13px]" aria-hidden="true">
+                <p class="rounded-xl rounded-tl-md bg-base-100 px-3 py-2 shadow-sm">…and text me when a spot opens up</p>
+                <p class="mt-2 rounded-xl rounded-tl-md bg-base-100 px-3 py-2 shadow-sm">On it — waitlist + texts added ✓</p>
+              </div>
+            </li>
+            <li class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift">
+              <span class="flex size-10 items-center justify-center rounded-full bg-primary font-mono text-sm font-bold text-primary-content" aria-hidden="true">3</span>
+              <h3 class="text-xl font-semibold">Share the link</h3>
+              <p class="text-[15px] opacity-75">
+                Your app lives at <span class="font-mono text-[13px]">&lt;name&gt;.outer.now</span>.
+                Send the link to the family, the team, or the whole internet.
+              </p>
+              <div class="mt-auto overflow-hidden rounded-xl border border-base-300 bg-base-100" aria-hidden="true">
+                <div class="flex items-center gap-1.5 border-b border-base-200 bg-base-200/60 px-3 py-2">
+                  <span class="size-2 rounded-full bg-base-300"></span>
+                  <span class="size-2 rounded-full bg-base-300"></span>
+                  <span class="size-2 rounded-full bg-base-300"></span>
+                </div>
+                <div class="flex items-center gap-2 p-3">
+                  <span class="min-w-0 flex-1 truncate rounded-lg bg-base-200 px-3 py-1.5 font-mono text-xs">saturday-yoga.outer.now</span>
+                  <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-content">
+                    <ShareIcon size={15} />
+                  </span>
+                </div>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- Real app bento -->
+      <section id="included" aria-labelledby="included-heading" class="mx-auto max-w-6xl scroll-mt-20 px-4 py-14 sm:px-6">
+        <div class="mx-auto mb-10 max-w-2xl text-center">
+          <p class="mb-2 text-sm font-semibold uppercase tracking-widest text-primary">Under the hood</p>
+          <h2 id="included-heading" class="text-3xl font-bold tracking-tight sm:text-4xl">Not a page. A real app.</h2>
+          <p class="mt-3 text-lg opacity-75">
+            Hosting sites put words on a screen. Outer apps do things: remember, remind, welcome
+            people back. The essential parts come with every app.
+          </p>
+        </div>
+        <div class="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+          <article class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift-hover">
+            <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary"><DatabaseIcon /></span>
+            <h3 class="text-lg font-semibold">It remembers everything</h3>
+            <p class="text-[15px] opacity-75">Sign-ups, orders, RSVPs — everything people enter is saved in a real database.</p>
+            <div class="mt-auto overflow-hidden rounded-xl border border-base-200 text-[11px]" aria-hidden="true">
+              <div class="grid grid-cols-3 gap-px bg-base-200 font-semibold">
+                <span class="bg-base-100 px-2 py-1">Name</span><span class="bg-base-100 px-2 py-1">Spots</span><span class="bg-base-100 px-2 py-1">Paid</span>
+              </div>
+              <div class="grid grid-cols-3 gap-px bg-base-200">
+                <span class="bg-base-100 px-2 py-1">Priya</span><span class="bg-base-100 px-2 py-1">2</span><span class="bg-base-100 px-2 py-1">✓</span>
+                <span class="bg-base-100 px-2 py-1">Tom</span><span class="bg-base-100 px-2 py-1">1</span><span class="bg-base-100 px-2 py-1">✓</span>
+              </div>
+            </div>
+          </article>
+          <article class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift-hover">
+            <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary"><UsersIcon /></span>
+            <h3 class="text-lg font-semibold">People can sign in</h3>
+            <p class="text-[15px] opacity-75">Members get their own accounts, so the app knows who&apos;s who.</p>
+            <div class="mt-auto rounded-xl border border-base-200 bg-base-200/60 p-3" aria-hidden="true">
+              <p class="rounded-lg bg-base-100 px-2 py-1.5 text-[11px] opacity-70">you@example.com</p>
+              <p class="mt-1.5 rounded-lg bg-base-100 px-2 py-1.5 text-[11px] opacity-70">••••••••</p>
+              <p class="mt-1.5 rounded-lg bg-primary px-2 py-1.5 text-center text-[11px] font-semibold text-primary-content">Sign in</p>
+            </div>
+          </article>
+          <article class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift-hover">
+            <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary"><MailIcon /></span>
+            <h3 class="text-lg font-semibold">It sends email</h3>
+            <p class="text-[15px] opacity-75">Confirmations, reminders and digests go out on their own — and you get notified too.</p>
+            <div class="mt-auto rounded-xl border border-base-200 bg-base-100 p-3" aria-hidden="true">
+              <p class="text-[11px] font-semibold">You&apos;re on the list!</p>
+              <p class="mt-0.5 text-[11px] opacity-70">Saturday yoga · 9:00 AM · spot 14 of 20…</p>
+            </div>
+          </article>
+          <article class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift-hover">
+            <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary"><ClockIcon /></span>
+            <h3 class="text-lg font-semibold">It works on a schedule</h3>
+            <p class="text-[15px] opacity-75">Morning digests, weekly reminders, nightly tidy-ups — jobs run while you sleep.</p>
+            <div class="mt-auto flex flex-col gap-1.5 text-[11px]" aria-hidden="true">
+              <p class="flex items-center justify-between rounded-lg bg-base-200/70 px-2 py-1.5"><span>Morning digest</span><span class="font-mono opacity-60">7:00</span></p>
+              <p class="flex items-center justify-between rounded-lg bg-base-200/70 px-2 py-1.5"><span>Spot reminders</span><span class="font-mono opacity-60">Fri 18:00</span></p>
+            </div>
+          </article>
+          <article class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift-hover">
+            <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary"><ClipboardIcon /></span>
+            <h3 class="text-lg font-semibold">Backed up every day</h3>
+            <p class="text-[15px] opacity-75">Daily backups are automatic, and you can roll back any change in one step.</p>
+            <div class="mt-auto flex items-center gap-1.5 px-1" aria-hidden="true">
+              <span class="size-2.5 rounded-full bg-success"></span>
+              <span class="h-px flex-1 bg-base-300"></span>
+              <span class="size-2.5 rounded-full bg-success"></span>
+              <span class="h-px flex-1 bg-base-300"></span>
+              <span class="size-2.5 rounded-full bg-success"></span>
+              <span class="h-px flex-1 bg-base-300"></span>
+              <span class="rounded-full bg-base-200 px-2 py-0.5 font-mono text-[10px]">today</span>
+            </div>
+          </article>
+          <article class="flex flex-col gap-3 rounded-box border border-base-300 bg-base-100 p-6 lift-hover">
+            <span class="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary"><GlobeIcon /></span>
+            <h3 class="text-lg font-semibold">Lives at your own address</h3>
+            <p class="text-[15px] opacity-75">
+              Share <span class="font-mono text-[13px]">&lt;name&gt;.outer.now</span> today — or bring
+              a custom domain on Pro.
+            </p>
+            <div class="mt-auto flex items-center gap-2 rounded-xl border border-base-200 bg-base-200/60 p-2.5" aria-hidden="true">
+              <span class="size-2 rounded-full bg-success"></span>
+              <span class="min-w-0 flex-1 truncate rounded-lg bg-base-100 px-2 py-1 font-mono text-[11px]">saturday-yoga.outer.now</span>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Trust strip -->
+      <section aria-label="Why you can trust it" class="border-y border-base-300/70 bg-base-200/60">
+        <div class="mx-auto grid max-w-6xl gap-6 px-4 py-10 sm:grid-cols-2 sm:px-6 lg:grid-cols-4">
+          <div class="flex items-start gap-3">
+            <span class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-base-100 text-primary lift"><DownloadIcon size={18} /></span>
+            <div><p class="font-semibold">Yours to keep</p><p class="text-sm opacity-70">Export the code anytime. You own your app and your data.</p></div>
+          </div>
+          <div class="flex items-start gap-3">
+            <span class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-base-100 text-primary lift"><ShieldIcon size={18} /></span>
+            <div><p class="font-semibold">Checked before it goes live</p><p class="text-sm opacity-70">Every deploy is verified before anyone sees it.</p></div>
+          </div>
+          <div class="flex items-start gap-3">
+            <span class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-base-100 text-primary lift"><UndoIcon size={18} /></span>
+            <div><p class="font-semibold">Undo anything</p><p class="text-sm opacity-70">Changed your mind? Roll back any deploy in one step.</p></div>
+          </div>
+          <div class="flex items-start gap-3">
+            <span class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-base-100 text-primary lift"><EyeOffIcon size={18} /></span>
+            <div><p class="font-semibold">Private by default</p><p class="text-sm opacity-70">Apps are unlisted until you share the link.</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Pricing -->
+      <section id="pricing" aria-labelledby="pricing-heading" class="mx-auto max-w-6xl scroll-mt-20 px-4 py-14 sm:px-6">
+        <div class="mx-auto mb-10 max-w-2xl text-center">
+          <h2 id="pricing-heading" class="text-3xl font-bold tracking-tight sm:text-4xl">Start free. Grow when it matters.</h2>
+          <p class="mt-3 text-lg opacity-75">No credit card to start — just your email.</p>
+        </div>
+        <div class="mx-auto grid max-w-4xl gap-5 md:grid-cols-2">
+          <article class="flex flex-col rounded-box border border-base-300 bg-base-100 p-7">
+            <h3 class="text-xl font-semibold">Free</h3>
+            <p class="mt-1"><span class="text-4xl font-bold">$0</span><span class="opacity-60"> / forever</span></p>
+            <p class="mt-2 text-[15px] opacity-75">For trying ideas and little family tools.</p>
+            <ul class="mt-5 flex flex-col gap-2.5 text-[15px]">
+              <li>✓ 2 apps</li>
+              <li>✓ 40 code changes a day</li>
+              <li>✓ Unlisted links with a small Outer badge</li>
+              <li>✓ Daily backups, kept for 3 days</li>
+              <li>✓ 100 MB database · 250 MB files</li>
+            </ul>
+            <a href="/get-started/connect" class="btn btn-outline mt-6 w-full">Start for free</a>
+          </article>
+          <article class="relative flex flex-col rounded-box border-2 border-primary bg-base-100 p-7 lift">
+            <p class="badge brand-btn absolute -top-3.5 left-6 border-none font-semibold"> Early users save 50% </p>
+            <h3 class="text-xl font-semibold">Pro</h3>
+            <p class="mt-1">
+              <span class="text-4xl font-bold">$4</span><span class="opacity-60"> / month early price</span>
+            </p>
+            <p class="text-sm opacity-60">($8/month once the promo ends — you keep the $4 rate.)</p>
+            <p class="mt-2 text-[15px] opacity-75">For clubs, teams and small businesses that rely on it.</p>
+            <ul class="mt-5 flex flex-col gap-2.5 text-[15px]">
+              <li>✓ 20 apps that stay awake</li>
+              <li>✓ Public, searchable pages with no badge</li>
+              <li>✓ PIN / password gate and custom domain</li>
+              <li>✓ Preview changes on a copy before they go live</li>
+              <li>✓ 30-day logs · backups kept 30 days, restore any day</li>
+              <li>✓ 5 GB database · 25 GB files</li>
+            </ul>
+            <a href="/get-started/connect" class="btn brand-btn mt-6 w-full">Go Pro</a>
+          </article>
+        </div>
+        <p class="mt-6 text-center text-sm opacity-70">
+          <a href="/account/plans" class="link link-primary">Full plan detail →</a>
+        </p>
+      </section>
+
+      <!-- Closing CTA -->
+      <section aria-labelledby="cta-heading" class="mx-auto max-w-6xl px-4 pb-16 sm:px-6">
+        <div class="relative overflow-hidden rounded-box bg-neutral px-6 py-12 text-center text-neutral-content sm:py-16">
+          <div class="hero-dots absolute inset-0 opacity-40" aria-hidden="true"></div>
+          <div class="relative">
+            <h2 id="cta-heading" class="mx-auto max-w-2xl text-3xl font-bold tracking-tight sm:text-4xl">
+              Ask for it this afternoon. Use it tonight.
+            </h2>
+            <p class="mx-auto mt-3 max-w-xl opacity-75">
+              Connect your agent, describe the app, share the link. That&apos;s the whole process.
+            </p>
+            <div class="mt-7 flex flex-col items-center justify-center gap-3 sm:flex-row">
+              <a href="/get-started/connect" class="btn brand-btn btn-lg w-full sm:w-auto">Connect your agent</a>
+              <a href="/console" class="btn btn-outline btn-lg w-full text-neutral-content sm:w-auto">Open Console</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-base-300/70">
+      <div class="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 py-8 sm:flex-row sm:px-6">
+        <p class="flex items-center gap-2 text-sm">
+          <img src="/logo.svg" alt="" class="size-5" width="20" height="20" aria-hidden="true" />
+          <span class="font-semibold">Outer</span>
+          <span class="opacity-60">— the app cloud your agent builds on.</span>
+        </p>
+        <nav class="flex items-center gap-5 text-sm" aria-label="Footer">
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/get-started/quickstart">Docs</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/console">Console</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/terms">Terms</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/privacy">Privacy</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

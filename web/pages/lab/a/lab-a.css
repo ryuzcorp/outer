@@ -1,0 +1,198 @@
+/* Lab A ("Ask. It's live.") stylesheet.
+   Standalone (no Blume stylesheet): Tailwind v4 plus daisyUI 5, installed
+   per https://daisyui.com/docs/install/astro/ — `@import "tailwindcss"`
+   plus the Vite plugin Blume already wires, and `@source "."` pins
+   Tailwind's content scan to this directory (same reason as console.css:
+   Blume's Vite does not see the island `.tsx` otherwise). Nothing in this
+   file reaches the docs: the lab shells link no Blume stylesheet.
+   Custom theme `lab-a` (light, default): white base-100 panels on a soft
+   blue-tinted base-200 canvas, brand primary #4634FF with #34A5FF accents.
+   Component styling is daisyUI class names in markup/islands; what remains
+   here is the brand gradient text, the chat-replay animation, mock-chart
+   bars, and the reduced-motion fallback. No `style=` attributes anywhere. */
+
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "tailwindcss";
+
+@source ".";
+
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+@plugin "daisyui" {
+  themes: false;
+  exclude: scrollbar;
+}
+
+@plugin "daisyui/theme" {
+  name: "lab-a";
+  default: true;
+  color-scheme: light;
+  --color-base-100: oklch(100% 0 0);
+  --color-base-200: oklch(96.8% 0.006 265);
+  --color-base-300: oklch(92.5% 0.012 265);
+  --color-base-content: oklch(21% 0.02 265);
+  --color-primary: oklch(48% 0.25 265);
+  --color-primary-content: oklch(100% 0 0);
+  --color-secondary: oklch(68% 0.15 240);
+  --color-secondary-content: oklch(100% 0 0);
+  --color-accent: oklch(48% 0.25 265);
+  --color-accent-content: oklch(100% 0 0);
+  --color-neutral: oklch(21% 0.02 265);
+  --color-neutral-content: oklch(100% 0 0);
+  --color-info: oklch(62% 0.18 250);
+  --color-info-content: oklch(100% 0 0);
+  --color-success: oklch(55% 0.15 150);
+  --color-success-content: oklch(100% 0 0);
+  --color-warning: oklch(65% 0.15 80);
+  --color-warning-content: oklch(100% 0 0);
+  --color-error: oklch(55% 0.2 25);
+  --color-error-content: oklch(100% 0 0);
+  --radius-selector: 0.75rem;
+  --radius-field: 0.75rem;
+  --radius-box: 1.25rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--color-base-200);
+  color: var(--color-base-content);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Brand gradient headline span + primary-button gradient wash. */
+.brand-text {
+  background: linear-gradient(100deg, #4634ff 10%, #34a5ff 90%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.btn-brand {
+  background: linear-gradient(100deg, #4634ff, #3a78ff);
+  border-color: transparent;
+  color: #fff;
+}
+
+.btn-brand:hover {
+  filter: brightness(1.07);
+}
+
+/* Chat replay: rows fade/slide in as the island advances its step atom.
+   The island only starts the timer when the OS reports no reduced-motion
+   preference; the CSS below is the backstop (no keyframes run then). */
+@keyframes lab-a-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.chat-step {
+  animation: lab-a-rise 0.35s ease-out both;
+}
+
+@keyframes lab-a-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.live-dot {
+  animation: lab-a-pulse-dot 1.6s ease-in-out infinite;
+}
+
+/* Typing indicator: three dots. Pure CSS so the island only toggles one row. */
+@keyframes lab-a-blink {
+  0%,
+  60%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+.typing-dot {
+  animation: lab-a-blink 1.1s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+/* Mock vote bars in the mini app preview grow when the card appears. */
+@keyframes lab-a-grow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.vote-bar {
+  transform-origin: left center;
+  animation: lab-a-grow 0.6s ease-out both;
+}
+
+/* Dotted connector spine behind the "how it works" steps on desktop. */
+.steps-spine {
+  background-image: linear-gradient(to right, #c7d2fe 45%, transparent 45%);
+  background-size: 12px 2px;
+  background-repeat: repeat-x;
+  background-position: center;
+  height: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .chat-step,
+  .live-dot,
+  .typing-dot,
+  .vote-bar {
+    animation: none;
+  }
+}
