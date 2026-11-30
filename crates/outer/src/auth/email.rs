@@ -305,6 +305,36 @@ impl EmailSender {
         self.send_text_with_headers(to, subject, text, &[]).await
     }
 
+    /// [`send_text_with_headers`] with an explicit sender identity (app
+    /// notify emails). Same transport and failure contract; the caller
+    /// owns the `From` display name. The test capture keys the stored
+    /// message by recipient, like the default-identity path.
+    pub async fn send_text_from(
+        &self,
+        from: &EmailFrom,
+        to: &str,
+        subject: &str,
+        text: &str,
+        headers: &[(&str, String)],
+    ) -> Result<(), EmailError> {
+        match self {
+            Self::Cloudflare { .. } => self.post_from(from, to, subject, text, headers).await,
+            Self::Log => {
+                tracing::info!(from = %from.address, email = %to, subject = %subject, "outbound email (localhost log sender)");
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Capture { codes } => {
+                let mut stored = format!("{subject}\n\n{text}");
+                for (name, value) in headers {
+                    stored.push_str(&format!("\n{name}: {value}"));
+                }
+                codes.lock().unwrap().insert(to.to_string(), stored);
+                Ok(())
+            }
+        }
+    }
+
     /// [`send_text`] plus extra RFC headers. The Cloudflare Email Sending
     /// REST API accepts them as a `headers` object (used for
     /// `List-Unsubscribe` / `List-Unsubscribe-Post` on alert emails); the
@@ -318,7 +348,7 @@ impl EmailSender {
         headers: &[(&str, String)],
     ) -> Result<(), EmailError> {
         match self {
-            Self::Cloudflare { .. } => self.post(to, subject, text, headers).await,
+            Self::Cloudflare { from, .. } => self.post_from(from, to, subject, text, headers).await,
             Self::Log => {
                 tracing::info!(email = %to, subject = %subject, "outbound email (localhost log sender)");
                 Ok(())
@@ -346,17 +376,34 @@ impl EmailSender {
         text: &str,
         headers: &[(&str, String)],
     ) -> Result<(), EmailError> {
+        let Self::Cloudflare { from, .. } = self else {
+            unreachable!("post is only called on the Cloudflare sender");
+        };
+        self.post_from(&from.clone(), to, subject, text, headers)
+            .await
+    }
+
+    /// [`post`] with an explicit sender identity (app notify emails carry
+    /// their own `From`).
+    async fn post_from(
+        &self,
+        from: &EmailFrom,
+        to: &str,
+        subject: &str,
+        text: &str,
+        headers: &[(&str, String)],
+    ) -> Result<(), EmailError> {
         let Self::Cloudflare {
             client,
             api_base,
             account_id,
             api_token,
-            from,
             ops_hook,
             budget,
+            ..
         } = self
         else {
-            unreachable!("post is only called on the Cloudflare sender");
+            unreachable!("post_from is only called on the Cloudflare sender");
         };
         // The operator heartbeat hook (L-24), if the boot wired one: every
         // provider failure extends the `ops_email` streak, every success

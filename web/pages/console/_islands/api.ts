@@ -82,6 +82,8 @@ export interface ConsoleApp {
   adults_only: boolean;
   /** Pro keep-warm flag; stored for every plan, ignored on Free. */
   always_on: boolean;
+  /** Your own notification-email subscription for this app. */
+  notify: boolean;
   status: string;
   last_request_at: number | null;
   /** Inactivity deadline (spec §7.8), absent on Pro. */

@@ -3069,6 +3069,28 @@ async fn secrets_refuse_bad_names_reserved_values_and_strangers() {
             err["message"]
         );
     }
+    // The platform-provided notify vars refuse with their own message,
+    // before the generic reserved check: the platform injects them at
+    // every deploy, so a stored secret could never take effect.
+    for key in ["OUTER_NOTIFY_URL", "OUTER_NOTIFY_TOKEN"] {
+        let (_, bad) = call(
+            &state,
+            Some(&ana),
+            "set_secret",
+            json!({"app": "groceries", "key": key, "value": "v"}),
+        )
+        .await;
+        let err = is_error(&bad);
+        assert_eq!(err["error"], "invalid_argument", "{key}");
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains("provided by the platform"),
+            "{key}: {}",
+            err["message"]
+        );
+    }
     let (_, big) = call(
         &state,
         Some(&ana),

@@ -139,6 +139,7 @@ mod tests {
             access_hash: None,
             access_version: 0,
             adults_only: false,
+            notify_owner: true,
             preview_sha: None,
             preview_updated_at: None,
             preview_port: None,

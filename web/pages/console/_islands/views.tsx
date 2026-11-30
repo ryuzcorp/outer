@@ -37,6 +37,7 @@ import {
   type ModerationQueueItem,
 } from "./actions/admin-moderation.ts";
 import { exportActions } from "./actions/export.ts";
+import { notifyActions } from "./actions/notify.ts";
 import { secretsActions } from "./actions/secrets.ts";
 import { settingsActions } from "./actions/settings.ts";
 import { TelemetryCard, type TelemetrySummary } from "./views/telemetry.tsx";
@@ -2258,6 +2259,7 @@ export function SettingsView({
       {app.role === "owner" && <VisitorAccessCard app={app} plan={plan} onRefresh={onRefresh} />}
       {app.role === "owner" && <AdultsOnlyCard app={app} onRefresh={onRefresh} />}
       {app.role === "owner" && <KeepWarmCard app={app} plan={plan} onRefresh={onRefresh} />}
+      {!app.admin && <NotifyCard app={app} onRefresh={onRefresh} />}
       {app.role === "owner" && (
         <DomainsCard
           slug={app.slug}
@@ -2803,6 +2805,72 @@ function KeepWarmCard({
             />
             <span class="label-text min-w-0 break-words">
               {warm ? "Warm — stays awake" : "Cold — sleeps on idle"}
+            </span>
+          </label>
+        </div>
+        {error() && (
+          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
+            <span class="min-w-0 break-words">{error()}</span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function NotifyCard({
+  app,
+  onRefresh,
+}: {
+  app: AppDetail;
+  onRefresh: () => void;
+}) {
+  const pending = atom<boolean | null>(null);
+  const error = atom<string | null>(null);
+  async function change(on: boolean): Promise<void> {
+    if (on === app.notify || pending() !== null) {
+      return;
+    }
+    pending.set(true);
+    error.set(null);
+    try {
+      await notifyActions.setNotifyPreference.run({ slug: app.slug, on });
+      onRefresh();
+    } catch (err: unknown) {
+      error.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      pending.set(null);
+    }
+  }
+
+  return (
+    <section class="card card-border bg-base-100 min-w-0" aria-label="Notification emails">
+      <div class="card-body min-w-0">
+        <h2 class="card-title min-w-0 truncate" title="Notification emails">
+          Notification emails
+          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+        </h2>
+        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+          {app.role === "owner"
+            ? "The app can email you when something happens — contact forms, new signups, alerts."
+            : "The app can email you when something happens — contact forms, new signups, alerts. Your toggle only affects your own address."}
+        </p>
+        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+          Everyone subscribed shares one daily budget: 20 emails on Free, 500
+          on Pro.
+        </p>
+        <div class="form-control min-w-0">
+          <label class="label min-w-0 cursor-pointer justify-start gap-3">
+            <input
+              type="checkbox"
+              class="toggle shrink-0"
+              checked={app.notify}
+              disabled={pending() !== null}
+              onchange={(e) => void change((e.target as HTMLInputElement).checked)}
+              aria-label="Receive notification emails for this app"
+            />
+            <span class="label-text min-w-0 break-words">
+              {app.notify ? "On — you'll get these emails" : "Off — you won't get these emails"}
             </span>
           </label>
         </div>

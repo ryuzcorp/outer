@@ -1,0 +1,211 @@
+//! Console notification-email preference (feature F3).
+//!
+//! - `GET /api/console/apps/{slug}/notify`: the caller's own subscription
+//!   state (`{role, notify}`). Owners and collaborators read; anyone else
+//!   gets the owner-scoped 404, exactly like a missing app.
+//! - `POST /api/console/apps/{slug}/notify {on}`: set the caller's own
+//!   state. An owner flips `app.notify_owner`; a collaborator flips only
+//!   their own `app_collaborator.notify` row. The admin override reports
+//!   the owner role but owns no subscription, so it reads fine and refuses
+//!   the write.
+//!
+//! Session cookie only, same-origin only, role-scoped 404s — the same rules
+//! as the collaborators endpoints. A preference change is user-scoped, not
+//! an agent action, so it writes no audit row.
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+
+use super::console::{authorized_app, fetch_ok, guard, nostore_json, ok_json};
+use crate::collaborators::Role;
+use crate::http::AppState;
+use crate::mcp::McpState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route(
+        "/api/console/apps/{slug}/notify",
+        get(api_notify).post(api_notify_set),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct NotifyBody {
+    on: bool,
+}
+
+/// The caller's own subscription bit: the owner's `app.notify_owner`, a
+/// collaborator's own `app_collaborator.notify` row, the owner's bit for
+/// the admin view (it owns no subscription of its own). The collaborator
+/// match mirrors [`crate::collaborators::role`]: the account id or the
+/// normalized email, so a linked row is found either way.
+async fn own_notify(
+    pool: &sqlx::SqlitePool,
+    app: &crate::apps::App,
+    role: Role,
+    account_id: &str,
+    email: &str,
+    admin: bool,
+) -> Result<bool, Box<Response>> {
+    if admin || role == Role::Owner {
+        return Ok(app.notify_owner);
+    }
+    let notify: Option<i64> = sqlx::query_scalar(
+        "SELECT notify FROM app_collaborator \
+         WHERE app_id = ?1 AND (userId = ?2 OR email = ?3)",
+    )
+    .bind(&app.id)
+    .bind(account_id)
+    .bind(crate::auth::normalize_email(email))
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| {
+        Box::new(nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not load the preference right now",
+        ))
+    })?;
+    Ok(notify.is_some_and(|flag| flag != 0))
+}
+
+/// `GET /api/console/apps/:slug/notify`.
+async fn api_notify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Response {
+    let mcp = &state.mcp;
+    let account = match guard(&mcp.auth, &headers).await {
+        Ok(account) => account,
+        Err(res) => return *res,
+    };
+    if !fetch_ok(&headers) {
+        return nostore_json(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "same-origin requests only",
+        );
+    }
+    let authz = match authorized_app(mcp, &account, &headers, &slug, Some("notify")).await {
+        Ok(authz) => authz,
+        Err(res) => return *res,
+    };
+    let notify = match own_notify(
+        &mcp.pool,
+        &authz.app,
+        authz.role,
+        &authz.account.id,
+        &authz.account.email,
+        authz.admin,
+    )
+    .await
+    {
+        Ok(notify) => notify,
+        Err(res) => return *res,
+    };
+    ok_json(json!({
+        "app": authz.app.slug,
+        "role": match authz.role {
+            Role::Owner => "owner",
+            Role::Collaborator => "collaborator",
+        },
+        "admin": authz.admin,
+        "notify": notify,
+    }))
+}
+
+/// `POST /api/console/apps/:slug/notify {on}`.
+async fn api_notify_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(body): Json<NotifyBody>,
+) -> Response {
+    let mcp = &state.mcp;
+    let account = match guard(&mcp.auth, &headers).await {
+        Ok(account) => account,
+        Err(res) => return *res,
+    };
+    if !fetch_ok(&headers) {
+        return nostore_json(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "same-origin requests only",
+        );
+    }
+    let authz = match authorized_app(mcp, &account, &headers, &slug, None).await {
+        Ok(authz) => authz,
+        Err(res) => return *res,
+    };
+    if authz.admin {
+        return nostore_json(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "sign in as the owner or a collaborator to change notification emails",
+        );
+    }
+    if let Err(res) = set_own_notify(
+        mcp,
+        &authz.app,
+        authz.role,
+        &authz.account.id,
+        &authz.account.email,
+        body.on,
+    )
+    .await
+    {
+        return *res;
+    }
+    ok_json(json!({"notify": body.on}))
+}
+
+async fn set_own_notify(
+    mcp: &McpState,
+    app: &crate::apps::App,
+    role: Role,
+    account_id: &str,
+    email: &str,
+    on: bool,
+) -> Result<(), Box<Response>> {
+    let flag = i64::from(on);
+    let rows = if role == Role::Owner {
+        sqlx::query("UPDATE app SET notify_owner = ?1 WHERE id = ?2")
+            .bind(flag)
+            .bind(&app.id)
+            .execute(&mcp.pool)
+            .await
+    } else {
+        sqlx::query(
+            "UPDATE app_collaborator SET notify = ?1 \
+             WHERE app_id = ?2 AND (userId = ?3 OR email = ?4)",
+        )
+        .bind(flag)
+        .bind(&app.id)
+        .bind(account_id)
+        .bind(crate::auth::normalize_email(email))
+        .execute(&mcp.pool)
+        .await
+    }
+    .map_err(|_| {
+        Box::new(nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not save the preference right now",
+        ))
+    })?;
+    if rows.rows_affected() == 0 {
+        // A collaborator row vanishes only through removal, which revokes
+        // access: by the time this runs the slug reads as missing.
+        return Err(Box::new(nostore_json(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "app not found",
+        )));
+    }
+    Ok(())
+}

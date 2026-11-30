@@ -101,6 +101,7 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
         .merge(super::console_account::routes())
         .merge(super::console_billing::routes())
         .merge(super::console_collaborators::routes())
+        .merge(super::console_notify::routes())
         .with_state(state)
 }
 
@@ -933,6 +934,26 @@ async fn api_app(
         "deploys": deploys,
         "preview": preview,
     });
+    // The caller's own notify-email subscription (feature F3): the owner's
+    // bit, or the collaborator's own row. A missing row reads as off; the
+    // admin view carries the owner's bit. Best effort like the rest of this
+    // object: a ledger failure hides the card rather than failing the page.
+    v["notify"] = match role {
+        crate::collaborators::Role::Owner => json!(app.notify_owner),
+        crate::collaborators::Role::Collaborator => {
+            let own: Option<i64> = sqlx::query_scalar(
+                "SELECT notify FROM app_collaborator \
+                 WHERE app_id = ?1 AND (userId = ?2 OR email = ?3)",
+            )
+            .bind(&app.id)
+            .bind(&account.id)
+            .bind(crate::auth::normalize_email(&account.email))
+            .fetch_optional(&mcp.pool)
+            .await
+            .unwrap_or(None);
+            json!(own.is_some_and(|flag| flag != 0))
+        }
+    };
     // Inactivity deadline (spec §7.8) when it applies; Pro-owned apps
     // carry no key.
     let (owner_plan, owner_last) = crate::inactivity::owner_clock(&mcp.pool, &app.owner_id).await;
@@ -4144,6 +4165,35 @@ mod tests {
         let tools: Vec<&str> = rows.iter().map(|(tool, _, _)| tool.as_str()).collect();
         assert!(tools.contains(&"set_secret"), "{tools:?}");
         assert!(tools.contains(&"unset_secret"), "{tools:?}");
+    }
+
+    #[tokio::test]
+    async fn console_secrets_refuse_platform_notify_names() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let ana = login(&pool, "ana@example.com").await;
+        for name in ["OUTER_NOTIFY_URL", "OUTER_NOTIFY_TOKEN"] {
+            let (status, _, body) = send(
+                &app,
+                put_json(
+                    &format!("/api/console/apps/groceries/secrets/{name}"),
+                    &ana,
+                    serde_json::json!({"value": "v"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+            let body: serde_json::Value = body.parse().unwrap();
+            assert_eq!(body["error"], "invalid_argument");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("provided by the platform"),
+                "{name}: {body}"
+            );
+        }
     }
 
     #[tokio::test]

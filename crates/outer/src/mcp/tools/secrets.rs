@@ -67,6 +67,7 @@ pub async fn list_secrets(input: ListSecretsInput, ctx: &Ctx<'_>) -> Result<Valu
 pub async fn set_secret(input: SetSecretInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     secrets::check_name(&input.key).map_err(ToolError::invalid_argument)?;
+    secrets::check_platform_notify(&input.key).map_err(ToolError::invalid_argument)?;
     secrets::check_reserved(&input.key).map_err(ToolError::invalid_argument)?;
     if input.value.len() > secrets::MAX_VALUE_BYTES {
         return Err(ToolError::invalid_argument(format!(

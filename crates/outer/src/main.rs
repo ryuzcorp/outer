@@ -343,6 +343,7 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
             // first deploy (which uploads first).
             wake: None,
             secrets_key: secrets_key.clone(),
+            notify_platform_url: Some(format!("{}/v1/notify", platform_url(config))),
         },
         rt.build_concurrency,
     );
@@ -731,6 +732,7 @@ fn auth_state(config: &Config, pool: &sqlx::SqlitePool) -> anyhow::Result<outer:
             access_ttl: config.oauth_access_ttl,
             refresh_ttl: config.oauth_refresh_ttl,
             email,
+            notify_from: config.notify_from.clone(),
             is_local: config.is_local(),
             allow_loopback_fetch: false,
             behind_tunnel: !config.is_local(),
@@ -965,6 +967,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             // migrations (`cello d1` reaches the database through a node).
             wake: Some(fleets.clone()),
             secrets_key: secrets_key.clone(),
+            notify_platform_url: Some(format!("{}/v1/notify", platform_url(&config))),
         },
         rt.build_concurrency,
     );

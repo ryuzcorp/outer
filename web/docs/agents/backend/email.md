@@ -1,17 +1,54 @@
 ---
-title: Send email with Resend
-description: Send mail through Resend over HTTP — Void's native sender is not available on Outer.
+title: Send email from your app
+description: Notify the app's owner and collaborators over HTTP with no key; Resend for anyone else.
 ---
 
-**Verdict: not available natively — use Resend.** Void's `sendEmail` needs Cloudflare's `send_email` binding, which is not an accepted deploy key on Outer: a config declaring it fails deploy validation naming the key. SMTP ports 25/465/587 are blocked at the fleet edge. Mail through an HTTP email API such as Resend with your own key instead. The person-facing guide is [Send email from your app](/backend/sending-email).
+**Verdict: notify the app's own people with no key; Resend for everyone else.** Every deploy injects two platform-provided Worker env vars, `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN`. Server code calls that URL after a D1 insert (contact form, new signup, alert) and Outer emails the app's owner and opted-in collaborators. SMTP ports 25/465/587 are blocked at the fleet edge, and Void's `sendEmail` needs Cloudflare's `send_email` binding, which is not an accepted deploy key on Outer: a config declaring it fails deploy validation naming the key. The person-facing guide is [Send email from your app](/backend/sending-email).
 
-## Store the key
+## Notify the owner and collaborators
+
+Recipients are never caller-controlled: only the app owner (while their console toggle is on) and collaborators who opted in themselves. Never pass a recipient address — the call carries only a subject and a body:
+
+```ts
+// routes/api/contact.ts
+import { defineHandler } from "void";
+import { env } from "cloudflare:workers";
+
+export const action = defineHandler(async (c) => {
+  const body = await c.req.json<{ name: string; message: string }>();
+  if (typeof body.name !== "string" || typeof body.message !== "string") {
+    return c.json({ errors: { message: "Tell us your name and message." } }, 422);
+  }
+  // ... validate, insert into D1 ...
+  const res = await fetch(env.OUTER_NOTIFY_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.OUTER_NOTIFY_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      subject: `New contact from ${body.name}`,
+      text: body.message,
+    }),
+  });
+  if (!res.ok) return c.json({ errors: { message: "Couldn't send — try again." } }, 422);
+  return {};
+});
+```
+
+Rules: `subject` is one line (1–150 chars, no control characters), `text` is 1–10,000 chars, the request body caps at 16 KiB. The daily budget belongs to the owner's account and is shared across everyone subscribed: 20 emails on Free, 500 on Pro, counted per delivered recipient. Over the cap the call answers 429; unconfigured platforms answer 503. `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN` are platform-provided: never set them as secrets (refused with a clear message), never commit them. Unsubscribing happens in the console's Notification emails card, never in code.
+
+## Everyone else: Resend with your own key
+
+Mail to anyone outside the owner/collaborators circle — customer receipts, digests, invites — goes through an HTTP email service such as Resend, with the app's own key.
+
+### Store the key
 
 Never commit it. Set it outside the code and read it as a Worker env var on the next deploy ([Secrets](/agents/security/secrets)):
 
 - `set_secret {app, key: "RESEND_API_KEY", value: "re_…"}` (MCP), or Console → Secrets.
 
-## Send over HTTP
+### Send over HTTP
 
 ```ts
 // routes/api/invite.ts

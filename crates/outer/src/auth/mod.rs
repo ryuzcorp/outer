@@ -77,6 +77,9 @@ pub struct AuthConfig {
     pub refresh_ttl: Duration,
     /// Cloudflare Email Service, or log-only on localhost without the pair.
     pub email: EmailSender,
+    /// `OUTER_NOTIFY_FROM`: the address app notify emails send from.
+    /// `None` means notify is unconfigured (`POST /v1/notify` 503s).
+    pub notify_from: Option<String>,
     pub is_local: bool,
     /// CIMD fetches allow loopback/client images (tests only, never prod).
     pub allow_loopback_fetch: bool,
@@ -1284,6 +1287,7 @@ pub mod test_support {
             email: EmailSender::Capture {
                 codes: codes.clone(),
             },
+            notify_from: Some("notify@notify.outer.localhost".to_string()),
             is_local: true,
             allow_loopback_fetch: true,
             behind_tunnel: false,

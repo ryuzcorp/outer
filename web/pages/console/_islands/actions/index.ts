@@ -16,6 +16,7 @@ import { actions as r2Actions } from "./data-r2.ts";
 import { actions as deployActions } from "./deploys.ts";
 import { actions as observeActions } from "./observe.ts";
 import { actions as secretsActions } from "./secrets.ts";
+import { actions as notifyActions } from "./notify.ts";
 import { actions as settingsActions } from "./settings.ts";
 import { actions as domainActions } from "./domains.ts";
 import { actions as exportActions } from "./export.ts";
@@ -35,6 +36,7 @@ const registries: ConsoleAction<any, any>[][] = [
   codeActions as ConsoleAction<any, any>[],
   accountActions as ConsoleAction<any, any>[],
   collaboratorActions as ConsoleAction<any, any>[],
+  notifyActions as ConsoleAction<any, any>[],
   adminModerationActions as ConsoleAction<any, any>[],
   domainActions as ConsoleAction<any, any>[],
   exportActions as ConsoleAction<any, any>[],

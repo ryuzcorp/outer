@@ -87,6 +87,11 @@ pub struct DeploySettings {
     /// Secrets are decrypted only for the `cello deploy` step and injected
     /// into the deploy-root config `vars`; builds never see them.
     pub secrets_key: crate::secrets::SecretsKey,
+    /// Platform notify endpoint (`{platform_url}/v1/notify`) injected into
+    /// every deploy as the `OUTER_NOTIFY_URL` Worker env var, next to the
+    /// derived `OUTER_NOTIFY_TOKEN`. `None` (tests, operator CLI without a
+    /// platform origin) skips both vars.
+    pub notify_platform_url: Option<String>,
 }
 
 /// One pipeline step's timing for the `deploy` row's `steps` JSON.
@@ -1791,10 +1796,14 @@ impl Deployer {
         Ok((out, version, map_read))
     }
     /// Decrypt the app's secrets into the deploy-root config `vars`, for this
-    /// deploy only. Returns `None` when the app has no (usable) secrets (the
-    /// config is untouched), else a guard holding the original bytes: the
-    /// caller runs the upload, and the guard restores byte-identically on
-    /// drop (see [`InjectedSecrets`]).
+    /// deploy only, plus the two platform-provided notify vars
+    /// (`OUTER_NOTIFY_URL`, `OUTER_NOTIFY_TOKEN`): every deploy passes them,
+    /// they are not stored secrets and count toward no cap, and platform
+    /// values win over any same-named code-defined `vars` entry. Returns
+    /// `None` when the app has no (usable) secrets and notify is unconfigured
+    /// (the config is untouched), else a guard holding the original bytes:
+    /// the caller runs the upload, and the guard restores byte-identically
+    /// on drop (see [`InjectedSecrets`]).
     ///
     /// Code-defined `vars` keys lose to same-named secrets; the overwrite is
     /// journaled by name (names are public via `list_secrets`, values never
@@ -1827,7 +1836,19 @@ impl Deployer {
             }
             usable.push((name, value));
         }
-        if usable.is_empty() {
+        // Platform notify vars: derived, never stored, and outside the
+        // secret cap. They land after user secrets below, so a same-named
+        // code-defined `vars` entry (or a smuggled DB row, already skipped
+        // above) can never shadow them.
+        let mut platform: Vec<(String, String)> = Vec::new();
+        if let Some(url) = &self.settings.notify_platform_url {
+            platform.push((crate::notify::NOTIFY_URL_VAR.to_string(), url.clone()));
+            platform.push((
+                crate::notify::NOTIFY_TOKEN_VAR.to_string(),
+                crate::notify::derive_token(&self.settings.secrets_key, &app.id),
+            ));
+        }
+        if usable.is_empty() && platform.is_empty() {
             return Ok(None);
         }
         let path = deploy_root.config.clone();
@@ -1859,6 +1880,12 @@ impl Deployer {
             }
             vars.insert(name.clone(), serde_json::Value::String(text));
         }
+        for (name, value) in &platform {
+            if vars.contains_key(name.as_str()) {
+                overwritten.push(name.clone());
+            }
+            vars.insert(name.clone(), serde_json::Value::String(value.clone()));
+        }
         let patched = serde_json::to_string_pretty(&parsed)?;
         // Stash the pre-inject bytes first: a crash past this point leaves
         // the sidecar for the boot scrub to replay.
@@ -1870,7 +1897,7 @@ impl Deployer {
             path,
             original,
             mode,
-            injected: usable.len(),
+            injected: usable.len() + platform.len(),
             overwritten,
             sidecar_orig: Some(sidecar_orig),
             sidecar_target: Some(sidecar_target),
@@ -3944,6 +3971,7 @@ mod tests {
             jev: None,
             wake: None,
             secrets_key: crate::secrets::SecretsKey::test_key(),
+            notify_platform_url: None,
         }
     }
 
@@ -3969,6 +3997,7 @@ mod tests {
             access_hash: None,
             access_version: 0,
             adults_only: false,
+            notify_owner: true,
             downgraded_stopped_at: None,
             created_at: 0,
             always_on: false,
@@ -5411,6 +5440,65 @@ exit 0
                 "{banned} must never reach platform vars"
             );
         }
+        drop(guard);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inject_adds_platform_notify_vars_winning_over_code() {
+        let (data, _, pool, app, config, _) = inject_harness(&[("MY_KEY", "s3cr3t")]).await;
+        let mut settings = test_settings(data.path().to_path_buf());
+        settings.notify_platform_url = Some("https://outer.now/v1/notify".to_string());
+        let deployer = Deployer::new(settings, 1);
+        // A code-defined `vars` entry under a platform name loses: the
+        // platform value wins, and the overwrite is journaled.
+        let raw = format!(
+            "{{\"name\":\"t\",\"main\":\"index.js\",\"compatibility_date\":\"2026-01-01\",\"vars\":{{\"KEPT\":\"code\",\"{}\":\"code-claim\"}}}}",
+            crate::notify::NOTIFY_URL_VAR
+        );
+        std::fs::write(&config, raw).unwrap();
+        let (root, _, _) = deployer.deploy_root(&app).unwrap();
+        let guard = deployer
+            .inject_secrets(&pool, &app, &root)
+            .await
+            .unwrap()
+            .expect("platform vars inject with no usable secrets too");
+        // One user secret plus the two platform vars: derived, never stored,
+        // outside the 50-secret cap.
+        assert_eq!(guard.injected, 3);
+        assert!(guard
+            .overwritten
+            .contains(&crate::notify::NOTIFY_URL_VAR.to_string()));
+        let patched: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(patched["vars"]["MY_KEY"], "s3cr3t");
+        assert_eq!(patched["vars"]["KEPT"], "code");
+        assert_eq!(
+            patched["vars"][crate::notify::NOTIFY_URL_VAR],
+            "https://outer.now/v1/notify"
+        );
+        let token = patched["vars"][crate::notify::NOTIFY_TOKEN_VAR]
+            .as_str()
+            .expect("token injects as a string");
+        assert_eq!(
+            crate::notify::verify_token(&crate::secrets::SecretsKey::test_key(), token),
+            Some(app.id.clone()),
+            "the injected token verifies for this app"
+        );
+        drop(guard);
+        // With no user secrets at all the platform vars still inject: the
+        // config is patched, never skipped.
+        crate::secrets::unset(&pool, &app.id, "MY_KEY")
+            .await
+            .unwrap();
+        let raw = r#"{"name":"t","main":"index.js","compatibility_date":"2026-01-01","vars":{}}"#;
+        std::fs::write(&config, raw).unwrap();
+        let guard = deployer
+            .inject_secrets(&pool, &app, &root)
+            .await
+            .unwrap()
+            .expect("platform vars alone still patch the config");
+        assert_eq!(guard.injected, 2);
         drop(guard);
     }
 
@@ -7410,6 +7498,7 @@ exit 0
             access_hash: None,
             access_version: 0,
             adults_only: false,
+            notify_owner: true,
             always_on: false,
             preview_sha: None,
             preview_updated_at: None,
@@ -7440,6 +7529,7 @@ exit 0
             jev: None,
             wake: None,
             secrets_key: crate::secrets::SecretsKey::test_key(),
+            notify_platform_url: None,
         };
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer

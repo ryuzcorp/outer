@@ -1069,6 +1069,7 @@ mod tests {
             access_hash: None,
             access_version: 0,
             adults_only: false,
+            notify_owner: true,
             created_at: 0,
             always_on: false,
             preview_sha: None,
