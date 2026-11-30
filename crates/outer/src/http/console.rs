@@ -101,6 +101,7 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
         .merge(super::console_account::routes())
         .merge(super::console_billing::routes())
         .merge(super::console_collaborators::routes())
+        .merge(super::console_notify::routes())
         .with_state(state)
 }
 
@@ -933,6 +934,26 @@ async fn api_app(
         "deploys": deploys,
         "preview": preview,
     });
+    // The caller's own notify-email subscription (feature F3): the owner's
+    // bit, or the collaborator's own row. A missing row reads as off; the
+    // admin view carries the owner's bit. Best effort like the rest of this
+    // object: a ledger failure hides the card rather than failing the page.
+    v["notify"] = match role {
+        crate::collaborators::Role::Owner => json!(app.notify_owner),
+        crate::collaborators::Role::Collaborator => {
+            let own: Option<i64> = sqlx::query_scalar(
+                "SELECT notify FROM app_collaborator \
+                 WHERE app_id = ?1 AND (userId = ?2 OR email = ?3)",
+            )
+            .bind(&app.id)
+            .bind(&account.id)
+            .bind(crate::auth::normalize_email(&account.email))
+            .fetch_optional(&mcp.pool)
+            .await
+            .unwrap_or(None);
+            json!(own.is_some_and(|flag| flag != 0))
+        }
+    };
     // Inactivity deadline (spec §7.8) when it applies; Pro-owned apps
     // carry no key.
     let (owner_plan, owner_last) = crate::inactivity::owner_clock(&mcp.pool, &app.owner_id).await;
@@ -4162,6 +4183,244 @@ mod tests {
         let tools: Vec<&str> = rows.iter().map(|(tool, _, _)| tool.as_str()).collect();
         assert!(tools.contains(&"set_secret"), "{tools:?}");
         assert!(tools.contains(&"unset_secret"), "{tools:?}");
+    }
+
+    #[tokio::test]
+    async fn console_secrets_refuse_platform_notify_names() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let ana = login(&pool, "ana@example.com").await;
+        for name in ["OUTER_NOTIFY_URL", "OUTER_NOTIFY_TOKEN"] {
+            let (status, _, body) = send(
+                &app,
+                put_json(
+                    &format!("/api/console/apps/groceries/secrets/{name}"),
+                    &ana,
+                    serde_json::json!({"value": "v"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+            let body: serde_json::Value = body.parse().unwrap();
+            assert_eq!(body["error"], "invalid_argument");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("provided by the platform"),
+                "{name}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_notify_owner_flips_only_the_owner_bit() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let ana = login(&pool, "ana@example.com").await;
+        let path = "/api/console/apps/groceries/notify";
+
+        let (status, _, body) = send(&app, authed(path, &ana)).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = body.parse().unwrap();
+        assert_eq!(got["role"], "owner");
+        assert_eq!(got["notify"], true, "owner starts subscribed");
+
+        let (status, _, body) = send(
+            &app,
+            post_json(path, &ana, serde_json::json!({"on": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.parse::<serde_json::Value>().unwrap()["notify"], false);
+        let flag: i64 = sqlx::query_scalar("SELECT notify_owner FROM app WHERE slug = 'groceries'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(flag, 0);
+
+        let (status, _, _) =
+            send(&app, post_json(path, &ana, serde_json::json!({"on": true}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, body) = send(&app, authed(path, &ana)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.parse::<serde_json::Value>().unwrap()["notify"], true);
+    }
+
+    #[tokio::test]
+    async fn console_notify_collaborator_flips_only_their_own_row() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_account(&pool, "cara@example.com").await;
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
+             VALUES ('app-groceries', 'cara@example.com', 'acct-cara@example.com', 1, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ana = login(&pool, "ana@example.com").await;
+        let cara = login(&pool, "cara@example.com").await;
+        let path = "/api/console/apps/groceries/notify";
+
+        let (status, _, body) = send(&app, authed(path, &cara)).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = body.parse().unwrap();
+        assert_eq!(got["role"], "collaborator");
+        assert_eq!(got["notify"], false, "opt-in starts off");
+
+        let (status, _, body) = send(
+            &app,
+            post_json(path, &cara, serde_json::json!({"on": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.parse::<serde_json::Value>().unwrap()["notify"], true);
+        // The collaborator's row flips; the owner's bit is untouched.
+        let (row, owner): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT notify FROM app_collaborator WHERE app_id = 'app-groceries' \
+             AND email = 'cara@example.com'), \
+             (SELECT notify_owner FROM app WHERE slug = 'groceries')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((row, owner), (1, 1));
+        // The owner still reads their own subscription, unchanged.
+        let (status, _, body) = send(&app, authed(path, &ana)).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = body.parse().unwrap();
+        assert_eq!(got["role"], "owner");
+        assert_eq!(got["notify"], true);
+    }
+
+    #[tokio::test]
+    async fn console_notify_scoping_matches_the_console_convention() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_account(&pool, "bob@example.com").await;
+        seed_account(&pool, "owner@example.com").await;
+        let bob = login(&pool, "bob@example.com").await;
+        let admin = login(&pool, "owner@example.com").await;
+        let path = "/api/console/apps/groceries/notify";
+
+        // A non-member reads 404 exactly like a missing app, on both verbs.
+        let (status, _, body) = send(&app, authed(path, &bob)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "not_found"
+        );
+        let (status, _, body) =
+            send(&app, post_json(path, &bob, serde_json::json!({"on": true}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "not_found"
+        );
+
+        // The admin override reads the owner's bit but cannot flip it: it
+        // owns no subscription of its own.
+        let (status, _, body) = send(&app, authed(path, &admin)).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = body.parse().unwrap();
+        assert_eq!(got["role"], "owner");
+        assert_eq!(got["notify"], true);
+        assert_eq!(got["admin"], true);
+        let (status, _, body) = send(
+            &app,
+            post_json(path, &admin, serde_json::json!({"on": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "forbidden"
+        );
+
+        // A cross-site request is refused like the other console writes,
+        // with or without any fetch metadata at all.
+        let ana = login(&pool, "ana@example.com").await;
+        for req in [
+            Request::get(path)
+                .header("cookie", ana.clone())
+                .body(Body::empty())
+                .unwrap(),
+            Request::get(path)
+                .header("cookie", ana.clone())
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+            Request::post(path)
+                .header("cookie", ana.clone())
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"on":false}"#))
+                .unwrap(),
+        ] {
+            let (status, _, body) = send(&app, req).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                body.parse::<serde_json::Value>().unwrap()["error"],
+                "forbidden"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn console_notify_rotate_is_owner_only_and_bumps_the_gen() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_account(&pool, "bob@example.com").await;
+        seed_account(&pool, "cara@example.com").await;
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
+             VALUES ('app-groceries', 'cara@example.com', 'acct-cara@example.com', 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let ana = login(&pool, "ana@example.com").await;
+        let bob = login(&pool, "bob@example.com").await;
+        let cara = login(&pool, "cara@example.com").await;
+        let path = "/api/console/apps/groceries/notify/rotate";
+
+        // Owner rotates: the generation bumps and the answer says which.
+        let (status, _, body) = send(&app, post_json(path, &ana, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.parse::<serde_json::Value>().unwrap()["gen"], 1);
+        let gen: i64 =
+            sqlx::query_scalar("SELECT notify_token_gen FROM app WHERE slug = 'groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(gen, 1);
+
+        // A collaborator reads 403 (never 404: the slug is theirs); a
+        // non-member reads the owner-scoped 404.
+        let (status, _, body) = send(&app, post_json(path, &cara, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "forbidden"
+        );
+        let (status, _, body) = send(&app, post_json(path, &bob, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "not_found"
+        );
+        // Neither refusal bumps the generation.
+        let gen: i64 =
+            sqlx::query_scalar("SELECT notify_token_gen FROM app WHERE slug = 'groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(gen, 1);
     }
 
     #[tokio::test]

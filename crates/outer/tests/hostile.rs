@@ -635,6 +635,7 @@ async fn hostile_export_carries_no_secret_values() {
             jev: None,
             wake: None,
             secrets_key: key,
+            notify_platform_url: None,
         },
         1,
     );

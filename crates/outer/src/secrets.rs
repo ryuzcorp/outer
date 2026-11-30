@@ -50,6 +50,11 @@ impl SecretsKey {
             .expect("HKDF-SHA256 expands to 32 bytes");
         Self(key)
     }
+    /// Raw key bytes for deriving sibling tokens (notify). Same crate
+    /// only: the bytes must never reach a log or an API response.
+    pub(crate) fn raw(&self) -> &[u8; 32] {
+        &self.0
+    }
 
     /// The shared non-production key for unit tests. `#[cfg(test)]` keeps
     /// it out of production binaries: production always derives from config.
@@ -169,6 +174,20 @@ pub fn check_reserved(name: &str) -> Result<(), String> {
     if crate::fleet::sandbox::is_reserved_env_name(name) {
         return Err(format!(
             "secret name {name:?} is reserved for the platform and cannot be used for app secrets"
+        ));
+    }
+    Ok(())
+}
+/// Refuse the two platform-provided notify vars with a message naming the
+/// reason: the platform injects `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN`
+/// at every deploy, so a stored secret under either name could never take
+/// effect — and must never shadow the derived token. Checked before
+/// [`check_reserved`] (which would also refuse the `OUTER_` prefix) so the
+/// message names the fix.
+pub fn check_platform_notify(name: &str) -> Result<(), String> {
+    if name == crate::notify::NOTIFY_URL_VAR || name == crate::notify::NOTIFY_TOKEN_VAR {
+        return Err(format!(
+            "secret name {name:?} is provided by the platform at every deploy and cannot be set as an app secret"
         ));
     }
     Ok(())

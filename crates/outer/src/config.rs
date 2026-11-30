@@ -334,6 +334,11 @@ pub struct Config {
     pub outer_secret: String,
     /// `OUTER_EMAIL_FROM` (default `Outer <hello@outer.now>`).
     pub email_from: String,
+    /// `OUTER_NOTIFY_FROM` (no default): the address app notify emails
+    /// send from, on a separate sending subdomain (for example
+    /// `notify@notify.outer.now`). Unset means notify is unconfigured and
+    /// `POST /v1/notify` answers 503 `notify_unavailable`.
+    pub notify_from: Option<String>,
     /// WebMCP origin-trial token (`OUTER_WEBMCP_ORIGIN_TRIAL`, absent =
     /// none): when set, `/console*` responses carry it as an `Origin-Trial`
     /// header so Chrome enables WebMCP. The console's strict CSP is
@@ -587,6 +592,9 @@ impl Config {
         let email_from = get("OUTER_EMAIL_FROM")
             .unwrap_or("Outer <hello@outer.now>")
             .to_string();
+        let notify_from = get("OUTER_NOTIFY_FROM")
+            .map(|raw| raw.trim().to_string())
+            .filter(|parsed| !parsed.is_empty());
         let webmcp_origin_trial = get("OUTER_WEBMCP_ORIGIN_TRIAL").map(str::to_string);
         let openai_apps_challenge = get("OUTER_OPENAI_APPS_CHALLENGE").map(str::to_string);
         let google_connected_apps_tokens = get("OUTER_GOOGLE_CONNECTED_APPS_TOKENS")
@@ -810,6 +818,7 @@ impl Config {
             outer_secret,
             email_from,
             webmcp_origin_trial,
+            notify_from,
             openai_apps_challenge,
             google_connected_apps_tokens,
             oauth_access_ttl,

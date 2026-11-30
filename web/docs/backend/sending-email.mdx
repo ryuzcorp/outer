@@ -1,11 +1,19 @@
 ---
 title: Send email from your app
-description: Apps have no built-in mailer and SMTP is blocked; send through Resend over HTTP with your own key.
+description: Message the app's owner and collaborators with built-in notify; Resend with your own key for anyone else.
 ---
 
-Your app has no built-in mailer. Outbound SMTP ports (25, 465, 587) are blocked, so apps send mail through an HTTP email service such as Resend, with your own key.
+Your app can email its own people with nothing to set up. Every deploy hands your server code two values, `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN`, and calling that URL sends a plain-text email to everyone subscribed: you (while your toggle is on) plus any collaborators who opted in. Ask your builder for the emails you want: contact-form alerts, new signups, error pings.
 
-## How to set it up
+## How it works
+
+Your server calls the notify URL after saving to the database — a contact form that inserts a row and then tells you about it, for example. The subject is one line, the body is plain text, and the email signs itself with your app's name and a link where anyone can stop these emails. The daily budget is shared across everyone subscribed: 20 emails on Free, 500 on Pro.
+
+You control your own subscription on the app's page in the console, in the **Notification emails** card. Turning it off stops your emails without affecting anyone else's. Your collaborators do the same for themselves.
+
+## Emailing anyone else
+
+Mail to people outside your app's circle — customer receipts, newsletters, digests — still goes through an HTTP email service such as Resend, with your own key:
 
 1. Create a Resend account and verify a sender domain you control.
 2. Ask your builder to store your key as a [Secret](/security/secrets). Never put it in code.
@@ -13,6 +21,6 @@ Your app has no built-in mailer. Outbound SMTP ports (25, 465, 587) are blocked,
 
 Your builder validates recipient addresses before sending. Bounced spam burns your domain, so keep lists clean.
 
-There is no inbox path into `<slug>.outer.now`. Receiving mail needs a service in front that forwards to your app as HTTP.
+Outbound SMTP ports (25, 465, 587) are blocked, so apps send mail over HTTP only. There is no inbox path into `<slug>.outer.now`. Receiving mail needs a service in front that forwards to your app as HTTP.
 
-For the technical detail, your builder reads [Send email with Resend](/agents/backend/email).
+For the technical detail, your builder reads [Send email from your app](/agents/backend/email).

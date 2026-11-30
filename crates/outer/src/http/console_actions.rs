@@ -614,6 +614,7 @@ async fn set_app_secret(
     value: &str,
 ) -> Result<serde_json::Value, ToolError> {
     crate::secrets::check_name(name).map_err(ToolError::invalid_argument)?;
+    crate::secrets::check_platform_notify(name).map_err(ToolError::invalid_argument)?;
     crate::secrets::check_reserved(name).map_err(ToolError::invalid_argument)?;
     if value.len() > crate::secrets::MAX_VALUE_BYTES {
         return Err(ToolError::invalid_argument(format!(

@@ -378,6 +378,7 @@ describe("console bridge", () => {
       access: "open",
       always_on: false,
       adults_only: false,
+      notify: true,
       status: "running",
       last_request_at: null,
     },

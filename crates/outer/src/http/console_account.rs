@@ -1197,6 +1197,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_account_bump_invalidates_copied_collaborator_tokens() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let bob_key = api_key(&pool, &bob).await;
+        create_app_via_mcp(&app, &bob_key, "bobapp").await;
+        let bobapp: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'bobapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // Ana collaborates with a linked account row: her deletion NULLs
+        // `userId` but leaves the row, silently dropping her from mail.
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
+             VALUES (?1, 'ana@example.com', ?2, 0, 1)",
+        )
+        .bind(&bobapp)
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let key = crate::secrets::SecretsKey::test_key();
+        let old = crate::notify::derive_token(&key, &bobapp, 0);
+        let cookie = session_cookie(&pool, &ana).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The collaboration row survives with a NULL user: Ana gets no mail,
+        // and her copied token is stale instead of silently valid.
+        let (status, body, _) = send(
+            &app,
+            Request::post("/v1/notify")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {old}"))
+                .body(Body::from(
+                    serde_json::json!({"subject": "Hi", "text": "hello"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"], "notify_token_rotated");
+    }
+
+    #[tokio::test]
     async fn mcp_delete_account_uses_the_same_domain_path() {
         let (app, pool) = setup().await;
         let ana = account(&pool, "ana@example.com").await;

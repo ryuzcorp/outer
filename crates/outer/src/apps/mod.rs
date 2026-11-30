@@ -242,6 +242,13 @@ pub struct App {
     /// Adults-only flag (18+): the proxy serves the age interstitial until
     /// the visitor confirms, after the access gate. Stored for every plan.
     pub adults_only: bool,
+    /// Notify emails to the owner: on by default. The owner toggles it in
+    /// the console; off means the owner gets no notify mail for this app.
+    pub notify_owner: bool,
+    /// Notify token generation: every derived `OUTER_NOTIFY_TOKEN` binds
+    /// this counter, so bumping it (collaborator removal, owner rotation)
+    /// invalidates issued tokens until the next deploy mints fresh ones.
+    pub notify_token_gen: i64,
     /// The active preview deploy (Pro feature #7), if any: the commit on
     /// the `preview` git ref, served at `<slug>--preview.<apps_domain>`
     /// from a fresh data namespace. All four are set or cleared together.
@@ -308,7 +315,7 @@ const APP_COLS: &str = "id, slug, owner_id, name, uid, port, internal_port, visi
     moderation_state, desired_state, paused_reason, \
     asleep_since, last_request_at, last_deploy_sha, last_activity_at, expired_at, \
     downgraded_stopped_at, created_at, always_on, access_mode, access_hash, access_version, \
-    adults_only, preview_sha, preview_updated_at, \
+    adults_only, notify_owner, notify_token_gen, preview_sha, preview_updated_at, \
     preview_port, preview_internal_port";
 
 #[derive(Debug, sqlx::FromRow)]
@@ -336,6 +343,8 @@ struct AppRow {
     access_hash: Option<String>,
     access_version: i64,
     adults_only: i64,
+    notify_owner: i64,
+    notify_token_gen: i64,
     preview_sha: Option<String>,
     preview_updated_at: Option<i64>,
     preview_port: Option<i64>,
@@ -371,6 +380,8 @@ impl AppRow {
             access_hash: self.access_hash,
             access_version: self.access_version,
             adults_only: self.adults_only != 0,
+            notify_owner: self.notify_owner != 0,
+            notify_token_gen: self.notify_token_gen,
             created_at: self.created_at,
             always_on: self.always_on != 0,
             preview_sha: self.preview_sha,
@@ -603,6 +614,8 @@ async fn create_inner(
         access_hash: None,
         access_version: 0,
         adults_only: false,
+        notify_owner: true,
+        notify_token_gen: 0,
         // New rows start cold; the MCP `create_app` path flips Pro apps
         // on right after (the plan lives with the caller, not here).
         always_on: false,

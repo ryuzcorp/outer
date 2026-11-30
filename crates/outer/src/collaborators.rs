@@ -289,7 +289,14 @@ pub async fn remove(
         .bind(&email)
         .execute(pool)
         .await?;
-    Ok(deleted.rows_affected() > 0)
+    if deleted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    // A removed collaborator may hold the app's notify token: bump the
+    // generation so every issued token goes stale until the next deploy
+    // mints fresh ones.
+    crate::notify::bump_token_gen(pool, app_id).await?;
+    Ok(true)
 }
 
 /// Link `app_collaborator.userId` when an address becomes an account. Called

@@ -438,6 +438,7 @@ mod tests {
                 jev: None,
                 wake: None,
                 secrets_key: crate::secrets::SecretsKey::test_key(),
+                notify_platform_url: None,
             },
             1,
         ));

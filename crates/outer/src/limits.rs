@@ -208,8 +208,31 @@ pub fn requests_cap(plan: &str) -> u64 {
     }
 }
 
+/// Notification emails per owner account per UTC day, counted per delivered
+/// recipient email (feature F3): Free 20, Pro 500. The app's owner and its
+/// opted-in collaborators share the owner's budget; over the cap the
+/// endpoint refuses with `notify_limit` linking the plans page.
+pub const FREE_NOTIFY_PER_DAY: u64 = 20;
+/// Notification emails per owner account per UTC day, counted per delivered
+/// recipient email (feature F3): Free 20, Pro 500.
+pub const PRO_NOTIFY_PER_DAY: u64 = 500;
+
+pub fn notify_limit(plan: &str) -> u64 {
+    if is_pro(plan) {
+        PRO_NOTIFY_PER_DAY
+    } else {
+        FREE_NOTIFY_PER_DAY
+    }
+}
+
+/// Share of the platform's monthly email budget (`EMAIL_MONTHLY_CAP`,
+/// shared with sign-in codes) notify may consume before it stops to leave
+/// room for sign-in: at half the cap the endpoint refuses with 503
+/// `notify_unavailable` until the next UTC month.
+pub const NOTIFY_SHARE_OF_EMAIL_BUDGET: f64 = 0.5;
+
 /// UTC day (`usage_day.day`).
-fn today_utc() -> String {
+pub(crate) fn today_utc() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
@@ -658,6 +681,8 @@ mod tests {
         assert_eq!(backups_keep("pro"), 30);
         assert_eq!(requests_cap("free"), 100_000);
         assert_eq!(requests_cap("pro"), 5_000_000);
+        assert_eq!(notify_limit("free"), 20);
+        assert_eq!(notify_limit("pro"), 500);
     }
 
     #[test]

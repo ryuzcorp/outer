@@ -16,9 +16,11 @@ pub mod console_collaborators;
 pub mod console_data;
 pub mod console_domains;
 pub mod console_export;
+pub mod console_notify;
 pub mod console_observe;
 pub mod keys;
 pub mod legal;
+pub mod notify;
 pub mod proxy;
 pub mod site;
 
@@ -71,6 +73,7 @@ pub fn router(state: AppState) -> Router {
         .merge(console)
         .merge(console_data)
         .merge(keys)
+        .merge(notify::routes())
         .fallback(platform_fallback)
         .with_state(state)
 }
