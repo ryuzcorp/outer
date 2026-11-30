@@ -1,0 +1,349 @@
+---
+import { DeployTimeline } from "./_islands/deploy";
+import { CopyMcp, Ideas } from "./_islands/ideas";
+import "./lab-d.css";
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Outer is an app cloud your AI agent builds on. Describe the app, your agent builds and deploys it, and you share the live link."
+    />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>Outer — your agent builds it, Outer runs it</title>
+  </head>
+  <body>
+    <a href="#main" class="skip-link">Skip to content</a>
+
+    <header class="sticky top-0 z-40 border-b border-base-300 bg-base-200/90 backdrop-blur">
+      <div class="mx-auto flex h-16 max-w-6xl items-center gap-5 px-4 sm:px-6">
+        <a href="/lab/d/" class="flex items-center gap-2 font-semibold tracking-tight">
+          <img src="/logo.svg" alt="" width="24" height="24" />
+          <span>Outer</span>
+        </a>
+        <nav class="ml-2 hidden items-center gap-5 text-[15px] md:flex" aria-label="Page sections">
+          <a href="#ideas" class="nav-link opacity-80">Ideas</a>
+          <a href="#how" class="nav-link opacity-80">How it works</a>
+          <a href="#pricing" class="nav-link opacity-80">Pricing</a>
+        </nav>
+        <div class="ml-auto flex items-center gap-4">
+          <a href="/console" class="nav-link text-[15px] opacity-80">Sign in</a>
+          <a href="/get-started/connect" class="btn btn-primary btn-sm">Connect your agent</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero -->
+      <section class="hero-band" aria-labelledby="hero-title">
+        <div class="mx-auto grid max-w-6xl gap-10 px-4 pb-14 pt-14 sm:px-6 sm:pt-20 lg:grid-cols-12 lg:gap-10">
+          <div class="lg:col-span-7">
+            <h1 id="hero-title" class="hero-title">Your agent builds the app. Outer keeps it running.</h1>
+            <p class="measure mt-6 text-lg leading-relaxed hero-muted">
+              Outer is an app cloud your AI agent builds on. Connect your
+              agent, describe what you need, and share the live link at
+              <span class="font-mono text-[15px]"> &lt;name&gt;.outer.now</span>.
+              Open beta. All you need is an email.
+            </p>
+            <div class="mt-8 flex flex-col gap-3">
+              <a href="/get-started/connect" class="btn btn-primary btn-lg w-full sm:w-auto sm:self-start">Connect your agent</a>
+              <CopyMcp client:load id="lab-d-hero-mcp" />
+            </div>
+            <p class="mt-8 text-[15px] hero-muted">
+              Works with Claude, ChatGPT, Codex and any MCP client.
+            </p>
+          </div>
+          <div class="hero-card p-5 sm:p-6 lg:col-span-5">
+            <div class="mb-4 flex items-baseline justify-between gap-2">
+              <p class="font-semibold">From sentence to live link</p>
+              <p class="font-mono text-xs opacity-60">sample run · 1:04</p>
+            </div>
+            <DeployTimeline client:load />
+          </div>
+        </div>
+      </section>
+
+      <!-- Ideas -->
+      <section id="ideas" aria-labelledby="ideas-heading" class="mx-auto max-w-6xl scroll-mt-20 px-4 py-14 sm:px-6 sm:py-20">
+        <div class="grid gap-6 lg:grid-cols-12">
+          <h2 id="ideas-heading" class="section-title lg:col-span-5">Every one of these started as a sentence.</h2>
+          <p class="measure text-lg opacity-80 lg:col-span-6 lg:col-start-7">
+            These are real apps. People sign in, data is saved, and backups
+            run every night. Filter by who they are for. Each card shows the
+            sentence that made it.
+          </p>
+        </div>
+        <div class="mt-10">
+          <Ideas client:load />
+        </div>
+      </section>
+
+      <!-- How it works -->
+      <section id="how" aria-labelledby="how-heading" class="scroll-mt-20 border-y border-base-300 bg-base-100">
+        <div class="mx-auto grid max-w-6xl gap-10 px-4 py-14 sm:px-6 sm:py-20 lg:grid-cols-12">
+          <div class="lg:col-span-4">
+            <h2 id="how-heading" class="section-title">How it works</h2>
+            <p class="measure mt-4 text-lg opacity-80">
+              Three steps. The first one takes a minute.
+            </p>
+          </div>
+          <ol class="lg:col-span-7 lg:col-start-6">
+            <li class="rule-row py-7">
+              <p class="step-num" aria-hidden="true">01</p>
+              <h3 class="mt-1 text-xl font-semibold">Connect your agent</h3>
+              <p class="measure mt-2 opacity-80">
+                Point your agent at Outer. Your agent signs in and gets
+                building. Works with Claude, ChatGPT, Codex and any MCP client.
+              </p>
+              <div class="mt-4">
+                <CopyMcp client:load id="lab-d-how-mcp" />
+                <a href="/get-started/connect" class="link link-primary mt-3 inline-block text-[15px]">Setup guide</a>
+              </div>
+            </li>
+            <li class="rule-row py-7">
+              <p class="step-num" aria-hidden="true">02</p>
+              <h3 class="mt-1 text-xl font-semibold">Describe what you want</h3>
+              <p class="measure mt-2 opacity-80">
+                Plain words are the whole spec. Your agent asks follow-up
+                questions, then builds the app with its database and emails.
+              </p>
+              <p class="measure mt-3 border-l-2 border-base-300 pl-3 text-[15px] opacity-80">“And email me when a spot opens up.”</p>
+              <p class="measure mt-1 border-l-2 border-base-300 pl-3 text-[15px] opacity-80">“On it. Waitlist and email alerts added.”</p>
+            </li>
+            <li class="rule-row py-7">
+              <p class="step-num" aria-hidden="true">03</p>
+              <h3 class="mt-1 text-xl font-semibold">Share the link</h3>
+              <p class="measure mt-2 opacity-80">
+                Your app lives at <span class="font-mono text-[15px]">&lt;name&gt;.outer.now</span>.
+                Send it to the family, the team, or anyone.
+              </p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- What every app gets -->
+      <section id="included" aria-labelledby="included-heading" class="mx-auto max-w-6xl scroll-mt-20 px-4 py-14 sm:px-6 sm:py-20">
+        <div class="grid gap-10 lg:grid-cols-12">
+          <div class="lg:col-span-4">
+            <h2 id="included-heading" class="section-title">What every app gets</h2>
+            <p class="measure mt-4 text-lg opacity-80">
+              Hosting puts words on a screen. These apps do things: they
+              remember, remind, and welcome people back.
+            </p>
+          </div>
+          <dl class="lg:col-span-7 lg:col-start-6">
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Saved data</dt>
+              <dd class="measure opacity-80">Sign-ups, orders and replies land in a real database.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">File uploads</dt>
+              <dd class="measure opacity-80">People can attach photos and documents.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Sign-in</dt>
+              <dd class="measure opacity-80">Members get their own accounts, so the app knows who is who.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Scheduled jobs</dt>
+              <dd class="measure opacity-80">Morning digests, weekly reminders and nightly tidy-ups run on their own. Longer work runs in the background.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Live updates</dt>
+              <dd class="measure opacity-80">Changes show up for everyone looking at the page.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Email</dt>
+              <dd class="measure opacity-80">Confirmations and reminders go out by themselves. You get owner emails too.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Checked deploys</dt>
+              <dd class="measure opacity-80">Every deploy is verified before it goes live, and you can undo any of them in one step.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Analytics and errors</dt>
+              <dd class="measure opacity-80">Visitor counts, plus server and browser errors, with no tracking script to install.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Backups and export</dt>
+              <dd class="measure opacity-80">Daily backups with restore. Export your code anytime. The app and the data are yours.</dd>
+            </div>
+            <div class="rule-row grid gap-1 py-5 sm:grid-cols-[12rem_1fr] sm:gap-4">
+              <dt class="font-semibold">Collaborators</dt>
+              <dd class="measure opacity-80">Bring other people in to edit and manage the app.</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <!-- Trust -->
+      <section aria-label="Good to know" class="border-y border-base-300 bg-base-100">
+        <div class="mx-auto grid max-w-6xl gap-x-8 gap-y-4 px-4 py-10 sm:grid-cols-2 sm:px-6 lg:grid-cols-4">
+          <p class="text-[15px] opacity-80">Export your code anytime. Nothing is locked in.</p>
+          <p class="text-[15px] opacity-80">Every deploy is checked before anyone sees it.</p>
+          <p class="text-[15px] opacity-80">You can roll back any deploy in one step.</p>
+          <p class="text-[15px] opacity-80">Apps stay unlisted until you share the link.</p>
+        </div>
+      </section>
+
+      <!-- Pricing -->
+      <section id="pricing" aria-labelledby="pricing-heading" class="mx-auto max-w-6xl scroll-mt-20 px-4 py-14 sm:px-6 sm:py-20">
+        <div class="grid gap-6 lg:grid-cols-12">
+          <h2 id="pricing-heading" class="section-title lg:col-span-5">Start free. Pay when it matters.</h2>
+          <div class="lg:col-span-6 lg:col-start-7">
+            <p class="measure text-lg opacity-80">
+              Two apps on the house. Pro keeps them warm and unlocks the
+              serious features.
+            </p>
+            <p class="measure mt-2 opacity-80">
+              Early users pay $4 a month while the launch discount runs.
+            </p>
+          </div>
+        </div>
+        <div class="mt-10 hidden md:block">
+          <table class="price-table">
+            <caption class="sr-only">Free and Pro plan comparison</caption>
+            <thead>
+              <tr>
+                <th scope="col"><span class="sr-only">Feature</span></th>
+                <th scope="col">Free</th>
+                <th scope="col">Pro</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Monthly price</th>
+                <td>$0</td>
+                <td>$8</td>
+              </tr>
+              <tr>
+                <th scope="row">Apps</th>
+                <td>2</td>
+                <td>20</td>
+              </tr>
+              <tr>
+                <th scope="row">Visibility</th>
+                <td>Unlisted only</td>
+                <td>Public and indexable</td>
+              </tr>
+              <tr>
+                <th scope="row">Sleep</th>
+                <td>Sleeps after 15 minutes idle</td>
+                <td>Kept warm</td>
+              </tr>
+              <tr>
+                <th scope="row">Badge</th>
+                <td>Small outer.now badge</td>
+                <td>No badge</td>
+              </tr>
+              <tr>
+                <th scope="row">Logs</th>
+                <td>24 hours</td>
+                <td>30 days</td>
+              </tr>
+              <tr>
+                <th scope="row">Database and files</th>
+                <td>100 MB database · 250 MB files</td>
+                <td>5 GB database · 25 GB files</td>
+              </tr>
+              <tr>
+                <th scope="row">Backups</th>
+                <td>Daily, kept 3 days</td>
+                <td>Daily, kept 30 days with any-day restore</td>
+              </tr>
+              <tr>
+                <th scope="row">Sign-in gate</th>
+                <td>Not included</td>
+                <td>PIN and password gate</td>
+              </tr>
+              <tr>
+                <th scope="row">Custom domain</th>
+                <td>Not included</td>
+                <td>Included</td>
+              </tr>
+              <tr>
+                <th scope="row">Preview deploys</th>
+                <td>Not included</td>
+                <td>Included</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="mt-10 flex flex-col gap-10 md:hidden">
+          <section aria-label="Free plan">
+            <h3 class="text-xl font-semibold">Free</h3>
+            <p class="mt-1 text-lg">$0 a month</p>
+            <dl class="mt-4">
+              <div class="rule-row py-3"><dt class="font-semibold">Apps</dt><dd class="opacity-80">2</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Visibility</dt><dd class="opacity-80">Unlisted only</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Sleep</dt><dd class="opacity-80">Sleeps after 15 minutes idle</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Badge</dt><dd class="opacity-80">Small outer.now badge</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Logs</dt><dd class="opacity-80">24 hours</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Database and files</dt><dd class="opacity-80">100 MB database · 250 MB files</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Backups</dt><dd class="opacity-80">Daily, kept 3 days</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Sign-in gate</dt><dd class="opacity-80">Not included</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Custom domain</dt><dd class="opacity-80">Not included</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Preview deploys</dt><dd class="opacity-80">Not included</dd></div>
+            </dl>
+          </section>
+          <section aria-label="Pro plan">
+            <h3 class="text-xl font-semibold">Pro</h3>
+            <p class="mt-1 text-lg">$8 a month</p>
+            <dl class="mt-4">
+              <div class="rule-row py-3"><dt class="font-semibold">Apps</dt><dd class="opacity-80">20</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Visibility</dt><dd class="opacity-80">Public and indexable</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Sleep</dt><dd class="opacity-80">Kept warm</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Badge</dt><dd class="opacity-80">No badge</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Logs</dt><dd class="opacity-80">30 days</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Database and files</dt><dd class="opacity-80">5 GB database · 25 GB files</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Backups</dt><dd class="opacity-80">Daily, kept 30 days with any-day restore</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Sign-in gate</dt><dd class="opacity-80">PIN and password gate</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Custom domain</dt><dd class="opacity-80">Included</dd></div>
+              <div class="rule-row py-3"><dt class="font-semibold">Preview deploys</dt><dd class="opacity-80">Included</dd></div>
+            </dl>
+          </section>
+        </div>
+        <div class="mt-8 flex flex-col gap-3 sm:flex-row sm:items-center">
+          <a href="/get-started/connect" class="btn btn-primary">Start free</a>
+          <a href="/account/plans" class="btn btn-outline">Go Pro</a>
+        </div>
+        <p class="mt-4 text-[15px] opacity-70">
+          Full detail on the <a href="/account/plans" class="link link-primary">plans page</a>.
+        </p>
+      </section>
+
+      <!-- Closing -->
+      <section aria-labelledby="closing-heading" class="border-t border-base-300">
+        <div class="mx-auto grid max-w-6xl gap-6 px-4 py-14 sm:px-6 sm:py-20 lg:grid-cols-12">
+          <h2 id="closing-heading" class="section-title lg:col-span-7">Describe it to your agent tonight. Share the link tomorrow.</h2>
+          <div class="lg:col-span-4 lg:col-start-9 lg:self-end">
+            <a href="/get-started/connect" class="btn btn-primary btn-lg w-full sm:w-auto">Connect your agent</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="border-t border-base-300">
+      <div class="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-8 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+        <p class="flex items-center gap-2 text-sm">
+          <img src="/logo.svg" alt="" width="22" height="22" aria-hidden="true" />
+          <span class="font-semibold">Outer</span>
+          <span class="opacity-60">, the app cloud your agent builds on.</span>
+        </p>
+        <nav class="flex items-center gap-5 text-sm" aria-label="Footer">
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/get-started/quickstart">Docs</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/console">Console</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/terms">Terms</a>
+          <a class="opacity-75 hover:opacity-100 hover:underline" href="/privacy">Privacy</a>
+        </nav>
+        <p class="text-xs opacity-50">© 2026 Outer</p>
+      </div>
+    </footer>
+  </body>
+</html>

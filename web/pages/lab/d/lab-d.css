@@ -1,0 +1,393 @@
+/* Lab D — combined landing: Concept C deploy timeline hero, Concept B body.
+   Standalone (no Blume stylesheet): Tailwind v4 plus daisyUI 5, installed
+   per https://daisyui.com/docs/install/astro/ — `@import "tailwindcss"`
+   plus the Vite plugin Blume already wires, and `@source "."` pins
+   Tailwind's content scan to this directory. Custom daisyUI theme `labd`
+   (warm paper, near-black ink, one indigo accent). No `style=`
+   attributes anywhere; every size rides on classes.
+   Motion follows the ease-out rule: cubic-bezier(0.23, 1, 0.32, 1),
+   entrances under 250ms, short stagger, never from scale(0). */
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "tailwindcss";
+
+
+@source ".";
+
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.hero-band .btn-neutral {
+  background: #f4efe4;
+  color: #171410;
+  border-color: transparent;
+}
+
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+@plugin "daisyui" {
+  themes: false;
+  exclude: scrollbar;
+}
+
+@plugin "daisyui/theme" {
+  name: "labd";
+  default: true;
+  color-scheme: light;
+  --color-base-100: oklch(99.4% 0.004 95);
+  --color-base-200: oklch(97.2% 0.01 88);
+  --color-base-300: oklch(89.5% 0.022 82);
+  --color-base-content: oklch(23% 0.02 60);
+  --color-primary: oklch(47% 0.24 271);
+  --color-primary-content: oklch(98.5% 0.005 95);
+  --color-secondary: oklch(55% 0.03 270);
+  --color-secondary-content: oklch(98.5% 0.005 95);
+  --color-accent: oklch(47% 0.24 271);
+  --color-accent-content: oklch(98.5% 0.005 95);
+  --color-neutral: oklch(23% 0.02 60);
+  --color-neutral-content: oklch(97.2% 0.01 88);
+  --color-info: oklch(55% 0.16 255);
+  --color-info-content: oklch(100% 0 0);
+  --color-success: oklch(52% 0.14 152);
+  --color-success-content: oklch(100% 0 0);
+  --color-warning: oklch(64% 0.15 75);
+  --color-warning-content: oklch(23% 0.02 60);
+  --color-error: oklch(52% 0.19 28);
+  --color-error-content: oklch(100% 0 0);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.875rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--color-base-200);
+  color: var(--color-base-content);
+  font-family: var(--font-sans);
+  font-size: 17px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Brand mark only: the one place the gradient may appear. */
+.brand-mark {
+  background: linear-gradient(135deg, #4634ff 0%, #34a5ff 100%);
+}
+
+.hero-band .input {
+  color: oklch(23% 0.02 60);
+}
+
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  background: var(--color-neutral);
+  color: var(--color-neutral-content);
+  padding: 8px 16px;
+  border-radius: 0 0 10px 10px;
+  z-index: 100;
+}
+
+.skip-link:focus {
+  left: 12px;
+}
+
+/* Type scale: one face, deliberate steps. */
+.hero-title {
+  font-size: clamp(3rem, 5.5vw, 4.25rem);
+  line-height: 1.02;
+  letter-spacing: -0.032em;
+  font-weight: 700;
+  text-wrap: balance;
+}
+
+.section-title {
+  font-size: clamp(1.75rem, 3.4vw, 2.5rem);
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  font-weight: 700;
+  text-wrap: balance;
+}
+
+.measure {
+  max-width: 65ch;
+}
+
+/* Buttons: solid fills, press feedback, hover only on fine pointers. */
+.btn {
+  transition: transform 160ms var(--ease-out), background-color 160ms ease, border-color 160ms ease;
+}
+
+.btn:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nav-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+}
+
+/* Dark hero band: warm near-black, paper text. */
+.hero-band {
+  background: #171410;
+  color: #f4efe4;
+}
+
+.hero-band .hero-muted {
+  color: oklch(82% 0.02 85);
+}
+
+.hero-card {
+  background: #fffdf8;
+  color: oklch(23% 0.02 60);
+  border: 1px solid oklch(89.5% 0.022 82);
+  border-radius: 14px;
+}
+
+.hero-url {
+  background: #171410;
+  color: #f4efe4;
+  border: 1px solid oklch(40% 0.03 85);
+  border-radius: 8px;
+}
+
+/* MCP copy row: one row everywhere, 44px targets, input flexes. */
+.mcp-row .input,
+.mcp-row .btn {
+  height: 44px;
+  min-height: 44px;
+}
+
+/* Deploy timeline rails. */
+.tl-node {
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--color-base-300);
+  background: var(--color-base-200);
+  color: var(--color-secondary);
+  flex-shrink: 0;
+}
+
+.tl-node.is-done {
+  background: var(--color-success);
+  border-color: var(--color-success);
+  color: var(--color-success-content);
+}
+
+.tl-node.is-active {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-content);
+}
+
+.tl-rail {
+  width: 2px;
+  flex: 1;
+  min-height: 12px;
+  background: var(--color-base-300);
+  border-radius: 2px;
+}
+
+.tl-rail.is-done {
+  background: var(--color-success);
+}
+
+.tl-row {
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+}
+
+.tl-row.is-todo {
+  opacity: 0.45;
+}
+
+.tl-row.is-todo .tl-body {
+  transform: translateY(2px);
+}
+
+.tl-row.is-done .tl-body,
+.tl-row.is-active .tl-body {
+  transform: translateY(0);
+}
+
+.tl-row:nth-child(2) .tl-body {
+  transition-delay: 40ms;
+}
+
+.tl-row:nth-child(3) .tl-body {
+  transition-delay: 80ms;
+}
+
+.tl-row:nth-child(4) .tl-body {
+  transition-delay: 120ms;
+}
+
+.tl-row:nth-child(5) .tl-body {
+  transition-delay: 160ms;
+}
+
+.tl-row:nth-child(6) .tl-body {
+  transition-delay: 200ms;
+}
+
+.live-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 9999px;
+  background: var(--color-success);
+  flex-shrink: 0;
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Ideas masonry: prompt first, mockup as illustration. */
+.masonry {
+  columns: 1;
+  column-gap: 1.25rem;
+}
+
+@media (width >= 640px) {
+  .masonry {
+    columns: 2;
+  }
+}
+
+@media (width >= 1024px) {
+  .masonry {
+    columns: 3;
+  }
+}
+
+.masonry > * {
+  break-inside: avoid;
+  margin-bottom: 1.25rem;
+}
+
+.prompt-quote {
+  border-left: 2px solid var(--color-base-content);
+  padding-left: 0.75rem;
+}
+
+.filter-btn {
+  padding: 2px 0;
+  font-size: 15px;
+  color: inherit;
+  opacity: 0.65;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition: opacity 160ms ease, border-color 160ms ease;
+}
+
+.filter-btn[aria-pressed="true"] {
+  opacity: 1;
+  font-weight: 600;
+  border-bottom-color: var(--color-base-content);
+}
+
+.filter-btn:active {
+  transform: scale(0.97);
+}
+
+/* Editorial list rows and quiet dividers. */
+.rule-row {
+  border-top: 1px solid var(--color-base-300);
+}
+
+.rule-row:last-child {
+  border-bottom: 1px solid var(--color-base-300);
+}
+
+.step-num {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--color-secondary);
+}
+
+/* Pricing table: plain rows, no badges or ribbons. */
+.price-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 16px;
+}
+
+.price-table th,
+.price-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.7rem 0.5rem;
+}
+
+.price-table thead th {
+  font-weight: 700;
+  font-size: 18px;
+  border-bottom: 2px solid var(--color-base-content);
+}
+
+.price-table tbody th {
+  font-weight: 600;
+}
+
+.price-table tbody tr {
+  border-bottom: 1px solid var(--color-base-300);
+}
+
+.price-table tbody tr:last-child {
+  border-bottom: none;
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .tl-row,
+  .tl-row .tl-body,
+  .btn,
+  .filter-btn {
+    transition: none;
+  }
+  .spin {
+    animation: none;
+  }
+}
