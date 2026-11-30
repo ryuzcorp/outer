@@ -1326,7 +1326,7 @@ export function Console() {
           <SearchIcon />
         </button>
         <div class="rail-foot">
-          <a class="rail-tile tooltip tooltip-right" data-tip="Docs" href="/docs" aria-label="Docs">
+          <a class="rail-tile tooltip tooltip-right" data-tip="Docs" href="/docs" target="_blank" rel="noopener noreferrer" aria-label="Docs (opens in a new tab)">
             <DocsIcon />
           </a>
           <div data-shell-menu="account" class={`dropdown dropdown-right dropdown-end${ui().openMenu === "account" ? " dropdown-open" : ""}`}>

@@ -576,7 +576,7 @@ export function R2View({ slug }: { slug: string }) {
             <code>void.config.ts</code> and deploy. Then browse, preview,
             upload and delete the files your app stores there.
           </p>
-          <a class="btn btn-sm btn-neutral" href="/guides/storage">
+          <a class="btn btn-sm btn-neutral" href="/agents/backend/files" target="_blank" rel="noopener noreferrer">
             Read the storage guide
           </a>
         </div>
