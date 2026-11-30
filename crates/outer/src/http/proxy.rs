@@ -1321,6 +1321,54 @@ fn token_covers_external_script(token: &str) -> bool {
     true
 }
 
+/// Whether any enforced `content-security-policy` on this response fails
+/// the telemetry tag closed: a `strict-dynamic` token in the winning
+/// script directive. Our tag carries no nonce, so under such a policy it
+/// could never run; the proxy skips the tag and the page is untouched.
+fn csp_blocks_telemetry(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|policy| {
+            let mut tokens: Option<Vec<String>> = None;
+            for name in ["script-src-elem", "script-src", "default-src"] {
+                let mut found = None;
+                for dir in policy.split(';') {
+                    let mut words = dir.split_whitespace();
+                    if words
+                        .next()
+                        .is_some_and(|word| word.eq_ignore_ascii_case(name))
+                    {
+                        found = Some(words.map(str::to_string).collect());
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    tokens = found;
+                    break;
+                }
+            }
+            tokens.is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .any(|token| token.eq_ignore_ascii_case("'strict-dynamic'"))
+            })
+        })
+}
+
+/// Whether the telemetry tag may land on this response: every enforced
+/// CSP header must be valid UTF-8 (a non-UTF-8 policy is left byte-alone,
+/// so the tag stays out rather than risk dropping the header), and no
+/// policy may fail the tag closed under `strict-dynamic`.
+fn csp_allows_telemetry_tag(headers: &HeaderMap) -> bool {
+    headers
+        .get_all("content-security-policy")
+        .iter()
+        .all(|value| value.to_str().is_ok())
+        && !csp_blocks_telemetry(headers)
+}
+
 /// Append `'self'` to the winning script directive of one enforced policy,
 /// or add `script-src 'self'` when the policy names no script directive.
 /// The first of `script-src-elem`, `script-src`, `default-src` wins;
@@ -6941,5 +6989,137 @@ mod tests {
             allow_self_in_policy("script-src 'unsafe-inline'"),
             "script-src 'unsafe-inline' 'self'"
         );
+    }
+
+    /// `strict-dynamic` fails the tag closed: the page passes through
+    /// byte-identical and the policy is untouched.
+    #[tokio::test]
+    async fn telemetry_csp_strict_dynamic_skips_tag() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('shop.example.com', 'app-shop', 'cf-1', 'active', 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let (_, headers, body) = body_text(
+            router(state)
+                .oneshot(telemetry_nav("shop.example.com", "/telemetry-strict"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body, "<html><head></head><body>strict</body></html>");
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("script-src 'self' 'strict-dynamic'"),
+        );
+    }
+
+    /// A non-UTF-8 policy is left byte-alone: no tag, no rewrite, the
+    /// header passes through exactly as upstream sent it.
+    #[tokio::test]
+    async fn telemetry_csp_non_utf8_skips_tag_and_keeps_header() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('shop.example.com', 'app-shop', 'cf-1', 'active', 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let (_, headers, body) = body_text(
+            router(state)
+                .oneshot(telemetry_nav("shop.example.com", "/telemetry-bin-csp"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body, "<html><head></head><body>bin</body></html>");
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .map(|v| v.as_bytes().to_vec()),
+            Some(b"script-src \xff".to_vec()),
+        );
+    }
+
+    /// Dropped beacons burn no budget: bot, opted-out and gated beacons
+    /// leave the rate-limit tables unchanged.
+    #[tokio::test]
+    async fn beacon_drops_burn_no_rate_budget() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let event = serde_json::json!({"type": "error", "message": "x", "path": "/"});
+        // Bot UA: dropped before any budget.
+        let mut bot = beacon_post("shop.outer.test", event.clone());
+        bot.headers_mut()
+            .insert("user-agent", "curl/8.0".parse().unwrap());
+        let (status, _, _) = body_text(router(state.clone()).oneshot(bot).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // Opted-out app: dropped before any budget.
+        sqlx::query("UPDATE app SET browser_telemetry = 0 WHERE id = 'app-shop'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = body_text(
+            router(state.clone())
+                .oneshot(beacon_post("shop.outer.test", event.clone()))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        // Gated app without the unlock cookie: refused before any budget.
+        sqlx::query(
+            "UPDATE app SET browser_telemetry = 1, access_mode = 'pin' WHERE id = 'app-shop'",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = body_text(
+            router(state)
+                .oneshot(beacon_post("shop.outer.test", event))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM rate_limit_events")
+            .fetch_one(&fix.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "dropped beacons record no budget");
     }
 }

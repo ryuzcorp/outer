@@ -1741,6 +1741,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_cap_never_crowds_out_server_issues() {
+        use crate::fleet::supervisor::{LogRing, LogStream};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let app_id = "app1";
+        let now_ms = 1_700_000_000_000;
+        // Fill the browser budget past its cap with distinct fake errors.
+        for i in 0..MAX_BROWSER_ERROR_ISSUES + 5 {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            record_browser_error(
+                &pool,
+                app_id,
+                &format!("Error: fake {ch} {}", "x".repeat(i / 26)),
+                None,
+                now_ms,
+            )
+            .await
+            .unwrap();
+        }
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT fingerprint, source FROM error_issue WHERE app_id = ?1")
+                .bind(app_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows.len(),
+            MAX_BROWSER_ERROR_ISSUES + 1,
+            "browser cap rows plus its own overflow"
+        );
+        assert!(rows.iter().all(|(_, source)| source == "browser"));
+        assert!(rows
+            .iter()
+            .any(|(fp, _)| fp == BROWSER_OVERFLOW_FINGERPRINT));
+        // A new server issue still gets its own row, outside both budgets.
+        let mut ring = LogRing::new(10);
+        ring.push(LogStream::Stderr, "Error: real server failure".to_string());
+        let entries: Vec<LogEntry> = ring.tail(10);
+        flush_fleet(&pool, app_id, &entries).await.unwrap();
+        let server_rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT fingerprint FROM error_issue WHERE app_id = ?1 AND source = 'server'",
+        )
+        .bind(app_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(server_rows.len(), 1, "the server issue gets its own row");
+        assert_ne!(server_rows[0].0, OVERFLOW_FINGERPRINT);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn upsert_keeps_text_unless_sources_match() {
+        use crate::fleet::supervisor::{LogRing, LogStream};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let app_id = "app1";
+        let now_ms = 1_700_000_000_000;
+        // A server issue first: same message+frame as the browser event
+        // below, so both hash to one fingerprint.
+        let mut ring = LogRing::new(10);
+        ring.push(LogStream::Stderr, "Error: shared failure".to_string());
+        let entries: Vec<LogEntry> = ring.tail(10);
+        flush_fleet(&pool, app_id, &entries).await.unwrap();
+        // The browser event bumps the shared row but must not rewrite its
+        // text: the stored row stays the server's record.
+        record_browser_error(&pool, app_id, "Error: shared failure", None, now_ms)
+            .await
+            .unwrap();
+        let row: (i64, String, Option<String>, String) = sqlx::query_as(
+            "SELECT count, message, frame, source FROM error_issue WHERE app_id = ?1",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, 2, "both sources count the shared row");
+        assert_eq!(row.1, "Error: shared failure");
+        assert_eq!(row.2, None);
+        assert_eq!(row.3, "server", "the first writer keeps the source");
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn read_merged_sees_persisted_lines_with_an_empty_ring() {
         use crate::fleet::supervisor::{LogRing, LogStream};
         let dir = tempfile::tempdir().unwrap();
