@@ -252,6 +252,41 @@ a.rail-tile:hover {
   position: relative;
 }
 
+ /* --- Popover placement (shared dismiss lives in _islands/popover.ts) ---- */
+
+/* Desktop: the rail-foot account menu opens upward, not downward — its
+   trigger sits at the bottom of the viewport, so a downward menu runs
+   off-screen. Capped heights + scroll shift tall menus into view on
+   short viewports instead of clipping them. Unlayered rules win over
+   daisyUI's layered fallbacks regardless of order. */
+@media (width >= 768px) {
+  .rail-foot .dropdown-content {
+    top: auto;
+    bottom: calc(100% + 8px);
+    max-height: calc(100dvh - 120px);
+    overflow-y: auto;
+  }
+  .rail .dropdown-content {
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+  }
+}
+
+/* Narrow screens: the D1 filter/sort menus pin to the viewport edges at
+   their natural (below-trigger) height instead of overflowing sideways
+   off a mid-toolbar trigger. `position: fixed` with auto offsets keeps
+   the static position (below the trigger) while escaping the panel. */
+@media (width < 640px) {
+  #d1-filter-popover .dropdown-content,
+  #d1-sort-popover .dropdown-content {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
+}
+
 /* --- Sidebar (daisyUI drawer-side child) ------------------------------- */
 
 .side {

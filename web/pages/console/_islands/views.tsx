@@ -1180,41 +1180,38 @@ export function DeploysView({
         const canRollback = d.status === "success" && d.sha !== liveSha;
         return (
           <section class={`collapse collapse-arrow border border-base-300 bg-base-100 min-w-0 ${open ? "collapse-open" : "collapse-close"}`} key={d.deploy_id} aria-label={`Deploy ${shortSha(d.sha)}`}>
-            <button
-              type="button"
-              class="collapse-title flex min-w-0 items-center gap-2.5 text-left text-sm"
-              aria-expanded={open}
-              onclick={() => onToggle(d.deploy_id)}
-            >
-              <span class={`badge badge-soft ${statusBadge(d.status)} shrink-0`} title={d.status}>{d.status}</span>
-              <span class="min-w-0 flex-1 truncate font-mono" title={d.sha}>
-                {shortSha(d.sha)}
-              </span>
-              <span class="shrink-0 whitespace-nowrap text-xs opacity-60" title={when(d.created_at)}>
-                {timeAgo(d.created_at)}
-              </span>
-              {canRollback && (
-                <span class="shrink-0" onclick={(event) => event.stopPropagation()}>
-                  <button
-                    type="button"
-                    class="btn btn-xs btn-outline"
-                    title={`Roll back to ${shortSha(d.sha)}`}
-                    aria-label={`Roll back to ${shortSha(d.sha)}`}
-                    onclick={(event) => {
-                      event.stopPropagation();
-                      confirmTarget.set(d);
-                    }}
-                  >
-                    Roll back
-                  </button>
+            <div class="collapse-title flex min-w-0 items-center gap-2.5 text-sm">
+              <button
+                type="button"
+                class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                aria-expanded={open}
+                onclick={() => onToggle(d.deploy_id)}
+              >
+                <span class={`badge badge-soft ${statusBadge(d.status)} shrink-0`} title={d.status}>{d.status}</span>
+                <span class="min-w-0 flex-1 truncate font-mono" title={d.sha}>
+                  {shortSha(d.sha)}
                 </span>
+                <span class="shrink-0 whitespace-nowrap text-xs opacity-60" title={when(d.created_at)}>
+                  {timeAgo(d.created_at)}
+                </span>
+              </button>
+              {canRollback && (
+                <button
+                  type="button"
+                  class="btn btn-xs btn-outline shrink-0"
+                  title={`Roll back to ${shortSha(d.sha)}`}
+                  aria-label={`Roll back to ${shortSha(d.sha)}`}
+                  onclick={() => confirmTarget.set(d)}
+                >
+                  Roll back
+                </button>
               )}
               <span class="shrink-0 whitespace-nowrap text-xs opacity-60">
                 {d.duration_ms == null
                   ? ""
                   : `${(d.duration_ms / 1000).toFixed(1)}s`}
               </span>
-            </button>
+            </div>
             {open && (
               <div class="collapse-content min-w-0">
                 <div class="flex min-w-0 flex-col gap-2 text-[13px]">

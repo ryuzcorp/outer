@@ -65,8 +65,16 @@ import { CodeView } from "./views/code.tsx";
 import { D1Nav, D1View } from "./views/d1.tsx";
 
 import type { ConsoleBridge } from "./actions/settings.ts";
+import { AdminSectionNav, ADMIN_VIEWS } from "./admin-nav.tsx";
 import { domainActions } from "./actions/domains.ts";
 import { Palette } from "./palette.tsx";
+import {
+  closeDetailsPopovers,
+  installPopoverDismiss,
+  isOutside,
+  POPOVER_OPENED_EVENT,
+  togglePopover,
+} from "./popover.ts";
 import {
   createConfirmHandler,
   syncWebMcp,
@@ -213,12 +221,12 @@ const VIEW_TITLES: Record<ViewId, string> = {
   do: "Durable Objects",
 };
 
-/** Shell UI state: sidebar collapse, mobile drawer, popovers, expanded deploy rows. */
+/** Shell UI state: sidebar collapse, mobile drawer, one open menu, expanded deploy rows. */
 interface Ui {
   collapsed: boolean;
   drawer: boolean;
-  createOpen: boolean;
-  accountOpen: boolean;
+  /** The one open rail menu (`create` help or `account`), or null. Single-open by construction. */
+  openMenu: "create" | "account" | null;
   expanded: string[];
   paletteOpen: boolean;
 }
@@ -262,8 +270,7 @@ export function Console() {
   const ui = atom<Ui>({
     collapsed: readCollapsed(),
     drawer: false,
-    createOpen: false,
-    accountOpen: false,
+    openMenu: null,
     expanded: [],
     paletteOpen: false,
   });
@@ -731,7 +738,7 @@ export function Console() {
     }
     route.set(r);
     const current = ui();
-    ui.set({ ...current, drawer: false, createOpen: false });
+    ui.set({ ...current, drawer: false, openMenu: null, paletteOpen: false });
     scrollRailActive();
     epoch += 1;
     if (r.app !== prev.app) {
@@ -827,6 +834,27 @@ export function Console() {
     }
     ui.set({ ...ui(), ...patch });
   };
+  // Single-open menu helpers (component scope so the rail triggers can use
+  // them; the document listeners that call them install in `watch.once`).
+  const closeMenus = (returnFocus: boolean): void => {
+    const current = ui();
+    if (current.openMenu === null) {
+      return;
+    }
+    const trigger = returnFocus && typeof document !== "undefined"
+      ? document.getElementById(`console-${current.openMenu}-trigger`)
+      : null;
+    ui.set({ ...current, openMenu: null });
+    trigger?.focus();
+  };
+  const openPalette = (open: boolean): void => {
+    // Single-open across popover kinds: the palette closes rail menus and
+    // details-popovers; details-popovers announce back (see below).
+    if (open && typeof document !== "undefined") {
+      closeDetailsPopovers();
+    }
+    patchUi({ paletteOpen: open, ...(open ? { openMenu: null } : {}) });
+  };
 
   // Phones show the app picker as a horizontal snap row: keep the
   // current app's tile in view after boot and every navigation.
@@ -915,24 +943,53 @@ export function Console() {
     window.addEventListener("pagehide", () => {
       syncWebMcp(null, webmcpCtx);
     });
+    // One shared dismiss contract for every shell popover: outside pointer
+    // down, Escape (focus returns to the trigger), item select, and route
+    // change all close; only one is ever open (see closeMenus/openPalette
+    // above). Details-popovers (D1 filter/sort) dismiss themselves via
+    // installPopoverDismiss and announce openings so the shell menus close.
+    installPopoverDismiss();
+    document.addEventListener("pointerdown", (e: PointerEvent) => {
+      const current = ui().openMenu;
+      if (current === null) {
+        return;
+      }
+      // Inside the open menu (or its trigger): the click itself toggles or
+      // picks an item. Anywhere else dismisses.
+      const root = document.querySelector(`[data-shell-menu="${current}"]`);
+      if (!isOutside(e.target, root)) {
+        return;
+      }
+      closeMenus(false);
+    }, true);
+    document.addEventListener(POPOVER_OPENED_EVENT, () => {
+      closeMenus(false);
+    });
     window.addEventListener("keydown", (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        patchUi({ paletteOpen: !ui().paletteOpen });
+        openPalette(!ui().paletteOpen);
         return;
       }
       if (e.key === "Escape") {
         const current = ui();
-        if (current.paletteOpen) {
+        const confirm = pendingConfirm();
+        if (confirm) {
+          confirm.reject(new Error(`"${confirm.action.name}" was cancelled — nothing ran.`));
+        } else if (current.paletteOpen) {
           ui.set({ ...current, paletteOpen: false });
-        } else if (current.createOpen || current.accountOpen || current.drawer) {
-          ui.set({ ...current, createOpen: false, accountOpen: false, drawer: false });
+        } else if (current.openMenu !== null || current.drawer) {
+          closeMenus(current.openMenu !== null);
+          ui.set({ ...ui(), drawer: false });
         }
       }
     });
     window.addEventListener("popstate", () => {
       const r = readRoute();
       route.set(r);
+      // Back/forward is a route change: every popover closes with it.
+      closeDetailsPopovers();
+      ui.set({ ...ui(), openMenu: null, paletteOpen: false });
       if (isAccountView(r.view)) {
         // Like boot: the account view stands alone, whatever `?app=` says.
         epoch += 1;
@@ -1101,7 +1158,16 @@ export function Console() {
       navigate({ app: next?.slug ?? null, view: "overview" });
     });
   }
-
+  if (pendingConfirm() && typeof window !== "undefined") {
+    // Move focus into the confirm dialog when it opens (Escape and the
+    // backdrop both cancel; only steal focus when it is elsewhere).
+    window.requestAnimationFrame(() => {
+      const modal = document.querySelector("[data-confirm-modal]");
+      if (modal && !modal.contains(document.activeElement)) {
+        modal.querySelector<HTMLElement>("[data-confirm-ok]")?.focus();
+      }
+    });
+  }
 
   return (
     <div class="console">
@@ -1180,26 +1246,31 @@ export function Console() {
             </a>
           )}
         </div>
-        <div class={`dropdown dropdown-right${ui().createOpen ? " dropdown-open" : ""}`}>
+        <div data-shell-menu="create" class={`dropdown dropdown-right${ui().openMenu === "create" ? " dropdown-open" : ""}`}>
           <button
             type="button"
+            id="console-create-trigger"
             class="rail-tile tooltip tooltip-right"
             data-tip="How apps are created"
             aria-label="How apps are created"
-            aria-expanded={ui().createOpen}
-            onclick={() => patchUi({ createOpen: !ui().createOpen })}
+            aria-expanded={ui().openMenu === "create"}
+            aria-controls="console-create-menu"
+            onclick={() => {
+              closeDetailsPopovers();
+              patchUi({ openMenu: togglePopover(ui().openMenu, "create"), paletteOpen: false });
+            }}
           >
             <PlusIcon />
           </button>
-          {ui().createOpen && (
-            <div class="dropdown-content card card-border bg-base-100 w-64 p-4 text-left" role="dialog" aria-label="Creating apps">
+          {ui().openMenu === "create" && (
+            <div id="console-create-menu" class="dropdown-content card card-border bg-base-100 w-64 p-4 text-left" role="dialog" aria-label="Creating apps">
               <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
                 <strong class="min-w-0 flex-1 truncate">Apps are created by your agent</strong>
                 <button
                   type="button"
                   class="btn btn-ghost btn-square btn-xs shrink-0"
                   aria-label="Close"
-                  onclick={() => patchUi({ createOpen: false })}
+                  onclick={() => closeMenus(false)}
                 >
                   <CloseIcon size={14} />
                 </button>
@@ -1227,7 +1298,7 @@ export function Console() {
           data-tip="Search ⌘K"
           aria-label="Search (⌘K)"
           title="Search (⌘K)"
-          onclick={() => patchUi({ paletteOpen: true })}
+          onclick={() => openPalette(true)}
         >
           <SearchIcon />
         </button>
@@ -1235,14 +1306,19 @@ export function Console() {
           <a class="rail-tile tooltip tooltip-right" data-tip="Docs" href="/" aria-label="Docs">
             <DocsIcon />
           </a>
-          <div class={`dropdown dropdown-right dropdown-end${ui().accountOpen ? " dropdown-open" : ""}`}>
+          <div data-shell-menu="account" class={`dropdown dropdown-right dropdown-end${ui().openMenu === "account" ? " dropdown-open" : ""}`}>
             <button
               type="button"
+              id="console-account-trigger"
               class="tooltip tooltip-right rounded-[14px]"
               data-tip={email() ? `Account: ${email()}` : "Account"}
               aria-label={email() ? `Account: ${email()}` : "Account"}
-              aria-expanded={ui().accountOpen}
-              onclick={() => patchUi({ accountOpen: !ui().accountOpen })}
+              aria-expanded={ui().openMenu === "account"}
+              aria-controls="console-account-menu"
+              onclick={() => {
+                closeDetailsPopovers();
+                patchUi({ openMenu: togglePopover(ui().openMenu, "account"), paletteOpen: false });
+              }}
             >
               <span class="avatar avatar-placeholder">
                 <span class="bg-base-300 flex h-11 w-11 items-center justify-center rounded-[14px] text-lg font-semibold">
@@ -1252,8 +1328,8 @@ export function Console() {
                 </span>
               </span>
             </button>
-            {ui().accountOpen && (
-              <ul class="dropdown-content menu bg-base-100 rounded-box border border-base-300 w-60 min-w-0 p-2" role="menu" aria-label="Account">
+            {ui().openMenu === "account" && (
+              <ul id="console-account-menu" class="dropdown-content menu bg-base-100 rounded-box border border-base-300 w-60 min-w-0 p-2" role="menu" aria-label="Account">
                 <li class="menu-title min-w-0">
                   <span class="block truncate" title={email()}>
                     {email() || "Account"}
@@ -1262,33 +1338,41 @@ export function Console() {
                 <li>
                   <a
                     href={hrefFor(r, { view: "account", acctab: "account" })}
-                    onclick={(e: Event) => {
-                      linkTo(e, () => {
-                        patchUi({ accountOpen: false });
-                        navigate({ view: "account", acctab: "account" });
-                      });
-                    }}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "account" }))}
                   >
                     <AccountIcon size={16} />
                     Account
                   </a>
                 </li>
-                {isAdmin() && (
-                  <li>
+                <li>
+                  <a
+                    href={hrefFor(r, { view: "account", acctab: "connections" })}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "connections" }))}
+                  >
+                    <ViewIcon id="connections" />
+                    Connections & keys
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href={hrefFor(r, { view: "account", acctab: "usage" })}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage" }))}
+                  >
+                    <ViewIcon id="usage" />
+                    Usage & plan
+                  </a>
+                </li>
+                {isAdmin() && ADMIN_VIEWS.map((entry) => (
+                  <li key={entry.id}>
                     <a
-                      href={hrefFor(r, { view: "admin" })}
-                      onclick={(e: Event) => {
-                        linkTo(e, () => {
-                          patchUi({ accountOpen: false });
-                          navigate({ view: "admin" });
-                        });
-                      }}
+                      href={hrefFor(r, { view: entry.id })}
+                      onclick={(e: Event) => linkTo(e, () => navigate({ view: entry.id }))}
                     >
                       <ShieldIcon size={16} />
-                      Admin
+                      {entry.label}
                     </a>
                   </li>
-                )}
+                ))}
                 <li>
                   <button
                     type="button"
@@ -1366,20 +1450,19 @@ export function Console() {
                   <span class="min-w-0">Couldn't refresh — retrying</span>
                 </div>
               )}
-              <div class="tabs tabs-box tabs-sm mb-3 w-full min-w-0 overflow-x-auto md:hidden" role="tablist" aria-label="Views">
+              <nav class="tabs tabs-box tabs-sm mb-3 w-full min-w-0 overflow-x-auto md:hidden" aria-label="Views">
                 {VIEWS.filter((v) => v.id !== "d1").map((v) => (
                   <a
                     key={v.id}
                     href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
-                    role="tab"
-                    aria-selected={r.view === v.id}
+                    aria-current={r.view === v.id ? "page" : undefined}
                     class={`tab shrink-0${r.view === v.id ? " tab-active" : ""}`}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))}
                   >
                     {v.label}
                   </a>
                 ))}
-              </div>
+              </nav>
               <div class="main-body">
                 {!accountView && detailPanel.kind === "loading" && (
                   <div class="flex min-w-0 flex-col gap-3" role="status" aria-label="Loading app">
@@ -1701,20 +1784,19 @@ export function Console() {
                 </button>
                 <h1 class="main-title" title={hubTitle(r)}>{hubTitle(r)}</h1>
               </div>
-              <div class="tabs tabs-box tabs-sm mb-3 w-full min-w-0 overflow-x-auto md:hidden" role="tablist" aria-label="Account">
+              <nav class="tabs tabs-box tabs-sm mb-3 w-full min-w-0 overflow-x-auto md:hidden" aria-label="Account">
                 {ACCOUNT_TABS.map((t) => (
                   <a
                     key={t.id}
                     href={hrefFor(r, { view: "account", acctab: t.id })}
-                    role="tab"
-                    aria-selected={r.acctab === t.id}
+                    aria-current={r.acctab === t.id ? "page" : undefined}
                     class={`tab shrink-0${r.acctab === t.id ? " tab-active" : ""}`}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: t.id }))}
                   >
                     {t.label}
                   </a>
                 ))}
-              </div>
+              </nav>
               <div class="main-body">{hubPanel}</div>
             </main>
           </div>
@@ -1773,6 +1855,7 @@ export function Console() {
               <div class="main-head">
                 <h1 class="main-title" title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
               </div>
+              <AdminSectionNav route={r} onNavigate={(next) => navigate(next)} />
               <div class="main-body">{accountPanel}</div>
             </main>
           </div>
@@ -1794,7 +1877,7 @@ export function Console() {
         />
       )}
       {pendingConfirm() && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}>
+        <div data-confirm-modal class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}>
           <div class="modal-box min-w-0">
             <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={pendingConfirm()?.action.title}>
               Run "{pendingConfirm()?.action.title}"?
@@ -1818,6 +1901,7 @@ export function Console() {
               </button>
               <button
                 type="button"
+                data-confirm-ok
                 class="btn btn-error"
                 onclick={() => pendingConfirm()?.resolve()}
               >

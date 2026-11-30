@@ -220,13 +220,12 @@ export function ErrorsView({
       <section class="card card-border bg-base-100 min-w-0" aria-label="Errors">
         <div class="card-body min-w-0">
           <div class="mb-3 flex min-w-0 flex-wrap items-center gap-2">
-            <div class="join min-w-0 shrink-0" role="tablist" aria-label="Issue status">
+            <div class="join min-w-0 shrink-0" role="group" aria-label="Issue status">
               {TABS.map((t) => (
                 <button
                   key={t}
                   type="button"
-                  role="tab"
-                  aria-selected={tab() === t}
+                  aria-pressed={tab() === t}
                   class={`btn btn-sm join-item ${tab() === t ? "btn-neutral" : "btn-ghost"}`}
                   disabled={busy()}
                   onclick={() => void loadTab(t)}
@@ -235,13 +234,12 @@ export function ErrorsView({
                 </button>
               ))}
             </div>
-            <div class="join min-w-0 shrink-0" role="tablist" aria-label="Issue source">
+            <div class="join min-w-0 shrink-0" role="group" aria-label="Issue source">
               {SOURCES.map((s) => (
                 <button
                   key={s}
                   type="button"
-                  role="tab"
-                  aria-selected={source() === s}
+                  aria-pressed={source() === s}
                   title={s === "all" ? "Every capture source" : s === "server" ? "Fleet log stream" : "Page beacon"}
                   class={`btn btn-sm join-item ${source() === s ? "btn-neutral" : "btn-ghost"}`}
                   disabled={busy()}
