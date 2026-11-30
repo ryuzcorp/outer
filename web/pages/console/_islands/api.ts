@@ -295,33 +295,6 @@ export interface CollaboratorsSummary {
   collaborators: CollaboratorEntry[];
 }
 
-export interface InviteEntry {
-  code: string;
-  kind: string;
-  note: string | null;
-  createdAt: number;
-  redeemedAt: number | null;
-  redeemedByEmail: string | null;
-  revokedAt: number | null;
-  createdByEmail?: string | null;
-}
-
-
-export interface AdminInvitesPage {
-  codes: InviteEntry[];
-  next?: string;
-}
-
-export interface WaitlistEntry {
-  email: string;
-  first_seen: number;
-  attempts: number;
-}
-
-export interface WaitlistSummary {
-  entries: WaitlistEntry[];
-}
-
 export interface ConnectionEntry {
   id: string;
   client_id: string;

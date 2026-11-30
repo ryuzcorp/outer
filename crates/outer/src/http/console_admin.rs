@@ -1,6 +1,6 @@
 //! Console Admin moderation (spec §15.3, §13 `admin_stats`).
 //!
-//! Admin-only JSON next to the invite-codes/waitlist section: the moderation
+//! Admin-only JSON for the admin overview: the moderation
 //! queue (held deploys and flagged apps with the gate's findings), approve
 //! and reject reviews, suspend/restore and account bans, and the overview
 //! panel. Every endpoint reuses `console.rs`'s `admin_guard` (session +
@@ -1121,18 +1121,12 @@ mod tests {
         seed_user(&pool, "owner@example.com", now).await;
         seed_app(&pool, "ana@example.com", "shop", now).await;
         seed_blocked_deploy(&pool, now).await;
-        sqlx::query("INSERT INTO waitlist (email, first_seen) VALUES ('waiter@example.com', ?1)")
-            .bind(now)
-            .execute(&pool)
-            .await
-            .unwrap();
         let admin = login(&pool, "owner@example.com").await;
 
         let (status, body) = send(&app, authed("/api/console/admin/stats", &admin)).await;
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = body.parse().unwrap();
         assert_eq!(body["accounts_total"], 2);
-        assert_eq!(body["waitlist_size"], 1);
         assert_eq!(body["apps_total"], 1);
         assert_eq!(body["blocked_deploys"], 1);
         // The only check is the gate check behind that blocked deploy:

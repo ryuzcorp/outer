@@ -51,7 +51,7 @@ describe("account hub routes", () => {
       ["account", "account"],
       ["usage", "usage"],
       ["connections", "connections"],
-      ["invites", "invites"],
+      ["invites", "account"],
     ] as const;
     for (const [t, tab] of cases) {
       stubSearch(`?t=${t}`);

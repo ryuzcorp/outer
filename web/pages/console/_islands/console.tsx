@@ -10,10 +10,8 @@ import { watch } from "ilha";
 
 import {
   api,
-  apiPost,
   type ActionsPage,
   type AccountSummary,
-  type AdminInvitesPage,
   type ApiKeysSummary,
   type AppDetail,
   type CollaboratorsSummary,
@@ -24,7 +22,6 @@ import {
   type LogLine,
   type MetricsSummary,
   type SecretsSummary,
-  type WaitlistSummary,
   when,
 } from "./api.ts";
 import type { AdminStats, ModerationQueue } from "./actions/admin-moderation.ts";
@@ -258,8 +255,6 @@ export function Console() {
   // known free plan, never while loading and never for pro.
   const planKnown = atom(false);
   const isAdmin = atom(false);
-  const adminInvites = atom<Panel<AdminInvitesPage>>({ kind: "loading" });
-  const waitlist = atom<Panel<WaitlistSummary>>({ kind: "loading" });
   const moderationQueue = atom<Panel<ModerationQueue>>({ kind: "loading" });
   const adminStats = atom<Panel<AdminStats>>({ kind: "loading" });
   const telemetry = atom<Panel<TelemetrySummary>>({ kind: "loading" });
@@ -682,21 +677,15 @@ export function Console() {
       set(hit !== null ? { kind: "ready", value: hit } : { kind: "loading" });
     };
     if (r.view === "admin") {
-      const invitesUrl = "/api/console/admin/invites?limit=50";
-      const waitlistUrl = "/api/console/admin/waitlist?limit=100";
       const queueUrl = "/api/console/admin/moderation/queue";
       const statsUrl = "/api/console/admin/stats";
       const telemetryUrl = "/api/console/admin/telemetry";
-      prime<AdminInvitesPage>(invitesUrl, (p) => adminInvites.set(p));
-      prime<WaitlistSummary>(waitlistUrl, (p) => waitlist.set(p));
       prime<ModerationQueue>(queueUrl, (p) => moderationQueue.set(p));
       prime<AdminStats>(statsUrl, (p) => adminStats.set(p));
       prime<TelemetrySummary>(telemetryUrl, (p) => telemetry.set(p));
-      // Each panel stands alone: a failing moderation endpoint must not
-      // wipe the invite-code or waitlist panels (or vice versa).
-      const [page, list, queue, stats, calls] = await Promise.allSettled([
-        api<AdminInvitesPage>(invitesUrl),
-        api<WaitlistSummary>(waitlistUrl),
+      // Each panel stands alone: a failing endpoint must not wipe the
+      // others.
+      const [queue, stats, calls] = await Promise.allSettled([
         api<ModerationQueue>(queueUrl),
         api<AdminStats>(statsUrl),
         fetchTelemetry(),
@@ -710,8 +699,6 @@ export function Console() {
             set({ kind: "error", message: String(res.reason) });
           }
         };
-        settle(page, invitesUrl, (p) => adminInvites.set(p));
-        settle(list, waitlistUrl, (p) => waitlist.set(p));
         settle(queue, queueUrl, (p) => moderationQueue.set(p));
         settle(stats, statsUrl, (p) => adminStats.set(p));
         settle(calls, telemetryUrl, (p) => telemetry.set(p));
@@ -759,45 +746,6 @@ export function Console() {
       if (fresh()) {
         accountSummary.set({ kind: "error", message: String(err) });
       }
-    }
-  }
-
-  async function generateCodes(count: number, note: string): Promise<void> {
-    await apiPost<{ codes: string[] }>("/api/console/admin/invites", {
-      count,
-      note: note || undefined,
-    });
-    await loadAccountView(route(), epoch, true);
-  }
-
-  async function revokeCode(code: string): Promise<void> {
-    await apiPost<{ revoked: boolean }>(
-      `/api/console/admin/invites/${encodeURIComponent(code)}/revoke`,
-      {},
-    );
-    await loadAccountView(route(), epoch, true);
-  }
-
-  async function loadMoreAdminCodes(): Promise<void> {
-    const current = adminInvites();
-    if (current.kind !== "ready" || !current.value.next) {
-      return;
-    }
-    const before = current.value.next;
-    try {
-      const page = await api<AdminInvitesPage>(
-        `/api/console/admin/invites?limit=50&before=${encodeURIComponent(before)}`,
-      );
-      const latest = adminInvites();
-      if (latest.kind !== "ready") {
-        return;
-      }
-      adminInvites.set({
-        kind: "ready",
-        value: { codes: [...latest.value.codes, ...page.codes], next: page.next },
-      });
-    } catch {
-      // The table keeps what it has; retry via the view's Retry button.
     }
   }
 
@@ -1215,15 +1163,10 @@ export function Console() {
   );
   const adminPanel = (
     <AdminView
-      codes={adminInvites()}
-      waitlist={waitlist()}
       queue={moderationQueue()}
       stats={adminStats()}
       telemetry={telemetry()}
       isAdmin={isAdmin()}
-      onGenerate={(count, note) => generateCodes(count, note)}
-      onRevoke={(code) => revokeCode(code)}
-      onMoreCodes={() => void loadMoreAdminCodes()}
       onRetry={reloadAccount}
       onMutated={reloadFresh}
       onOpenCode={(slug, sha) => navigate({ app: slug, view: "code", sha })}

@@ -3577,13 +3577,12 @@ async fn collaborator_joins_through_the_closed_beta_without_invite_codes() {
     let owner = pro_app(&state, "ana@example.com", "groceries").await;
     invite(&state, &owner, "groceries", "bruno@example.com").await;
 
-    // A non-allowlisted stranger is still refused a code (the console and
-    // OAuth pages map `closed_beta` to the invite prompt).
+    // A non-allowlisted stranger is still refused a code while sign-up is
+    // closed (the console and OAuth pages show the paused message).
     let err = crate::auth::send_code(
         &state.pool,
         &state.auth.config,
         "stranger@example.com",
-        None,
         None,
     )
     .await
@@ -3595,15 +3594,9 @@ async fn collaborator_joins_through_the_closed_beta_without_invite_codes() {
     );
 
     // The invited email signs straight in: no invite code involved.
-    crate::auth::send_code(
-        &state.pool,
-        &state.auth.config,
-        "bruno@example.com",
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    crate::auth::send_code(&state.pool, &state.auth.config, "bruno@example.com", None)
+        .await
+        .unwrap();
     let code = auth_ts::captured(&codes, "bruno@example.com");
     let (account_id, terms_ok) = crate::auth::verify_code_core(
         &state.pool,
