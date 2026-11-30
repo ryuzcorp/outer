@@ -1380,6 +1380,18 @@ impl Deployer {
     ) -> Result<Option<String>, StepEnd> {
         let Journal { steps, log } = journal;
         let started = Instant::now();
+        // Client maps ride the deploy root (the build emitted `*.map` next
+        // to the hashed assets): collect them before the upload, and delete
+        // the originals so cello can never upload or serve a map. Staged
+        // bytes wait in memory; a failed deploy drops them (nothing is
+        // stored). With `build.sourcemap: 'hidden'` there is no
+        // sourceMappingURL comment, so deleting breaks nothing served;
+        // non-hidden external maps lose devtools resolution when deleted
+        // (accepted tradeoff: maps must never be servable). The temp
+        // Worker map (`.sourcemap-<deploy_id>.map`) lives in the work dir,
+        // outside the deploy root, and is untouched by this walk.
+        let client_collect =
+            crate::observe::sourcemaps::collect_client_maps(&deploy_root.root).await;
         // Mint platform secrets before decrypting: every deploy carries a
         // Better Auth secret (stored value wins, then the deploy config's
         // own value, then a fresh mint; Noite provisions the same name), so
@@ -1425,7 +1437,7 @@ impl Deployer {
             Ok((out, version, map_read)) => {
                 // The current row is still `building`, so the success-only
                 // sha list cannot name it: keep it explicitly, or the prune
-                // would drop the map just stored.
+                // would drop the maps just stored.
                 let mut keep = crate::observe::sourcemaps::deploy_shas(pool, &app.id).await;
                 keep.push((sha.to_string(), i64::MAX));
                 let map_line = crate::observe::sourcemaps::store_worker_map(
@@ -1438,10 +1450,31 @@ impl Deployer {
                 .await;
                 log.push_str(&map_line);
                 log.push('\n');
+                if let Some(note) = client_collect.note {
+                    log.push_str(&note);
+                    log.push('\n');
+                }
+                let client_line = crate::observe::sourcemaps::store_client_maps(
+                    &self.settings.data_dir,
+                    &app.slug,
+                    sha,
+                    client_collect.staged,
+                    &keep,
+                )
+                .await;
+                log.push_str(&client_line);
+                log.push('\n');
                 push_step(steps, log, "deploy", started, false, &out);
                 Ok(version)
             }
             Err(e) => {
+                // A failed upload stores nothing: the staging drops here.
+                // A collection note still journals, so a truncated walk is
+                // visible even on failure.
+                if let Some(note) = client_collect.note {
+                    log.push_str(&note);
+                    log.push('\n');
+                }
                 push_step(steps, log, "deploy", started, false, &format!("{e:#}"));
                 Err(StepEnd::Failed(StepFailed::sandboxed("deploy", &e)))
             }
@@ -4981,6 +5014,68 @@ exit 0
             })
             .unwrap_or(0);
         assert_eq!(stray, 0, "the temp map never lingers in the worktree");
+    }
+
+    /// A committed client map rides the deploy root out of the upload: the
+    /// collect step stores it under `maps/<slug>/<sha>/client/` with a
+    /// `client.json` manifest, and deletes the original so the upload never
+    /// serves it — while the served JS beside it stays.
+    #[tokio::test]
+    async fn deploy_collects_client_maps_out_of_the_deploy_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let client_map =
+            r#"{"version":3,"sources":["../src/app.tsx"],"names":[],"mappings":"AAAA"}"#;
+        let sha = commit_tree(
+            &cfg,
+            &store,
+            &sync,
+            "grocery",
+            vec![
+                write("dist/assets/app-abc.js.map", client_map),
+                write("dist/assets/app-abc.js", "minified"),
+            ],
+        )
+        .await;
+
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10126);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        let script = install_fake_cello_sourcemap(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        // The map is stored under the sha dir with its manifest; the
+        // manifest keys the served JS path, not the map path.
+        let sha_dir = data.path().join("maps").join(&app.slug).join(&sha);
+        assert!(
+            sha_dir.join("client/assets/app-abc.js.map").is_file(),
+            "the client map is stored per deploy sha"
+        );
+        let manifest: std::collections::HashMap<String, String> =
+            serde_json::from_slice(&std::fs::read(sha_dir.join("client.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest.get("assets/app-abc.js").map(String::as_str),
+            Some("client/assets/app-abc.js.map")
+        );
+        // Serving exclusion is implied by deletion: the deploy root in the
+        // worktree no longer carries the map, but the served JS survived.
+        let dist = data.path().join("work").join(&app.slug).join("dist");
+        assert!(
+            !dist.join("assets/app-abc.js.map").exists(),
+            "the map never reaches the upload"
+        );
+        assert!(dist.join("assets/app-abc.js").is_file());
     }
 
     async fn insert_test_app(pool: &SqlitePool, app: &App) {
