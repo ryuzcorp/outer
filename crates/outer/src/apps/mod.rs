@@ -256,6 +256,10 @@ pub struct App {
     pub preview_updated_at: Option<i64>,
     pub preview_port: Option<u16>,
     pub preview_internal_port: Option<u16>,
+    /// Browser telemetry (F2): `true` serves `/_outer/c.js`, injects it into
+    /// HTML pages and answers the `/_outer/b` beacon. `false` skips the
+    /// injection and the beacon 204s without recording.
+    pub browser_telemetry: bool,
 }
 
 /// The free uid/port ranges one app takes its [`App::uid`], [`App::port`]
@@ -316,7 +320,7 @@ const APP_COLS: &str = "id, slug, owner_id, name, uid, port, internal_port, visi
     asleep_since, last_request_at, last_deploy_sha, last_activity_at, expired_at, \
     downgraded_stopped_at, created_at, always_on, access_mode, access_hash, access_version, \
     adults_only, notify_owner, notify_token_gen, preview_sha, preview_updated_at, \
-    preview_port, preview_internal_port";
+    preview_port, preview_internal_port, browser_telemetry";
 
 #[derive(Debug, sqlx::FromRow)]
 struct AppRow {
@@ -349,6 +353,7 @@ struct AppRow {
     preview_updated_at: Option<i64>,
     preview_port: Option<i64>,
     preview_internal_port: Option<i64>,
+    browser_telemetry: i64,
 }
 
 impl AppRow {
@@ -396,6 +401,7 @@ impl AppRow {
                 .map(u16::try_from)
                 .transpose()
                 .context("preview port out of range")?,
+            browser_telemetry: self.browser_telemetry != 0,
         })
     }
 }
@@ -623,6 +629,8 @@ async fn create_inner(
         preview_updated_at: None,
         preview_port: None,
         preview_internal_port: None,
+        // Telemetry defaults on; the owner opts out per app.
+        browser_telemetry: true,
     })
 }
 

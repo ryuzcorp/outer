@@ -27,10 +27,12 @@ use crate::http::client_ip::{cf_connecting_ip, client_ip};
 use crate::look_tokens::{LookTokens, LOOK_HEADER};
 use crate::moderation::crawl::{self, EffectDeps};
 use crate::moderation::JevClient;
+use crate::observe::logs;
 use crate::observe::metrics::{
-    classify_pageview, is_pageview_status, MetricsAgg, PageviewHeaders, RequestRecord,
+    browser_of, classify_pageview, country_of, device_of, is_bot_ua, is_pageview_status,
+    referrer_of, truncate_bytes, utm_source_of, MetricsAgg, PageviewDims, PageviewHeaders,
+    RequestRecord, MAX_TRAFFIC_KEY_BYTES,
 };
-
 /// other than the platform host.
 #[derive(Clone)]
 pub struct ProxyState {
@@ -677,6 +679,132 @@ async fn badge_response(
         .unwrap()
 }
 
+/// The custom-domain response path: plain-HTML identity bodies gain the
+/// telemetry tag (with a `'self'` allowance on the winning script
+/// directive) and/or the Free badge, through the same bounded head prefix
+/// as the shared-domain path so large pages keep streaming. Headers and
+/// cookies otherwise pass through untouched: no `Set-Cookie` rewriting, no
+/// client shim. Without either decoration this is [`badge_response`]
+/// byte-for-byte, so the legacy path keeps its exact framing.
+///
+/// `badge` is plan-dependent (validators stripped, `private, no-cache`
+/// like [`badge_response`]); with telemetry alone the upstream cache
+/// headers survive and only the stale validators go.
+async fn custom_response(
+    upstream: hyper::Response<hyper::body::Incoming>,
+    is_unlisted: bool,
+    gated: bool,
+    badge: Option<&[u8]>,
+    telemetry: Option<&[u8]>,
+    head: bool,
+) -> Response {
+    if let (Some(snippet), None) = (badge, telemetry) {
+        return badge_response(upstream, is_unlisted, gated, snippet, head).await;
+    }
+    let (mut parts, body) = upstream.into_parts();
+    let bodyless = head
+        || parts.status.is_informational()
+        || matches!(
+            parts.status,
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::PARTIAL_CONTENT
+        );
+    if !is_html_body(&parts.headers) || is_encoded_body(&parts.headers) || bodyless {
+        return from_upstream(
+            hyper::Response::from_parts(parts, body),
+            is_unlisted,
+            gated,
+            false,
+        );
+    }
+    if badge.is_some() {
+        parts.headers.remove(axum::http::header::ETAG);
+        parts.headers.remove(axum::http::header::LAST_MODIFIED);
+        parts.headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static(if gated {
+                "private, no-store"
+            } else {
+                "private, no-cache"
+            }),
+        );
+    }
+    match read_shim_prefix(body).await {
+        Err(_) => text(StatusCode::BAD_GATEWAY, "app unavailable"),
+        Ok((buf, None)) => {
+            parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+            parts.headers.remove(axum::http::header::ETAG);
+            parts.headers.remove(axum::http::header::LAST_MODIFIED);
+            let mut page = match telemetry {
+                Some(tag) => inject_telemetry_tag(&buf, tag),
+                None => buf,
+            };
+            if telemetry.is_some() {
+                allow_self_for_telemetry(&mut parts.headers);
+            }
+            if let Some(suffix) = badge {
+                page.extend_from_slice(suffix);
+            }
+            let out = copy_response_headers(
+                Response::builder().status(parts.status),
+                &mut parts.headers,
+                is_unlisted,
+                gated,
+            );
+            out.header("content-length", page.len())
+                .body(Body::from(page))
+                .unwrap()
+        }
+        Ok((buf, Some(rest))) => match crate::cookies::find_head_insert(&buf) {
+            Some(pos) => {
+                let mut prefix =
+                    Vec::with_capacity(buf.len() + telemetry.map_or(0, |tag| tag.len()));
+                prefix.extend_from_slice(&buf[..pos]);
+                if let Some(tag) = telemetry {
+                    prefix.extend_from_slice(tag);
+                }
+                prefix.extend_from_slice(&buf[pos..]);
+                if telemetry.is_some() {
+                    allow_self_for_telemetry(&mut parts.headers);
+                }
+                parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                parts.headers.remove(axum::http::header::ETAG);
+                parts.headers.remove(axum::http::header::LAST_MODIFIED);
+                let out = copy_response_headers(
+                    Response::builder().status(parts.status),
+                    &mut parts.headers,
+                    is_unlisted,
+                    gated,
+                );
+                let mut streamed = prepend_look_stream(prefix, rest);
+                if let Some(suffix) = badge {
+                    streamed = chain_suffix(streamed, suffix.to_vec());
+                }
+                out.body(streamed).unwrap()
+            }
+            None => {
+                tracing::debug!(
+                    "telemetry skipped: no head element in the first {} bytes",
+                    COOKIE_SHIM_SCAN_CAP,
+                );
+                if badge.is_some() {
+                    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                }
+                let out = copy_response_headers(
+                    Response::builder().status(parts.status),
+                    &mut parts.headers,
+                    is_unlisted,
+                    gated,
+                );
+                let mut streamed = prepend_look_stream(buf, rest);
+                if let Some(suffix) = badge {
+                    streamed = chain_suffix(streamed, suffix.to_vec());
+                }
+                out.body(streamed).unwrap()
+            }
+        },
+    }
+}
+
 /// How far into a streaming HTML body the cookie shim looks for the head
 /// element: a normal page carries `<head>` in its first bytes, so injection
 /// rarely waits on the network, and a huge headless page never buffers
@@ -760,12 +888,14 @@ fn is_encoded_body(headers: &HeaderMap) -> bool {
 
 /// The shared-domain response path (cookie isolation): `Set-Cookie`
 /// rewriting always applies, and plain-HTML identity bodies additionally
-/// gain the client shim (with its CSP hash). The shim injects into a
+/// gain the client shim (with its CSP hash) plus — when `telemetry` holds
+/// the cached [`c_js_tag`] bytes — the telemetry script tag (with a
+/// `'self'` allowance on the winning script directive). Both inject into a
 /// bounded head prefix so large pages keep streaming: when the prefix
-/// already holds the head element the shim lands there and the rest
-/// streams; when a streamed page carries no head element in its first
-/// [`COOKIE_SHIM_SCAN_CAP`] bytes the shim is skipped (logged at debug)
-/// and the bytes pass through untouched. Non-HTML, encoded and bodyless
+/// already holds the head element they land there and the rest streams;
+/// when a streamed page carries no head element in its first
+/// [`COOKIE_SHIM_SCAN_CAP`] bytes both are skipped (logged at debug) and
+/// the bytes pass through untouched. Non-HTML, encoded and bodyless
 /// responses keep the [`from_upstream`] framing exactly.
 ///
 /// `badge` is the Free badge (plan-dependent, so validators are stripped
@@ -777,6 +907,7 @@ async fn isolated_response(
     is_unlisted: bool,
     gated: bool,
     badge: Option<&[u8]>,
+    telemetry: Option<&[u8]>,
     head: bool,
 ) -> Response {
     let (mut parts, body) = upstream.into_parts();
@@ -820,6 +951,10 @@ async fn isolated_response(
             parts.headers.remove(axum::http::header::LAST_MODIFIED);
             let mut page = crate::cookies::inject_cookie_shim(&buf);
             crate::cookies::append_shim_csp_hash(&mut parts.headers);
+            if let Some(tag) = telemetry {
+                page = inject_telemetry_tag(&page, tag);
+                allow_self_for_telemetry(&mut parts.headers);
+            }
             if let Some(suffix) = badge {
                 page.extend_from_slice(suffix);
             }
@@ -839,15 +974,21 @@ async fn isolated_response(
                     // Head element in the prefix: inject there, stream the
                     // rest. The length is unknowable up front, so framing
                     // chunks and validators go.
-                    let mut prefix =
-                        Vec::with_capacity(buf.len() + crate::cookies::cookie_shim_snippet().len());
+                    let mut prefix = Vec::with_capacity(
+                        buf.len()
+                            + crate::cookies::cookie_shim_snippet().len()
+                            + telemetry.map_or(0, |tag| tag.len()),
+                    );
                     prefix.extend_from_slice(&buf[..pos]);
                     prefix.extend_from_slice(&crate::cookies::cookie_shim_snippet());
+                    if let Some(tag) = telemetry {
+                        prefix.extend_from_slice(tag);
+                    }
                     prefix.extend_from_slice(&buf[pos..]);
                     crate::cookies::append_shim_csp_hash(&mut parts.headers);
-                    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-                    parts.headers.remove(axum::http::header::ETAG);
-                    parts.headers.remove(axum::http::header::LAST_MODIFIED);
+                    if telemetry.is_some() {
+                        allow_self_for_telemetry(&mut parts.headers);
+                    }
                     let out = copy_response_headers(
                         Response::builder().status(parts.status),
                         &mut parts.headers,
@@ -1100,8 +1241,389 @@ fn domain_setup_page(host: &str, status: &str) -> Response {
         .unwrap()
 }
 
-/// The `/.outer/` suffix of an app-host path, if any: proxy-owned pages
-/// (spec §4.2) that never reach the fleet — apps cannot serve this prefix.
+/// The browser telemetry script (F2 slice A): static, dependency-free,
+/// minified. Catches `error`/`unhandledrejection` (deduped, at most 10 per
+/// page load) and reports SPA navigations — never the initial load, which
+/// the proxy already counts — to `/_outer/b` via `sendBeacon`.
+const C_JS: &str = include_str!("c_js.js");
+
+/// sha256 of [`C_JS`], hex-encoded (the cache-busting query value).
+static C_JS_HASH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| crate::auth::tokens::sha256_hex(C_JS)[..12].to_string());
+
+/// The injected tag, cached whole (the hash above is fixed for the binary):
+/// navigation responses copy these bytes without formatting per request.
+static C_JS_TAG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    format!(
+        "<script src=\"/_outer/c.js?v={}\" defer></script>",
+        &C_JS_HASH[..12]
+    )
+    .into_bytes()
+});
+
+fn c_js_tag() -> &'static [u8] {
+    &C_JS_TAG
+}
+
+/// Serve [`C_JS`]: same bytes for every app host, any `v` value accepted
+/// (the tag pins the deployed hash; stale pages keep working). Long-lived
+/// and immutable: the bytes change only with the binary.
+fn c_js_response() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/javascript; charset=utf-8")
+        .header("cache-control", "public, max-age=31536000, immutable")
+        .body(Body::from(C_JS))
+        .unwrap()
+}
+
+/// Insert the telemetry tag as the first child of `<head>` (or prepend it
+/// when the page has none), mirroring [`crate::cookies::inject_cookie_shim`].
+fn inject_telemetry_tag(html: &[u8], tag: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(html.len() + tag.len());
+    match crate::cookies::find_head_insert(html) {
+        Some(pos) => {
+            out.extend_from_slice(&html[..pos]);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&html[pos..]);
+        }
+        None => {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(html);
+        }
+    }
+    out
+}
+
+/// Whether a script-directive token already allows an external script:
+/// `'self'`, any host (`*`), `'unsafe-inline'`, or a nonce/hash source.
+fn token_covers_external_script(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower == "'self'"
+        || lower.contains('*')
+        || lower == "'unsafe-inline'"
+        || lower.starts_with("'nonce-")
+        || lower.starts_with("'sha256-")
+        || lower.starts_with("'sha384-")
+        || lower.starts_with("'sha512-")
+}
+
+/// Append `'self'` to the winning script directive of one enforced policy,
+/// or add `script-src 'self'` when the policy names no script directive.
+/// The first of `script-src-elem`, `script-src`, `default-src` wins;
+/// policies that already allow an external script stay untouched, and
+/// nothing else is loosened.
+fn allow_self_in_policy(policy: &str) -> String {
+    let mut dirs: Vec<(String, Vec<String>)> = policy
+        .split(';')
+        .map(|dir| {
+            let mut words = dir.split_whitespace();
+            (
+                words.next().unwrap_or("").to_string(),
+                words.map(str::to_string).collect(),
+            )
+        })
+        .collect();
+    let mut winner: Option<usize> = None;
+    for name in ["script-src-elem", "script-src", "default-src"] {
+        if let Some(idx) = dirs
+            .iter()
+            .position(|(dir, _)| dir.eq_ignore_ascii_case(name))
+        {
+            winner = Some(idx);
+            break;
+        }
+    }
+    match winner {
+        Some(idx) if dirs[idx].1.iter().any(|t| token_covers_external_script(t)) => {
+            policy.to_string()
+        }
+        Some(idx) => {
+            dirs[idx].1.push("'self'".to_string());
+            join_policy(&dirs)
+        }
+        None => {
+            dirs.push(("script-src".to_string(), vec!["'self'".to_string()]));
+            join_policy(&dirs)
+        }
+    }
+}
+
+fn join_policy(dirs: &[(String, Vec<String>)]) -> String {
+    dirs.iter()
+        .map(|(name, tokens)| {
+            if tokens.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} {}", tokens.join(" "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Extend every enforced `content-security-policy` for a telemetry-injected
+/// response (see [`allow_self_in_policy`]). Report-only policies never
+/// block, so they stay alone.
+fn allow_self_for_telemetry(headers: &mut HeaderMap) {
+    let policies: Vec<String> = headers
+        .get_all("content-security-policy")
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
+    if policies.is_empty() {
+        return;
+    }
+    headers.remove("content-security-policy");
+    for policy in &policies {
+        let updated = allow_self_in_policy(policy);
+        match axum::http::HeaderValue::from_str(&updated) {
+            Ok(value) => {
+                headers.append("content-security-policy", value);
+            }
+            Err(_) => {
+                if let Ok(original) = axum::http::HeaderValue::from_str(policy) {
+                    headers.append("content-security-policy", original);
+                }
+            }
+        }
+    }
+}
+
+/// The beacon body cap: larger events are refused with 413 before buffering
+/// in full (`to_bytes` errors once the cap plus one byte arrives).
+const BEACON_MAX_BYTES: usize = 16 * 1024;
+/// Beacon rate limits: 600 events per hour per client IP, 10,000 per hour
+/// per app. A flood from one IP trips its own budget without starving the
+/// app's other visitors; the app budget bounds the shared-subject fallback
+/// (no validated IP) and fleet-wide floods alike.
+const BEACON_IP_LIMIT: u32 = 600;
+const BEACON_APP_LIMIT: u32 = 10_000;
+
+/// The beacon's empty answer: 204, `no-store` so nothing caches it.
+fn beacon_no_content() -> Response {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("cache-control", "no-store")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Whether `origin` names `bare_host`: `scheme://host`, port-insensitive,
+/// case-insensitive. The scheme and any path are ignored; only the host
+/// must match.
+fn origin_host_matches(origin: &str, bare_host: &str) -> bool {
+    let after_scheme = origin.split("://").nth(1).unwrap_or(origin);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    strip_port(authority).eq_ignore_ascii_case(bare_host)
+}
+
+/// Strip `?...` and `#...` off every URL-looking token (anything holding
+/// `://`): ids and tokens in messages and stacks must never carry the
+/// query or fragment.
+fn scrub_url_query(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            if !token.contains("://") {
+                return token;
+            }
+            match token.find(|c| ['?', '#'].contains(&c)) {
+                Some(cut) => &token[..cut],
+                None => token,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Keep the first `max` characters (never splitting mid-character).
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// `POST /_outer/b`: the browser telemetry beacon. Answered by the proxy,
+/// never forwarded, never metered. Returns 204 on every success path
+/// (recorded or dropped); 403 on a foreign origin, 401 on a gated app
+/// without the unlock cookie, 413 past the body cap, 429 past a budget.
+async fn beacon_submit(state: &ProxyState, app: &apps::App, req: Request) -> Response {
+    let bare = request_host(&req)
+        .map(|host| strip_port(&host).to_string())
+        .unwrap_or_default();
+    let headers = req.headers().clone();
+    // Same-origin proof: `Sec-Fetch-Site: same-origin`, else the `Origin`
+    // host must equal the request host.
+    let same_site = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|site| site.eq_ignore_ascii_case("same-origin"));
+    let origin_ok = same_site
+        || headers
+            .get("origin")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| origin_host_matches(origin, &bare));
+    if !origin_ok {
+        return text(StatusCode::FORBIDDEN, "foreign origin");
+    }
+    // Only the attested client IP keys the per-IP budget: off the tunnel
+    // (or with an invalid header) every client shares one subject per app,
+    // so one flood cannot evade the budget by spoofing the header.
+    let validated_ip: Option<String> = if state.behind_tunnel {
+        cf_connecting_ip(&headers)
+    } else {
+        None
+    };
+    let now = apps::now_ms();
+    let ip_subject = format!(
+        "beacon-ip:{}:{}",
+        app.id,
+        validated_ip.as_deref().unwrap_or("_shared")
+    );
+    match limits::check_and_record(
+        &state.pool,
+        &ip_subject,
+        "beacon-ip",
+        BEACON_IP_LIMIT,
+        3_600_000,
+        now,
+    )
+    .await
+    {
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "beacon ip rate-limit lookup failed");
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+        Ok(Some(retry_after)) => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", retry_after.to_string())
+                .header("content-type", "text/plain; charset=utf-8")
+                .body(Body::from("too many beacon events; try again later"))
+                .unwrap();
+        }
+        Ok(None) => {}
+    }
+    let app_subject = format!("beacon-app:{}", app.id);
+    match limits::check_and_record(
+        &state.pool,
+        &app_subject,
+        "beacon-app",
+        BEACON_APP_LIMIT,
+        3_600_000,
+        now,
+    )
+    .await
+    {
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "beacon app rate-limit lookup failed");
+            return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+        Ok(Some(retry_after)) => {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", retry_after.to_string())
+                .header("content-type", "text/plain; charset=utf-8")
+                .body(Body::from("too many beacon events; try again later"))
+                .unwrap();
+        }
+        Ok(None) => {}
+    }
+    if app.access_mode != crate::access::AccessMode::Open
+        && !has_access_cookie(state, &headers, app, &bare)
+    {
+        return locked_plain();
+    }
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    if is_bot_ua(user_agent) {
+        return beacon_no_content();
+    }
+    if !app.browser_telemetry {
+        return beacon_no_content();
+    }
+    let (_parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, BEACON_MAX_BYTES + 1).await {
+        Ok(bytes) if bytes.len() <= BEACON_MAX_BYTES => bytes,
+        _ => return text(StatusCode::PAYLOAD_TOO_LARGE, "beacon too large"),
+    };
+    let event: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(event) => event,
+        Err(_) => return text(StatusCode::BAD_REQUEST, "bad beacon"),
+    };
+    match event.get("type").and_then(|kind| kind.as_str()) {
+        Some("error") => {
+            let message = event
+                .get("message")
+                .and_then(|message| message.as_str())
+                .unwrap_or("unknown error");
+            let message = truncate_chars(&scrub_url_query(message), 1000);
+            let frame = event
+                .get("stack")
+                .and_then(|stack| stack.as_str())
+                .map(|stack| truncate_chars(&scrub_url_query(stack), 4000));
+            if let Err(err) =
+                logs::record_browser_error(&state.pool, &app.id, &message, frame.as_deref(), now)
+                    .await
+            {
+                tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "browser error record failed");
+                return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+            }
+            beacon_no_content()
+        }
+        Some("pageview") => {
+            let path = event
+                .get("path")
+                .and_then(|path| path.as_str())
+                .unwrap_or("");
+            if !path.starts_with('/') {
+                return beacon_no_content();
+            }
+            let page = path.split(['?', '#']).next().unwrap_or("");
+            if page.is_empty()
+                || page == "/_outer"
+                || page.starts_with("/_outer/")
+                || page == "/.well-known/cello/health"
+            {
+                return beacon_no_content();
+            }
+            let referrer = referrer_of(
+                event
+                    .get("referrer")
+                    .and_then(|referrer| referrer.as_str())
+                    .filter(|referrer| !referrer.is_empty()),
+                &bare,
+            );
+            let ua = user_agent.unwrap_or("");
+            let dims = PageviewDims {
+                page: truncate_bytes(page.to_string(), MAX_TRAFFIC_KEY_BYTES),
+                referrer,
+                utm_source: utm_source_of(path),
+                country: country_of(
+                    headers
+                        .get("cf-ipcountry")
+                        .and_then(|value| value.to_str().ok()),
+                ),
+                device: device_of(ua).to_string(),
+                browser: browser_of(ua).to_string(),
+            };
+            state
+                .metrics
+                .record_pageview(&app.id, dims.with(now, validated_ip.as_deref()));
+            beacon_no_content()
+        }
+        _ => beacon_no_content(),
+    }
+}
+/// The `/.outer/` or `/_outer/` suffix of an app-host path, if any:
+/// proxy-owned pages (spec §4.2) and the browser-telemetry endpoints (F2)
+/// that never reach the fleet — apps cannot serve either prefix.
 fn outer_suffix(path: &str) -> Option<&str> {
     path.strip_prefix("/.outer/")
         .or_else(|| path.strip_prefix("/_outer/"))
@@ -1125,6 +1647,12 @@ async fn outer_page(state: &ProxyState, app: &apps::App, suffix: &str, req: Requ
         ("GET", "suspended") => suspended_page(),
         ("GET", "paused") => paused_page(app.paused_reason.as_deref()),
         ("GET", "expired") => expired_outer_page(),
+        // Browser telemetry (F2): the script serves on every app host and
+        // the beacon answers here, never forwarded to the fleet. Other
+        // methods on those suffixes are 405.
+        ("GET", "c.js") => c_js_response(),
+        ("POST", "b") => beacon_submit(state, app, req).await,
+        (_, "c.js") | (_, "b") => text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         _ => text(StatusCode::NOT_FOUND, "no such page"),
     }
 }
@@ -1983,7 +2511,14 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             }
         }
     };
-
+    // Browser telemetry (F2): navigations on opted-in apps carry the cached
+    // script tag; anything else (assets, API calls, opted-out apps) injects
+    // nothing and keeps the legacy framing exactly.
+    let telemetry_tag: Option<&[u8]> = if app.browser_telemetry && wants_page {
+        Some(c_js_tag())
+    } else {
+        None
+    };
     let peer = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -2103,13 +2638,17 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
         // With a live token the recorder needs plain HTML below, as does
         // the Free badge on an HTML-accepting request, so the client's
         // encoding preference is replaced by identity.
-        if (look_armed || badge_identity) && name == axum::http::header::ACCEPT_ENCODING {
+        if (look_armed || badge_identity || telemetry_tag.is_some())
+            && name == axum::http::header::ACCEPT_ENCODING
+        {
             continue;
         }
         // A Free navigation's body is plan-dependent: a 304 would let the
         // client reuse a page decorated for an earlier plan (a Pro page
-        // cached before a downgrade), so always fetch the full page.
-        if badge_identity
+        // cached before a downgrade), so always fetch the full page. A
+        // telemetry-injected navigation is decorated too (the tag lands in
+        // the body), so conditionals go the same way.
+        if (badge_identity || telemetry_tag.is_some())
             && (*name == axum::http::header::IF_NONE_MATCH
                 || *name == axum::http::header::IF_MODIFIED_SINCE)
         {
@@ -2139,7 +2678,7 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
         "x-forwarded-proto",
         if state.behind_tunnel { "https" } else { "http" },
     );
-    if look_armed || badge_identity {
+    if look_armed || badge_identity || telemetry_tag.is_some() {
         outbound = outbound.header(axum::http::header::ACCEPT_ENCODING, "identity");
     }
     // The visitor's other cookies, without the gate pair (see `fwd_cookie`).
@@ -2203,17 +2742,34 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
         let status = upstream.status();
         let bytes_out = response_bytes(&upstream);
         let latency_ms = upstream_start.elapsed().as_millis() as u64;
-        let response = isolated_response(upstream, noindex, gated, badge.as_deref(), is_head).await;
+        let response = isolated_response(
+            upstream,
+            noindex,
+            gated,
+            badge.as_deref(),
+            telemetry_tag,
+            is_head,
+        )
+        .await;
         meter(status.as_u16(), latency_ms, bytes_out);
         return response;
     }
-    if let Some(snippet) = badge {
-        // Free HTML pages stream with the badge chained after the last
-        // upstream byte; everything else passes through untouched.
+    if badge.is_some() || telemetry_tag.is_some() {
+        // Custom-domain hosts: the badge and/or the telemetry tag ride a
+        // bounded head prefix; headers and cookies otherwise pass through
+        // untouched. Everything else passes through exactly as before.
         let status = upstream.status();
         let bytes_out = response_bytes(&upstream);
         let latency_ms = upstream_start.elapsed().as_millis() as u64;
-        let response = badge_response(upstream, noindex, gated, &snippet, is_head).await;
+        let response = custom_response(
+            upstream,
+            noindex,
+            gated,
+            badge.as_deref(),
+            telemetry_tag,
+            is_head,
+        )
+        .await;
         meter(status.as_u16(), latency_ms, bytes_out);
         return response;
     }
@@ -2291,6 +2847,17 @@ mod tests {
                         .status(StatusCode::OK)
                         .header("content-type", "text/html")
                         .header("content-security-policy", "script-src 'self'")
+                        .body(Body::from("<html><head></head><body>csp</body></html>"))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/telemetry-csp",
+                axum::routing::get(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html")
+                        .header("content-security-policy", "default-src 'none'")
                         .body(Body::from("<html><head></head><body>csp</body></html>"))
                         .unwrap()
                 }),
@@ -5080,7 +5647,8 @@ mod tests {
     }
 
     /// A Pro owner's page carries no badge and keeps its own encoding — but
-    /// the isolation shim still injects exactly once, with a fixed length.
+    /// the isolation shim and the telemetry tag still inject exactly once
+    /// each, with a fixed length.
     #[tokio::test]
     async fn pro_owner_page_gets_shim_but_no_badge() {
         let fix = fixture().await;
@@ -5097,10 +5665,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let expected = String::from_utf8(crate::cookies::inject_cookie_shim(
+        let shimmed = crate::cookies::inject_cookie_shim(
             b"<html><head><title>T</title></head><body>hi<!--ae:identity leaked:false--></body></html>",
-        ))
-        .unwrap();
+        );
+        let expected = String::from_utf8(inject_telemetry_tag(&shimmed, c_js_tag())).unwrap();
         assert_eq!(body, expected);
         assert!(!body.contains("outer-badge"), "{body}");
         assert_eq!(content_len(&headers), Some(body.len()));
@@ -5785,5 +6353,522 @@ mod tests {
             0,
             "reports never reach the fleet"
         );
+    }
+    const BEACON_UA: &str =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+
+    fn beacon_post(host: &str, body: serde_json::Value) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri("/_outer/b")
+            .header("host", host)
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/json")
+            .header("user-agent", BEACON_UA)
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap()
+    }
+
+    fn telemetry_nav(host: &str, path: &str) -> Request {
+        Request::builder()
+            .uri(path)
+            .header("host", host)
+            .header("accept", "text/html,application/xhtml+xml")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// The script serves on every app host, immutable and long-lived, with
+    /// the sender and the SPA hooks inline. Any `v` value answers.
+    #[tokio::test]
+    async fn telemetry_script_served_with_long_cache() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        for uri in ["/_outer/c.js?v=deadbeef", "/_outer/c.js"] {
+            let req = Request::builder()
+                .uri(uri)
+                .header("host", "shop.outer.test")
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, body) =
+                body_text(router(state.clone()).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(
+                headers.get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/javascript; charset=utf-8")
+            );
+            assert_eq!(
+                headers.get("cache-control").and_then(|v| v.to_str().ok()),
+                Some("public, max-age=31536000, immutable")
+            );
+            assert!(body.contains("sendBeacon"), "{uri}");
+            assert!(body.contains("pushState"), "{uri}");
+            assert!(body.contains("/_outer/b"), "{uri}");
+            assert!(body.len() < 3 * 1024, "minified and tiny: {}", body.len());
+        }
+        assert_eq!(
+            fleet.hits.load(Ordering::SeqCst),
+            0,
+            "the script never reaches the fleet"
+        );
+    }
+
+    /// Other methods on the telemetry suffixes are 405, not 404.
+    #[tokio::test]
+    async fn telemetry_wrong_methods_rejected() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/_outer/c.js")
+            .header("host", "shop.outer.test")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = body_text(router(state.clone()).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        let req = Request::builder()
+            .uri("/_outer/b")
+            .header("host", "shop.outer.test")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// Shared hosts inject the tag into navigations (shim stays first) and
+    /// skip it entirely once the app opts out.
+    #[tokio::test]
+    async fn telemetry_injects_on_shared_host_and_skips_when_opted_out() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let tag = String::from_utf8(c_js_tag().to_vec()).unwrap();
+        let (status, _, body) = body_text(
+            router(state.clone())
+                .oneshot(telemetry_nav("shop.outer.test", "/look-html"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&tag), "{body}");
+        assert!(body.contains("defer"), "{body}");
+        assert_eq!(body.matches("<script>").count(), 1, "the shim: {body}");
+        assert!(body.contains("__Host-o."), "shim still first: {body}");
+        sqlx::query("UPDATE app SET browser_telemetry = 0 WHERE id = 'app-shop'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, body) = body_text(
+            router(state)
+                .oneshot(telemetry_nav("shop.outer.test", "/look-html"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("/_outer/c.js"), "{body}");
+    }
+
+    /// Custom hosts inject the tag too, while cookies and headers pass
+    /// through untouched: no rewrite, no shim, no badge changes.
+    #[tokio::test]
+    async fn telemetry_injects_on_custom_host_untouched_headers() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('shop.example.com', 'app-shop', 'cf-1', 'active', 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let (status, headers, body) = body_text(
+            router(state)
+                .oneshot(telemetry_nav("shop.example.com", "/cookie-set"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("/_outer/c.js?v="), "{body}");
+        assert!(
+            !body.contains("__Host-o."),
+            "no shim on custom hosts: {body}"
+        );
+        let set_cookies: Vec<_> = headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            set_cookies,
+            [
+                "sid=abc; Domain=outer.test; Path=/app; HttpOnly; SameSite=Lax",
+                "__Host-x=1; Path=/; Secure",
+            ],
+            "cookies pass through byte-identical"
+        );
+    }
+
+    /// A telemetry-injected response gains `'self'` on the winning script
+    /// directive only when nothing there already allows an external script.
+    #[tokio::test]
+    async fn telemetry_csp_adds_self_only_when_missing() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('shop.example.com', 'app-shop', 'cf-1', 'active', 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let (_, headers, _) = body_text(
+            router(state.clone())
+                .oneshot(telemetry_nav("shop.example.com", "/telemetry-csp"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none' 'self'"),
+        );
+        let (_, headers, _) = body_text(
+            router(state)
+                .oneshot(telemetry_nav("shop.example.com", "/look-csp"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("script-src 'self'"),
+            "a policy that already covers an external script stays untouched",
+        );
+    }
+
+    /// Oversize bodies and foreign origins never reach the recorder.
+    #[tokio::test]
+    async fn beacon_rejects_oversize_and_foreign_origin() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let big =
+            serde_json::json!({"type": "error", "message": "x".repeat(17 * 1024), "path": "/"});
+        let (status, _, _) = body_text(
+            router(state.clone())
+                .oneshot(beacon_post("shop.outer.test", big))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/_outer/b")
+            .header("host", "shop.outer.test")
+            .header("origin", "https://evil.test")
+            .header("content-type", "application/json")
+            .header("user-agent", BEACON_UA)
+            .body(Body::from(r#"{"type":"error","message":"x","path":"/"}"#))
+            .unwrap();
+        let (status, _, _) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM error_issue WHERE app_id = 'app-shop'")
+                .fetch_one(&fix.pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "refused beacons record nothing");
+    }
+
+    /// A gated app's beacon needs the unlock cookie, like every other
+    /// proxied request; unlocked, the error lands with `source = 'browser'`.
+    #[tokio::test]
+    async fn beacon_gated_app_needs_unlock() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        lock_app(&fix.pool, "app-shop", "pin", "1234").await;
+        let state = gate_state(fix.pool.clone(), fix._dir.path());
+        let event = serde_json::json!({
+            "type": "error",
+            "message": "TypeError: undefined is not a function at https://shop.outer.test/app.js?x=1#frag",
+            "stack": "at https://shop.outer.test/app.js?x=1:10:5",
+            "path": "/",
+        });
+        let (status, _, _) = body_text(
+            router(state.clone())
+                .oneshot(beacon_post("shop.outer.test", event.clone()))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let key = crate::access::AccessKey::test_key();
+        let cookie = crate::access::mint_cookie(
+            &key,
+            "app-shop",
+            1,
+            crate::apps::now_ms(),
+            "shop.outer.test",
+        );
+        let mut req = beacon_post("shop.outer.test", event);
+        req.headers_mut().insert(
+            "cookie",
+            format!("__Host-outer-access={cookie}").parse().unwrap(),
+        );
+        let (status, _, _) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let row: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT source, message, frame FROM error_issue WHERE app_id = 'app-shop'",
+        )
+        .fetch_one(&fix.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "browser", "browser source");
+        assert!(!row.1.contains("?x=1"), "query scrubbed: {}", row.1);
+        assert!(!row.1.contains("#frag"), "fragment scrubbed: {}", row.1);
+        assert!(
+            row.2
+                .as_deref()
+                .is_some_and(|frame| !frame.contains("?x=1")),
+            "stack scrubbed: {:?}",
+            row.2
+        );
+    }
+
+    /// Bots and opted-out apps get 204 without recording anything.
+    #[tokio::test]
+    async fn beacon_bot_and_opt_out_dropped() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let mut bot = beacon_post(
+            "shop.outer.test",
+            serde_json::json!({"type": "error", "message": "bot noise", "path": "/"}),
+        );
+        bot.headers_mut()
+            .insert("user-agent", "curl/8.0".parse().unwrap());
+        let (status, _, _) = body_text(router(state.clone()).oneshot(bot).await.unwrap()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        sqlx::query("UPDATE app SET browser_telemetry = 0 WHERE id = 'app-shop'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = body_text(
+            router(state)
+                .oneshot(beacon_post(
+                    "shop.outer.test",
+                    serde_json::json!({"type": "error", "message": "opted out", "path": "/"}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM error_issue WHERE app_id = 'app-shop'")
+                .fetch_one(&fix.pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "dropped beacons record nothing");
+    }
+
+    /// A beaconed SPA navigation lands in `traffic_day` through the same
+    /// in-memory path as a proxied document navigation.
+    #[tokio::test]
+    async fn beacon_pageview_lands_in_traffic_day() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        let (status, _, _) = body_text(
+            router(state.clone())
+                .oneshot(beacon_post(
+                    "shop.outer.test",
+                    serde_json::json!({
+                        "type": "pageview",
+                        "path": "/pricing",
+                        "referrer": "https://search.example/r",
+                    }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        state.metrics.flush(&fix.pool).await.unwrap();
+        let day = crate::apps::now_ms().div_euclid(86_400_000);
+        let (pageviews,): (i64,) = sqlx::query_as(
+            "SELECT pageviews FROM traffic_day WHERE app_id = 'app-shop' AND day = ?1 AND dim = 'page' AND key = '/pricing'",
+        )
+        .bind(day)
+        .fetch_one(&fix.pool)
+        .await
+        .unwrap();
+        assert_eq!(pageviews, 1);
+        let (ref_pages,): (i64,) = sqlx::query_as(
+            "SELECT pageviews FROM traffic_day WHERE app_id = 'app-shop' AND day = ?1 AND dim = 'referrer' AND key = 'search.example'",
+        )
+        .bind(day)
+        .fetch_one(&fix.pool)
+        .await
+        .unwrap();
+        assert_eq!(ref_pages, 1);
+    }
+
+    /// Past 600 events per hour from one client the beacon answers 429 with
+    /// a retry hint, and records nothing more.
+    #[tokio::test]
+    async fn beacon_rate_limit_trips() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        for _ in 0..600 {
+            let (status, _, _) = body_text(
+                router(state.clone())
+                    .oneshot(beacon_post(
+                        "shop.outer.test",
+                        serde_json::json!({"type": "pageview", "path": "/"}),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        let (status, headers, _) = body_text(
+            router(state)
+                .oneshot(beacon_post(
+                    "shop.outer.test",
+                    serde_json::json!({"type": "pageview", "path": "/"}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key("retry-after"));
+    }
+
+    #[test]
+    fn beacon_origin_matching_ignores_scheme_case_port_and_path() {
+        assert!(origin_host_matches(
+            "https://shop.outer.test",
+            "shop.outer.test"
+        ));
+        assert!(origin_host_matches(
+            "http://SHOP.outer.test:8443/app",
+            "shop.outer.test"
+        ));
+        assert!(!origin_host_matches("https://evil.test", "shop.outer.test"));
+        assert!(!origin_host_matches(
+            "https://shop.outer.test.evil.test",
+            "shop.outer.test"
+        ));
+        assert!(!origin_host_matches("", "shop.outer.test"));
+    }
+
+    #[test]
+    fn beacon_scrub_strips_query_and_fragment_from_urls_only() {
+        let scrubbed = scrub_url_query("TypeError x at https://a.test/app.js?k=1#frag plain?x=1");
+        assert_eq!(scrubbed, "TypeError x at https://a.test/app.js plain?x=1");
+    }
+
+    #[test]
+    fn beacon_csp_policy_wins_and_loosens_nothing() {
+        assert_eq!(
+            allow_self_in_policy("default-src 'none'"),
+            "default-src 'none' 'self'"
+        );
+        assert_eq!(
+            allow_self_in_policy("script-src 'self'; style-src 'none'"),
+            "script-src 'self'; style-src 'none'"
+        );
+        assert_eq!(
+            allow_self_in_policy("script-src-elem 'nonce-abc'; script-src 'self'"),
+            "script-src-elem 'nonce-abc'; script-src 'self'"
+        );
+        assert_eq!(
+            allow_self_in_policy("style-src 'none'"),
+            "style-src 'none'; script-src 'self'"
+        );
+        assert_eq!(allow_self_in_policy("script-src *"), "script-src *");
     }
 }
