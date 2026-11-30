@@ -35,7 +35,6 @@ export interface Rate {
 export interface AdminStats {
   accounts_total: number;
   accounts_by_plan: { plan: string; accounts: number }[];
-  waitlist_size: number;
   apps_total: number;
   apps_awake: number;
   apps_asleep: number;
@@ -110,7 +109,7 @@ const adminStats: ConsoleAction<Record<string, never>, AdminStats> = {
   name: "admin_stats",
   title: "Show admin stats",
   description:
-    "The admin overview numbers: accounts by plan, waitlist size, apps awake/asleep/held/suspended, recent deploy health (count, failure rate, p50/p95 durations) and moderation queue depth. Returns the stats object. Admins only.",
+    "The admin overview numbers: accounts by plan, apps awake/asleep/held/suspended, recent deploy health (count, failure rate, p50/p95 durations) and moderation queue depth. Returns the stats object. Admins only.",
   inputSchema: { type: "object", properties: {} },
   readOnly: true,
   consequential: false,

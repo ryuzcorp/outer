@@ -74,15 +74,6 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
     Router::new()
         .route("/console/sign-in", get(sign_in_get).post(sign_in_post))
         .route("/api/console/me", get(api_me))
-        .route(
-            "/api/console/admin/invites",
-            get(api_admin_invites).post(api_admin_create_invites),
-        )
-        .route(
-            "/api/console/admin/invites/{code}/revoke",
-            post(api_admin_revoke_invite),
-        )
-        .route("/api/console/admin/waitlist", get(api_admin_waitlist))
         .merge(super::console_admin::routes())
         .merge(super::console_admin_telemetry::routes())
         .merge(super::console_admin_users::routes())
@@ -585,188 +576,6 @@ pub(crate) async fn audit_console_refusal(
         } else {
             tracing::warn!(user = %account.id, tool, error = %format!("{err:#}"), "console refusal audit failed");
         }
-    }
-}
-
-fn invite_json(row: &crate::auth::invites::InviteRow) -> serde_json::Value {
-    json!({
-        "code": row.code,
-        "kind": row.kind,
-        "note": row.note,
-        "createdAt": row.created_at,
-        "redeemedAt": row.redeemed_at,
-        "redeemedByEmail": row.redeemed_by_email,
-        "revokedAt": row.revoked_at,
-    })
-}
-
-fn admin_invite_json(row: &crate::auth::invites::InviteRow) -> serde_json::Value {
-    let mut v = invite_json(row);
-    v["createdByEmail"] = json!(row.created_by_email);
-    v
-}
-
-/// `GET /api/console/admin/invites?limit=&before=`: every code, newest
-/// first. `before` is the opaque `<createdAt>:<code>` cursor of the last
-/// row on the previous page.
-async fn api_admin_invites(
-    State(state): State<super::AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let mcp = &state.mcp;
-    if let Err(res) = admin_guard(&mcp.auth, &headers).await {
-        return *res;
-    }
-    let limit = query
-        .get("limit")
-        .and_then(|raw| raw.parse::<i64>().ok())
-        .unwrap_or(50)
-        .clamp(1, 100);
-    let before = match query.get("before") {
-        None => None,
-        Some(raw) => match raw.split_once(':') {
-            Some((at, code)) if !code.is_empty() => match at.parse::<i64>() {
-                Ok(at) => Some((at, code.to_string())),
-                Err(_) => {
-                    return nostore_json(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_cursor",
-                        "before must be <createdAt>:<code>",
-                    );
-                }
-            },
-            _ => {
-                return nostore_json(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_cursor",
-                    "before must be <createdAt>:<code>",
-                );
-            }
-        },
-    };
-    match crate::auth::invites::list_all(&mcp.pool, limit + 1, before).await {
-        Ok(rows) => {
-            let (page, next) = if rows.len() as i64 > limit {
-                let next = rows
-                    .get(limit as usize - 1)
-                    .map(|row| format!("{}:{}", row.created_at, row.code));
-                (&rows[..limit as usize], next)
-            } else {
-                (&rows[..], None)
-            };
-            let mut body = json!({"codes": page.iter().map(admin_invite_json).collect::<Vec<_>>()});
-            if let Some(next) = next {
-                body["next"] = json!(next);
-            }
-            ok_json(body)
-        }
-        Err(_) => nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unavailable",
-            "invites are unavailable right now",
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct CreateInvites {
-    count: i64,
-    note: Option<String>,
-}
-
-/// `POST /api/console/admin/invites {count 1..50, note?}`: mint admin codes.
-async fn api_admin_create_invites(
-    State(state): State<super::AppState>,
-    headers: HeaderMap,
-    body: axum::Json<CreateInvites>,
-) -> Response {
-    let mcp = &state.mcp;
-    let account = match admin_guard(&mcp.auth, &headers).await {
-        Ok(account) => account,
-        Err(res) => return *res,
-    };
-    if !(1..=crate::auth::invites::MAX_ADMIN_BATCH).contains(&body.count) {
-        return nostore_json(
-            StatusCode::BAD_REQUEST,
-            "invalid_count",
-            "count must be between 1 and 50",
-        );
-    }
-    let note = body
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|note| !note.is_empty())
-        .map(|note| note.chars().take(200).collect::<String>());
-    let now = crate::auth::now_ms();
-    match crate::auth::invites::mint_admin(&mcp.pool, &account.id, body.count, note.as_deref(), now)
-        .await
-    {
-        Ok(codes) => ok_json(json!({"codes": codes})),
-        Err(_) => nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unavailable",
-            "invites are unavailable right now",
-        ),
-    }
-}
-
-/// `POST /api/console/admin/invites/{code}/revoke`: revoke an unused code.
-/// Redeemed codes refuse; unknown codes 404.
-async fn api_admin_revoke_invite(
-    State(state): State<super::AppState>,
-    headers: HeaderMap,
-    Path(code): Path<String>,
-) -> Response {
-    let mcp = &state.mcp;
-    if let Err(res) = admin_guard(&mcp.auth, &headers).await {
-        return *res;
-    }
-    let code = crate::auth::invites::normalize_invite_code(&code).unwrap_or(code);
-    match crate::auth::invites::revoke(&mcp.pool, &code, crate::auth::now_ms()).await {
-        Ok(crate::auth::invites::RevokeOutcome::Missing) => {
-            nostore_json(StatusCode::NOT_FOUND, "not_found", "no such invite code")
-        }
-        Ok(crate::auth::invites::RevokeOutcome::Redeemed) => nostore_json(
-            StatusCode::BAD_REQUEST,
-            "already_used",
-            "that code was already used and cannot be revoked",
-        ),
-        Ok(
-            crate::auth::invites::RevokeOutcome::Revoked
-            | crate::auth::invites::RevokeOutcome::AlreadyRevoked,
-        ) => ok_json(json!({"revoked": true})),
-        Err(_) => nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unavailable",
-            "invites are unavailable right now",
-        ),
-    }
-}
-
-/// `GET /api/console/admin/waitlist?limit=`: the waitlist, newest first.
-async fn api_admin_waitlist(
-    State(state): State<super::AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    let mcp = &state.mcp;
-    if let Err(res) = admin_guard(&mcp.auth, &headers).await {
-        return *res;
-    }
-    let limit = query
-        .get("limit")
-        .and_then(|raw| raw.parse::<i64>().ok())
-        .unwrap_or(100)
-        .clamp(1, 500);
-    match crate::auth::invites::waitlist(&mcp.pool, limit).await {
-        Ok(entries) => ok_json(json!({"entries": entries})),
-        Err(_) => nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unavailable",
-            "the waitlist is unavailable right now",
-        ),
     }
 }
 
@@ -1598,14 +1407,7 @@ fn safe_next(next: Option<&str>) -> String {
     }
 }
 
-fn email_form(
-    error: Option<&str>,
-    password_error: Option<&str>,
-    invite_open: bool,
-    invite_value: &str,
-    next: &str,
-    signup_open: bool,
-) -> Markup {
+fn email_form(error: Option<&str>, password_error: Option<&str>, next: &str) -> Markup {
     layout(
         "Sign in",
         html! {
@@ -1622,19 +1424,6 @@ fn email_form(
                         style="width:100%;padding:.5rem;margin:.25rem 0";
                 }
                 br;
-                @if !signup_open {
-                details open[invite_open] {
-                    summary { "Have an invite code?" }
-                    p { "Outer is in closed beta. New here without an allowlisted email? Paste the code someone on Outer shared with you." }
-                    label {
-                        "Invite code (optional)" br;
-                        input type="text" name="invite_code" value=(invite_value)
-                            autocomplete="off" placeholder="OUTER-XXXX-XXXX"
-                            style="width:100%;padding:.5rem;margin:.25rem 0";
-                    }
-                }
-                br;
-                }
                 button type="submit" style="padding:.5rem 1rem" { "Send code" }
             }
             hr style="margin:2rem 0 1.25rem;border:0;border-top:1px solid #ddd";
@@ -1769,18 +1558,7 @@ async fn sign_in_get(
             );
         }
     }
-    page(
-        StatusCode::OK,
-        email_form(
-            None,
-            None,
-            false,
-            "",
-            &target,
-            state.mcp.auth.config.signup_open,
-        ),
-        None,
-    )
+    page(StatusCode::OK, email_form(None, None, &target), None)
 }
 
 /// `POST /console/sign-in`: one step per form (`email` → `code`, or
@@ -1803,10 +1581,7 @@ async fn sign_in_post(
             email_form(
                 Some("Open the sign-in page on outer.now and try again."),
                 None,
-                false,
-                "",
                 "/console",
-                state.mcp.auth.config.signup_open,
             ),
             None,
         );
@@ -1817,19 +1592,7 @@ async fn sign_in_post(
     match form.get("step").map(String::as_str) {
         Some("email") => {
             let email = form.get("email").cloned().unwrap_or_default();
-            let invite_value = form
-                .get("invite_code")
-                .map(|raw| raw.trim().to_string())
-                .unwrap_or_default();
-            match crate::auth::send_code(
-                &mcp.pool,
-                &mcp.auth.config,
-                &email,
-                (!invite_value.is_empty()).then_some(invite_value.as_str()),
-                ip.as_deref(),
-            )
-            .await
-            {
+            match crate::auth::send_code(&mcp.pool, &mcp.auth.config, &email, ip.as_deref()).await {
                 Ok(_) => page(
                     StatusCode::OK,
                     code_form(&crate::auth::normalize_email(&email), None, &target),
@@ -1846,10 +1609,7 @@ async fn sign_in_post(
                         email_form(
                             Some(crate::auth::pages::friendly_error(err.code)),
                             None,
-                            err.code == "closed_beta",
-                            &invite_value,
                             &target,
-                            mcp.auth.config.signup_open,
                         ),
                         None,
                     )
@@ -1934,10 +1694,7 @@ async fn sign_in_post(
                         email_form(
                             None,
                             Some(crate::auth::pages::friendly_error(err.code)),
-                            false,
-                            "",
                             &target,
-                            mcp.auth.config.signup_open,
                         ),
                         None,
                     )
@@ -1948,14 +1705,7 @@ async fn sign_in_post(
             let Some(session) = crate::auth::session_from_headers(&headers) else {
                 return page(
                     StatusCode::BAD_REQUEST,
-                    email_form(
-                        Some("Sign in with email first."),
-                        None,
-                        false,
-                        "",
-                        "/console",
-                        mcp.auth.config.signup_open,
-                    ),
+                    email_form(Some("Sign in with email first."), None, "/console"),
                     None,
                 );
             };
@@ -1963,14 +1713,7 @@ async fn sign_in_post(
             else {
                 return page(
                     StatusCode::BAD_REQUEST,
-                    email_form(
-                        Some("Sign in with email first."),
-                        None,
-                        false,
-                        "",
-                        "/console",
-                        mcp.auth.config.signup_open,
-                    ),
+                    email_form(Some("Sign in with email first."), None, "/console"),
                     None,
                 );
             };
@@ -2003,14 +1746,7 @@ async fn sign_in_post(
         }
         _ => page(
             StatusCode::BAD_REQUEST,
-            email_form(
-                Some("Unknown sign-in step."),
-                None,
-                false,
-                "",
-                "/console",
-                mcp.auth.config.signup_open,
-            ),
+            email_form(Some("Unknown sign-in step."), None, "/console"),
             None,
         ),
     }
@@ -2484,7 +2220,8 @@ mod tests {
             "sign-out kills the session"
         );
 
-        // Closed signup: a stranger gets the closed-beta page and no code.
+        // Closed signup: a stranger is refused with the paused message and
+        // no code; nobody is recorded anywhere.
         let mut closed = config.clone();
         closed.signup_open = false;
         let (closed_app, _) = app_with_config(closed).await;
@@ -2499,14 +2236,13 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
-            body.contains("closed beta"),
+            body.contains("Sign-ups are paused right now"),
             "closed signup refuses, got: {body}"
         );
         assert!(
             codes.lock().unwrap().get("stranger@example.com").is_none(),
-            "no code leaves for a waitlisted email"
+            "no code leaves while sign-up is closed"
         );
-        // The allowlisted admin still gets a code under closed signup.
         let (status, _, _) = send(
             &closed_app,
             post_form(
@@ -2544,42 +2280,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_signup_hides_the_invite_field() {
+    async fn sign_in_page_shows_no_invite_copy_in_either_mode() {
         let (app, _, config, _) = test_app().await;
         assert!(config.signup_open, "the default test app runs open");
-        let (status, _, body) = send(
-            &app,
-            Request::get("/console/sign-in")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            !body.to_lowercase().contains("invite"),
-            "open signup shows no invite copy, got: {body}"
-        );
-        assert!(
-            !body.contains("waitlist") && !body.contains("closed beta"),
-            "open signup shows no gate copy, got: {body}"
-        );
-
-        // The brake still works: closed signup renders the invite field.
         let mut closed = config.clone();
         closed.signup_open = false;
         let (closed_app, _) = app_with_config(closed).await;
-        let (status, _, body) = send(
-            &closed_app,
-            Request::get("/console/sign-in")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            body.contains("Have an invite code?"),
-            "closed signup keeps the invite field, got: {body}"
-        );
+        for app in [&app, &closed_app] {
+            let (status, _, body) = send(
+                app,
+                Request::get("/console/sign-in")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                !body.to_lowercase().contains("invite"),
+                "no invite copy on the sign-in page, got: {body}"
+            );
+            assert!(
+                !body.contains("waitlist"),
+                "no waitlist copy on the sign-in page, got: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3609,165 +3333,6 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let me: serde_json::Value = body.parse().unwrap();
         assert_eq!(me["is_admin"], true, "OUTER_ADMIN_EMAILS decides");
-    }
-
-    #[tokio::test]
-    async fn console_admin_endpoints_hide_from_non_admins() {
-        let (app, pool, _, _) = test_app().await;
-        seed_account(&pool, "ana@example.com").await;
-        let ana = login(&pool, "ana@example.com").await;
-
-        // Signed-in non-admins read 404, never 403: a 403 would oracle the
-        // admin surface.
-        let (status, _, body) = send(&app, authed("/api/console/admin/invites", &ana)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(
-            body.parse::<serde_json::Value>().unwrap()["error"],
-            "not_found"
-        );
-        let (status, _, _) = send(
-            &app,
-            post_json(
-                "/api/console/admin/invites",
-                &ana,
-                serde_json::json!({"count": 1}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _, _) = send(
-            &app,
-            post_json(
-                "/api/console/admin/invites/OUTER-AAAA-BBBB/revoke",
-                &ana,
-                serde_json::json!({}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _, _) = send(&app, authed("/api/console/admin/waitlist", &ana)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn console_admin_invites_create_list_revoke() {
-        let (app, pool, _, _) = test_app().await;
-        seed_account(&pool, "owner@example.com").await;
-        let owner = login(&pool, "owner@example.com").await;
-
-        for (count, want) in [(0, StatusCode::BAD_REQUEST), (51, StatusCode::BAD_REQUEST)] {
-            let (status, _, _) = send(
-                &app,
-                post_json(
-                    "/api/console/admin/invites",
-                    &owner,
-                    serde_json::json!({"count": count}),
-                ),
-            )
-            .await;
-            assert_eq!(status, want, "count {count} refuses");
-        }
-        let (status, _, body) = send(
-            &app,
-            post_json(
-                "/api/console/admin/invites",
-                &owner,
-                serde_json::json!({"count": 3, "note": "beta friends"}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let created: serde_json::Value = body.parse().unwrap();
-        assert_eq!(created["codes"].as_array().unwrap().len(), 3);
-        let first = created["codes"][0].as_str().unwrap().to_string();
-
-        // Paging: two per page, newest first, cursor continues.
-        let (status, _, body) =
-            send(&app, authed("/api/console/admin/invites?limit=2", &owner)).await;
-        assert_eq!(status, StatusCode::OK);
-        let page: serde_json::Value = body.parse().unwrap();
-        assert_eq!(page["codes"].as_array().unwrap().len(), 2);
-        for code in page["codes"].as_array().unwrap() {
-            assert_eq!(code["createdByEmail"], "owner@example.com");
-            assert_eq!(code["note"], "beta friends");
-        }
-        let next = page["next"].as_str().unwrap().to_string();
-        let (status, _, body) = send(
-            &app,
-            authed(
-                &format!("/api/console/admin/invites?limit=2&before={next}"),
-                &owner,
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let rest: serde_json::Value = body.parse().unwrap();
-        assert_eq!(rest["codes"].as_array().unwrap().len(), 1);
-        assert!(rest.get("next").is_none(), "last page carries no cursor");
-
-        // Revoke an unused code, then refuse the redeemed one.
-        let (status, _, body) = send(
-            &app,
-            post_json(
-                &format!("/api/console/admin/invites/{first}/revoke"),
-                &owner,
-                serde_json::json!({}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body.parse::<serde_json::Value>().unwrap()["revoked"], true);
-        sqlx::query("UPDATE invite_code SET redeemedBy = 'acct-owner@example.com', redeemedAt = 1 WHERE code = ?")
-            .bind(&first)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let (status, _, body) = send(
-            &app,
-            post_json(
-                &format!("/api/console/admin/invites/{first}/revoke"),
-                &owner,
-                serde_json::json!({}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body.parse::<serde_json::Value>().unwrap()["error"],
-            "already_used"
-        );
-        let (status, _, _) = send(
-            &app,
-            post_json(
-                "/api/console/admin/invites/OUTER-ZZZZ-YYYY/revoke",
-                &owner,
-                serde_json::json!({}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn console_admin_waitlist_lists_entries() {
-        let (app, pool, _, _) = test_app().await;
-        seed_account(&pool, "owner@example.com").await;
-        sqlx::query(
-            "INSERT INTO waitlist (email, first_seen, attempts) VALUES \
-             ('early@example.com', 5, 2), ('late@example.com', 9, 1)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let owner = login(&pool, "owner@example.com").await;
-
-        let (status, _, body) = send(&app, authed("/api/console/admin/waitlist", &owner)).await;
-        assert_eq!(status, StatusCode::OK);
-        let list: serde_json::Value = body.parse().unwrap();
-        let entries = list["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0]["email"], "late@example.com", "newest first");
-        assert_eq!(entries[1]["attempts"], 2);
     }
 
     fn put_json(path: &str, cookie: &str, body: serde_json::Value) -> Request<Body> {

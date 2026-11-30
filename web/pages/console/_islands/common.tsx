@@ -110,6 +110,9 @@ export function toAcctab(raw: string | null): AccountTabId {
 const LEGACY_ACCOUNT_TABS: Record<string, AccountTabId> = {
   usage: "usage",
   connections: "connections",
+  // The invite-codes tab is gone (open beta: no codes, no waitlist); old
+  // `?t=invites` links from docs and emails land on the hub itself.
+  invites: "account",
 };
 
 /**
@@ -167,11 +170,16 @@ export function readRoute(): Route {
   }
   const q = new URLSearchParams(window.location.search);
   const ct = q.get("ct");
-  const view = toViewId(q.get("t"));
+  const rawView = q.get("t");
+  const view = toViewId(rawView);
   // Old `?t=usage|connections|invites` links (docs, emails, the upgrade
-  // flow) land on the matching hub tab. An explicit `?acctab=` wins:
-  // the hub's own canonical URLs carry it.
-  const mapped = view === "account" ? null : toAccountRoute(view);
+  // flow) land on the matching hub tab; `invites` was the removed
+  // invite-codes tab, so it lands on the hub itself. An explicit `?acctab=`
+  // wins: the hub's own canonical URLs carry it.
+  const legacy = rawView === null ? undefined : LEGACY_ACCOUNT_TABS[rawView];
+  const mapped = view === "account" || legacy === undefined
+    ? toAccountRoute(view)
+    : { view: "account" as const, acctab: legacy };
   return {
     app: q.get("app"),
     view: mapped?.view ?? view,

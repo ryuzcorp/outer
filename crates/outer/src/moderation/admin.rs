@@ -479,7 +479,7 @@ pub struct PlanCount {
     pub accounts: i64,
 }
 
-/// The `admin_stats` overview (spec §13): accounts, waitlist, fleets,
+/// The `admin_stats` overview (spec §13): accounts, fleets,
 /// recent deploy health, the moderation queue depth, this UTC month's email
 /// sends against the Cloudflare plan cap (L-22), and the spec §1.3 beta
 /// validation signals in `beta`.
@@ -487,7 +487,6 @@ pub struct PlanCount {
 pub struct Stats {
     pub accounts_total: i64,
     pub accounts_by_plan: Vec<PlanCount>,
-    pub waitlist_size: i64,
     pub apps_total: i64,
     pub apps_awake: i64,
     pub apps_asleep: i64,
@@ -564,7 +563,6 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
         sqlx::query_as("SELECT plan, COUNT(*) FROM user GROUP BY plan ORDER BY plan")
             .fetch_all(pool)
             .await?;
-    let waitlist_size = count(pool, "SELECT COUNT(*) FROM waitlist").await?;
     let apps_total = count(pool, "SELECT COUNT(*) FROM app").await?;
     let apps_awake = count(pool, "SELECT COUNT(*) FROM app WHERE asleep_since IS NULL").await?;
     let apps_asleep = apps_total - apps_awake;
@@ -713,7 +711,6 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
             .into_iter()
             .map(|(plan, accounts)| PlanCount { plan, accounts })
             .collect(),
-        waitlist_size,
         apps_total,
         apps_awake,
         apps_asleep,

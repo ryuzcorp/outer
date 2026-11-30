@@ -1,15 +1,13 @@
 //! Accounts, sign-in (OAuth 2.1 + email OTP, plus password sign-in for
 //! operator-listed review accounts) and API keys.
 //!
-//! This module owns the Better Auth-shaped `user`, `session`, `account`,
-//! `verification`, `apikey` and `oauth*` tables plus Outer's `oauthRequest`,
-//! `beta_allowlist` and `waitlist`. Secret columns hold ONLY sha256 hashes.
+//! `verification`, `apikey` and `oauth*` tables plus Outer's `oauthRequest`
+//! and `beta_allowlist` tables. Secret columns hold ONLY sha256 hashes.
 //! The MCP handler only calls the functions below; names and shapes are binding.
 
 pub mod cimd;
 pub mod disposable;
 pub mod email;
-pub mod invites;
 pub mod limits;
 pub mod oauth;
 pub mod pages;
@@ -58,7 +56,9 @@ pub struct AuthConfig {
     /// any hash runs; with every permit busy the sign-in fails fast with
     /// `rate_limited` instead of queueing expensive work.
     pub password_permits: Arc<tokio::sync::Semaphore>,
-    /// `OUTER_SIGNUP=open|closed` (default closed).
+    /// `OUTER_SIGNUP=open|closed` (default closed). Open admits anyone passing
+    /// the abuse checks; closed admits only existing accounts and allowlisted
+    /// or admin emails, refusing anyone else without recording them.
     pub signup_open: bool,
     /// `OUTER_TERMS_VERSION`.
     pub terms_version: String,
@@ -272,23 +272,19 @@ const OTP_MAX_ATTEMPTS: i64 = 5;
 /// address.
 const OTP_VERIFY_IP_LIMIT: u32 = 30;
 
-/// Closed-beta gate: open signup, admin emails and allowlisted emails pass;
-/// anyone else needs a valid invite code (§6.5.1) or lands on the waitlist
-/// (counted) with the exact closed-beta user message. Idempotent: repeat
-/// sends bump the waitlist count.
-///
-/// Returns the canonical invite code to carry with the pending verification
-/// when the code is what admits the email; `None` admits without consuming
-/// anything (existing/allowlisted/admin emails ignore the code, §6.5.1).
-async fn check_beta(
-    pool: &SqlitePool,
-    cfg: &AuthConfig,
-    email: &str,
-    invite_code: Option<&str>,
-    now: i64,
-) -> Result<Option<String>, AuthError> {
+/// Closed-signup gate: existing accounts, admin emails and allowlisted emails
+/// pass; any other new email is refused without recording it anywhere. Open
+/// signup admits everyone passing the abuse checks.
+async fn check_signup(pool: &SqlitePool, cfg: &AuthConfig, email: &str) -> Result<(), AuthError> {
     if cfg.signup_open || is_admin(cfg, email) {
-        return Ok(None);
+        return Ok(());
+    }
+    if account_by_email(pool, email)
+        .await
+        .map_err(|err| AuthError::new("db", format!("account lookup failed: {err}")))?
+        .is_some()
+    {
+        return Ok(());
     }
     let allowed: Option<(String,)> =
         sqlx::query_as("SELECT email FROM beta_allowlist WHERE email = ?")
@@ -297,47 +293,22 @@ async fn check_beta(
             .await
             .map_err(|err| AuthError::new("db", format!("allowlist lookup failed: {err}")))?;
     if allowed.is_some() {
-        return Ok(None);
+        return Ok(());
     }
-    if let Some(raw) = invite_code {
-        if let Some(canonical) = invites::normalize_invite_code(raw) {
-            let valid = invites::is_valid(pool, &canonical)
-                .await
-                .map_err(|err| AuthError::new("db", format!("invite lookup failed: {err}")))?;
-            if valid {
-                return Ok(Some(canonical));
-            }
-        }
-    }
-    sqlx::query(
-        "INSERT INTO waitlist (email, first_seen, attempts) VALUES (?, ?, 1) \
-         ON CONFLICT(email) DO UPDATE SET attempts = attempts + 1",
-    )
-    .bind(email)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(|err| AuthError::new("db", format!("waitlist record failed: {err}")))?;
     Err(AuthError {
         code: "closed_beta",
-        message: format!("{email} is not on the beta allowlist"),
-        user_message: Some(
-            "Outer is in closed beta. Ask someone on Outer for an invite code, or you're on the waitlist."
-                .to_string(),
-        ),
+        message: format!("{email} attempted sign-in while sign-up is closed"),
+        user_message: Some("Sign-ups are paused right now. Try again later.".to_string()),
         retry_after_s: None,
     })
 }
 
 /// Shared send path for the web sign-in and the OAuth email step: same codes,
-/// same 10-minute expiry, same 5/h-per-email and 20/h-per-IP limits. The
-/// optional invite code (§6.5.1) only matters for a new email during the
-/// closed beta: existing accounts, allowlisted emails and admins ignore it.
+/// same 10-minute expiry, same 5/h-per-email and 20/h-per-IP limits.
 pub async fn send_code(
     pool: &SqlitePool,
     cfg: &AuthConfig,
     email: &str,
-    invite_code: Option<&str>,
     client_ip: Option<&str>,
 ) -> Result<u64, AuthError> {
     const EXPIRES_IN_S: u64 = 600;
@@ -366,18 +337,13 @@ pub async fn send_code(
             ));
         }
     }
-    // Returning users sign straight back in: the beta gate only admits new
-    // emails (invite joiners are never allowlisted, §6.5.1). Disposable
-    // domains are refused for new emails only (spec §14.3): existing
-    // accounts keep signing in, and reviewer password logins never reach
-    // here.
-    let carried = match &existing {
-        Some(_) => None,
-        None => {
-            disposable::check_new_email(&email)?;
-            check_beta(pool, cfg, &email, invite_code, now).await?
-        }
-    };
+    // Returning users sign straight back in. New emails pass the disposable
+    // check (spec §14.3) and the closed-signup gate; existing accounts keep
+    // signing in, and reviewer password logins never reach here.
+    if existing.is_none() {
+        disposable::check_new_email(&email)?;
+        check_signup(pool, cfg, &email).await?;
+    }
     // The per-email OTP bucket keys on the canonical form (`a+1@x` and
     // `a+2@x` share one limit): the code row itself stays per exact
     // address, and account identity is untouched.
@@ -407,11 +373,10 @@ pub async fn send_code(
     }
     let code = tokens::new_otp_code();
     sqlx::query(
-        "INSERT INTO verification (id, identifier, value, expiresAt, createdAt, updatedAt, inviteCode) \
-         VALUES (?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO verification (id, identifier, value, expiresAt, createdAt, updatedAt) \
+         VALUES (?, ?, ?, ?, ?, ?) \
          ON CONFLICT(identifier) DO UPDATE SET value = excluded.value, \
-           expiresAt = excluded.expiresAt, attempts = 0, updatedAt = excluded.updatedAt, \
-           inviteCode = excluded.inviteCode",
+           expiresAt = excluded.expiresAt, attempts = 0, updatedAt = excluded.updatedAt",
     )
     .bind(tokens::new_id())
     .bind(otp_identifier(&email))
@@ -419,7 +384,6 @@ pub async fn send_code(
     .bind(now + (EXPIRES_IN_S as i64) * 1000)
     .bind(now)
     .bind(now)
-    .bind(carried)
     .execute(pool)
     .await
     .map_err(|err| AuthError::new("db", format!("code store failed: {err}")))?;
@@ -503,10 +467,10 @@ pub async fn verify_code_core(
     // burst compare (audit O-1, 2026-11-14: 2000 of 2000 compared). A guess
     // that lands after a re-send counts against the new code; that costs the
     // guesser, never more than five comparisons per code.
-    let claimed: Option<(String, i64, Option<String>)> = sqlx::query_as(
+    let claimed: Option<(String, i64)> = sqlx::query_as(
         "UPDATE verification SET attempts = attempts + 1, updatedAt = ?2 \
          WHERE identifier = ?1 AND attempts < ?3 AND expiresAt >= ?2 \
-         RETURNING value, attempts, inviteCode",
+         RETURNING value, attempts",
     )
     .bind(&identifier)
     .bind(now)
@@ -514,7 +478,7 @@ pub async fn verify_code_core(
     .fetch_optional(pool)
     .await
     .map_err(db)?;
-    let Some((code_hash, attempts, carried_invite)) = claimed else {
+    let Some((code_hash, attempts)) = claimed else {
         // Nothing claimable: no code, an expired one, or one out of attempts.
         // The delete re-checks "dead" in the same statement, so a code re-sent
         // since the claim (fresh expiry, attempts reset) is never removed.
@@ -586,8 +550,6 @@ pub async fn verify_code_core(
         .await
         .map_err(|err| AuthError::new("db", format!("{err}")))?
     {
-        // Existing accounts ignore the code: it admitted nobody, so it
-        // burns nothing (§6.5.1).
         Some(account) => account,
         None => {
             // Defense in depth: `send_code` refuses these before minting a
@@ -609,10 +571,8 @@ pub async fn verify_code_core(
                     return Err(AuthError::rate_limited(retry_after_s));
                 }
             }
-            // One transaction: insert the account, consume the carried
-            // invite, mint the 3 grant codes (admins get none). The consume
-            // is conditional, so a code spent between starting sign-in and
-            // verify refuses here and creates nothing.
+            // One transaction: insert the account, then link any collaborator
+            // invite waiting for this address.
             let mut tx = pool.begin().await.map_err(db)?;
             let id = tokens::new_id();
             sqlx::query(
@@ -627,20 +587,6 @@ pub async fn verify_code_core(
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-            if let Some(code) = carried_invite.as_deref() {
-                let won = invites::consume(&mut tx, code, &id, now)
-                    .await
-                    .map_err(|err| AuthError::new("db", format!("{err}")))?;
-                if !won {
-                    tx.rollback().await.map_err(db)?;
-                    return Err(AuthError {
-                        code: "invite_used",
-                        message: format!("invite code {code} was just used"),
-                        user_message: Some("That invite code was just used.".to_string()),
-                        retry_after_s: None,
-                    });
-                }
-            }
             // A collaborator invite for this address links here: the row's
             // userId names the new account (spec §7.4). Invites to addresses
             // that already had accounts linked in `collaborators::add`.
@@ -652,14 +598,6 @@ pub async fn verify_code_core(
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-            // Only people who joined with an invite get codes to pass on
-            // (owner, 2026-10-24): not admins, not allowlisted emails, and
-            // not app collaborators, who are admitted through the allowlist.
-            if carried_invite.is_some() && !is_admin(cfg, &email) {
-                invites::mint_grants(&mut tx, &id, now)
-                    .await
-                    .map_err(|err| AuthError::new("db", format!("{err}")))?;
-            }
             tx.commit().await.map_err(db)?;
             AccountRow {
                 id,
@@ -691,10 +629,11 @@ pub async fn verify_code_core(
 /// `verify_code_core`; mints no OTP and no API key, and never logs the
 /// password or hash.
 ///
-/// The env list is the allowlist: closed beta, invites and the waitlist do
-/// not apply. An unknown email spends the same Argon2 time as a known one and
-/// gets the same generic refusal as a wrong password, so the form never
-/// confirms which addresses are review accounts.
+/// The env list is the allowlist: review emails never get an OTP code, and
+/// password sign-in skips the email-code path entirely. An unknown email
+/// spends the same Argon2 time as a known one and gets the same generic
+/// refusal as a wrong password, so the form never confirms which addresses
+/// are review accounts.
 pub async fn reviewer_sign_in(
     pool: &SqlitePool,
     cfg: &AuthConfig,
@@ -1347,7 +1286,7 @@ pub mod test_support {
         email: &str,
     ) -> (String, NewApiKey) {
         let email = normalize_email(email);
-        send_code(pool, cfg, &email, None, None).await.unwrap();
+        send_code(pool, cfg, &email, None).await.unwrap();
         let code = captured(codes, &email);
         let (account_id, terms_ok) = verify_code_core(pool, cfg, &email, &code, None)
             .await

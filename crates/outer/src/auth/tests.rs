@@ -2141,7 +2141,7 @@ async fn otp_attempts_expiry_and_limits() {
     };
 
     // Five wrong codes burn the row.
-    auth::send_code(&pool, &state.config, "ana@example.com", None, None)
+    auth::send_code(&pool, &state.config, "ana@example.com", None)
         .await
         .unwrap();
     for _ in 0..5 {
@@ -2160,7 +2160,7 @@ async fn otp_attempts_expiry_and_limits() {
     assert_eq!(err.code, "invalid_code", "burned row reads as unknown");
 
     // Expired codes are rejected and cleared.
-    auth::send_code(&pool, &state.config, "ana@example.com", None, None)
+    auth::send_code(&pool, &state.config, "ana@example.com", None)
         .await
         .unwrap();
     let code = captured(&codes, "ana@example.com");
@@ -2175,14 +2175,14 @@ async fn otp_attempts_expiry_and_limits() {
 
     // Five sends per hour per email.
     for _ in 0..4 {
-        auth::send_code(&pool, &state.config, "limited@example.com", None, None)
+        auth::send_code(&pool, &state.config, "limited@example.com", None)
             .await
             .unwrap();
     }
-    auth::send_code(&pool, &state.config, "limited@example.com", None, None)
+    auth::send_code(&pool, &state.config, "limited@example.com", None)
         .await
         .unwrap();
-    let err = auth::send_code(&pool, &state.config, "limited@example.com", None, None)
+    let err = auth::send_code(&pool, &state.config, "limited@example.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "rate_limited");
@@ -2194,7 +2194,6 @@ async fn otp_attempts_expiry_and_limits() {
             &pool,
             &state.config,
             &format!("user{index}@example.com"),
-            None,
             Some("10.0.0.1"),
         )
         .await
@@ -2204,7 +2203,6 @@ async fn otp_attempts_expiry_and_limits() {
         &pool,
         &state.config,
         "one-more@example.com",
-        None,
         Some("10.0.0.1"),
     )
     .await
@@ -2220,7 +2218,7 @@ async fn otp_attempt_cap_holds_under_a_parallel_burst() {
     let pool = test_pool().await;
     let (config, codes) = test_config();
     let config = Arc::new(config);
-    auth::send_code(&pool, &config, "burst@example.com", None, None)
+    auth::send_code(&pool, &config, "burst@example.com", None)
         .await
         .unwrap();
     let code = captured(&codes, "burst@example.com");
@@ -2252,7 +2250,7 @@ async fn otp_send_limit_holds_under_a_parallel_burst() {
         let (pool, config) = (pool.clone(), config.clone());
         let ip = format!("198.51.100.{index}");
         tokio::spawn(async move {
-            auth::send_code(&pool, &config, "inbox@example.com", None, Some(&ip)).await
+            auth::send_code(&pool, &config, "inbox@example.com", Some(&ip)).await
         })
     });
     let mut sent = 0;
@@ -2299,328 +2297,41 @@ async fn otp_verify_is_limited_per_ip() {
 }
 
 #[tokio::test]
-async fn closed_beta_waitlists_by_default() {
+async fn closed_signup_admits_known_emails_and_refuses_strangers() {
     let pool = test_pool().await;
-    let (mut config, _) = test_config();
+    let (mut config, codes) = test_config();
     config.signup_open = false;
-    let state = AuthState {
-        pool: pool.clone(),
-        config,
-    };
-
-    let err = auth::send_code(&pool, &state.config, "new@example.com", None, None)
+    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('ana', 'ana@example.com', 0, 0, 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO beta_allowlist (email, added_at) VALUES ('friend@example.com', 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Existing accounts, allowlisted emails and admins sign in as usual.
+    auth::send_code(&pool, &config, "ana@example.com", None)
+        .await
+        .unwrap();
+    auth::send_code(&pool, &config, "friend@example.com", None)
+        .await
+        .unwrap();
+    auth::send_code(&pool, &config, "owner@example.com", None)
+        .await
+        .unwrap();
+    // Anyone else is refused with the paused message and no code is sent.
+    let err = auth::send_code(&pool, &config, "new@example.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "closed_beta");
     assert_eq!(
         err.user_message.as_deref(),
-        Some("Outer is in closed beta. Ask someone on Outer for an invite code, or you're on the waitlist.")
+        Some("Sign-ups are paused right now. Try again later.")
     );
-    let (attempts,): (i64,) =
-        sqlx::query_as("SELECT attempts FROM waitlist WHERE email = 'new@example.com'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(attempts, 1);
-    let _ = auth::send_code(&pool, &state.config, "new@example.com", None, None)
-        .await
-        .unwrap_err();
-    let (attempts,): (i64,) =
-        sqlx::query_as("SELECT attempts FROM waitlist WHERE email = 'new@example.com'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(attempts, 2, "repeat sends count the waitlist");
-
-    // Allowlisted emails pass; admin emails always pass.
-    sqlx::query("INSERT INTO beta_allowlist (email, added_at) VALUES ('friend@example.com', 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    auth::send_code(&pool, &state.config, "friend@example.com", None, None)
-        .await
-        .unwrap();
-    auth::send_code(&pool, &state.config, "owner@example.com", None, None)
-        .await
-        .unwrap();
-}
-
-/// Open signup admits anyone: a brand-new email and an email already on the
-/// waitlist both sign straight in, and an offered invite code is ignored
-/// (never consumed, no grants minted).
-#[tokio::test]
-async fn open_signup_admits_waitlisted_email_without_code() {
-    let pool = test_pool().await;
-    let (config, codes) = test_config();
-    assert!(config.signup_open, "the default test config runs open");
-    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('a1', 'a@example.com', 0, 0, 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let made = auth::invites::mint_admin(&pool, "a1", 1, None, 0)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO waitlist (email, first_seen, attempts) VALUES ('waiter@example.com', 0, 2)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    // A new email registers with no code; a waitlisted one is admitted on
-    // its next sign-in; an offered code is ignored, not consumed.
-    auth::send_code(&pool, &config, "new@example.com", None, None)
-        .await
-        .unwrap();
-    auth::send_code(&pool, &config, "waiter@example.com", None, None)
-        .await
-        .unwrap();
-    auth::send_code(
-        &pool,
-        &config,
-        "codeholder@example.com",
-        Some(&made[0]),
-        None,
-    )
-    .await
-    .unwrap();
-    for email in [
-        "new@example.com",
-        "waiter@example.com",
-        "codeholder@example.com",
-    ] {
-        let otp = captured(&codes, email);
-        verify_and_accept_terms(&pool, &config, email, &otp)
-            .await
-            .unwrap();
-    }
-    let (redeemed_by,): (Option<String>,) =
-        sqlx::query_as("SELECT redeemedBy FROM invite_code WHERE code = ?")
-            .bind(&made[0])
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(redeemed_by, None, "open signup burns no code");
-    let (grants,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM invite_code WHERE kind = 'grant'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(grants, 0, "open signup mints no grants");
-}
-
-/// Codes go only to people who joined with an invite: an account admitted
-/// any other way (open sign-up, the allowlist — how app collaborators get
-/// in) and an admin mint none. The invite round trip below pins the 3.
-#[tokio::test]
-async fn only_invite_joiners_get_grants() {
-    let pool = test_pool().await;
-    let (config, codes) = test_config();
-
-    for email in ["ana@example.com", "owner@example.com"] {
-        auth::send_code(&pool, &config, email, None, None)
-            .await
-            .unwrap();
-    }
-    for email in ["ana@example.com", "owner@example.com"] {
-        let code = captured(&codes, email);
-        verify_and_accept_terms(&pool, &config, email, &code)
-            .await
-            .unwrap();
-    }
-    let (ana_grants,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM invite_code WHERE kind = 'grant' AND createdBy = \
-         (SELECT id FROM user WHERE email = 'ana@example.com')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(ana_grants, 0, "no invite, no codes to pass on");
-    let (owner_grants,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM invite_code WHERE createdBy = \
-         (SELECT id FROM user WHERE email = 'owner@example.com')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(owner_grants, 0, "admins get no automatic codes");
-}
-
-/// The full invite round trip: a valid code admits a new email, verify
-/// consumes the code and the new account holds 3 fresh grants.
-#[tokio::test]
-async fn invite_code_admits_and_is_consumed_on_verify() {
-    let pool = test_pool().await;
-    let (mut config, codes) = test_config();
-    config.signup_open = false;
-
-    let granter = "granter@example.com";
-    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('granter', ?, 0, 0, 0)")
-        .bind(granter)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let made = auth::invites::mint_admin(&pool, "granter", 1, None, 0)
-        .await
-        .unwrap();
-    let invite = made[0].clone();
-
-    // The code normalizes (lowercase, no prefix or dashes).
-    let loose = invite
-        .strip_prefix("OUTER-")
-        .unwrap()
-        .replace('-', "")
-        .to_lowercase();
-    auth::send_code(&pool, &config, "joined@example.com", Some(&loose), None)
-        .await
-        .unwrap();
-    let otp = captured(&codes, "joined@example.com");
-    verify_and_accept_terms(&pool, &config, "joined@example.com", &otp)
-        .await
-        .unwrap();
-
-    let (redeemed_by,): (Option<String>,) =
-        sqlx::query_as("SELECT redeemedBy FROM invite_code WHERE code = ?")
-            .bind(&invite)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let (joined_id,): (String,) =
-        sqlx::query_as("SELECT id FROM user WHERE email = 'joined@example.com'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(redeemed_by, Some(joined_id.clone()));
-    let (grants,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM invite_code WHERE kind = 'grant' AND createdBy = ?")
-            .bind(&joined_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(grants, 3, "invite joiners get their own 3 codes");
-}
-
-/// Invalid, redeemed and revoked codes refuse with the waitlist path and
-/// send no OTP.
-#[tokio::test]
-async fn bad_invite_codes_waitlist_without_otp() {
-    let pool = test_pool().await;
-    let (mut config, codes) = test_config();
-    config.signup_open = false;
-
-    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('a1', 'a@example.com', 0, 0, 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let made = auth::invites::mint_admin(&pool, "a1", 3, None, 0)
-        .await
-        .unwrap();
-    // Redeem one via a first joiner, revoke another.
-    auth::send_code(&pool, &config, "first@example.com", Some(&made[0]), None)
-        .await
-        .unwrap();
-    let otp = captured(&codes, "first@example.com");
-    verify_and_accept_terms(&pool, &config, "first@example.com", &otp)
-        .await
-        .unwrap();
-    auth::invites::revoke(&pool, &made[1], 1).await.unwrap();
-
-    for (email, code) in [
-        ("bad1@example.com", "OUTER-N0PE-XXXX"),
-        ("bad2@example.com", &made[0]),
-        ("bad3@example.com", &made[1]),
-    ] {
-        let err = auth::send_code(&pool, &config, email, Some(code), None)
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, "closed_beta", "{email} with {code}");
-        assert!(
-            !codes.lock().unwrap().contains_key(email),
-            "no OTP is sent for {email}"
-        );
-        let (attempts,): (i64,) = sqlx::query_as("SELECT attempts FROM waitlist WHERE email = ?")
-            .bind(email)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(attempts, 1);
-    }
-}
-
-/// Two emails hold the same code: the first verify wins, the second is
-/// refused and creates no account.
-#[tokio::test]
-async fn invite_double_spend_second_verify_refused() {
-    let pool = test_pool().await;
-    let (mut config, codes) = test_config();
-    config.signup_open = false;
-
-    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('a1', 'a@example.com', 0, 0, 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let made = auth::invites::mint_admin(&pool, "a1", 1, None, 0)
-        .await
-        .unwrap();
-
-    for email in ["racer1@example.com", "racer2@example.com"] {
-        auth::send_code(&pool, &config, email, Some(&made[0]), None)
-            .await
-            .unwrap();
-    }
-    let first = captured(&codes, "racer1@example.com");
-    verify_and_accept_terms(&pool, &config, "racer1@example.com", &first)
-        .await
-        .unwrap();
-    let second = captured(&codes, "racer2@example.com");
-    let err = auth::verify_code_core(&pool, &config, "racer2@example.com", &second, None)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, "invite_used");
-    assert_eq!(
-        err.user_message.as_deref(),
-        Some("That invite code was just used.")
+    assert!(
+        codes.lock().unwrap().get("new@example.com").is_none(),
+        "no code leaves while sign-up is closed"
     );
-    let (users,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM user WHERE email = 'racer2@example.com'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(users, 0, "the losing verify creates no account");
-}
-
-/// An allowlisted email that offers a code is admitted without burning it.
-#[tokio::test]
-async fn allowlisted_email_ignores_invite_code() {
-    let pool = test_pool().await;
-    let (mut config, codes) = test_config();
-    config.signup_open = false;
-
-    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('a1', 'a@example.com', 0, 0, 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let made = auth::invites::mint_admin(&pool, "a1", 1, None, 0)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO beta_allowlist (email, added_at) VALUES ('friend@example.com', 0)")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    auth::send_code(&pool, &config, "friend@example.com", Some(&made[0]), None)
-        .await
-        .unwrap();
-    let otp = captured(&codes, "friend@example.com");
-    verify_and_accept_terms(&pool, &config, "friend@example.com", &otp)
-        .await
-        .unwrap();
-    let (redeemed_by,): (Option<String>,) =
-        sqlx::query_as("SELECT redeemedBy FROM invite_code WHERE code = ?")
-            .bind(&made[0])
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(redeemed_by, None, "allowlisted sign-in burns no code");
 }
 
 #[tokio::test]
@@ -2632,7 +2343,7 @@ async fn api_keys_create_list_revoke_and_resolve() {
         config,
     };
 
-    auth::send_code(&pool, &state.config, "ana@example.com", None, None)
+    auth::send_code(&pool, &state.config, "ana@example.com", None)
         .await
         .unwrap();
     let code = captured(&codes, "ana@example.com");
@@ -3139,7 +2850,7 @@ async fn send_code_at_the_email_cap_tells_the_human_next_month() {
         .await
         .unwrap();
     // At the cap the code refuses before any HTTP, naming next month.
-    let err = auth::send_code(&pool, &cfg, "ana@example.com", None, None)
+    let err = auth::send_code(&pool, &cfg, "ana@example.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "email_budget");
@@ -3156,7 +2867,7 @@ async fn send_code_at_the_email_cap_tells_the_human_next_month() {
         .execute(&pool)
         .await
         .unwrap();
-    let err = auth::send_code(&pool, &cfg, "bob@example.com", None, None)
+    let err = auth::send_code(&pool, &cfg, "bob@example.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "email_retry", "{err:?}");
@@ -3497,10 +3208,9 @@ async fn reviewer_password_limit_counts_only_failures_per_ip() {
 }
 
 #[tokio::test]
-async fn reviewer_password_sign_in_ignores_the_closed_beta() {
+async fn reviewer_password_sign_in_writes_no_signup_rows() {
     let pool = test_pool().await;
-    let (mut config, _) = test_config();
-    config.signup_open = false;
+    let (config, _) = test_config();
     let (account_id, _) =
         auth::reviewer_sign_in(&pool, &config, REVIEW_EMAIL, REVIEW_PASSWORD, None)
             .await
@@ -3516,17 +3226,10 @@ async fn reviewer_password_sign_in_ignores_the_closed_beta() {
 #[tokio::test]
 async fn send_code_refuses_a_review_email_with_no_code_or_row() {
     let pool = test_pool().await;
-    let (mut config, codes) = test_config();
-    config.signup_open = false;
-    let err = auth::send_code(
-        &pool,
-        &config,
-        REVIEW_EMAIL,
-        Some("OUTER-AAAA-BBBB"),
-        Some("10.0.0.8"),
-    )
-    .await
-    .unwrap_err();
+    let (config, codes) = test_config();
+    let err = auth::send_code(&pool, &config, REVIEW_EMAIL, Some("10.0.0.8"))
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "password_required");
     assert!(codes.lock().unwrap().is_empty(), "no code was sent");
     let verification: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verification")
@@ -3534,11 +3237,6 @@ async fn send_code_refuses_a_review_email_with_no_code_or_row() {
         .await
         .unwrap();
     assert_eq!(verification, 0, "no verification row is created");
-    let waitlist: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM waitlist")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(waitlist, 0, "the beta gate never runs for review emails");
     let refused = auth::verify_code_core(&pool, &config, REVIEW_EMAIL, "123456", None)
         .await
         .unwrap_err();
@@ -3649,7 +3347,7 @@ async fn disposable_blocklist_refuses_new_signups_but_not_existing() {
     let pool = test_pool().await;
     let (config, _codes) = test_config();
 
-    let err = auth::send_code(&pool, &config, "new@0-mail.com", None, None)
+    let err = auth::send_code(&pool, &config, "new@0-mail.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "disposable_email");
@@ -3658,13 +3356,13 @@ async fn disposable_blocklist_refuses_new_signups_but_not_existing() {
         "refusal carries a user-facing message"
     );
 
-    let err = auth::send_code(&pool, &config, "new@sub.0-mail.com", None, None)
+    let err = auth::send_code(&pool, &config, "new@sub.0-mail.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "disposable_email", "subdomains are refused too");
 
     // A lookalike that merely ends in the domain is a different domain.
-    auth::send_code(&pool, &config, "new@not-0-mail.com", None, None)
+    auth::send_code(&pool, &config, "new@not-0-mail.com", None)
         .await
         .unwrap();
 
@@ -3672,7 +3370,7 @@ async fn disposable_blocklist_refuses_new_signups_but_not_existing() {
     crate::apps::ensure_account(&pool, "old@0-mail.com")
         .await
         .unwrap();
-    auth::send_code(&pool, &config, "old@0-mail.com", None, None)
+    auth::send_code(&pool, &config, "old@0-mail.com", None)
         .await
         .unwrap();
 }
@@ -3686,24 +3384,18 @@ async fn plus_variants_share_the_otp_limit() {
     let (config, _codes) = test_config();
 
     for index in 1..=5 {
-        auth::send_code(
-            &pool,
-            &config,
-            &format!("u+{index}@example.com"),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        auth::send_code(&pool, &config, &format!("u+{index}@example.com"), None)
+            .await
+            .unwrap();
     }
-    let err = auth::send_code(&pool, &config, "u+6@example.com", None, None)
+    let err = auth::send_code(&pool, &config, "u+6@example.com", None)
         .await
         .unwrap_err();
     assert_eq!(err.code, "rate_limited");
     assert!(err.retry_after_s.is_some_and(|retry| retry > 0));
 
     // A different base address is unaffected by `u`'s bucket.
-    auth::send_code(&pool, &config, "v+1@example.com", None, None)
+    auth::send_code(&pool, &config, "v+1@example.com", None)
         .await
         .unwrap();
 }

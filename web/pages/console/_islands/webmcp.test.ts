@@ -452,9 +452,9 @@ describe("console bridge", () => {
     const viewed = await consoleActions.openView.run({ view: "usage" }, ctx);
     expect(viewed).toEqual({ slug: "groceries", view: "account", acctab: "usage" });
     expect(navigated.at(-1)).toEqual({ view: "account", acctab: "usage" });
-    const opened = await consoleActions.openApp.run({ slug: "groceries", view: "invites" }, ctx);
-    expect(opened).toEqual({ slug: "groceries", view: "account" });
-    expect(navigated.at(-1)).toEqual({ app: "groceries", view: "account", acctab: "invites" });
+    await expect(consoleActions.openApp.run({ slug: "groceries", view: "invites" }, ctx)).rejects.toThrow(
+      'Unknown view "invites"',
+    );
     const kept = await consoleActions.openView.run({ view: "admin" }, ctx);
     expect(kept).toEqual({ slug: "groceries", view: "admin", acctab: "account" });
   });
@@ -559,7 +559,6 @@ describe("palette", () => {
       ["account", "account"],
       ["account", "usage"],
       ["account", "connections"],
-      ["account", "invites"],
     ]);
     // Admin keeps its own entry, visible to admins only.
     expect(tabs.some((i) => i.key === "view:admin")).toBe(false);
