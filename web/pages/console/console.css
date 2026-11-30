@@ -275,8 +275,10 @@ a.rail-tile:hover {
 /* Narrow screens: the D1 filter/sort menus pin to the viewport edges at
    their natural (below-trigger) height instead of overflowing sideways
    off a mid-toolbar trigger. `position: fixed` with auto offsets keeps
-   the static position (below the trigger) while escaping the panel. */
-@media (width < 640px) {
+   the static position (below the trigger) while escaping the panel.
+   The 768px line matches the rail breakpoint: small tablets wrap the
+   toolbar the same way phones do. */
+@media (width < 768px) {
   #d1-filter-popover .dropdown-content,
   #d1-sort-popover .dropdown-content {
     position: fixed;
@@ -535,12 +537,20 @@ a.rail-tile:hover {
   }
 
   /* The rail dropdowns (create help, account menu) hang below the top
-     bar instead of opening sideways off the viewport. */
-  .rail .dropdown-right .dropdown-content {
-    top: 100%;
+     bar as edge-pinned sheets: a mid-bar trigger (create) would otherwise
+     run its menu off the left edge (`right: 0` only works for the
+     right-edge account trigger). Fixed positioning keeps them below the
+     bar at 8px gutters on any phone width. */
+  .rail .dropdown-content {
+    position: fixed;
+    top: 68px;
     bottom: auto;
-    left: auto;
-    right: 0;
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-width: none;
+    max-height: calc(100dvh - 76px);
+    overflow-y: auto;
   }
 
   .rail-foot {

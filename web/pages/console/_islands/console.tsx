@@ -69,6 +69,7 @@ import { AdminSectionNav, ADMIN_VIEWS } from "./admin-nav.tsx";
 import { domainActions } from "./actions/domains.ts";
 import { Palette } from "./palette.tsx";
 import {
+  ariaState,
   closeDetailsPopovers,
   installPopoverDismiss,
   isOutside,
@@ -1253,7 +1254,7 @@ export function Console() {
             class="rail-tile tooltip tooltip-right"
             data-tip="How apps are created"
             aria-label="How apps are created"
-            aria-expanded={ui().openMenu === "create"}
+            aria-expanded={ariaState(ui().openMenu === "create")}
             aria-controls="console-create-menu"
             onclick={() => {
               closeDetailsPopovers();
@@ -1313,7 +1314,7 @@ export function Console() {
               class="tooltip tooltip-right rounded-[14px]"
               data-tip={email() ? `Account: ${email()}` : "Account"}
               aria-label={email() ? `Account: ${email()}` : "Account"}
-              aria-expanded={ui().openMenu === "account"}
+              aria-expanded={ariaState(ui().openMenu === "account")}
               aria-controls="console-account-menu"
               onclick={() => {
                 closeDetailsPopovers();
@@ -1436,7 +1437,7 @@ export function Console() {
                         href={hrefFor(r, { range: opt.hours })}
                         class={`btn btn-sm join-item border-0 rounded-full${r.range === opt.hours ? " bg-base-200" : " btn-ghost"}`}
                         title={opt.title}
-                        aria-pressed={r.range === opt.hours}
+                        aria-pressed={ariaState(r.range === opt.hours)}
                         onclick={(e: Event) => linkTo(e, () => navigate({ range: opt.hours }))}
                       >
                         {opt.label}

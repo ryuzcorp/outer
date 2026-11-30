@@ -1,9 +1,9 @@
 // Shared popover behaviour: single-open toggling, viewport-safe
-// placement math, and outside detection. DOM-touching installers stay
-// out: they need a document, these tests run in plain bun.
+// placement math, outside detection, and ARIA state strings.
 import { describe, expect, test } from "bun:test";
 
 import {
+  ariaState,
   closeDetailsPopovers,
   isOutside,
   onPopoverToggle,
@@ -12,6 +12,13 @@ import {
   syncPopoverSummary,
   togglePopover,
 } from "./popover.ts";
+
+describe("ariaState", () => {
+  test("renders literal true/false strings (Ilha blanks booleans)", () => {
+    expect(ariaState(true)).toBe("true");
+    expect(ariaState(false)).toBe("false");
+  });
+});
 
 describe("togglePopover", () => {
   test("opening from closed returns the name", () => {

@@ -3,6 +3,7 @@
 // (message, top frame, first/last seen, count, an hourly sparkline, and
 // the most recent matching log lines).
 import { atom } from "ilha";
+import { ariaState } from "../popover.ts";
 
 import {
   action,
@@ -225,7 +226,7 @@ export function ErrorsView({
                 <button
                   key={t}
                   type="button"
-                  aria-pressed={tab() === t}
+                  aria-pressed={ariaState(tab() === t)}
                   class={`btn btn-sm join-item ${tab() === t ? "btn-neutral" : "btn-ghost"}`}
                   disabled={busy()}
                   onclick={() => void loadTab(t)}
@@ -239,7 +240,7 @@ export function ErrorsView({
                 <button
                   key={s}
                   type="button"
-                  aria-pressed={source() === s}
+                  aria-pressed={ariaState(source() === s)}
                   title={s === "all" ? "Every capture source" : s === "server" ? "Fleet log stream" : "Page beacon"}
                   class={`btn btn-sm join-item ${source() === s ? "btn-neutral" : "btn-ghost"}`}
                   disabled={busy()}
@@ -345,7 +346,7 @@ export function ErrorsView({
                               class="block w-full min-w-0 text-left font-mono"
                               title={issue.frame ? `${issue.message}\n${issue.frame}` : issue.message}
                               onclick={() => void toggleExpand(issue)}
-                              aria-expanded={isOpen}
+                              aria-expanded={ariaState(isOpen)}
                             >
                               <span class="block truncate">{issue.message}</span>
                               {(issue.mapped_frame ?? issue.frame) && (

@@ -10,6 +10,8 @@
 // cosmetic value. Plain monospace with line numbers keeps every byte
 // server-rendered and the CSP intact.
 import { atom, watch } from "ilha";
+import { ariaState } from "../popover.ts";
+
 import {
   shortSha,
   when,
@@ -485,7 +487,7 @@ export function CodeView({
               key={id}
               type="button"
               role="tab"
-              aria-selected={initialTab === id}
+              aria-selected={ariaState(initialTab === id)}
               class={`tab shrink-0 capitalize${initialTab === id ? " tab-active" : ""}`}
               onclick={() => switchTab(id)}
             >

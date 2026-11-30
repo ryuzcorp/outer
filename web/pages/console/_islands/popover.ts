@@ -25,6 +25,16 @@ export function togglePopover<Name extends string>(
 ): Name | null {
   return current === name ? null : name;
 }
+/**
+ * ARIA state attribute value. Ilha's attribute writer renders boolean
+ * props as empty-string attributes (`true` → `""`) and removes them for
+ * `false` — wrong for `aria-expanded`/`aria-pressed`/`aria-selected`,
+ * which need literal `"true"`/`"false"`. Every boolean ARIA state in the
+ * console goes through here (covered in `popover.test.ts`).
+ */
+export function ariaState(on: boolean): "true" | "false" {
+  return on ? "true" : "false";
+}
 
 interface Box {
   top: number;
