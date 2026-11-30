@@ -542,9 +542,10 @@ input:focus-visible {
   color: #f4f1ea;
 }
 
+/* The sample app stays monochrome: the hero's only hue is the indigo. */
 .panel-app {
   height: 100%;
-  background: #fbf6ee;
+  background: #fbfaf7;
   color: var(--ink);
   animation: rise 260ms var(--ease-out);
 }
@@ -555,11 +556,11 @@ input:focus-visible {
   gap: 7px;
   margin: 0;
   padding: 8px 12px;
-  background: #efe7da;
-  border-bottom: 1px solid #e3d8c6;
+  background: #eeece7;
+  border-bottom: 1px solid #e0ddd6;
   font-family: var(--font-mono);
   font-size: var(--t-micro);
-  color: #6b5f4f;
+  color: #66625b;
 }
 
 .bakery {
@@ -571,12 +572,12 @@ input:focus-visible {
   font-size: var(--t-body);
   font-weight: var(--w-strong);
   letter-spacing: var(--track-h3);
-  color: #7a3418;
+  color: var(--ink);
 }
 
 .bakery-sub {
   margin: 0 0 6px;
-  color: #8a7b68;
+  color: #77736b;
 }
 
 .bakery-list {
@@ -591,11 +592,11 @@ input:focus-visible {
   align-items: center;
   gap: 12px;
   padding: 4px 0;
-  border-top: 1px solid #ebe0cf;
+  border-top: 1px solid #e7e4de;
 }
 
 .bakery-price {
-  color: #8a7b68;
+  color: #77736b;
   font-variant-numeric: tabular-nums;
 }
 
@@ -607,13 +608,13 @@ input:focus-visible {
 .bakery-order {
   padding: 1px 12px;
   border-radius: 999px;
-  background: #b8552f;
-  color: #fff;
+  background: var(--ink);
+  color: var(--paper);
   font-weight: var(--w-strong);
 }
 
 .bakery-sold {
-  color: #a3967f;
+  color: #a29e96;
 }
 
 .panel-foot {
