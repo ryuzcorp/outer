@@ -6,7 +6,7 @@
   "description": "Outer's web surface: docs and console (Blume on Astro).",
   "scripts": {
     "dev": "bun ./node_modules/blume/bin/blume.mjs dev",
-    "build": "bun ./node_modules/blume/bin/blume.mjs build",
+    "build": "bun ./node_modules/blume/bin/blume.mjs build && bun ./scripts/strip-private-sitemap.mjs",
     "preview": "bun ./node_modules/blume/bin/blume.mjs preview",
     "doctor": "bun ./node_modules/blume/bin/blume.mjs doctor",
     "validate": "bun ./node_modules/blume/bin/blume.mjs validate"

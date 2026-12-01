@@ -35,6 +35,7 @@ fn layout(title: &str, body: Markup) -> Markup {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="robots" content="noindex, nofollow";
                 title { (title) " · Outer" }
             }
             body style="font-family:system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;line-height:1.5;" {
@@ -199,8 +200,8 @@ pub fn return_page(url: &str, host: &str) -> Markup {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="robots" content="noindex, nofollow";
                 meta http-equiv="refresh" content=(format!("0;url={url}"));
-                title { "Returning · Outer" }
             }
             body style="font-family:system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;line-height:1.5;" {
                 h1 style="font-size:1.25rem;" { "Outer" }
@@ -246,7 +247,11 @@ pub fn render(page: Markup) -> String {
 
 #[cfg(test)]
 mod csp_tests {
-    use super::consent_csp;
+    use super::super::cimd::ClientDoc;
+    use super::{
+        code_page, consent_csp, consent_page, email_page, error_page, render, return_page,
+        terms_page,
+    };
 
     #[test]
     fn consent_form_may_redirect_to_the_client_only() {
@@ -265,5 +270,35 @@ mod csp_tests {
         let csp = consent_csp("not a url");
         assert!(csp.contains("form-action 'self';"), "{csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+    }
+
+    #[test]
+    fn every_oauth_page_carries_noindex() {
+        let client = ClientDoc {
+            client_id: "https://client.example".to_string(),
+            name: "Example".to_string(),
+            host: "client.example".to_string(),
+            redirect_uris: vec!["https://client.example/callback".to_string()],
+            verified: true,
+            loopback_only: false,
+        };
+        let pages = [
+            render(email_page(&client, "req", "csrf", None, None)),
+            render(code_page("user@example.com", "req", "csrf", None)),
+            render(terms_page("3", "req", "csrf", None)),
+            render(consent_page(&client, "read", "req", "csrf")),
+            render(return_page(
+                "https://client.example/callback?code=x",
+                "client.example",
+            )),
+            render(error_page("Gone", "nope")),
+        ];
+        assert_eq!(pages.len(), 6);
+        for html in pages {
+            assert!(
+                html.contains(r#"name="robots" content="noindex, nofollow""#),
+                "oauth page lacks robots noindex: {html}"
+            );
+        }
     }
 }
