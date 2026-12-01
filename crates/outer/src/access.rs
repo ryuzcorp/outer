@@ -406,8 +406,14 @@ pub fn sanitize_next(raw: &str) -> &str {
 ///
 /// - Only paths under [`WEBHOOK_PREFIX`] (plus the bare `/webhooks`
 ///   itself). Every other path stays gated.
-/// - Only non-GET/HEAD methods. A browser navigation or a crawler GET to a
-///   webhook path still gets the lock page, never app content.
+/// - Only POST, PUT, PATCH and DELETE. A browser navigation or a crawler
+///   GET to a webhook path still gets the lock page, never app content;
+///   webhooks are server to server, so there is no preflight to allow.
+/// - Only canonical paths: no `.`/`..` segments, no `//`, no backslashes,
+///   and no percent-encoded dot, slash or backslash. The proxy forwards
+///   the raw path, so a non-canonical path that passed here could reach
+///   the app as a different route after a downstream router normalizes
+///   it — such requests simply stay gated, nothing is rewritten.
 /// - No cookie is granted or minted: the request only forwards. The app
 ///   must verify the provider's signature itself (a forged POST reaches
 ///   the app exactly like any other forwarded request).
@@ -419,16 +425,60 @@ pub const WEBHOOK_PREFIX: &str = "/webhooks/";
 /// exactly at `/webhooks` bypasses too.
 pub const WEBHOOK_ROOT: &str = "/webhooks";
 
-/// Whether a request skips the visitor gate as a machine webhook call:
-/// a non-GET/HEAD method on a [`WEBHOOK_PREFIX`] path. Takes the raw
-/// request path (no query): callers pass `req.uri().path()`.
-pub fn is_webhook_bypass(method: &axum::http::Method, path: &str) -> bool {
-    // GET/HEAD stay gated: navigations, assets and crawlers must see the
-    // lock, never app content.
-    if method.as_str() == "GET" || method.as_str() == "HEAD" {
+/// The value of one ASCII hex digit. Callers check [`u8::is_ascii_hexdigit`]
+/// first, so the fallback arm is unreachable.
+fn hex_val(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
+/// Whether `path` is canonical webhook form: no `.`/`..` segments, no empty
+/// segments (`//`), no backslashes, and no percent-encoded dot, slash or
+/// backslash (`%2e`, `%2f`, `%5c`, any case). Anything else stays gated.
+fn is_canonical_webhook_path(path: &str) -> bool {
+    if path.contains("//") || path.contains('\\') {
         return false;
     }
-    path == WEBHOOK_ROOT || path.starts_with(WEBHOOK_PREFIX)
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let decoded = hex_val(bytes[i + 1]) * 16 + hex_val(bytes[i + 2]);
+            if decoded == 0x2e || decoded == 0x2f || decoded == 0x5c {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Whether a request skips the visitor gate as a machine webhook call: a
+/// POST, PUT, PATCH or DELETE to a canonical [`WEBHOOK_PREFIX`] path.
+/// Takes the raw request path (no query): callers pass `req.uri().path()`.
+pub fn is_webhook_bypass(method: &axum::http::Method, path: &str) -> bool {
+    // The allowlist is the whole rule: navigations, crawlers, preflights
+    // and anything else must see the lock, never app content.
+    if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        return false;
+    }
+    if path != WEBHOOK_ROOT && !path.starts_with(WEBHOOK_PREFIX) {
+        return false;
+    }
+    is_canonical_webhook_path(path)
 }
 
 /// Whether one `Cookie` pair IS the gate cookie: the name matches ignoring
@@ -734,22 +784,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webhook_bypass_needs_a_machine_method_on_a_webhook_path() {
+    fn webhook_bypass_needs_an_allowlisted_method_on_a_canonical_path() {
         use axum::http::Method;
-        // Every machine method on the prefix (and the bare root) bypasses.
-        for method in [
-            &Method::POST,
-            &Method::PUT,
-            &Method::PATCH,
-            &Method::DELETE,
-            &Method::OPTIONS,
-        ] {
+        // The allowlist on the prefix (and the bare root) bypasses.
+        for method in [&Method::POST, &Method::PUT, &Method::PATCH, &Method::DELETE] {
             assert!(is_webhook_bypass(method, "/webhooks/stripe"), "{method}");
             assert!(is_webhook_bypass(method, "/webhooks"), "{method}");
         }
-        // GET/HEAD stay gated even on webhook paths: navigations and
-        // crawlers must see the lock, never app content.
-        for method in [&Method::GET, &Method::HEAD] {
+        // Everything else stays gated even on webhook paths: navigations
+        // and crawlers (GET/HEAD), preflights (OPTIONS), and anything the
+        // server-to-server providers never send.
+        for method in [
+            &Method::GET,
+            &Method::HEAD,
+            &Method::OPTIONS,
+            &Method::TRACE,
+        ] {
             assert!(!is_webhook_bypass(method, "/webhooks/stripe"), "{method}");
             assert!(!is_webhook_bypass(method, "/webhooks"), "{method}");
         }
@@ -763,6 +813,26 @@ mod tests {
         ] {
             assert!(!is_webhook_bypass(&Method::POST, path), "{path}");
         }
+        // Non-canonical paths stay gated: the proxy forwards the raw path,
+        // so a downstream router that normalizes could otherwise serve a
+        // gated non-webhook route through the bypass.
+        for path in [
+            "/webhooks/../admin",
+            "/webhooks/./stripe",
+            "/webhooks//stripe",
+            "/webhooks/%2e%2e/admin",
+            "/webhooks/%2E%2E/admin",
+            "/webhooks/..%2fadmin",
+            "/webhooks/..%2Fadmin",
+            "/webhooks/%2fadmin",
+            "/webhooks/%5cadmin",
+            "/webhooks/%5Cadmin",
+            "/webhooks\\/stripe",
+        ] {
+            assert!(!is_webhook_bypass(&Method::POST, path), "{path}");
+        }
+        // Other percent-encodings are harmless and still bypass.
+        assert!(is_webhook_bypass(&Method::POST, "/webhooks/stripe%20x"));
     }
 
     #[test]

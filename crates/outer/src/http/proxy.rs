@@ -3745,6 +3745,57 @@ mod tests {
         );
     }
 
+    /// Evasion attempts through the webhook bypass stay locked and never
+    /// reach the fleet: dot segments, encoded dots/slashes/backslashes,
+    /// doubled slashes and backslashes are not canonical webhook paths, so
+    /// the gate answers before any wake or forward. So do non-allowlisted
+    /// methods (OPTIONS preflights, TRACE) on the real webhook path.
+    #[tokio::test]
+    async fn webhook_evasions_stay_gated() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        lock_app(&fix.pool, "app-shop", "pin", "1234").await;
+        let state = gate_state(fix.pool.clone(), fix._dir.path());
+        let before = fleet.hits.load(Ordering::SeqCst);
+        for path in [
+            "/webhooks/../admin",
+            "/webhooks/%2e%2e/admin",
+            "/webhooks/..%2fadmin",
+        ] {
+            let req = visitor(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("host", "shop.outer.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            );
+            let (status, _, body) =
+                body_text(router(state.clone()).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(body, "This app is private.", "{path}");
+        }
+        for method in ["OPTIONS", "TRACE"] {
+            let req = visitor(
+                Request::builder()
+                    .method(method)
+                    .uri("/webhooks/stripe")
+                    .header("host", "shop.outer.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+            let (status, _, _) = body_text(router(state.clone()).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
+        }
+        assert_eq!(
+            fleet.hits.load(Ordering::SeqCst),
+            before,
+            "locked requests never forward"
+        );
+    }
+
     /// Outer's own pages stay reachable on a locked app: the report form
     /// and the disallowing robots answer (even for a public app), both
     /// `no-store` and never forwarded.

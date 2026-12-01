@@ -74,69 +74,16 @@ Amounts are integer cents (`2500` is $25.00). The success page state (`?paid=1`)
 
 ## Verify every webhook
 
-Register the endpoint in the Stripe Dashboard as `https://<slug>.outer.now/webhooks/stripe`, listening to `checkout.session.completed`. Every POST carries a `Stripe-Signature` header: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "t.payload" keyed by the webhook secret>`, possibly with several `v1` values during a rotation. Verification is mandatory — an unverified endpoint lets anyone forge a paid order:
+Register the endpoint in the Stripe Dashboard as `https://<slug>.outer.now/webhooks/stripe`, listening to `checkout.session.completed`. Every POST carries a `Stripe-Signature` header: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "t.payload" keyed by the webhook secret>`, possibly with several `v1` values during a rotation. Verification is mandatory — an unverified endpoint lets anyone forge a paid order. Copy the shape from the example (`pages/_stripe.ts` plus `routes/webhooks/stripe.ts` in `add_example stripe-checkout`): the HMAC runs on the raw body with WebCrypto, no SDK.
 
-```ts
-// routes/webhooks/stripe.ts
-import { env } from "cloudflare:workers";
-import { defineHandler } from "void";
-
-const TOLERANCE_S = 300;
-
-async function hmacHex(secret: string, data: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function timingSafe(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-async function verifies(payload: string, header: string | null, secret: string): Promise<boolean> {
-  if (!header) return false;
-  const parts = Object.fromEntries(header.split(",").map((p) => p.split("=", 2) as [string, string]));
-  const t = Number(parts["t"]);
-  if (!Number.isFinite(t) || Math.abs(Date.now() / 1000 - t) > TOLERANCE_S) return false;
-  const candidates = header.split(",").filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
-  for (const v1 of candidates) {
-    if (timingSafe(await hmacHex(secret, `${t}.${payload}`), v1)) return true;
-  }
-  return false;
-}
-
-export const POST = defineHandler(async (c) => {
-  const secret = env.STRIPE_WEBHOOK_SECRET;
-  const payload = await c.req.text(); // the raw body: Stripe signs these exact bytes
-  if (!secret || !(await verifies(payload, c.req.header("stripe-signature"), secret))) {
-    return c.json({ error: "bad signature" }, 400);
-  }
-  const event = JSON.parse(payload) as { type?: string; data?: { object?: Record<string, unknown> } };
-  if (event.type === "checkout.session.completed") {
-    const session = event.data?.object ?? {};
-    // ... insert into D1 (session id UNIQUE, INSERT OR IGNORE: Stripe retries)
-  }
-  return c.json({ received: true });
-});
-```
-
-Rules: read the raw body with `c.req.text()` (parsed JSON re-serialises differently and breaks the HMAC); reject stale timestamps past 5 minutes; compare in constant time; answer 400 on a bad signature so Stripe shows the failure; make the insert idempotent because Stripe retries unanswered events.
+Rules: read the raw body with `c.req.text()` (parsed JSON re-serialises differently and breaks the HMAC); reject stale timestamps past 5 minutes; accept any live `v1` during a rotation; compare in constant time; answer 400 on a bad signature or malformed JSON so Stripe shows the failure instead of a dropped event; make the insert idempotent (session id UNIQUE, `INSERT OR IGNORE`) because Stripe retries unanswered events.
 
 ## The webhook path rule
 
 A PIN/password gate (the visitor gate) would otherwise answer Stripe's POST with the unlock page, so payments could never be confirmed. Machine requests to webhook paths bypass the visitor gate — and nothing else:
 
-- Only paths under `/webhooks/` (plus the bare `/webhooks`), on every host that serves the app.
-- Only non-GET/HEAD methods. A GET on a webhook path still gets the lock page, so browsers and crawlers never see app content there.
+- Only paths under `/webhooks/` (plus the bare `/webhooks`), on every host that serves the app. The path must be canonical — no `.`/`..` segments, no `//`, no backslashes, no percent-encoded dots, slashes or backslashes — or the request stays gated.
+- Only POST, PUT, PATCH and DELETE. A GET on a webhook path still gets the lock page, so browsers and crawlers never see app content there; webhooks are server to server, so there is no preflight to allow.
 - The bypass only forwards: no unlock cookie is granted or minted. A forged POST reaches the app exactly like any other forwarded request, which is why signature verification is mandatory.
 
-The adults-only gate has no bypass: an 18+ app still asks Stripe's POST for age confirmation, so webhooks only work on apps without it. The D1 insert is the record, and the bypass wakes a sleeping fleet first: Free apps wake inside Stripe's delivery timeout, but keep the checkout page light so the wake starts from the buyer's visit, not the webhook.
+The adults-only gate has no bypass: an 18+ app still asks Stripe's POST for age confirmation, so webhooks only work on apps without it. The D1 insert is the record, and the bypass wakes a sleeping fleet first: the first delivery pays that wake cost, and Stripe retries a failed delivery — but keep the checkout page light so the wake usually starts from the buyer's visit, not the webhook.

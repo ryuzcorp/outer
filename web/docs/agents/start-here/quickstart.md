@@ -39,8 +39,9 @@ If the user wants the app private, call `configure_app {app, access: {mode}}`: `
 behind an unlock form; `open` removes the gate. Pro only — opening is always
 allowed. Passkeys (`add_example passkeys`) are for per-person accounts;
 the gate is one shared secret for all visitors. Machine webhook calls to
-`/webhooks/` paths still reach the app (non-GET only; the app must verify
-the provider's signature) — see [Payments](/agents/backend/payments).
+`/webhooks/` paths still reach the app (POST, PUT, PATCH and DELETE only,
+canonical paths only; the app must verify the provider's signature) — see
+[Payments](/agents/backend/payments).
 
 ## Rules that bite newcomers
 
