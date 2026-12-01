@@ -177,6 +177,22 @@ pub fn fleet_command(
         // for, and cello's default first-readiness gate (120 s cap) holds a
         // cold wake for about a second locally and ~3 s on the VPS.
         ("CELLO_READY_FLEET_GATE_MS".to_string(), "0".to_string()),
+        // Idle-cost tuning: cello renews its node lease every TTL/3 and
+        // refreshes the shared capacity sample every rebalance interval, so
+        // the 10 s / 5 s defaults cost an awake-but-idle fleet ~1.81M R2
+        // Class A ops/month (~$8 doing nothing: lease PUT ~every 3.3 s,
+        // capacity GET+PUT every 5 s, LIST nodes/ every ~7.5 s). 60 s / 60 s
+        // (what Noite runs) cuts that to ~0.3-0.45M. Crash-recovery tradeoff:
+        // a successor takes over unreleased cells only once the dead lease
+        // expires, so worst case grows 10 s -> ~60 s; graceful stops
+        // (SIGTERM handoff releases every ownership record at once) and
+        // same-node restarts (singleton key replaces its own lease) wait
+        // nothing.
+        ("CELLO_TTL_MS".to_string(), "60000".to_string()),
+        (
+            "CELLO_REBALANCE_INTERVAL_MS".to_string(),
+            "60000".to_string(),
+        ),
     ];
     if let Some(token) = &spec.session_token {
         env.push(("AWS_SESSION_TOKEN".to_string(), token.clone()));
@@ -679,6 +695,10 @@ mod tests {
             env["CELLO_READY_FLEET_GATE_MS"], "0",
             "single-node fleets skip the fleet gate"
         );
+        // Idle cost: 60 s lease/rebalance (renew every 20 s, sample every
+        // 60 s) instead of the 10 s / 5 s cello defaults.
+        assert_eq!(env["CELLO_TTL_MS"], "60000");
+        assert_eq!(env["CELLO_REBALANCE_INTERVAL_MS"], "60000");
         assert_eq!(env["AWS_ACCESS_KEY_ID"], "key");
         assert_eq!(env["AWS_SECRET_ACCESS_KEY"], "secret");
         assert_eq!(env["AWS_SESSION_TOKEN"], "token");
