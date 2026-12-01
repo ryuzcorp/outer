@@ -88,6 +88,7 @@ export interface BanOutput {
   banned: boolean;
   email: string;
   apps_stopped: number;
+  billing_warning?: string | null;
 }
 
 const moderationQueue: ConsoleAction<Record<string, never>, ModerationQueue> = {
@@ -195,7 +196,7 @@ const adminBanAccount: ConsoleAction<BanInput, BanOutput> = {
   name: "admin_ban_account",
   title: "Ban an account",
   description:
-    "Ban an account {email, reason}: sign-in is refused from then on and every owned app is parked as stopped. A reason is required. Returns {banned, email, apps_stopped}. Admins only.",
+    "Ban an account {email, reason}: sign-in is refused from then on, every owned app is parked as stopped, and a live Stripe subscription is canceled immediately (no refund). A reason is required. Returns {banned, email, apps_stopped, billing_warning}. Admins only.",
   inputSchema: {
     type: "object",
     properties: {

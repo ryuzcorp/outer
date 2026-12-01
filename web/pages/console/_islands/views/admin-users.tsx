@@ -142,11 +142,14 @@ export function AdminUsersCard() {
     modalError.set(null);
     try {
       if (action.kind === "ban") {
-        await apiPost<{ banned: boolean }>("/api/console/admin/accounts/ban", {
-          email: action.email,
-          reason: text,
-        });
-        notice.set(`Banned ${action.email}: sign-in refused, apps parked as stopped.`);
+        const banned = await apiPost<{ banned: boolean; billing_warning?: string | null }>(
+          "/api/console/admin/accounts/ban",
+          { email: action.email, reason: text },
+        );
+        notice.set(
+          `Banned ${action.email}: sign-in refused, apps parked as stopped.` +
+            (banned.billing_warning ? ` Warning: ${banned.billing_warning}` : ""),
+        );
       } else if (action.kind === "unban") {
         await apiPost<{ unbanned: boolean }>("/api/console/admin/users/unban", {
           email: action.email,
@@ -190,8 +193,9 @@ export function AdminUsersCard() {
         <h2 class="card-title m-0 min-w-0 text-base">Users</h2>
         <p class="text-sm opacity-70 min-w-0">
           Every account on Outer. Bans refuse sign-in and park the owner's
-          apps as stopped; unbans restore sign-in only (apps stay stopped
-          until restored); deletes remove the account and its apps. Every
+          apps as stopped, canceling a live subscription without refund;
+          unbans restore sign-in only (apps stay stopped until restored);
+          deletes remove the account and its apps. Every
           write is audited, and acting needs a fresh sign-in (15&nbsp;min) —
           if the Console sends you through sign-in, come back and retry.
         </p>
@@ -431,7 +435,7 @@ export function AdminUsersCard() {
             </h3>
             <p class="m-0 min-w-0 break-words text-sm opacity-70">
               {action.kind === "ban"
-                ? "Refuses sign-in and parks every owned app as stopped. Audited with your reason."
+              ? "Refuses sign-in and parks every owned app as stopped. Cancels a live Stripe subscription immediately (no refund). Audited with your reason."
                 : action.kind === "unban"
                   ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
                   : "Removes the account, its apps, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). This cannot be undone. Audited with your reason."}

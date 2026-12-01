@@ -20,7 +20,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{admin_guard, admin_guard_fresh, audit_mutation, nostore_json, ok_json};
+use super::console::{
+    admin_guard, admin_guard_fresh, audit_mutation, check_write_rate_limit, nostore_json, ok_json,
+};
 use super::console_actions::tool_response;
 use super::AppState;
 use crate::auth::AccountRow;
@@ -324,6 +326,12 @@ async fn api_ban(
         Err(res) => return *res,
     };
     let started = crate::auth::now_ms();
+    // Bans share the account-write ledger with unbans and deletes: a stolen
+    // session cannot spray them. Unknown targets consume the ledger — the
+    // limit answers before any lookup, like the unban/delete paths.
+    if let Err(res) = check_write_rate_limit(&mcp.pool, &account.email).await {
+        return *res;
+    }
     let target = crate::auth::normalize_email(&body.email);
     let reason = super::console::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
@@ -331,7 +339,7 @@ async fn api_ban(
             "administrator accounts cannot be banned".to_string(),
         ));
     }
-    let outcome = admin::ban_account(&mcp.pool, &target, &reason).await;
+    let outcome = admin::ban_account(&mcp.pool, &mcp.billing, &target, &reason).await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -354,16 +362,25 @@ async fn api_ban(
         }
     };
     // The audit row lands before any purge or fleet work can delay the
-    // response; a lost row still answers 500.
-    if let Err(err) = crate::accounts::try_record_account_action(
-        &mcp.pool,
-        &account.id,
-        "admin_ban_account",
-        &format!(
+    // response; a lost row still answers 500. A billing warning rides in
+    // the summary so the retry is auditable.
+    let summary = match &outcome.billing_warning {
+        Some(warning) => format!(
+            "admin_ban_account {} ({}): {reason} [billing: {warning}]",
+            outcome.email,
+            outcome.app_slugs.len(),
+        ),
+        None => format!(
             "admin_ban_account {} ({}): {reason}",
             outcome.email,
             outcome.app_slugs.len(),
         ),
+    };
+    if let Err(err) = crate::accounts::try_record_account_action(
+        &mcp.pool,
+        &account.id,
+        "admin_ban_account",
+        &summary,
         "ok",
         None,
         started,
@@ -418,13 +435,9 @@ async fn api_ban(
         "banned": true,
         "email": outcome.email,
         "apps_stopped": outcome.app_slugs.len(),
+        "billing_warning": outcome.billing_warning,
     }))
 }
-
-/// `GET /api/console/admin/audit?limit=`: the admin audit view — recent
-/// admin-tool `account_action` rows across accounts, newest first. This is
-/// where durable admin acts surface: directory reads (`admin_list_apps`,
-/// one throttled row per admin per minute), bans (`admin_ban_account`),
 /// and app deletes (`admin_delete_app`, keyed to the deleted app's owner
 /// because the app row — and any `agent_action` row — is gone). Per-app
 /// admin reads and mutations stay in that app's `agent_action` log with
@@ -966,6 +979,8 @@ mod tests {
         let body: serde_json::Value = body.parse().unwrap();
         assert_eq!(body["banned"], true);
         assert_eq!(body["apps_stopped"], 1);
+        // Disabled billing in this harness: nothing to cancel, no warning.
+        assert_eq!(body["billing_warning"], serde_json::Value::Null);
         let (banned, desired): (i64, String) = sqlx::query_as(
             "SELECT banned, desired_state FROM user JOIN app ON app.owner_id = user.id \
              WHERE user.email = 'ana@example.com'",
@@ -1052,6 +1067,61 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+    /// Bans share the account-write ledger with unbans and deletes: ghost
+    /// targets consume it, and the 31st write — on any of the three
+    /// endpoints — answers 429.
+    #[tokio::test]
+    async fn ban_is_rate_limited_with_unban_and_delete() {
+        let (app, pool) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_user(&pool, "ana@example.com", now).await;
+        seed_user(&pool, "owner@example.com", now).await;
+        let admin = login(&pool, "owner@example.com").await;
+        let limit = super::super::console::WRITE_LIMIT as usize;
+        // Unknown targets consume the ledger: the limit answers before any
+        // lookup, like the unban/delete paths.
+        for i in 0..limit {
+            let (status, _) = send(
+                &app,
+                post_json(
+                    "/api/console/admin/accounts/ban",
+                    &admin,
+                    serde_json::json!({"email": format!("ghost{i}@example.com"), "reason": "spam"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/accounts/ban",
+                &admin,
+                serde_json::json!({"email": "ghost31@example.com", "reason": "spam"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "rate_limited"
+        );
+        // Same ledger, same admin: unban is limited too.
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/users/unban",
+                &admin,
+                serde_json::json!({"email": "ghost@example.com", "reason": "appeal"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "rate_limited"
+        );
     }
     #[tokio::test]
     async fn stats_match_queue_after_review() {

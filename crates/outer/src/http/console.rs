@@ -406,6 +406,43 @@ async fn admin_rate_limit(pool: &sqlx::SqlitePool, admin_email: &str) -> Result<
     }
 }
 
+/// Cap on account writes per admin per minute: bans, unbans and deletes
+/// share one ledger. Destructive calls stay cheap for the operator but
+/// expensive to abuse with a stolen session.
+pub(super) const WRITE_LIMIT: u32 = 30;
+pub(super) const WRITE_WINDOW_MS: i64 = 60_000;
+
+pub(super) async fn check_write_rate_limit(
+    pool: &sqlx::SqlitePool,
+    admin_email: &str,
+) -> Result<(), Box<Response>> {
+    let now = crate::auth::now_ms();
+    match crate::auth::limits::check_and_record(
+        pool,
+        &format!("admin-users-write:{admin_email}"),
+        "console_admin_users_write",
+        WRITE_LIMIT,
+        WRITE_WINDOW_MS,
+        now,
+    )
+    .await
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(retry_after_s)) => Err(nostore_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            &format!("slow down and try again in {retry_after_s}s"),
+        )
+        .into()),
+        Err(_) => Err(nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not check the rate limit right now",
+        )
+        .into()),
+    }
+}
+
 async fn api_me(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {

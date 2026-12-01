@@ -142,6 +142,17 @@ async fn api_webhook(
         .and_then(|data| data.get("object"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    // A redelivery of an already-recorded event answers as a duplicate
+    // before any Stripe call: no refetch, no duplicate cleanup, nothing
+    // recorded twice.
+    let seen: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM stripe_event WHERE id = ?1)")
+        .bind(id)
+        .fetch_one(&mcp.pool)
+        .await
+        .unwrap_or(false);
+    if seen {
+        return ok_json(json!({"received": true, "duplicate": true}));
+    }
     // Stripe does not guarantee webhook order, so refetch the live object
     // (docs: https://docs.stripe.com/api/subscriptions/retrieve) before
     // `apply_event` opens its transaction (no network inside the DB lock).
@@ -192,6 +203,32 @@ async fn api_webhook(
             }
         }
     }
+    // Two concurrent Checkouts while Free can both be paid, and pre-guard
+    // duplicates exist: when this upgrade-shaped event names a different
+    // subscription than the account's stored live one, the older is kept
+    // and the newer is canceled and refunded now, before `apply_event`
+    // opens its transaction (no network inside the DB lock). Any failure
+    // 500s with nothing recorded, so Stripe retries.
+    let cleanup = match crate::billing::resolve_duplicate_subscription(
+        &mcp.billing,
+        &mcp.pool,
+        kind,
+        &object,
+        checkout_subscription.as_ref(),
+        now_secs,
+    )
+    .await
+    {
+        Ok(cleanup) => cleanup,
+        Err(err) => {
+            tracing::warn!(event = %id, kind = %kind, "stripe webhook: duplicate cleanup failed: {err:#}");
+            return nostore_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                "could not apply the event right now",
+            );
+        }
+    };
     let ctx = WebhookCtx {
         pool: &mcp.pool,
         sender: &mcp.auth.config.email,
@@ -207,6 +244,7 @@ async fn api_webhook(
         kind,
         &object,
         checkout_subscription.as_ref(),
+        cleanup.as_ref(),
         now_secs,
     )
     .await
@@ -415,13 +453,16 @@ async fn api_console_checkout(
         Err(res) => return *res,
     };
     let started = now_ms();
+    let now_secs = started / 1000;
     let stored = billing_account(&mcp.pool, &account.id).await;
     let live = stored.as_ref().is_some_and(|row| {
         crate::billing::has_live_subscription(&row.plan, row.subscription.as_deref())
     });
     // L-42: a banned account can never pay its way back — refused and
-    // audited before the live-subscription check or any Stripe call.
-    if stored.as_ref().is_some_and(|row| row.banned) {
+    // audited before the live-subscription check or any Stripe call. The
+    // rule is expiry-aware like every other ban check, so an expired ban
+    // stops blocking checkout and portal.
+    if stored.as_ref().is_some_and(|row| row.banned_now(now_secs)) {
         record_account_action(
             &mcp.pool,
             &account.id,
@@ -520,10 +561,12 @@ async fn api_console_portal(State(state): State<super::AppState>, headers: Heade
         Err(res) => return *res,
     };
     let started = now_ms();
-    // Decode the nullable column as `Option`: sqlx reads a NULL into a bare
-    // `String` as "", which would mint a portal session for no customer.
-    let row: Option<(Option<String>, i64)> =
-        sqlx::query_as("SELECT stripeCustomerId, banned FROM user WHERE id = ?1")
+    // Decode the nullable columns as `Option`: sqlx reads a NULL into a
+    // bare `String` as "", which would mint a portal session for no
+    // customer. The ban check is expiry-aware like every other ban check,
+    // so an expired ban stops blocking the portal.
+    let row: Option<(Option<String>, i64, Option<i64>)> =
+        sqlx::query_as("SELECT stripeCustomerId, banned, banExpires FROM user WHERE id = ?1")
             .bind(&account.id)
             .fetch_optional(&mcp.pool)
             .await
@@ -531,7 +574,9 @@ async fn api_console_portal(State(state): State<super::AppState>, headers: Heade
             .flatten();
     // L-42: a banned account gets no portal session — refused and audited
     // before any Stripe call.
-    if row.as_ref().is_some_and(|(_, banned)| *banned != 0) {
+    if row.as_ref().is_some_and(|(_, banned, ban_expires)| {
+        *banned != 0 && ban_expires.is_none_or(|until| started / 1000 < until)
+    }) {
         record_account_action(
             &mcp.pool,
             &account.id,
@@ -546,7 +591,7 @@ async fn api_console_portal(State(state): State<super::AppState>, headers: Heade
             "this account is banned and cannot manage billing; contact support if this is a mistake",
         ));
     }
-    let Some(customer) = row.and_then(|(customer, _)| customer) else {
+    let Some(customer) = row.and_then(|(customer, _, _)| customer) else {
         record_account_action(
             &mcp.pool,
             &account.id,
@@ -693,6 +738,9 @@ mod tests {
     /// One recorded `DELETE /v1/subscriptions/{id}`: the path plus the
     /// idempotency key the client sent.
     type RecordedDelete = (String, Option<String>);
+    /// One recorded `POST /v1/refunds`: the path, the idempotency key and
+    /// the raw form body.
+    type RecordedRefund = (String, Option<String>, String);
     struct FakeStripe {
         base: String,
         body: Arc<Mutex<Option<String>>>,
@@ -705,6 +753,10 @@ mod tests {
         fail_delete_for: Arc<Mutex<Vec<String>>>,
         list_pages: Arc<Mutex<Vec<serde_json::Value>>>,
         fail_list: Arc<Mutex<bool>>,
+        subs: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+        invoices: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+        refunds: Arc<Mutex<Vec<RecordedRefund>>>,
+        fail_refund: Arc<Mutex<bool>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -748,6 +800,16 @@ mod tests {
             let pages = list_pages.clone();
             let fail_list = Arc::new(Mutex::new(false));
             let failing_list = fail_list.clone();
+            let subs: Arc<Mutex<HashMap<String, serde_json::Value>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let per_sub = subs.clone();
+            let invoices: Arc<Mutex<HashMap<String, serde_json::Value>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let pages_by_sub = invoices.clone();
+            let refunds: Arc<Mutex<Vec<RecordedRefund>>> = Arc::new(Mutex::new(Vec::new()));
+            let refunded = refunds.clone();
+            let fail_refund = Arc::new(Mutex::new(false));
+            let failing_refund = fail_refund.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((conn, _)) = listener.accept().await else {
@@ -763,6 +825,10 @@ mod tests {
                     let failing_ids = failing_ids.clone();
                     let pages = pages.clone();
                     let failing_list = failing_list.clone();
+                    let per_sub = per_sub.clone();
+                    let pages_by_sub = pages_by_sub.clone();
+                    let refunded = refunded.clone();
+                    let failing_refund = failing_refund.clone();
                     tokio::spawn(async move {
                         let mut lines = tokio::io::BufReader::new(conn);
                         let mut request_line = String::new();
@@ -840,8 +906,52 @@ mod tests {
                                 let err = r#"{"error":{"message":"boom"}}"#;
                                 format!("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err}", err.len())
                             } else {
-                                let sub = current.lock().unwrap().to_string();
+                                let id = path.rsplit('/').next().unwrap_or_default();
+                                let sub = per_sub
+                                    .lock()
+                                    .unwrap()
+                                    .get(id)
+                                    .cloned()
+                                    .unwrap_or_else(|| current.lock().unwrap().clone())
+                                    .to_string();
                                 format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sub}", sub.len())
+                            }
+                        } else if method == "GET" && path.starts_with("/v1/invoices") {
+                            // The duplicate cleanup reads the newest paid
+                            // invoice per subscription id; unset ids get a
+                            // single paid invoice with a default intent.
+                            let query = path.split('?').nth(1).unwrap_or_default();
+                            let sub = query.split('&').find_map(|pair| {
+                                pair.strip_prefix("subscription=").map(str::to_string)
+                            });
+                            let page = sub
+                                .as_deref()
+                                .and_then(|id| pages_by_sub.lock().unwrap().get(id).cloned())
+                                .unwrap_or_else(|| {
+                                    serde_json::json!({
+                                        "object": "list",
+                                        "data": [{
+                                            "id": "in_default", "object": "invoice",
+                                            "customer": "cus_1", "status": "paid",
+                                            "payment_intent": "pi_default",
+                                        }],
+                                        "has_more": false,
+                                    })
+                                })
+                                .to_string();
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len())
+                        } else if method == "POST" && path == "/v1/refunds" {
+                            refunded.lock().unwrap().push((
+                                path.clone(),
+                                idempotency_key,
+                                String::from_utf8_lossy(&raw).into_owned(),
+                            ));
+                            if *failing_refund.lock().unwrap() {
+                                let err = r#"{"error":{"message":"boom"}}"#;
+                                format!("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err}", err.len())
+                            } else {
+                                let refund = "{\"id\":\"re_1\",\"object\":\"refund\",\"status\":\"succeeded\"}";
+                                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{refund}", refund.len())
                             }
                         } else if path.starts_with("/v1/billing_portal/sessions") {
                             posted.lock().unwrap().push(path);
@@ -873,6 +983,10 @@ mod tests {
                 fail_delete_for,
                 list_pages,
                 fail_list,
+                subs,
+                invoices,
+                refunds,
+                fail_refund,
                 task,
             }
         }
@@ -908,8 +1022,26 @@ mod tests {
         fn set_fail_list(&self, fail: bool) {
             *self.fail_list.lock().unwrap() = fail;
         }
-    }
 
+        fn set_subscription_for(&self, id: &str, sub: serde_json::Value) {
+            self.subs.lock().unwrap().insert(id.to_string(), sub);
+        }
+
+        fn set_invoice_page(&self, subscription_id: &str, page: serde_json::Value) {
+            self.invoices
+                .lock()
+                .unwrap()
+                .insert(subscription_id.to_string(), page);
+        }
+
+        fn refunds(&self) -> Vec<RecordedRefund> {
+            self.refunds.lock().unwrap().clone()
+        }
+
+        fn set_fail_refund(&self, fail: bool) {
+            *self.fail_refund.lock().unwrap() = fail;
+        }
+    }
     #[tokio::test]
     async fn webhook_applies_payment_failed_and_mails() {
         let fake = FakeStripe::start().await;
@@ -1151,6 +1283,473 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+    }
+    /// A live duplicate subscription object with a `created` stamp, for the
+    /// keep-the-older rule.
+    fn dup_subscription(id: &str, created: i64) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "customer": "cus_1", "status": "active",
+            "created": created, "cancel_at_period_end": false,
+            "items": {"data": [{"price": {"id": "price_pro"}}]},
+        })
+    }
+
+    /// A one-invoice paid page for a subscription, for the refund half of
+    /// the duplicate cleanup.
+    fn invoice_page(invoice_id: &str, payment_intent: &str) -> serde_json::Value {
+        serde_json::json!({
+            "object": "list",
+            "data": [{
+                "id": invoice_id, "object": "invoice", "customer": "cus_1",
+                "status": "paid", "payment_intent": payment_intent,
+            }],
+            "has_more": false,
+        })
+    }
+
+    fn subscription_updated_payload(event_id: &str, id: &str) -> String {
+        format!(
+            "{{\"id\":\"{event_id}\",\"type\":\"customer.subscription.updated\",\
+             \"data\":{{\"object\":{{\"id\":\"{id}\",\"customer\":\"cus_1\",\"status\":\"active\"}}}}}}",
+        )
+    }
+
+    async fn duplicate_audit(pool: &SqlitePool) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT tool, summary, outcome FROM account_action \
+             WHERE user_id = 'a1' AND tool = 'billing_duplicate_cleanup'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Two concurrent Checkouts while Free both get paid: the first adopts,
+    /// the second keeps the stored subscription, cancels the event's one
+    /// immediately and refunds its latest paid invoice. The kept side never
+    /// sees a Stripe call, the plan stays Pro, and the cleanup is audited.
+    /// Redelivering the duplicate event is a 200 duplicate with no new
+    /// Stripe calls and no second audit row.
+    #[tokio::test]
+    async fn webhook_double_checkout_keeps_stored_cancels_and_refunds_newer() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        fake.set_subscription_for("sub_old", dup_subscription("sub_old", 100));
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        fake.set_invoice_page("sub_new", invoice_page("in_new", "pi_new"));
+        let first = checkout_payload(
+            "evt_dup_1",
+            checkout_session(Some("sub_old"), "subscription", "paid"),
+        );
+        let res = post_signed_webhook(state.clone(), &first).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        let second = checkout_payload(
+            "evt_dup_2",
+            checkout_session(Some("sub_new"), "subscription", "paid"),
+        );
+        let res = post_signed_webhook(state.clone(), &second).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            stored_subscription(&pool).await.as_deref(),
+            Some("sub_old"),
+            "the kept subscription stays stored"
+        );
+        assert_eq!(
+            plan_status(&pool).await,
+            ("pro".to_string(), Some("active".to_string()))
+        );
+        assert_eq!(
+            fake.deletes(),
+            vec![(
+                "/v1/subscriptions/sub_new".to_string(),
+                Some("duplicate-subscription-a1-sub_new".to_string())
+            )],
+            "exactly one cancel, for the newer duplicate, never the kept one"
+        );
+        let refunds = fake.refunds();
+        assert_eq!(refunds.len(), 1);
+        assert_eq!(refunds[0].0, "/v1/refunds");
+        assert_eq!(
+            refunds[0].1.as_deref(),
+            Some("duplicate-subscription-refund-a1-in_new")
+        );
+        assert!(
+            refunds[0].2.contains("payment_intent=pi_new"),
+            "{}",
+            refunds[0].2
+        );
+        let audit = duplicate_audit(&pool).await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].2, "ok");
+        assert!(
+            audit[0].1.contains("sub_new") && audit[0].1.contains("sub_old"),
+            "{}",
+            audit[0].1
+        );
+        // A redelivery answers as a duplicate before any Stripe call.
+        let res = post_signed_webhook(state.clone(), &second).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(fake.deletes().len(), 1, "no new cancel on replay");
+        assert_eq!(fake.refunds().len(), 1, "no new refund on replay");
+        assert_eq!(duplicate_audit(&pool).await.len(), 1);
+    }
+
+    /// A true concurrent double checkout resolves `None` on both sides
+    /// (the store is empty for both): applied sequentially without
+    /// re-resolving, the first adopts and the second fails closed with
+    /// nothing recorded instead of overwriting. The retry re-resolves into
+    /// the dedup path and cancels+refunds the newer side.
+    #[tokio::test]
+    async fn webhook_concurrent_double_checkout_second_fails_closed() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        fake.set_subscription_for("sub_old", dup_subscription("sub_old", 100));
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        fake.set_invoice_page("sub_new", invoice_page("in_new", "pi_new"));
+        let now = chrono::Utc::now().timestamp();
+        let session_old = checkout_session(Some("sub_old"), "subscription", "paid");
+        let session_new = checkout_session(Some("sub_new"), "subscription", "paid");
+        let old_obj = state
+            .mcp
+            .billing
+            .retrieve_subscription("sub_old")
+            .await
+            .expect("billing enabled")
+            .expect("fake serves sub_old");
+        let new_obj = state
+            .mcp
+            .billing
+            .retrieve_subscription("sub_new")
+            .await
+            .expect("billing enabled")
+            .expect("fake serves sub_new");
+        let billing = &state.mcp.billing;
+        let c1 = crate::billing::resolve_duplicate_subscription(
+            billing,
+            &pool,
+            "checkout.session.completed",
+            &session_old,
+            Some(&old_obj),
+            now,
+        )
+        .await
+        .unwrap();
+        let c2 = crate::billing::resolve_duplicate_subscription(
+            billing,
+            &pool,
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(
+            c1.is_none() && c2.is_none(),
+            "both resolve against the empty store"
+        );
+        let sender = crate::auth::EmailSender::Capture {
+            codes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+        };
+        let ctx = crate::billing::WebhookCtx {
+            pool: &pool,
+            sender: &sender,
+            billing,
+            saas: None,
+            purge: None,
+            apps_domain: "outer.now".to_string(),
+            egress: crate::fleet::egress::EgressFirewall::disabled(),
+        };
+        let outcome = crate::billing::apply_event(
+            &ctx,
+            "evt_m1_1",
+            "checkout.session.completed",
+            &session_old,
+            Some(&old_obj),
+            c1.as_ref(),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied { .. }));
+        // The second event would overwrite the first: it fails instead,
+        // recording nothing, so Stripe retries it.
+        let err = crate::billing::apply_event(
+            &ctx,
+            "evt_m1_2",
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            c2.as_ref(),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("conflicts with stored subscription"),
+            "{err:#}"
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stripe_event WHERE id = 'evt_m1_2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "nothing recorded on failure");
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        // The retry re-resolves against the adopted store and lands the
+        // dedup: the newer side canceled+refunded, the kept side adopted.
+        let c3 = crate::billing::resolve_duplicate_subscription(
+            billing,
+            &pool,
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("retry sees the stored subscription");
+        let outcome = crate::billing::apply_event(
+            &ctx,
+            "evt_m1_2",
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            Some(&c3),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied { .. }));
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        assert_eq!(
+            fake.deletes(),
+            vec![(
+                "/v1/subscriptions/sub_new".to_string(),
+                Some("duplicate-subscription-a1-sub_new".to_string())
+            )],
+        );
+        assert_eq!(fake.refunds().len(), 1);
+        assert_eq!(duplicate_audit(&pool).await.len(), 1);
+    }
+    /// When the stored subscription is already dead at Stripe, the new one
+    /// is adopted as today: no cancel, no refund, just the decision and its
+    /// audit row.
+    #[tokio::test]
+    async fn webhook_duplicate_adopts_new_when_stored_is_dead() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE user SET plan = 'pro', planStatus = 'active', \
+             stripeSubscriptionId = 'sub_old' WHERE id = 'a1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        fake.set_subscription_for(
+            "sub_old",
+            serde_json::json!({
+                "id": "sub_old", "customer": "cus_1", "status": "canceled",
+                "created": 100,
+                "items": {"data": [{"price": {"id": "price_pro"}}]},
+            }),
+        );
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        let res =
+            post_signed_webhook(state, &subscription_updated_payload("evt_adopt", "sub_new")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_new"));
+        assert_eq!(
+            plan_status(&pool).await,
+            ("pro".to_string(), Some("active".to_string()))
+        );
+        assert!(fake.deletes().is_empty(), "nothing canceled");
+        assert!(fake.refunds().is_empty(), "nothing refunded");
+        let audit = duplicate_audit(&pool).await;
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].1.contains("sub_new"), "{}", audit[0].1);
+    }
+
+    /// When the stored subscription is already ending (a portal cancel at
+    /// period end), dedup is skipped: the new subscription is adopted as
+    /// today with no cancel and no refund — the old one dies on its own.
+    #[tokio::test]
+    async fn webhook_duplicate_adopts_new_when_stored_is_ending() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE user SET plan = 'pro', planStatus = 'canceled', \
+             stripeSubscriptionId = 'sub_old' WHERE id = 'a1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        fake.set_subscription_for(
+            "sub_old",
+            serde_json::json!({
+                "id": "sub_old", "customer": "cus_1", "status": "active",
+                "created": 100, "cancel_at_period_end": true,
+                "items": {"data": [{"price": {"id": "price_pro"}}]},
+            }),
+        );
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        let res = post_signed_webhook(
+            state,
+            &subscription_updated_payload("evt_ending", "sub_new"),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_new"));
+        assert_eq!(
+            plan_status(&pool).await,
+            ("pro".to_string(), Some("active".to_string()))
+        );
+        assert!(fake.deletes().is_empty(), "nothing canceled");
+        assert!(fake.refunds().is_empty(), "nothing refunded");
+        let audit = duplicate_audit(&pool).await;
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].1.contains("sub_new"), "{}", audit[0].1);
+    }
+    /// The stored subscription wins regardless of age: when the duplicate
+    /// event names the older subscription, the stored newer one is kept
+    /// and the event's older one is canceled and refunded.
+    #[tokio::test]
+    async fn webhook_duplicate_keeps_stored_regardless_of_age() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        fake.set_subscription_for("sub_old", dup_subscription("sub_old", 100));
+        fake.set_invoice_page("sub_old", invoice_page("in_old", "pi_old"));
+        let res = post_signed_webhook(
+            state.clone(),
+            &checkout_payload(
+                "evt_ooo_1",
+                checkout_session(Some("sub_new"), "subscription", "paid"),
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_new"));
+        let res =
+            post_signed_webhook(state, &subscription_updated_payload("evt_ooo_2", "sub_old")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            stored_subscription(&pool).await.as_deref(),
+            Some("sub_new"),
+            "the stored subscription wins regardless of age"
+        );
+        assert_eq!(
+            fake.deletes(),
+            vec![(
+                "/v1/subscriptions/sub_old".to_string(),
+                Some("duplicate-subscription-a1-sub_old".to_string())
+            )],
+        );
+        let refunds = fake.refunds();
+        assert_eq!(refunds.len(), 1);
+        assert!(
+            refunds[0].2.contains("payment_intent=pi_old"),
+            "{}",
+            refunds[0].2
+        );
+        assert_eq!(duplicate_audit(&pool).await.len(), 1);
+    }
+    /// A Stripe outage during the refund fails the webhook with nothing
+    /// recorded, so Stripe retries; the retry reuses the idempotency keys
+    /// and lands the cleanup exactly once.
+    #[tokio::test]
+    async fn webhook_duplicate_refund_failure_retries_without_recording() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        fake.set_subscription_for("sub_old", dup_subscription("sub_old", 100));
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        fake.set_invoice_page("sub_new", invoice_page("in_new", "pi_new"));
+        let res = post_signed_webhook(
+            state.clone(),
+            &checkout_payload(
+                "evt_rf_1",
+                checkout_session(Some("sub_old"), "subscription", "paid"),
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        fake.set_fail_refund(true);
+        let res = post_signed_webhook(
+            state.clone(),
+            &checkout_payload(
+                "evt_rf_2",
+                checkout_session(Some("sub_new"), "subscription", "paid"),
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stripe_event WHERE id = 'evt_rf_2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "nothing recorded on failure");
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        assert!(duplicate_audit(&pool).await.is_empty());
+        // The retry redelivers the same event id and lands the cleanup.
+        fake.set_fail_refund(false);
+        let res = post_signed_webhook(
+            state,
+            &checkout_payload(
+                "evt_rf_2",
+                checkout_session(Some("sub_new"), "subscription", "paid"),
+            ),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        assert_eq!(duplicate_audit(&pool).await.len(), 1);
+        for (_, key) in &fake.deletes() {
+            assert_eq!(
+                key.as_deref(),
+                Some("duplicate-subscription-a1-sub_new"),
+                "retried cancels reuse the key"
+            );
+        }
+        for (_, key, _) in &fake.refunds() {
+            assert_eq!(
+                key.as_deref(),
+                Some("duplicate-subscription-refund-a1-in_new"),
+                "retried refunds reuse the key"
+            );
+        }
+    }
+
+    /// A foreign-price event for an account that already stores a
+    /// subscription is never one side of a duplicate: no cancel, no refund,
+    /// no audit row, plan untouched.
+    #[tokio::test]
+    async fn webhook_duplicate_never_cancels_a_foreign_subscription() {
+        let fake = FakeStripe::start().await;
+        fake.set_subscription_for(
+            "sub_9",
+            serde_json::json!({
+                "id": "sub_9", "customer": "cus_1", "status": "active",
+                "created": 300,
+                "items": {"data": [{"price": {"id": "price_other"}}]},
+            }),
+        );
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_pro_subscription(&pool).await;
+        let res =
+            post_signed_webhook(state, &subscription_updated_payload("evt_foreign", "sub_9")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_1"));
+        assert!(fake.deletes().is_empty());
+        assert!(fake.refunds().is_empty());
+        assert!(duplicate_audit(&pool).await.is_empty());
     }
 
     #[tokio::test]
@@ -1403,6 +2002,44 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    /// The console checkout and portal handlers refuse through the same
+    /// expiry-aware rule as every other ban check: a live ban blocks, an
+    /// expired ban (or no ban) does not.
+    #[tokio::test]
+    async fn billing_account_ban_expiry_stops_blocking() {
+        let (state, pool, _) = app_state(enabled_billing("http://127.0.0.1:1".to_string())).await;
+        seed_user(&pool).await;
+        let _ = state;
+        let now = chrono::Utc::now().timestamp();
+        async fn banned_now(pool: &SqlitePool, now: i64) -> bool {
+            billing_account(pool, "a1")
+                .await
+                .expect("seeded user")
+                .banned_now(now)
+        }
+        assert!(!banned_now(&pool, now).await);
+        sqlx::query("UPDATE user SET banned = 1, banExpires = NULL WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(banned_now(&pool, now).await, "a live ban blocks checkout");
+        sqlx::query("UPDATE user SET banExpires = ?1 WHERE id = 'a1'")
+            .bind(now - 60)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !banned_now(&pool, now).await,
+            "an expired ban stops blocking"
+        );
+        sqlx::query("UPDATE user SET banExpires = ?1 WHERE id = 'a1'")
+            .bind(now + 3600)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(banned_now(&pool, now).await, "a future expiry still blocks");
     }
 
     async fn seed_banned(pool: &SqlitePool) {

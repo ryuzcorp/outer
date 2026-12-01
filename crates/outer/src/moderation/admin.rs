@@ -351,12 +351,20 @@ pub async fn set_moderation_state(
     Ok((app_id, slug.to_string()))
 }
 
-/// The outcome of a ban: whose apps the caller must stop.
+/// The outcome of a ban: whose apps the caller must stop, and what happened
+/// to billing.
 #[derive(Debug, Clone)]
 pub struct BanOutcome {
     pub user_id: String,
     pub email: String,
     pub app_slugs: Vec<String>,
+    /// Live Stripe subscriptions canceled with the ban (same no-refund
+    /// policy as account deletion).
+    pub canceled_subscriptions: Vec<String>,
+    /// When Stripe failed: the ban still applied, and the admin must retry
+    /// the ban to cancel again (idempotent per-subscription keys). Carried
+    /// to the admin in the response and the audit row.
+    pub billing_warning: Option<String>,
 }
 
 /// Ban an account (spec §15.3): sign-in and sessions already refuse banned
@@ -370,6 +378,7 @@ pub struct BanOutcome {
 /// day-30 retention never purges a banned owner's evidence.
 pub async fn ban_account(
     pool: &SqlitePool,
+    billing: &crate::billing::BillingState,
     email_or_id: &str,
     reason: &str,
 ) -> Result<BanOutcome, ToolError> {
@@ -380,13 +389,15 @@ pub async fn ban_account(
         ));
     }
     let reason: String = reason.chars().take(500).collect();
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT id, email FROM user WHERE email = ?1 OR id = ?1")
-            .bind(email_or_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|err| ToolError::internal(format!("ban lookup failed: {err:#}")))?;
-    let Some((user_id, email)) = row else {
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, email, stripeSubscriptionId, stripeCustomerId FROM user \
+         WHERE email = ?1 OR id = ?1",
+    )
+    .bind(email_or_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| ToolError::internal(format!("ban lookup failed: {err:#}")))?;
+    let Some((user_id, email, subscription, customer)) = row else {
         return Err(ToolError::not_found(format!("no account {email_or_id:?}")));
     };
     // One transaction: the ban flag and the app parking land together, so a
@@ -420,10 +431,36 @@ pub async fn ban_account(
     tx.commit()
         .await
         .map_err(|err| ToolError::internal(format!("ban update failed: {err:#}")))?;
+    // A banned payer must stop billing now: cancel every live subscription
+    // through the same path as account deletion (no refund), after the ban
+    // commit. The ban is a safety action and still applies when Stripe
+    // fails: the warning tells the admin to retry the ban, which retries
+    // the cancel through the idempotent per-subscription keys.
+    let (canceled_subscriptions, billing_warning) =
+        match crate::accounts::cancel_all_live_subscriptions(
+            billing,
+            &user_id,
+            subscription.as_deref(),
+            customer.as_deref(),
+            "ban-account",
+        )
+        .await
+        {
+            Ok(canceled) => (canceled, None),
+            Err(message) => (
+                Vec::new(),
+                Some(format!(
+                    "the ban is applied but live billing was not canceled ({message}); \
+                     retry the ban to cancel again"
+                )),
+            ),
+        };
     Ok(BanOutcome {
         user_id,
         email,
         app_slugs,
+        canceled_subscriptions,
+        billing_warning,
     })
 }
 
@@ -1114,5 +1151,219 @@ mod tests {
             other.email.month,
             crate::auth::email::month_key(now + 40 * DAY_MS)
         );
+    }
+
+    /// One recorded `DELETE /v1/subscriptions/{id}`: the path plus the
+    /// idempotency key the client sent.
+    type RecordedDelete = (String, Option<String>);
+
+    /// Loopback double for ban-time billing: a one-item live-subscription
+    /// list plus immediate cancels, with an outage mode.
+    struct FakeBanStripe {
+        base: String,
+        deletes: std::sync::Arc<std::sync::Mutex<Vec<RecordedDelete>>>,
+        fail: std::sync::Arc<std::sync::Mutex<bool>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeBanStripe {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl FakeBanStripe {
+        async fn start() -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let deletes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = deletes.clone();
+            let fail = std::sync::Arc::new(std::sync::Mutex::new(false));
+            let failing = fail.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((conn, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let seen = seen.clone();
+                    let failing = failing.clone();
+                    tokio::spawn(async move {
+                        let mut lines = tokio::io::BufReader::new(conn);
+                        let mut request_line = String::new();
+                        if lines.read_line(&mut request_line).await.is_err() {
+                            return;
+                        }
+                        let mut words = request_line.split_whitespace();
+                        let method = words.next().unwrap_or("").to_string();
+                        let path = words.next().unwrap_or("").to_string();
+                        let mut content_length = 0usize;
+                        let mut key = None;
+                        loop {
+                            let mut line = String::new();
+                            if lines.read_line(&mut line).await.is_err() {
+                                return;
+                            }
+                            if line.trim().is_empty() {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().unwrap_or(0);
+                                } else if name.trim().eq_ignore_ascii_case("idempotency-key") {
+                                    key = Some(value.trim().to_string());
+                                }
+                            }
+                        }
+                        let mut raw = vec![0u8; content_length];
+                        if lines.read_exact(&mut raw).await.is_err() {
+                            return;
+                        }
+                        let reply = if method == "DELETE" && path.starts_with("/v1/subscriptions/")
+                        {
+                            seen.lock().unwrap().push((path.clone(), key));
+                            let id = path.rsplit('/').next().unwrap_or_default();
+                            if *failing.lock().unwrap() {
+                                let err = r#"{"error":{"message":"boom"}}"#;
+                                format!("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err}", err.len())
+                            } else {
+                                let canceled = format!(
+                                    "{{\"id\":\"{id}\",\"object\":\"subscription\",\"status\":\"canceled\"}}"
+                                );
+                                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{canceled}", canceled.len())
+                            }
+                        } else {
+                            let page = r#"{"object":"list","data":[{"id":"sub_list","object":"subscription","status":"active"}],"has_more":false}"#;
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len())
+                        };
+                        let mut stream = lines.into_inner();
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+                deletes,
+                fail,
+                task,
+            }
+        }
+
+        fn set_fail(&self, fail: bool) {
+            *self.fail.lock().unwrap() = fail;
+        }
+    }
+
+    fn ban_billing(base: String) -> crate::billing::BillingState {
+        crate::billing::BillingState::Enabled {
+            client: crate::billing::stripe::StripeClient::new(
+                "sk_test_1".to_string(),
+                "price_pro".to_string(),
+                None,
+            )
+            .unwrap()
+            .with_base(base),
+            webhook_secret: "whsec_test".to_string(),
+            platform_base: "https://outer.now".to_string(),
+            sign_key: b"test-sign-key".to_vec(),
+        }
+    }
+
+    /// A ban cancels every live subscription at once — the stored one plus
+    /// the customer list sweep — with ban-scoped idempotency keys and no
+    /// refund. The ban itself still parks the apps.
+    #[tokio::test]
+    async fn ban_cancels_every_live_subscription_without_refund() {
+        let fake = FakeBanStripe::start().await;
+        let billing = ban_billing(fake.base.clone());
+        let pool = test_pool().await;
+        let now = crate::auth::now_ms();
+        seed_user(&pool, "u-ban", "ban@x.test", now, "pro", Some("active")).await;
+        sqlx::query(
+            "UPDATE user SET stripeCustomerId = 'cus_1', stripeSubscriptionId = 'sub_stored' \
+             WHERE id = 'u-ban'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_app(&pool, "app-ban", "banned-app", "u-ban", now, 0).await;
+        let outcome = ban_account(&pool, &billing, "ban@x.test", "spam")
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.canceled_subscriptions,
+            vec!["sub_stored".to_string(), "sub_list".to_string()]
+        );
+        assert!(outcome.billing_warning.is_none());
+        let (banned,): (i64,) = sqlx::query_as("SELECT banned FROM user WHERE id = 'u-ban'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(banned, 1);
+        let (desired,): (String,) =
+            sqlx::query_as("SELECT desired_state FROM app WHERE id = 'app-ban'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(desired, "stopped");
+        let deletes = fake.deletes.lock().unwrap().clone();
+        assert_eq!(deletes.len(), 2);
+        for (path, key) in &deletes {
+            let id = path.rsplit('/').next().unwrap_or_default();
+            assert_eq!(
+                key.as_deref(),
+                Some(format!("ban-account-u-ban-{id}").as_str()),
+                "one ban-scoped idempotency key per subscription"
+            );
+            assert!(
+                path == "/v1/subscriptions/sub_stored" || path == "/v1/subscriptions/sub_list",
+                "{path}"
+            );
+        }
+    }
+
+    /// When Stripe is down the ban still applies, with a retry warning —
+    /// and re-banning retries the cancel through the idempotent keys.
+    #[tokio::test]
+    async fn ban_still_applies_when_stripe_fails_and_reban_retries() {
+        let fake = FakeBanStripe::start().await;
+        let billing = ban_billing(fake.base.clone());
+        let pool = test_pool().await;
+        let now = crate::auth::now_ms();
+        seed_user(&pool, "u-ban", "ban@x.test", now, "pro", Some("active")).await;
+        sqlx::query("UPDATE user SET stripeSubscriptionId = 'sub_stored' WHERE id = 'u-ban'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        fake.set_fail(true);
+        let outcome = ban_account(&pool, &billing, "ban@x.test", "spam")
+            .await
+            .unwrap();
+        assert!(outcome.canceled_subscriptions.is_empty());
+        let warning = outcome.billing_warning.expect("a retry warning");
+        assert!(warning.contains("retry the ban"), "{warning}");
+        let (banned,): (i64,) = sqlx::query_as("SELECT banned FROM user WHERE id = 'u-ban'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(banned, 1, "the ban still applies when Stripe fails");
+        fake.set_fail(false);
+        let outcome = ban_account(&pool, &billing, "ban@x.test", "spam")
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.canceled_subscriptions,
+            vec!["sub_stored".to_string()]
+        );
+        assert!(outcome.billing_warning.is_none());
+        let deletes = fake.deletes.lock().unwrap().clone();
+        assert_eq!(deletes.len(), 2, "failed attempt plus retry");
+        for (_, key) in &deletes {
+            assert_eq!(
+                key.as_deref(),
+                Some("ban-account-u-ban-sub_stored"),
+                "the retry reuses the idempotency key"
+            );
+        }
     }
 }
