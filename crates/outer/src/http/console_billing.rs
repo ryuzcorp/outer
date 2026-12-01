@@ -1325,13 +1325,13 @@ mod tests {
     }
 
     /// Two concurrent Checkouts while Free both get paid: the first adopts,
-    /// the second keeps the older subscription, cancels the newer one
+    /// the second keeps the stored subscription, cancels the event's one
     /// immediately and refunds its latest paid invoice. The kept side never
     /// sees a Stripe call, the plan stays Pro, and the cleanup is audited.
     /// Redelivering the duplicate event is a 200 duplicate with no new
     /// Stripe calls and no second audit row.
     #[tokio::test]
-    async fn webhook_double_checkout_keeps_older_cancels_and_refunds_newer() {
+    async fn webhook_double_checkout_keeps_stored_cancels_and_refunds_newer() {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_user(&pool).await;
@@ -1396,6 +1396,145 @@ mod tests {
         assert_eq!(duplicate_audit(&pool).await.len(), 1);
     }
 
+    /// A true concurrent double checkout resolves `None` on both sides
+    /// (the store is empty for both): applied sequentially without
+    /// re-resolving, the first adopts and the second fails closed with
+    /// nothing recorded instead of overwriting. The retry re-resolves into
+    /// the dedup path and cancels+refunds the newer side.
+    #[tokio::test]
+    async fn webhook_concurrent_double_checkout_second_fails_closed() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        fake.set_subscription_for("sub_old", dup_subscription("sub_old", 100));
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        fake.set_invoice_page("sub_new", invoice_page("in_new", "pi_new"));
+        let now = chrono::Utc::now().timestamp();
+        let session_old = checkout_session(Some("sub_old"), "subscription", "paid");
+        let session_new = checkout_session(Some("sub_new"), "subscription", "paid");
+        let old_obj = state
+            .mcp
+            .billing
+            .retrieve_subscription("sub_old")
+            .await
+            .expect("billing enabled")
+            .expect("fake serves sub_old");
+        let new_obj = state
+            .mcp
+            .billing
+            .retrieve_subscription("sub_new")
+            .await
+            .expect("billing enabled")
+            .expect("fake serves sub_new");
+        let billing = &state.mcp.billing;
+        let c1 = crate::billing::resolve_duplicate_subscription(
+            billing,
+            &pool,
+            "checkout.session.completed",
+            &session_old,
+            Some(&old_obj),
+            now,
+        )
+        .await
+        .unwrap();
+        let c2 = crate::billing::resolve_duplicate_subscription(
+            billing,
+            &pool,
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(
+            c1.is_none() && c2.is_none(),
+            "both resolve against the empty store"
+        );
+        let sender = crate::auth::EmailSender::Capture {
+            codes: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+        };
+        let ctx = crate::billing::WebhookCtx {
+            pool: &pool,
+            sender: &sender,
+            billing,
+            saas: None,
+            purge: None,
+            apps_domain: "outer.now".to_string(),
+            egress: crate::fleet::egress::EgressFirewall::disabled(),
+        };
+        let outcome = crate::billing::apply_event(
+            &ctx,
+            "evt_m1_1",
+            "checkout.session.completed",
+            &session_old,
+            Some(&old_obj),
+            c1.as_ref(),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied { .. }));
+        // The second event would overwrite the first: it fails instead,
+        // recording nothing, so Stripe retries it.
+        let err = crate::billing::apply_event(
+            &ctx,
+            "evt_m1_2",
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            c2.as_ref(),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("conflicts with stored subscription"),
+            "{err:#}"
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stripe_event WHERE id = 'evt_m1_2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "nothing recorded on failure");
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        // The retry re-resolves against the adopted store and lands the
+        // dedup: the newer side canceled+refunded, the kept side adopted.
+        let c3 = crate::billing::resolve_duplicate_subscription(
+            billing,
+            &pool,
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("retry sees the stored subscription");
+        let outcome = crate::billing::apply_event(
+            &ctx,
+            "evt_m1_2",
+            "checkout.session.completed",
+            &session_new,
+            Some(&new_obj),
+            Some(&c3),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied { .. }));
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_old"));
+        assert_eq!(
+            fake.deletes(),
+            vec![(
+                "/v1/subscriptions/sub_new".to_string(),
+                Some("duplicate-subscription-a1-sub_new".to_string())
+            )],
+        );
+        assert_eq!(fake.refunds().len(), 1);
+        assert_eq!(duplicate_audit(&pool).await.len(), 1);
+    }
     /// When the stored subscription is already dead at Stripe, the new one
     /// is adopted as today: no cancel, no refund, just the decision and its
     /// audit row.
@@ -1435,17 +1574,58 @@ mod tests {
         assert!(audit[0].1.contains("sub_new"), "{}", audit[0].1);
     }
 
-    /// Arrival order does not decide: when the duplicate event names the
-    /// older subscription, the newer stored one is canceled and refunded
-    /// and the older is adopted.
+    /// When the stored subscription is already ending (a portal cancel at
+    /// period end), dedup is skipped: the new subscription is adopted as
+    /// today with no cancel and no refund — the old one dies on its own.
     #[tokio::test]
-    async fn webhook_duplicate_keeps_older_across_arrival_order() {
+    async fn webhook_duplicate_adopts_new_when_stored_is_ending() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        sqlx::query(
+            "UPDATE user SET plan = 'pro', planStatus = 'canceled', \
+             stripeSubscriptionId = 'sub_old' WHERE id = 'a1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        fake.set_subscription_for(
+            "sub_old",
+            serde_json::json!({
+                "id": "sub_old", "customer": "cus_1", "status": "active",
+                "created": 100, "cancel_at_period_end": true,
+                "items": {"data": [{"price": {"id": "price_pro"}}]},
+            }),
+        );
+        fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
+        let res = post_signed_webhook(
+            state,
+            &subscription_updated_payload("evt_ending", "sub_new"),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(stored_subscription(&pool).await.as_deref(), Some("sub_new"));
+        assert_eq!(
+            plan_status(&pool).await,
+            ("pro".to_string(), Some("active".to_string()))
+        );
+        assert!(fake.deletes().is_empty(), "nothing canceled");
+        assert!(fake.refunds().is_empty(), "nothing refunded");
+        let audit = duplicate_audit(&pool).await;
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0].1.contains("sub_new"), "{}", audit[0].1);
+    }
+    /// The stored subscription wins regardless of age: when the duplicate
+    /// event names the older subscription, the stored newer one is kept
+    /// and the event's older one is canceled and refunded.
+    #[tokio::test]
+    async fn webhook_duplicate_keeps_stored_regardless_of_age() {
         let fake = FakeStripe::start().await;
         let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
         seed_user(&pool).await;
         fake.set_subscription_for("sub_new", dup_subscription("sub_new", 200));
         fake.set_subscription_for("sub_old", dup_subscription("sub_old", 100));
-        fake.set_invoice_page("sub_new", invoice_page("in_new", "pi_new"));
+        fake.set_invoice_page("sub_old", invoice_page("in_old", "pi_old"));
         let res = post_signed_webhook(
             state.clone(),
             &checkout_payload(
@@ -1461,20 +1641,25 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(
             stored_subscription(&pool).await.as_deref(),
-            Some("sub_old"),
-            "the older subscription wins regardless of arrival order"
+            Some("sub_new"),
+            "the stored subscription wins regardless of age"
         );
         assert_eq!(
             fake.deletes(),
             vec![(
-                "/v1/subscriptions/sub_new".to_string(),
-                Some("duplicate-subscription-a1-sub_new".to_string())
+                "/v1/subscriptions/sub_old".to_string(),
+                Some("duplicate-subscription-a1-sub_old".to_string())
             )],
         );
-        assert_eq!(fake.refunds().len(), 1);
+        let refunds = fake.refunds();
+        assert_eq!(refunds.len(), 1);
+        assert!(
+            refunds[0].2.contains("payment_intent=pi_old"),
+            "{}",
+            refunds[0].2
+        );
         assert_eq!(duplicate_audit(&pool).await.len(), 1);
     }
-
     /// A Stripe outage during the refund fails the webhook with nothing
     /// recorded, so Stripe retries; the retry reuses the idempotency keys
     /// and lands the cleanup exactly once.

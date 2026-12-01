@@ -363,6 +363,58 @@ fn failed_after_cancel(canceled_any: bool, err: AccountError) -> AccountError {
     }
 }
 
+/// Cancel every live subscription on an account before it stops billing the
+/// customer: the stored `stripeSubscriptionId` plus everything still
+/// billable on the account's Stripe customer (older accounts can hold a
+/// second live subscription from before Outer stored exactly one). No
+/// refund — same policy as account deletion. Returns the canceled ids, or
+/// the first failure message: account deletion fails closed on it (nothing
+/// deleted), while a ban still applies and surfaces it as a retry warning.
+/// `key_prefix` namespaces the per-account-subscription idempotency keys a
+/// retried call reuses (`delete-account`, `ban-account`), so Stripe never
+/// cancels twice. Disabled billing (localhost dev) answers `None` per id:
+/// nothing to cancel against.
+pub async fn cancel_all_live_subscriptions(
+    billing: &crate::billing::BillingState,
+    account_id: &str,
+    subscription: Option<&str>,
+    customer: Option<&str>,
+    key_prefix: &str,
+) -> Result<Vec<String>, String> {
+    let stored = subscription.filter(|s| !s.is_empty());
+    let customer = customer.filter(|c| !c.is_empty());
+    if stored.is_none() && customer.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut sub_ids: Vec<String> = stored.map(str::to_string).into_iter().collect();
+    if let Some(customer) = customer {
+        match billing.list_subscriptions(customer).await {
+            None => {}
+            Some(Err(err)) => {
+                return Err(format!("stripe list {customer} failed: {err:#}"));
+            }
+            Some(Ok(mut listed)) => {
+                listed.retain(|id| !sub_ids.contains(id));
+                sub_ids.append(&mut listed);
+            }
+        }
+    }
+    let mut canceled = Vec::new();
+    for sub in &sub_ids {
+        let key = format!("{key_prefix}-{account_id}-{sub}");
+        match billing.cancel_subscription(sub, &key).await {
+            Some(Err(err)) => {
+                return Err(format!("stripe cancel {sub} failed: {err:#}"));
+            }
+            // An already-canceled or already-missing subscription is `Ok`:
+            // there is nothing left to bill.
+            Some(Ok(_)) => canceled.push(sub.clone()),
+            None => {}
+        }
+    }
+    Ok(canceled)
+}
+
 /// Delete the account (spec §8.2 `delete_account`): `confirm` must equal
 /// the account email exactly (normalized like every email comparison).
 /// Every live Stripe subscription on the account's customer is canceled
@@ -402,51 +454,20 @@ pub async fn delete_account(
             "To delete your account, type your email address exactly.".to_string(),
         ));
     }
-    // Cancel every live subscription before any row is dropped: the stored
-    // `stripeSubscriptionId` plus everything still billable on the
-    // account's Stripe customer (older accounts can hold a second live
-    // subscription from before Outer stored exactly one). A failed list or
-    // any failed cancel refuses the delete with nothing deleted. An empty
-    // list is success — the customer genuinely bills nothing.
-    let stored = subscription.as_deref().filter(|s| !s.is_empty());
-    let customer = customer.as_deref().filter(|c| !c.is_empty());
-    let mut canceled_any = false;
-    if stored.is_some() || customer.is_some() {
-        let mut sub_ids: Vec<String> = stored.map(str::to_string).into_iter().collect();
-        if let Some(customer) = customer {
-            // Disabled billing (localhost dev) is `None`: nothing to cancel
-            // against.
-            match deps.billing.list_subscriptions(customer).await {
-                None => {}
-                Some(Err(err)) => {
-                    return Err(cancel_failed(format!(
-                        "stripe list {customer} failed: {err:#}"
-                    )));
-                }
-                Some(Ok(mut listed)) => {
-                    listed.retain(|id| !sub_ids.contains(id));
-                    sub_ids.append(&mut listed);
-                }
-            }
-        }
-        // One key per account and subscription: a retried delete reuses
-        // them, so Stripe never cancels twice. Disabled billing answers
-        // `None` per id: nothing to cancel against.
-        for sub in &sub_ids {
-            let key = format!("delete-account-{account_id}-{sub}");
-            match deps.billing.cancel_subscription(sub, &key).await {
-                Some(Err(err)) => {
-                    return Err(cancel_failed(format!(
-                        "stripe cancel {sub} failed: {err:#}"
-                    )));
-                }
-                // An already-canceled or already-missing subscription is
-                // `Ok`: there is nothing left to bill.
-                Some(Ok(_)) => canceled_any = true,
-                None => {}
-            }
-        }
-    }
+    // Cancel every live subscription before any row is dropped (see
+    // `cancel_all_live_subscriptions`): a failed list or any failed cancel
+    // refuses the delete with nothing deleted. An empty list is success —
+    // the customer genuinely bills nothing.
+    let canceled = cancel_all_live_subscriptions(
+        deps.billing,
+        account_id,
+        subscription.as_deref(),
+        customer.as_deref(),
+        "delete-account",
+    )
+    .await
+    .map_err(cancel_failed)?;
+    let canceled_any = !canceled.is_empty();
     let owned: Vec<(String, String)> =
         sqlx::query_as("SELECT id, slug FROM app WHERE owner_id = ?1 ORDER BY slug")
             .bind(&id)

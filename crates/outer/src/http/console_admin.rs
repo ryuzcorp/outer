@@ -339,7 +339,7 @@ async fn api_ban(
             "administrator accounts cannot be banned".to_string(),
         ));
     }
-    let outcome = admin::ban_account(&mcp.pool, &target, &reason).await;
+    let outcome = admin::ban_account(&mcp.pool, &mcp.billing, &target, &reason).await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -362,16 +362,25 @@ async fn api_ban(
         }
     };
     // The audit row lands before any purge or fleet work can delay the
-    // response; a lost row still answers 500.
-    if let Err(err) = crate::accounts::try_record_account_action(
-        &mcp.pool,
-        &account.id,
-        "admin_ban_account",
-        &format!(
+    // response; a lost row still answers 500. A billing warning rides in
+    // the summary so the retry is auditable.
+    let summary = match &outcome.billing_warning {
+        Some(warning) => format!(
+            "admin_ban_account {} ({}): {reason} [billing: {warning}]",
+            outcome.email,
+            outcome.app_slugs.len(),
+        ),
+        None => format!(
             "admin_ban_account {} ({}): {reason}",
             outcome.email,
             outcome.app_slugs.len(),
         ),
+    };
+    if let Err(err) = crate::accounts::try_record_account_action(
+        &mcp.pool,
+        &account.id,
+        "admin_ban_account",
+        &summary,
         "ok",
         None,
         started,
@@ -426,13 +435,9 @@ async fn api_ban(
         "banned": true,
         "email": outcome.email,
         "apps_stopped": outcome.app_slugs.len(),
+        "billing_warning": outcome.billing_warning,
     }))
 }
-
-/// `GET /api/console/admin/audit?limit=`: the admin audit view — recent
-/// admin-tool `account_action` rows across accounts, newest first. This is
-/// where durable admin acts surface: directory reads (`admin_list_apps`,
-/// one throttled row per admin per minute), bans (`admin_ban_account`),
 /// and app deletes (`admin_delete_app`, keyed to the deleted app's owner
 /// because the app row — and any `agent_action` row — is gone). Per-app
 /// admin reads and mutations stay in that app's `agent_action` log with
@@ -974,6 +979,8 @@ mod tests {
         let body: serde_json::Value = body.parse().unwrap();
         assert_eq!(body["banned"], true);
         assert_eq!(body["apps_stopped"], 1);
+        // Disabled billing in this harness: nothing to cancel, no warning.
+        assert_eq!(body["billing_warning"], serde_json::Value::Null);
         let (banned, desired): (i64, String) = sqlx::query_as(
             "SELECT banned, desired_state FROM user JOIN app ON app.owner_id = user.id \
              WHERE user.email = 'ana@example.com'",
