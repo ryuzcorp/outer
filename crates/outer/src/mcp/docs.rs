@@ -52,6 +52,10 @@ pub const TOPICS: &[(&str, &str)] = &[
         include_str!("../../../../web/docs/agents/security/moderation.md"),
     ),
     (
+        "deploy",
+        include_str!("../../../../web/docs/agents/deploy/pipeline.md"),
+    ),
+    (
         "custom-domains",
         include_str!("../../../../web/docs/agents/deploy/custom-domains.md"),
     ),
@@ -140,7 +144,7 @@ mod tests {
 
     #[test]
     fn every_topic_is_nonempty() {
-        assert_eq!(TOPICS.len(), 23);
+        assert_eq!(TOPICS.len(), 24);
         for (name, md) in TOPICS {
             let stripped = strip_frontmatter(md);
             assert!(stripped.trim().len() > 200, "{name} is suspiciously short");

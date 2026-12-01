@@ -10,13 +10,13 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `docs`
 
 - **Access:** anyone (no token needed)
-- **Description:** The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, custom-domains, export, previews or look. The ilha guide covers writing code.
+- **Description:** The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews or look. The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies.
 
 **Input:**
 
 | Property | Type | Required | Description |
 | --- | --- | --- | --- |
-| `topic` | string | no | Which agent guide to read: omit for the Outer overview plus the topic list, or pick quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, custom-domains, export, previews or look. The ilha guide covers writing code. |
+| `topic` | string | no | Which agent guide to read: omit for the Outer overview plus the topic list, or pick quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews or look. The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies. |
 **Output (`structuredContent`):**
 
 | Property | Type | Required |
