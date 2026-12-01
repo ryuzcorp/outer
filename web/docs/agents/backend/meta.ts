@@ -14,6 +14,7 @@ export default defineMeta({
     "websockets",
     "sse",
     "email",
+    "payments",
     "backups",
     "sandboxes",
   ],

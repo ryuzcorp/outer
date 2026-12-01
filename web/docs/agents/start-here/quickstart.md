@@ -38,7 +38,9 @@ If the user wants the app private, call `configure_app {app, access: {mode}}`: `
 (4-8 digits) or `password` (8-128 characters) locks every host and path
 behind an unlock form; `open` removes the gate. Pro only — opening is always
 allowed. Passkeys (`add_example passkeys`) are for per-person accounts;
-the gate is one shared secret for all visitors.
+the gate is one shared secret for all visitors. Machine webhook calls to
+`/webhooks/` paths still reach the app (non-GET only; the app must verify
+the provider's signature) — see [Payments](/agents/backend/payments).
 
 ## Rules that bite newcomers
 

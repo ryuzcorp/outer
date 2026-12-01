@@ -399,6 +399,38 @@ pub fn sanitize_next(raw: &str) -> &str {
     }
 }
 
+/// Webhook paths skip the visitor gate for machine requests: Stripe (and
+/// any other provider) POSTs to an endpoint like `/webhooks/stripe` and
+/// cannot fill the unlock form, so without a bypass payments on a gated app
+/// could never be confirmed. The bypass is deliberately narrow:
+///
+/// - Only paths under [`WEBHOOK_PREFIX`] (plus the bare `/webhooks`
+///   itself). Every other path stays gated.
+/// - Only non-GET/HEAD methods. A browser navigation or a crawler GET to a
+///   webhook path still gets the lock page, never app content.
+/// - No cookie is granted or minted: the request only forwards. The app
+///   must verify the provider's signature itself (a forged POST reaches
+///   the app exactly like any other forwarded request).
+///
+/// The rule is host-independent: it applies on the live host, preview
+/// hosts and custom domains alike.
+pub const WEBHOOK_PREFIX: &str = "/webhooks/";
+/// The bare webhook root: treated like the prefix, so an endpoint mounted
+/// exactly at `/webhooks` bypasses too.
+pub const WEBHOOK_ROOT: &str = "/webhooks";
+
+/// Whether a request skips the visitor gate as a machine webhook call:
+/// a non-GET/HEAD method on a [`WEBHOOK_PREFIX`] path. Takes the raw
+/// request path (no query): callers pass `req.uri().path()`.
+pub fn is_webhook_bypass(method: &axum::http::Method, path: &str) -> bool {
+    // GET/HEAD stay gated: navigations, assets and crawlers must see the
+    // lock, never app content.
+    if method.as_str() == "GET" || method.as_str() == "HEAD" {
+        return false;
+    }
+    path == WEBHOOK_ROOT || path.starts_with(WEBHOOK_PREFIX)
+}
+
 /// Whether one `Cookie` pair IS the gate cookie: the name matches ignoring
 /// optional whitespace around it (RFC 9110 §5.6.1.1 list rules) and case.
 /// The single place the gate cookie is recognized, shared by the gate check
@@ -700,6 +732,38 @@ pub async fn record_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_bypass_needs_a_machine_method_on_a_webhook_path() {
+        use axum::http::Method;
+        // Every machine method on the prefix (and the bare root) bypasses.
+        for method in [
+            &Method::POST,
+            &Method::PUT,
+            &Method::PATCH,
+            &Method::DELETE,
+            &Method::OPTIONS,
+        ] {
+            assert!(is_webhook_bypass(method, "/webhooks/stripe"), "{method}");
+            assert!(is_webhook_bypass(method, "/webhooks"), "{method}");
+        }
+        // GET/HEAD stay gated even on webhook paths: navigations and
+        // crawlers must see the lock, never app content.
+        for method in [&Method::GET, &Method::HEAD] {
+            assert!(!is_webhook_bypass(method, "/webhooks/stripe"), "{method}");
+            assert!(!is_webhook_bypass(method, "/webhooks"), "{method}");
+        }
+        // Other paths stay gated whatever the method.
+        for path in [
+            "/",
+            "/items",
+            "/webhooksevade",
+            "/api/webhooks/stripe",
+            "/WEBHOOKS/stripe",
+        ] {
+            assert!(!is_webhook_bypass(&Method::POST, path), "{path}");
+        }
+    }
 
     #[test]
     fn pin_shape() {

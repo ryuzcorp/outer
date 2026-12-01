@@ -2514,10 +2514,19 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
     // custom domains), every method and path, assets included. Outer's own
     // traffic skips it: the `/.outer/*` pages above (report, held/suspended
     // and unlock), the synthetic health gate above, a live look-token
-    // render, and the robots answer above. Locked requests never wake the
+    // render, and the robots answer above. Machine webhook calls skip it
+    // too: Stripe POSTs to `/webhooks/stripe`, which cannot fill the unlock
+    // form (see [`crate::access::is_webhook_bypass`]). The bypass only
+    // forwards — no cookie is granted or minted, and the app must verify
+    // the provider's signature itself. Locked requests never wake the
     // fleet: the gate answers before `ensure_awake`. The cookie binds the
     // request host, so live, preview and custom-domain scopes stay separate.
-    if access_gated && !look_armed && !has_access_cookie(&state, req.headers(), &app, bare) {
+    let webhook_bypass = crate::access::is_webhook_bypass(req.method(), req.uri().path());
+    if access_gated
+        && !look_armed
+        && !webhook_bypass
+        && !has_access_cookie(&state, req.headers(), &app, bare)
+    {
         if wants_lock_page(&req) {
             let raw = req
                 .uri()
@@ -3673,6 +3682,67 @@ mod tests {
         );
         assert_eq!(headers.get("cache-control").unwrap(), "no-store");
         assert_eq!(headers.get("x-robots-tag").unwrap(), "noindex, nofollow");
+    }
+
+    /// A machine POST to a `/webhooks/` path passes a locked app and reaches
+    /// the fleet (Stripe cannot fill the unlock form, so payments on a
+    /// gated app could never be confirmed without it). GET on the same path
+    /// and POSTs anywhere else stay locked and never forward.
+    #[tokio::test]
+    async fn webhook_post_passes_a_locked_app() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        lock_app(&fix.pool, "app-shop", "pin", "1234").await;
+        let state = gate_state(fix.pool.clone(), fix._dir.path());
+        let before = fleet.hits.load(Ordering::SeqCst);
+        let req = visitor(
+            Request::builder()
+                .method("POST")
+                .uri("/webhooks/stripe")
+                .header("host", "shop.outer.test")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        );
+        let (status, _, body) = body_text(router(state.clone()).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            fleet.hits.load(Ordering::SeqCst),
+            before + 1,
+            "the webhook reaches the fleet"
+        );
+        let got = echo(&body);
+        assert_eq!(got["method"], "POST");
+        assert_eq!(got["path"], "/webhooks/stripe");
+        // GET on the webhook path stays gated: a navigation gets the lock
+        // page, never app content.
+        let (status, _, body) = body_text(
+            router(state.clone())
+                .oneshot(html_nav("shop.outer.test", "/webhooks/stripe", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("This app is private"), "{body}");
+        // A POST anywhere else stays locked too.
+        let req = visitor(
+            Request::builder()
+                .method("POST")
+                .uri("/items")
+                .header("host", "shop.outer.test")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        let (status, _, body) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "This app is private.");
+        assert_eq!(
+            fleet.hits.load(Ordering::SeqCst),
+            before + 1,
+            "locked requests never forward"
+        );
     }
 
     /// Outer's own pages stay reachable on a locked app: the report form
