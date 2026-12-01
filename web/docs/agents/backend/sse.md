@@ -36,6 +36,10 @@ import { connectEventStream } from "void/sse/client";
 
 Gate the route with the ordinary `requireAuth(c)` when the stream is private. Support `Last-Event-ID` resume (`getLastEventId(c.req.raw)`, null on first connect) by replaying missed events from D1 after `lastId`. The server keeps no per-client history for you.
 
+## Disconnects need the request signal flag
+
+`c.req.raw.signal` fires on client disconnect only with the `enable_request_signal` compatibility flag. New apps already have it. Apps created before December 2026 add it in `void.config.ts`: under `worker.compatibility_flags` in the app template, under `cloudflare.compatibility_flags` in the website template. Without the flag, a disconnected stream keeps its handler running until the platform request time limit.
+
 ## Send keep-alive — mandatory
 
 Cloudflare's edge answers 524 past its ~125 s proxy read timeout on an idle response. The `keepAlive` comment every few seconds beats it. Never stream silently. Cross-request pub/sub belongs in [Queue background work](/agents/backend/queues); two-way traffic belongs in [Add realtime rooms](/agents/backend/websockets).
