@@ -86,6 +86,7 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      - run: bun test pages/console
       - run: bun run doctor
       - run: bun run validate
       - run: bun run build
@@ -94,7 +95,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # Full history: scripts/check-migrations.sh diffs shipped migrations
+          # against the merge base with origin/main.
+          fetch-depth: 0
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
       - run: shellcheck deploy/*.sh scripts/*.sh
       - run: bash deploy/test-release-preflight.sh
       - run: scripts/check-pins.sh
+      - run: scripts/check-migrations.sh

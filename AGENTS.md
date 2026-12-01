@@ -19,7 +19,7 @@ Localhost `serve` warns and runs without the per-app nft egress policy
 `OUTER_EGRESS_FIREWALL=off` to silence it. Production refuses to boot
 without the policy.
 
-CI (`.github/workflows/ci.yml`) runs exactly the first three. A PR is ready when they pass locally.
+CI (`.github/workflows/ci.yml`) runs exactly the first three. A PR is ready when they pass locally. Web console unit tests: `cd web && bun test pages/console` (also runs in CI's docs job).
 
 ## Hostile suite (spec §12.7 beta gate)
 
@@ -55,7 +55,7 @@ relevant behavior adds a fixture probe first, then the containment.
 | --- | --- |
 | `crates/outer/src/main.rs` | Boot: config → store → snapshot restore → db → HTTP, then graceful shutdown |
 | `crates/outer/src/config.rs` | The one `Config`, read from env. Every variable has one name, and `validate` lists all problems |
-| `crates/outer/src/db/`, `crates/outer/migrations/` | SQLite pool and append-only migrations (never edit a shipped migration) |
+| `crates/outer/src/db/`, `crates/outer/migrations/` | SQLite pool and append-only migrations (never edit a shipped migration; names are `NNNN_snake_case.sql` in one contiguous `0001..N` sequence, enforced by `scripts/check-migrations.sh` in CI) |
 | `crates/outer/src/http/` | Axum router: operator probes on the platform host, app proxy fallback for app hosts |
 | `crates/outer/src/store/` | `Store` (R2 over S3, or in-memory) and the SQLite snapshot to the bucket |
 | `crates/outer/src/git/` | Each app's repo: a bucket WAL (tip bundle + `MANIFEST.json`) and worktree-free commits |
