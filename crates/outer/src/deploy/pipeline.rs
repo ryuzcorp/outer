@@ -1205,23 +1205,24 @@ impl Deployer {
         let build_started = Instant::now();
         // 2. Install.
         let started = Instant::now();
+        let mut pending_lockfile: Option<(Vec<u8>, bool)> = None;
         match self.install(app, deploy_id).await {
             Ok(outcome) => {
-                let mut out = outcome.out;
-                // A refreshed lockfile lands in the repo as a platform
-                // commit, so the next build installs frozen and
-                // reproducibly. The journal keeps the commit (or why it
-                // waited), but the deploy already built on the refreshed
-                // worktree, so the commit never fails it.
+                // A new or regenerated lockfile waits for the build and
+                // gate: only a deploy that gets that far commits anything
+                // back to the repo (M2), and previews never commit to main
+                // (M1). The deploy already runs on the worktree file.
                 if let Some(bytes) = outcome.refreshed {
-                    let line = self
-                        .commit_refreshed_lockfile(store, git, sync, git_slug, sha, &bytes)
-                        .await;
-                    out.push('\n');
-                    out.push_str(&line);
-                    out.push('\n');
+                    pending_lockfile = Some((bytes, outcome.had_lock));
                 }
-                push_step(steps, log, "install", started, outcome.skipped, &out);
+                push_step(
+                    steps,
+                    log,
+                    "install",
+                    started,
+                    outcome.skipped,
+                    &outcome.out,
+                );
             }
             Err(e) => {
                 push_step(steps, log, "install", started, false, &format!("{e:#}"));
@@ -1312,6 +1313,24 @@ impl Deployer {
                 return Err(StepEnd::Failed(failed));
             }
         };
+
+        // 5b. Lockfile: after a passing build, gate and deploy root, the
+        // install's new or regenerated `bun.lock` lands in the repo as a
+        // platform commit — failed or blocked deploys never touch main,
+        // and previews only ever refresh their own worktree. The step
+        // appears only when the install produced a lockfile worth
+        // committing, so step sequences without a refresh are unchanged.
+        if let Some((bytes, had_lock)) = pending_lockfile {
+            let started = Instant::now();
+            let line = if kind.is_preview() {
+                "bun.lock installed in the preview worktree only; previews never commit to main"
+                    .to_string()
+            } else {
+                self.commit_refreshed_lockfile(store, git, sync, git_slug, sha, &bytes, had_lock)
+                    .await
+            };
+            push_step(steps, log, "lockfile", started, false, &line);
+        }
 
         // 6+7. D1 migrations and the `cello deploy` upload. For an app whose
         // live version declares every database being migrated, the migrate
@@ -1804,6 +1823,7 @@ impl Deployer {
                 skipped: true,
                 out: "no package.json; skipping install".to_string(),
                 refreshed: None,
+                had_lock: false,
             });
         }
         let pkg_bytes = std::fs::read(&pkg)?;
@@ -1831,6 +1851,7 @@ impl Deployer {
                 skipped: true,
                 out: "dependencies unchanged; skipping install".to_string(),
                 refreshed: None,
+                had_lock: lock_bytes.is_some(),
             });
         }
         // Deps changed (or first install): the persistent tmp may hold stale
@@ -1855,10 +1876,21 @@ impl Deployer {
         })
         .await
         .map_err(|out| anyhow::anyhow!("{out}"))?;
-        let refreshed = if refreshed {
-            Some(std::fs::read(work.join("bun.lock"))?)
-        } else {
-            None
+        // What to commit back, if anything: a retry regenerates the
+        // lockfile, and a lock-less tree installs one fresh (H1) — both
+        // ride home for the platform commit after the build and gate. A
+        // missing file after a successful install is not an error (L1):
+        // there is simply nothing to commit.
+        let refreshed = match (refreshed, has_lock) {
+            (true, _) => match std::fs::read(work.join("bun.lock")) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            },
+            (false, false) => std::fs::read(work.join("bun.lock"))
+                .ok()
+                .filter(|bytes| !bytes.is_empty()),
+            (false, true) => None,
         };
         // Record what actually installed: after a refresh the hash covers
         // the regenerated lockfile, so the next identical tree skips.
@@ -1871,17 +1903,23 @@ impl Deployer {
             skipped: false,
             out,
             refreshed,
+            had_lock: has_lock,
         })
     }
 
     /// Commit the install's regenerated `bun.lock` back to the app's repo
     /// as the platform, so the next build installs frozen and
     /// reproducibly. Returns the journal line; never fails the deploy —
-    /// the worktree already holds the refreshed lockfile, so the build
-    /// ran on it either way. A moved head (a concurrent agent commit)
-    /// leaves the commit to the next deploy instead of racing it: the
-    /// refresh commits with `base_sha` as its CAS head, so a conflict
-    /// only ever skips, never rewrites history.
+    /// the worktree already holds the lockfile, so the build ran on it
+    /// either way. A moved head (a concurrent agent commit) leaves the
+    /// commit to the next deploy instead of racing it: the refresh commits
+    /// with `base_sha` as its CAS head, so a conflict only ever skips,
+    /// never rewrites history. `had_lock` picks the message: a regenerated
+    /// lockfile refreshes, a newly installed one is added.
+    // Eight params: the commit identity (store, git, sync, slug, base,
+    // bytes, message flag) rides alongside the receiver. Splitting the
+    // struct would obscure a single call site, so the count stays.
+    #[allow(clippy::too_many_arguments)]
     async fn commit_refreshed_lockfile(
         &self,
         store: &Store,
@@ -1890,26 +1928,33 @@ impl Deployer {
         git_slug: &str,
         base_sha: &str,
         lock_bytes: &[u8],
+        had_lock: bool,
     ) -> String {
-        let committed = match crate::git::manifest::mirror_path(git, git_slug) {
-            mirror if mirror.is_dir() => {
-                crate::git::local::read_blob(&mirror, Some(base_sha), "bun.lock").await
-            }
-            mirror => {
+        let mirror = crate::git::manifest::mirror_path(git, git_slug);
+        if !mirror.is_dir() {
+            return format!(
+                "bun.lock refreshed in the worktree but no mirror at {} holds {base_sha}; the next deploy retries the commit",
+                mirror.display(),
+            );
+        }
+        let committed = match crate::git::local::read_blob(&mirror, Some(base_sha), "bun.lock")
+            .await
+        {
+            Ok((_, bytes)) => Some(bytes),
+            // No lockfile at the base: committing the installed one is the
+            // fix, so fall through.
+            Err(e) if e.to_string().contains("not found") => None,
+            // Any other read failure (a corrupt mirror, I/O): journal it
+            // and skip — the worktree already built on the installed file,
+            // and the next deploy retries.
+            Err(e) => {
                 return format!(
-                    "bun.lock refreshed in the worktree but no mirror at {} holds {base_sha}; the next deploy retries the commit",
-                    mirror.display(),
+                    "bun.lock installed in the worktree but the committed lockfile unreadable ({e:#}); leaving the commit to the next deploy",
                 );
             }
         };
-        match committed {
-            Ok((_, same)) if same == lock_bytes => {
-                return "bun.lock unchanged by the refresh; no commit".to_string();
-            }
-            Ok(_) => {}
-            // No lockfile at the base (or unreadable): committing the
-            // regenerated one is the fix, so fall through.
-            Err(_) => {}
+        if committed.as_deref() == Some(lock_bytes) {
+            return "bun.lock unchanged by the install; no commit".to_string();
         }
         // Text when valid UTF-8 (a readable diff), base64 otherwise: bun
         // writes text, but a hand-committed `bun.lockb`-style binary must
@@ -1922,13 +1967,14 @@ impl Deployer {
             )),
         };
         let author = crate::git::commit::platform_author(&self.settings.domain);
+        let verb = if had_lock { "Refresh" } else { "Add" };
         match crate::git::commit::commit(
             store,
             git,
             sync,
             git_slug,
             crate::git::commit::CommitRequest {
-                message: "Refresh bun.lock (package.json changed)".to_string(),
+                message: format!("{verb} bun.lock (package.json changed)"),
                 base: Some(base_sha.to_string()),
                 changes: crate::git::commit::CommitChanges {
                     writes: vec![crate::git::commit::FileWrite {
@@ -1944,14 +1990,14 @@ impl Deployer {
         .await
         {
             Ok(sha) => format!(
-                "refreshed bun.lock committed as {} by Outer platform",
+                "installed bun.lock committed as {} by Outer platform",
                 &sha[..12.min(sha.len())],
             ),
             Err(crate::git::commit::CommitError::Conflict { current_sha }) => format!(
-                "bun.lock refreshed in the worktree but main moved to {current_sha}; leaving the commit to the next deploy",
+                "bun.lock installed in the worktree but main moved to {current_sha}; leaving the commit to the next deploy",
             ),
             Err(e) => format!(
-                "bun.lock refreshed in the worktree but the refresh commit failed ({e:#}); the next deploy retries",
+                "bun.lock installed in the worktree but the commit failed ({e:#}); the next deploy retries",
             ),
         }
     }
@@ -3018,13 +3064,15 @@ fn install_hash(pkg: &[u8], lock: Option<&[u8]>) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// What the install step did: whether it skipped, its journal output, and
-/// the regenerated `bun.lock` when a refresh ran, for the platform commit
-/// back to the app's repo.
+/// What the install step did: whether it skipped, its journal output, the
+/// regenerated (or newly installed) `bun.lock` for the platform commit
+/// back to the app's repo, and whether the checkout carried a lockfile
+/// (picks the commit message: refresh vs add).
 pub(crate) struct InstallOutcome {
     pub skipped: bool,
     pub out: String,
     pub refreshed: Option<Vec<u8>>,
+    pub had_lock: bool,
 }
 
 /// `bun install` argv: `--frozen-lockfile` when the checkout carries one,
@@ -3038,14 +3086,13 @@ pub(crate) fn frozen_install_args(has_lock: bool) -> Vec<String> {
     args
 }
 
-/// True when a failed frozen install complains about the lockfile (bun's
-/// `lockfile had changes, but lockfile is frozen`): `package.json` and
-/// `bun.lock` disagree, so an unfrozen retry can regenerate the lockfile.
-/// Any other failure (an unknown package, the network, a bun crash) is
-/// not a mismatch and must surface as-is.
+/// True when a failed frozen install complains that the lockfile disagrees
+/// with `package.json` (bun's `lockfile had changes, but lockfile is
+/// frozen`): an unfrozen retry can regenerate the lockfile. Matched
+/// tightly — any other failure (an unknown package, the network, a bun
+/// crash) must surface as-is and never trigger a pointless retry.
 pub(crate) fn is_lockfile_mismatch(output: &str) -> bool {
-    let lower = output.to_lowercase();
-    lower.contains("lockfile") && lower.contains("frozen")
+    output.to_lowercase().contains("lockfile had changes")
 }
 
 /// Run `bun install`, retrying once without `--frozen-lockfile` when a
@@ -3053,9 +3100,9 @@ pub(crate) fn is_lockfile_mismatch(output: &str) -> bool {
 /// given its owned argv and answers the combined streams on success or
 /// failure. Returns the winning output: `refreshed` is true only when
 /// the unfrozen retry succeeded, so the caller persists the regenerated
-/// `bun.lock`. A refresh that also fails returns the retry's output — it
-/// names the real problem (an unknown package, a network failure) — and
-/// nothing is committed.
+/// `bun.lock`. A refresh that also fails returns both outputs — the
+/// retry's first, so the error still names the real problem (an unknown
+/// package, a network failure) — and nothing is committed.
 pub(crate) async fn install_with_refresh<F, Fut>(
     has_lock: bool,
     mut run: F,
@@ -3073,7 +3120,9 @@ where
                     format!("{out}\nlockfile was stale; refreshed with `bun install`\n{retry}"),
                     true,
                 )),
-                Err(retry) => Err(retry),
+                Err(retry) => Err(format!(
+                    "{retry}\nplain `bun install` retry also failed after a lockfile mismatch:\n{out}"
+                )),
             }
         }
         Err(out) => Err(out),
@@ -5225,11 +5274,12 @@ exit 0
         script
     }
 
-    /// A fake `bun` that emulates the stale-lockfile failure: while
-    /// `$STATE/frozen-fail` exists, frozen installs fail with bun's
-    /// lockfile message and unfrozen installs write a fresh `bun.lock`;
-    /// while `$STATE/always-fail` exists, every install fails naming an
-    /// unknown package. Argv is journaled like [`install_fake_bun`].
+    /// A fake `bun` that emulates lockfile installs: frozen installs fail
+    /// with bun's lockfile message while `$STATE/frozen-fail` exists;
+    /// every successful unfrozen install writes a fresh `bun.lock`, like
+    /// real bun. While `$STATE/always-fail` exists, every install fails
+    /// naming an unknown package. Argv is journaled like
+    /// [`install_fake_bun`].
     fn install_fake_bun_lockfile(state: &Path) -> PathBuf {
         let script = state.join("fake-bun-lock");
         // Atomic install like the cello fake above: execs must never catch
@@ -5240,7 +5290,9 @@ exit 0
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{s}/build-calls.log\"\n\
                  if [ -f \"{s}/always-fail\" ]; then\n  echo \"error: 404 - 'left-pad-xyz' is not in the npm registry\"\n  exit 1\nfi\n\
-                 if [ -f \"{s}/frozen-fail\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--frozen-lockfile\" ]; then\n      echo \"error: lockfile had changes, but lockfile is frozen\"\n      exit 1\n    fi\n  done\n  printf 'refreshed-lockfile-v2\\n' > ./bun.lock\nfi\nexit 0\n",
+                 frozen=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--frozen-lockfile\" ]; then frozen=1; fi\ndone\n\
+                 if [ \"$frozen\" = 1 ]; then\n  if [ -f \"{s}/frozen-fail\" ]; then\n    echo \"error: lockfile had changes, but lockfile is frozen\"\n    exit 1\n  fi\n\
+                 else\n  printf 'fresh-lockfile-v2\\n' > ./bun.lock\nfi\nexit 0\n",
                 s = state.display(),
             ),
         )
@@ -5323,8 +5375,23 @@ exit 0
         let work_lock =
             std::fs::read_to_string(data.path().join("work").join(&app.slug).join("bun.lock"))
                 .unwrap();
-        assert_eq!(work_lock, "refreshed-lockfile-v2\n");
-        // ...and the platform committed it back with a clear identity.
+        assert_eq!(work_lock, "fresh-lockfile-v2\n");
+        // ...and the platform committed it back after the build and gate,
+        // with a clear identity — as its own journal step.
+        let names: Vec<&str> = outcome.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "worktree",
+                "install",
+                "build",
+                "gate",
+                "deploy-root",
+                "lockfile",
+                "deploy",
+                "migrate"
+            ]
+        );
         let bare = manifest::mirror_path(&cfg, "grocery");
         let head = manifest::head_of(&bare)
             .await
@@ -5350,7 +5417,7 @@ exit 0
             "Refresh bun.lock (package.json changed)"
         );
         assert!(
-            outcome.log_tail.contains("refreshed bun.lock committed"),
+            outcome.log_tail.contains("installed bun.lock committed"),
             "the journal names the commit: {}",
             outcome.log_tail
         );
@@ -5392,14 +5459,157 @@ exit 0
             !calls.lines().any(|l| l == "install"),
             "no plain retry when the lockfile agrees: {calls}"
         );
+        let names: Vec<&str> = outcome.steps.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            !names.contains(&"lockfile"),
+            "no refresh, no lockfile step: {names:?}"
+        );
         let bare = manifest::mirror_path(&cfg, "grocery");
         let head = manifest::head_of(&bare).await.unwrap();
         assert_eq!(head.as_deref(), Some(sha.as_str()), "no refresh, no commit");
         assert!(
-            !outcome.log_tail.contains("refreshed"),
-            "the journal names no refresh: {}",
+            !outcome.log_tail.contains("installed bun.lock"),
+            "the journal names no commit: {}",
             outcome.log_tail
         );
+    }
+
+    /// A repo with no lockfile gets one committed: the first install runs
+    /// plain and writes it, the platform commits it as an addition, and
+    /// the next deploy installs frozen with no new commit.
+    #[tokio::test]
+    async fn install_adds_a_missing_lockfile_and_next_deploy_is_frozen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_tree(
+            &cfg,
+            &store,
+            &sync,
+            "grocery",
+            vec![
+                write(
+                    "dist/wrangler.json",
+                    r#"{"name":"t","main":"index.js","compatibility_date":"2026-01-01"}"#,
+                ),
+                write(
+                    "package.json",
+                    r#"{"name":"t","scripts":{"build":"echo built"},"dependencies":{"left-pad-xyz":"1.0.0"}}"#,
+                ),
+            ],
+        )
+        .await;
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10214);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        let cello = install_fake_cello(state.path());
+        let bun = install_fake_bun_lockfile(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = migrate_settings(&data, state.path(), &cello);
+        settings.bun_bin = bun.to_string_lossy().into_owned();
+        let deployer = Deployer::new(settings, 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        let bare = manifest::mirror_path(&cfg, "grocery");
+        let head = manifest::head_of(&bare)
+            .await
+            .unwrap()
+            .expect("an added lockfile head");
+        assert_ne!(head, sha, "the addition lands as a new commit");
+        let gd = format!("--git-dir={}", bare.display());
+        let subject = manifest::run_git(
+            &[&gd, "log", "-1", "--format=%s", &head],
+            &[],
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(subject.trim(), "Add bun.lock (package.json changed)");
+        assert!(
+            outcome.log_tail.contains("installed bun.lock committed"),
+            "the journal names the commit: {}",
+            outcome.log_tail
+        );
+        // The next deploy installs frozen off the committed lockfile: one
+        // frozen call, no new commit.
+        let state2 = tempfile::tempdir().unwrap();
+        let cello2 = install_fake_cello(state2.path());
+        let bun2 = install_fake_bun_lockfile(state2.path());
+        let mut settings2 = migrate_settings(&data, state2.path(), &cello2);
+        settings2.bun_bin = bun2.to_string_lossy().into_owned();
+        let deployer2 = Deployer::new(settings2, 1);
+        let second = deployer2
+            .deploy(&pool, &store, &cfg, &sync, &app, &head)
+            .await
+            .unwrap();
+        assert_eq!(second.status, "success", "error: {:?}", second.error);
+        let calls2 = std::fs::read_to_string(state2.path().join("build-calls.log")).unwrap();
+        assert!(
+            calls2.lines().any(|l| l == "install --frozen-lockfile"),
+            "the next deploy installs frozen: {calls2}"
+        );
+        assert!(
+            !calls2.lines().any(|l| l == "install"),
+            "no plain install once the lockfile agrees: {calls2}"
+        );
+        let head2 = manifest::head_of(&bare).await.unwrap();
+        assert_eq!(head2.as_deref(), Some(head.as_str()), "no new commit");
+    }
+
+    /// Previews never commit to main: a preview deploy over a stale
+    /// lockfile refreshes its own worktree and journals that, while the
+    /// repo head stays put for the live deploy to do the commit.
+    #[tokio::test]
+    async fn preview_deploy_refreshes_worktree_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_stale_lock_tree(&cfg, &store, &sync).await;
+        let (_ddir, pool) = test_pool().await;
+        let mut app = test_app(10215);
+        app.preview_sha = Some(sha.clone());
+        app.preview_updated_at = Some(1);
+        app.preview_port = Some(19001);
+        app.preview_internal_port = Some(19002);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join("frozen-fail"), "").unwrap();
+        let cello = install_fake_cello(state.path());
+        let bun = install_fake_bun_lockfile(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = migrate_settings(&data, state.path(), &cello);
+        settings.bun_bin = bun.to_string_lossy().into_owned();
+        let deployer = Deployer::new(settings, 1);
+        let outcome = deployer
+            .deploy_preview(&pool, &store, &cfg, &sync, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        let names: Vec<&str> = outcome.steps.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.contains(&"lockfile"),
+            "the refresh is journaled: {names:?}"
+        );
+        assert!(
+            outcome.log_tail.contains("previews never commit to main"),
+            "the journal says the worktree only was refreshed: {}",
+            outcome.log_tail
+        );
+        let bare = manifest::mirror_path(&cfg, "grocery");
+        let head = manifest::head_of(&bare).await.unwrap();
+        assert_eq!(head.as_deref(), Some(sha.as_str()), "main never moves");
     }
 
     /// A refresh that fails (an unknown package) fails the deploy with the
@@ -5436,6 +5646,12 @@ exit 0
             error.contains("left-pad-xyz"),
             "the failure names the unknown package: {error}"
         );
+        let calls = std::fs::read_to_string(state.path().join("build-calls.log")).unwrap();
+        assert_eq!(
+            calls.lines().filter(|l| l.starts_with("install")).count(),
+            1,
+            "a non-mismatch never retries: {calls}"
+        );
         let bare = manifest::mirror_path(&cfg, "grocery");
         let head = manifest::head_of(&bare).await.unwrap();
         assert_eq!(head.as_deref(), Some(sha.as_str()), "no refresh, no commit");
@@ -5460,6 +5676,10 @@ exit 0
         ));
         assert!(!is_lockfile_mismatch(
             "error: 404 - 'left-pad-xyz' is not in the npm registry"
+        ));
+        // Frozen-adjacent, but not a disagreement: no retry.
+        assert!(!is_lockfile_mismatch(
+            "error: lockfile is frozen, refusing to write"
         ));
         assert!(!is_lockfile_mismatch(""));
     }
@@ -5528,7 +5748,11 @@ exit 0
         .unwrap_err();
         assert!(
             err.contains("'y'"),
-            "the refresh failure names its cause: {err}"
+            "the refresh failure names its cause first: {err}"
+        );
+        assert!(
+            err.contains("lockfile had changes"),
+            "the frozen output rides along: {err}"
         );
 
         let calls = std::cell::Cell::new(0usize);

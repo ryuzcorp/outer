@@ -7,13 +7,13 @@ description: Move commits through queue, build, gate, migrations, and Cello depl
 
 1. Queue behind the host's single build semaphore (sized at half the CPUs); there is no per-owner or per-plan priority.
 2. Check out the commit into the app's work directory with `checkout --force clean -ffdx -e node_modules`.
-3. Run `bun install` (with `--frozen-lockfile` when a lockfile is present), skipped on matching `package.json`/`bun.lock` hashes; each step times out after 120 s. A frozen install that fails on the lockfile retries once without the flag in the same sandbox, and the regenerated `bun.lock` is committed back to the app's repo as `Outer platform` (`Refresh bun.lock (package.json changed)`), so the next build installs frozen and reproducibly. Any other install failure (an unknown package, the network) fails the deploy with its own output and commits nothing.
+3. Run `bun install` (with `--frozen-lockfile` when a lockfile is present), skipped on matching `package.json`/`bun.lock` hashes; each step times out after 120 s. A frozen install that fails with `lockfile had changes` retries once without the flag in the same sandbox; the new or regenerated lockfile is committed back after a passing build and gate (step 5b below). Any other install failure (an unknown package, the network) fails the deploy with its own output and commits nothing.
 4. Run `bun run build`; wrangler validation rejects unknown config keys by name (full list: [Accepted config keys](/agents/platform/config-keys)).
 5. Pass the moderation gate; nothing uploads before it passes.
+5b. Commit the install's new or regenerated `bun.lock` back to the app's repo as `Outer platform` (`Add bun.lock` for a missing lockfile, `Refresh bun.lock` for a stale one, both with `(package.json changed)`), so the next build installs frozen and reproducibly. Only live deploys commit, and only after a passing build and gate — failed or blocked deploys never touch main, and previews only refresh their own worktree. The commit never fails the deploy; a moved head or an unreadable lockfile just leaves it to the next deploy.
 6. Apply D1 migrations scoped by key: before upload when the live version declares every database being migrated, otherwise upload, wake, confirm the fleet adopted the new version over `POST /reload` (bounded at 60 s), then migrate. A fleet that never reports the new version fails the deploy at the migrate step without running `cello d1`.
 7. Deploy with Cello, then poll fleet health; a failed step or health check keeps the previous version serving.
 8. Expect wiped worktrees: sleep, failed builds, and deletes remove everything except `node_modules`.
-
 ## Watch a deploy to its terminal state
 
 1. Watch `commit` move from `queued` through terminal states.
@@ -22,7 +22,7 @@ description: Move commits through queue, build, gate, migrations, and Cello depl
 
 ## Add or remove a dependency
 
-Edit only `package.json` (add the package, bump or drop the version) and run the normal `stage`/`check`/`ship` flow — never hand-write `bun.lock`. `check` refreshes a stale lockfile in the sandbox and reports `lockfile_refreshed: true`; shipping then deploys it and the platform commits the refreshed lockfile. A refresh that fails (an unknown package) fails the step with the package named, so read the error and fix `package.json`.
+Edit only `package.json` (add the package, bump or drop the version) and run the normal `stage`/`check`/`ship` flow — never hand-write `bun.lock`. A repo with no lockfile gets one created and committed; a stale one is refreshed the same way. `check` refreshes in the sandbox and reports `lockfile_refreshed: true`; shipping then deploys it and the platform commits the lockfile after the build and gate pass. A refresh that fails (an unknown package) fails the step with the package named, so read the error and fix `package.json`.
 
 `bun.lock` reads through `read_files`, by path or by listing the tree. It stays out of `search_code` results unless `include_generated: true`, and out of the `open_app` tree — that is noise filtering, not access control.
 
