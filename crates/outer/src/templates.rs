@@ -21,7 +21,7 @@ use crate::store::Store;
 pub const TEMPLATES_URL: &str = "https://github.com/ryuzcorp/outer-templates";
 /// The pinned commit `outer templates sync` vendors. Repinning is a
 /// one-line change, then `outer templates sync`.
-pub const TEMPLATES_SHA: &str = "6ac50f659eaccdb07f733bb5dbe13d90c9d2c8d3";
+pub const TEMPLATES_SHA: &str = "ea177902dcfd825fce7d2f90387fd87abb9b025f";
 
 /// The store pointer to the vendored bundle.
 const CURRENT_KEY: &str = "outer/templates/current.json";
