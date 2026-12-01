@@ -1,6 +1,8 @@
-# External uptime check (L-24): no new account anywhere. GitHub runs this
-# on a schedule and emails the repo owner when a scheduled run fails, so a
-# failing probe pages without a monitor subscription.
+# Secondary uptime check (L-24), from outside Cloudflare. GitHub throttles
+# this schedule to a few runs a day, so the pager is the outer-uptime Worker
+# (deploy/uptime: one-minute cron, email on down and recovery) plus a
+# Cloudflare tunnel-health notification. This job stays as the probe that
+# doesn't depend on Cloudflare: a failed run makes GitHub email the owner.
 #
 # Probes: /health (liveness), /ready (db + snapshot lineage) and one MCP
 # `initialize` POST (the directory clients' first call). Each probe retries
