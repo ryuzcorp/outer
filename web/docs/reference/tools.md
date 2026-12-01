@@ -279,20 +279,20 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated �
 ## `stage`
 
 - **Access:** signed in
-- **Description:** Stage file changes into your per-app draft without deploying: writes, exact-match edits, line edits, inserts, a patch, deletes and moves — every commit shape, with optional per-file expect_blob CAS. No deploy, no code change. A patch stages alone, never mixed.
+- **Description:** Stage file changes into your per-app draft without deploying: writes, exact-match edits, line edits, inserts, a patch, deletes and moves — every commit shape, with optional per-file expect_blob CAS. No deploy, no code change. A patch stages alone, never mixed. Write/delete rules span the whole draft, not one call: a path may be written only once, and a written or deleted path cannot be edited, inserted into, or deleted again — even in a later call. Put the final content in one write, or ship/discard the draft and start over.
 
 **Input:**
 
 | Property | Type | Required | Description |
 | --- | --- | --- | --- |
 | `app` | string | yes | The app slug. |
-| `deletes` | array of string | no | Paths to delete. |
-| `edits` | array of object | no | Exact-match replacements in existing files. |
-| `inserts` | array of object | no | Insertions after a line (0 is the top). |
-| `line_edits` | array of object | no | Line-range replacements (inclusive, 1-based read_files numbering). |
+| `deletes` | array of string | no | Paths to delete. Never for a path written or edited anywhere in this draft. |
+| `edits` | array of object | no | Exact-match replacements in existing files. Several edits may share a path, but never one written or deleted anywhere in this draft; never mix exact edits with line edits or inserts on one path. |
+| `inserts` | array of object | no | Insertions after a line (0 is the top). Never for a path written or deleted anywhere in this draft. |
+| `line_edits` | array of object | no | Line-range replacements (inclusive, 1-based read_files numbering). Never for a path written or deleted anywhere in this draft, and never mixed with exact edits on one path. |
 | `moves` | array of object | no | File renames. |
 | `patch` | string | no | One unified diff, or a `*** Begin Patch` block. A draft carrying a patch carries nothing else: stage it alone, then ship. |
-| `writes` | array of object | no | Full-file writes (new files or replacements). |
+| `writes` | array of object | no | Full-file writes (new files or replacements). One write per path for the whole draft: a second write to a staged path is refused, even in a later call — put the final content in one write. |
 
 ## `check`
 

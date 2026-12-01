@@ -157,6 +157,19 @@ fn strip_log_prefix(line: &str) -> &str {
     split_log_prefix(line).1
 }
 
+/// True for cello transport telemetry the app's code cannot act on: hyper
+/// reports a client that disconnected mid-request (`connection closed
+/// before message completed`) or a header read that timed out (`read header
+/// from client ...`), and cello rate-limits those into `WARN ...
+/// event="http_connection_failures"` summaries. They carry no app failure,
+/// so the user-facing log readers skip them; persistence keeps every line.
+fn is_transport_noise(line: &str) -> bool {
+    let body = strip_log_prefix(line);
+    body.contains("http_connection_failures")
+        || body.contains("connection closed before message completed")
+        || body.contains("read header from client")
+}
+
 fn is_error_start(line: &str) -> bool {
     let (level, text) = split_log_prefix(line);
     // A tracing `ERROR` line is an error even when the stripped body
@@ -924,6 +937,9 @@ pub async fn read_filtered(
         }
     }
     let mut entries: Vec<(u64, (i64, String, String))> = by_seq.into_iter().collect();
+    // Cello transport telemetry reads as routine client behavior, never as
+    // an app failure: hide it before paging so pages stay full.
+    entries.retain(|(_, (_, _, line))| !is_transport_noise(line));
     match cursor {
         LogCursor::Since(seq) => {
             entries.retain(|(s, _)| *s > seq);
@@ -1129,7 +1145,10 @@ pub async fn read_merged(
             );
         }
     }
-    let entries: Vec<(u64, (i64, String, String))> = by_seq.into_iter().collect();
+    let mut entries: Vec<(u64, (i64, String, String))> = by_seq.into_iter().collect();
+    // Same transport-telemetry hiding as read_filtered: the MCP app_logs
+    // tool reads through here.
+    entries.retain(|(_, (_, _, line))| !is_transport_noise(line));
     // `tail` is newest-first in spirit: ring order is chronological, so
     // the newest `limit` are the last ones.
     let entries = match since {
@@ -1558,6 +1577,31 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    #[test]
+    fn transport_noise_matches_cello_hyper_telemetry() {
+        // The exact shapes cello emits (hyper Display + the rate-limited
+        // WARN summary), with and without the tracing prefix.
+        assert!(is_transport_noise(
+            "2026-12-01T10:00:00.000Z  WARN cello::http: event=\"http_connection_failures\" total=3 since_last=2 cause=\"incomplete_message\" error=connection closed before message completed \"HTTP connections failed\""
+        ));
+        assert!(is_transport_noise(
+            "WARN cello::http: event=\"http_connection_failures\" error=read header from client timeout after 30s \"HTTP connections failed\""
+        ));
+        assert!(is_transport_noise(
+            "ERROR hyper::proto::h1::io: connection closed before message completed"
+        ));
+        // Ordinary app output is never noise — even when it mentions
+        // errors, clients, or timeouts in its own words.
+        assert!(!is_transport_noise("serving on :8080"));
+        assert!(!is_transport_noise("Error: kaboom"));
+        assert!(!is_transport_noise(
+            "INFO app: client timeout loading feed, retrying"
+        ));
+        assert!(!is_transport_noise(
+            "ERROR cello::console: ERROR Error: connection closed by visitor handler"
+        ));
+    }
+
     #[tokio::test]
     async fn flush_persists_groups_and_prunes() {
         use crate::fleet::supervisor::{LogRing, LogStream};
@@ -1876,6 +1920,66 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["line"], "hello persisted");
         assert_eq!(lines[0]["seq"], 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn read_merged_hides_transport_noise_but_keeps_app_lines() {
+        use crate::fleet::supervisor::{LogRing, LogStream};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let app_id = "app1";
+        let mut ring = LogRing::new(2000);
+        for line in [
+            "serving on :8080",
+            "WARN cello::http: event=\"http_connection_failures\" total=3 since_last=2 cause=\"incomplete_message\" error=connection closed before message completed \"HTTP connections failed\"",
+            "GET / 200",
+            "ERROR hyper::proto::h1::io: connection closed before message completed",
+            "Error: kaboom",
+        ] {
+            ring.push(LogStream::Stderr, line.to_string());
+        }
+        let entries: Vec<LogEntry> = ring.tail(10);
+        flush_fleet(&pool, app_id, &entries).await.unwrap();
+        // Persistence keeps every line: only the readers hide noise.
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_log WHERE app_id = ?1")
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 5);
+        let dir2 = tempfile::tempdir().unwrap();
+        let fleets = FleetManager::new(crate::fleet::manager::ManagerSettings {
+            data_dir: dir2.path().to_path_buf(),
+            cello_bin: "cello".to_string(),
+            storage: crate::fleet::manager::FleetStorage {
+                endpoint: "http://127.0.0.1:1".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "b".to_string(),
+                credentials: crate::store::credentials::CredentialSource::Static {
+                    access_key_id: "k".to_string(),
+                    secret_access_key: "s".to_string(),
+                },
+            },
+            cgroups: None,
+            memory_max_bytes: 0,
+            cpu_max: "1".to_string(),
+            sleep_after: std::time::Duration::from_secs(60),
+            credential_refresh_after: std::time::Duration::from_secs(60),
+            wake_timeout: std::time::Duration::from_secs(1),
+            wake_concurrency: 1,
+            secrets_key: crate::secrets::SecretsKey::test_key(),
+            always_on_max: 10,
+            preview_max: 20,
+        });
+        let lines = read_merged(&pool, &fleets, app_id, "ghost", None, 100).await;
+        let kept: Vec<&str> = lines
+            .iter()
+            .map(|l| l["line"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(kept, vec!["serving on :8080", "GET / 200", "Error: kaboom"]);
         pool.close().await;
     }
 

@@ -3,7 +3,7 @@ title: Store data in D1
 description: D1 on Outer — the binding, migration order, query API, console grid, and backup summary.
 ---
 
-The template ships with D1 on by default. Copy `pages/index.server.ts`: a loader that reads D1 and one action (an `intent` field tells forms apart) that writes it. The person-facing guide is [Save app data in a database](/backend/database).
+The template ships with D1 on by default. For the working loader/action shape, run `add_example {app, name: "list-form"}` and copy `pages/tasks.server.ts`: a loader that reads D1 plus one action (an `intent` field tells forms apart) that writes it. The template's own `pages/index.server.ts` only sets head tags — it has no loader. The person-facing guide is [Save app data in a database](/backend/database).
 
 ## Use the declared binding
 
