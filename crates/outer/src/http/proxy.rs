@@ -3746,7 +3746,7 @@ mod tests {
     }
 
     /// Evasion attempts through the webhook bypass stay locked and never
-    /// reach the fleet: dot segments, encoded dots/slashes/backslashes,
+    /// reach the fleet: dot segments, encoded NUL/dots/slashes/backslashes,
     /// doubled slashes and backslashes are not canonical webhook paths, so
     /// the gate answers before any wake or forward. So do non-allowlisted
     /// methods (OPTIONS preflights, TRACE) on the real webhook path.
@@ -3762,6 +3762,7 @@ mod tests {
             "/webhooks/../admin",
             "/webhooks/%2e%2e/admin",
             "/webhooks/..%2fadmin",
+            "/webhooks/x%00",
         ] {
             let req = visitor(
                 Request::builder()

@@ -410,7 +410,7 @@ pub fn sanitize_next(raw: &str) -> &str {
 ///   GET to a webhook path still gets the lock page, never app content;
 ///   webhooks are server to server, so there is no preflight to allow.
 /// - Only canonical paths: no `.`/`..` segments, no `//`, no backslashes,
-///   and no percent-encoded dot, slash or backslash. The proxy forwards
+///   and no percent-encoded NUL, dot, slash or backslash. The proxy forwards
 ///   the raw path, so a non-canonical path that passed here could reach
 ///   the app as a different route after a downstream router normalizes
 ///   it — such requests simply stay gated, nothing is rewritten.
@@ -437,8 +437,9 @@ fn hex_val(byte: u8) -> u8 {
 }
 
 /// Whether `path` is canonical webhook form: no `.`/`..` segments, no empty
-/// segments (`//`), no backslashes, and no percent-encoded dot, slash or
-/// backslash (`%2e`, `%2f`, `%5c`, any case). Anything else stays gated.
+/// segments (`//`), no backslashes, and no percent-encoded NUL, dot, slash
+/// or backslash (`%00`, `%2e`, `%2f`, `%5c`, any case). Anything else stays
+/// gated.
 fn is_canonical_webhook_path(path: &str) -> bool {
     if path.contains("//") || path.contains('\\') {
         return false;
@@ -455,7 +456,7 @@ fn is_canonical_webhook_path(path: &str) -> bool {
         if bytes[i] == b'%' && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit()
         {
             let decoded = hex_val(bytes[i + 1]) * 16 + hex_val(bytes[i + 2]);
-            if decoded == 0x2e || decoded == 0x2f || decoded == 0x5c {
+            if decoded == 0x00 || decoded == 0x2e || decoded == 0x2f || decoded == 0x5c {
                 return false;
             }
             i += 3;
@@ -827,6 +828,8 @@ mod tests {
             "/webhooks/%2fadmin",
             "/webhooks/%5cadmin",
             "/webhooks/%5Cadmin",
+            "/webhooks/x%00",
+            "/webhooks/%00",
             "/webhooks\\/stripe",
         ] {
             assert!(!is_webhook_bypass(&Method::POST, path), "{path}");
