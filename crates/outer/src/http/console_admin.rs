@@ -20,7 +20,9 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{admin_guard, admin_guard_fresh, audit_mutation, nostore_json, ok_json};
+use super::console::{
+    admin_guard, admin_guard_fresh, audit_mutation, check_write_rate_limit, nostore_json, ok_json,
+};
 use super::console_actions::tool_response;
 use super::AppState;
 use crate::auth::AccountRow;
@@ -324,6 +326,12 @@ async fn api_ban(
         Err(res) => return *res,
     };
     let started = crate::auth::now_ms();
+    // Bans share the account-write ledger with unbans and deletes: a stolen
+    // session cannot spray them. Unknown targets consume the ledger — the
+    // limit answers before any lookup, like the unban/delete paths.
+    if let Err(res) = check_write_rate_limit(&mcp.pool, &account.email).await {
+        return *res;
+    }
     let target = crate::auth::normalize_email(&body.email);
     let reason = super::console::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
@@ -1052,6 +1060,61 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+    /// Bans share the account-write ledger with unbans and deletes: ghost
+    /// targets consume it, and the 31st write — on any of the three
+    /// endpoints — answers 429.
+    #[tokio::test]
+    async fn ban_is_rate_limited_with_unban_and_delete() {
+        let (app, pool) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_user(&pool, "ana@example.com", now).await;
+        seed_user(&pool, "owner@example.com", now).await;
+        let admin = login(&pool, "owner@example.com").await;
+        let limit = super::super::console::WRITE_LIMIT as usize;
+        // Unknown targets consume the ledger: the limit answers before any
+        // lookup, like the unban/delete paths.
+        for i in 0..limit {
+            let (status, _) = send(
+                &app,
+                post_json(
+                    "/api/console/admin/accounts/ban",
+                    &admin,
+                    serde_json::json!({"email": format!("ghost{i}@example.com"), "reason": "spam"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/accounts/ban",
+                &admin,
+                serde_json::json!({"email": "ghost31@example.com", "reason": "spam"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "rate_limited"
+        );
+        // Same ledger, same admin: unban is limited too.
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/users/unban",
+                &admin,
+                serde_json::json!({"email": "ghost@example.com", "reason": "appeal"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "rate_limited"
+        );
     }
     #[tokio::test]
     async fn stats_match_queue_after_review() {

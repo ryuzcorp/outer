@@ -22,6 +22,15 @@ pub struct CheckoutSession {
     pub id: String,
     pub url: String,
 }
+/// How a stored subscription reads at Stripe right now (see
+/// [`StripeClient::subscription_liveness`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubscriptionLiveness {
+    /// Still billable, carrying the live object (for its `created` stamp).
+    Live(serde_json::Value),
+    /// A 404 `resource_missing` or a terminal status: nothing left to bill.
+    Gone,
+}
 
 /// Percent-encode one `application/x-www-form-urlencoded` value: UTF-8
 /// bytes, `A-Za-z0-9*-._` pass through, space becomes `+`, the rest `%XX`
@@ -294,6 +303,136 @@ impl StripeClient {
         Err(anyhow::anyhow!(
             "stripe DELETE /v1/subscriptions/{id} answered {status}: {body}"
         ))
+    }
+    /// How a stored subscription reads at Stripe right now: `GET
+    /// /v1/subscriptions/{id}` (same call as [`Self::retrieve_subscription`]).
+    /// `Live` carries the object; `Gone` is a 404 `resource_missing` or a
+    /// terminal status (`canceled`, `incomplete_expired` — the same rule as
+    /// [`Self::list_subscriptions`]). Anything else (transport, 5xx, a
+    /// surprising 404, an unparseable body) is an error the caller fails
+    /// closed on: callers must never read "gone" from an outage.
+    pub async fn subscription_liveness(&self, id: &str) -> anyhow::Result<SubscriptionLiveness> {
+        let res = self
+            .http
+            .get(format!("{}/v1/subscriptions/{id}", self.api_base))
+            .header("Authorization", self.auth())
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .send()
+            .await?;
+        let status = res.status();
+        let body = res.text().await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let missing = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(|err| err.get("code"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                == Some("resource_missing".to_string());
+            if missing {
+                return Ok(SubscriptionLiveness::Gone);
+            }
+            return Err(anyhow::anyhow!(
+                "stripe /v1/subscriptions/{id} answered {status}: {body}"
+            ));
+        }
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "stripe /v1/subscriptions/{id} answered {status}: {body}"
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        let live = value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|s| s != "canceled" && s != "incomplete_expired");
+        if live {
+            Ok(SubscriptionLiveness::Live(value))
+        } else {
+            Ok(SubscriptionLiveness::Gone)
+        }
+    }
+
+    /// The newest paid invoice for a subscription, if any: `GET
+    /// /v1/invoices?subscription={id}&status=paid&limit=1` (docs:
+    /// <https://docs.stripe.com/api/invoices/list>). The duplicate-subscription
+    /// cleanup refunds this invoice's payment intent. `None` is "nothing paid
+    /// yet" (a trial with no charge); transport, 5xx and unparseable bodies
+    /// are errors the caller fails closed on.
+    pub async fn latest_paid_invoice(
+        &self,
+        subscription_id: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let query = format!(
+            "subscription={}&status=paid&limit=1",
+            form_encode(subscription_id)
+        );
+        let res = self
+            .http
+            .get(format!("{}/v1/invoices?{query}", self.api_base))
+            .header("Authorization", self.auth())
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .send()
+            .await?;
+        let status = res.status();
+        let body = res.text().await?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "stripe GET /v1/invoices?subscription=… answered {status}: {body}"
+            ));
+        }
+        let page: serde_json::Value = serde_json::from_str(&body)?;
+        Ok(page
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|data| data.first())
+            .cloned())
+    }
+
+    /// Refund a paid invoice's payment intent (or its charge when the invoice
+    /// carries no intent), `POST /v1/refunds` (docs:
+    /// <https://docs.stripe.com/api/refunds/create>). The duplicate-
+    /// subscription cleanup calls this once per duplicate with a
+    /// per-account-subscription-invoice idempotency key, so a retried webhook
+    /// reuses the refund instead of paying twice. Passing neither payment is
+    /// a caller bug (an error, never a blind full refund: the call always
+    /// names exactly one payment).
+    pub async fn create_refund(
+        &self,
+        payment_intent: Option<&str>,
+        charge: Option<&str>,
+        idempotency_key: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let (field, payment) = match (payment_intent, charge) {
+            (Some(intent), _) => ("payment_intent", intent),
+            (None, Some(charge)) => ("charge", charge),
+            (None, None) => {
+                return Err(anyhow::anyhow!(
+                    "stripe POST /v1/refunds needs a payment_intent or charge"
+                ));
+            }
+        };
+        let res = self
+            .http
+            .post(format!("{}/v1/refunds", self.api_base))
+            .header("Authorization", self.auth())
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .header("Idempotency-Key", idempotency_key)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(format!("{field}={}", form_encode(payment)))
+            .send()
+            .await?;
+        let status = res.status();
+        let body = res.text().await?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "stripe POST /v1/refunds answered {status}: {body}"
+            ));
+        }
+        Ok(serde_json::from_str(&body)?)
     }
 
     /// Every subscription id on a Stripe customer that can still bill:
@@ -756,6 +895,9 @@ mod tests {
 
     struct FakeStripe {
         base: String,
+        sub_body: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        invoices: std::sync::Arc<std::sync::Mutex<String>>,
+        refunds: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, String)>>>,
         calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -778,11 +920,19 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let coupon_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let coupon_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = calls.clone();
             let seen_coupons = coupon_calls.clone();
             let seen_hits = hits.clone();
+            let sub_body = std::sync::Arc::new(std::sync::Mutex::<Option<String>>::new(None));
+            let served_sub = sub_body.clone();
+            let invoices = std::sync::Arc::new(std::sync::Mutex::new(
+                "{\"object\":\"list\",\"data\":[{\"id\":\"in_1\",\"object\":\"invoice\",\"status\":\"paid\",\"payment_intent\":\"pi_1\"}],\"has_more\":false}".to_string(),
+            ));
+            let served_invoices = invoices.clone();
+            let refunds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen_refunds = refunds.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((conn, _)) = listener.accept().await else {
@@ -791,6 +941,9 @@ mod tests {
                     let seen = seen.clone();
                     let seen_coupons = seen_coupons.clone();
                     let seen_hits = seen_hits.clone();
+                    let served_sub = served_sub.clone();
+                    let served_invoices = served_invoices.clone();
+                    let seen_refunds = seen_refunds.clone();
                     tokio::spawn(async move {
                         let mut lines = tokio::io::BufReader::new(conn);
                         let mut request_line = String::new();
@@ -803,6 +956,7 @@ mod tests {
                         let mut auth = None;
                         let mut version = None;
                         let mut content_length = 0;
+                        let mut idempotency_key: Option<String> = None;
                         loop {
                             let mut line = String::new();
                             if lines.read_line(&mut line).await.is_err() {
@@ -818,6 +972,9 @@ mod tests {
                                     "stripe-version" => version = Some(value.trim().to_string()),
                                     "content-length" => {
                                         content_length = value.trim().parse().unwrap_or(0)
+                                    }
+                                    "idempotency-key" => {
+                                        idempotency_key = Some(value.trim().to_string())
                                     }
                                     _ => {}
                                 }
@@ -847,6 +1004,48 @@ mod tests {
                             let _ = stream.write_all(response.as_bytes()).await;
                             return;
                         }
+                        // A staged subscription answers liveness reads;
+                        // otherwise the canned session below (which parses
+                        // as a live subscription).
+                        if method == "GET" && path.starts_with("/v1/subscriptions/") {
+                            let staged: Option<String> = served_sub.lock().unwrap().clone();
+                            if let Some(sub) = staged {
+                                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sub}", sub.len());
+                                let mut stream = lines.into_inner();
+                                let _ = stream.write_all(response.as_bytes()).await;
+                                return;
+                            }
+                        }
+                        // The newest-paid-invoice lookup serves the staged
+                        // page (one paid invoice by default).
+                        if method == "GET" && path.starts_with("/v1/invoices") {
+                            let page = served_invoices.lock().unwrap().clone();
+                            seen.lock().unwrap().push(RecordedCall {
+                                path: path.clone(),
+                                auth,
+                                version,
+                                body: String::new(),
+                            });
+                            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}", page.len());
+                            let mut stream = lines.into_inner();
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            return;
+                        }
+                        // Refund creations record path, key and body, then
+                        // answer a succeeded refund.
+                        if method == "POST" && path == "/v1/refunds" {
+                            seen_refunds.lock().unwrap().push((
+                                path,
+                                idempotency_key,
+                                String::from_utf8_lossy(&body).into_owned(),
+                            ));
+                            let refund =
+                                "{\"id\":\"re_1\",\"object\":\"refund\",\"status\":\"succeeded\"}";
+                            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{refund}", refund.len());
+                            let mut stream = lines.into_inner();
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            return;
+                        }
                         seen.lock().unwrap().push(RecordedCall {
                             path,
                             auth,
@@ -863,6 +1062,9 @@ mod tests {
             Self {
                 base: format!("http://127.0.0.1:{port}"),
                 calls,
+                sub_body,
+                invoices,
+                refunds,
                 coupon_calls,
                 coupon_hits: hits,
                 task,
@@ -893,6 +1095,17 @@ mod tests {
                 calls.len()
             );
             calls.pop().unwrap()
+        }
+        fn refunds(&self) -> Vec<(String, Option<String>, String)> {
+            self.refunds.lock().unwrap().clone()
+        }
+
+        fn set_subscription_body(&self, body: &str) {
+            *self.sub_body.lock().unwrap() = Some(body.to_string());
+        }
+
+        fn set_invoices(&self, page: &str) {
+            *self.invoices.lock().unwrap() = page.to_string();
         }
     }
 
@@ -1283,6 +1496,126 @@ mod tests {
             err.to_string().contains("DELETE /v1/subscriptions/sub_1"),
             "{err:#}"
         );
+    }
+    /// Liveness reads the live object: the default canned session parses as
+    /// live, a staged canceled subscription as gone.
+    #[tokio::test]
+    async fn liveness_reports_live_and_gone() {
+        let fake = FakeStripe::start().await;
+        let client = test_client(fake.base.clone(), None);
+        match client.subscription_liveness("sub_1").await.unwrap() {
+            SubscriptionLiveness::Live(object) => {
+                assert_eq!(
+                    object.get("id").and_then(serde_json::Value::as_str),
+                    Some("cs_test_1")
+                );
+            }
+            SubscriptionLiveness::Gone => panic!("expected live"),
+        }
+        fake.set_subscription_body(r#"{"id":"sub_1","status":"canceled"}"#);
+        assert_eq!(
+            client.subscription_liveness("sub_1").await.unwrap(),
+            SubscriptionLiveness::Gone
+        );
+        fake.set_subscription_body(r#"{"id":"sub_1","status":"incomplete_expired"}"#);
+        assert_eq!(
+            client.subscription_liveness("sub_1").await.unwrap(),
+            SubscriptionLiveness::Gone
+        );
+    }
+
+    /// A 404 `resource_missing` is gone; anything else (a surprising 404, a
+    /// 5xx) is an error the caller fails closed on, never a quiet "gone".
+    #[tokio::test]
+    async fn liveness_treats_missing_as_gone_and_outage_as_error() {
+        let fake = FakeCancel::start(
+            "HTTP/1.1 404 Not Found",
+            r#"{"error":{"code":"resource_missing","message":"No such subscription: 'sub_1'","type":"invalid_request_error"}}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        assert_eq!(
+            client.subscription_liveness("sub_1").await.unwrap(),
+            SubscriptionLiveness::Gone
+        );
+        let fake = FakeCancel::start(
+            "HTTP/1.1 500 Internal Server Error",
+            r#"{"error":{"message":"boom"}}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        client.subscription_liveness("sub_1").await.unwrap_err();
+    }
+
+    /// The newest paid invoice lookup returns the first list entry, and
+    /// `None` when nothing was paid yet.
+    #[tokio::test]
+    async fn latest_paid_invoice_returns_newest_paid() {
+        let fake = FakeStripe::start().await;
+        let client = test_client(fake.base.clone(), None);
+        let invoice = client
+            .latest_paid_invoice("sub_1")
+            .await
+            .unwrap()
+            .expect("default page carries a paid invoice");
+        assert_eq!(
+            invoice
+                .get("payment_intent")
+                .and_then(serde_json::Value::as_str),
+            Some("pi_1")
+        );
+        let call = fake.only();
+        assert!(
+            call.path.starts_with("/v1/invoices?"),
+            "unexpected path {}",
+            call.path
+        );
+        assert!(call.path.contains("subscription=sub_1"), "{}", call.path);
+        assert!(call.path.contains("status=paid"), "{}", call.path);
+        fake.set_invoices(r#"{"object":"list","data":[],"has_more":false}"#);
+        assert!(client.latest_paid_invoice("sub_9").await.unwrap().is_none());
+    }
+
+    /// Refunds name exactly one payment with the caller's idempotency key;
+    /// naming none is a caller bug, never a blind full refund.
+    #[tokio::test]
+    async fn refund_posts_payment_intent_with_idempotency_key() {
+        let fake = FakeStripe::start().await;
+        let client = test_client(fake.base.clone(), None);
+        let refund = client
+            .create_refund(Some("pi_1"), None, "duplicate-subscription-refund-a1-in_1")
+            .await
+            .unwrap();
+        assert_eq!(
+            refund.get("status").and_then(serde_json::Value::as_str),
+            Some("succeeded")
+        );
+        let refund = client
+            .create_refund(None, Some("ch_1"), "duplicate-subscription-refund-a1-in_2")
+            .await
+            .unwrap();
+        assert_eq!(
+            refund.get("status").and_then(serde_json::Value::as_str),
+            Some("succeeded")
+        );
+        let calls = fake.refunds();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/v1/refunds");
+        assert_eq!(
+            calls[0].1.as_deref(),
+            Some("duplicate-subscription-refund-a1-in_1")
+        );
+        assert!(calls[0].2.contains("payment_intent=pi_1"), "{}", calls[0].2);
+        assert_eq!(
+            calls[1].1.as_deref(),
+            Some("duplicate-subscription-refund-a1-in_2")
+        );
+        assert!(calls[1].2.contains("charge=ch_1"), "{}", calls[1].2);
+        client
+            .create_refund(None, None, "duplicate-subscription-refund-a1-in_3")
+            .await
+            .unwrap_err();
+        assert_eq!(fake.refunds().len(), 2, "no call on caller bug");
     }
 
     /// A loopback double just for `GET /v1/subscriptions?...`: records

@@ -80,11 +80,13 @@ impl From<sqlx::Error> for AccountError {
     }
 }
 
-/// Insert one `account_action` row, returning the insert result so
-/// admin-override paths can fail closed (a lost audit row on an admin act
-/// must surface as a 500, never a silent success).
-pub async fn try_record_account_action(
-    pool: &SqlitePool,
+/// Insert one `account_action` row inside an existing transaction, returning
+/// the insert result so the caller can fail closed (the billing webhook
+/// records its duplicate cleanups atomically with the event: a lost audit
+/// row must surface as a 500 with nothing recorded, never a silent
+/// success). The pool-based [`try_record_account_action`] delegates to this.
+pub async fn try_record_account_action_in_tx(
+    conn: &mut sqlx::SqliteConnection,
     user_id: &str,
     tool: &str,
     summary: &str,
@@ -105,9 +107,28 @@ pub async fn try_record_account_action(
     .bind(error_code)
     .bind(now_ms().saturating_sub(started_ms).max(0))
     .bind(now_ms())
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .map(|_| ())
+}
+
+/// Insert one `account_action` row, returning the insert result so
+/// admin-override paths can fail closed (a lost audit row on an admin act
+/// must surface as a 500, never a silent success).
+pub async fn try_record_account_action(
+    pool: &SqlitePool,
+    user_id: &str,
+    tool: &str,
+    summary: &str,
+    outcome: &str,
+    error_code: Option<&str>,
+    started_ms: i64,
+) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    try_record_account_action_in_tx(
+        &mut conn, user_id, tool, summary, outcome, error_code, started_ms,
+    )
+    .await
 }
 
 /// One `account_action` row (migration 0005): the account-level equivalent

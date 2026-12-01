@@ -35,7 +35,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::console::{
-    action_cursor, admin_guard_fresh, guard, nostore_json, not_found, ok_json, parse_action_cursor,
+    action_cursor, admin_guard_fresh, check_write_rate_limit, guard, nostore_json, not_found,
+    ok_json, parse_action_cursor,
 };
 use super::console_actions::tool_response;
 use super::AppState;
@@ -435,43 +436,6 @@ async fn check_list_rate_limit(
     }
 }
 
-/// Cap on account writes per admin per minute: bans, unbans and deletes
-/// share one ledger. Destructive calls stay cheap for the operator but
-/// expensive to abuse with a stolen session.
-const WRITE_LIMIT: u32 = 30;
-const WRITE_WINDOW_MS: i64 = 60_000;
-
-async fn check_write_rate_limit(
-    pool: &sqlx::SqlitePool,
-    admin_email: &str,
-) -> Result<(), Box<Response>> {
-    let now = crate::auth::now_ms();
-    match crate::auth::limits::check_and_record(
-        pool,
-        &format!("admin-users-write:{admin_email}"),
-        "console_admin_users_write",
-        WRITE_LIMIT,
-        WRITE_WINDOW_MS,
-        now,
-    )
-    .await
-    {
-        Ok(None) => Ok(()),
-        Ok(Some(retry_after_s)) => Err(nostore_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            &format!("slow down and try again in {retry_after_s}s"),
-        )
-        .into()),
-        Err(_) => Err(nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unavailable",
-            "could not check the rate limit right now",
-        )
-        .into()),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct UnbanBody {
     email: String,
@@ -687,6 +651,7 @@ async fn api_delete(
 
 #[cfg(test)]
 mod tests {
+    use super::super::console::WRITE_LIMIT;
     use super::*;
     use crate::auth::test_support::{test_config, test_pool};
     use crate::auth::{create_session, session_hash, AuthState};

@@ -265,6 +265,51 @@ impl BillingState {
             }
         }
     }
+    /// How the stored subscription reads at Stripe right now, `None` when
+    /// billing is disabled (localhost dev: no Stripe truth to read). The
+    /// duplicate-subscription cleanup fails closed on `Some(Err)` and treats
+    /// `Gone` as "adopt the new one".
+    pub async fn subscription_liveness(
+        &self,
+        id: &str,
+    ) -> Option<anyhow::Result<stripe::SubscriptionLiveness>> {
+        match self {
+            Self::Disabled { .. } => None,
+            Self::Enabled { client, .. } => Some(client.subscription_liveness(id).await),
+        }
+    }
+
+    /// The duplicate's newest paid invoice, if any, `None` when billing is
+    /// disabled. The cleanup refunds its payment intent; `None` (a trial
+    /// with no charge yet) means cancel only.
+    pub async fn latest_paid_invoice(
+        &self,
+        subscription_id: &str,
+    ) -> Option<anyhow::Result<Option<serde_json::Value>>> {
+        match self {
+            Self::Disabled { .. } => None,
+            Self::Enabled { client, .. } => Some(client.latest_paid_invoice(subscription_id).await),
+        }
+    }
+
+    /// Refund a duplicate's paid invoice, `None` when billing is disabled.
+    /// Called with a per-account-subscription-invoice idempotency key, so a
+    /// retried webhook reuses the refund instead of paying twice.
+    pub async fn create_refund(
+        &self,
+        payment_intent: Option<&str>,
+        charge: Option<&str>,
+        idempotency_key: &str,
+    ) -> Option<anyhow::Result<serde_json::Value>> {
+        match self {
+            Self::Disabled { .. } => None,
+            Self::Enabled { client, .. } => Some(
+                client
+                    .create_refund(payment_intent, charge, idempotency_key)
+                    .await,
+            ),
+        }
+    }
 
     /// Every still-billable subscription id on a Stripe customer, `None`
     /// when billing is disabled (localhost dev: nothing to cancel against).
@@ -405,6 +450,295 @@ impl Transition {
     }
 }
 
+/// What the webhook route worked out about a duplicate subscription before
+/// `apply_event` opened its transaction (see
+/// [`resolve_duplicate_subscription`]): which subscription the plan row
+/// must name, and what already happened at Stripe. The transaction
+/// revalidates against the row it actually locked (a concurrent event may
+/// have moved it) and records the matching `account_action` audit row
+/// atomically with the event.
+#[derive(Debug, Clone)]
+pub struct DuplicateCleanup {
+    /// The account carrying both subscriptions.
+    pub account_id: String,
+    /// The subscription the plan row must name afterwards: the older of the
+    /// two (the stored one wins ties), already adopted or kept below.
+    pub kept_subscription: String,
+    /// The stored subscription the decision superseded: `None` when the row
+    /// named nothing. The transaction only applies the decision while the
+    /// row still names this — a concurrent event moved it otherwise, and
+    /// the event is recorded without touching the plan.
+    pub superseded_subscription: Option<String>,
+    /// The newer duplicate, already canceled at Stripe (`None` when the
+    /// stored subscription was already gone and nothing needed canceling).
+    pub canceled_subscription: Option<String>,
+    /// The canceled duplicate's latest paid invoice, already refunded
+    /// (`None` when there was no paid invoice to refund).
+    pub refunded_invoice: Option<String>,
+}
+
+/// A subscription status that can still bill: everything but the two
+/// terminal states (the same rule `StripeClient::list_subscriptions` drops
+/// by — nothing is left to bill there).
+fn subscription_is_live(status: &str) -> bool {
+    status != "canceled" && status != "incomplete_expired"
+}
+
+/// A subscription object's `created` stamp (unix seconds), for keeping the
+/// older of two live duplicates.
+fn subscription_created(object: &serde_json::Value) -> Option<i64> {
+    object.get("created").and_then(serde_json::Value::as_i64)
+}
+
+/// Cancel one side of a duplicate and refund its latest paid invoice: the
+/// cancel's per-account-subscription key and the refund's
+/// per-account-subscription-invoice key make a retried webhook safe (Stripe
+/// reuses the cancel/refund instead of moving money twice). Returns the
+/// refunded invoice id, or `None` when nothing was paid yet (a trial with
+/// no charge). Any Stripe failure is an error: the route 500s, nothing is
+/// recorded, and Stripe retries.
+async fn cancel_and_refund_duplicate(
+    billing: &BillingState,
+    account_id: &str,
+    subscription_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let no_billing = || anyhow::anyhow!("billing is not enabled");
+    let cancel_key = format!("duplicate-subscription-{account_id}-{subscription_id}");
+    match billing
+        .cancel_subscription(subscription_id, &cancel_key)
+        .await
+    {
+        Some(Ok(_)) => {}
+        Some(Err(err)) => {
+            return Err(err.context(format!(
+                "duplicate cleanup: cancel {subscription_id} failed"
+            )));
+        }
+        None => return Err(no_billing()),
+    }
+    let invoice = match billing.latest_paid_invoice(subscription_id).await {
+        Some(Ok(invoice)) => invoice,
+        Some(Err(err)) => {
+            return Err(err.context(format!(
+                "duplicate cleanup: latest invoice for {subscription_id} failed"
+            )));
+        }
+        None => return Err(no_billing()),
+    };
+    let Some(invoice) = invoice else {
+        return Ok(None);
+    };
+    let invoice_id = invoice
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let intent = invoice.get("payment_intent").and_then(str_or_id);
+    let charge = invoice.get("charge").and_then(str_or_id);
+    if intent.is_none() && charge.is_none() {
+        return Ok(None);
+    }
+    let refund_key = format!("duplicate-subscription-refund-{account_id}-{invoice_id}");
+    match billing.create_refund(intent, charge, &refund_key).await {
+        Some(Ok(_)) => Ok(Some(invoice_id)),
+        Some(Err(err)) => {
+            Err(err.context(format!("duplicate cleanup: refund {invoice_id} failed")))
+        }
+        None => Err(no_billing()),
+    }
+}
+
+/// Work out a duplicate subscription before `apply_event` opens its
+/// transaction. Two concurrent Checkouts while Free can both be paid, and
+/// pre-guard duplicates exist: when an upgrade-shaped webhook
+/// (`created`/`updated` to `active`/`trialing`, or `checkout.completed`)
+/// names a different subscription than the account's stored one, and the
+/// stored one is still live at Stripe, the older subscription is kept and
+/// the newer one is canceled immediately and its latest paid invoice
+/// refunded, so the customer is not double-charged. The kept side never
+/// sees a Stripe call. When the stored one is not live anymore, the new
+/// one is adopted as today (no Stripe writes, just the decision).
+///
+/// Everything Stripe happens here, before any database write, so the fail-
+/// safe matches the existing webhook convention: a Stripe failure is an
+/// error (the route 500s with nothing recorded and Stripe retries; the
+/// idempotency keys above make the retry safe), while a recorded event
+/// always has its duplicate already dead. The transaction revalidates the
+/// decision against the locked row (see `DuplicateCleanup`).
+///
+/// Banned accounts, foreign-price subscriptions (never cancel someone's
+/// unrelated subscription) and dead event objects all resolve to `None`:
+/// today's record-and-ignore path handles them.
+pub async fn resolve_duplicate_subscription(
+    billing: &BillingState,
+    pool: &SqlitePool,
+    event_type: &str,
+    object: &serde_json::Value,
+    checkout_subscription: Option<&serde_json::Value>,
+    now_secs: i64,
+) -> anyhow::Result<Option<DuplicateCleanup>> {
+    // The upgrade-shaped event's subscription object plus how its account
+    // resolves — the same lookups the transitions below redo in-transaction.
+    let (event_sub_id, event_sub, account_id) = match event_type {
+        "customer.subscription.created" | "customer.subscription.updated" => {
+            let status = object_str(object, "status").unwrap_or_default();
+            if !matches!(status, "active" | "trialing") {
+                return Ok(None);
+            }
+            let id = object_str(object, "id").unwrap_or_default();
+            if id.is_empty() {
+                return Ok(None);
+            }
+            // The price gate runs below (after the user load); the account
+            // resolves through the stored customer first, like
+            // `apply_subscription`.
+            (id.to_string(), object, None)
+        }
+        "checkout.session.completed" => {
+            // The same guards as `apply_checkout_completed`: subscription
+            // mode, a paid status, Outer's account reference, the refetched
+            // subscription answering the session's id, and Outer's Pro price.
+            if object_str(object, "mode") != Some("subscription") {
+                return Ok(None);
+            }
+            if !matches!(
+                object_str(object, "payment_status"),
+                Some("paid") | Some("no_payment_required")
+            ) {
+                return Ok(None);
+            }
+            let account = object_str(object, "client_reference_id").or_else(|| {
+                object
+                    .get("metadata")
+                    .and_then(|meta| object_str(meta, "account_id"))
+            });
+            let Some(account) = account else {
+                return Ok(None);
+            };
+            let subscription_id = object.get("subscription").and_then(str_or_id);
+            let Some(checkout_subscription) = checkout_subscription else {
+                return Ok(None);
+            };
+            if subscription_id.is_none_or(|id| {
+                checkout_subscription
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(id)
+            }) {
+                return Ok(None);
+            }
+            let Some(pro_price) = billing.pro_price() else {
+                return Ok(None);
+            };
+            if !subscription_has_price(checkout_subscription, pro_price) {
+                return Ok(None);
+            }
+            (
+                subscription_id.unwrap_or_default().to_string(),
+                checkout_subscription,
+                Some(account.to_string()),
+            )
+        }
+        _ => return Ok(None),
+    };
+    if event_sub_id.is_empty() {
+        return Ok(None);
+    }
+    let mut conn = pool.acquire().await?;
+    let user = match &account_id {
+        Some(account) => user_by_id(&mut conn, account).await?,
+        None => {
+            let customer = event_sub.get("customer").and_then(str_or_id);
+            let user = match customer {
+                Some(customer) => user_by_customer(&mut conn, customer).await?,
+                None => None,
+            };
+            match user {
+                Some(user) => Some(user),
+                None => user_by_subscription(&mut conn, &event_sub_id).await?,
+            }
+        }
+    };
+    drop(conn);
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    if user.banned_now(now_secs) {
+        return Ok(None);
+    }
+    let stored = user.subscription.as_deref().filter(|s| !s.is_empty());
+    let Some(stored) = stored else {
+        // The first subscription adopts through the normal path.
+        return Ok(None);
+    };
+    if stored == event_sub_id {
+        return Ok(None);
+    }
+    if account_id.is_none() {
+        let Some(pro_price) = billing.pro_price() else {
+            return Ok(None);
+        };
+        if !is_pro_subscription(event_sub, Some(pro_price)) {
+            return Ok(None);
+        }
+    }
+    // A late event for an already-dead subscription is today's stale skip:
+    // only a live event can be one side of a duplicate.
+    if !event_sub
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(subscription_is_live)
+    {
+        return Ok(None);
+    }
+    let stored_object = match billing.subscription_liveness(stored).await {
+        Some(Ok(stripe::SubscriptionLiveness::Live(object))) => Some(object),
+        Some(Ok(stripe::SubscriptionLiveness::Gone)) => None,
+        Some(Err(err)) => {
+            return Err(err.context(format!(
+                "duplicate cleanup: stored subscription {stored} liveness failed"
+            )));
+        }
+        None => {
+            return Err(anyhow::anyhow!("duplicate cleanup: billing is not enabled"));
+        }
+    };
+    let Some(stored_object) = stored_object else {
+        // The stored subscription is dead at Stripe: adopt the new one as
+        // today (no Stripe writes, just the decision the transaction
+        // applies by bypassing its stale guard).
+        return Ok(Some(DuplicateCleanup {
+            account_id: user.id,
+            kept_subscription: event_sub_id,
+            superseded_subscription: Some(stored.to_string()),
+            canceled_subscription: None,
+            refunded_invoice: None,
+        }));
+    };
+    // Both sides live: keep the older subscription (the stored one wins
+    // ties and missing stamps) and cancel+refund the newer immediately.
+    let event_older = match (
+        subscription_created(event_sub),
+        subscription_created(&stored_object),
+    ) {
+        (Some(event), Some(stored)) => event < stored,
+        _ => false,
+    };
+    let (kept, newer) = if event_older {
+        (event_sub_id.clone(), stored.to_string())
+    } else {
+        (stored.to_string(), event_sub_id.clone())
+    };
+    let refunded = cancel_and_refund_duplicate(billing, &user.id, &newer).await?;
+    Ok(Some(DuplicateCleanup {
+        account_id: user.id,
+        kept_subscription: kept,
+        superseded_subscription: Some(stored.to_string()),
+        canceled_subscription: Some(newer),
+        refunded_invoice: refunded,
+    }))
+}
+
 /// Apply one webhook event exactly once (spec §14.2). The event row and
 /// every plan transition land in one transaction, so a failed apply leaves
 /// no row and the handler 500s so Stripe retries; a retry then re-applies
@@ -425,12 +759,17 @@ impl Transition {
 /// through the stored customer/subscription ids. `checkout_subscription` is
 /// the live subscription the route refetched for the checkout (session
 /// payloads never carry line items); `None` fails the upgrade closed.
+/// `cleanup` is the route's [`resolve_duplicate_subscription`] decision for
+/// this event (`None` when the event is not one side of a duplicate): the
+/// transaction applies it against the locked row and audits it atomically
+/// with the event.
 pub async fn apply_event(
     ctx: &WebhookCtx<'_>,
     event_id: &str,
     event_type: &str,
     object: &serde_json::Value,
     checkout_subscription: Option<&serde_json::Value>,
+    cleanup: Option<&DuplicateCleanup>,
     now_secs: i64,
 ) -> anyhow::Result<ApplyOutcome> {
     let mut tx = ctx.pool.begin().await?;
@@ -452,8 +791,15 @@ pub async fn apply_event(
     let pro_price = ctx.billing.pro_price();
     let transition = match event_type {
         "checkout.session.completed" => {
-            apply_checkout_completed(&mut tx, object, checkout_subscription, pro_price, now_secs)
-                .await?
+            apply_checkout_completed(
+                &mut tx,
+                object,
+                checkout_subscription,
+                cleanup,
+                pro_price,
+                now_secs,
+            )
+            .await?
         }
         "customer.subscription.created" | "customer.subscription.updated" => {
             apply_subscription(
@@ -461,6 +807,7 @@ pub async fn apply_event(
                 &mut pending,
                 &ctx.apps_domain,
                 object,
+                cleanup,
                 pro_price,
                 now_secs,
             )
@@ -781,6 +1128,77 @@ fn is_pro_subscription(subscription: &serde_json::Value, pro_price: Option<&str>
         .unwrap_or(false)
 }
 
+/// Which side of a [`DuplicateCleanup`] the transaction may act on, decided
+/// against the locked row (see `duplicate_tx_state`).
+enum DuplicateTx {
+    /// The kept subscription is already stored, or a concurrent event moved
+    /// the row: record the event only, never adopt on a stale read.
+    RecordOnly,
+    /// The row still names the superseded subscription and the kept one is
+    /// this event: run the normal upgrade path.
+    Adopt,
+}
+
+/// Apply the route's duplicate decision to the locked row. `None` (no
+/// decision, or one for another account) runs the normal path; otherwise the
+/// row must still name the superseded subscription and the kept one must be
+/// this event for the upgrade to run — every other shape records the event
+/// without touching the plan.
+fn duplicate_tx_state(
+    user: &UserBilling,
+    cleanup: Option<&DuplicateCleanup>,
+    event_sub: Option<&str>,
+) -> Option<DuplicateTx> {
+    let cleanup = cleanup.filter(|c| c.account_id == user.id)?;
+    if user.subscription.as_deref() == Some(cleanup.kept_subscription.as_str()) {
+        Some(DuplicateTx::RecordOnly)
+    } else if user.subscription.as_deref() == cleanup.superseded_subscription.as_deref()
+        && event_sub == Some(cleanup.kept_subscription.as_str())
+    {
+        Some(DuplicateTx::Adopt)
+    } else {
+        Some(DuplicateTx::RecordOnly)
+    }
+}
+
+/// The `account_action` row for a duplicate cleanup, inside the event
+/// transaction so the audit and the event commit atomically: a 5xx always
+/// means neither landed and Stripe retries. Surfaced in the Console
+/// account history under the affected account.
+async fn audit_duplicate_cleanup(
+    conn: &mut sqlx::SqliteConnection,
+    cleanup: &DuplicateCleanup,
+    now_secs: i64,
+) -> anyhow::Result<()> {
+    let kept = cleanup.kept_subscription.as_str();
+    let summary = match (
+        cleanup.canceled_subscription.as_deref(),
+        cleanup.refunded_invoice.as_deref(),
+    ) {
+        (Some(canceled), Some(invoice)) => {
+            format!("duplicate subscription {canceled} canceled and invoice {invoice} refunded; kept {kept}")
+        }
+        (Some(canceled), None) => {
+            format!("duplicate subscription {canceled} canceled (no paid invoice to refund); kept {kept}")
+        }
+        (None, _) => {
+            let stored = cleanup.superseded_subscription.as_deref().unwrap_or("");
+            format!("adopted subscription {kept}; stored {stored} was no longer live at Stripe")
+        }
+    };
+    crate::accounts::try_record_account_action_in_tx(
+        conn,
+        &cleanup.account_id,
+        "billing_duplicate_cleanup",
+        &summary,
+        "ok",
+        None,
+        now_secs * 1000,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Promote on a genuine Outer checkout only (field docs:
 /// <https://docs.stripe.com/api/checkout/sessions/object>):
 /// `mode == "subscription"` (a one-time payment has no subscription to end
@@ -795,6 +1213,7 @@ async fn apply_checkout_completed(
     conn: &mut sqlx::SqliteConnection,
     object: &serde_json::Value,
     checkout_subscription: Option<&serde_json::Value>,
+    cleanup: Option<&DuplicateCleanup>,
     pro_price: Option<&str>,
     now_secs: i64,
 ) -> anyhow::Result<Transition> {
@@ -846,8 +1265,28 @@ async fn apply_checkout_completed(
         clear_downgrade_stamps(&mut *conn, &user.id).await?;
         return Ok(Transition::kept(Some(user.id)));
     }
+    // A duplicate cleanup for this account decides the outcome: the kept
+    // subscription already stored (or the row moved under the route's
+    // decision) records the event without touching the plan; only an
+    // unchanged row adopting the event's subscription falls through to the
+    // upgrade below. Either way the cleanup is audited atomically with the
+    // event.
+    let cleanup = cleanup.filter(|c| c.account_id == user.id);
+    let adopt = match duplicate_tx_state(&user, cleanup, subscription_id) {
+        None => false,
+        Some(DuplicateTx::RecordOnly) => {
+            let cleanup = cleanup.expect("duplicate decision matched above");
+            audit_duplicate_cleanup(&mut *conn, cleanup, now_secs).await?;
+            return Ok(Transition::kept(Some(user.id)));
+        }
+        Some(DuplicateTx::Adopt) => true,
+    };
     let customer = object.get("customer").and_then(str_or_id);
     set_pro(&mut *conn, &user.id, customer, subscription_id).await?;
+    if adopt {
+        let cleanup = cleanup.expect("duplicate decision matched above");
+        audit_duplicate_cleanup(&mut *conn, cleanup, now_secs).await?;
+    }
     Ok(Transition::kept(Some(user.id)))
 }
 
@@ -856,6 +1295,7 @@ async fn apply_subscription(
     pending: &mut PendingEffects,
     apps_domain: &str,
     object: &serde_json::Value,
+    cleanup: Option<&DuplicateCleanup>,
     pro_price: Option<&str>,
     now_secs: i64,
 ) -> anyhow::Result<Transition> {
@@ -894,6 +1334,22 @@ async fn apply_subscription(
         return Ok(Transition::kept(Some(user.id)));
     }
     let event_sub = if id.is_empty() { None } else { Some(id) };
+    // A duplicate cleanup for this account decides the outcome (see the
+    // checkout path): the kept subscription already stored (or the row
+    // moved under the route's decision) records the event without touching
+    // the plan; only an unchanged row adopting the event's subscription
+    // runs the upgrade below, bypassing the stale guard that would
+    // otherwise refuse the superseded id.
+    let cleanup = cleanup.filter(|c| c.account_id == user.id);
+    let adopt = match duplicate_tx_state(&user, cleanup, event_sub) {
+        None => false,
+        Some(DuplicateTx::RecordOnly) => {
+            let cleanup = cleanup.expect("duplicate decision matched above");
+            audit_duplicate_cleanup(&mut *conn, cleanup, now_secs).await?;
+            return Ok(Transition::kept(Some(user.id)));
+        }
+        Some(DuplicateTx::Adopt) => true,
+    };
     // A downgrade stops every app but the two oldest; the route stops their
     // fleets from the returned slugs.
     let mut stopped = Vec::new();
@@ -904,10 +1360,14 @@ async fn apply_subscription(
             if !is_pro_subscription(object, pro_price) {
                 return Ok(Transition::kept(Some(user.id)));
             }
-            if upgrade_is_stale(&user, event_sub) {
+            if !adopt && upgrade_is_stale(&user, event_sub) {
                 return Ok(Transition::kept(Some(user.id)));
             }
             set_pro(&mut *conn, &user.id, customer, event_sub).await?;
+            if adopt {
+                let cleanup = cleanup.expect("duplicate decision matched above");
+                audit_duplicate_cleanup(&mut *conn, cleanup, now_secs).await?;
+            }
             // A portal cancel leaves the subscription `active` until the
             // period ends, flagged `cancel_at_period_end`: Pro stays, and the
             // plan card says it ends. Undoing the cancel clears the flag and
@@ -1575,9 +2035,17 @@ mod tests {
         kind: &str,
         object: serde_json::Value,
     ) -> ApplyOutcome {
-        apply_event(&ctx(pool, sender, billing), id, kind, &object, None, NOW)
-            .await
-            .unwrap()
+        apply_event(
+            &ctx(pool, sender, billing),
+            id,
+            kind,
+            &object,
+            None,
+            None,
+            NOW,
+        )
+        .await
+        .unwrap()
     }
 
     /// A `checkout.session.completed` delivery with its refetched subscription.
@@ -1595,6 +2063,7 @@ mod tests {
             "checkout.session.completed",
             &session,
             Some(&subscription),
+            None,
             NOW,
         )
         .await
@@ -2102,6 +2571,7 @@ mod tests {
             "evt_31",
             "customer.subscription.deleted",
             &object,
+            None,
             None,
             NOW,
         )
@@ -2916,6 +3386,7 @@ mod tests {
             "customer.subscription.deleted",
             &object,
             None,
+            None,
             NOW,
         )
         .await
@@ -3452,6 +3923,7 @@ mod tests {
             "evt_purge",
             "customer.subscription.deleted",
             &object,
+            None,
             None,
             NOW,
         )
