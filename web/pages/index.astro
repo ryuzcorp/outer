@@ -1,8 +1,12 @@
 ---
+import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import { DeployTimeline } from "./_landing/deploy";
 import { CopyMcp, Ideas } from "./_landing/ideas";
 import "./_landing/landing.css";
 import markDither from "./_landing/mark-dither.png";
+
+const description =
+  "Describe the app you need. Claude, ChatGPT or Codex builds it with a database, sign-in and email, and Outer runs it at a link you can share.";
 
 const included = [
   ["Saved data", "Sign-ups, orders and replies go into the app's own database."],
@@ -29,6 +33,88 @@ const plans = [
   ["PIN or password for visitors", "No", "Yes"],
   ["Try changes on a preview copy", "No", "Yes"],
 ];
+
+const faq = [
+  [
+    "Do I need to know how to code?",
+    "No. You describe the app in plain words, your agent writes the code, and Outer runs it. The code stays yours to read or export.",
+  ],
+  [
+    "Which AI agents work with Outer?",
+    "Claude, ChatGPT, Codex and any other client that supports MCP. You add Outer once and sign in with your email.",
+  ],
+  [
+    "What does the free plan include?",
+    "Two apps with a database, file storage, sign-in, email and nightly backups. A free app sleeps after 15 minutes without visitors and wakes on the next visit.",
+  ],
+  [
+    "Can I use my own domain?",
+    "On Pro, yes. Every app also gets its own address on outer.now, like saturday-yoga.outer.now.",
+  ],
+  [
+    "Will search engines list my app?",
+    "Not on Free. Anyone with the link can visit, but search engines are asked to skip it. Pro apps can be public and listed.",
+  ],
+  [
+    "What happens to my apps if I leave?",
+    "Export the code whenever you like. Deleting your account removes your apps and their data, and cancels Pro billing.",
+  ],
+];
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://outer.now/#org",
+      name: "Outer",
+      legalName: "Ryuz Corp",
+      url: "https://outer.now/",
+      logo: "https://outer.now/apple-touch-icon.png",
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://outer.now/#website",
+      name: "Outer",
+      url: "https://outer.now/",
+      publisher: { "@id": "https://outer.now/#org" },
+    },
+    {
+      "@type": "SoftwareApplication",
+      name: "Outer",
+      url: "https://outer.now/",
+      description,
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "Web",
+      publisher: { "@id": "https://outer.now/#org" },
+      offers: [
+        { "@type": "Offer", name: "Free", price: "0", priceCurrency: "USD" },
+        {
+          "@type": "Offer",
+          name: "Pro",
+          price: "8",
+          priceCurrency: "USD",
+          priceSpecification: {
+            "@type": "UnitPriceSpecification",
+            price: "8",
+            priceCurrency: "USD",
+            billingDuration: "P1M",
+          },
+        },
+      ],
+    },
+    {
+      "@type": "FAQPage",
+      mainEntity: faq.map(([question, answer]) => ({
+        "@type": "Question",
+        name: question,
+        acceptedAnswer: { "@type": "Answer", text: answer },
+      })),
+    },
+  ],
+};
+// JSON inside <script> must not contain "</script>"; escaping "<" covers it.
+const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u003c");
 ---
 
 <!doctype html>
@@ -36,24 +122,23 @@ const plans = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta
-      name="description"
-      content="Describe the app you need. Your AI agent builds it with a database, sign-in and email, and hands you a link that works."
-    />
+    <meta name="description" content={description} />
     <link rel="canonical" href="https://outer.now/" />
+    <link rel="preload" href={geistLatin} as="font" type="font/woff2" crossorigin />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Outer" />
     <meta property="og:url" content="https://outer.now/" />
     <meta property="og:title" content="Outer · Your agent builds it. Outer runs it." />
-    <meta
-      property="og:description"
-      content="Describe the app you need. Your AI agent builds it with a database, sign-in and email, and hands you a link that works."
-    />
+    <meta property="og:description" content={description} />
     <meta property="og:image" content="https://outer.now/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Outer. Your agent builds it. Outer runs it." />
     <meta name="twitter:card" content="summary_large_image" />
-    <title>Outer · Your agent builds it. Outer runs it.</title>
+    <title>Outer · Host the apps your AI agent builds</title>
+    <script type="application/ld+json" set:html={structuredDataJson} />
   </head>
   <body>
     <a href="#main" class="skip-link">Skip to content</a>
@@ -228,6 +313,27 @@ const plans = [
         </div>
       </section>
 
+      <section id="faq" class="included faq" aria-labelledby="faq-title">
+        <div class="wrap included-grid">
+          <div>
+            <h2 id="faq-title" class="h2">Questions</h2>
+            <p class="lede">
+              Anything not covered here is in the <a href="/docs">docs</a>.
+            </p>
+          </div>
+          <dl class="spec">
+            {
+              faq.map(([question, answer]) => (
+                <div class="spec-row">
+                  <dt>{question}</dt>
+                  <dd>{answer}</dd>
+                </div>
+              ))
+            }
+          </dl>
+        </div>
+      </section>
+
       <section class="closing" aria-labelledby="closing-title">
         <img class="closing-mark" src={markDither.src} alt="" aria-hidden="true" width="100" height="111" />
         <div class="wrap">
@@ -254,6 +360,7 @@ const plans = [
         </a>
         <nav aria-label="Footer">
           <a href="/docs">Docs</a>
+          <a href="/changelog">Changelog</a>
           <a href="/console">Console</a>
           <a href="/terms">Terms</a>
           <a href="/privacy">Privacy</a>

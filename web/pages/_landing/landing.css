@@ -1,6 +1,7 @@
 /* Outer's marketing landing at `/` (pages/index.astro).
-   Standalone like the console: Tailwind v4 + daisyUI 5; `@source` pins the
-   class scan to this folder and the page. No `style=` attributes.
+   Standalone like the console, but Tailwind v4 only: no component library,
+   so the page ships just the CSS it uses. `@source` pins the class scan to
+   this folder and the page. No `style=` attributes.
 
    Type system: every size, weight and tracking value comes from the tokens
    below; nothing else is allowed in this file.
@@ -25,43 +26,6 @@
 @theme {
   --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, Menlo, monospace;
-}
-
-@plugin "daisyui" {
-  themes: false;
-  exclude: scrollbar;
-}
-
-@plugin "daisyui/theme" {
-  name: "outer-landing";
-  default: true;
-  color-scheme: light;
-  --color-base-100: #fbfaf6;
-  --color-base-200: #f2efe8;
-  --color-base-300: #ddd8cc;
-  --color-base-content: #141310;
-  --color-primary: #3d2ef2;
-  --color-primary-content: #ffffff;
-  --color-secondary: #5d5a53;
-  --color-secondary-content: #ffffff;
-  --color-accent: #3d2ef2;
-  --color-accent-content: #ffffff;
-  --color-neutral: #141310;
-  --color-neutral-content: #f2efe8;
-  --color-info: #2f6fe4;
-  --color-info-content: #ffffff;
-  --color-success: #2fa36b;
-  --color-success-content: #ffffff;
-  --color-warning: #c98a12;
-  --color-warning-content: #141310;
-  --color-error: #c8402c;
-  --color-error-content: #ffffff;
-  --radius-selector: 999px;
-  --radius-field: 10px;
-  --radius-box: 14px;
-  --border: 1px;
-  --depth: 0;
-  --noise: 0;
 }
 
 :root {
@@ -153,12 +117,24 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
-/* Buttons */
+/* Buttons. The landing ships no component library: these five classes are
+   every button variant the page uses. */
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding-inline: 16px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   font-size: var(--t-small);
   font-weight: var(--w-strong);
-  border-radius: 10px;
-  box-shadow: none;
+  line-height: 1;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
   transition:
     transform 160ms var(--ease-out),
     background-color 160ms ease,
@@ -168,6 +144,41 @@ input:focus-visible {
 
 .btn:active {
   transform: scale(0.97);
+}
+
+.btn-primary {
+  background: var(--indigo);
+  color: #fff;
+}
+
+.btn-neutral {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.btn-outline {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+@media (hover: hover) {
+  .btn-primary:hover {
+    background: color-mix(in oklab, var(--indigo) 88%, black);
+  }
+
+  .btn-neutral:hover {
+    background: color-mix(in oklab, var(--ink) 82%, white);
+  }
+
+  .btn-outline:hover {
+    background: var(--ink);
+    color: var(--paper);
+  }
+}
+
+.btn-sm {
+  height: 32px;
+  padding-inline: 12px;
 }
 
 .btn-lg {
@@ -1257,8 +1268,10 @@ input:focus-visible {
   color: var(--muted);
 }
 
-.pricing-more a {
+.pricing-more a,
+.faq .lede a {
   color: var(--ink);
+  text-decoration: underline;
   text-underline-offset: 3px;
 }
 
