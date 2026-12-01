@@ -1152,11 +1152,16 @@ mod tests {
             crate::auth::email::month_key(now + 40 * DAY_MS)
         );
     }
+
+    /// One recorded `DELETE /v1/subscriptions/{id}`: the path plus the
+    /// idempotency key the client sent.
+    type RecordedDelete = (String, Option<String>);
+
     /// Loopback double for ban-time billing: a one-item live-subscription
     /// list plus immediate cancels, with an outage mode.
     struct FakeBanStripe {
         base: String,
-        deletes: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+        deletes: std::sync::Arc<std::sync::Mutex<Vec<RecordedDelete>>>,
         fail: std::sync::Arc<std::sync::Mutex<bool>>,
         task: tokio::task::JoinHandle<()>,
     }

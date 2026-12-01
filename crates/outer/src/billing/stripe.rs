@@ -873,6 +873,10 @@ mod tests {
         );
     }
 
+    /// One recorded `POST /v1/refunds`: the path, the idempotency key and
+    /// the raw form body.
+    type RecordedRefund = (String, Option<String>, String);
+
     /// A loopback double for `api.stripe.com`: records the request line,
     /// auth/version headers and raw form body, then answers the canned
     /// session JSON. Same posture as the Cloudflare `FakePurge`.
@@ -897,7 +901,7 @@ mod tests {
         base: String,
         sub_body: std::sync::Arc<std::sync::Mutex<Option<String>>>,
         invoices: std::sync::Arc<std::sync::Mutex<String>>,
-        refunds: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>, String)>>>,
+        refunds: std::sync::Arc<std::sync::Mutex<Vec<RecordedRefund>>>,
         calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1096,7 +1100,7 @@ mod tests {
             );
             calls.pop().unwrap()
         }
-        fn refunds(&self) -> Vec<(String, Option<String>, String)> {
+        fn refunds(&self) -> Vec<RecordedRefund> {
             self.refunds.lock().unwrap().clone()
         }
 
