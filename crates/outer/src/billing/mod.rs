@@ -266,6 +266,20 @@ impl BillingState {
         }
     }
 
+    /// Every still-billable subscription id on a Stripe customer, `None`
+    /// when billing is disabled (localhost dev: nothing to cancel against).
+    /// An empty customer bills nothing. Any failure is `Some(Err)` and the
+    /// caller fails closed.
+    pub async fn list_subscriptions(
+        &self,
+        customer_id: &str,
+    ) -> Option<anyhow::Result<Vec<String>>> {
+        match self {
+            Self::Disabled { .. } => None,
+            Self::Enabled { client, .. } => Some(client.list_subscriptions(customer_id).await),
+        }
+    }
+
     /// Verify a `GET /billing/checkout?t=` token back to its account.
     pub fn verify_checkout_token(&self, token: &str, now_secs: i64) -> Option<String> {
         let key = self.sign_key()?;
