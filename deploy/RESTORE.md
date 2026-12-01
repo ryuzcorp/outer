@@ -132,27 +132,37 @@ ssh <ssh-target> 'docker compose --env-file /srv/outer/release.env -f /srv/outer
 
 ## 7. Drill (scratch data dir, no prod touch)
 
-Rehearse the restore quarterly on a scratch dir. The drill only reads the
-bucket (snapshot GETs); it never writes the bucket, never touches
-`/srv/outer/data`, and never contends with prod (its lock file lives in the
-scratch dir). Run it while prod serves — no stop, no maintenance:
+Rehearse the restore quarterly on a scratch dir under `/tmp`. The drill only
+reads the bucket (snapshot GETs); it never writes the bucket, never creates
+anything under `/srv/outer`, and never contends with prod (its lock file
+lives in the scratch dir). Run it while prod serves — no stop, no
+maintenance:
 
-```bash
-SHA="$(ssh <ssh-target> 'grep OUTER_IMAGE /srv/outer/release.env | cut -d= -f2')"
-ssh <ssh-target> "mkdir -p /srv/outer/drill && docker run --rm --pull=never --log-opt max-size=50m --log-opt max-file=5 \
-  --env-file /srv/outer/outer.env -e OUTER_DATA=/scratch \
+DRILL="$(ssh <ssh-target> 'mktemp -d /tmp/restore-drill-XXXXXX')"
+# Anchored: an unanchored `grep OUTER_IMAGE` also matches
+# OUTER_PREVIOUS_IMAGE (two lines break the tag), and the value already
+# carries the `outer:` prefix, so use it whole — no extra `outer:` below.
+IMG="$(ssh <ssh-target> 'grep ^OUTER_IMAGE= /srv/outer/release.env | cut -d= -f2')"
+ssh <ssh-target> "docker run --rm --pull=never --env-file /srv/outer/outer.env -e OUTER_DATA=/scratch \
   -v /srv/outer/tls:/tls:ro -v /srv/outer/legal:/legal:ro \
-  -v /srv/outer/drill:/scratch \"outer:$SHA\" state list"
-ssh <ssh-target> "docker run --rm --pull=never --log-opt max-size=50m --log-opt max-file=5 \
-  --env-file /srv/outer/outer.env -e OUTER_DATA=/scratch \
+  -v $DRILL:/scratch \"$IMG\" state list"
+ssh <ssh-target> "docker run --rm --pull=never --env-file /srv/outer/outer.env -e OUTER_DATA=/scratch \
   -v /srv/outer/tls:/tls:ro -v /srv/outer/legal:/legal:ro \
-  -v /srv/outer/drill:/scratch \"outer:$SHA\" state restore --force"
-ssh <ssh-target> 'ls -la /srv/outer/drill && rm -rf /srv/outer/drill'
+  -v $DRILL:/scratch \"$IMG\" state restore --force"
+ssh <ssh-target> "sqlite3 $DRILL/outer.sqlite 'pragma integrity_check;'"
+ssh <ssh-target> "sqlite3 $DRILL/outer.sqlite 'select (select count(*) from \"user\"), (select count(*) from app), (select count(*) from deploy), (select count(*) from apikey), (select count(*) from session);'"
+ssh <ssh-target> 'sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" "select (select count(*) from \"user\"), (select count(*) from app), (select count(*) from deploy), (select count(*) from apikey), (select count(*) from session);"'
+ssh <ssh-target> "ls -la $DRILL && rm -rf $DRILL"
 ```
 
 Expected: `state list` prints the live key plus history keys with
 timestamps; the restore prints its JSON report with `"backup": null` (the
 scratch dir started empty); `ls` shows `outer.sqlite`,
-`outer.sqlite.snapshot-sha` and `outer.sqlite.lock`. If `sqlite3` is handy,
-`pragma integrity_check;` against the scratch file should read `ok`. Then
-delete the scratch dir — the drill leaves nothing behind.
+`outer.sqlite.snapshot-sha` and `outer.sqlite.lock`; `pragma integrity_check`
+reads `ok`, and the restored row counts match a read-only query of the live
+database. Then delete the scratch dir — the drill leaves nothing behind.
+> Last drilled: 2026-12-01, outer:e1e00e1 — live snapshot
+> `outer/state/outer.sqlite.zst` (written 09:10:14Z, ~4 min old at restore),
+> integrity `ok`, row counts `4|8|26|5|15` (user|app|deploy|apikey|session)
+> identical to the live read-only query, `_sqlx_migrations` max 8 on both
+> sides, scratch dir and container removed.
