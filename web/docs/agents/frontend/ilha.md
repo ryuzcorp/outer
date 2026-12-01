@@ -35,6 +35,44 @@ export default function Counter({ start = 0 }: { start?: number }) {
 7. Use lowercase DOM names: `onclick`, `class`, `for`.
 8. Keep island props JSON; never put JSX in atoms.
 
+## Bind reactive attributes by calling atoms
+
+Attributes take plain values only. To make one reactive (`hidden`,
+`disabled`, `class`, `aria-*`, `value`, `checked`), call the atom in the
+render: the read subscribes the component, so it re-renders with fresh
+values when the atom changes and the morph syncs the attribute. It also
+renders on the server, because the read returns the current value.
+
+```tsx
+import { atom } from "ilha";
+
+export default function Seat() {
+  const mine = atom(false);
+  return (
+    <button
+      type="button"
+      disabled={mine()}
+      aria-pressed={String(mine())}
+      class={mine() ? "seat seat-mine" : "seat"}
+      onclick={() => mine.set(true)}
+    >
+      {mine() ? "Yours" : "Take it"}
+    </button>
+  );
+}
+```
+
+Only `value`, `checked` (and `selected` on `option`) also accept the bare
+handle, for a live two-way binding that skips re-render (`value={text}`).
+Call it instead (`value={text()}`) for a controlled value that follows
+state and undoes user edits.
+
+What not to do:
+
+- `hidden={() => closed()}` — a plain function is never an attribute value; it never paints and the types reject it.
+- `hidden={closed}` — a bare handle binds only through `value`/`checked`/`selected`; everywhere else it is dropped.
+- `aria-busy={busy}` — same trap; write `aria-busy={String(busy())}`.
+
 ## Render islands on island pages
 
 1. Name the page `*.island.tsx` for static HTML with hydrated islands only.

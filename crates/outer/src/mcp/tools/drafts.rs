@@ -33,18 +33,26 @@ use crate::ops::noreply_author;
 pub struct StageInput {
     /// The app slug.
     pub app: String,
-    /// Full-file writes (new files or replacements).
+    /// Full-file writes (new files or replacements). One write per path
+    /// for the whole draft: a second write to a staged path is refused,
+    /// even in a later call — put the final content in one write.
     pub writes: Option<Vec<FileWriteInput>>,
-    /// Exact-match replacements in existing files.
+    /// Exact-match replacements in existing files. Several edits may share
+    /// a path, but never one written or deleted anywhere in this draft;
+    /// never mix exact edits with line edits or inserts on one path.
     pub edits: Option<Vec<EditInput>>,
     /// Line-range replacements (inclusive, 1-based read_files numbering).
+    /// Never for a path written or deleted anywhere in this draft, and
+    /// never mixed with exact edits on one path.
     pub line_edits: Option<Vec<LineEditInput>>,
-    /// Insertions after a line (0 is the top).
+    /// Insertions after a line (0 is the top). Never for a path written
+    /// or deleted anywhere in this draft.
     pub inserts: Option<Vec<InsertInput>>,
     /// One unified diff, or a `*** Begin Patch` block. A draft
     /// carrying a patch carries nothing else: stage it alone, then ship.
     pub patch: Option<String>,
-    /// Paths to delete.
+    /// Paths to delete. Never for a path written or edited anywhere in
+    /// this draft.
     pub deletes: Option<Vec<String>>,
     /// File renames.
     pub moves: Option<Vec<MoveInput>>,
@@ -331,7 +339,10 @@ fn ship_input(
 /// merged ops validate and apply exactly like a commit against the draft's
 /// base, so `ship` later cannot fail on shapes, stale blobs, ranges or patch
 /// rejects. A staged patch is refused when other ops are pending, and vice
-/// versa — two patches never fold.
+/// versa — two patches never fold. Single-touch rules span the whole draft:
+/// a path written or deleted once cannot be written, edited, or deleted
+/// again in a later call; stage the final content in one write, or
+/// ship/discard the draft and start over.
 pub async fn stage(input: StageInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     let caller = authed(ctx)?;

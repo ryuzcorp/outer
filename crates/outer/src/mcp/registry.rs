@@ -438,7 +438,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool::<draft_inputs::StageInput>(
             "stage",
-            "Stage file changes into your per-app draft without deploying: writes, exact-match edits, line edits, inserts, a patch, deletes and moves — every commit shape, with optional per-file expect_blob CAS. No deploy, no code change. A patch stages alone, never mixed.",
+            "Stage file changes into your per-app draft without deploying: writes, exact-match edits, line edits, inserts, a patch, deletes and moves — every commit shape, with optional per-file expect_blob CAS. No deploy, no code change. A patch stages alone, never mixed. Write/delete rules span the whole draft, not one call: a path may be written only once, and a written or deleted path cannot be edited, inserted into, or deleted again — even in a later call. Put the final content in one write, or ship/discard the draft and start over.",
             Account, false,
         ),
         tool::<draft_inputs::CheckInput>(

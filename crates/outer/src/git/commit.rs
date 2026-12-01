@@ -156,13 +156,13 @@ pub enum CommitError {
     BadMessage,
     #[error("bad author: {0}")]
     BadAuthor(String),
+    #[error("{path} is both written and deleted in one commit — a draft ships as one commit, so the rule spans every stage call: keep the write or the delete, not both; ship/discard the draft and start over")]
+    BothWrittenAndDeleted { path: String },
     #[error("bad path {path:?}: {reason}")]
     BadPath { path: String, reason: &'static str },
-    #[error("{path} is both written and deleted")]
-    BothWrittenAndDeleted { path: String },
-    #[error("{path} is written more than once in one commit")]
+    #[error("{path} is written more than once in one commit — a draft ships as one commit, so the rule spans every stage call: put the final content in one write, or ship/discard the draft and start over")]
     DuplicateWrite { path: String },
-    #[error("{path} is both written and edited in one commit")]
+    #[error("{path} is both written and edited in one commit — a draft ships as one commit, so the rule spans every stage call: keep the write or the edit, not both; put the final content in one write, or ship/discard the draft and start over")]
     BothWrittenAndEdited { path: String },
     #[error("blob conflict in {path}: expected blob {expected}, current {current}; re-read the file and retry with the fresh blob")]
     BlobConflict {
