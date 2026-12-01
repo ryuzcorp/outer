@@ -9,6 +9,8 @@
 // else (a tarball without git metadata) reports `unknown`.
 fn main() {
     println!("cargo:rerun-if-changed=migrations");
+    // Any explicit rerun-if line disables cargo's default rerun-on-any-change, so without this a new build-arg value on the release builder's cached target dir would keep the first release's sha.
+    println!("cargo:rerun-if-env-changed=OUTER_GIT_SHA");
     println!("cargo:rustc-env=OUTER_GIT_SHA={}", git_sha());
     // A new commit must rebuild the sha: watch HEAD and the ref it points
     // at, when they exist (the release builder has neither, and a missing
