@@ -507,6 +507,12 @@ async fn upsert_issue(
 /// their own cap ([`MAX_BROWSER_ERROR_ISSUES`]): unknown fingerprints past
 /// it fold into [`BROWSER_OVERFLOW_FINGERPRINT`], never into the server
 /// budget.
+///
+/// The transaction is `BEGIN IMMEDIATE`: it reads (known fingerprint, cap
+/// count) before it writes, and a deferred transaction whose read snapshot
+/// goes stale under a concurrent commit fails its first write with
+/// `SQLITE_BUSY_SNAPSHOT` (517), which `busy_timeout` never retries. Taking
+/// the write lock up front waits instead, and keeps the cap check atomic.
 pub async fn record_browser_error(
     pool: &SqlitePool,
     app_id: &str,
@@ -515,7 +521,7 @@ pub async fn record_browser_error(
     now_ms: i64,
 ) -> anyhow::Result<()> {
     let fp = fingerprint(message, frame);
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let known: Option<i64> =
         sqlx::query_scalar("SELECT 1 FROM error_issue WHERE app_id = ?1 AND fingerprint = ?2")
             .bind(app_id)
