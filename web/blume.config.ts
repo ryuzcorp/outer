@@ -5,6 +5,9 @@ export default defineConfig({
   // Brand wordmark in the header (the Logo slot falls back to this), the
   // `<title>` suffix, and OG cards.
   title: "Outer",
+  // Default meta description for SEO and OG cards: what Outer is, in one line.
+  description:
+    "Outer hosts the apps your AI agent builds, with a database, sign-in and email, at a link you can share.",
   // Logo mark beside the wordmark (Blume inlines web/public/logo.svg; the
   // same file ships as /favicon.svg for the favicon).
   logo: { image: "/logo.svg", text: "Outer" },
@@ -33,10 +36,16 @@ export default defineConfig({
       // `/` is the marketing landing; the Guide tab stays the root tab for
       // active-state matching and links to the docs welcome page.
       { label: "Guide", path: "/", href: "/docs", icon: "book-open" },
+      { label: "Changelog", path: "/changelog", icon: "scroll-text" },
       { label: "For agents", path: "/agents", icon: "bot" },
       { label: "Reference", path: "/reference", icon: "braces" },
-    ],
-    actions: [{ href: "/console", label: "Console" }],
+     ],
+     actions: [{ href: "/console", label: "Console" }],
+   },
+  // Generated changelog index at /changelog (entries live in docs/changelog/).
+  changelog: {
+    title: "Changelog",
+    description: "What changed in Outer, newest first.",
   },
   redirects: [
     { from: "/connect", to: "/get-started/connect", status: 301 },
@@ -73,6 +82,7 @@ export default defineConfig({
   },
   footer: {
     links: [
+      { label: "Changelog", href: "/changelog" },
       { label: "Terms", href: "/terms" },
       { label: "Privacy", href: "/privacy" },
     ],

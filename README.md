@@ -2,7 +2,9 @@
 
 <img src="web/public/logo.svg" alt="Outer logo" width="72" />
 
-**Your agent's own app cloud.** Tell your agent what you want, and it builds the app and hands you a live link to share.
+**Your agent builds it. Outer runs it.**
+
+Outer hosts the apps your AI agent builds, with a database, sign-in and email, at a link you can share.
 
 Your agent connects to Outer over [MCP](https://modelcontextprotocol.io):
 it writes the app with [Ilha](https://github.com/ilhajs/ilha) + Void and
