@@ -1,0 +1,49 @@
+<!doctype html>
+<!-- Source of web/public/og-image.png, the 1200×630 social card for the
+     landing. Render it at exactly 1200×630, device scale 1, after fonts load
+     (any headless browser), then save the screenshot over public/og-image.png.
+     Paths are relative to this file and point at the real assets. -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+@font-face { font-family: Geist; src: url(../node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2) format("woff2"); font-weight: 100 900; }
+@font-face { font-family: GeistMono; src: url(../node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2) format("woff2"); font-weight: 100 900; }
+html, body { margin: 0; }
+body {
+  width: 1200px; height: 630px; overflow: hidden; position: relative;
+  background: #f2efe8; color: #141310;
+  font-family: Geist, sans-serif; -webkit-font-smoothing: antialiased;
+}
+/* 100×111 dither raster at exactly 3×, so every pixel stays square. */
+.mark {
+  position: absolute; right: 64px; top: 150px;
+  width: 300px; height: 333px; image-rendering: pixelated; opacity: 0.9;
+}
+.copy { position: absolute; left: 80px; top: 96px; }
+.brand { display: flex; align-items: center; gap: 12px; font-size: 30px; font-weight: 600; letter-spacing: -0.02em; }
+.brand img { width: 34px; height: 34px; }
+h1 {
+  margin: 64px 0 0; font-size: 76px; font-weight: 600; line-height: 1.05; letter-spacing: -0.035em;
+}
+h1 span { display: block; white-space: nowrap; }
+h1 .accent { color: #3d2ef2; }
+p { margin: 30px 0 0; font-size: 28px; line-height: 1.4; color: #5d5a53; max-width: 24em; }
+.url {
+  position: absolute; left: 80px; bottom: 64px;
+  font-family: GeistMono, monospace; font-size: 22px; color: #5d5a53;
+}
+.rule { position: absolute; left: 0; right: 0; bottom: 0; height: 10px; background: #3d2ef2; }
+</style>
+</head>
+<body>
+  <img class="mark" src="../pages/_landing/mark-dither.png" alt="">
+  <div class="copy">
+    <div class="brand"><img src="../public/logo.svg" alt=""><span>Outer</span></div>
+    <h1><span>Your agent builds it.</span><span class="accent">Outer runs it.</span></h1>
+    <p>Apps with a database, sign-in and email,<br>at a link you can share.</p>
+  </div>
+  <div class="url">outer.now</div>
+  <div class="rule"></div>
+</body>
+</html>

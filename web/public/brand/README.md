@@ -59,7 +59,7 @@ tagline as outlines, so no font file is needed to render them.
 | `lockup-horizontal.svg` / `-dark.svg` | Mark + "Outer" wordmark (dark ink on light / paper on dark) |
 | `mark-16/32/48/192/512/1024.png` | Pre-rendered mark rasters (favicons, PWA) |
 | `app-icon-512/1024.png` | Pre-rendered tile rasters |
-| `og-image.svg` + `/og-image.png` (1200×630, in `web/public/`) | Social card: dark lockup + "Your agent's own app cloud." |
+| `/og-image.png` (1200×630, in `web/public/`) | Social card for the landing and console: paper background, "Your agent builds it. Outer runs it.", dithered mark. Source: `web/brand-src/og-image.html` (render at 1200×630) |
 | `openai/logo.png` + `logo-dark.png` (1024) | **OpenAI** plugin `logo` / `logoDark` (`./assets/…`) |
 | `openai/icon.png` + `icon-dark.png` (1024) | **OpenAI** plugin `composerIcon` / `composerIconDark` |
 | — | **Claude** connector directory: upload `mark.svg` (vector) or `mark-1024.png`; no fixed size is specified, 1024 px satisfies every surface |
