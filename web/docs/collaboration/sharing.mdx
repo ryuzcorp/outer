@@ -11,7 +11,7 @@ If you downgrade, public apps return to unlisted. An app access gate stays on un
 
 ## Lock your app with a PIN or password
 
-On Pro, the owner can put a visitor gate on the app in Console → Settings → Visitor access (or ask your agent to call `configure_app` with an `access` field): a 4-8 digit PIN or a password (8-128 characters). The gate locks every address that serves the app — its page, preview links, and any custom domain — and every page, including assets. Visitors see an unlock form; after one correct entry they stay unlocked on that address for 30 days. Changing the secret signs everyone out.
+On Pro, the owner can put a visitor gate on the app in Console → Settings → Visitor access (or ask your agent to call `configure_app` with an `access` field): a 4-8 digit PIN or a password (8-128 characters). The gate locks every address that serves the app — its page, preview links, and any custom domain — and every page, including assets. Visitors see an unlock form; after one correct entry they stay unlocked on that address for 30 days. Changing the secret signs everyone out. Automated payment notifications still get through: machine requests (never browsers) to paths under `/webhooks/` skip the gate so Stripe can confirm payments, and the app checks each one is really from Stripe.
 
 Opening the app again is always free. If you downgrade, a gate you already set stays enforced — turn it off in Settings, but you can't set a new one until you resubscribe.
 
