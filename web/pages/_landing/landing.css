@@ -911,23 +911,33 @@ input:focus-visible {
   white-space: nowrap;
 }
 
+/* Slug plus arrow: the slug truncates, the arrow never does. */
+.mock-link {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  opacity: 0.75;
+}
+
+.mock-link svg {
+  flex: none;
+}
+
 .mock-slug {
   font-family: var(--font-mono);
   font-size: var(--t-micro);
-  opacity: 0.75;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.mock-slug svg {
-  display: inline;
-  vertical-align: -1px;
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .idea:hover .mock-slug {
+  .idea:hover .mock-link {
     opacity: 1;
+  }
+
+  .idea:hover .mock-slug {
     text-decoration: underline;
     text-underline-offset: 2px;
   }

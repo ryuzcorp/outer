@@ -238,8 +238,9 @@ export function Ideas() {
             <div class="mock">
               <div class="mock-head">
                 <span class="mock-name">{d.name}</span>
-                <span class="mock-slug">
-                  {d.slug}.outer.now <Glyph node={ArrowUpRight} size={12} />
+                <span class="mock-link">
+                  <span class="mock-slug">{d.slug}.outer.now</span>
+                  <Glyph node={ArrowUpRight} size={12} />
                   <span class="sr-only">, open the live app</span>
                 </span>
               </div>
