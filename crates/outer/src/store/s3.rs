@@ -451,44 +451,78 @@ impl S3Backend {
             .map(|(key, value)| format!("{}={}", Self::amz_encode(key), Self::amz_encode(value)))
             .collect::<Vec<_>>()
             .join("&");
-        let mut headers: Vec<(&str, String)> = vec![
-            ("host", base_url.host_str().unwrap_or_default().to_string()),
-            ("x-amz-content-sha256", Self::EMPTY_BODY_SHA256.to_string()),
-            ("x-amz-date", amz_date.to_string()),
-        ];
-        if let Some(token) = creds.token() {
-            headers.push(("x-amz-security-token", token.to_string()));
-        }
-        // Already ascending (`host < x-amz-content-sha256 < x-amz-date <
-        // x-amz-security-token`), as the canonical form requires.
-        let signed_headers = headers
-            .iter()
-            .map(|(key, _)| *key)
-            .collect::<Vec<_>>()
-            .join(";");
-        let mut canonical_headers = String::new();
-        for (key, value) in &headers {
-            canonical_headers.push_str(key);
-            canonical_headers.push(':');
-            canonical_headers.push_str(value.trim());
-            canonical_headers.push('\n');
-        }
-        let canonical = format!(
-            "GET\n{}\n{query}\n{canonical_headers}\n{signed_headers}\n{}",
-            base_url.path(),
-            Self::EMPTY_BODY_SHA256
-        );
+        let mut url = base_url.clone();
+        url.set_query(Some(&query));
+        let canonical = Self::canonical_list_request(base_url, &query, creds, amz_date);
         let scope = format!("{date_stamp}/{region}/s3/aws4_request");
         let canonical_hash = hex::encode(Sha256::digest(canonical.as_bytes()));
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
         let signature = Self::sigv4_signature(creds.secret(), date_stamp, region, &string_to_sign);
+        let signed_headers = Self::signed_list_headers(creds);
         let authorization = format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
             creds.key()
         );
-        let mut url = base_url.clone();
-        url.set_query(Some(&query));
         (url, authorization, amz_date.to_string())
+    }
+
+    /// The `host` value both the canonical request and the wire `Host`
+    /// header carry: bare host on default ports, `host:port` otherwise.
+    /// rusty-s3 signs presigned object URLs the same way, which is why
+    /// get/put/head work against a local endpoint (RustFS on `:9000`)
+    /// while this hand-rolled LIST signing answered
+    /// `SignatureDoesNotMatch` there: it signed the bare host. R2 on 443
+    /// never noticed.
+    fn canonical_host(base_url: &url::Url) -> String {
+        let host = base_url.host_str().unwrap_or_default();
+        match (base_url.scheme(), base_url.port()) {
+            ("http" | "https", None) | ("http", Some(80)) | ("https", Some(443)) => {
+                host.to_string()
+            }
+            (_, Some(port)) => format!("{host}:{port}"),
+            _ => host.to_string(),
+        }
+    }
+
+    /// The `SignedHeaders` list for a LIST GET: the token header rides only
+    /// when scoped credentials minted one.
+    fn signed_list_headers(creds: &Credentials) -> &'static str {
+        if creds.token().is_some() {
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+        } else {
+            "host;x-amz-content-sha256;x-amz-date"
+        }
+    }
+
+    /// The canonical request one LIST GET signs. Split out so tests pin the
+    /// exact bytes the signature covers, including the host line.
+    fn canonical_list_request(
+        base_url: &url::Url,
+        query: &str,
+        creds: &Credentials,
+        amz_date: &str,
+    ) -> String {
+        let mut canonical_headers = String::new();
+        canonical_headers.push_str("host:");
+        canonical_headers.push_str(&Self::canonical_host(base_url));
+        canonical_headers.push('\n');
+        canonical_headers.push_str("x-amz-content-sha256:");
+        canonical_headers.push_str(Self::EMPTY_BODY_SHA256);
+        canonical_headers.push('\n');
+        canonical_headers.push_str("x-amz-date:");
+        canonical_headers.push_str(amz_date);
+        canonical_headers.push('\n');
+        if let Some(token) = creds.token() {
+            canonical_headers.push_str("x-amz-security-token:");
+            canonical_headers.push_str(token.trim());
+            canonical_headers.push('\n');
+        }
+        format!(
+            "GET\n{}\n{query}\n{canonical_headers}\n{}\n{}",
+            base_url.path(),
+            Self::signed_list_headers(creds),
+            Self::EMPTY_BODY_SHA256
+        )
     }
 
     /// The `kDate/kRegion/kService/kSigning` HMAC-SHA256 chain.
@@ -1143,6 +1177,72 @@ mod tests {
             auth.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"),
             "signed headers must omit the token: {auth}"
         );
+    }
+
+    /// A local endpoint on an explicit port signs `host:port`: the old code
+    /// signed the bare host, so RustFS answered `SignatureDoesNotMatch`
+    /// while R2 (default 443) never noticed. The canonical request pins
+    /// the exact bytes the signature covers.
+    #[test]
+    fn list_signing_covers_the_port_on_non_default_endpoints() {
+        let base: url::Url = "http://localhost:9000/outer-state/".parse().unwrap();
+        assert_eq!(S3Backend::canonical_host(&base), "localhost:9000");
+        let creds = Credentials::new("key", "secret");
+        let canonical = S3Backend::canonical_list_request(
+            &base,
+            "encoding-type=url&list-type=2&prefix=fleets%2F",
+            &creds,
+            "20261114T000000Z",
+        );
+        let host_line = canonical
+            .lines()
+            .find(|line| line.starts_with("host:"))
+            .expect("canonical request carries a host line");
+        assert_eq!(host_line, "host:localhost:9000");
+        // The request on the wire must name the same host the signature
+        // covers: reqwest sends `Host: localhost:9000` for this URL.
+        let backend = S3Backend::new(&S3Config {
+            endpoint: "http://localhost:9000".to_string(),
+            region: "auto".to_string(),
+            bucket: "outer-state".to_string(),
+            access_key_id: "key".to_string(),
+            secret_access_key: "secret".to_string(),
+            session_token: None,
+        })
+        .expect("backend");
+        let request = backend
+            .list_request(&[
+                ("encoding-type", "url"),
+                ("list-type", "2"),
+                ("prefix", "fleets/"),
+            ])
+            .build()
+            .expect("request builds");
+        assert!(
+            request
+                .url()
+                .as_str()
+                .starts_with("http://localhost:9000/outer-state/?"),
+            "unexpected url: {}",
+            request.url()
+        );
+    }
+
+    /// Default ports stay bare, matching what the wire `Host` header
+    /// carries: R2 keeps signing exactly as before.
+    #[test]
+    fn list_signing_keeps_default_ports_bare() {
+        for (raw, host) in [
+            (
+                "https://account.eu.r2.cloudflarestorage.com/outer-state/",
+                "account.eu.r2.cloudflarestorage.com",
+            ),
+            ("https://localhost:443/outer-state/", "localhost"),
+            ("http://localhost:80/outer-state/", "localhost"),
+        ] {
+            let base: url::Url = raw.parse().unwrap();
+            assert_eq!(S3Backend::canonical_host(&base), host, "{raw}");
+        }
     }
 
     /// SigV4 query encoding: unreserved bytes pass through, `/` and `%` in

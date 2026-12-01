@@ -1329,6 +1329,49 @@ mod tests {
     }
 
     #[test]
+    fn example_env_documents_every_key_config_reads() {
+        // `deploy/outer.env.example` is the operator's copy source: every
+        // key `from_vars` reads must appear there (as `KEY=` or `#KEY=`),
+        // or a new variable ships with no prod value and no documentation.
+        // The list is collected from this file's own `get("…")` /
+        // `required("…")` calls so it cannot drift; `PATH` (the process
+        // search path, not an Outer setting) matches no prefix below and is
+        // skipped the same way.
+        let source = include_str!("config.rs");
+        let mut names = std::collections::BTreeSet::new();
+        for needle in ["get(\"", "required(\""] {
+            for chunk in source.split(needle).skip(1) {
+                let name: String = chunk.chars().take_while(|c| *c != '"').collect();
+                if name.starts_with("OUTER_")
+                    || name.starts_with("R2_")
+                    || name.starts_with("CLOUDFLARE_")
+                    || name.starts_with("STRIPE_")
+                    || name == "RUST_LOG"
+                {
+                    names.insert(name);
+                }
+            }
+        }
+        assert!(!names.is_empty(), "no env keys collected");
+        let example = include_str!("../../../deploy/outer.env.example");
+        let lines: Vec<String> = example
+            .lines()
+            .map(|line| line.trim().trim_start_matches('#').trim_start().to_string())
+            .collect();
+        let mut missing = Vec::new();
+        for name in &names {
+            let key = format!("{name}=");
+            if !lines.iter().any(|line| line.starts_with(&key)) {
+                missing.push(name.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "deploy/outer.env.example lacks: {missing:?}"
+        );
+    }
+
+    #[test]
     fn site_dir_defaults_to_web_dist_and_overrides() {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
         assert_eq!(cfg.site_dir, PathBuf::from("./web/dist"));

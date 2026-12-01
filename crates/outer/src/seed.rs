@@ -81,6 +81,63 @@ const DEMO_APPS: [DemoApp; 2] = [
     },
 ];
 
+/// What [`prepare_pro_account`] set, for the operator to read back: the
+/// normalized email, the account id, the terms version accepted, and whether
+/// the account was created by this call (an existing one was updated).
+#[derive(Debug)]
+pub struct ProAccount {
+    pub email: String,
+    pub owner_id: String,
+    pub terms_version: String,
+    pub created: bool,
+}
+
+/// Prepare one operator-owned account for Pro: ensure the account, set its
+/// plan to active Pro, mark the email verified and accept the current terms.
+/// The email must be listed in `OUTER_REVIEW_LOGINS_FILE`: that file is the
+/// allowlist, so only operator-owned accounts can be comped. Idempotent: a
+/// rerun sets the same values. Shared by `seed demo` (which then builds the
+/// demo apps) and `account pro` (which stops here).
+pub async fn prepare_pro_account(
+    pool: &SqlitePool,
+    terms_version: &str,
+    owner_email: &str,
+    review_logins: &[ReviewLogin],
+) -> anyhow::Result<ProAccount> {
+    let owner_email = auth::normalize_email(owner_email);
+    anyhow::ensure!(
+        review_logins.iter().any(|login| login.email == owner_email),
+        "{owner_email} is not in OUTER_REVIEW_LOGINS_FILE; list it there first (operator-owned accounts only)"
+    );
+    // Pro, verified and terms-accepted before any app: `create_app` reads the
+    // plan for the app limit and the keep-warm default, and a reviewer must
+    // never stop on the terms page.
+    let existing: Option<String> = sqlx::query_scalar("SELECT id FROM user WHERE email = ?1")
+        .bind(&owner_email)
+        .fetch_optional(pool)
+        .await?;
+    let now = apps::now_ms();
+    let owner_id = apps::ensure_account(pool, &owner_email).await?;
+    sqlx::query(
+        "UPDATE user SET plan = 'pro', planStatus = 'active', emailVerified = 1, \
+         termsVersion = ?, termsAcceptedAt = ?, lastActiveAt = ?, updatedAt = ? WHERE id = ?",
+    )
+    .bind(terms_version)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .bind(&owner_id)
+    .execute(pool)
+    .await
+    .context("marking the review account Pro")?;
+    Ok(ProAccount {
+        email: owner_email,
+        owner_id,
+        terms_version: terms_version.to_string(),
+        created: existing.is_none(),
+    })
+}
+
 /// Seed the demo account and both demo apps for one review login. The email
 /// must be listed in `OUTER_REVIEW_LOGINS_FILE`: that file is the allowlist.
 /// Only the account preparation touches the database directly; the apps are
@@ -95,31 +152,12 @@ pub async fn seed_demo(
     mcp_url: &str,
 ) -> anyhow::Result<Vec<SeededApp>> {
     check_mcp_url(mcp_url)?;
-    let owner_email = auth::normalize_email(owner_email);
-    anyhow::ensure!(
-        review_logins.iter().any(|login| login.email == owner_email),
-        "{owner_email} is not in OUTER_REVIEW_LOGINS_FILE; list it before seeding its demo apps"
-    );
-    // Pro, verified and terms-accepted before any app: `create_app` reads the
-    // plan for the app limit and the keep-warm default, and a reviewer must
-    // never stop on the terms page.
-    let now = apps::now_ms();
-    let owner_id = apps::ensure_account(pool, &owner_email).await?;
+    let prepared = prepare_pro_account(pool, terms_version, owner_email, review_logins).await?;
+    let owner_id = prepared.owner_id;
+    let owner_email = prepared.email;
     // A run killed by a panic or Ctrl-C never reaches the revocation below,
     // leaving a live credential behind. Clear any such key before minting.
     revoke_stale_seed_keys(pool, &owner_id).await?;
-    sqlx::query(
-        "UPDATE user SET plan = 'pro', planStatus = 'active', emailVerified = 1, \
-         termsVersion = ?, termsAcceptedAt = ?, lastActiveAt = ?, updatedAt = ? WHERE id = ?",
-    )
-    .bind(terms_version)
-    .bind(now)
-    .bind(now)
-    .bind(now)
-    .bind(&owner_id)
-    .execute(pool)
-    .await
-    .context("marking the review account Pro")?;
     let key = auth::create_api_key(pool, &owner_id, Some(SEED_KEY_NAME))
         .await
         .context("minting the seed API key")?;
@@ -1077,6 +1115,67 @@ mod tests {
         );
         let err = decide("s", Some("collaborator"), Some("success"), true).unwrap_err();
         assert!(format!("{err:#}").contains("another account"), "{err:#}");
+    }
+
+    /// A bare pool for the account tests: no server needed, account
+    /// preparation touches only the database.
+    async fn account_pool() -> (SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        (pool, dir)
+    }
+
+    #[tokio::test]
+    async fn prepare_pro_account_refuses_emails_outside_the_allowlist() {
+        let (pool, _dir) = account_pool().await;
+        let logins = vec![login(auth_ts::REVIEW_EMAIL)];
+        let err = prepare_pro_account(&pool, "2026-10-23", "stranger@example.com", &logins)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not in OUTER_REVIEW_LOGINS_FILE"),
+            "{err:#}"
+        );
+        // Refusal happens before any account row is created.
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn prepare_pro_account_creates_once_and_updates_after() {
+        let (pool, _dir) = account_pool().await;
+        let logins = vec![login(auth_ts::REVIEW_EMAIL)];
+        let first = prepare_pro_account(&pool, "2026-10-23", auth_ts::REVIEW_EMAIL, &logins)
+            .await
+            .unwrap();
+        assert!(first.created);
+        assert_eq!(first.email, auth_ts::REVIEW_EMAIL);
+        // A differently-cased rerun normalizes onto the same account and
+        // reports an update, not a second row.
+        let second = prepare_pro_account(&pool, "2026-10-23", "  REVIEW@example.com ", &logins)
+            .await
+            .unwrap();
+        assert!(!second.created);
+        assert_eq!(first.owner_id, second.owner_id);
+        let rows: Vec<(String, String, String, i64, Option<String>)> =
+            sqlx::query_as("SELECT id, plan, planStatus, emailVerified, termsVersion FROM user")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (id, plan, status, verified, terms) = &rows[0];
+        assert_eq!(id, &first.owner_id);
+        assert_eq!(plan, "pro");
+        assert_eq!(status, "active");
+        assert_eq!(*verified, 1);
+        assert_eq!(terms.as_deref(), Some("2026-10-23"));
+        pool.close().await;
     }
 
     #[tokio::test]

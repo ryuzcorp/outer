@@ -20,6 +20,10 @@ ARG ESBUILD_VERSION=0.28.2
 # `oxfmt` devDependency, `.github/workflows/ci.yml`, and the extension list
 # in `crates/outer/src/git/format.rs`.
 ARG OXFMT_VERSION=0.74.0
+# `outer version` prints this short sha (`release.sh` passes the HEAD it
+# builds; a bare `docker build` without the arg reports `unknown`). No
+# default commit is baked in: the value always names the built source.
+ARG OUTER_GIT_SHA=unknown
 
 FROM ${CELLO_IMAGE} AS cello
 
@@ -54,6 +58,9 @@ RUN bun add --exact oxfmt@${OXFMT_VERSION} \
 # Same Rust as rust-toolchain.toml (scripts/check-pins.sh refuses drift).
 FROM docker.io/library/rust:1.100.0-bookworm AS build
 WORKDIR /src
+# Global args reach a stage only when redeclared in it: without this the
+# build would always bake `unknown` even when release.sh passes the sha.
+ARG OUTER_GIT_SHA
 COPY Cargo.toml Cargo.lock ./
 # The whole crates/ tree: sources pull files in with include_str!/sqlx
 # migrate! (web/docs, migrations), and listing subdirectories here broke the

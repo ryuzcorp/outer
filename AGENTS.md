@@ -11,13 +11,30 @@ Outer is a personal software forge for AI agents. An agent talks MCP to Outer, O
 cargo fmt --all --check            # `cargo fmt --all` fixes it
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-OUTER_STORE=memory cargo run -- serve   # http://127.0.0.1:8080/health
 ```
 
+Local dev `serve` needs an S3-compatible bucket (cello has no in-memory
+store, so `OUTER_STORE=memory` boots but apps never run). RustFS fills it:
+```bash
+docker run -d --name outer-rustfs -p 127.0.0.1:9000:9000 \
+  -v outer-rustfs:/data rustfs/rustfs:latest server /data \
+  --access-key localouter --secret-key localouter-secret-01
+docker run --rm --network host \
+  -e AWS_ACCESS_KEY_ID=localouter \
+  -e AWS_SECRET_ACCESS_KEY=localouter-secret-01 \
+  amazon/aws-cli:latest --endpoint-url http://127.0.0.1:9000 \
+  --region us-east-1 s3 mb s3://outer
+OUTER_STORE=r2 OUTER_R2_ENDPOINT=http://127.0.0.1:9000 \
+  R2_ACCESS_KEY_ID=localouter R2_SECRET_ACCESS_KEY=localouter-secret-01 \
+  OUTER_DATA=/tmp/outer-local/data OUTER_EGRESS_FIREWALL=off \
+  cargo run -- serve
+# then: curl -H "Host: outer.localhost" http://127.0.0.1:8080/health → ok
+```
+(RustFS rejects the `auto` location constraint on bucket creation, hence
+`--region us-east-1` there; signing still uses the default `auto` region.)
 Localhost `serve` warns and runs without the per-app nft egress policy
-(`table inet outer` needs root + `CAP_NET_ADMIN`); set
-`OUTER_EGRESS_FIREWALL=off` to silence it. Production refuses to boot
-without the policy.
+(`table inet outer` needs root + `CAP_NET_ADMIN`); `OUTER_EGRESS_FIREWALL=off`
+above silences it. Production refuses to boot without the policy.
 
 CI (`.github/workflows/ci.yml`) runs exactly the first three. A PR is ready when they pass locally. Web console unit tests: `cd web && bun test pages/console` (also runs in CI's docs job).
 
