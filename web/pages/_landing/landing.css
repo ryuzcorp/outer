@@ -223,21 +223,44 @@ input:focus-visible {
 }
 
 .site-nav a,
-.site-signin {
+.site-signin,
+.site-social a {
   color: var(--muted);
   text-decoration: none;
+  white-space: nowrap;
   transition: color 160ms ease;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .site-nav a:hover,
-  .site-signin:hover {
+  .site-signin:hover,
+  .site-social a:hover {
     color: var(--ink);
   }
 }
 
+/* Social icons need the extra width a laptop row has; below it the header
+   keeps nav, sign-in and the primary button on one line. */
+.site-social {
+  display: none;
+  align-items: center;
+  gap: 14px;
+}
+
+.site-social a {
+  display: inline-flex;
+  padding: 4px;
+  margin: -4px;
+}
+
 @media (width >= 768px) {
   .site-nav {
+    display: flex;
+  }
+}
+
+@media (width >= 1024px) {
+  .site-social {
     display: flex;
   }
 }
