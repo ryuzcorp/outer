@@ -6667,6 +6667,11 @@ exit 0
                             f.write_all(format!("reload {line}\n").as_bytes())
                                 .await
                                 .unwrap();
+                            // A tokio file write completes on a blocking
+                            // thread; flush before answering so the line is
+                            // on disk by the time the deploy (and the test's
+                            // `call_kinds`) sees the response.
+                            f.flush().await.unwrap();
                             let res = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
