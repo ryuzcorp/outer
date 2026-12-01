@@ -5520,6 +5520,7 @@ async fn delete_account_removes_custom_hostnames() {
         deploys: &state.deploys,
         rollback_locks: &state.rollback_locks,
         delete_cfg: &state.delete_cfg,
+        billing: &state.billing,
     };
     let out = crate::accounts::delete_account(&deps, &account_id, "ana@example.com")
         .await

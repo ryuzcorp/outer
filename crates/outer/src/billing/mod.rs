@@ -248,6 +248,24 @@ impl BillingState {
         }
     }
 
+    /// Cancel a live subscription before its account is deleted, `None` when
+    /// billing is disabled (localhost dev: no Stripe to bill, so the delete
+    /// proceeds). An already-canceled or already-missing subscription is
+    /// success (see [`stripe::StripeClient::cancel_subscription`]); every
+    /// other failure is `Some(Err)` and the caller fails closed.
+    pub async fn cancel_subscription(
+        &self,
+        id: &str,
+        idempotency_key: &str,
+    ) -> Option<anyhow::Result<serde_json::Value>> {
+        match self {
+            Self::Disabled { .. } => None,
+            Self::Enabled { client, .. } => {
+                Some(client.cancel_subscription(id, idempotency_key).await)
+            }
+        }
+    }
+
     /// Verify a `GET /billing/checkout?t=` token back to its account.
     pub fn verify_checkout_token(&self, token: &str, now_secs: i64) -> Option<String> {
         let key = self.sign_key()?;

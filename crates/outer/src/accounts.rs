@@ -25,7 +25,7 @@ pub struct AccountError {
 }
 
 impl AccountError {
-    fn new(code: &'static str, message: String, user_message: String) -> Self {
+    pub(crate) fn new(code: &'static str, message: String, user_message: String) -> Self {
         Self {
             code,
             message,
@@ -291,7 +291,8 @@ pub async fn sign_out_others(
 /// What `delete_account` needs beyond the pool: the same pieces the MCP
 /// `delete_app` tool builds its [`crate::apps::delete::DeleteDeps`] from,
 /// plus the per-app locks that serialize a deletion against deploys,
-/// rollbacks and wakes.
+/// rollbacks and wakes, plus billing so a live Stripe subscription is
+/// canceled before any row is dropped.
 pub struct DeleteAccountDeps<'a> {
     pub pool: &'a SqlitePool,
     pub store: &'a crate::store::Store,
@@ -301,6 +302,7 @@ pub struct DeleteAccountDeps<'a> {
     pub deploys: &'a crate::mcp::Deploys,
     pub rollback_locks: &'a crate::mcp::RollbackLocks,
     pub delete_cfg: &'a crate::apps::delete::DeleteConfig,
+    pub billing: &'a crate::billing::BillingState,
 }
 
 /// What a finished account deletion hands back.
@@ -312,7 +314,12 @@ pub struct DeleteAccountOutput {
 }
 
 /// Delete the account (spec §8.2 `delete_account`): `confirm` must equal
-/// the account email exactly (normalized like every email comparison).
+/// the account email exactly (normalized like every email comparison). A
+/// live Stripe subscription is canceled first, before any row is dropped:
+/// the customer must never keep billing after the account is gone. If that
+/// cancel fails the delete refuses and nothing is deleted (an already
+/// canceled or already missing subscription still counts as canceled, so a
+/// retry is safe). Cancellation is immediate with no automatic refund.
 /// Deletes owned apps through the SAME [`crate::apps::delete::delete_app`]
 /// path the MCP tool uses (fleet stopped, bucket prefixes wiped, rows
 /// dropped — freed slugs are claimable again immediately), leaves apps the
@@ -326,11 +333,13 @@ pub async fn delete_account(
     account_id: &str,
     confirm: &str,
 ) -> Result<DeleteAccountOutput, AccountError> {
-    let row: Option<(String, String)> = sqlx::query_as("SELECT id, email FROM user WHERE id = ?1")
-        .bind(account_id)
-        .fetch_optional(deps.pool)
-        .await?;
-    let Some((id, email)) = row else {
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, email, COALESCE(plan, 'free'), stripeSubscriptionId FROM user WHERE id = ?1",
+    )
+    .bind(account_id)
+    .fetch_optional(deps.pool)
+    .await?;
+    let Some((id, email, plan, subscription)) = row else {
         return Err(AccountError::not_found("no such account".to_string()));
     };
     if normalize_email(confirm) != normalize_email(&email) {
@@ -338,6 +347,22 @@ pub async fn delete_account(
             format!("confirm {confirm:?} does not match the account email"),
             "To delete your account, type your email address exactly.".to_string(),
         ));
+    }
+    if crate::billing::has_live_subscription(&plan, subscription.as_deref()) {
+        let subscription = subscription.unwrap_or_default();
+        // One key per account: a retried delete reuses it, so Stripe never
+        // cancels twice.
+        let key = format!("delete-account-{account_id}");
+        // Disabled billing (localhost dev) or an already-gone subscription
+        // is `None`/`Ok`: nothing to cancel against. Any other Stripe
+        // failure refuses the delete with the rows untouched.
+        if let Some(Err(err)) = deps.billing.cancel_subscription(&subscription, &key).await {
+            return Err(AccountError::new(
+                "unavailable",
+                format!("stripe cancel {subscription} failed: {err:#}"),
+                "We couldn't cancel your Pro subscription, so the account wasn't deleted. Try again or contact support.".to_string(),
+            ));
+        }
     }
     let owned: Vec<(String, String)> =
         sqlx::query_as("SELECT id, slug FROM app WHERE owner_id = ?1 ORDER BY slug")

@@ -35,16 +35,8 @@ export interface AdminUsersPage {
 type SortKey = "created:desc" | "created:asc" | "active:desc" | "active:asc";
 
 interface PendingAction {
-  kind: "ban" | "unban" | "delete";
-  email: string;
-  needsAck: boolean;
-}
-
-/** Mirrors the server's `billing::has_live_subscription`: Pro plus a live
- * Stripe subscription — including canceled-at-period-end — still bills, so
- * deleting needs the billing-cancelled acknowledgment. */
-function needsBillingAck(row: Pick<AdminUserRow, "plan" | "has_subscription">): boolean {
-  return row.plan === "pro" && row.has_subscription;
+    kind: "ban" | "unban" | "delete";
+    email: string;
 }
 
 function sortParams(sort: SortKey): { sort: string; order: string } {
@@ -75,7 +67,6 @@ export function AdminUsersCard() {
   const pending = atom<PendingAction | null>(null);
   const reason = atom("");
   const confirm = atom("");
-  const billingAck = atom(false);
   const busy = atom(false);
   const modalError = atom<string | null>(null);
 
@@ -130,7 +121,6 @@ export function AdminUsersCard() {
     pending.set(action);
     reason.set("");
     confirm.set("");
-    billingAck.set(false);
     modalError.set(null);
   }
 
@@ -145,10 +135,6 @@ export function AdminUsersCard() {
     if (action.kind === "delete") {
       if (confirm().trim().toLowerCase() !== action.email.toLowerCase()) {
         modalError.set("Type the account email exactly to confirm.");
-        return;
-      }
-      if (action.needsAck && !billingAck()) {
-        modalError.set("Tick the billing confirmation first.");
         return;
       }
     }
@@ -172,7 +158,6 @@ export function AdminUsersCard() {
           email: action.email,
           confirm: confirm().trim(),
           reason: text,
-          billing_ack: action.needsAck ? billingAck() : undefined,
         });
         notice.set(`Deleted ${action.email} and its apps.`);
       }
@@ -392,7 +377,7 @@ export function AdminUsersCard() {
                           <button
                             class="btn btn-xs"
                             onclick={() =>
-                              openAction({ kind: "unban", email: row.email, needsAck: needsBillingAck(row) })
+                              openAction({ kind: "unban", email: row.email })
                             }
                           >
                             Unban
@@ -401,7 +386,7 @@ export function AdminUsersCard() {
                           <button
                             class="btn btn-xs btn-warning"
                             onclick={() =>
-                              openAction({ kind: "ban", email: row.email, needsAck: needsBillingAck(row) })
+                              openAction({ kind: "ban", email: row.email })
                             }
                           >
                             Ban
@@ -410,7 +395,7 @@ export function AdminUsersCard() {
                         <button
                           class="btn btn-xs btn-error btn-soft"
                           onclick={() =>
-                            openAction({ kind: "delete", email: row.email, needsAck: needsBillingAck(row) })
+                            openAction({ kind: "delete", email: row.email })
                           }
                         >
                           Delete
@@ -449,18 +434,8 @@ export function AdminUsersCard() {
                 ? "Refuses sign-in and parks every owned app as stopped. Audited with your reason."
                 : action.kind === "unban"
                   ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
-                  : "Removes the account, its apps, sessions and usage through the same path as self-deletion. This cannot be undone. Audited with your reason."}
+                  : "Removes the account, its apps, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). This cannot be undone. Audited with your reason."}
             </p>
-            {action.kind === "delete" && action.needsAck ? (
-              <div class="alert alert-warning alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words text-sm">
-                  This Pro account holds a live Stripe subscription (active,
-                  past-due, or canceled at period end): deleting the Outer
-                  account does not cancel billing. Cancel the subscription in
-                  Stripe first, then tick the box below.
-                </span>
-              </div>
-            ) : null}
             <label class="form-control mt-3 min-w-0">
               <span class="label">
                 <span class="label-text">Reason (audited)</span>
@@ -486,17 +461,6 @@ export function AdminUsersCard() {
                   value={confirm()}
                   oninput={(e) => confirm.set((e.target as HTMLInputElement).value)}
                 />
-              </label>
-            ) : null}
-            {action.kind === "delete" && action.needsAck ? (
-              <label class="label mt-2 min-w-0 cursor-pointer justify-start gap-2">
-                <input
-                  type="checkbox"
-                  class="checkbox checkbox-sm shrink-0"
-                  checked={billingAck()}
-                  onchange={(e) => billingAck.set((e.target as HTMLInputElement).checked)}
-                />
-                <span class="label-text min-w-0">I cancelled billing in Stripe</span>
               </label>
             ) : null}
             {modalError() !== null ? (

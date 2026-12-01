@@ -679,15 +679,26 @@ mod tests {
     /// A loopback double answering one canned Checkout Session, recording
     /// the raw form so the route test pins the spec params end to end. It
     /// also serves `GET /v1/subscriptions/{id}` from a settable object so
-    /// the webhook refetch tests control what is current. Every POST path
-    /// is recorded so the double-checkout test can prove no new Checkout
-    /// Session was minted; portal POSTs answer a canned portal URL.
+    /// the webhook refetch tests control what is current, and answers
+    /// `DELETE /v1/subscriptions/{id}` with a canceled object so the
+    /// account-deletion tests prove billing is canceled first. Every POST
+    /// path is recorded so the double-checkout test can prove no new
+    /// Checkout Session was minted; portal POSTs answer a canned portal
+    /// URL. DELETEs record `(path, idempotency key)` so the delete tests
+    /// pin the retry-safe cancel, with `delete_fail` (Stripe outage) and
+    /// `delete_missing` (already-canceled subscription) failure modes.
+    /// One recorded `DELETE /v1/subscriptions/{id}`: the path plus the
+    /// idempotency key the client sent.
+    type RecordedDelete = (String, Option<String>);
     struct FakeStripe {
         base: String,
         body: Arc<Mutex<Option<String>>>,
         posts: Arc<Mutex<Vec<String>>>,
         sub: Arc<Mutex<serde_json::Value>>,
         fail_sub: Arc<Mutex<bool>>,
+        deletes: Arc<Mutex<Vec<RecordedDelete>>>,
+        delete_fail: Arc<Mutex<bool>>,
+        delete_missing: Arc<Mutex<bool>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -719,6 +730,12 @@ mod tests {
             let current = sub.clone();
             let fail_sub = Arc::new(Mutex::new(false));
             let failing = fail_sub.clone();
+            let delete_fail = Arc::new(Mutex::new(false));
+            let failing_delete = delete_fail.clone();
+            let delete_missing = Arc::new(Mutex::new(false));
+            let missing_delete = delete_missing.clone();
+            let deletes = Arc::new(Mutex::new(Vec::new()));
+            let canceled = deletes.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((conn, _)) = listener.accept().await else {
@@ -728,18 +745,20 @@ mod tests {
                     let posted = posted.clone();
                     let current = current.clone();
                     let failing = failing.clone();
+                    let failing_delete = failing_delete.clone();
+                    let missing_delete = missing_delete.clone();
+                    let canceled = canceled.clone();
                     tokio::spawn(async move {
                         let mut lines = tokio::io::BufReader::new(conn);
                         let mut request_line = String::new();
                         if lines.read_line(&mut request_line).await.is_err() {
                             return;
                         }
-                        let path = request_line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("")
-                            .to_string();
+                        let mut words = request_line.split_whitespace();
+                        let method = words.next().unwrap_or("").to_string();
+                        let path = words.next().unwrap_or("").to_string();
                         let mut content_length = 0;
+                        let mut idempotency_key = None;
                         loop {
                             let mut line = String::new();
                             if lines.read_line(&mut line).await.is_err() {
@@ -751,6 +770,8 @@ mod tests {
                             if let Some((name, value)) = line.split_once(':') {
                                 if name.trim().eq_ignore_ascii_case("content-length") {
                                     content_length = value.trim().parse().unwrap_or(0);
+                                } else if name.trim().eq_ignore_ascii_case("idempotency-key") {
+                                    idempotency_key = Some(value.trim().to_string());
                                 }
                             }
                         }
@@ -765,6 +786,22 @@ mod tests {
                         let reply = if path.starts_with("/v1/coupons/") {
                             let coupon = "{\"id\":\"launch50\",\"object\":\"coupon\",\"valid\":true,\"percent_off\":50,\"duration\":\"forever\"}";
                             format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{coupon}", coupon.len())
+                        } else if method == "DELETE" && path.starts_with("/v1/subscriptions/") {
+                            canceled
+                                .lock()
+                                .unwrap()
+                                .push((path.clone(), idempotency_key));
+                            if *failing_delete.lock().unwrap() {
+                                let err = r#"{"error":{"message":"boom"}}"#;
+                                format!("HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err}", err.len())
+                            } else if *missing_delete.lock().unwrap() {
+                                let err = r#"{"error":{"code":"resource_missing","message":"No such subscription: 'sub_1'","type":"invalid_request_error"}}"#;
+                                format!("HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err}", err.len())
+                            } else {
+                                let id = path.rsplit('/').next().unwrap_or("sub_1");
+                                let deleted = format!("{{\"id\":\"{id}\",\"object\":\"subscription\",\"status\":\"canceled\"}}");
+                                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{deleted}", deleted.len())
+                            }
                         } else if path.starts_with("/v1/subscriptions/") {
                             if *failing.lock().unwrap() {
                                 let err = r#"{"error":{"message":"boom"}}"#;
@@ -797,6 +834,9 @@ mod tests {
                 posts,
                 sub,
                 fail_sub,
+                deletes,
+                delete_fail,
+                delete_missing,
                 task,
             }
         }
@@ -807,6 +847,18 @@ mod tests {
 
         fn set_fail(&self, fail: bool) {
             *self.fail_sub.lock().unwrap() = fail;
+        }
+
+        fn deletes(&self) -> Vec<RecordedDelete> {
+            self.deletes.lock().unwrap().clone()
+        }
+
+        fn set_fail_delete(&self, fail: bool) {
+            *self.delete_fail.lock().unwrap() = fail;
+        }
+
+        fn set_missing_delete(&self, missing: bool) {
+            *self.delete_missing.lock().unwrap() = missing;
         }
     }
 
@@ -1420,5 +1472,140 @@ mod tests {
             fake.posts.lock().unwrap().is_empty(),
             "no portal session minted"
         );
+    }
+
+    /// Self-deletion with a live subscription cancels it in Stripe first —
+    /// one DELETE carrying the per-account idempotency key — then deletes
+    /// the account. The customer never keeps billing after the rows drop.
+    #[tokio::test]
+    async fn account_delete_cancels_a_live_subscription_then_deletes() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_pro_subscription(&pool).await;
+        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let req = Request::post("/api/console/account/delete")
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
+            .body(Body::from(r#"{"confirm":"a@example.com"}"#))
+            .unwrap();
+        let res = super::super::router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["deleted"], true);
+        assert_eq!(
+            fake.deletes(),
+            vec![(
+                "/v1/subscriptions/sub_1".to_string(),
+                Some("delete-account-a1".to_string())
+            )],
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE id = 'a1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    /// A Stripe outage fails the delete closed: the account (and its plan
+    /// row) is untouched, and the human message says the subscription, not
+    /// the database, blocked the delete. A retry reuses the idempotency
+    /// key, so it can never double-cancel.
+    #[tokio::test]
+    async fn account_delete_keeps_the_account_when_stripe_cancel_fails() {
+        let fake = FakeStripe::start().await;
+        fake.set_fail_delete(true);
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_pro_subscription(&pool).await;
+        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let req = Request::post("/api/console/account/delete")
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
+            .body(Body::from(r#"{"confirm":"a@example.com"}"#))
+            .unwrap();
+        let res = super::super::router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "unavailable");
+        assert!(
+            body["user_message"]
+                .as_str()
+                .unwrap()
+                .contains("couldn't cancel your Pro subscription"),
+            "{body}"
+        );
+        let (count, plan): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(MAX(plan), 'free') FROM user WHERE id = 'a1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((count, plan.as_str()), (1, "pro"));
+        assert_eq!(fake.deletes().len(), 1, "the cancel was attempted");
+    }
+
+    /// An already-canceled (Stripe 404 `resource_missing`) subscription
+    /// still deletes: there is nothing left to bill.
+    #[tokio::test]
+    async fn account_delete_proceeds_when_the_subscription_is_already_gone() {
+        let fake = FakeStripe::start().await;
+        fake.set_missing_delete(true);
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_pro_subscription(&pool).await;
+        let id = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let req = Request::post("/api/console/account/delete")
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
+            .body(Body::from(r#"{"confirm":"a@example.com"}"#))
+            .unwrap();
+        let res = super::super::router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE id = 'a1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    /// The cancel lands, then Stripe's own `customer.subscription.deleted`
+    /// arrives for a user that no longer exists: a recorded 200 no-op, no
+    /// resurrected row, and nothing for Stripe to retry.
+    #[tokio::test]
+    async fn webhook_for_a_deleted_user_is_a_recorded_noop() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_pro_subscription(&pool).await;
+        sqlx::query("DELETE FROM user WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let payload = serde_json::json!({
+            "id": "evt_deleted_after_delete",
+            "type": "customer.subscription.deleted",
+            "data": {"object": {"id": "sub_1", "customer": "cus_1", "status": "canceled"}},
+        })
+        .to_string();
+        let res = post_signed_webhook(state, &payload).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE id = 'a1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "the webhook must not resurrect the user");
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stripe_event WHERE id = 'evt_deleted_after_delete'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(events, 1, "recorded, so Stripe does not retry");
     }
 }

@@ -1089,7 +1089,8 @@ export function AccountView({
         <ShellModal label="Delete account" onClose={() => deleteOpen.set(false)}>
           <p class="m-0 min-w-0 break-words text-sm">
             This deletes your apps, API keys and connections, and signs
-            every session out. Type your email to confirm.
+            every session out. A live Pro subscription is canceled at once
+            (no automatic refund). Type your email to confirm.
           </p>
           <label class="form-control min-w-0" for="delete-confirm-email">
             <span class="label min-w-0">

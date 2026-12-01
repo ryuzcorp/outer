@@ -464,6 +464,7 @@ async fn api_delete_account(
         deploys: &mcp.deploys,
         rollback_locks: &mcp.rollback_locks,
         delete_cfg: &mcp.delete_cfg,
+        billing: &mcp.billing,
     };
     match accounts::delete_account(&deps, &account.id, &confirm).await {
         Ok(out) => {
