@@ -103,6 +103,7 @@ impl Deploys {
                         })
                         .collect(),
                     log: "fake check ok".to_string(),
+                    lockfile_refreshed: false,
                 }),
                 locks: std::sync::Mutex::new(HashMap::new()),
                 finished,
@@ -193,11 +194,12 @@ impl Deploys {
         pool: &SqlitePool,
         store: &Store,
         git: &GitConfig,
+        sync: &GitSync,
         app: &App,
         sha: &str,
     ) -> anyhow::Result<DeployOutcome> {
         match &*self.inner {
-            DeploysInner::Live(deployer) => deployer.deploy(pool, store, git, app, sha).await,
+            DeploysInner::Live(deployer) => deployer.deploy(pool, store, git, sync, app, sha).await,
             #[cfg(test)]
             DeploysInner::Fake(fake) => fake.deploy(pool, app, sha).await,
         }
@@ -228,12 +230,15 @@ impl Deploys {
         pool: &SqlitePool,
         store: &Store,
         git: &GitConfig,
+        sync: &GitSync,
         app: &App,
         sha: &str,
     ) -> anyhow::Result<DeployOutcome> {
         match &*self.inner {
             DeploysInner::Live(deployer) => {
-                deployer.deploy_preview(pool, store, git, app, sha).await
+                deployer
+                    .deploy_preview(pool, store, git, sync, app, sha)
+                    .await
             }
             #[cfg(test)]
             DeploysInner::Fake(fake) => fake.deploy_preview(pool, app, sha).await,

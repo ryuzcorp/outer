@@ -1164,6 +1164,61 @@ mod tests {
         assert!(err.to_string().contains("not found"));
     }
 
+    /// `bun.lock` is the app's file: the listing and the blob read carry
+    /// it (so `read_files` serves it by path or prefix), while the
+    /// default search skips it as noise unless `include_generated` opts
+    /// back in.
+    #[tokio::test]
+    async fn lockfile_lists_and_reads_but_search_skips() {
+        let (dir, cfg, store, sync) = seed().await;
+        commit::commit(
+            &store,
+            &cfg,
+            &sync,
+            "grocery",
+            CommitRequest {
+                message: "deps".to_string(),
+                base: None,
+                changes: crate::git::commit::CommitChanges {
+                    writes: vec![write("bun.lock", "lockfile-content\n")],
+                    edits: vec![],
+                    deletes: vec![],
+                    moves: vec![],
+                    ..Default::default()
+                },
+                author: author(),
+            },
+        )
+        .await
+        .unwrap();
+        let bare = bare(&dir, &cfg, &store, &sync).await;
+        let (_, files, _) = list_files(&bare, None, None, 100).await.unwrap();
+        assert!(
+            files.iter().any(|f| f.path == "bun.lock"),
+            "the listing carries the lockfile: {:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        let (_, bytes) = read_blob(&bare, None, "bun.lock").await.unwrap();
+        assert_eq!(bytes, b"lockfile-content\n");
+        let (_, skipped, _) = grep_search(&bare, None, "lockfile-content", &GrepOptions::default())
+            .await
+            .unwrap();
+        assert!(skipped.is_empty(), "search skips lockfiles by default");
+        let (_, found, _) = grep_search(
+            &bare,
+            None,
+            "lockfile-content",
+            &GrepOptions {
+                include_generated: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "bun.lock");
+    }
+
     #[tokio::test]
     async fn grep_log_show_roundtrip() {
         let (dir, cfg, store, sync) = seed().await;

@@ -37,6 +37,17 @@ pub struct Author {
     pub name: String,
     pub email: String,
 }
+/// The platform's own identity for commits no caller authored: lockfile
+/// refreshes after a dependency change. Distinct from every caller
+/// noreply identity, so history shows what the platform did on its own.
+/// `domain` is the platform domain (`OUTER_DOMAIN`), the same value
+/// caller identities build on.
+pub fn platform_author(domain: &str) -> Author {
+    Author {
+        name: "Outer platform".to_string(),
+        email: format!("platform@users.noreply.{domain}"),
+    }
+}
 
 /// How a commit file's content is carried: `Text` is UTF-8, `Base64` raw bytes.
 #[derive(Debug, Clone)]
@@ -2709,6 +2720,14 @@ mod tests {
             name: "Agent".to_string(),
             email: "agent@example.com".to_string(),
         }
+    }
+
+    #[test]
+    fn platform_author_is_distinct_and_valid() {
+        let author = platform_author("outer.localhost");
+        assert_eq!(author.name, "Outer platform");
+        assert_eq!(author.email, "platform@users.noreply.outer.localhost");
+        validate_author(&author).unwrap();
     }
 
     fn req(message: &str) -> CommitRequest {

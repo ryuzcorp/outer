@@ -132,7 +132,7 @@ pub async fn create_app(
     p.egress.refresh(&p.pool).await;
     let outcome = p
         .deployer
-        .deploy(&p.pool, &p.store, &p.git, &app, &sha)
+        .deploy(&p.pool, &p.store, &p.git, &p.sync, &app, &sha)
         .await?;
     Ok((app, outcome))
 }
@@ -147,7 +147,7 @@ pub async fn deploy_app(p: &Platform, slug: &str) -> anyhow::Result<DeployOutcom
         .await?
         .with_context(|| format!("{slug} has no commits on main"))?;
     p.deployer
-        .deploy(&p.pool, &p.store, &p.git, &app, &sha)
+        .deploy(&p.pool, &p.store, &p.git, &p.sync, &app, &sha)
         .await
 }
 
@@ -252,6 +252,7 @@ mod tests {
             cgroups: None,
             build_cpu_max: "200000 100000".to_string(),
             apps_domain: "outer.localhost".to_string(),
+            domain: "outer.localhost".to_string(),
             cache_purge: None,
             jev: None,
             wake: None,

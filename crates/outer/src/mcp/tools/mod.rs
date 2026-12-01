@@ -951,6 +951,7 @@ async fn run_deploy_inner(
     let pool = state.pool.clone();
     let store = state.store.clone();
     let git = state.git.clone();
+    let sync = state.sync.clone();
     let app_owned = app.clone();
     let sha_owned = sha.to_string();
     let sender = state.auth.config.email.clone();
@@ -971,12 +972,12 @@ async fn run_deploy_inner(
         let outcome = match kind {
             crate::deploy::DeployKind::Main => {
                 deploys
-                    .deploy(&pool, &store, &git, &app_owned, &sha_owned)
+                    .deploy(&pool, &store, &git, &sync, &app_owned, &sha_owned)
                     .await
             }
             crate::deploy::DeployKind::Preview => {
                 deploys
-                    .deploy_preview(&pool, &store, &git, &app_owned, &sha_owned)
+                    .deploy_preview(&pool, &store, &git, &sync, &app_owned, &sha_owned)
                     .await
             }
         };

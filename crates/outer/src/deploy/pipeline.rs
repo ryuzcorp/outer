@@ -23,6 +23,7 @@
 //! pointer moves to the new version.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ use crate::deploy::migrate;
 use crate::fleet::cgroups;
 use crate::fleet::manager::FleetStorage;
 use crate::fleet::sandbox::{self, Sandbox};
-use crate::git::manifest::{self, GitConfig};
+use crate::git::manifest::{self, GitConfig, GitSync};
 use crate::handoff;
 pub use crate::handoff::DrainRefused;
 use crate::moderation::gate;
@@ -69,6 +70,11 @@ pub struct DeploySettings {
     pub build_cpu_max: String,
     /// Apps live at `<slug>.<apps_domain>`; the purge targets that host.
     pub apps_domain: String,
+    /// Platform domain (`OUTER_DOMAIN`): the noreply domain for
+    /// platform-authored commits (lockfile refreshes after a dependency
+    /// change). May equal `apps_domain`; it is the caller's domain, not
+    /// the apps' host.
+    pub domain: String,
     /// Edge cache purge after a successful deploy. `None` skips the purge
     /// at debug (localhost dev without `CLOUDFLARE_ZONE_ID`).
     pub cache_purge: Option<crate::cloudflare::CachePurge>,
@@ -820,6 +826,7 @@ impl Deployer {
         pool: &SqlitePool,
         store: &Store,
         git: &GitConfig,
+        sync: &GitSync,
         app: &App,
         sha: &str,
     ) -> anyhow::Result<DeployOutcome> {
@@ -831,7 +838,7 @@ impl Deployer {
         self.egress()
             .gate(&format!("build {} for {}", sha, app.slug))?;
         let slug = app.slug.clone();
-        self.deploy_inner(pool, store, git, app, &slug, DeployKind::Main, sha)
+        self.deploy_inner(pool, store, git, sync, app, &slug, DeployKind::Main, sha)
             .await
     }
 
@@ -846,6 +853,7 @@ impl Deployer {
         pool: &SqlitePool,
         store: &Store,
         git: &GitConfig,
+        sync: &GitSync,
         app: &App,
         sha: &str,
     ) -> anyhow::Result<DeployOutcome> {
@@ -863,6 +871,7 @@ impl Deployer {
             pool,
             store,
             git,
+            sync,
             &preview,
             &app.slug,
             DeployKind::Preview,
@@ -871,8 +880,8 @@ impl Deployer {
         .await
     }
 
-    // Eight params: the run identity (store, fleet app, mirror slug, kind)
-    // rides alongside the deploy identity. Splitting the struct would
+    // Nine params: the run identity (store, sync, fleet app, mirror slug,
+    // kind) rides alongside the deploy identity. Splitting the struct would
     // obscure the step order below, so the count stays.
     #[allow(clippy::too_many_arguments)]
     async fn deploy_inner(
@@ -880,6 +889,7 @@ impl Deployer {
         pool: &SqlitePool,
         store: &Store,
         git: &GitConfig,
+        sync: &GitSync,
         app: &App,
         git_slug: &str,
         kind: DeployKind,
@@ -907,6 +917,7 @@ impl Deployer {
             .run_steps(
                 pool,
                 store,
+                sync,
                 &deploy_id,
                 git,
                 app,
@@ -1141,14 +1152,15 @@ impl Deployer {
     /// needs a running fleet and there is nothing to start one from yet
     /// (first deploy) or the live fleet cannot reach the database (the live
     /// version does not declare it).
-    // Ten params: the run identity (fleet app, mirror slug, kind, store) rides
-    // alongside the deploy identity. Splitting the struct would obscure
-    // the step order below, so the count stays.
+    // Eleven params: the run identity (fleet app, mirror slug, kind,
+    // store, sync) rides alongside the deploy identity. Splitting the
+    // struct would obscure the step order below, so the count stays.
     #[allow(clippy::too_many_arguments)]
     async fn run_steps(
         &self,
         pool: &SqlitePool,
         store: &Store,
+        sync: &GitSync,
         deploy_id: &str,
         git: &GitConfig,
         app: &App,
@@ -1194,8 +1206,22 @@ impl Deployer {
         // 2. Install.
         let started = Instant::now();
         match self.install(app, deploy_id).await {
-            Ok((skipped, out)) => {
-                push_step(steps, log, "install", started, skipped, &out);
+            Ok(outcome) => {
+                let mut out = outcome.out;
+                // A refreshed lockfile lands in the repo as a platform
+                // commit, so the next build installs frozen and
+                // reproducibly. The journal keeps the commit (or why it
+                // waited), but the deploy already built on the refreshed
+                // worktree, so the commit never fails it.
+                if let Some(bytes) = outcome.refreshed {
+                    let line = self
+                        .commit_refreshed_lockfile(store, git, sync, git_slug, sha, &bytes)
+                        .await;
+                    out.push('\n');
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                push_step(steps, log, "install", started, outcome.skipped, &out);
             }
             Err(e) => {
                 push_step(steps, log, "install", started, false, &format!("{e:#}"));
@@ -1767,11 +1793,18 @@ impl Deployer {
     }
 
     /// Step 2: `bun install`, skipped when the dependency hash is unchanged.
-    async fn install(&self, app: &App, deploy_id: &str) -> anyhow::Result<(bool, String)> {
+    /// A frozen run that fails on a lockfile mismatch retries without the
+    /// flag in the same sandbox; the regenerated `bun.lock` rides home in
+    /// the outcome for the platform commit back to the app's repo.
+    async fn install(&self, app: &App, deploy_id: &str) -> anyhow::Result<InstallOutcome> {
         let work = self.work_dir(&app.slug);
         let pkg = work.join("package.json");
         if !pkg.is_file() {
-            return Ok((true, "no package.json; skipping install".to_string()));
+            return Ok(InstallOutcome {
+                skipped: true,
+                out: "no package.json; skipping install".to_string(),
+                refreshed: None,
+            });
         }
         let pkg_bytes = std::fs::read(&pkg)?;
         let lock_path = work.join("bun.lock");
@@ -1794,7 +1827,11 @@ impl Deployer {
             &current,
             work.join("node_modules").is_dir(),
         ) {
-            return Ok((true, "dependencies unchanged; skipping install".to_string()));
+            return Ok(InstallOutcome {
+                skipped: true,
+                out: "dependencies unchanged; skipping install".to_string(),
+                refreshed: None,
+            });
         }
         // Deps changed (or first install): the persistent tmp may hold stale
         // artifacts keyed to the old tree, so wipe it before installing.
@@ -1803,12 +1840,9 @@ impl Deployer {
             wipe_cache_tmp(&self.cache_dir(&app.slug), app.uid, app.uid)?;
         }
 
-        let mut args = vec!["install".to_string()];
-        if lock_bytes.is_some() {
-            args.push("--frozen-lockfile".to_string());
-        }
-        let out = self
-            .run_sandboxed_step(
+        let has_lock = lock_bytes.is_some();
+        let (out, refreshed) = install_with_refresh(has_lock, |args: Vec<String>| async move {
+            self.run_sandboxed_step(
                 app,
                 deploy_id,
                 "install",
@@ -1816,9 +1850,110 @@ impl Deployer {
                 &args,
                 vec![],
             )
-            .await?;
+            .await
+            .map_err(|e| format!("{e:#}"))
+        })
+        .await
+        .map_err(|out| anyhow::anyhow!("{out}"))?;
+        let refreshed = if refreshed {
+            Some(std::fs::read(work.join("bun.lock"))?)
+        } else {
+            None
+        };
+        // Record what actually installed: after a refresh the hash covers
+        // the regenerated lockfile, so the next identical tree skips.
+        let current = match &refreshed {
+            Some(bytes) => install_hash(&pkg_bytes, Some(bytes)),
+            None => current,
+        };
         std::fs::write(&hash_file, format!("{current}\n"))?;
-        Ok((false, out))
+        Ok(InstallOutcome {
+            skipped: false,
+            out,
+            refreshed,
+        })
+    }
+
+    /// Commit the install's regenerated `bun.lock` back to the app's repo
+    /// as the platform, so the next build installs frozen and
+    /// reproducibly. Returns the journal line; never fails the deploy —
+    /// the worktree already holds the refreshed lockfile, so the build
+    /// ran on it either way. A moved head (a concurrent agent commit)
+    /// leaves the commit to the next deploy instead of racing it: the
+    /// refresh commits with `base_sha` as its CAS head, so a conflict
+    /// only ever skips, never rewrites history.
+    async fn commit_refreshed_lockfile(
+        &self,
+        store: &Store,
+        git: &GitConfig,
+        sync: &GitSync,
+        git_slug: &str,
+        base_sha: &str,
+        lock_bytes: &[u8],
+    ) -> String {
+        let committed = match crate::git::manifest::mirror_path(git, git_slug) {
+            mirror if mirror.is_dir() => {
+                crate::git::local::read_blob(&mirror, Some(base_sha), "bun.lock").await
+            }
+            mirror => {
+                return format!(
+                    "bun.lock refreshed in the worktree but no mirror at {} holds {base_sha}; the next deploy retries the commit",
+                    mirror.display(),
+                );
+            }
+        };
+        match committed {
+            Ok((_, same)) if same == lock_bytes => {
+                return "bun.lock unchanged by the refresh; no commit".to_string();
+            }
+            Ok(_) => {}
+            // No lockfile at the base (or unreadable): committing the
+            // regenerated one is the fix, so fall through.
+            Err(_) => {}
+        }
+        // Text when valid UTF-8 (a readable diff), base64 otherwise: bun
+        // writes text, but a hand-committed `bun.lockb`-style binary must
+        // never fail the commit on a NUL byte.
+        let body = match String::from_utf8(lock_bytes.to_vec()) {
+            Ok(text) => crate::git::commit::WriteBody::Text(text),
+            Err(_) => crate::git::commit::WriteBody::Base64(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                lock_bytes,
+            )),
+        };
+        let author = crate::git::commit::platform_author(&self.settings.domain);
+        match crate::git::commit::commit(
+            store,
+            git,
+            sync,
+            git_slug,
+            crate::git::commit::CommitRequest {
+                message: "Refresh bun.lock (package.json changed)".to_string(),
+                base: Some(base_sha.to_string()),
+                changes: crate::git::commit::CommitChanges {
+                    writes: vec![crate::git::commit::FileWrite {
+                        path: "bun.lock".to_string(),
+                        body,
+                        expect_blob: None,
+                    }],
+                    ..Default::default()
+                },
+                author,
+            },
+        )
+        .await
+        {
+            Ok(sha) => format!(
+                "refreshed bun.lock committed as {} by Outer platform",
+                &sha[..12.min(sha.len())],
+            ),
+            Err(crate::git::commit::CommitError::Conflict { current_sha }) => format!(
+                "bun.lock refreshed in the worktree but main moved to {current_sha}; leaving the commit to the next deploy",
+            ),
+            Err(e) => format!(
+                "bun.lock refreshed in the worktree but the refresh commit failed ({e:#}); the next deploy retries",
+            ),
+        }
     }
 
     /// Step 3: `bun run build` when `package.json` has `scripts.build`.
@@ -2881,6 +3016,68 @@ fn install_hash(pkg: &[u8], lock: Option<&[u8]>) -> String {
         hasher.update(lock);
     }
     hex::encode(hasher.finalize())
+}
+
+/// What the install step did: whether it skipped, its journal output, and
+/// the regenerated `bun.lock` when a refresh ran, for the platform commit
+/// back to the app's repo.
+pub(crate) struct InstallOutcome {
+    pub skipped: bool,
+    pub out: String,
+    pub refreshed: Option<Vec<u8>>,
+}
+
+/// `bun install` argv: `--frozen-lockfile` when the checkout carries one,
+/// so a `package.json` the lockfile no longer matches fails loudly instead
+/// of silently resolving fresh versions.
+pub(crate) fn frozen_install_args(has_lock: bool) -> Vec<String> {
+    let mut args = vec!["install".to_string()];
+    if has_lock {
+        args.push("--frozen-lockfile".to_string());
+    }
+    args
+}
+
+/// True when a failed frozen install complains about the lockfile (bun's
+/// `lockfile had changes, but lockfile is frozen`): `package.json` and
+/// `bun.lock` disagree, so an unfrozen retry can regenerate the lockfile.
+/// Any other failure (an unknown package, the network, a bun crash) is
+/// not a mismatch and must surface as-is.
+pub(crate) fn is_lockfile_mismatch(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("lockfile") && lower.contains("frozen")
+}
+
+/// Run `bun install`, retrying once without `--frozen-lockfile` when a
+/// frozen run fails on a lockfile mismatch. `run` executes one install
+/// given its owned argv and answers the combined streams on success or
+/// failure. Returns the winning output: `refreshed` is true only when
+/// the unfrozen retry succeeded, so the caller persists the regenerated
+/// `bun.lock`. A refresh that also fails returns the retry's output — it
+/// names the real problem (an unknown package, a network failure) — and
+/// nothing is committed.
+pub(crate) async fn install_with_refresh<F, Fut>(
+    has_lock: bool,
+    mut run: F,
+) -> Result<(String, bool), String>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
+    let frozen = frozen_install_args(has_lock);
+    match run(frozen).await {
+        Ok(out) => Ok((out, false)),
+        Err(out) if has_lock && is_lockfile_mismatch(&out) => {
+            match run(vec!["install".to_string()]).await {
+                Ok(retry) => Ok((
+                    format!("{out}\nlockfile was stale; refreshed with `bun install`\n{retry}"),
+                    true,
+                )),
+                Err(retry) => Err(retry),
+            }
+        }
+        Err(out) => Err(out),
+    }
 }
 
 /// Skip install only when the hash matches the last successful install AND
@@ -4210,6 +4407,7 @@ mod tests {
             cgroups: None,
             build_cpu_max: "200000 100000".to_string(),
             apps_domain: "outer.localhost".to_string(),
+            domain: "outer.localhost".to_string(),
             cache_purge: None,
             jev: None,
             wake: None,
@@ -4395,7 +4593,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_deploy_writes_row_and_leaves_last_deploy_sha() {
-        let (_mdir, cfg, store, _sync, _sha_a, sha_b) = seed_mirror("grocery").await;
+        let (_mdir, cfg, store, sync, _sha_a, sha_b) = seed_mirror("grocery").await;
         let (_ddir, pool) = test_pool().await;
         let app = test_app(10001);
         sqlx::query(
@@ -4415,7 +4613,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(test_settings(data.path().to_path_buf()), 2);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -4535,6 +4733,7 @@ mod tests {
         let app = test_app(10001);
         let git = crate::git::manifest::GitConfig::new(data.path().join("git"), None);
         let sha = "a".repeat(40);
+        let sync = GitSync::default();
         assert!(
             !deployer.is_draining(),
             "a fresh deployer with no flag file drains nothing"
@@ -4542,7 +4741,7 @@ mod tests {
         deployer.set_draining();
         assert!(deployer.is_draining(), "SIGTERM marks the drain");
         let err = deployer
-            .deploy(&pool, &Store::memory(), &git, &app, &sha)
+            .deploy(&pool, &Store::memory(), &git, &sync, &app, &sha)
             .await
             .expect_err("a draining deployer refuses");
         assert!(
@@ -4582,7 +4781,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_deploy_issues_no_purge() {
-        let (_mdir, cfg, store, _sync, _sha_a, sha_b) = seed_mirror("grocery").await;
+        let (_mdir, cfg, store, sync, _sha_a, sha_b) = seed_mirror("grocery").await;
         let (_ddir, pool) = test_pool().await;
         let app = test_app(10001);
         sqlx::query(
@@ -4601,7 +4800,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(purge_settings(&data, &purge), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -4681,7 +4880,7 @@ mod tests {
         settings.jev = Some(jev_client(&fake.base_url));
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "blocked");
@@ -4766,7 +4965,7 @@ mod tests {
         settings.jev = Some(jev_client(&fake.base_url));
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "blocked");
@@ -4889,7 +5088,7 @@ mod tests {
         settings.jev = Some(jev_client(&fake.base_url));
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -5026,6 +5225,324 @@ exit 0
         script
     }
 
+    /// A fake `bun` that emulates the stale-lockfile failure: while
+    /// `$STATE/frozen-fail` exists, frozen installs fail with bun's
+    /// lockfile message and unfrozen installs write a fresh `bun.lock`;
+    /// while `$STATE/always-fail` exists, every install fails naming an
+    /// unknown package. Argv is journaled like [`install_fake_bun`].
+    fn install_fake_bun_lockfile(state: &Path) -> PathBuf {
+        let script = state.join("fake-bun-lock");
+        // Atomic install like the cello fake above: execs must never catch
+        // the script mid-write (ETXTBSY under the parallel suite).
+        let tmp = script.with_extension("tmp");
+        std::fs::write(
+            &tmp,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{s}/build-calls.log\"\n\
+                 if [ -f \"{s}/always-fail\" ]; then\n  echo \"error: 404 - 'left-pad-xyz' is not in the npm registry\"\n  exit 1\nfi\n\
+                 if [ -f \"{s}/frozen-fail\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"--frozen-lockfile\" ]; then\n      echo \"error: lockfile had changes, but lockfile is frozen\"\n      exit 1\n    fi\n  done\n  printf 'refreshed-lockfile-v2\\n' > ./bun.lock\nfi\nexit 0\n",
+                s = state.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::rename(&tmp, &script).unwrap();
+        script
+    }
+
+    /// A tree carrying a dependency the lockfile does not know: the stale
+    /// `bun.lock` disagrees with `package.json`, like an agent adding a
+    /// package without regenerating the lock. No D1, so the migrate step
+    /// skips and the test pins only install, build and the upload.
+    async fn commit_stale_lock_tree(cfg: &GitConfig, store: &Store, sync: &GitSync) -> String {
+        commit_tree(
+            cfg,
+            store,
+            sync,
+            "grocery",
+            vec![
+                write(
+                    "dist/wrangler.json",
+                    r#"{"name":"t","main":"index.js","compatibility_date":"2026-01-01"}"#,
+                ),
+                write(
+                    "package.json",
+                    r#"{"name":"t","scripts":{"build":"echo built"},"dependencies":{"left-pad-xyz":"1.0.0"}}"#,
+                ),
+                write("bun.lock", "stale-lockfile-v1\n"),
+            ],
+        )
+        .await
+    }
+
+    /// Adding a dependency refreshes the stale lockfile mid-deploy and the
+    /// platform commits it back: the deploy succeeds on the refreshed
+    /// tree, and the commit carries the platform identity, so the next
+    /// build installs frozen and reproducibly.
+    #[tokio::test]
+    async fn install_refreshes_stale_lockfile_and_commits_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_stale_lock_tree(&cfg, &store, &sync).await;
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10211);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join("frozen-fail"), "").unwrap();
+        let cello = install_fake_cello(state.path());
+        let bun = install_fake_bun_lockfile(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = migrate_settings(&data, state.path(), &cello);
+        settings.bun_bin = bun.to_string_lossy().into_owned();
+        let deployer = Deployer::new(settings, 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        // Frozen first, then the plain retry in the same sandbox.
+        let calls = std::fs::read_to_string(state.path().join("build-calls.log")).unwrap();
+        assert!(
+            calls.lines().any(|l| l == "install --frozen-lockfile"),
+            "the frozen install runs first: {calls}"
+        );
+        assert!(
+            calls.lines().any(|l| l == "install"),
+            "the refresh retries without the flag: {calls}"
+        );
+        // The worktree built on the refreshed lockfile...
+        let work_lock =
+            std::fs::read_to_string(data.path().join("work").join(&app.slug).join("bun.lock"))
+                .unwrap();
+        assert_eq!(work_lock, "refreshed-lockfile-v2\n");
+        // ...and the platform committed it back with a clear identity.
+        let bare = manifest::mirror_path(&cfg, "grocery");
+        let head = manifest::head_of(&bare)
+            .await
+            .unwrap()
+            .expect("a refreshed head");
+        assert_ne!(head, sha, "the refresh lands as a new commit");
+        let gd = format!("--git-dir={}", bare.display());
+        let log = manifest::run_git(
+            &[&gd, "log", "-1", "--format=%an%x00%ae%x00%s", &head],
+            &[],
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let mut parts = log.trim().split('\0');
+        assert_eq!(parts.next().unwrap_or(""), "Outer platform");
+        assert_eq!(
+            parts.next().unwrap_or(""),
+            "platform@users.noreply.outer.localhost"
+        );
+        assert_eq!(
+            parts.next().unwrap_or(""),
+            "Refresh bun.lock (package.json changed)"
+        );
+        assert!(
+            outcome.log_tail.contains("refreshed bun.lock committed"),
+            "the journal names the commit: {}",
+            outcome.log_tail
+        );
+    }
+
+    /// An agreed lockfile keeps the frozen install: no retry, no platform
+    /// commit, the head never moves.
+    #[tokio::test]
+    async fn install_keeps_frozen_path_when_lockfile_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_stale_lock_tree(&cfg, &store, &sync).await;
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10212);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        let cello = install_fake_cello(state.path());
+        let bun = install_fake_bun_lockfile(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = migrate_settings(&data, state.path(), &cello);
+        settings.bun_bin = bun.to_string_lossy().into_owned();
+        let deployer = Deployer::new(settings, 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        let calls = std::fs::read_to_string(state.path().join("build-calls.log")).unwrap();
+        assert!(
+            calls.lines().any(|l| l == "install --frozen-lockfile"),
+            "the frozen install runs: {calls}"
+        );
+        assert!(
+            !calls.lines().any(|l| l == "install"),
+            "no plain retry when the lockfile agrees: {calls}"
+        );
+        let bare = manifest::mirror_path(&cfg, "grocery");
+        let head = manifest::head_of(&bare).await.unwrap();
+        assert_eq!(head.as_deref(), Some(sha.as_str()), "no refresh, no commit");
+        assert!(
+            !outcome.log_tail.contains("refreshed"),
+            "the journal names no refresh: {}",
+            outcome.log_tail
+        );
+    }
+
+    /// A refresh that fails (an unknown package) fails the deploy with the
+    /// package named, and nothing is committed.
+    #[tokio::test]
+    async fn install_refresh_failure_names_package_and_commits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_stale_lock_tree(&cfg, &store, &sync).await;
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10213);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join("always-fail"), "").unwrap();
+        let cello = install_fake_cello(state.path());
+        let bun = install_fake_bun_lockfile(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = migrate_settings(&data, state.path(), &cello);
+        settings.bun_bin = bun.to_string_lossy().into_owned();
+        let deployer = Deployer::new(settings, 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.failed_step.as_deref(), Some("install"));
+        let error = outcome.error.unwrap_or_default();
+        assert!(
+            error.contains("left-pad-xyz"),
+            "the failure names the unknown package: {error}"
+        );
+        let bare = manifest::mirror_path(&cfg, "grocery");
+        let head = manifest::head_of(&bare).await.unwrap();
+        assert_eq!(head.as_deref(), Some(sha.as_str()), "no refresh, no commit");
+    }
+
+    #[test]
+    fn frozen_install_args_pins_the_flag() {
+        assert_eq!(
+            frozen_install_args(true),
+            vec!["install".to_string(), "--frozen-lockfile".to_string()]
+        );
+        assert_eq!(frozen_install_args(false), vec!["install".to_string()]);
+    }
+
+    #[test]
+    fn lockfile_mismatch_matches_buns_message() {
+        assert!(is_lockfile_mismatch(
+            "error: lockfile had changes, but lockfile is frozen"
+        ));
+        assert!(is_lockfile_mismatch(
+            "ERROR: LOCKFILE HAD CHANGES, BUT LOCKFILE IS FROZEN"
+        ));
+        assert!(!is_lockfile_mismatch(
+            "error: 404 - 'left-pad-xyz' is not in the npm registry"
+        ));
+        assert!(!is_lockfile_mismatch(""));
+    }
+
+    /// The retry matrix, without a sandbox: frozen success never retries,
+    /// a mismatch retries once, any other failure (frozen or refresh)
+    /// surfaces its own output, and a lock-less tree installs plain.
+    #[tokio::test]
+    async fn install_with_refresh_covers_the_matrix() {
+        let ok = install_with_refresh(true, |args| async move {
+            assert_eq!(
+                args,
+                vec!["install".to_string(), "--frozen-lockfile".to_string()]
+            );
+            Ok::<_, String>("frozen ok".to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, ("frozen ok".to_string(), false));
+
+        let calls = std::cell::Cell::new(0usize);
+        let refreshed = install_with_refresh(true, |args| {
+            calls.set(calls.get() + 1);
+            let frozen = args.len() == 2;
+            async move {
+                if frozen {
+                    Err("error: lockfile had changes, but lockfile is frozen".to_string())
+                } else {
+                    Ok("plain ok".to_string())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(refreshed.1, "the retry marks the refresh");
+        assert!(
+            refreshed.0.contains("lockfile was stale"),
+            "the output says what happened: {}",
+            refreshed.0
+        );
+
+        let calls = std::cell::Cell::new(0usize);
+        let err = install_with_refresh(true, |_| {
+            calls.set(calls.get() + 1);
+            async move {
+                Err::<String, String>("error: 404 - 'x' is not in the npm registry".to_string())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1, "a non-mismatch never retries");
+        assert!(err.contains("404"), "the real problem surfaces: {err}");
+
+        let err = install_with_refresh(true, |args| {
+            let frozen = args.len() == 2;
+            async move {
+                if frozen {
+                    Err("error: lockfile had changes, but lockfile is frozen".to_string())
+                } else {
+                    Err("error: 404 - 'y' is not in the npm registry".to_string())
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("'y'"),
+            "the refresh failure names its cause: {err}"
+        );
+
+        let calls = std::cell::Cell::new(0usize);
+        let err = install_with_refresh(false, |args| {
+            calls.set(calls.get() + 1);
+            assert_eq!(args.len(), 1, "a lock-less tree installs plain");
+            async move { Err::<String, String>("lockfile frozen".to_string()) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.get(), 1, "no retry without a lockfile");
+        assert!(err.contains("lockfile frozen"));
+    }
+
     fn migrate_settings(data: &tempfile::TempDir, state: &Path, script: &Path) -> DeploySettings {
         let mut settings = test_settings(data.path().to_path_buf());
         settings.cello_bin = script.to_string_lossy().into_owned();
@@ -5109,7 +5626,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -5189,7 +5706,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -5259,7 +5776,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -5384,7 +5901,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -5505,7 +6022,7 @@ exit 0
         settings.bun_bin = bun.to_string_lossy().into_owned();
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -5928,7 +6445,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -5974,7 +6491,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -6035,7 +6552,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -6067,7 +6584,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -6182,7 +6699,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -6232,7 +6749,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -6311,7 +6828,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -6357,7 +6874,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -6445,7 +6962,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -6487,7 +7004,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -6551,7 +7068,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -6599,7 +7116,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -6753,7 +7270,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -6803,7 +7320,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -6865,7 +7382,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -6930,7 +7447,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -6938,7 +7455,7 @@ exit 0
 
         // Same tree again: nothing pending, no second apply, no wake.
         let second = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(second.status, "success", "error: {:?}", second.error);
@@ -7000,7 +7517,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -7037,7 +7554,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -7083,7 +7600,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -7171,7 +7688,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let failed = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(failed.status, "failed");
@@ -7207,7 +7724,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -7267,7 +7784,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -7301,7 +7818,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -7376,7 +7893,7 @@ exit 0
         settings.jev = Some(jev_client(&fake.base_url));
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "blocked");
@@ -7429,7 +7946,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -7502,7 +8019,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
         let first = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_a)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_a)
             .await
             .unwrap();
         assert_eq!(first.status, "success", "error: {:?}", first.error);
@@ -7531,7 +8048,7 @@ exit 0
         .await
         .unwrap();
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha_b)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha_b)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
@@ -7710,7 +8227,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(test_settings(data.path().to_path_buf()), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -7777,7 +8294,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(test_settings(data.path().to_path_buf()), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -7828,7 +8345,7 @@ exit 0
         let data = tempfile::tempdir().unwrap();
         let deployer = Deployer::new(test_settings(data.path().to_path_buf()), 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -7903,7 +8420,7 @@ exit 0
             let data = tempfile::tempdir().unwrap();
             let deployer = Deployer::new(test_settings(data.path().to_path_buf()), 1);
             let outcome = deployer
-                .deploy(&pool, &store, &cfg, &app, &sha)
+                .deploy(&pool, &store, &cfg, &sync, &app, &sha)
                 .await
                 .unwrap();
             assert_eq!(outcome.status, "blocked", "case {name}");
@@ -7986,7 +8503,7 @@ exit 0
 
     #[tokio::test]
     async fn queued_row_is_visible_while_waiting_for_permits() {
-        let (_mdir, cfg, store, _sync, _sha_a, sha_b) = seed_mirror("grocery").await;
+        let (_mdir, cfg, store, sync, _sha_a, sha_b) = seed_mirror("grocery").await;
         let (_ddir, pool) = test_pool().await;
         let app = test_app(10002);
         sqlx::query(
@@ -8005,8 +8522,11 @@ exit 0
         let mut inserted = deployer.row_inserted();
         let pool2 = pool.clone();
         let store2 = store.clone();
-        let handle =
-            tokio::spawn(async move { deployer.deploy(&pool2, &store2, &cfg, &app, &sha_b).await });
+        let handle = tokio::spawn(async move {
+            deployer
+                .deploy(&pool2, &store2, &cfg, &sync, &app, &sha_b)
+                .await
+        });
         inserted
             .wait_for(|n| *n > 0)
             .await
@@ -8126,8 +8646,9 @@ exit 0
             },
             step_timeout: Duration::from_secs(120),
             cgroups: None,
-            apps_domain: "outer.now".to_string(),
             build_cpu_max: "200000 100000".to_string(),
+            apps_domain: "outer.now".to_string(),
+            domain: "outer.now".to_string(),
             cache_purge: None,
             jev: None,
             wake: None,
@@ -8136,7 +8657,7 @@ exit 0
         };
         let deployer = Deployer::new(settings, 1);
         let outcome = deployer
-            .deploy(&pool, &store, &cfg, &app, &sha)
+            .deploy(&pool, &store, &cfg, &sync, &app, &sha)
             .await
             .unwrap();
         assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
