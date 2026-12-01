@@ -35,6 +35,7 @@ const USAGE: &str = "usage:
   outer app list
   outer oauth-client add --name NAME --redirect-uri URI [--redirect-uri URI…] [--auth client_secret_basic|client_secret_post]
   outer seed demo --owner EMAIL [--url URL]
+  outer account pro EMAIL
   outer state adopt-lineage --expect-instance ID
   outer state release-backup --sha SHA
   outer state list
@@ -102,7 +103,15 @@ async fn main() -> ExitCode {
             let rest = rest.iter().map(|word| word.to_string()).collect::<Vec<_>>();
             run(move |config| seed_demo(config, rest)).await
         }
+        ["account", "pro", email] => {
+            let email = email.to_string();
+            run(move |config| account_pro(config, email)).await
+        }
         ["hash-password"] => hash_password().await,
+        ["version"] => {
+            println!("{}", version_string());
+            ExitCode::SUCCESS
+        }
         ["docs", "tools"] => {
             // Generated site content: the registry rendered as Markdown.
             print!(
@@ -668,6 +677,35 @@ async fn seed_demo(config: Config, rest: Vec<String>) -> anyhow::Result<()> {
     for app in seeded? {
         println!("{}", app.url);
     }
+    Ok(())
+}
+
+/// `outer account pro EMAIL`: comp Pro for one operator-owned account. The
+/// email must be listed in `OUTER_REVIEW_LOGINS_FILE`; the command ensures
+/// the account and sets active Pro, a verified email and the current terms.
+/// Prints what changed; idempotent (a rerun sets the same values).
+async fn account_pro(config: Config, email: String) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&config.data_dir)?;
+    let pool = db::open(&config.db_path()).await?;
+    let prepared = outer::seed::prepare_pro_account(
+        &pool,
+        &config.terms_version,
+        &email,
+        &config.review_logins,
+    )
+    .await;
+    pool.close().await;
+    let prepared = prepared?;
+    println!(
+        "{}: plan=pro planStatus=active emailVerified=1 termsVersion={} ({})",
+        prepared.email,
+        prepared.terms_version,
+        if prepared.created {
+            "created"
+        } else {
+            "updated"
+        }
+    );
     Ok(())
 }
 
@@ -1307,6 +1345,19 @@ async fn drain_and_wait(pool: sqlx::SqlitePool, drain: Option<Arc<std::sync::ato
     outer::handoff::drain_and_wait(&pool, drain, shutdown_signal()).await;
 }
 
+/// `outer version`: the release line and the build commit, so an operator
+/// can tell which code a binary (or a host serving it) runs. The sha comes
+/// from `OUTER_GIT_SHA` at build time (`crates/outer/build.rs` reads git
+/// locally; the release image passes it as a build arg because the Docker
+/// stage has no `.git`); anything else reports `unknown`.
+fn version_string() -> String {
+    format!(
+        "outer {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        env!("OUTER_GIT_SHA")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,5 +1385,17 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.iter().any(|p| p.contains("OUTER_TLS_CERT")), "{err:?}");
+    }
+
+    #[test]
+    fn version_names_the_release_and_the_build_commit() {
+        // The sha the binary embeds (git locally, build arg in the release
+        // image, `unknown` otherwise) always rides along, never blank.
+        let version = version_string();
+        let expected = format!("outer {} (", env!("CARGO_PKG_VERSION"));
+        assert!(version.starts_with(&expected), "{version}");
+        assert!(version.ends_with(')'), "{version}");
+        let sha = version[expected.len()..version.len() - 1].to_string();
+        assert!(!sha.is_empty(), "{version}");
     }
 }

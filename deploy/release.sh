@@ -137,14 +137,14 @@ if [[ "$ENGINE" == "podman" ]]; then
     # nothing that is running.
     # SHA is hex-validated above; expanding it here on the workstation is
     # intended, same as the rollout heredoc below.
-    podman build --format docker -t "$IMAGE" -f docker/Dockerfile .
+    podman build --format docker --build-arg OUTER_GIT_SHA="$SHA" -t "$IMAGE" -f docker/Dockerfile .
     podman save "$IMAGE" | ssh "$TARGET" docker load
     # shellcheck disable=SC2029
     ssh "$TARGET" docker tag "localhost/outer:$SHA" "outer:$SHA"
     # shellcheck disable=SC2029
     ssh "$TARGET" docker rmi "localhost/outer:$SHA" >/dev/null
 else
-    docker build -t "$IMAGE" -f docker/Dockerfile .
+    docker build --build-arg OUTER_GIT_SHA="$SHA" -t "$IMAGE" -f docker/Dockerfile .
     docker save "$IMAGE" | ssh "$TARGET" docker load
 fi
 

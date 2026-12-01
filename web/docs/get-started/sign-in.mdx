@@ -65,4 +65,7 @@ is not the configured origin; on localhost that is usually
 `--url http://outer.localhost:8080`. Running it again leaves an app alone when
 its last deploy succeeded and it still carries the demo migration, and
 recommits one whose deploy failed or lost it. Password hashes come from
-`outer hash-password`, which reads the password on standard input.
+`outer hash-password`, which reads the password on standard input. To comp
+Pro for a listed account without the demo apps, run
+`outer account pro EMAIL` while the server is up: same allowlist, prints
+what changed, and a rerun reports an update instead of a second row.
