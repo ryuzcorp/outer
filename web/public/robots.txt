@@ -1,0 +1,10 @@
+User-agent: *
+Content-Signal: search=yes, ai-input=yes, ai-train=yes
+Allow: /
+
+Disallow: /console
+Disallow: /keys
+Disallow: /oauth/
+Disallow: /api/
+
+Sitemap: https://outer.now/sitemap.xml

@@ -35,8 +35,10 @@ COPY web/components ./components
 COPY web/docs ./docs
 COPY web/public ./public
 COPY web/pages ./pages
+COPY web/scripts ./scripts
 RUN bun install --frozen-lockfile \
- && bun ./node_modules/blume/bin/blume.mjs build
+ && bun ./node_modules/blume/bin/blume.mjs build \
+ && bun ./scripts/strip-private-sitemap.mjs
 
 # --- oxfmt (agent-commit formatter) ------------------------------------------
 # oxfmt ships as a JS CLI plus a native binding, not a standalone binary:

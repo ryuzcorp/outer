@@ -1377,6 +1377,7 @@ pub(crate) fn layout(title: &str, body: Markup) -> Markup {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="robots" content="noindex, nofollow";
                 title { (title) " · Outer console" }
             }
             body style="font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#111" {
@@ -2304,6 +2305,23 @@ mod tests {
                 "no waitlist copy on the sign-in page, got: {body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sign_in_page_carries_noindex() {
+        let (app, _, _, _) = test_app().await;
+        let (status, _, body) = send(
+            &app,
+            Request::get("/console/sign-in")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"name="robots" content="noindex, nofollow""#),
+            "sign-in page lacks robots noindex, got: {body}"
+        );
     }
 
     #[tokio::test]
