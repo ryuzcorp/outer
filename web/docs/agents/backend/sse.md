@@ -38,7 +38,7 @@ Gate the route with the ordinary `requireAuth(c)` when the stream is private. Su
 
 ## Disconnects need the request signal flag
 
-`c.req.raw.signal` fires on client disconnect only with the `enable_request_signal` compatibility flag. New apps already have it (`worker.compatibility_flags` in `void.config.ts`); apps created before this change add it there. Without the flag, a disconnected stream keeps its handler running until the platform request time limit.
+`c.req.raw.signal` fires on client disconnect only with the `enable_request_signal` compatibility flag. New apps already have it. Apps created before December 2026 add it in `void.config.ts`: under `worker.compatibility_flags` in the app template, under `cloudflare.compatibility_flags` in the website template. Without the flag, a disconnected stream keeps its handler running until the platform request time limit.
 
 ## Send keep-alive — mandatory
 
