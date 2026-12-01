@@ -18,8 +18,9 @@ pub struct DocsInput {
     /// Which agent guide to read: omit for the Outer overview plus the
     /// topic list, or pick quickstart, templates, ilha, void, website,
     /// cello, d1, storage, backups, kv, auth, cron, queues, websockets,
-    /// sse, email, sandboxes, limits, moderation, custom-domains, export,
-    /// previews or look. The ilha guide covers writing code.
+    /// sse, email, sandboxes, limits, moderation, deploy, custom-domains,
+    /// export, previews or look. The ilha guide covers writing code; deploy
+    /// covers the build pipeline and adding dependencies.
     #[serde(default)]
     pub topic: Option<String>,
 }

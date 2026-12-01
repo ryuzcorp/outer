@@ -1846,6 +1846,7 @@ impl Deployer {
             stored.as_deref(),
             &current,
             work.join("node_modules").is_dir(),
+            lock_bytes.is_some(),
         ) {
             return Ok(InstallOutcome {
                 skipped: true,
@@ -3129,10 +3130,18 @@ where
     }
 }
 
-/// Skip install only when the hash matches the last successful install AND
-/// `node_modules` survived (a wipe or a new worktree reinstalls).
-fn should_skip_install(stored: Option<&str>, current: &str, node_modules: bool) -> bool {
-    stored.is_some_and(|s| s == current) && node_modules
+/// Skip install only when the hash matches the last successful install,
+/// `node_modules` survived (a wipe or a new worktree reinstalls), and the
+/// tree commits a lockfile. A lock-less tree always installs, so the fresh
+/// lockfile rides home in the platform commit even when package.json did
+/// not change.
+fn should_skip_install(
+    stored: Option<&str>,
+    current: &str,
+    node_modules: bool,
+    has_lock: bool,
+) -> bool {
+    has_lock && stored.is_some_and(|s| s == current) && node_modules
 }
 
 /// Deploy-root discovery order: `dist/wrangler.json`, else root
@@ -4333,19 +4342,23 @@ mod tests {
     }
 
     #[test]
-    fn install_skip_needs_same_hash_and_node_modules() {
-        assert!(should_skip_install(Some("abc"), "abc", true));
+    fn install_skip_needs_same_hash_node_modules_and_a_lockfile() {
+        assert!(should_skip_install(Some("abc"), "abc", true, true));
         assert!(
-            !should_skip_install(Some("abc"), "def", true),
+            !should_skip_install(Some("abc"), "def", true, true),
             "hash change reinstalls"
         );
         assert!(
-            !should_skip_install(Some("abc"), "abc", false),
+            !should_skip_install(Some("abc"), "abc", false, true),
             "a missing node_modules reinstalls"
         );
         assert!(
-            !should_skip_install(None, "abc", true),
+            !should_skip_install(None, "abc", true, true),
             "no stored hash installs"
+        );
+        assert!(
+            !should_skip_install(Some("abc"), "abc", true, false),
+            "a lock-less tree installs so its lockfile gets committed"
         );
     }
 
