@@ -559,20 +559,17 @@ struct DeleteBody {
     /// self-deletion's `confirm`.
     confirm: String,
     reason: String,
-    /// Required when the target holds a live Stripe subscription: deleting
-    /// the account does not cancel billing, so the admin must confirm the
-    /// subscription was cancelled in Stripe first.
-    billing_ack: Option<bool>,
 }
 
-/// `POST /api/console/admin/users/delete {email, confirm, reason,
-/// billing_ack?}`: delete the account through the SAME
-/// [`crate::accounts::delete_account`] domain path self-deletion uses —
-/// owned apps go through the `delete_app` deletion, collaborations on other
-/// apps' rows go NULL (with the notify token bump invalidating copied
-/// tokens), sessions, usage and verification rows drop. Refuses the
-/// caller's own account and any administrator account. Audited as
-/// `admin_delete_account` under the admin's own account (fail-closed).
+/// `POST /api/console/admin/users/delete {email, confirm, reason}`: delete
+/// the account through the SAME
+/// [`crate::accounts::delete_account`] domain path self-deletion uses — a
+/// live Stripe subscription is canceled first (fail-closed, immediate, no
+/// automatic refund), owned apps go through the `delete_app` deletion,
+/// collaborations on other apps' rows go NULL (with the notify token bump
+/// invalidating copied tokens), sessions, usage and verification rows drop.
+/// Refuses the caller's own account and any administrator account. Audited
+/// as `admin_delete_account` under the admin's own account (fail-closed).
 async fn api_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -594,17 +591,16 @@ async fn api_delete(
             "a delete reason is required".to_string(),
         ));
     }
-    // id, email, plan, plan status, live subscription.
-    type TargetRow = (String, String, String, Option<String>, Option<String>);
-    let row: Option<TargetRow> = sqlx::query_as(
-        "SELECT id, email, COALESCE(plan, 'free'), planStatus, stripeSubscriptionId \
-         FROM user WHERE email = ?1",
-    )
-    .bind(&target)
-    .fetch_optional(&mcp.pool)
-    .await
-    .unwrap_or(None);
-    let Some((target_id, target_email, plan, plan_status, stripe_subscription)) = row else {
+    // id, email. A live Stripe subscription needs no acknowledgment: the
+    // shared delete path cancels it first and fails closed when Stripe is
+    // unreachable.
+    type TargetRow = (String, String);
+    let row: Option<TargetRow> = sqlx::query_as("SELECT id, email FROM user WHERE email = ?1")
+        .bind(&target)
+        .fetch_optional(&mcp.pool)
+        .await
+        .unwrap_or(None);
+    let Some((target_id, target_email)) = row else {
         return tool_response(&ToolError::not_found(format!("no account {target:?}")));
     };
     if target_id == account.id {
@@ -616,18 +612,6 @@ async fn api_delete(
         return tool_response(&ToolError::forbidden(
             "administrator accounts cannot be deleted".to_string(),
         ));
-    }
-    if crate::billing::has_live_subscription(&plan, stripe_subscription.as_deref())
-        && !body.billing_ack.unwrap_or(false)
-    {
-        let mut err = ToolError::invalid_argument(format!(
-            "account {target_email:?} holds a live subscription (plan {plan}, status {})",
-            plan_status.as_deref().unwrap_or("unknown"),
-        ));
-        err = err.with_user(
-            "That account still has a live Stripe subscription: deleting the Outer account does not cancel billing. Cancel the subscription in Stripe first, then tick the billing confirmation to delete.".to_string(),
-        );
-        return tool_response(&err);
     }
     let confirm: String = body.confirm.chars().take(320).collect();
     if crate::auth::normalize_email(&confirm) != crate::auth::normalize_email(&target_email) {
@@ -644,6 +628,7 @@ async fn api_delete(
         deploys: &mcp.deploys,
         rollback_locks: &mcp.rollback_locks,
         delete_cfg: &mcp.delete_cfg,
+        billing: &mcp.billing,
     };
     let out = match crate::accounts::delete_account(&deps, &target_id, &target_email).await {
         Ok(out) => out,
@@ -1391,7 +1376,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_refuses_self_admins_mismatch_and_live_billing() {
+    async fn delete_refuses_self_admins_and_mismatch_but_not_live_billing() {
         let (app, pool, admin, _) = harness().await;
         // Self-deletion through the admin path is refused.
         let (status, body) = send(
@@ -1439,55 +1424,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        // pro holds a live subscription: without the billing acknowledgment
-        // the delete refuses and names Stripe in the human message.
+        // pro holds a live subscription, but the shared delete path cancels
+        // it first: no acknowledgment round-trip, the delete just goes
+        // through (billing is disabled in this harness, so there is no
+        // Stripe call to make — the Enabled-billing cancel is pinned by the
+        // console_billing delete tests instead).
         let (status, body) = send(
             &app,
             post_json(
                 "/api/console/admin/users/delete",
                 &admin,
                 serde_json::json!({"email": "pro@example.com", "confirm": "pro@example.com", "reason": "abuse"}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["error"], "invalid_argument");
-        assert!(
-            body["user_message"].as_str().unwrap().contains("Stripe"),
-            "{body:?}"
-        );
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE email = 'pro@example.com'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(count, 1);
-        // Canceled at period end is still Pro with a live subscription, so
-        // the acknowledgment is still required.
-        sqlx::query("UPDATE user SET planStatus = 'canceled' WHERE email = 'pro@example.com'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let (status, _) = send(
-            &app,
-            post_json(
-                "/api/console/admin/users/delete",
-                &admin,
-                serde_json::json!({"email": "pro@example.com", "confirm": "pro@example.com", "reason": "abuse"}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, body) = send(
-            &app,
-            post_json(
-                "/api/console/admin/users/delete",
-                &admin,
-                serde_json::json!({"email": "pro@example.com", "confirm": "pro@example.com", "reason": "abuse", "billing_ack": true}),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["deleted_apps"], serde_json::json!(["shop"]));
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE email = 'pro@example.com'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 }

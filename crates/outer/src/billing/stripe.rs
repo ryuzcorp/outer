@@ -250,6 +250,116 @@ impl StripeClient {
         }
         Ok(serde_json::from_str(&body)?)
     }
+    /// Cancel a subscription immediately, `DELETE /v1/subscriptions/{id}`
+    /// (docs: <https://docs.stripe.com/api/subscriptions/cancel>). Account
+    /// deletion calls this before dropping any row, so a live Pro
+    /// subscription never outlives its account and keeps billing. Stripe's
+    /// default for an immediate cancel applies: no automatic refund. An
+    /// already-canceled or already-missing subscription (Stripe 404
+    /// `resource_missing`, or a body that already says `canceled`) is
+    /// success — there is nothing left to bill. Every other failure is an
+    /// error the caller fails closed on. `idempotency_key` (one per account
+    /// and subscription) makes a retried delete safe.
+    pub async fn cancel_subscription(
+        &self,
+        id: &str,
+        idempotency_key: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let res = self
+            .http
+            .delete(format!("{}/v1/subscriptions/{id}", self.api_base))
+            .header("Authorization", self.auth())
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .header("Idempotency-Key", idempotency_key)
+            .send()
+            .await?;
+        let status = res.status();
+        let body = res.text().await?;
+        if status.is_success() {
+            return Ok(serde_json::from_str(&body)?);
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+            if value.get("status").and_then(serde_json::Value::as_str) == Some("canceled") {
+                return Ok(value);
+            }
+            let missing = value
+                .get("error")
+                .and_then(|err| err.get("code"))
+                .and_then(serde_json::Value::as_str)
+                == Some("resource_missing");
+            if missing && status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(serde_json::json!({"id": id, "status": "canceled"}));
+            }
+        }
+        Err(anyhow::anyhow!(
+            "stripe DELETE /v1/subscriptions/{id} answered {status}: {body}"
+        ))
+    }
+
+    /// Every subscription id on a Stripe customer that can still bill:
+    /// `GET /v1/subscriptions?customer={id}&status=all` (docs:
+    /// <https://docs.stripe.com/api/subscriptions/list>), following
+    /// `has_more` with `starting_after`. `canceled` and
+    /// `incomplete_expired` are dropped — nothing is left to bill there.
+    /// Account deletion cancels each id it returns (plus the stored one),
+    /// so a second live subscription from before Outer stored exactly one
+    /// can never outlive the account. Any failure is an error the caller
+    /// fails closed on; an empty customer genuinely bills nothing.
+    pub async fn list_subscriptions(&self, customer_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        let mut starting_after: Option<String> = None;
+        loop {
+            let mut query = format!("customer={}&status=all&limit=100", form_encode(customer_id));
+            if let Some(cursor) = &starting_after {
+                query.push_str("&starting_after=");
+                query.push_str(&form_encode(cursor));
+            }
+            let res = self
+                .http
+                .get(format!("{}/v1/subscriptions?{query}", self.api_base))
+                .header("Authorization", self.auth())
+                .header("Stripe-Version", STRIPE_API_VERSION)
+                .send()
+                .await?;
+            let status = res.status();
+            let body = res.text().await?;
+            if !status.is_success() {
+                return Err(anyhow::anyhow!(
+                    "stripe GET /v1/subscriptions?customer=… answered {status}: {body}"
+                ));
+            }
+            let page: serde_json::Value = serde_json::from_str(&body)?;
+            let data = page
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for sub in &data {
+                let live = sub
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|s| s != "canceled" && s != "incomplete_expired");
+                if live {
+                    if let Some(id) = sub.get("id").and_then(serde_json::Value::as_str) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+            let more = page
+                .get("has_more")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            starting_after = data
+                .last()
+                .and_then(|sub| sub.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if !more || starting_after.is_none() {
+                break;
+            }
+        }
+        Ok(ids)
+    }
 
     /// Whether the launch promo is live in Stripe right now: a coupon id is
     /// configured and `GET /v1/coupons/{id}` says `valid: true` (docs:
@@ -1038,5 +1148,240 @@ mod tests {
             "coupon redacted: {shown}"
         );
         assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    /// What [`FakeCancel`] recorded: the DELETE method, path, and
+    /// idempotency key.
+    type SeenDelete = Option<(String, String, Option<String>)>;
+
+    /// A loopback double just for `DELETE /v1/subscriptions/{id}`: records
+    /// the request line plus the idempotency key, then answers the canned
+    /// status and body.
+    struct FakeCancel {
+        base: String,
+        seen: std::sync::Arc<std::sync::Mutex<SeenDelete>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeCancel {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl FakeCancel {
+        async fn start(status: &'static str, body: &'static str) -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let recorded = seen.clone();
+            let task = tokio::spawn(async move {
+                let Ok((conn, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut lines = tokio::io::BufReader::new(conn);
+                let mut request_line = String::new();
+                if lines.read_line(&mut request_line).await.is_err() {
+                    return;
+                }
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let mut idempotency = None;
+                loop {
+                    let mut line = String::new();
+                    if lines.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("idempotency-key") {
+                            idempotency = Some(value.trim().to_string());
+                        }
+                    }
+                }
+                *recorded.lock().unwrap() = Some((method, path, idempotency));
+                let response = format!(
+                    "{status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut stream = lines.into_inner();
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+                seen,
+                task,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_deletes_with_an_idempotency_key() {
+        let fake = FakeCancel::start(
+            "HTTP/1.1 200 OK",
+            r#"{"id":"sub_1","object":"subscription","status":"canceled"}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        let sub = client
+            .cancel_subscription("sub_1", "delete-account-a1")
+            .await
+            .unwrap();
+        assert_eq!(sub.get("status").and_then(|s| s.as_str()), Some("canceled"));
+        let (method, path, key) = fake.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(method, "DELETE");
+        assert_eq!(path, "/v1/subscriptions/sub_1");
+        assert_eq!(key.as_deref(), Some("delete-account-a1"));
+    }
+
+    #[tokio::test]
+    async fn cancel_treats_a_missing_subscription_as_success() {
+        let fake = FakeCancel::start(
+            "HTTP/1.1 404 Not Found",
+            r#"{"error":{"code":"resource_missing","message":"No such subscription: 'sub_1'","type":"invalid_request_error"}}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        let sub = client
+            .cancel_subscription("sub_1", "delete-account-a1")
+            .await
+            .unwrap();
+        assert_eq!(sub.get("status").and_then(|s| s.as_str()), Some("canceled"));
+    }
+
+    #[tokio::test]
+    async fn cancel_treats_an_already_canceled_body_as_success() {
+        let fake = FakeCancel::start(
+            "HTTP/1.1 400 Bad Request",
+            r#"{"id":"sub_1","object":"subscription","status":"canceled"}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        client
+            .cancel_subscription("sub_1", "delete-account-a1")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_surfaces_a_stripe_outage() {
+        let fake = FakeCancel::start(
+            "HTTP/1.1 500 Internal Server Error",
+            r#"{"error":{"message":"boom"}}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        let err = client
+            .cancel_subscription("sub_1", "delete-account-a1")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("DELETE /v1/subscriptions/sub_1"),
+            "{err:#}"
+        );
+    }
+
+    /// A loopback double just for `GET /v1/subscriptions?...`: records
+    /// every request path, then answers the queued pages in order.
+    struct FakeList {
+        base: String,
+        paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeList {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl FakeList {
+        async fn start(pages: Vec<&'static str>) -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = paths.clone();
+            let pages = std::sync::Arc::new(std::sync::Mutex::new(pages));
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((conn, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let seen = seen.clone();
+                    let pages = pages.clone();
+                    tokio::spawn(async move {
+                        let mut lines = tokio::io::BufReader::new(conn);
+                        let mut request_line = String::new();
+                        if lines.read_line(&mut request_line).await.is_err() {
+                            return;
+                        }
+                        let path = request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        // Skip to the blank line ending the headers.
+                        loop {
+                            let mut line = String::new();
+                            if lines.read_line(&mut line).await.is_err() {
+                                return;
+                            }
+                            if line.trim().is_empty() {
+                                break;
+                            }
+                        }
+                        seen.lock().unwrap().push(path);
+                        let body = pages.lock().unwrap().remove(0);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let mut stream = lines.into_inner();
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base: format!("http://127.0.0.1:{port}"),
+                paths,
+                task,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_keeps_billable_subs_and_follows_has_more() {
+        let fake = FakeList::start(vec![
+            r#"{"object":"list","data":[{"id":"sub_1","status":"active"},{"id":"sub_gone","status":"canceled"}],"has_more":true}"#,
+            r#"{"object":"list","data":[{"id":"sub_2","status":"trialing"},{"id":"sub_exp","status":"incomplete_expired"}],"has_more":false}"#,
+        ])
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        let ids = client.list_subscriptions("cus_1").await.unwrap();
+        assert_eq!(ids, vec!["sub_1".to_string(), "sub_2".to_string()]);
+        let paths = fake.paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].contains("customer=cus_1"), "{}", paths[0]);
+        assert!(paths[0].contains("status=all"), "{}", paths[0]);
+        assert!(!paths[0].contains("starting_after"), "{}", paths[0]);
+        // The cursor is the last item on the page even when it filters out.
+        assert!(paths[1].contains("starting_after=sub_gone"), "{}", paths[1]);
+    }
+
+    #[tokio::test]
+    async fn list_surfaces_a_stripe_outage() {
+        let fake = FakeCancel::start(
+            "HTTP/1.1 500 Internal Server Error",
+            r#"{"error":{"message":"boom"}}"#,
+        )
+        .await;
+        let client = test_client(fake.base.clone(), None);
+        let err = client.list_subscriptions("cus_1").await.unwrap_err();
+        assert!(err.to_string().contains("GET /v1/subscriptions"), "{err:#}");
     }
 }

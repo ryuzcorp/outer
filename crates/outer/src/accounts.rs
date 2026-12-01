@@ -25,7 +25,7 @@ pub struct AccountError {
 }
 
 impl AccountError {
-    fn new(code: &'static str, message: String, user_message: String) -> Self {
+    pub(crate) fn new(code: &'static str, message: String, user_message: String) -> Self {
         Self {
             code,
             message,
@@ -291,7 +291,8 @@ pub async fn sign_out_others(
 /// What `delete_account` needs beyond the pool: the same pieces the MCP
 /// `delete_app` tool builds its [`crate::apps::delete::DeleteDeps`] from,
 /// plus the per-app locks that serialize a deletion against deploys,
-/// rollbacks and wakes.
+/// rollbacks and wakes, plus billing so a live Stripe subscription is
+/// canceled before any row is dropped.
 pub struct DeleteAccountDeps<'a> {
     pub pool: &'a SqlitePool,
     pub store: &'a crate::store::Store,
@@ -301,6 +302,7 @@ pub struct DeleteAccountDeps<'a> {
     pub deploys: &'a crate::mcp::Deploys,
     pub rollback_locks: &'a crate::mcp::RollbackLocks,
     pub delete_cfg: &'a crate::apps::delete::DeleteConfig,
+    pub billing: &'a crate::billing::BillingState,
 }
 
 /// What a finished account deletion hands back.
@@ -311,8 +313,46 @@ pub struct DeleteAccountOutput {
     pub signed_out_sessions: u64,
 }
 
+/// Fail-closed answer when the pre-delete billing cancel (list or cancel)
+/// fails: nothing was deleted, and the human message says the subscription,
+/// not the database, blocked the delete.
+fn cancel_failed(message: String) -> AccountError {
+    AccountError::new(
+        "unavailable",
+        message,
+        "We couldn't cancel your Pro subscription, so the account wasn't deleted. Try again or contact support.".to_string(),
+    )
+}
+
+/// A deletion step failed after the subscription was already canceled
+/// (`canceled_any`): answer the retry-safe message instead of the generic
+/// internal error. The cancel's per-subscription idempotency keys make a
+/// second attempt free — the subscription is never canceled twice and the
+/// customer is not charged again. Anything but an internal error, or no
+/// cancel at all, passes through untouched.
+fn failed_after_cancel(canceled_any: bool, err: AccountError) -> AccountError {
+    if canceled_any && err.code == "internal" {
+        AccountError::new(
+            "unavailable",
+            err.message,
+            "Your Pro subscription was canceled, but deleting the account didn't finish. Try again to complete it; you won't be charged again.".to_string(),
+        )
+    } else {
+        err
+    }
+}
+
 /// Delete the account (spec §8.2 `delete_account`): `confirm` must equal
 /// the account email exactly (normalized like every email comparison).
+/// Every live Stripe subscription on the account's customer is canceled
+/// first — the stored one plus anything else still billable — before any
+/// row is dropped: the customer must never keep billing after the account
+/// is gone. A failed list or cancel refuses the delete with nothing deleted
+/// (an already canceled or already missing subscription still counts as
+/// canceled, so a retry is safe). Cancellation is immediate with no
+/// automatic refund. A later deletion step that fails after a successful
+/// cancel answers with the retry-safe "was canceled, but didn't finish"
+/// message instead of the generic internal error.
 /// Deletes owned apps through the SAME [`crate::apps::delete::delete_app`]
 /// path the MCP tool uses (fleet stopped, bucket prefixes wiped, rows
 /// dropped — freed slugs are claimable again immediately), leaves apps the
@@ -326,11 +366,13 @@ pub async fn delete_account(
     account_id: &str,
     confirm: &str,
 ) -> Result<DeleteAccountOutput, AccountError> {
-    let row: Option<(String, String)> = sqlx::query_as("SELECT id, email FROM user WHERE id = ?1")
-        .bind(account_id)
-        .fetch_optional(deps.pool)
-        .await?;
-    let Some((id, email)) = row else {
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, email, stripeSubscriptionId, stripeCustomerId FROM user WHERE id = ?1",
+    )
+    .bind(account_id)
+    .fetch_optional(deps.pool)
+    .await?;
+    let Some((id, email, subscription, customer)) = row else {
         return Err(AccountError::not_found("no such account".to_string()));
     };
     if normalize_email(confirm) != normalize_email(&email) {
@@ -338,6 +380,51 @@ pub async fn delete_account(
             format!("confirm {confirm:?} does not match the account email"),
             "To delete your account, type your email address exactly.".to_string(),
         ));
+    }
+    // Cancel every live subscription before any row is dropped: the stored
+    // `stripeSubscriptionId` plus everything still billable on the
+    // account's Stripe customer (older accounts can hold a second live
+    // subscription from before Outer stored exactly one). A failed list or
+    // any failed cancel refuses the delete with nothing deleted. An empty
+    // list is success — the customer genuinely bills nothing.
+    let stored = subscription.as_deref().filter(|s| !s.is_empty());
+    let customer = customer.as_deref().filter(|c| !c.is_empty());
+    let mut canceled_any = false;
+    if stored.is_some() || customer.is_some() {
+        let mut sub_ids: Vec<String> = stored.map(str::to_string).into_iter().collect();
+        if let Some(customer) = customer {
+            // Disabled billing (localhost dev) is `None`: nothing to cancel
+            // against.
+            match deps.billing.list_subscriptions(customer).await {
+                None => {}
+                Some(Err(err)) => {
+                    return Err(cancel_failed(format!(
+                        "stripe list {customer} failed: {err:#}"
+                    )));
+                }
+                Some(Ok(mut listed)) => {
+                    listed.retain(|id| !sub_ids.contains(id));
+                    sub_ids.append(&mut listed);
+                }
+            }
+        }
+        // One key per account and subscription: a retried delete reuses
+        // them, so Stripe never cancels twice. Disabled billing answers
+        // `None` per id: nothing to cancel against.
+        for sub in &sub_ids {
+            let key = format!("delete-account-{account_id}-{sub}");
+            match deps.billing.cancel_subscription(sub, &key).await {
+                Some(Err(err)) => {
+                    return Err(cancel_failed(format!(
+                        "stripe cancel {sub} failed: {err:#}"
+                    )));
+                }
+                // An already-canceled or already-missing subscription is
+                // `Ok`: there is nothing left to bill.
+                Some(Ok(_)) => canceled_any = true,
+                None => {}
+            }
+        }
     }
     let owned: Vec<(String, String)> =
         sqlx::query_as("SELECT id, slug FROM app WHERE owner_id = ?1 ORDER BY slug")
@@ -366,14 +453,18 @@ pub async fn delete_account(
             Ok(_) => deleted_apps.push(slug.clone()),
             Err(crate::apps::delete::DeleteError::NotFound(_)) => {}
             Err(crate::apps::delete::DeleteError::ConfirmMismatch(_, _)) => {
-                return Err(AccountError::internal(format!(
-                    "refusing to delete owned app {slug:?}: internal confirm mismatch"
-                )));
+                return Err(failed_after_cancel(
+                    canceled_any,
+                    AccountError::internal(format!(
+                        "refusing to delete owned app {slug:?}: internal confirm mismatch"
+                    )),
+                ));
             }
             Err(crate::apps::delete::DeleteError::Internal(err)) => {
-                return Err(AccountError::internal(format!(
-                    "deleting owned app {slug:?} failed: {err:#}"
-                )));
+                return Err(failed_after_cancel(
+                    canceled_any,
+                    AccountError::internal(format!("deleting owned app {slug:?} failed: {err:#}")),
+                ));
             }
         }
     }
@@ -427,7 +518,10 @@ pub async fn delete_account(
         crate::notify::bump_token_gen(deps.pool, app_id)
             .await
             .map_err(|err| {
-                AccountError::internal(format!("rotating notify tokens failed: {err:#}"))
+                failed_after_cancel(
+                    canceled_any,
+                    AccountError::internal(format!("rotating notify tokens failed: {err:#}")),
+                )
             })?;
     }
     sqlx::query("DELETE FROM user WHERE id = ?1")
@@ -439,4 +533,48 @@ pub async fn delete_account(
         deleted_apps,
         signed_out_sessions: sessions.max(0) as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failure after a successful cancel answers the retry-safe message,
+    /// not the generic internal error: the idempotency keys make a second
+    /// attempt free.
+    #[test]
+    fn failed_after_cancel_rewrites_internal_errors() {
+        let err = failed_after_cancel(true, AccountError::internal("boom".to_string()));
+        assert_eq!(err.code, "unavailable");
+        assert!(
+            err.user_message
+                .contains("was canceled, but deleting the account didn't finish"),
+            "{}",
+            err.user_message
+        );
+        assert!(
+            err.user_message.contains("won't be charged again"),
+            "{}",
+            err.user_message
+        );
+    }
+
+    /// No cancel, no rewrite: the generic internal error stands.
+    #[test]
+    fn failed_after_cancel_passes_through_without_a_cancel() {
+        let err = failed_after_cancel(false, AccountError::internal("boom".to_string()));
+        assert_eq!(err.code, "internal");
+    }
+
+    /// A non-internal error is never a "didn't finish": it passes through
+    /// even when a cancel ran first.
+    #[test]
+    fn failed_after_cancel_passes_through_non_internal_errors() {
+        let err = failed_after_cancel(
+            true,
+            AccountError::invalid_argument("bad".to_string(), "Bad.".to_string()),
+        );
+        assert_eq!(err.code, "invalid_argument");
+        assert_eq!(err.user_message, "Bad.");
+    }
 }
