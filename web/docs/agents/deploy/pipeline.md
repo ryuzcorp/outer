@@ -10,7 +10,7 @@ description: Move commits through queue, build, gate, migrations, and Cello depl
 3. Run `bun install` (with `--frozen-lockfile` when a lockfile is present), skipped on matching `package.json`/`bun.lock` hashes; each step times out after 120 s.
 4. Run `bun run build`; wrangler validation rejects unknown config keys by name (full list: [Accepted config keys](/agents/platform/config-keys)).
 5. Pass the moderation gate; nothing uploads before it passes.
-6. Apply D1 migrations scoped by key: before upload when a live version exists, otherwise upload, wake, then migrate.
+6. Apply D1 migrations scoped by key: before upload when the live version declares every database being migrated, otherwise upload, wake, confirm the fleet adopted the new version over `POST /reload` (bounded at 60 s), then migrate. A fleet that never reports the new version fails the deploy at the migrate step without running `cello d1`.
 7. Deploy with Cello, then poll fleet health; a failed step or health check keeps the previous version serving.
 8. Expect wiped worktrees: sleep, failed builds, and deletes remove everything except `node_modules`.
 

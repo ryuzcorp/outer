@@ -27,9 +27,9 @@ Migration order depends on deploy state:
 | Deploy | Order |
 | --- | --- |
 | App with a live version | Migrations run before the upload; the old code keeps serving, and a migrate failure uploads nothing |
-| First deploy | Upload first, then migrate; the proxy returns 503 (building page) until the first deploy succeeds, so no race is possible |
+| First deploy, or a live version that lacks a database being migrated | Upload first, then reload the fleet and wait until it reports the new deployment version (bounded at 60 s), then migrate; the proxy returns 503 (building page) until the first deploy succeeds, so no race is possible |
 
-Files apply in numeric-prefix order under the app's scoped storage credentials. Already-applied files are skipped, never re-applied. A file edited after it was applied fails the deploy. Write a new migration instead. A failing migration fails the deploy and names the file; the previous version keeps serving (first deploys stay not-live, "Your app isn't live yet"), with Cello's error in the log tail. The step runs only when the built config declares `d1_databases` and the repo holds migration files; no files means the step is skipped.
+Files apply in numeric-prefix order under the app's scoped storage credentials. Already-applied files are skipped, never re-applied. A file edited after it was applied fails the deploy. Write a new migration instead. A failing migration fails the deploy and names the file; the previous version keeps serving (first deploys stay not-live, "Your app isn't live yet"), with Cello's error in the log tail. After an upload-first deploy the fleet must report the new version before anything applies: a fleet stuck on the old generation fails the deploy the same way, without running the migrations. The step runs only when the built config declares `d1_databases` and the repo holds migration files; no files means the step is skipped and the fleet is never contacted.
 
 Expand first, contract later: the migration runs while the old code still serves, so prefer additive changes (new tables, nullable columns). Dropping a column the live code still reads serves errors until the new version takes over.
 

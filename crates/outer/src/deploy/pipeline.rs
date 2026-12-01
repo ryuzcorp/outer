@@ -438,6 +438,11 @@ impl PurgeTasks {
     }
 }
 
+/// Bound for the post-upload adoption check: `POST /reload` blocks while the
+/// node builds the new generation, which is seconds for one Worker. The
+/// deploy's own `step_timeout` still caps the whole step above this.
+const ADOPTION_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Ask the app's fleet to adopt the new deploy now. A sleeping fleet isn't
 /// listening, which is fine: it adopts the deploy when it wakes, and an
 /// awake fleet would also pick it up on its own pointer poll. Guarded fleets
@@ -456,7 +461,56 @@ async fn reload_if_awake(app: &App, operator_token: &str) -> bool {
         .await
         .is_ok_and(|r| r.status().is_success())
 }
-/// Combined log kept per deploy, tail-capped before it hits the row.
+/// What `POST /reload` reported: cello adopts synchronously and answers
+/// `{"ok":true,"outcome":"adopted","generation":N,"version":"…"}` (or
+/// `"unchanged"` when the pointer already names what serves), `422` with
+/// `{"ok":false,"outcome":"failed","error":"…"}` when the new generation
+/// did not build, and `503` with no deployment pointer to reload from
+/// (see `internal_reload` in cello's `main.rs`).
+#[derive(Debug)]
+struct ReloadReport {
+    ok: bool,
+    outcome: String,
+    generation: Option<i64>,
+    version: Option<String>,
+    error: Option<String>,
+}
+/// Nudge the fleet and wait for the adoption outcome: unlike
+/// [`reload_if_awake`], this reads the reload body, so the caller learns
+/// which deployment version the fleet now serves. The POST blocks while the
+/// node builds the new generation, hence the adoption timeout instead of
+/// the 5 s poke budget.
+async fn reload_and_report(
+    app: &App,
+    operator_token: &str,
+    timeout: Duration,
+) -> anyhow::Result<ReloadReport> {
+    let url = format!("http://127.0.0.1:{}/reload", app.internal_port);
+    let client = reqwest::Client::builder().timeout(timeout).build()?;
+    let res = client.post(url).bearer_auth(operator_token).send().await?;
+    let status = res.status();
+    let body: serde_json::Value = res
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("fleet reload answered non-JSON: {e:#}"))?;
+    Ok(ReloadReport {
+        ok: status.is_success() && body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        outcome: body
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string(),
+        generation: body.get("generation").and_then(|v| v.as_i64()),
+        version: body
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        error: body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
 const LOG_TAIL_CAP: usize = 64 * 1024;
 /// Cap on one `error` line stored in the row.
 const ERROR_CAP: usize = 1024;
@@ -1272,8 +1326,17 @@ impl Deployer {
             .await
             .map_err(StepEnd::Failed)?;
         if order == MigrateOrder::BeforeUpload {
-            self.migrate_step(pool, app, deploy_id, &deploy_root, order, kind, journal)
-                .await?;
+            self.migrate_step(
+                pool,
+                app,
+                deploy_id,
+                &deploy_root,
+                order,
+                kind,
+                None,
+                journal,
+            )
+            .await?;
             let version = self
                 .deploy_step(pool, app, deploy_id, sha, &deploy_root, journal)
                 .await?;
@@ -1287,17 +1350,26 @@ impl Deployer {
             // `last_deploy_sha`), so only a live app's upload-first failure
             // marks the error published — the fleet already serves the new
             // version, and the failure path moves the live pointer to it.
-            self.migrate_step(pool, app, deploy_id, &deploy_root, order, kind, journal)
-                .await
-                .map_err(|e| match e {
-                    StepEnd::Failed(mut failed) => {
-                        if order == MigrateOrder::AfterUploadLiveLacksDb {
-                            failed.uploaded = true;
-                        }
-                        StepEnd::Failed(failed)
+            self.migrate_step(
+                pool,
+                app,
+                deploy_id,
+                &deploy_root,
+                order,
+                kind,
+                version.as_deref(),
+                journal,
+            )
+            .await
+            .map_err(|e| match e {
+                StepEnd::Failed(mut failed) => {
+                    if order == MigrateOrder::AfterUploadLiveLacksDb {
+                        failed.uploaded = true;
                     }
-                    StepEnd::Blocked(blocked) => StepEnd::Blocked(blocked),
-                })?;
+                    StepEnd::Failed(failed)
+                }
+                StepEnd::Blocked(blocked) => StepEnd::Blocked(blocked),
+            })?;
             Ok((version, crons))
         }
     }
@@ -1488,7 +1560,9 @@ impl Deployer {
     /// the upload when there is no live fleet that could apply them (first
     /// deploy, or a live version that lacks a database being migrated).
     /// No files (or no D1) skips the step without waking a sleeping fleet.
-    // The kind rides along for the wake target and the pin-record switch.
+    // The expected cello deployment version rides along for the post-upload
+    // adoption check: `None` before the upload (no gate) or when the upload
+    // reported none.
     #[allow(clippy::too_many_arguments)]
     async fn migrate_step(
         &self,
@@ -1498,12 +1572,21 @@ impl Deployer {
         deploy_root: &DeployRoot,
         order: MigrateOrder,
         kind: DeployKind,
+        expected_version: Option<&str>,
         journal: &mut Journal,
     ) -> Result<(), StepEnd> {
         let Journal { steps, log } = journal;
         let started = Instant::now();
         match self
-            .migrate(pool, app, deploy_id, deploy_root, order, kind)
+            .migrate(
+                pool,
+                app,
+                deploy_id,
+                deploy_root,
+                order,
+                kind,
+                expected_version,
+            )
             .await
         {
             Ok((skipped, out)) => {
@@ -1513,6 +1596,100 @@ impl Deployer {
             Err(e) => {
                 push_step(steps, log, "migrate", started, false, &e.error);
                 Err(StepEnd::Failed(e))
+            }
+        }
+    }
+    /// Confirm the fleet serves the uploaded generation before `cello d1`
+    /// runs. Only called after the upload (`AfterUpload*` orders): the nudge
+    /// is a `POST /reload`, which cello answers synchronously with the
+    /// version it now serves, so a matching version means the new
+    /// `__D1Database` class is present and the apply can reach it. Returns
+    /// the journal line on success.
+    /// A fleet that never reports the new version fails the deploy at the
+    /// migrate step (the new version is already published, so the error says
+    /// so for `AfterUploadLiveLacksDb`, exactly like a failed apply). A
+    /// fleet that cannot be reached at all is only fatal when a fleet
+    /// manager is configured: the operator CLI (`wake: None`) has no fleet
+    /// to nudge on a first deploy, so the migrate runs and its lease error
+    /// keeps the deploy-through-the-server hint below.
+    async fn confirm_adoption(
+        &self,
+        app: &App,
+        expected_version: Option<&str>,
+        order: MigrateOrder,
+        kind: DeployKind,
+    ) -> Result<String, StepFailed> {
+        let published = kind == DeployKind::Main && order == MigrateOrder::AfterUploadLiveLacksDb;
+        let live_line: &str = if kind.is_preview() {
+            "Your live app is untouched; only the preview failed to update."
+        } else if published {
+            "The new version is live without them. Fix the migration setup and commit again."
+        } else if order == MigrateOrder::AfterUploadFirstDeploy {
+            "Your app isn't live yet."
+        } else {
+            "Your app still shows the previous version."
+        };
+        let Some(expected) = expected_version else {
+            return Ok(
+                "migrate: upload reported no deployment version; skipping adoption check\n"
+                    .to_string(),
+            );
+        };
+        let token = crate::secrets::operator_token(&self.settings.secrets_key, &app.slug);
+        let timeout = self.settings.step_timeout.min(ADOPTION_TIMEOUT);
+        let report = reload_and_report(app, &token, timeout).await;
+        let report = match report {
+            Ok(report) => report,
+            Err(e) => {
+                if self.settings.wake.is_none() {
+                    return Ok(format!(
+                        "migrate: fleet not reachable for the adoption check ({:#}); migrating anyway\n",
+                        e
+                    ));
+                }
+                return Err(StepFailed::migration(
+                    format!(
+                        "the fleet did not adopt the new version within {} s ({}); migrations not applied",
+                        timeout.as_secs(),
+                        e
+                    ),
+                    format!(
+                        "Outer couldn't apply the database migrations because the fleet did not \
+                         adopt the new version within {} s ({}). {live_line}",
+                        timeout.as_secs(),
+                        e
+                    ),
+                ));
+            }
+        };
+        if !report.ok {
+            let detail = report.error.as_deref().unwrap_or(&report.outcome);
+            return Err(StepFailed::migration(
+                format!("the fleet refused the new version ({detail}); migrations not applied"),
+                format!(
+                    "Outer couldn't apply the database migrations because the fleet refused \
+                     the new version ({detail}). {live_line}"
+                ),
+            ));
+        }
+        match report.version.as_deref() {
+            Some(serving) if serving == expected => {
+                Ok(format!(
+                "migrate: fleet adopted generation {} (version {serving}); running migrations\n",
+                report.generation.map(|g| g.to_string()).as_deref().unwrap_or("?"),
+            ))
+            }
+            _ => {
+                let serving = report.version.as_deref().unwrap_or("unknown");
+                Err(StepFailed::migration(
+                    format!(
+                        "the fleet still serves version {serving}, expected {expected}; migrations not applied"
+                    ),
+                    format!(
+                        "Outer couldn't apply the database migrations because the fleet still \
+                         serves version {serving} instead of the new version {expected}. {live_line}"
+                    ),
+                ))
             }
         }
     }
@@ -1962,6 +2139,7 @@ impl Deployer {
     /// is already published, so the error says the new version is live
     /// without the migrations. `order` selects that wording and the
     /// operator-CLI hint below (which only applies to a first deploy).
+    #[allow(clippy::too_many_arguments)]
     async fn migrate(
         &self,
         pool: &SqlitePool,
@@ -1970,6 +2148,7 @@ impl Deployer {
         deploy_root: &DeployRoot,
         order: MigrateOrder,
         kind: DeployKind,
+        expected_version: Option<&str>,
     ) -> Result<(bool, String), StepFailed> {
         let root = &deploy_root.root;
         let work = self.work_dir(&app.slug);
@@ -2113,6 +2292,26 @@ impl Deployer {
             }
         }
         let mut journal = String::new();
+        // After the upload the fleet must serve the new generation before
+        // `cello d1` runs: it reaches the database through a running node,
+        // and a node still on the old generation has no `__D1Database`
+        // class, so the apply fails with `RestoreFailed`. The upload
+        // publishes `deploy/current.json` but an awake fleet only adopts it
+        // on its pointer poll (~30 s), so nudge it with a reload (which
+        // adopts synchronously and reports the version it now serves) and
+        // refuse to migrate against a stale generation. A freshly woken
+        // fleet boots on the new pointer, so its reload reports the new
+        // version at once. This gate only runs when migrations will actually
+        // apply: every early skip above returns before any fleet contact.
+        if matches!(
+            order,
+            MigrateOrder::AfterUploadFirstDeploy | MigrateOrder::AfterUploadLiveLacksDb
+        ) {
+            let line = self
+                .confirm_adoption(app, expected_version, order, kind)
+                .await?;
+            journal.push_str(&line);
+        }
         for (db, files) in &staged {
             if files.is_empty() {
                 continue;
@@ -4877,6 +5076,8 @@ exit 0
                     "deploy"
                 } else if l.contains("d1 migrations apply") {
                     "apply"
+                } else if l.starts_with("reload POST /reload") {
+                    "reload"
                 } else {
                     "other"
                 }
@@ -6427,6 +6628,272 @@ exit 0
                 .await
                 .unwrap();
         assert_eq!(last_sha.as_deref(), Some(sha_b.as_str()));
+    }
+    /// A fake fleet internal listener for the post-upload adoption check:
+    /// answers `POST /reload` with a canned cello body and appends one
+    /// `reload POST /reload ...` line per hit to the shared `calls.log`, so
+    /// `call_kinds` pins reload-vs-apply ordering against the fake cello.
+    struct FakeFleet {
+        port: u16,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeFleet {
+        async fn serve(state: &std::path::Path, status: &'static str, body: String) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let log = state.join("calls.log");
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let log = log.clone();
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut sock = sock;
+                        let mut buf = [0u8; 8192];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let head = String::from_utf8_lossy(&buf[..n]);
+                        let line = head.lines().next().unwrap_or("").to_string();
+                        if line.starts_with("POST /reload") {
+                            let mut f = tokio::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&log)
+                                .await
+                                .unwrap();
+                            f.write_all(format!("reload {line}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            let res = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(res.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    });
+                }
+            });
+            Self { port, task }
+        }
+
+        /// A fleet that adopts the upload: the reload reports `version`.
+        async fn adopted(state: &std::path::Path, version: &str) -> Self {
+            Self::serve(
+                state,
+                "200 OK",
+                format!(
+                    "{{\"ok\":true,\"outcome\":\"adopted\",\"generation\":7,\"version\":\"{version}\"}}"
+                ),
+            )
+            .await
+        }
+
+        /// A fleet stuck on the old generation: the reload reports a stale
+        /// version that never matches the upload.
+        async fn stale(state: &std::path::Path) -> Self {
+            Self::serve(
+                state,
+                "200 OK",
+                "{\"ok\":true,\"outcome\":\"unchanged\",\"generation\":3,\"version\":\"old-v0\"}"
+                    .to_string(),
+            )
+            .await
+        }
+    }
+
+    impl Drop for FakeFleet {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_waits_for_adoption_after_upload() {
+        // A first deploy uploads before migrating. The fleet adopts the
+        // upload on the reload nudge, so the apply runs after the reload and
+        // the deploy succeeds.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_tree(
+            &cfg,
+            &store,
+            &sync,
+            "grocery",
+            vec![write(
+                "db/migrations/0001_init.sql",
+                "CREATE TABLE item (id INTEGER);",
+            )],
+        )
+        .await;
+
+        let (_ddir, pool) = test_pool().await;
+        let state = tempfile::tempdir().unwrap();
+        let fleet = FakeFleet::adopted(state.path(), "fake-v1").await;
+        let mut app = test_app(10201);
+        app.internal_port = fleet.port;
+        insert_test_app(&pool, &app).await;
+        let script = install_fake_cello(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        assert_eq!(
+            call_kinds(state.path()),
+            ["deploy", "reload", "apply", "reload"],
+            "the migrate runs only after the fleet adopts the upload (the trailing reload is the success path's existing poke)"
+        );
+        assert!(
+            outcome.log_tail.contains("adopted generation 7"),
+            "the journal names the adopted generation: {}",
+            outcome.log_tail
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_refuses_a_stale_generation_after_upload() {
+        // The fleet never adopts the upload: the reload keeps reporting the
+        // old version, so the migrate fails with the adoption message and
+        // `cello d1` never runs against the stale generation.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_tree(
+            &cfg,
+            &store,
+            &sync,
+            "grocery",
+            vec![write(
+                "db/migrations/0001_init.sql",
+                "CREATE TABLE item (id INTEGER);",
+            )],
+        )
+        .await;
+
+        let (_ddir, pool) = test_pool().await;
+        let state = tempfile::tempdir().unwrap();
+        let fleet = FakeFleet::stale(state.path()).await;
+        let mut app = test_app(10202);
+        app.internal_port = fleet.port;
+        insert_test_app(&pool, &app).await;
+        let script = install_fake_cello(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.failed_step.as_deref(), Some("migrate"));
+        let error = outcome.error.as_deref().unwrap_or("");
+        assert!(
+            error.contains("still serves version old-v0") && error.contains("expected fake-v1"),
+            "the error names the stale and expected versions: {error}"
+        );
+        let message = outcome.user_message.as_deref().unwrap_or("");
+        assert!(
+            message.contains("still serves version old-v0") && message.contains("isn't live yet"),
+            "the agent learns the fleet never adopted and nothing is live: {message}"
+        );
+        assert_eq!(apply_calls(state.path()), 0, "cello d1 never runs");
+        assert_eq!(
+            call_kinds(state.path()),
+            ["deploy", "reload"],
+            "the upload ran, the reload was checked, and nothing migrated"
+        );
+        let (last_sha,): (Option<String>,) =
+            sqlx::query_as("SELECT last_deploy_sha FROM app WHERE id = ?1")
+                .bind(&app.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(last_sha, None, "a failed first deploy never goes live");
+    }
+
+    #[tokio::test]
+    async fn migrate_without_a_reachable_fleet_still_applies_after_upload() {
+        // No fleet listens (operator CLI, `wake: None`): the adoption check
+        // has nothing to ask, so the migrate runs exactly as before instead
+        // of failing closed. Nothing listens on the app's internal port.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_tree(
+            &cfg,
+            &store,
+            &sync,
+            "grocery",
+            vec![write(
+                "db/migrations/0001_init.sql",
+                "CREATE TABLE item (id INTEGER);",
+            )],
+        )
+        .await;
+
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10203);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        let script = install_fake_cello(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let deployer = Deployer::new(migrate_settings(&data, state.path(), &script), 1);
+        let outcome = deployer
+            .deploy(&pool, &store, &cfg, &app, &sha)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "success", "error: {:?}", outcome.error);
+        assert_eq!(apply_calls(state.path()), 1, "the apply still runs");
+    }
+
+    #[tokio::test]
+    async fn reload_report_times_out_against_a_hanging_fleet() {
+        // The reload POST blocks while the node builds: a fleet that never
+        // answers fails the check instead of hanging the deploy.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    drop(sock);
+                });
+            }
+        });
+        let mut app = test_app(10204);
+        app.internal_port = port;
+        let err = reload_and_report(&app, "tok-test", Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        task.abort();
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "the error names the timeout: {err:#}"
+        );
     }
 
     #[tokio::test]
