@@ -2,9 +2,7 @@ User-agent: *
 Content-Signal: search=yes, ai-input=yes, ai-train=yes
 Allow: /
 
-Disallow: /console
-Disallow: /keys
-Disallow: /oauth/
+# Private pages stay out with noindex (not Disallow) so crawlers can see it.
 Disallow: /api/
 
 Sitemap: https://outer.now/sitemap.xml
