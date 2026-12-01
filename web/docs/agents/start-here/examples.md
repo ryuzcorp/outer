@@ -52,3 +52,10 @@ at the `// outer:nav-items` marker (icons into `// outer:nav-icons`), add
 any dependency to `package.json` or binding to `void.config.ts` at the
 `// outer:bindings` marker, and renumber migrations past the app's highest.
 Finish with the README's gotchas, then verify with `look_at_app`.
+
+Never hand-write `bun.lock`: adding the dependency to `package.json` is
+enough. `check` refreshes a stale lockfile in the sandbox and reports
+`lockfile_refreshed: true`; shipping then deploys it and the platform
+commits the refreshed lockfile back to the repo. `bun.lock` reads through
+`read_files` (it stays out of `search_code` unless
+`include_generated: true`).

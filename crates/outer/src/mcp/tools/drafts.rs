@@ -511,9 +511,14 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
         "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
         "log_tail": crate::mcp::tools::tail_8k(&output.log),
         "build_ms_charged": charged_ms,
+        "lockfile_refreshed": output.lockfile_refreshed,
     });
     let next = if status == "pass" {
-        "ship {app, message} deploys the draft as one commit".to_string()
+        if output.lockfile_refreshed {
+            "ship {app, message} deploys the draft as one commit; the deploy commits the refreshed bun.lock".to_string()
+        } else {
+            "ship {app, message} deploys the draft as one commit".to_string()
+        }
     } else {
         "read the diagnostics, stage corrections, check again; ship {app, discard: true} drops it"
             .to_string()

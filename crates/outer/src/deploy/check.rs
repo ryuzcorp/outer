@@ -30,12 +30,16 @@ pub struct CheckStep {
     pub ok: bool,
 }
 
-/// What `check_tree` ran: per-step timings plus the combined output the
-/// caller parses into structured diagnostics.
+/// What `check_tree` ran: per-step timings, whether the install refreshed a
+/// stale lockfile (the draft's `bun.lock` disagreed with its
+/// `package.json`; shipping the draft deploys it and the platform commits
+/// the refreshed lockfile), plus the combined output the caller parses
+/// into structured diagnostics.
 #[derive(Debug, Clone)]
 pub struct CheckOutput {
     pub steps: Vec<CheckStep>,
     pub log: String,
+    pub lockfile_refreshed: bool,
 }
 
 impl Deployer {
@@ -59,7 +63,7 @@ impl Deployer {
         super::pipeline::hand_worktree_to_app(&app.slug, &work, app.uid);
 
         let started = Instant::now();
-        let (skipped, ok, out) = self.check_install(app, &work).await;
+        let (skipped, ok, out, refreshed) = self.check_install(app, &work).await;
         push_check(&mut steps, &mut log, "install", started, skipped, ok, &out);
         let started = Instant::now();
         let (skipped, ok, out) = self.check_build(app, &work).await;
@@ -81,21 +85,48 @@ impl Deployer {
         let started = Instant::now();
         let (skipped, ok, out) = self.check_tests(app, &work, draft_sha, git).await;
         push_check(&mut steps, &mut log, "tests", started, skipped, ok, &out);
-
-        Ok(CheckOutput { steps, log })
+        Ok(CheckOutput {
+            steps,
+            log,
+            lockfile_refreshed: refreshed,
+        })
     }
 
-    /// `bun install` when the draft has a `package.json`.
-    async fn check_install(&self, app: &crate::apps::App, work: &Path) -> (bool, bool, String) {
+    /// `bun install` when the draft has a `package.json`. A frozen run
+    /// that fails on a lockfile mismatch retries without the flag in the
+    /// same sandbox; the refreshed `bun.lock` lives only in the scratch
+    /// dir (the draft is not on main, so there is nothing to commit it
+    /// onto). Shipping the draft deploys it and the platform commits the
+    /// refreshed lockfile then.
+    async fn check_install(
+        &self,
+        app: &crate::apps::App,
+        work: &Path,
+    ) -> (bool, bool, String, bool) {
         let pkg = work.join("package.json");
         if !pkg.is_file() {
-            return (true, true, "no package.json; skipping install".to_string());
+            return (
+                true,
+                true,
+                "no package.json; skipping install".to_string(),
+                false,
+            );
         }
-        let mut args = vec!["install".to_string()];
-        if work.join("bun.lock").is_file() {
-            args.push("--frozen-lockfile".to_string());
+        let has_lock = work.join("bun.lock").is_file();
+        let outcome =
+            super::pipeline::install_with_refresh(has_lock, |args: Vec<String>| async move {
+                let (_, ok, out) = self.run_check_step(app, work, "install", &args).await;
+                if ok {
+                    Ok(out)
+                } else {
+                    Err(out)
+                }
+            })
+            .await;
+        match outcome {
+            Ok((out, refreshed)) => (false, true, out, refreshed),
+            Err(out) => (false, false, out, false),
         }
-        self.run_check_step(app, work, "install", &args).await
     }
 
     /// `bun run build` when `package.json` has `scripts.build`.

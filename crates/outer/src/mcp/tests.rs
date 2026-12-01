@@ -8845,6 +8845,7 @@ async fn draft_check_fail_returns_structured_diagnostics() {
             },
         ],
         log: DRAFT_TSC_LOG.to_string(),
+        lockfile_refreshed: false,
     });
 
     let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
