@@ -36,12 +36,12 @@ export default defineConfig({
       // `/` is the marketing landing; the Guide tab stays the root tab for
       // active-state matching and links to the docs welcome page.
       { label: "Guide", path: "/", href: "/docs", icon: "book-open" },
-      { label: "Changelog", path: "/changelog", icon: "scroll-text" },
       { label: "For agents", path: "/agents", icon: "bot" },
       { label: "Reference", path: "/reference", icon: "braces" },
-     ],
-     actions: [{ href: "/console", label: "Console" }],
-   },
+      { label: "Changelog", path: "/changelog", icon: "scroll-text" },
+    ],
+    actions: [{ href: "/console", label: "Console" }],
+  },
   // Generated changelog index at /changelog (entries live in docs/changelog/).
   changelog: {
     title: "Changelog",
