@@ -473,7 +473,10 @@ async fn initialize_advertises_server_metadata() {
     let info = &result(&body)["serverInfo"];
     assert_eq!(info["name"], "outer");
     assert_eq!(info["title"], "Outer");
-    assert!(info["description"].as_str().unwrap().contains("outer.now"));
+    assert!(info["description"]
+        .as_str()
+        .unwrap()
+        .contains("link you can share"));
     assert_eq!(info["websiteUrl"], "https://outer.now/");
     let icons = info["icons"].as_array().unwrap();
     assert_eq!(icons.len(), 1);

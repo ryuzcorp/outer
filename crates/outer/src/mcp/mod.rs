@@ -57,7 +57,7 @@ pub const SERVER_WEBSITE_URL: &str = "https://outer.now/";
 pub const SERVER_TITLE: &str = "Outer";
 /// One sentence on what the server is, served as `description`.
 pub const SERVER_DESCRIPTION: &str =
-    "Outer is an agent's app cloud: it builds Ilha + Void web apps and serves them at https://<slug>.outer.now.";
+    "Outer hosts the apps your AI agent builds, with a database, sign-in and email, at a link you can share.";
 
 /// Largest `POST /mcp` body: one `commit` at the caps fits (spec §8.1).
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
