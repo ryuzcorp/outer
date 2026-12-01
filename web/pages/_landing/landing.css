@@ -788,14 +788,22 @@ input:focus-visible {
   }
 }
 
-/* inline-block keeps a card (and its shadow) in one column; WebKit splits
-   animated blocks across columns despite break-inside. */
+/* Each card links to the live app it describes. inline-block keeps a card
+   (and its shadow) in one column; WebKit splits animated blocks across
+   columns despite break-inside. */
 .idea {
   display: inline-block;
   width: 100%;
   break-inside: avoid;
   margin-bottom: 40px;
+  color: inherit;
+  text-decoration: none;
   animation: rise 240ms var(--ease-out);
+}
+
+.idea:focus-visible {
+  outline-offset: 6px;
+  border-radius: 14px;
 }
 
 .idea-prompt {
@@ -903,13 +911,36 @@ input:focus-visible {
   white-space: nowrap;
 }
 
+/* Slug plus arrow: the slug truncates, the arrow never does. */
+.mock-link {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  opacity: 0.75;
+}
+
+.mock-link svg {
+  flex: none;
+}
+
 .mock-slug {
   font-family: var(--font-mono);
   font-size: var(--t-micro);
-  opacity: 0.75;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .idea:hover .mock-link {
+    opacity: 1;
+  }
+
+  .idea:hover .mock-slug {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 
 .mock-body {
@@ -1134,6 +1165,14 @@ input:focus-visible {
   font-family: var(--font-mono);
   font-size: var(--t-small);
   color: #fff;
+  text-decoration: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .how-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
 }
 
 /* Included */

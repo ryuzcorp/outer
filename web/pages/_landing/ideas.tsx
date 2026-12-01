@@ -3,7 +3,7 @@
 // Visitors filter by who the app is for. Also exports the MCP copy chip.
 
 import { atom, h } from "ilha";
-import { Check, Copy, type IconNode } from "lucide";
+import { ArrowUpRight, Check, Copy, type IconNode } from "lucide";
 
 function Glyph({ node, size = 14 }: { node: IconNode; size?: number }) {
   return (
@@ -228,7 +228,7 @@ export function Ideas() {
 
       <div class="ideas-grid">
         {visible().map((d) => (
-          <article key={d.id} class={`idea ${d.tone}`}>
+          <a key={d.id} class={`idea ${d.tone}`} href={`https://${d.slug}.outer.now`}>
             <p class="idea-prompt">
               <span class="idea-q" aria-hidden="true">
                 “
@@ -238,11 +238,15 @@ export function Ideas() {
             <div class="mock">
               <div class="mock-head">
                 <span class="mock-name">{d.name}</span>
-                <span class="mock-slug">{d.slug}.outer.now</span>
+                <span class="mock-link">
+                  <span class="mock-slug">{d.slug}.outer.now</span>
+                  <Glyph node={ArrowUpRight} size={12} />
+                  <span class="sr-only">, open the live app</span>
+                </span>
               </div>
               <Mock id={d.id} />
             </div>
-          </article>
+          </a>
         ))}
       </div>
     </div>
