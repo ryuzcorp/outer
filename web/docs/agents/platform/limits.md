@@ -31,9 +31,10 @@ description: Track counted quotas, abuse limits, fleet caps, and overage behavio
 
 1. Expect sign-in throttles: 5 OTP emails/hour/address, 20/hour/IP, 3 new accounts/day/IP.
 2. Run every fleet under the host's memory and CPU caps; there is no per-plan sizing.
-3. Expect idle sleep after 15 minutes on Free (cold start on wake); on Pro, keep-warm holds selected fleets awake, otherwise sleep after 30 minutes.
-4. Track requests and storage against the soft caps above; request overage only triggers an email and an upgrade ask — never tell the person an app paused over quota.
-5. Inactive Free apps are deleted after 90 days with reminders; Pro apps are never deleted while subscribed.
+3. Keep each request under 30 seconds of CPU. Past it the request fails with HTTP 500 `Worker exceeded CPU limit of 30000 ms`; the app keeps serving and Durable Object state stays. Waiting on `fetch`, D1, storage or timers doesn't count. Apps can't raise it: a `limits` key in the wrangler config fails the deploy.
+4. Expect idle sleep after 15 minutes on Free (cold start on wake); on Pro, keep-warm holds selected fleets awake, otherwise sleep after 30 minutes.
+5. Track requests and storage against the soft caps above; request overage only triggers an email and an upgrade ask — never tell the person an app paused over quota.
+6. Inactive Free apps are deleted after 90 days with reminders; Pro apps are never deleted while subscribed.
 
 ## Keep Free apps alive past 90 days
 
