@@ -1,0 +1,29 @@
+// Uptime pager for outer.now: see src/index.js.
+//
+// Deploy (from this directory):
+//   bunx wrangler deploy
+//   bunx wrangler secret put ALERT_TO   # the operator's verified address
+// ALERT_TO is a secret only to keep the address out of this public repo.
+// Email Sending delivers to verified destination addresses; the sender
+// domain (outer.now) is already onboarded for Outer's sign-in mail.
+// Drill: `bunx wrangler deploy --var BASE_URL:https://outer.now/__drill`
+// sends a real "down" email after two minutes; a plain deploy then
+// sends "back up".
+{
+  "name": "outer-uptime",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "vars": {
+    "BASE_URL": "https://outer.now",
+    "ALERT_FROM": "uptime@outer.now"
+  },
+  "send_email": [{ "name": "EMAIL" }],
+  "durable_objects": {
+    "bindings": [{ "name": "MONITOR", "class_name": "Monitor" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Monitor"] }],
+  "observability": { "enabled": true }
+}
