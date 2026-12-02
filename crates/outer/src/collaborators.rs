@@ -32,7 +32,7 @@ pub enum AddError {
     #[error("that address already owns the app")]
     SelfInvite,
     /// The owner's plan allows no more (`limit` per app: Free 0, Pro 10).
-    #[error("this app already has its {limit} collaborator(s)")]
+    #[error("this app's plan allows {limit} collaborator(s)")]
     LimitReached { limit: u64 },
     /// The address is already on the list (joined or pending).
     #[error("that address is already a collaborator")]
