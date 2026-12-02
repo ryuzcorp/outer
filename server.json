@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "now.outer/outer",
+  "title": "Outer",
+  "description": "Outer hosts the apps your AI agent builds, with database, sign-in and email.",
+  "version": "1.0.0",
+  "websiteUrl": "https://outer.now",
+  "repository": {
+    "url": "https://github.com/ryuzcorp/outer",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://outer.now/mcp"
+    }
+  ]
+}

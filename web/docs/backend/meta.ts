@@ -3,7 +3,7 @@ import { defineMeta } from "blume";
 export default defineMeta({
   title: "Backend",
   icon: "database",
-  order: 2,
+  order: 3,
   pages: [
     "database",
     "files-storage",

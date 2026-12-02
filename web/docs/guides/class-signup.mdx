@@ -1,0 +1,48 @@
+---
+title: Make a class sign-up sheet with your AI
+description: A sign-up sheet with a waitlist, built from one sentence and shared as a link.
+---
+
+Ask your AI for a class sign-up sheet on Outer. It builds a page with the class details, a fixed number of spots, a sign-up form, and a waitlist once the spots fill. You get a link like `https://saturday-yoga.outer.now` to send to students.
+
+## The sentence that built it
+
+> "A sign-up sheet for my Saturday yoga class with 20 spots and a waitlist."
+
+That sentence made [Saturday yoga](https://saturday-yoga.outer.now), a live sign-up sheet: class details, spots remaining, a sign-up form, and a waitlist.
+
+## Copy this prompt
+
+```text
+Build a class sign-up sheet on Outer. One page with the class name, time,
+and place, 20 spots, and a sign-up form: name and email. Save every
+sign-up in the database, show spots remaining, and start a waitlist after
+20. Read the Outer quickstart and D1 guides first, then create the app and
+show me the live link.
+```
+
+## Make yours in three steps
+
+1. Connect your agent to Outer. Claude users add Outer from the [Claude directory](https://claude.ai/directory/outer); everyone else points their client at `https://outer.now/mcp`. See [Connect your agent](/get-started/connect).
+2. Paste the prompt above with your class, spot count, and schedule.
+3. Send the link to students. Add reminder emails or sign-in later with [Add a database and sign-in](/guides/database-sign-in).
+
+The same pattern fits potlucks and volunteer rotas; more starting points live in [What you can build](/get-started/what-you-can-build).
+
+## Questions
+
+**How much does it cost?**
+
+Free covers two apps with a database, file storage, sign-in, email, and nightly backups. Pro is $8/month for up to 20 apps and a custom domain. Early users pay $4/month while the launch discount runs. Details in [Choose a plan](/account/plans).
+
+**Where do the sign-ups go?**
+
+Into your app's database, backed up every night. See [Backups](/backend/backups).
+
+**Can it use our own domain?**
+
+On Pro, yes: one hostname per app, like `yoga.our-studio.com`. See [Use a custom domain](/deploy/custom-domains).
+
+**Can students sign in?**
+
+Yes: email, Google, or GitHub sign-in on any plan, so students can change or cancel their spot. See [Add a database and sign-in](/guides/database-sign-in).

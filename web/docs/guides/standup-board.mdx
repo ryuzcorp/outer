@@ -1,0 +1,48 @@
+---
+title: Make a team standup board with your AI
+description: A board for daily yesterday-and-next updates, built from one sentence and shared as a link.
+---
+
+Ask your AI for a team standup board on Outer. It builds a page where each teammate posts what they did yesterday and what is next, saved in the app's database. You get a link like `https://fieldnotes-standup.outer.now` to share with the team.
+
+## The sentence that built it
+
+> "A board where our team posts what they did yesterday and what's next."
+
+That sentence made [Standup](https://fieldnotes-standup.outer.now), a live standup board: one entry per teammate per day, newest first.
+
+## Copy this prompt
+
+```text
+Build a team standup board on Outer. One page where each teammate posts a
+daily entry: name, date, what they did yesterday, and what is next. Save
+every entry in the database and show the latest day first. No sign-in yet,
+nicknames only. Read the Outer quickstart and D1 guides first, then create
+the app and show me the live link.
+```
+
+## Make yours in three steps
+
+1. Connect your agent to Outer. Claude users add Outer from the [Claude directory](https://claude.ai/directory/outer); everyone else points their client at `https://outer.now/mcp`. See [Connect your agent](/get-started/connect).
+2. Paste the prompt above with your team size and timezone.
+3. Share the link with the team. Add sign-in before posting anything private, and a morning email digest later, with [Add a database and sign-in](/guides/database-sign-in).
+
+More starting points live in [What you can build](/get-started/what-you-can-build).
+
+## Questions
+
+**How much does it cost?**
+
+Free covers two apps with a database, file storage, sign-in, email, and nightly backups. Pro is $8/month for up to 20 apps and a custom domain. Early users pay $4/month while the launch discount runs. Details in [Choose a plan](/account/plans).
+
+**Where do the entries live?**
+
+In your app's own database, backed up every night. See [Backups](/backend/backups).
+
+**Can it use our own domain?**
+
+On Pro, yes: one hostname per app, like `standup.our-team.com`. See [Use a custom domain](/deploy/custom-domains).
+
+**Should the team sign in?**
+
+For anything beyond nicknames, yes: email, Google, or GitHub sign-in on any plan. Keep non-private chatter nickname-only until sign-in is on. See [Add a database and sign-in](/guides/database-sign-in).
