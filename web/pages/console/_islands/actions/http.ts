@@ -31,7 +31,11 @@ export async function request<T>(
     credentials: "same-origin",
   });
   if (res.status === 401) {
-    globalThis.location.assign("/console/sign-in");
+    // The sign-in flow honors `next` (a local path, query included), so the
+    // human lands back on the same page — a shareable `?code=` or `?upgrade=1`
+    // survives the round trip instead of dying at the sign-in form.
+    const here = globalThis.location.pathname + globalThis.location.search;
+    globalThis.location.assign(`/console/sign-in?next=${encodeURIComponent(here)}`);
     throw new ConsoleApiError(401, "unauthorized", "signed out");
   }
   const data: unknown = await res.json().catch(() => null);

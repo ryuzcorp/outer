@@ -70,6 +70,7 @@ pub fn form_encode(raw: &str) -> String {
 /// `customer_email` together
 /// (docs: <https://docs.stripe.com/api/checkout/sessions/create>), so the
 /// email rides along only when there is no customer yet.
+#[allow(clippy::too_many_arguments)]
 pub fn checkout_form(
     price: &str,
     account_id: &str,

@@ -230,6 +230,15 @@ export function routeUrl(route: Route): string {
   return `/console?${q.toString()}`;
 }
 
+// A shareable promotion code from the URL (`?code=`): the plans page hands
+// these links out and the Upgrade dialog prefills it. Normalized the way
+// the server matches it (trimmed, uppercased, short, code characters);
+// anything else reads as none so a stray `?code=` never blocks the dialog.
+export function promoCodeFromSearch(search: string): string {
+  const code = (new URLSearchParams(search).get("code") ?? "").trim().toUpperCase();
+  return code.length > 0 && code.length <= 32 && /^[A-Z0-9_-]+$/.test(code) ? code : "";
+}
+
 // Who may open an app page by slug. Admins may open apps outside their own
 // rail (the backend serves foreign apps to admins and 404s truly-missing
 // slugs, so the shell loads and lets the backend decide); everyone else

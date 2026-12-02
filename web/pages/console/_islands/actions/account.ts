@@ -239,17 +239,25 @@ export interface PortalSession {
   portal_url: string;
 }
 
-export const createCheckout: ConsoleAction<void, CheckoutSession> = {
+export const createCheckout: ConsoleAction<{ code?: string }, CheckoutSession> = {
   name: "create_checkout",
   title: "Upgrade to Pro",
   description:
-    "Mint a Stripe Checkout link to upgrade this account to Outer Pro. Open the returned URL in a browser to pay; the plan lifts on the next call after payment.",
-  inputSchema: { type: "object", properties: {} },
+    "Mint a Stripe Checkout link to upgrade this account to Outer Pro. Open the returned URL in a browser to pay; the plan lifts on the next call after payment. An optional promotion code from a share link replaces the launch discount when it is valid; anything else refuses.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      code: {
+        type: "string",
+        description: "Promotion code from a share link (optional).",
+      },
+    },
+  },
   readOnly: false,
   consequential: true,
   untrusted: false,
-  run(_input: void): Promise<CheckoutSession> {
-    return apiPost<CheckoutSession>("/api/console/billing/checkout", {});
+  run(input: { code?: string }): Promise<CheckoutSession> {
+    return apiPost<CheckoutSession>("/api/console/billing/checkout", { code: input?.code });
   },
 };
 

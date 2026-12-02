@@ -7,6 +7,8 @@ Outer has two plans: Free and Pro at $8/month. Early users pay $4/month through 
 
 The discount applies as a Stripe coupon at checkout, automatically, while the promotion runs. The owner ends it in Stripe; existing subscribers keep whatever Stripe says. Stripe Tax calculates tax at checkout.
 
+Have a promotion code from a share link (something like `https://outer.now/account/plans?code=EXAMPLE-CODE`)? Open the Console Plan card, press Upgrade, and enter it in the Have a code field — a dialog opened from a `/console?...&code=...` link prefills it. A valid code replaces the launch discount at checkout (so the session can be $0 with no card); anything else refuses with "That code isn't valid" and no session is created.
+
 | | Free | Pro |
 | --- | --- | --- |
 | Apps owned | 2 | 20 |
