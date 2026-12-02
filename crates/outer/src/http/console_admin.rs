@@ -228,8 +228,9 @@ async fn audit_review_refusal(
 
 /// `POST /api/console/admin/apps/{slug}/suspend`: the `admin_suspend_app`
 /// path — flip the state, stop the fleet, purge the edge. Audited as
-/// `admin_suspend_app`. The body carries the directory's `{reason?}`, which
-/// lands in the audit summary.
+/// `admin_suspend_app`. The optional body carries the directory's
+/// `{reason?}`, which lands in the audit summary; a bodyless POST still
+/// suspends.
 #[derive(Debug, Deserialize)]
 struct SuspendBody {
     #[serde(default)]
@@ -239,14 +240,14 @@ async fn api_suspend(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
-    Json(body): Json<SuspendBody>,
+    body: Option<Json<SuspendBody>>,
 ) -> Response {
     let mcp = &state.mcp;
     let account = match admin_guard(&mcp.auth, &headers).await {
         Ok(account) => account,
         Err(res) => return *res,
     };
-    let reason = super::console::admin_reason(&body.reason);
+    let reason = super::console::admin_reason(&body.map(|Json(b)| b.reason).unwrap_or_default());
     let (app_id, slug) =
         match admin::set_moderation_state(&mcp.pool, slug.trim(), "suspended").await {
             Ok(pair) => pair,
@@ -1068,13 +1069,13 @@ mod tests {
         seed_app(&pool, "ana@example.com", "shop", now).await;
         let admin = login(&pool, "owner@example.com").await;
 
+        // Bodyless POST (operator curl without -d) still suspends.
         let (status, body) = send(
             &app,
-            post_json(
-                "/api/console/admin/apps/shop/suspend",
-                &admin,
-                serde_json::json!({}),
-            ),
+            same_origin(Request::post("/api/console/admin/apps/shop/suspend"))
+                .header("cookie", &admin)
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
