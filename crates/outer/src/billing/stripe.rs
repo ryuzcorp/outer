@@ -53,12 +53,17 @@ pub fn form_encode(raw: &str) -> String {
 
 /// The `POST /v1/checkout/sessions` body (spec §14.2): subscription mode,
 /// the Pro price, the account as client reference and metadata, the payer's
-/// email, Stripe Tax on, billing address required, the launch coupon when
-/// one is passed (only while the promo runs in Stripe), and the seller
-/// identity as `custom_text[submit][message]` when one is passed (read from
-/// the host legal dir per checkout; `None` on localhost dev without the
-/// dir sends no custom text). Pure so tests pin the exact params against a
-/// fake Stripe instead of the network.
+/// email, Stripe Tax on, billing address required, `payment_method_collection`
+/// pinned to `if_required` so a $0 subscription (a 100%-off promotion code)
+/// needs no card while any amount due still collects one, at most one
+/// discount — a promotion code (`discounts[0][promotion_code]`, resolved
+/// from the human-typed code) wins over the launch coupon
+/// (`discounts[0][coupon]`, only while the promo runs in Stripe) because
+/// Stripe rejects both together — and the seller identity as
+/// `custom_text[submit][message]` when one is passed (read from the host
+/// legal dir per checkout; `None` on localhost dev without the dir sends no
+/// custom text). Pure so tests pin the exact params against a fake Stripe
+/// instead of the network.
 ///
 /// A stored `customer` reuses that Stripe customer so a second checkout can
 /// never open a second customer record; Stripe rejects `customer` and
@@ -72,6 +77,7 @@ pub fn checkout_form(
     customer: Option<&str>,
     success_url: &str,
     coupon: Option<&str>,
+    promotion_code: Option<&str>,
     notice: Option<&str>,
 ) -> String {
     let mut pairs = vec![
@@ -89,7 +95,10 @@ pub fn checkout_form(
     pairs.push(("success_url", success_url.to_string()));
     pairs.push(("automatic_tax[enabled]", "true".to_string()));
     pairs.push(("billing_address_collection", "required".to_string()));
-    if let Some(coupon) = coupon {
+    pairs.push(("payment_method_collection", "if_required".to_string()));
+    if let Some(promotion) = promotion_code {
+        pairs.push(("discounts[0][promotion_code]", promotion.to_string()));
+    } else if let Some(coupon) = coupon {
         pairs.push(("discounts[0][coupon]", coupon.to_string()));
     }
     if let Some(notice) = notice {
@@ -580,12 +589,16 @@ impl StripeClient {
     /// human finishes on Stripe's page and the webhook upgrades the account;
     /// nothing here touches the `user` row. A stored `customer` reuses that
     /// Stripe customer (Stripe rejects `customer` with `customer_email`,
-    /// so the email is only sent when there is no customer yet). The launch
-    /// coupon rides along only while [`Self::launch_discount_active`] says
-    /// the promo runs. `notice` is the host's `checkout-notice.txt` (or
-    /// `None` on localhost dev without the legal dir): the seller identity
-    /// the law requires before a paid contract, shown as
-    /// `custom_text[submit][message]`.
+    /// so the email is only sent when there is no customer yet). When
+    /// `promo_code` names a usable promotion code, the session carries that
+    /// promotion instead of the launch coupon (never both); an
+    /// unknown/inactive/expired/exhausted code — or a lookup failure —
+    /// refuses with [`CheckoutError::InvalidCode`] and no session is
+    /// minted. Without a code the launch coupon rides along only while
+    /// [`Self::launch_discount_active`] says the promo runs. `notice` is
+    /// the host's `checkout-notice.txt` (or `None` on localhost dev without
+    /// the legal dir): the seller identity the law requires before a paid
+    /// contract, shown as `custom_text[submit][message]`.
     pub async fn create_checkout_session(
         &self,
         account_id: &str,
@@ -593,11 +606,38 @@ impl StripeClient {
         customer: Option<&str>,
         success_url: &str,
         notice: Option<&str>,
-    ) -> anyhow::Result<CheckoutSession> {
-        let coupon = if self.launch_discount_active().await {
-            self.launch_coupon.as_deref()
-        } else {
-            None
+        promo_code: Option<&str>,
+    ) -> Result<CheckoutSession, CheckoutError> {
+        let discount: Option<CheckoutDiscount> = match promo_code
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+        {
+            Some(raw) => {
+                let code = normalize_promo_code(raw).ok_or(CheckoutError::InvalidCode)?;
+                match self.resolve_promotion_code(&code).await {
+                    Ok(Some(id)) => Some(CheckoutDiscount::Promotion(id)),
+                    Ok(None) => return Err(CheckoutError::InvalidCode),
+                    Err(err) => {
+                        tracing::warn!(
+                            "stripe promotion lookup for a typed code failed: {err:#}; refusing checkout"
+                        );
+                        return Err(CheckoutError::InvalidCode);
+                    }
+                }
+            }
+            None => {
+                let coupon = if self.launch_discount_active().await {
+                    self.launch_coupon.as_deref()
+                } else {
+                    None
+                };
+                coupon.map(CheckoutDiscount::Coupon)
+            }
+        };
+        let (coupon, promotion) = match &discount {
+            Some(CheckoutDiscount::Coupon(coupon)) => (Some(*coupon), None),
+            Some(CheckoutDiscount::Promotion(id)) => (None, Some(id.as_str())),
+            None => (None, None),
         };
         let form = checkout_form(
             &self.price_pro,
@@ -606,9 +646,48 @@ impl StripeClient {
             customer,
             success_url,
             coupon,
+            promotion,
             notice,
         );
         session_url(&self.post("/v1/checkout/sessions", &form).await?)
+            .map_err(CheckoutError::Stripe)
+    }
+    /// Resolve a normalized promotion code to its Stripe id (`GET
+    /// `/v1/promotion_codes?code=<code>&active=true&limit=1`, same auth and
+    /// pinned `Stripe-Version` as every other call). `Ok(None)` means the
+    /// code is unknown or unusable (inactive, expired, exhausted, or a dead
+    /// coupon); `Err` is transport only. Never resolves coupon ids: the
+    /// lookup is by promotion code, so a raw coupon id finds nothing.
+    async fn resolve_promotion_code(&self, code: &str) -> anyhow::Result<Option<String>> {
+        let query = format!("code={}&active=true&limit=1", form_encode(code));
+        let res = self
+            .http
+            .get(format!("{}/v1/promotion_codes?{query}", self.api_base))
+            .header("Authorization", self.auth())
+            .header("Stripe-Version", STRIPE_API_VERSION)
+            .send()
+            .await?;
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "stripe /v1/promotion_codes answered {status}: {body}"
+            ));
+        }
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let usable = value
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|data| data.first())
+            .filter(|promo| promotion_usable(promo, now_secs))
+            .and_then(|promo| promo.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Ok(usable)
     }
     /// One Customer Portal session for an existing subscriber.
     pub async fn create_portal_session(
@@ -619,6 +698,90 @@ impl StripeClient {
         let form = portal_form(customer_id, return_url);
         session_url(&self.post("/v1/billing_portal/sessions", &form).await?)
     }
+}
+
+/// How long a human-typed promotion code may be: Stripe codes are short
+/// (the owner-issued ones are well under this); anything longer is a typo
+/// or a paste gone wrong, refused before it ever reaches Stripe.
+pub const PROMO_CODE_MAX_LEN: usize = 32;
+
+/// What the checkout's `discount` carries: either the launch coupon id or a
+/// resolved promotion-code id. Stripe rejects both on one session, so the
+/// code always wins when the human typed one.
+enum CheckoutDiscount<'a> {
+    Coupon(&'a str),
+    Promotion(String),
+}
+
+/// Normalize a human-typed promotion code the way Stripe matches it:
+/// trimmed and uppercased (codes read case-insensitively), ASCII letters,
+/// digits, `-` and `_` only, `1..=PROMO_CODE_MAX_LEN` chars. `None` means
+/// the input is not a code at all — the caller refuses it with the
+/// user-facing message instead of calling Stripe. A raw coupon id is never
+/// accepted here: only promotion codes resolve, so coupon ids cannot be
+/// redeemed directly.
+pub fn normalize_promo_code(raw: &str) -> Option<String> {
+    let code = raw.trim().to_uppercase();
+    if code.is_empty() || code.len() > PROMO_CODE_MAX_LEN {
+        return None;
+    }
+    if !code
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return None;
+    }
+    Some(code)
+}
+
+/// Whether a promotion-code object from `GET /v1/promotion_codes` is still
+/// redeemable: active, unexpired, under its redemption cap, and carrying a
+/// coupon Stripe still calls valid. `now_secs` is unix time so tests pin
+/// expiry without sleeping.
+fn promotion_usable(promo: &serde_json::Value, now_secs: i64) -> bool {
+    if promo.get("active").and_then(serde_json::Value::as_bool) != Some(true) {
+        return false;
+    }
+    if let Some(expires) = promo.get("expires_at").and_then(serde_json::Value::as_i64) {
+        if now_secs >= expires {
+            return false;
+        }
+    }
+    let maxed = match (
+        promo
+            .get("max_redemptions")
+            .and_then(serde_json::Value::as_u64),
+        promo
+            .get("times_redeemed")
+            .and_then(serde_json::Value::as_u64),
+    ) {
+        (Some(max), Some(used)) => used >= max,
+        (Some(_), None) => false,
+        _ => false,
+    };
+    if maxed {
+        return false;
+    }
+    let coupon_valid = promo
+        .get("coupon")
+        .and_then(|coupon| coupon.get("valid"))
+        .and_then(serde_json::Value::as_bool);
+    coupon_valid != Some(false)
+}
+
+/// Why a checkout was refused before any Stripe session existed.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckoutError {
+    /// The human-typed code is unknown, inactive, expired, exhausted, or
+    /// malformed — or the lookup itself failed. The endpoints render this
+    /// as "That code isn't valid": a code never falls back to full price
+    /// (or to the launch coupon) silently, and a lookup outage never
+    /// mints a session the human did not ask for.
+    #[error("That code isn't valid")]
+    InvalidCode,
+    /// Stripe refused the session itself: the endpoints answer 503.
+    #[error(transparent)]
+    Stripe(#[from] anyhow::Error),
 }
 
 /// Why a webhook call is refused before it reaches the event table.
@@ -714,6 +877,7 @@ mod tests {
             None,
             "https://outer.now/billing/done",
             Some("launch50"),
+            None,
             Some("Seller: Example Sp. z o.o."),
         );
         for param in [
@@ -726,6 +890,7 @@ mod tests {
             "success_url=https%3A%2F%2Fouter.now%2Fbilling%2Fdone",
             "automatic_tax%5Benabled%5D=true",
             "billing_address_collection=required",
+            "payment_method_collection=if_required",
             "discounts%5B0%5D%5Bcoupon%5D=launch50",
             // The seller identity rides verbatim as custom_text[submit][message].
             "custom_text%5Bsubmit%5D%5Bmessage%5D=Seller%3A+Example+Sp.+z+o.o.",
@@ -746,6 +911,7 @@ mod tests {
             "https://outer.now/billing/done",
             None,
             None,
+            None,
         );
         assert!(
             !form.contains("custom_text"),
@@ -761,6 +927,7 @@ mod tests {
             "me@example.com",
             None,
             "https://outer.now/billing/done",
+            None,
             None,
             None,
         );
@@ -780,9 +947,49 @@ mod tests {
             "https://outer.now/billing/done",
             None,
             None,
+            None,
         );
         assert!(form.contains("customer=cus_1"), "{form}");
         assert!(!form.contains("customer_email"), "{form}");
+    }
+    /// A resolved promotion code rides as `discounts[0][promotion_code]`
+    /// instead of the launch coupon: Stripe rejects both together, so the
+    /// code always wins when the human typed one.
+    #[test]
+    fn checkout_form_carries_a_promotion_instead_of_the_coupon() {
+        let form = checkout_form(
+            "price_pro",
+            "acct-1",
+            "me@example.com",
+            None,
+            "https://outer.now/billing/done",
+            Some("launch50"),
+            Some("promo_1"),
+            None,
+        );
+        assert!(
+            form.contains("discounts%5B0%5D%5Bpromotion_code%5D=promo_1"),
+            "{form}"
+        );
+        assert!(!form.contains("coupon"), "unexpected coupon in {form}");
+        assert!(
+            form.contains("payment_method_collection=if_required"),
+            "{form}"
+        );
+    }
+
+    #[test]
+    fn normalize_promo_code_trims_uppercases_and_limits() {
+        assert_eq!(
+            normalize_promo_code("  example-code_1 "),
+            Some("EXAMPLE-CODE_1".to_string())
+        );
+        assert_eq!(normalize_promo_code(""), None);
+        assert_eq!(normalize_promo_code("   "), None);
+        assert_eq!(normalize_promo_code("has space"), None);
+        assert_eq!(normalize_promo_code("semi;colon"), None);
+        assert_eq!(normalize_promo_code(&"a".repeat(33)), None);
+        assert_eq!(normalize_promo_code(&"a".repeat(32)), Some("A".repeat(32)));
     }
 
     #[test]
@@ -897,6 +1104,19 @@ mod tests {
         Broken,
     }
 
+    /// What the fake's `GET /v1/promotion_codes` answers: a usable code,
+    /// the unknown/inactive/expired/exhausted refusals, or a Stripe outage.
+    /// Payloads use the placeholder code `EXAMPLE-CODE`, never a real one.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum PromoReply {
+        Usable,
+        Unknown,
+        Inactive,
+        Expired,
+        Exhausted,
+        Broken,
+    }
+
     struct FakeStripe {
         base: String,
         sub_body: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -905,6 +1125,7 @@ mod tests {
         calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        promo_calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -920,14 +1141,20 @@ mod tests {
         }
 
         async fn start_with(coupon: CouponReply) -> Self {
+            Self::start_with_promo(coupon, PromoReply::Usable).await
+        }
+
+        async fn start_with_promo(coupon: CouponReply, promo: PromoReply) -> Self {
             use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let coupon_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let promo_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = calls.clone();
             let seen_coupons = coupon_calls.clone();
+            let seen_promos = promo_calls.clone();
             let seen_hits = hits.clone();
             let sub_body = std::sync::Arc::new(std::sync::Mutex::<Option<String>>::new(None));
             let served_sub = sub_body.clone();
@@ -944,6 +1171,7 @@ mod tests {
                     };
                     let seen = seen.clone();
                     let seen_coupons = seen_coupons.clone();
+                    let seen_promos = seen_promos.clone();
                     let seen_hits = seen_hits.clone();
                     let served_sub = served_sub.clone();
                     let served_invoices = served_invoices.clone();
@@ -1002,6 +1230,30 @@ mod tests {
                                 CouponReply::Deleted => ("HTTP/1.1 404 Not Found", "{\"error\":{\"message\":\"No such coupon: 'launch50'\",\"type\":\"invalid_request_error\"}}".to_string()),
                                 CouponReply::Invalid => ("HTTP/1.1 200 OK", "{\"id\":\"launch50\",\"object\":\"coupon\",\"valid\":false,\"percent_off\":50,\"duration\":\"forever\"}".to_string()),
                                 CouponReply::Broken => ("HTTP/1.1 500 Internal Server Error", "{\"error\":{\"message\":\"boom\"}}".to_string()),
+                            };
+                            let response = format!("{status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len());
+                            let mut stream = lines.into_inner();
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            return;
+                        }
+                        // A promotion-code lookup by code; the first data
+                        // entry decides. Placeholder code `EXAMPLE-CODE`
+                        // everywhere, never a real one.
+                        if method == "GET" && path.starts_with("/v1/promotion_codes") {
+                            seen_promos.lock().unwrap().push(RecordedCall {
+                                path,
+                                auth,
+                                version,
+                                body: String::new(),
+                            });
+                            let usable = "{\"object\":\"list\",\"data\":[{\"id\":\"promo_1\",\"object\":\"promotion_code\",\"active\":true,\"code\":\"EXAMPLE-CODE\",\"coupon\":{\"id\":\"coup_1\",\"object\":\"coupon\",\"valid\":true}}],\"has_more\":false}";
+                            let (status, payload) = match promo {
+                                PromoReply::Usable => ("HTTP/1.1 200 OK", usable.to_string()),
+                                PromoReply::Unknown => ("HTTP/1.1 200 OK", "{\"object\":\"list\",\"data\":[],\"has_more\":false}".to_string()),
+                                PromoReply::Inactive => ("HTTP/1.1 200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"promo_2\",\"object\":\"promotion_code\",\"active\":false,\"code\":\"EXAMPLE-CODE\",\"coupon\":{\"id\":\"coup_1\",\"object\":\"coupon\",\"valid\":true}}],\"has_more\":false}".to_string()),
+                                PromoReply::Expired => ("HTTP/1.1 200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"promo_3\",\"object\":\"promotion_code\",\"active\":true,\"code\":\"EXAMPLE-CODE\",\"expires_at\":1,\"coupon\":{\"id\":\"coup_1\",\"object\":\"coupon\",\"valid\":true}}],\"has_more\":false}".to_string()),
+                                PromoReply::Exhausted => ("HTTP/1.1 200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"promo_4\",\"object\":\"promotion_code\",\"active\":true,\"code\":\"EXAMPLE-CODE\",\"max_redemptions\":1,\"times_redeemed\":1,\"coupon\":{\"id\":\"coup_1\",\"object\":\"coupon\",\"valid\":true}}],\"has_more\":false}".to_string()),
+                                PromoReply::Broken => ("HTTP/1.1 500 Internal Server Error", "{\"error\":{\"message\":\"boom\"}}".to_string()),
                             };
                             let response = format!("{status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len());
                             let mut stream = lines.into_inner();
@@ -1071,6 +1323,7 @@ mod tests {
                 refunds,
                 coupon_calls,
                 coupon_hits: hits,
+                promo_calls,
                 task,
             }
         }
@@ -1099,6 +1352,19 @@ mod tests {
                 calls.len()
             );
             calls.pop().unwrap()
+        }
+        fn promo_only(&self) -> RecordedCall {
+            let mut calls = self.promo_calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "expected one promotion lookup, got {}",
+                calls.len()
+            );
+            calls.pop().unwrap()
+        }
+        fn session_posts(&self) -> usize {
+            self.calls.lock().unwrap().len()
         }
         fn refunds(&self) -> Vec<RecordedRefund> {
             self.refunds.lock().unwrap().clone()
@@ -1134,6 +1400,7 @@ mod tests {
                 None,
                 "https://outer.now/billing/done",
                 Some("Seller: Example Sp. z o.o."),
+                None,
             )
             .await
             .unwrap();
@@ -1153,6 +1420,7 @@ mod tests {
             "line_items%5B0%5D%5Bprice%5D=price_pro",
             "automatic_tax%5Benabled%5D=true",
             "billing_address_collection=required",
+            "payment_method_collection=if_required",
             "discounts%5B0%5D%5Bcoupon%5D=launch50",
             "client_reference_id=acct-1",
             "metadata%5Baccount_id%5D=acct-1",
@@ -1177,6 +1445,7 @@ mod tests {
                 "me@example.com",
                 None,
                 "https://outer.now/billing/done",
+                None,
                 None,
             )
             .await
@@ -1207,6 +1476,7 @@ mod tests {
                 "me@example.com",
                 None,
                 "https://outer.now/billing/done",
+                None,
                 None,
             )
             .await
@@ -1243,6 +1513,7 @@ mod tests {
                 None,
                 "https://outer.now/billing/done",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1273,6 +1544,7 @@ mod tests {
                 None,
                 "https://outer.now/billing/done",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1298,6 +1570,7 @@ mod tests {
                 None,
                 "https://outer.now/billing/done",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1308,6 +1581,167 @@ mod tests {
             "unexpected coupon in {}",
             call.body
         );
+    }
+
+    /// A typed promotion code resolves against Stripe and rides the session
+    /// as `discounts[0][promotion_code]` instead of the launch coupon; the
+    /// typed code is trimmed and uppercased first, and the lookup reuses
+    /// the checkout auth and pinned API version. The placeholder
+    /// `EXAMPLE-CODE` stands in for the real code everywhere.
+    #[tokio::test]
+    async fn checkout_with_a_code_uses_the_promotion_instead_of_the_coupon() {
+        let fake = FakeStripe::start_with_promo(CouponReply::Valid, PromoReply::Usable).await;
+        let client = test_client(fake.base.clone(), Some("launch50"));
+        let session = client
+            .create_checkout_session(
+                "acct-1",
+                "me@example.com",
+                None,
+                "https://outer.now/billing/done",
+                None,
+                Some("  example-code "),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.url, "https://checkout.stripe.com/pay/cs_test_1");
+        let lookup = fake.promo_only();
+        assert!(
+            lookup.path.starts_with("/v1/promotion_codes"),
+            "{}",
+            lookup.path
+        );
+        assert!(lookup.path.contains("code=EXAMPLE-CODE"), "{}", lookup.path);
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("sk_test_1:")
+        );
+        assert_eq!(lookup.auth.as_deref(), Some(expected_auth.as_str()));
+        assert_eq!(lookup.version.as_deref(), Some(STRIPE_API_VERSION));
+        let call = fake.only();
+        assert_eq!(call.path, "/v1/checkout/sessions");
+        assert!(
+            call.body
+                .contains("discounts%5B0%5D%5Bpromotion_code%5D=promo_1"),
+            "{}",
+            call.body
+        );
+        assert!(
+            !call.body.contains("coupon"),
+            "unexpected coupon in {}",
+            call.body
+        );
+        assert!(
+            call.body.contains("payment_method_collection=if_required"),
+            "{}",
+            call.body
+        );
+    }
+
+    /// An unknown code refuses with `InvalidCode` ("That code isn't valid")
+    /// and mints no Checkout Session at all.
+    #[tokio::test]
+    async fn checkout_with_an_unknown_code_refuses_without_a_session() {
+        let fake = FakeStripe::start_with_promo(CouponReply::Valid, PromoReply::Unknown).await;
+        let client = test_client(fake.base.clone(), Some("launch50"));
+        let err = client
+            .create_checkout_session(
+                "acct-1",
+                "me@example.com",
+                None,
+                "https://outer.now/billing/done",
+                None,
+                Some("EXAMPLE-CODE"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CheckoutError::InvalidCode), "{err:?}");
+        assert_eq!(err.to_string(), "That code isn't valid");
+        assert_eq!(fake.session_posts(), 0);
+    }
+
+    /// Inactive, expired and exhausted codes refuse the same way: no
+    /// session, no silent fallback to the launch coupon.
+    #[tokio::test]
+    async fn checkout_with_unusable_codes_refuses_without_a_session() {
+        for promo in [
+            PromoReply::Inactive,
+            PromoReply::Expired,
+            PromoReply::Exhausted,
+        ] {
+            let fake = FakeStripe::start_with_promo(CouponReply::Valid, promo).await;
+            let client = test_client(fake.base.clone(), Some("launch50"));
+            let err = client
+                .create_checkout_session(
+                    "acct-1",
+                    "me@example.com",
+                    None,
+                    "https://outer.now/billing/done",
+                    None,
+                    Some("EXAMPLE-CODE"),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CheckoutError::InvalidCode),
+                "{promo:?}: {err:?}"
+            );
+            assert_eq!(fake.session_posts(), 0);
+        }
+    }
+
+    /// A lookup outage on a typed code refuses instead of minting a session
+    /// the human did not ask for (the launch-coupon path never silently
+    /// stands in for a code); a malformed code never reaches Stripe at all.
+    #[tokio::test]
+    async fn checkout_with_a_broken_or_malformed_code_refuses() {
+        let fake = FakeStripe::start_with_promo(CouponReply::Valid, PromoReply::Broken).await;
+        let client = test_client(fake.base.clone(), Some("launch50"));
+        let err = client
+            .create_checkout_session(
+                "acct-1",
+                "me@example.com",
+                None,
+                "https://outer.now/billing/done",
+                None,
+                Some("EXAMPLE-CODE"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CheckoutError::InvalidCode), "{err:?}");
+        assert_eq!(fake.session_posts(), 0);
+        let malformed = client
+            .create_checkout_session(
+                "acct-1",
+                "me@example.com",
+                None,
+                "https://outer.now/billing/done",
+                None,
+                Some("not a code!"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(malformed, CheckoutError::InvalidCode),
+            "{malformed:?}"
+        );
+        assert_eq!(fake.session_posts(), 0);
+    }
+
+    /// The redeemability gate behind the lookup: active with a valid coupon
+    /// passes; inactive, expired, exhausted, or dead-coupon promos do not.
+    #[test]
+    fn promotion_usable_rejects_unusable_promos() {
+        let now = 1_700_000_000;
+        let usable = serde_json::json!({"active": true, "coupon": {"valid": true}});
+        assert!(promotion_usable(&usable, now));
+        for dead in [
+            serde_json::json!({"active": false, "coupon": {"valid": true}}),
+            serde_json::json!({"active": true, "expires_at": now, "coupon": {"valid": true}}),
+            serde_json::json!({"active": true, "max_redemptions": 1, "times_redeemed": 1, "coupon": {"valid": true}}),
+            serde_json::json!({"active": true, "coupon": {"valid": false}}),
+        ] {
+            assert!(!promotion_usable(&dead, now), "{dead}");
+        }
     }
 
     /// Back-to-back checkouts share one coupon lookup while the cache is
@@ -1323,6 +1757,7 @@ mod tests {
                     "me@example.com",
                     None,
                     "https://outer.now/billing/done",
+                    None,
                     None,
                 )
                 .await

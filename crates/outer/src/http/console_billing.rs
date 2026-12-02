@@ -10,7 +10,7 @@
 //! user_message?}` errors. The webhook is the exception: Stripe signs it,
 //! so it authenticates with `Stripe-Signature` instead of a session.
 
-use axum::extract::{Query, State};
+use axum::extract::{Json, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -274,6 +274,10 @@ async fn api_webhook(
 #[derive(Debug, Deserialize)]
 struct CheckoutQuery {
     t: Option<String>,
+    /// An optional human-typed promotion code (`?code=`): resolved against
+    /// Stripe, it replaces the launch coupon on the session; anything
+    /// unusable refuses with "That code isn't valid" and no session.
+    code: Option<String>,
 }
 
 /// `GET /billing/checkout?t=`: the link every refusal's `upgrade_url`
@@ -341,6 +345,7 @@ async fn billing_checkout(
             &account.email,
             account.customer.as_deref(),
             notice.as_deref(),
+            query.code.as_deref(),
         )
         .await
     {
@@ -348,7 +353,11 @@ async fn billing_checkout(
             StatusCode::SERVICE_UNAVAILABLE,
             "Billing is not enabled on this host yet.",
         ),
-        Some(Err(err)) => {
+        Some(Err(stripe::CheckoutError::InvalidCode)) => text(
+            StatusCode::BAD_REQUEST,
+            "That code isn't valid. Check the code and try again.",
+        ),
+        Some(Err(stripe::CheckoutError::Stripe(err))) => {
             tracing::warn!(account = %account_id, "checkout-starter: Stripe refused: {err:#}");
             text(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -442,10 +451,14 @@ fn text(status: StatusCode, body: &str) -> Response {
 /// token-authed. Audited as `upgrade` with client "Console". An account
 /// with a live subscription is refused: the Upgrade button only shows for
 /// Free accounts, and a second Checkout Session would double-bill, so the
-/// UI must send these humans to Manage billing instead.
+/// UI must send these humans to Manage billing instead. The optional
+/// `code` field carries a human-typed promotion code: a usable code
+/// replaces the launch coupon on the session, anything else refuses with
+/// `invalid_argument` ("That code isn't valid") and no session is minted.
 async fn api_console_checkout(
     State(state): State<super::AppState>,
     headers: HeaderMap,
+    body: Option<Json<ConsoleCheckoutBody>>,
 ) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {
@@ -494,6 +507,7 @@ async fn api_console_checkout(
     }
     let customer = stored.and_then(|row| row.customer);
     let notice = state.legal.checkout_notice();
+    let promo_code = body.and_then(|body| body.code.clone());
     match mcp
         .billing
         .checkout_url(
@@ -501,6 +515,7 @@ async fn api_console_checkout(
             &account.email,
             customer.as_deref(),
             notice.as_deref(),
+            promo_code.as_deref(),
         )
         .await
     {
@@ -519,7 +534,23 @@ async fn api_console_checkout(
                 "billing is not enabled on this host yet; every account stays on Free",
             ))
         }
-        Some(Err(err)) => {
+        Some(Err(stripe::CheckoutError::InvalidCode)) => {
+            record_account_action(
+                &mcp.pool,
+                &account.id,
+                "upgrade",
+                "upgrade",
+                "error",
+                Some("invalid_argument"),
+                started,
+            )
+            .await;
+            tool_response(
+                &ToolError::invalid_argument("that code isn't valid; check the code and try again")
+                    .with_user("That code isn't valid. Check the code and try again."),
+            )
+        }
+        Some(Err(stripe::CheckoutError::Stripe(err))) => {
             tracing::warn!(account = %account.id, "console checkout: Stripe refused: {err:#}");
             record_account_action(
                 &mcp.pool,
@@ -549,6 +580,14 @@ async fn api_console_checkout(
             ok_json(json!({"checkout_url": session.url}))
         }
     }
+}
+
+/// The `POST /api/console/billing/checkout` body: just the optional
+/// human-typed promotion code. Absent (or empty) means the launch-coupon
+/// path, exactly like the button behaved before codes existed.
+#[derive(Debug, Deserialize)]
+struct ConsoleCheckoutBody {
+    code: Option<String>,
 }
 
 /// `POST /api/console/billing/portal`: the Plan card's Manage billing
