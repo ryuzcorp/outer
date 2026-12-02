@@ -366,10 +366,6 @@ input:focus-visible {
   .starter-note {
     display: none;
   }
-
-  .starter-foot {
-    justify-content: flex-end;
-  }
 }
 
 /* MCP copy chip */
@@ -448,7 +444,6 @@ input:focus-visible {
 .starter-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 16px;
   padding-left: 24px;
   border-top: 1px solid var(--line);
@@ -459,6 +454,7 @@ input:focus-visible {
 .starter-copy {
   display: inline-flex;
   flex-shrink: 0;
+  margin-left: auto;
   align-items: center;
   gap: 6px;
   height: 48px;
