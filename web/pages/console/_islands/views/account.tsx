@@ -16,6 +16,7 @@ import {
 import {
   timeAgo,
   CopyButton,
+  promoCodeFromSearch,
   type Panel,
 } from "../common.tsx";
 import {
@@ -587,6 +588,11 @@ export function UsageView({
   }
   const checkoutBusy = atom(false);
   const checkoutError = atom<string | null>(null);
+  // A shareable promotion code (`?code=` on the page URL) prefills the
+  // dialog below; the human can still type or clear it by hand.
+  const promoCode = atom(
+    promoCodeFromSearch(typeof window === "undefined" ? "" : window.location.search),
+  );
   if (panel.kind === "loading") {
     return <Loading label="Loading usage and plan" />;
   }
@@ -606,7 +612,8 @@ export function UsageView({
     // the minted URL (opener cleared, so it behaves like rel=noopener).
     const tab = globalThis.open("about:blank", "_blank");
     try {
-      const session = await createCheckout.run(undefined);
+      const code = promoCode().trim();
+      const session = await createCheckout.run(code === "" ? {} : { code });
       closeUpgrade();
       if (tab && !tab.closed) {
         tab.opener = null;
@@ -806,6 +813,24 @@ export function UsageView({
                   <span class="min-w-0 break-words text-sm">{checkoutError()}</span>
                 </div>
               )}
+              <label class="form-control min-w-0" for="promo-code">
+                <span class="label min-w-0">
+                  <span class="label-text truncate" title="A promotion code from a share link replaces the launch price when it is valid">
+                    Have a code? (optional)
+                  </span>
+                </span>
+                <input
+                  type="text"
+                  id="promo-code"
+                  class="input input-bordered w-full min-w-0"
+                  maxlength="32"
+                  autocomplete="off"
+                  spellcheck={false}
+                  placeholder="e.g. EXAMPLE-CODE"
+                  value={promoCode()}
+                  oninput={(e: Event) => promoCode.set((e.target as HTMLInputElement).value)}
+                />
+              </label>
               <div class="modal-action">
                 <button
                   type="button"

@@ -6,6 +6,7 @@ import {
   canOpenApp,
   hrefFor,
   mergeRoute,
+  promoCodeFromSearch,
   readRoute,
   routeUrl,
   toAccountRoute,
@@ -144,6 +145,19 @@ describe("account hub routes", () => {
     );
     stubSearch("?t=account&acctab=usage&r=24");
     expect(readRoute().upgrade).toBe(false);
+  });
+
+  test("a shareable ?code= prefills the Upgrade dialog, normalized", () => {
+    expect(promoCodeFromSearch("?t=account&acctab=usage&code=example-code_1")).toBe(
+      "EXAMPLE-CODE_1",
+    );
+    expect(promoCodeFromSearch("?code=+EXAMPLE-CODE+")).toBe("EXAMPLE-CODE");
+    expect(promoCodeFromSearch("?t=account")).toBe("");
+    expect(promoCodeFromSearch("?code=")).toBe("");
+    expect(promoCodeFromSearch("?code=has+space")).toBe("");
+    expect(promoCodeFromSearch("?code=semi%3Bcolon")).toBe("");
+    expect(promoCodeFromSearch(`?code=${"a".repeat(33)}`)).toBe("");
+    expect(promoCodeFromSearch(`?code=${"a".repeat(32)}`)).toBe("A".repeat(32));
   });
 });
 

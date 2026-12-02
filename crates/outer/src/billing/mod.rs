@@ -156,21 +156,33 @@ impl BillingState {
     /// customer record; without one the `email` starts it. `notice` is the
     /// host's `checkout-notice.txt` (or `None` without the legal dir): the
     /// seller identity shown on the Stripe page as
-    /// `custom_text[submit][message]`. `None` when disabled.
+    /// `custom_text[submit][message]`. `promo_code` is the human-typed
+    /// promotion code, resolved against Stripe: a usable code replaces the
+    /// launch coupon on the session, anything else refuses with
+    /// [`stripe::CheckoutError::InvalidCode`] and no session. `None` when
+    /// disabled.
     pub async fn checkout_url(
         &self,
         account_id: &str,
         email: &str,
         customer: Option<&str>,
         notice: Option<&str>,
-    ) -> Option<anyhow::Result<stripe::CheckoutSession>> {
+        promo_code: Option<&str>,
+    ) -> Option<Result<stripe::CheckoutSession, stripe::CheckoutError>> {
         match self {
             Self::Disabled { .. } => None,
             Self::Enabled { client, .. } => {
                 let success_url = format!("{}/billing/done", self.platform_base());
                 Some(
                     client
-                        .create_checkout_session(account_id, email, customer, &success_url, notice)
+                        .create_checkout_session(
+                            account_id,
+                            email,
+                            customer,
+                            &success_url,
+                            notice,
+                            promo_code,
+                        )
                         .await,
                 )
             }
