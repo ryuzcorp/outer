@@ -351,7 +351,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool::<collab_inputs::SetCollaboratorsInput>(
             "set_collaborators",
-            "Set an app's collaborators in one call: add emails, remove emails, then return the resulting list. Owner only; Free 1 collaborator per app, Pro 10. Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. A removal ends access at once and stales issued notify tokens.",
+            "Set an app's collaborators in one call: add emails, remove emails, then return the resulting list. Owner only; collaborators are a Pro feature (up to 10 per app). Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. A removal ends access at once and stales issued notify tokens.",
             Account, false,
         ),
         tool::<domain_inputs::SetDomainInput>(

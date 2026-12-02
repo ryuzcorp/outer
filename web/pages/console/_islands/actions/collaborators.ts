@@ -60,7 +60,7 @@ const addCollaborator: ConsoleAction<AddCollaboratorInput, AddCollaboratorOutput
   name: "add_collaborator",
   title: "Invite collaborator",
   description:
-    "Invite a collaborator to an app by email. The address gets an invite email and the app shows in their list once they sign in. Owner only; Free 1 collaborator per app, Pro 10.",
+    "Invite a collaborator to an app by email. The address gets an invite email and the app shows in their list once they sign in. Owner only; collaborators are a Pro feature (up to 10 per app).",
   inputSchema: emailSchema,
   readOnly: false,
   consequential: true,

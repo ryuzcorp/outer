@@ -16,9 +16,9 @@ pub struct SetCollaboratorsInput {
     /// The app slug.
     pub app: String,
     /// Emails to invite: each gets an invite email and sees the app once
-    /// they sign in. Owner only; Free 1 collaborator per app, Pro 10.
-    /// Collaborators can change and deploy the code, and every deploy
-    /// makes the app's secrets available to that code as env vars.
+    /// they sign in. Owner only; collaborators are a Pro feature (up to 10
+    /// per app). Collaborators can change and deploy the code, and every
+    /// deploy makes the app's secrets available to that code as env vars.
     #[serde(default)]
     pub add: Option<Vec<String>>,
     /// Emails to remove: their access ends immediately, and the removal
@@ -57,9 +57,7 @@ fn quota_error(ctx: &Ctx<'_>, app: &crate::apps::App, limit: u64, used: u64) -> 
             format!("app quota: {limit} collaborator(s) allowed on {}", app.slug),
             if limit == crate::limits::FREE_COLLABORATORS {
                 format!(
-                    "{} already has its Free collaborator. Pro allows up to {} per app — plans: {plans_url}.",
-                    app.slug,
-                    crate::limits::PRO_COLLABORATORS,
+                    "Collaborators are a Pro feature, not included on the Free plan — plans: {plans_url}.",
                     plans_url = ctx.state.plans_url(),
                 )
             } else {

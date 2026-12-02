@@ -1,5 +1,5 @@
-//! Collaborators (spec §7.4, plan table owner-set 2026-10-26): Free 1 per
-//! app, Pro 10.
+//! Collaborators (spec §7.4, plan table owner-set 2026-10-26): Pro-only,
+//! up to 10 per app.
 //!
 //! The owner (the account that created the app) invites by email. The invite
 //! allowlists the email during the closed beta and emails it the spec
@@ -8,10 +8,9 @@
 //! the row is gone, so the next call answers `not_found` again.
 //!
 //! Collaborator access follows the owner's plan: on downgrade the rows stay
-//! and the oldest collaborator keeps access (Free allows one); the rest
-//! grant nothing until re-upgrade (spec §3). Everything a collaborator does
-//! counts against the owner's plan (spec §3), so quota checks take the
-//! owner's id.
+//! and every collaborator pauses until re-upgrade (spec §3). Everything a
+//! collaborator does counts against the owner's plan (spec §3), so quota
+//! checks take the owner's id.
 
 use crate::apps::App;
 use crate::auth::{normalize_email, EmailSender};
@@ -32,7 +31,7 @@ pub enum AddError {
     /// The owner invited themselves.
     #[error("that address already owns the app")]
     SelfInvite,
-    /// The owner's plan allows no more (`limit` per app: Free 1, Pro 10).
+    /// The owner's plan allows no more (`limit` per app: Free 0, Pro 10).
     #[error("this app already has its {limit} collaborator(s)")]
     LimitReached { limit: u64 },
     /// The address is already on the list (joined or pending).
@@ -54,8 +53,8 @@ pub struct Collaborator {
 /// The caller's [`Role`] on the app, or `None` when the slug should read as
 /// missing (spec §8.2: a slug the caller has no role on answers `not_found`,
 /// exactly like a missing one). Access follows the owner's plan: Pro grants
-/// every row; Free grants only the oldest collaborator (the Free allowance
-/// is one per app), so a downgrade pauses the rest without deleting them.
+/// every row; Free grants none, so a downgrade pauses every collaborator
+/// without deleting them and an upgrade restores access with no re-invite.
 pub async fn role(
     pool: &sqlx::SqlitePool,
     app_id: &str,
@@ -89,20 +88,9 @@ pub async fn role(
     if owner_plan(pool, owner_id).await? == "pro" {
         return Ok(Some(Role::Collaborator));
     }
-    // Free: only the oldest row keeps access. `added_at` is ms-resolution,
-    // so same-millisecond invites tie — `rowid` breaks the tie by insertion
-    // order, keeping the choice stable across downgrades.
-    let oldest: Option<String> = sqlx::query_scalar(
-        "SELECT email FROM app_collaborator WHERE app_id = ?1 ORDER BY added_at ASC, rowid ASC LIMIT 1",
-    )
-    .bind(app_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(if oldest.as_deref() == Some(email.as_str()) {
-        Some(Role::Collaborator)
-    } else {
-        None
-    })
+    // Free: collaborators are Pro-only, so no row grants access. The rows
+    // stay so an upgrade restores access with no re-invite.
+    Ok(None)
 }
 
 /// The app's collaborators, oldest first.
@@ -131,7 +119,7 @@ pub async fn list(pool: &sqlx::SqlitePool, app_id: &str) -> anyhow::Result<Vec<C
         .collect())
 }
 
-/// Invite `raw_email` to `app`: the owner's plan cap (Free 1, Pro 10), the
+/// Invite `raw_email` to `app`: the owner's plan cap (Free 0, Pro 10), the
 /// insert (linking `userId` when the address already has an account), the
 /// closed-beta allowlist, and the spec-worded email. Returns the stored row.
 pub async fn add(
@@ -375,11 +363,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_invites_share_one_free_slot() {
+    async fn free_invites_refuse_every_race() {
         let (_dir, pool, app, sender) = setup().await;
-        // Eight invites race for the single Free slot: the count and the
-        // insert are one atomic step, so exactly one wins and the rest hit
-        // the cap — never two rows.
+        // Collaborators are Pro-only: all eight racing invites hit the cap
+        // and no row lands, however they interleave.
         let mut tasks = Vec::new();
         for i in 0..8 {
             let (pool, app, sender) = (pool.clone(), app.clone(), sender.clone());
@@ -395,30 +382,26 @@ mod tests {
                 .await
             }));
         }
-        let mut wins = 0;
         let mut limited = 0;
         for task in tasks {
             match task.await.unwrap() {
-                Ok(_) => wins += 1,
-                Err(AddError::LimitReached { limit: 1 }) => limited += 1,
+                Ok(_) => panic!("a Free invite landed, none should"),
+                Err(AddError::LimitReached { limit: 0 }) => limited += 1,
                 Err(other) => panic!("unexpected invite outcome: {other:?}"),
             }
         }
-        assert_eq!(wins, 1, "exactly one racing invite takes the Free slot");
-        assert_eq!(limited, 7, "the rest hit the cap, none slip past it");
+        assert_eq!(limited, 8, "every racing invite hits the cap");
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM app_collaborator WHERE app_id = 'app1'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(rows, 1);
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]
-    async fn same_millisecond_invites_keep_a_stable_oldest() {
+    async fn free_rows_pause_and_upgrade_restores() {
         let (_dir, pool, app, _) = setup().await;
-        // Two invites stamped in the same millisecond tie on `added_at`;
-        // insertion order (`rowid`) decides, deterministically.
         for email in ["first@example.com", "second@example.com"] {
             sqlx::query(
                 "INSERT INTO app_collaborator (app_id, email, userId, added_at) \
@@ -429,29 +412,33 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(
-            role(&pool, &app.id, &app.owner_id, "nobody", "first@example.com")
-                .await
-                .unwrap(),
-            Some(Role::Collaborator),
-            "the first-inserted tied invite keeps access on Free"
-        );
-        assert_eq!(
-            role(
-                &pool,
-                &app.id,
-                &app.owner_id,
-                "nobody",
-                "second@example.com"
-            )
-            .await
-            .unwrap(),
-            None,
-            "the second-inserted tied invite pauses on Free"
-        );
+        // Downgraded rows stay listed but grant nothing on Free.
+        for email in ["first@example.com", "second@example.com"] {
+            assert_eq!(
+                role(&pool, &app.id, &app.owner_id, "nobody", email)
+                    .await
+                    .unwrap(),
+                None,
+                "no collaborator keeps access on Free"
+            );
+        }
         let listed = list(&pool, &app.id).await.unwrap();
         let order: Vec<&str> = listed.iter().map(|c| c.email.as_str()).collect();
         assert_eq!(order, ["first@example.com", "second@example.com"]);
+        // Re-upgrade restores access with no re-invite.
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'owner'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for email in ["first@example.com", "second@example.com"] {
+            assert_eq!(
+                role(&pool, &app.id, &app.owner_id, "nobody", email)
+                    .await
+                    .unwrap(),
+                Some(Role::Collaborator),
+                "upgrade restores every paused row"
+            );
+        }
     }
 
     /// L-42: a banned owner's collaborators lose tool access — the slug
@@ -467,7 +454,11 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        // Free owner, oldest invite: access before the ban.
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'owner'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Pro owner: access before the ban.
         assert_eq!(
             role(
                 &pool,
