@@ -286,3 +286,34 @@ export function CopyMcp({ id, tone = "light" }: { id?: string; tone?: "light" | 
     </div>
   );
 }
+
+const STARTER_PROMPT = `Let's build an app on Outer. First, read Outer's quickstart (docs tool, topic "quickstart").
+
+If I haven't told you what I want, help me find it. Ask me short questions, one at a time: who it's for, what they need to get done, and whether people sign in or get emails. Then suggest two or three small apps that fit and let me pick.
+
+Keep the first version small. Confirm the app's address with me, build it, and send me the live link. Then ask what to change next.`;
+
+export function CopyPrompt() {
+  const copied = atom(false);
+  const copy = () => {
+    const done = () => {
+      copied.set(true);
+      window.setTimeout(() => copied.set(false), 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(STARTER_PROMPT).then(done, () => {});
+    }
+  };
+  return (
+    <figure class="starter-card">
+      <p class="starter-text">{STARTER_PROMPT}</p>
+      <figcaption class="starter-foot">
+        <span class="starter-note">Works in Claude, ChatGPT, Codex and any connected agent</span>
+        <button type="button" class="starter-copy" onclick={copy}>
+          <Glyph node={copied() ? Check : Copy} />
+          <span>{copied() ? "Copied" : "Copy prompt"}</span>
+        </button>
+      </figcaption>
+    </figure>
+  );
+}

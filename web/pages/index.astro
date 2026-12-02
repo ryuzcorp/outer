@@ -1,7 +1,7 @@
 ---
 import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import { DeployTimeline } from "./_landing/deploy";
-import { CopyMcp, Ideas } from "./_landing/ideas";
+import { CopyMcp, CopyPrompt, Ideas } from "./_landing/ideas";
 import "./_landing/landing.css";
 import markDither from "./_landing/mark-dither.png";
 
@@ -271,6 +271,20 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
               <a class="how-link" href="https://saturday-yoga.outer.now">saturday-yoga.outer.now</a>
             </li>
           </ol>
+        </div>
+      </section>
+
+      <section id="start" class="included starter" aria-labelledby="start-title">
+        <div class="wrap included-grid">
+          <div>
+            <h2 id="start-title" class="h2">Not sure what to build?</h2>
+            <p class="lede">
+              Connect Outer, then paste this into your agent. It reads
+              Outer's guide, asks you a few questions and suggests apps that
+              fit.
+            </p>
+          </div>
+          <CopyPrompt client:visible />
         </div>
       </section>
 
