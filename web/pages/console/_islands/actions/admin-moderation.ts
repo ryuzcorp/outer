@@ -69,6 +69,11 @@ export interface ReviewOutput {
   deploy?: unknown;
 }
 
+export interface SuspendInput {
+  slug: string;
+  reason?: string;
+}
+
 export interface SuspendOutput {
   suspended: boolean;
   slug: string;
@@ -76,6 +81,17 @@ export interface SuspendOutput {
 
 export interface RestoreOutput {
   restored: boolean;
+  slug: string;
+}
+
+export interface DeleteAppInput {
+  slug: string;
+  confirm: string;
+  reason?: string;
+}
+
+export interface DeleteAppOutput {
+  deleted: boolean;
   slug: string;
 }
 
@@ -144,14 +160,14 @@ const adminReview: ConsoleAction<ReviewInput, ReviewOutput> = {
   },
 };
 
-const adminSuspendApp: ConsoleAction<{ slug: string }, SuspendOutput> = {
+const adminSuspendApp: ConsoleAction<SuspendInput, SuspendOutput> = {
   name: "admin_suspend_app",
   title: "Suspend an app",
   description:
-    "Suspend an app {slug}: stops its fleet and purges its cached pages. The wake sweep skips suspended apps until restored. Returns {suspended, slug}. Admins only.",
+    "Suspend an app {slug, reason?}: stops its fleet and purges its cached pages. The wake sweep skips suspended apps until restored. The reason lands in the audit row. Returns {suspended, slug}. Admins only.",
   inputSchema: {
     type: "object",
-    properties: { slug: { type: "string" } },
+    properties: { slug: { type: "string" }, reason: { type: "string" } },
     required: ["slug"],
   },
   readOnly: false,
@@ -162,7 +178,7 @@ const adminSuspendApp: ConsoleAction<{ slug: string }, SuspendOutput> = {
     return request<SuspendOutput>(
       "POST",
       `/api/console/admin/apps/${encodeURIComponent(input.slug)}/suspend`,
-      {},
+      { reason: input.reason ?? "" },
       signal,
     );
   },
@@ -187,6 +203,34 @@ const adminRestoreApp: ConsoleAction<{ slug: string }, RestoreOutput> = {
       "POST",
       `/api/console/admin/apps/${encodeURIComponent(input.slug)}/restore`,
       {},
+      signal,
+    );
+  },
+};
+
+const adminDeleteApp: ConsoleAction<DeleteAppInput, DeleteAppOutput> = {
+  name: "admin_delete_app",
+  title: "Delete an app",
+  description:
+    "Delete an app {slug, confirm, reason?} forever: stops the fleet and wipes its code, data and files. Pass confirm equal to the slug. The reason lands in the audit row. Returns {deleted, slug}. Admins only.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      slug: { type: "string" },
+      confirm: { type: "string" },
+      reason: { type: "string" },
+    },
+    required: ["slug", "confirm"],
+  },
+  readOnly: false,
+  consequential: true,
+  untrusted: false,
+  adminOnly: true,
+  run(input, _ctx, signal) {
+    return request<DeleteAppOutput>(
+      "POST",
+      `/api/console/admin/apps/${encodeURIComponent(input.slug)}/delete`,
+      { confirm: input.confirm, reason: input.reason ?? "" },
       signal,
     );
   },
@@ -220,6 +264,7 @@ export const actions: ConsoleAction<unknown, unknown>[] = [
   adminReview as ConsoleAction<unknown, unknown>,
   adminSuspendApp as ConsoleAction<unknown, unknown>,
   adminRestoreApp as ConsoleAction<unknown, unknown>,
+  adminDeleteApp as ConsoleAction<unknown, unknown>,
   adminBanAccount as ConsoleAction<unknown, unknown>,
 ];
 
@@ -228,6 +273,7 @@ export const adminModerationActions = {
   adminStats,
   adminReview,
   adminSuspendApp,
+  adminDeleteApp,
   adminRestoreApp,
   adminBanAccount,
 };

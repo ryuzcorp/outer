@@ -9,9 +9,9 @@
 // expiry.
 import { atom } from "ilha";
 
-import { api, when } from "../api.ts";
+import { api, apiPost, when } from "../api.ts";
 import { swr } from "../swr.ts";
-import { adminAppsQuery, type AdminAppsParams } from "./admin-apps-query.ts";
+import { adminAppsQuery, appRowActions, type AdminAppsParams } from "./admin-apps-query.ts";
 
 export interface AdminAppDeploy {
   id: string;
@@ -55,6 +55,14 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
   const gen = atom(0);
   const loadingMore = atom(false);
   const error = atom<string | null>(null);
+  const notice = atom<string | null>(null);
+  const actionError = atom<string | null>(null);
+  const pending = atom<{ kind: "suspend" | "delete"; slug: string } | null>(null);
+  const restoring = atom<string | null>(null);
+  const reason = atom("");
+  const confirm = atom("");
+  const busy = atom(false);
+  const modalError = atom<string | null>(null);
 
   async function load(params: AdminAppsParams, append: boolean): Promise<void> {
     const url = `/api/console/admin/apps${adminAppsQuery({ ...params, limit: 50 })}`;
@@ -101,6 +109,76 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
     const params = { q: draft().trim(), state: applied().state, plan: applied().plan };
     applied.set(params);
     void load(params, false);
+  }
+
+  async function reload(): Promise<void> {
+    // The write changed the directory: drop every cached filter page so
+    // the reload (and later revisits) list fresh data.
+    swr.invalidatePrefix("/api/console/admin/apps");
+    await load({ q: applied().q, state: applied().state, plan: applied().plan }, false);
+  }
+
+  function openAction(action: { kind: "suspend" | "delete"; slug: string }): void {
+    pending.set(action);
+    reason.set("");
+    confirm.set("");
+    modalError.set(null);
+  }
+
+  async function runPending(): Promise<void> {
+    const action = pending();
+    if (action === null || busy()) return;
+    const text = reason().trim();
+    if (text === "") {
+      modalError.set("A reason is required: it lands in the audit row.");
+      return;
+    }
+    if (action.kind === "delete" && confirm().trim() !== action.slug) {
+      modalError.set("Type the app slug exactly to confirm.");
+      return;
+    }
+    busy.set(true);
+    modalError.set(null);
+    try {
+      if (action.kind === "suspend") {
+        await apiPost<{ suspended: boolean }>(
+          `/api/console/admin/apps/${encodeURIComponent(action.slug)}/suspend`,
+          { reason: text },
+        );
+        notice.set(`Suspended ${action.slug}: its fleet is stopped and the wake sweep skips it.`);
+      } else {
+        await apiPost<{ deleted: boolean }>(
+          `/api/console/admin/apps/${encodeURIComponent(action.slug)}/delete`,
+          { confirm: confirm().trim(), reason: text },
+        );
+        notice.set(`Deleted ${action.slug} and its data. The name is free to claim again.`);
+      }
+      pending.set(null);
+      actionError.set(null);
+      await reload();
+    } catch (err) {
+      modalError.set(err instanceof Error ? err.message : "the action failed");
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function restoreApp(slug: string): Promise<void> {
+    if (restoring() !== null || busy()) return;
+    restoring.set(slug);
+    actionError.set(null);
+    try {
+      await apiPost<{ restored: boolean }>(
+        `/api/console/admin/apps/${encodeURIComponent(slug)}/restore`,
+        {},
+      );
+      notice.set(`Restored ${slug}: the wake sweep picks it up again on demand.`);
+      await reload();
+    } catch (err) {
+      actionError.set(err instanceof Error ? err.message : "the restore failed");
+    } finally {
+      restoring.set(null);
+    }
   }
 
   // First paint (and every remount): revalidate the current filters. A
@@ -191,6 +269,16 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
             Reset
           </button>
         </div>
+        {notice() !== null ? (
+          <div class="alert alert-success alert-soft min-w-0" role="status">
+            <span class="min-w-0">{notice()}</span>
+          </div>
+        ) : null}
+        {actionError() !== null ? (
+          <div class="alert alert-error alert-soft min-w-0" role="alert">
+            <span class="min-w-0">{actionError()}</span>
+          </div>
+        ) : null}
         {loading() ? (
           <div class="skeleton h-24 w-full" role="status" aria-label="Loading apps" />
         ) : error() !== null ? (
@@ -206,12 +294,13 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
           <div class="overflow-x-auto min-w-0">
             <table class="table table-fixed w-full">
               <colgroup>
-                <col style="width: 26%" />
-                <col style="width: 24%" />
-                <col style="width: 10%" />
+                <col style="width: 22%" />
+                <col style="width: 20%" />
+                <col style="width: 8%" />
                 <col style="width: 10%" />
                 <col style="width: 12%" />
-                <col style="width: 18%" />
+                <col style="width: 12%" />
+                <col style="width: 16%" />
               </colgroup>
               <thead>
                 <tr>
@@ -221,6 +310,7 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
                   <th>State</th>
                   <th>Last deploy</th>
                   <th>Created</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -257,6 +347,32 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
                       )}
                     </td>
                     <td class="min-w-0">{when(row.created_at)}</td>
+                    <td class="min-w-0">
+                      <div class="flex min-w-0 flex-wrap gap-1">
+                        {appRowActions(row.moderation_state).includes("suspend") ? (
+                          <button
+                            class="btn btn-xs btn-warning btn-soft"
+                            onclick={() => openAction({ kind: "suspend", slug: row.slug })}
+                          >
+                            Suspend
+                          </button>
+                        ) : (
+                          <button
+                            class="btn btn-xs"
+                            disabled={restoring() === row.slug}
+                            onclick={() => void restoreApp(row.slug)}
+                          >
+                            {restoring() === row.slug ? "Restoring…" : "Restore"}
+                          </button>
+                        )}
+                        <button
+                          class="btn btn-xs btn-error btn-soft"
+                          onclick={() => openAction({ kind: "delete", slug: row.slug })}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -285,6 +401,72 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
           </div>
         ) : null}
       </div>
+      {pending() !== null ? (
+        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Confirm ${pending()!.kind} ${pending()!.slug}`}>
+          <div class="modal-box min-w-0">
+            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={`${pending()!.kind} ${pending()!.slug}`}>
+              {pending()!.kind === "suspend" ? `Suspend ${pending()!.slug}?` : `Delete ${pending()!.slug}?`}
+            </h3>
+            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+              {pending()!.kind === "suspend"
+                ? "Stops its fleet and purges its cached pages. The wake sweep skips suspended apps until restored. Audited with your reason."
+                : "Deletes the app, its code, data and files. The name is free to claim again immediately. This cannot be undone. Audited with your reason."}
+            </p>
+            <label class="form-control mt-3 min-w-0">
+              <span class="label">
+                <span class="label-text">Reason (audited)</span>
+              </span>
+              <input
+                type="text"
+                class="input input-bordered min-w-0"
+                placeholder="spam, phishing, …"
+                value={reason()}
+                oninput={(e) => reason.set((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            {pending()!.kind === "delete" ? (
+              <label class="form-control mt-2 min-w-0">
+                <span class="label">
+                  <span class="label-text">Type the app slug to confirm</span>
+                </span>
+                <input
+                  type="text"
+                  class="input input-bordered min-w-0 font-mono"
+                  placeholder={pending()!.slug}
+                  autocomplete="off"
+                  value={confirm()}
+                  oninput={(e) => confirm.set((e.target as HTMLInputElement).value)}
+                />
+              </label>
+            ) : null}
+            {modalError() !== null ? (
+              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
+                <span class="min-w-0 break-words text-sm">{modalError()}</span>
+              </div>
+            ) : null}
+            <div class="modal-action">
+              <button
+                class="btn btn-sm"
+                disabled={busy()}
+                onclick={() => pending.set(null)}
+              >
+                Cancel
+              </button>
+              <button
+                class={pending()!.kind === "delete" ? "btn btn-sm btn-error" : "btn btn-sm btn-warning"}
+                disabled={busy()}
+                onclick={() => void runPending()}
+              >
+                {busy()
+                  ? "Working…"
+                  : pending()!.kind === "suspend"
+                    ? "Suspend app"
+                    : "Delete app"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
