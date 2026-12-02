@@ -582,18 +582,21 @@ async fn api_delete(
         return tool_response(&ToolError::invalid_argument(
             "confirm must equal the account email exactly".to_string(),
         ));
-    }
-    let deps = crate::accounts::DeleteAccountDeps {
-        pool: &mcp.pool,
-        store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: &mcp.fleets,
-        deploys: &mcp.deploys,
-        rollback_locks: &mcp.rollback_locks,
-        delete_cfg: &mcp.delete_cfg,
-        billing: &mcp.billing,
-    };
+     }
+    let mcp_url = mcp.mcp_url();
+     let deps = crate::accounts::DeleteAccountDeps {
+         pool: &mcp.pool,
+         store: &mcp.store,
+         git: &mcp.git,
+         sync: &mcp.sync,
+         fleets: &mcp.fleets,
+         deploys: &mcp.deploys,
+         rollback_locks: &mcp.rollback_locks,
+         delete_cfg: &mcp.delete_cfg,
+         billing: &mcp.billing,
+        sender: &mcp.auth.config.email,
+        mcp_url: &mcp_url,
+     };
     let out = match crate::accounts::delete_account(&deps, &target_id, &target_email).await {
         Ok(out) => out,
         Err(err) => {
@@ -616,19 +619,20 @@ async fn api_delete(
     // The durable `delete_account` row the shared path wrote is keyed to the
     // now-deleted user id; this admin row under the admin's own account is
     // where the admin audit view finds the act. Fail-closed like the ban.
-    if let Err(err) = crate::accounts::try_record_account_action(
-        &mcp.pool,
-        &account.id,
-        "admin_delete_account",
-        &format!(
-            "admin_delete_account {} ({} owned app(s)): {reason}",
-            out.email,
-            out.deleted_apps.len()
-        ),
-        "ok",
-        None,
-        started,
-    )
+     if let Err(err) = crate::accounts::try_record_account_action(
+         &mcp.pool,
+         &account.id,
+         "admin_delete_account",
+         &format!(
+            "admin_delete_account {} ({} deleted, {} transferred app(s)): {reason}",
+             out.email,
+            out.deleted_apps.len(),
+            out.transferred_apps.len()
+         ),
+         "ok",
+         None,
+         started,
+     )
     .await
     {
         tracing::error!(user = %account.id, error = %format!("{err:#}"), "admin delete audit failed");
@@ -641,12 +645,13 @@ async fn api_delete(
     // Owned apps (and their uids) are gone: reinstall at once (best-effort;
     // the sweep tick is the backstop), like self-deletion does.
     mcp.egress.refresh(&mcp.pool).await;
-    ok_json(json!({
-        "deleted": true,
-        "email": out.email,
-        "deleted_apps": out.deleted_apps,
-        "signed_out_sessions": out.signed_out_sessions,
-    }))
+     ok_json(json!({
+         "deleted": true,
+         "email": out.email,
+         "deleted_apps": out.deleted_apps,
+        "transferred_apps": out.transferred_apps,
+         "signed_out_sessions": out.signed_out_sessions,
+     }))
 }
 
 #[cfg(test)]

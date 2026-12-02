@@ -455,17 +455,20 @@ async fn api_delete_account(
         ));
     };
     let confirm: String = confirm.chars().take(320).collect();
-    let deps = accounts::DeleteAccountDeps {
-        pool: &mcp.pool,
-        store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: &mcp.fleets,
-        deploys: &mcp.deploys,
-        rollback_locks: &mcp.rollback_locks,
-        delete_cfg: &mcp.delete_cfg,
-        billing: &mcp.billing,
-    };
+     let mcp_url = mcp.mcp_url();
+     let deps = accounts::DeleteAccountDeps {
+         pool: &mcp.pool,
+         store: &mcp.store,
+         git: &mcp.git,
+         sync: &mcp.sync,
+         fleets: &mcp.fleets,
+         deploys: &mcp.deploys,
+         rollback_locks: &mcp.rollback_locks,
+         delete_cfg: &mcp.delete_cfg,
+         billing: &mcp.billing,
+        sender: &mcp.auth.config.email,
+        mcp_url: &mcp_url,
+     };
     match accounts::delete_account(&deps, &account.id, &confirm).await {
         Ok(out) => {
             // Owned apps (and their uids) are gone: reinstall at once
@@ -478,12 +481,13 @@ async fn api_delete_account(
                     ("content-type", "application/json"),
                     ("set-cookie", &auth::clear_session_cookie() as &str),
                 ],
-                json!({
-                    "deleted": true,
-                    "email": out.email,
-                    "deleted_apps": out.deleted_apps,
-                    "signed_out_sessions": out.signed_out_sessions,
-                })
+                 json!({
+                     "deleted": true,
+                     "email": out.email,
+                     "deleted_apps": out.deleted_apps,
+                    "transferred_apps": out.transferred_apps,
+                     "signed_out_sessions": out.signed_out_sessions,
+                 })
                 .to_string(),
             )
                 .into_response()

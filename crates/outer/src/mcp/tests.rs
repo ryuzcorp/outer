@@ -5503,22 +5503,25 @@ async fn delete_account_removes_custom_hostnames() {
         result(&body)["structuredContent"]["domains"][0]["hostname"],
         "shop.example.com"
     );
-    let account_id: String =
-        sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
-            .fetch_one(&state.pool)
-            .await
+     let account_id: String =
+         sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
+             .fetch_one(&state.pool)
+             .await
             .unwrap();
-    let deps = crate::accounts::DeleteAccountDeps {
-        pool: &state.pool,
-        store: &state.store,
-        git: &state.git,
-        sync: &state.sync,
-        fleets: &state.fleets,
-        deploys: &state.deploys,
-        rollback_locks: &state.rollback_locks,
-        delete_cfg: &state.delete_cfg,
-        billing: &state.billing,
-    };
+     let mcp_url = state.mcp_url();
+     let deps = crate::accounts::DeleteAccountDeps {
+         pool: &state.pool,
+         store: &state.store,
+         git: &state.git,
+         sync: &state.sync,
+         fleets: &state.fleets,
+         deploys: &state.deploys,
+         rollback_locks: &state.rollback_locks,
+         delete_cfg: &state.delete_cfg,
+         billing: &state.billing,
+        sender: &state.auth.config.email,
+        mcp_url: &mcp_url,
+     };
     let out = crate::accounts::delete_account(&deps, &account_id, "ana@example.com")
         .await
         .unwrap();
