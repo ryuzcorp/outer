@@ -349,6 +349,14 @@ input:focus-visible {
   color: var(--soft);
 }
 
+.hero-note a,
+.how-p a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
 @media (width < 520px) {
   .hero-actions .btn,
   .hero-actions .mcp-chip {

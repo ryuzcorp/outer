@@ -1126,9 +1126,12 @@ export function Console() {
         <img src="/logo.svg" alt="Outer home" width={28} height={28} />
         <h1>No apps yet</h1>
         <p>
-          Apps are created by your agent over MCP at{" "}
-          <code>https://outer.now/mcp</code> — there is nothing to click here
-          yet.
+          Apps are created by your agent. In Claude, add Outer from the{" "}
+          <a class="link" href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
+            Claude directory
+          </a>
+          ; other agents connect over MCP at <code>https://outer.now/mcp</code>.
+          There is nothing to click here yet.
         </p>
       </div>
     );
@@ -1407,7 +1410,11 @@ export function Console() {
               </div>
               <p class="my-1.5 min-w-0 text-sm opacity-70">
                 There is no click-to-create here. Ask your agent to create an
-                app over MCP:
+                app. In Claude, add Outer from the{" "}
+                <a class="link" href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
+                  Claude directory
+                </a>
+                ; other agents connect over MCP:
               </p>
               <p class="mt-1.5 flex min-w-0 items-center gap-2">
                 <code class="min-w-0 flex-1 truncate font-mono text-xs" title="https://outer.now/mcp">https://outer.now/mcp</code>

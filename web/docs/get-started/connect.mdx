@@ -4,10 +4,16 @@ description: Point your agent at Outer's MCP endpoint — one command per client
 ---
 
 Your agent talks to Outer over MCP at `https://outer.now/mcp` (Streamable HTTP,
-OAuth 2.1). Add the server once; the first account tool call starts sign-in in
+OAuth 2.1). In Claude, add Outer from the Claude directory; every other client
+takes that address. Add it once; the first account tool call starts sign-in in
 your browser.
 
 ## Add the server
+
+### claude.ai, Claude Desktop, Claude mobile
+
+Open Outer in the [Claude directory](https://claude.ai/directory/outer), add it
+and sign in. It is then available in Claude on the web, desktop and mobile.
 
 ### Claude Code
 
@@ -32,11 +38,6 @@ If no browser opens, run `codex mcp login outer` and retry the call.
 Codex may not start OAuth from a mid-session `401`. If sign-in does not start,
 open a fresh session and retry.
 :::
-
-### claude.ai, Claude Desktop, Claude mobile
-
-Settings → Connectors → Add custom connector → `https://outer.now/mcp`, then
-sign in.
 
 ### ChatGPT
 
