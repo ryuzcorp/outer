@@ -1,0 +1,61 @@
+---
+title: Host an app you made with Claude
+description: Add Outer from the Claude directory, paste a prompt, and share the live link.
+---
+
+Outer hosts the apps your AI agent builds, with a database, sign-in and email, at a link you can share. Connect Claude once, describe the app you want, and Claude builds and deploys it to Outer while you watch.
+
+## Connect Claude to Outer
+
+1. Open Outer in the [Claude directory](https://claude.ai/directory/outer), add it, and sign in with your email and the emailed code.
+2. It is then available in Claude on the web, desktop, and mobile. In Claude Code, run `claude mcp add --transport http outer https://outer.now/mcp` and then pick `outer` under `/mcp` to sign in.
+
+You do this once. Every app you build after that reuses the same connection.
+
+## Ask Claude to build it
+
+Paste this into Claude, then swap the grocery list for your own idea:
+
+```text
+Build a grocery list app for my family on Outer. One page: an input to add
+items, a list with checkboxes, and a filter for bought vs. still needed.
+No login, no sharing yet, just the list. Read the Outer quickstart guide
+first, then create the app and show me the live link.
+```
+
+Unsure what to build? Paste this instead and answer Claude's questions one at a time:
+
+```text
+Let's build an app on Outer. First, read Outer's quickstart (docs tool, topic
+"quickstart").
+
+If I haven't told you what I want, help me find it. Ask me short questions,
+one at a time: who it's for, what they need to get done, and whether people
+sign in or get emails. Then suggest two or three small apps that fit and let
+me pick.
+
+Keep the first version small. Confirm the app's address with me, build it, and
+send me the live link. Then ask what to change next.
+```
+
+## Get the link
+
+Claude creates the app, deploys it, and replies with a link like `https://grocery-list.outer.now`. Open it on your phone as well as your computer. Ask for changes in plain words; each round deploys a new version in seconds, and any deploy rolls back in one step.
+
+## Questions
+
+**How much does it cost?**
+
+Free covers two apps with a database, file storage, sign-in, email, and nightly backups. Pro is $8/month for up to 20 apps and a custom domain. Early users pay $4/month while the launch discount runs. Details in [Choose a plan](/account/plans).
+
+**Where does my data live?**
+
+In your app's own database, backed up every night. Free keeps the last 3 backups; Pro keeps 30 days with restore to any day. See [Backups](/backend/backups).
+
+**Can it use my own domain?**
+
+On Pro, yes: one hostname per app, served from your domain instead of `outer.now`. See [Use a custom domain](/deploy/custom-domains).
+
+**Can visitors sign in?**
+
+Yes. Your app can offer email, Google, or GitHub sign-in on any plan. See [Add a database and sign-in](/guides/database-sign-in).
