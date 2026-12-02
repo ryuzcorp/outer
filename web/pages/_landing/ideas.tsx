@@ -306,12 +306,10 @@ export function CopyPrompt() {
   };
   return (
     <figure class="starter-card">
-      <p id="starter-prompt" class="starter-text">
-        {STARTER_PROMPT}
-      </p>
+      <p class="starter-text">{STARTER_PROMPT}</p>
       <figcaption class="starter-foot">
         <span class="starter-note">Works in Claude, ChatGPT, Codex and any connected agent</span>
-        <button type="button" class="starter-copy" onclick={copy} aria-describedby="starter-prompt">
+        <button type="button" class="starter-copy" onclick={copy}>
           <Glyph node={copied() ? Check : Copy} />
           <span>{copied() ? "Copied" : "Copy prompt"}</span>
         </button>

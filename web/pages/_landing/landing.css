@@ -362,6 +362,14 @@ input:focus-visible {
   .hero-actions .mcp-chip {
     width: 100%;
   }
+
+  .starter-note {
+    display: none;
+  }
+
+  .starter-foot {
+    justify-content: flex-end;
+  }
 }
 
 /* MCP copy chip */
@@ -469,16 +477,6 @@ input:focus-visible {
 
 .starter + .included {
   border-top: 1px solid var(--line);
-}
-
-@media (width < 520px) {
-  .starter-note {
-    display: none;
-  }
-
-  .starter-foot {
-    justify-content: flex-end;
-  }
 }
 
 /* Agent panel: every region fixed, so the hero never changes height. */
