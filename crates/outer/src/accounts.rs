@@ -462,6 +462,10 @@ struct Heir {
     email: String,
 }
 
+/// How many times a deletion looks for an heir when the chosen one goes
+/// stale between the lookup and the transfer transaction.
+const HEIR_ATTEMPTS: usize = 3;
+
 /// The oldest collaborator who can inherit `app_id`: linked to a live,
 /// unbanned account that is not the deleted owner. Pending invites
 /// (`userId` NULL) can never inherit, so invite-only apps delete exactly
@@ -494,7 +498,7 @@ async fn heir_for_app(
 /// call, and every row lands or rolls back together. The audit row and the
 /// heir email go out after the commit. Returns `Ok(None)` when the heir
 /// stopped being eligible inside the transaction (banned or unlinked
-/// since the lookup): the caller then deletes the app instead.
+/// since the lookup): the caller then looks for the next heir.
 async fn transfer_app_to_heir(
     deps: &DeleteAccountDeps<'_>,
     owner_email: &str,
@@ -705,27 +709,33 @@ pub async fn delete_account(
         let wake = wake_key.lock_owned().await;
         // An app with an heir survives: it moves to the oldest live,
         // unbanned collaborator instead of deleting. Anything without an
-        // heir (no collaborators, or invites only) deletes as before.
-        let heir = heir_for_app(deps.pool, app_id, &id).await.map_err(|err| {
-            failed_after_cancel(
-                canceled_any,
-                AccountError::internal(format!(
-                    "looking up collaborators for {slug:?} failed: {err:#}"
-                )),
-            )
-        })?;
-        if let Some(heir) = heir {
-            // A stale heir (banned or unlinked inside the transfer
-            // transaction) answers `Ok(None)`: fall through and delete the
-            // app instead.
+        // heir (no collaborators, or invites only) deletes as before. An heir
+        // that went stale inside the transfer transaction answers `Ok(None)`:
+        // look again so the next eligible collaborator inherits (the lookup
+        // no longer returns the stale one). Bounded, then the app deletes.
+        let mut transferred = None;
+        for _ in 0..HEIR_ATTEMPTS {
+            let heir = heir_for_app(deps.pool, app_id, &id).await.map_err(|err| {
+                failed_after_cancel(
+                    canceled_any,
+                    AccountError::internal(format!(
+                        "looking up collaborators for {slug:?} failed: {err:#}"
+                    )),
+                )
+            })?;
+            let Some(heir) = heir else { break };
             match transfer_app_to_heir(deps, &email, app_id, slug, &heir).await {
-                Ok(Some(transferred)) => {
-                    transferred_apps.push(transferred);
-                    continue;
+                Ok(Some(moved)) => {
+                    transferred = Some(moved);
+                    break;
                 }
                 Ok(None) => {}
                 Err(err) => return Err(failed_after_cancel(canceled_any, err)),
             }
+        }
+        if let Some(moved) = transferred {
+            transferred_apps.push(moved);
+            continue;
         }
         let app_deps = crate::apps::delete::DeleteDeps {
             pool: deps.pool,
