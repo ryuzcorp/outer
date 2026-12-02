@@ -33,12 +33,13 @@ export interface SignedOutOthers {
   kept: 1;
 }
 
-export interface DeletedAccount {
-  deleted: true;
-  email: string;
-  deleted_apps: string[];
-  signed_out_sessions: number;
-}
+ export interface DeletedAccount {
+   deleted: true;
+   email: string;
+   deleted_apps: string[];
+  transferred_apps: { slug: string; heir_email: string }[];
+   signed_out_sessions: number;
+ }
 
 function idSchema(description: string): object {
   return {
@@ -171,11 +172,11 @@ export const signOutOthers: ConsoleAction<void, SignedOutOthers> = {
   },
 };
 
-export const deleteAccount: ConsoleAction<{ confirm: string }, DeletedAccount> = {
-  name: "delete_account",
-  title: "Delete account",
-  description:
-    "Delete this account: pass confirm equal to the account email. Deletes owned apps, leaves apps the account only collaborates on, and signs every session out. Irreversible.",
+ export const deleteAccount: ConsoleAction<{ confirm: string }, DeletedAccount> = {
+   name: "delete_account",
+   title: "Delete account",
+   description:
+    "Delete this account: pass confirm equal to the account email. Apps with no collaborator are deleted; an app with a collaborator passes to its oldest collaborator instead. Apps the account only collaborates on stay with their owners. Signs every session out. Irreversible.",
   inputSchema: {
     type: "object",
     properties: {

@@ -157,12 +157,23 @@ export function AdminUsersCard() {
         });
         notice.set(`Unbanned ${action.email}: sign-in works again. Owned apps stay stopped until restored.`);
       } else {
-        await apiPost<{ deleted: boolean }>("/api/console/admin/users/delete", {
-          email: action.email,
-          confirm: confirm().trim(),
-          reason: text,
-        });
-        notice.set(`Deleted ${action.email} and its apps.`);
+         await apiPost<{
+           deleted: boolean;
+           deleted_apps?: string[];
+           transferred_apps?: { slug: string; heir_email: string }[];
+         }>("/api/console/admin/users/delete", {
+           email: action.email,
+           confirm: confirm().trim(),
+           reason: text,
+         }).then((out) => {
+           const moved = (out.transferred_apps ?? [])
+             .map((t) => `${t.slug} → ${t.heir_email}`)
+             .join(", ");
+           notice.set(
+             `Deleted ${action.email} and its apps without collaborators.` +
+               (moved === "" ? "" : ` Passed to collaborators: ${moved}.`),
+           );
+         });
       }
       pending.set(null);
       // The write changed the directory: drop every cached filter page so
@@ -191,14 +202,16 @@ export function AdminUsersCard() {
     <section class="card card-border bg-base-100 min-w-0" aria-label="Users">
       <div class="card-body min-w-0">
         <h2 class="card-title m-0 min-w-0 text-base">Users</h2>
-        <p class="text-sm opacity-70 min-w-0">
-          Every account on Outer. Bans refuse sign-in and park the owner's
-          apps as stopped, canceling a live subscription without refund;
-          unbans restore sign-in only (apps stay stopped until restored);
-          deletes remove the account and its apps. Every
-          write is audited, and acting needs a fresh sign-in (15&nbsp;min) —
-          if the Console sends you through sign-in, come back and retry.
-        </p>
+         <p class="text-sm opacity-70 min-w-0">
+           Every account on Outer. Bans refuse sign-in and park the owner's
+           apps as stopped, canceling a live subscription without refund;
+           unbans restore sign-in only (apps stay stopped until restored);
+           deletes remove the account and apps without collaborators — an app
+           with a collaborator passes to its oldest collaborator instead.
+           Every write is audited, and acting needs a fresh sign-in
+           (15&nbsp;min) — if the Console sends you through sign-in, come back
+           and retry.
+         </p>
         {notice() !== null ? (
           <div class="alert alert-success alert-soft min-w-0" role="status">
             <span class="min-w-0">{notice()}</span>
@@ -433,13 +446,13 @@ export function AdminUsersCard() {
             <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={`${action.kind} ${action.email}`}>
               {action.kind === "ban" ? `Ban ${action.email}?` : action.kind === "unban" ? `Unban ${action.email}?` : `Delete ${action.email}?`}
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
-              {action.kind === "ban"
-              ? "Refuses sign-in and parks every owned app as stopped. Cancels a live Stripe subscription immediately (no refund). Audited with your reason."
-                : action.kind === "unban"
-                  ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
-                  : "Removes the account, its apps, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). This cannot be undone. Audited with your reason."}
-            </p>
+             <p class="m-0 min-w-0 break-words text-sm opacity-70">
+               {action.kind === "ban"
+               ? "Refuses sign-in and parks every owned app as stopped. Cancels a live Stripe subscription immediately (no refund). Audited with your reason."
+                 : action.kind === "unban"
+                   ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
+                  : "Removes the account, apps without collaborators, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). An app with a collaborator passes to its oldest collaborator instead of deleting. This cannot be undone. Audited with your reason."}
+             </p>
             <label class="form-control mt-3 min-w-0">
               <span class="label">
                 <span class="label-text">Reason (audited)</span>
