@@ -5508,6 +5508,7 @@ async fn delete_account_removes_custom_hostnames() {
             .fetch_one(&state.pool)
             .await
             .unwrap();
+    let mcp_url = state.mcp_url();
     let deps = crate::accounts::DeleteAccountDeps {
         pool: &state.pool,
         store: &state.store,
@@ -5518,6 +5519,8 @@ async fn delete_account_removes_custom_hostnames() {
         rollback_locks: &state.rollback_locks,
         delete_cfg: &state.delete_cfg,
         billing: &state.billing,
+        sender: &state.auth.config.email,
+        mcp_url: &mcp_url,
     };
     let out = crate::accounts::delete_account(&deps, &account_id, "ana@example.com")
         .await

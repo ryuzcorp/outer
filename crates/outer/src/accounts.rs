@@ -324,6 +324,8 @@ pub struct DeleteAccountDeps<'a> {
     pub rollback_locks: &'a crate::mcp::RollbackLocks,
     pub delete_cfg: &'a crate::apps::delete::DeleteConfig,
     pub billing: &'a crate::billing::BillingState,
+    pub sender: &'a crate::auth::EmailSender,
+    pub mcp_url: &'a str,
 }
 
 /// What a finished account deletion hands back.
@@ -331,7 +333,16 @@ pub struct DeleteAccountDeps<'a> {
 pub struct DeleteAccountOutput {
     pub email: String,
     pub deleted_apps: Vec<String>,
+    pub transferred_apps: Vec<TransferredApp>,
     pub signed_out_sessions: u64,
+}
+
+/// One owned app that survived its owner's deletion: the oldest
+/// account-holding, unbanned collaborator inherited it instead.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TransferredApp {
+    pub slug: String,
+    pub heir_email: String,
 }
 
 /// Fail-closed answer when the pre-delete billing cancel (list or cancel)
@@ -434,6 +445,222 @@ pub async fn cancel_all_live_subscriptions(
 /// and tokens cascade).
 /// The `account_action` row for the deletion itself is written first and
 /// survives, since it carries no foreign key.
+/// An owned app with a collaborator who holds a live, unbanned account is
+/// not deleted: ownership passes to the oldest such collaborator (same
+/// oldest-first order as [`crate::collaborators::list`]: `added_at`,
+/// `rowid` breaking ties for same-millisecond invites) under the same
+/// per-app locks the deletion holds, in one transaction that also drops
+/// the heir's own collaborator row and bumps the notify token generation.
+/// Other collaborators stay. When the heir is over their plan's app limit
+/// afterwards, the transferred app — never the heir's own apps — stops
+/// and loses its Pro extras through the same row changes the grace-sweep
+/// downgrade makes, and the heir gets an email saying so.
+/// The heir the transfer found: their account id and email. The plan is
+/// re-read after the move, never trusted from the lookup.
+struct Heir {
+    id: String,
+    email: String,
+}
+
+/// How many times a deletion looks for an heir when the chosen one goes
+/// stale between the lookup and the transfer transaction.
+const HEIR_ATTEMPTS: usize = 3;
+
+/// The oldest collaborator who can inherit `app_id`: linked to a live,
+/// unbanned account that is not the deleted owner. Pending invites
+/// (`userId` NULL) can never inherit, so invite-only apps delete exactly
+/// like apps with no collaborators at all. Banned means the same here as
+/// everywhere else (`banned` set with no expiry, or an unexpired one).
+async fn heir_for_app(
+    pool: &SqlitePool,
+    app_id: &str,
+    owner_id: &str,
+) -> Result<Option<Heir>, sqlx::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT u.id, u.email FROM app_collaborator AS c \
+          JOIN user AS u ON u.id = c.userId \
+          WHERE c.app_id = ?1 AND c.userId IS NOT NULL AND c.userId != ?2 \
+          AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?3)) \
+          ORDER BY c.added_at ASC, c.rowid ASC LIMIT 1",
+    )
+    .bind(app_id)
+    .bind(owner_id)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id, email)| Heir { id, email }))
+}
+
+/// Move `slug` to `heir` and drop the heir's own collaborator row, in one
+/// `BEGIN IMMEDIATE` transaction: the fleet cannot serve a half-moved app
+/// because the caller holds the deploy, rollback and wake locks across the
+/// call, and every row lands or rolls back together. The audit row and the
+/// heir email go out after the commit. Returns `Ok(None)` when the heir
+/// stopped being eligible inside the transaction (banned or unlinked
+/// since the lookup): the caller then looks for the next heir.
+async fn transfer_app_to_heir(
+    deps: &DeleteAccountDeps<'_>,
+    owner_email: &str,
+    app_id: &str,
+    slug: &str,
+    heir: &Heir,
+) -> Result<Option<TransferredApp>, AccountError> {
+    let mut conn = deps.pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let moved = async {
+        let now = chrono::Utc::now().timestamp();
+        let live: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM app_collaborator AS c \
+              JOIN user AS u ON u.id = c.userId \
+              WHERE c.app_id = ?1 AND c.userId = ?2 \
+              AND (u.banned = 0 OR (u.banExpires IS NOT NULL AND u.banExpires <= ?3)) \
+              LIMIT 1",
+        )
+        .bind(app_id)
+        .bind(&heir.id)
+        .bind(now)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if live.is_none() {
+            return Ok::<bool, sqlx::Error>(false);
+        }
+        sqlx::query("UPDATE app SET owner_id = ?1 WHERE id = ?2")
+            .bind(&heir.id)
+            .bind(app_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM app_collaborator WHERE app_id = ?1 AND userId = ?2")
+            .bind(app_id)
+            .bind(&heir.id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE app SET notify_token_gen = notify_token_gen + 1 WHERE id = ?1")
+            .bind(app_id)
+            .execute(&mut *conn)
+            .await?;
+        Ok::<bool, sqlx::Error>(true)
+    }
+    .await;
+    match moved {
+        Ok(true) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+        }
+        Ok(false) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Ok(None);
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            return Err(AccountError::internal(format!(
+                "transferring {slug:?} to {} failed: {err:#}",
+                heir.email
+            )));
+        }
+    }
+    record_account_action(
+        deps.pool,
+        &heir.id,
+        "transfer_app_owner",
+        &format!(
+            "transfer_app_owner {slug} from {owner_email} to {}",
+            heir.email
+        ),
+        "ok",
+        None,
+        now_ms(),
+    )
+    .await;
+    // Over the heir's app limit, the transferred app parks: `stopped` with
+    // the same downgrade stamps the grace-sweep downgrade writes (so the
+    // retention flow treats it like any other over-limit stop), custom
+    // hostnames dropped and public visibility back to unlisted. The heir's
+    // own apps are never touched. The plan is re-read here: it may have
+    // changed since the heir lookup.
+    let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE owner_id = ?1")
+        .bind(&heir.id)
+        .fetch_optional(deps.pool)
+        .await?
+        .unwrap_or(0);
+    let plan: Option<String> = sqlx::query_scalar("SELECT plan FROM user WHERE id = ?1")
+        .bind(&heir.id)
+        .fetch_optional(deps.pool)
+        .await?
+        .flatten();
+    let plan = plan.unwrap_or_else(|| "free".to_string());
+    let mut stopped = false;
+    if owned.max(0) as u64 > crate::limits::app_limit(&plan) {
+        let now_secs = chrono::Utc::now().timestamp();
+        let now_ms = now_secs * 1000;
+        sqlx::query(
+            "UPDATE app SET desired_state = 'stopped', \
+              downgraded_stopped_at = CASE WHEN desired_state = 'running' THEN ?1 \
+                                           ELSE downgraded_stopped_at END, \
+              downgrade_purge_warned_at = CASE WHEN desired_state = 'running' THEN NULL \
+                                               ELSE downgrade_purge_warned_at END, \
+              last_activity_at = ?2 WHERE id = ?3",
+        )
+        .bind(now_secs)
+        .bind(now_ms)
+        .bind(app_id)
+        .execute(deps.pool)
+        .await?;
+        let custom =
+            crate::cloudflare::CustomHostnames::from_purge(deps.delete_cfg.cache_purge.as_ref());
+        crate::apps::domains::remove_all_for_app(
+            deps.pool,
+            custom.as_ref(),
+            deps.delete_cfg.cache_purge.as_ref(),
+            app_id,
+        )
+        .await;
+        let visibility: Option<String> =
+            sqlx::query_scalar("SELECT visibility FROM app WHERE id = ?1")
+                .bind(app_id)
+                .fetch_optional(deps.pool)
+                .await?
+                .flatten();
+        if visibility.as_deref() == Some(crate::apps::Visibility::Public.as_str()) {
+            let _ = crate::apps::set_visibility(
+                deps.pool,
+                app_id,
+                crate::apps::Visibility::Unlisted,
+                "free",
+            )
+            .await;
+        }
+        crate::cloudflare::purge_host_cache(
+            deps.delete_cfg.cache_purge.as_ref(),
+            &format!("{slug}.{}", deps.delete_cfg.apps_domain),
+        )
+        .await;
+        // `stop_tracked`: the caller holds the slug's wake lock across the
+        // transfer (like `delete_app` does across a deletion), so the
+        // lock-taking `stop_app` would deadlock on it.
+        deps.fleets.stop_tracked(slug).await;
+        stopped = true;
+    }
+    let subject = format!("You now own {slug} on Outer");
+    let text = if stopped {
+        format!(
+             "The owner's account was deleted, so ownership of {slug} on Outer passed to you as the oldest collaborator with an active account. The app stopped because you are over your plan's app limit — your own apps are untouched. Free it up or upgrade, then restart it. Ask your agent to connect to {}.",
+             deps.mcp_url
+         )
+    } else {
+        format!(
+             "The owner's account was deleted, so ownership of {slug} on Outer passed to you as the oldest collaborator with an active account. Ask your agent to connect to {}.",
+             deps.mcp_url
+         )
+    };
+    if let Err(err) = deps.sender.send_text(&heir.email, &subject, &text).await {
+        tracing::warn!(app = %slug, email = %heir.email, "ownership transfer email failed: {err:#}");
+    }
+    Ok(Some(TransferredApp {
+        slug: slug.to_string(),
+        heir_email: heir.email.clone(),
+    }))
+}
+
 pub async fn delete_account(
     deps: &DeleteAccountDeps<'_>,
     account_id: &str,
@@ -474,11 +701,42 @@ pub async fn delete_account(
             .fetch_all(deps.pool)
             .await?;
     let mut deleted_apps = Vec::with_capacity(owned.len());
+    let mut transferred_apps = Vec::new();
     for (app_id, slug) in &owned {
         let rollback = deps.rollback_locks.lock(app_id).await;
         let deploy = deps.deploys.app_lock(app_id).lock_owned().await;
         let wake_key = deps.fleets.wake_lock(slug).await;
         let wake = wake_key.lock_owned().await;
+        // An app with an heir survives: it moves to the oldest live,
+        // unbanned collaborator instead of deleting. Anything without an
+        // heir (no collaborators, or invites only) deletes as before. An heir
+        // that went stale inside the transfer transaction answers `Ok(None)`:
+        // look again so the next eligible collaborator inherits (the lookup
+        // no longer returns the stale one). Bounded, then the app deletes.
+        let mut transferred = None;
+        for _ in 0..HEIR_ATTEMPTS {
+            let heir = heir_for_app(deps.pool, app_id, &id).await.map_err(|err| {
+                failed_after_cancel(
+                    canceled_any,
+                    AccountError::internal(format!(
+                        "looking up collaborators for {slug:?} failed: {err:#}"
+                    )),
+                )
+            })?;
+            let Some(heir) = heir else { break };
+            match transfer_app_to_heir(deps, &email, app_id, slug, &heir).await {
+                Ok(Some(moved)) => {
+                    transferred = Some(moved);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => return Err(failed_after_cancel(canceled_any, err)),
+            }
+        }
+        if let Some(moved) = transferred {
+            transferred_apps.push(moved);
+            continue;
+        }
         let app_deps = crate::apps::delete::DeleteDeps {
             pool: deps.pool,
             store: deps.store,
@@ -510,6 +768,22 @@ pub async fn delete_account(
             }
         }
     }
+    // An app created mid-deletion (after the snapshot above) would survive
+    // the user delete below as an ownerless row: refuse instead, so a retry
+    // sees it and handles it.
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE owner_id = ?1")
+        .bind(&id)
+        .fetch_optional(deps.pool)
+        .await?
+        .unwrap_or(0);
+    if remaining > 0 {
+        return Err(failed_after_cancel(
+            canceled_any,
+            AccountError::internal(format!(
+                "refusing to delete the account with {remaining} owned app(s) left"
+            )),
+        ));
+    }
     let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session WHERE userId = ?1")
         .bind(&id)
         .fetch_optional(deps.pool)
@@ -520,9 +794,10 @@ pub async fn delete_account(
         &id,
         "delete_account",
         &format!(
-            "delete_account {} ({} owned app(s))",
+            "delete_account {} ({} deleted, {} transferred app(s))",
             email,
-            deleted_apps.len()
+            deleted_apps.len(),
+            transferred_apps.len()
         ),
         "ok",
         None,
@@ -573,6 +848,7 @@ pub async fn delete_account(
     Ok(DeleteAccountOutput {
         email,
         deleted_apps,
+        transferred_apps,
         signed_out_sessions: sessions.max(0) as u64,
     })
 }

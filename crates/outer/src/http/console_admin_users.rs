@@ -583,6 +583,7 @@ async fn api_delete(
             "confirm must equal the account email exactly".to_string(),
         ));
     }
+    let mcp_url = mcp.mcp_url();
     let deps = crate::accounts::DeleteAccountDeps {
         pool: &mcp.pool,
         store: &mcp.store,
@@ -593,6 +594,8 @@ async fn api_delete(
         rollback_locks: &mcp.rollback_locks,
         delete_cfg: &mcp.delete_cfg,
         billing: &mcp.billing,
+        sender: &mcp.auth.config.email,
+        mcp_url: &mcp_url,
     };
     let out = match crate::accounts::delete_account(&deps, &target_id, &target_email).await {
         Ok(out) => out,
@@ -621,9 +624,10 @@ async fn api_delete(
         &account.id,
         "admin_delete_account",
         &format!(
-            "admin_delete_account {} ({} owned app(s)): {reason}",
+            "admin_delete_account {} ({} deleted, {} transferred app(s)): {reason}",
             out.email,
-            out.deleted_apps.len()
+            out.deleted_apps.len(),
+            out.transferred_apps.len()
         ),
         "ok",
         None,
@@ -645,6 +649,7 @@ async fn api_delete(
         "deleted": true,
         "email": out.email,
         "deleted_apps": out.deleted_apps,
+       "transferred_apps": out.transferred_apps,
         "signed_out_sessions": out.signed_out_sessions,
     }))
 }
@@ -1404,12 +1409,23 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
-        assert_eq!(body["deleted_apps"], serde_json::json!(["shop"]));
+        // Pro's app had ana as a collaborator, so it transfers instead of
+        // deleting: ana stays under her Free app limit, so it keeps running.
+        assert_eq!(body["deleted_apps"], serde_json::json!([]));
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([{"slug": "shop", "heir_email": "ana@example.com"}])
+        );
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE email = 'pro@example.com'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+        let owner: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = 'shop'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, "acct-ana@example.com");
     }
 }

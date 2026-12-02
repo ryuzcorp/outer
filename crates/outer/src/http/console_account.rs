@@ -455,6 +455,7 @@ async fn api_delete_account(
         ));
     };
     let confirm: String = confirm.chars().take(320).collect();
+    let mcp_url = mcp.mcp_url();
     let deps = accounts::DeleteAccountDeps {
         pool: &mcp.pool,
         store: &mcp.store,
@@ -465,6 +466,8 @@ async fn api_delete_account(
         rollback_locks: &mcp.rollback_locks,
         delete_cfg: &mcp.delete_cfg,
         billing: &mcp.billing,
+        sender: &mcp.auth.config.email,
+        mcp_url: &mcp_url,
     };
     match accounts::delete_account(&deps, &account.id, &confirm).await {
         Ok(out) => {
@@ -482,6 +485,7 @@ async fn api_delete_account(
                     "deleted": true,
                     "email": out.email,
                     "deleted_apps": out.deleted_apps,
+                   "transferred_apps": out.transferred_apps,
                     "signed_out_sessions": out.signed_out_sessions,
                 })
                 .to_string(),
@@ -1104,8 +1108,8 @@ mod tests {
         let (status, body, _) = send(app, req).await;
         assert_eq!(status, StatusCode::OK, "create_app {slug}: {body}");
         assert_eq!(
-            body["result"]["structuredContent"]["deploy"]["status"],
-            "success"
+            body["result"]["structuredContent"]["deploy"]["status"], "success",
+            "create_app {slug}: {body}"
         );
     }
 
@@ -1195,6 +1199,286 @@ mod tests {
         let audit = audit_rows(&pool, &ana, "delete_account").await;
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].1, "ok");
+    }
+
+    #[tokio::test]
+    async fn delete_account_transfers_app_to_oldest_account_collaborator() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let cara = account(&pool, "cara@example.com").await;
+        let ana_key = api_key(&pool, &ana).await;
+        create_app_via_mcp(&app, &ana_key, "sharedapp").await;
+        let app_id: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'sharedapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // Bob first, Cara second, plus a pending invite with no account:
+        // only Bob can inherit.
+        for (email, user, added) in [
+            ("bob@example.com", Some(bob.as_str()), 1),
+            ("cara@example.com", Some(cara.as_str()), 2),
+            ("pending@example.com", None, 3),
+        ] {
+            sqlx::query(
+                 "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, ?2, ?3, ?4)",
+             )
+             .bind(&app_id)
+             .bind(email)
+             .bind(user)
+             .bind(added)
+             .execute(&pool)
+             .await
+             .unwrap();
+        }
+        let cookie = session_cookie(&pool, &ana).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted"], true);
+        assert_eq!(body["deleted_apps"], serde_json::json!([]));
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([{"slug": "sharedapp", "heir_email": "bob@example.com"}])
+        );
+        // The app survives under Bob: his collaborator row is gone, the
+        // others stay.
+        let owner: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = 'sharedapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, bob);
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT email FROM app_collaborator WHERE app_id = ?1 ORDER BY email",
+        )
+        .bind(&app_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, vec!["cara@example.com", "pending@example.com"]);
+        let desired: String =
+            sqlx::query_scalar("SELECT desired_state FROM app WHERE slug = 'sharedapp'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(desired, "running");
+        // The move is audited under the heir's account.
+        let audit = audit_rows(&pool, &bob, "transfer_app_owner").await;
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].1, "ok");
+    }
+
+    #[tokio::test]
+    async fn delete_account_skips_banned_heir_but_keeps_expired_ban_heir() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let banned = account(&pool, "banned@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let cara = account(&pool, "cara@example.com").await;
+        let ana_key = api_key(&pool, &ana).await;
+        // Two ports only: one app per helper row is enough — the ban
+        // states are what this exercises.
+        create_app_via_mcp(&app, &ana_key, "app1").await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+              VALUES ('app2-id', 'app2', ?1, 299998, 0, 0)",
+        )
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app1: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'app1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let app2: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'app2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // app1: banned oldest collaborator, live Bob next — Bob inherits.
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'banned@example.com', ?2, 1)",
+         )
+         .bind(&app1)
+         .bind(&banned)
+         .execute(&pool)
+         .await
+         .unwrap();
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'bob@example.com', ?2, 2)",
+         )
+         .bind(&app1)
+         .bind(&bob)
+         .execute(&pool)
+         .await
+         .unwrap();
+        // app2: Cara's ban expired — she still inherits.
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'cara@example.com', ?2, 1)",
+         )
+         .bind(&app2)
+         .bind(&cara)
+         .execute(&pool)
+         .await
+         .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("UPDATE user SET banned = 1, banExpires = NULL WHERE id = ?1")
+            .bind(&banned)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE user SET banned = 1, banExpires = ?1 WHERE id = ?2")
+            .bind(now - 100)
+            .bind(&cara)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cookie = session_cookie(&pool, &ana).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([
+                {"slug": "app1", "heir_email": "bob@example.com"},
+                {"slug": "app2", "heir_email": "cara@example.com"},
+            ])
+        );
+        let owner1: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = 'app1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner1, bob);
+        let owner2: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = 'app2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner2, cara);
+    }
+
+    #[tokio::test]
+    async fn delete_account_deletes_app_with_only_pending_invites() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let ana_key = api_key(&pool, &ana).await;
+        create_app_via_mcp(&app, &ana_key, "soloapp").await;
+        let app_id: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'soloapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'pending@example.com', NULL, 1)",
+         )
+         .bind(&app_id)
+         .execute(&pool)
+         .await
+         .unwrap();
+        let cookie = session_cookie(&pool, &ana).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["deleted_apps"], serde_json::json!(["soloapp"]));
+        assert_eq!(body["transferred_apps"], serde_json::json!([]));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE slug = 'soloapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_account_stops_transferred_app_when_heir_over_limit() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let bob_key = api_key(&pool, &bob).await;
+        // Bob is Free with both app slots taken; Ana's shared app would be
+        // his third.
+        create_app_via_mcp(&app, &bob_key, "bobapp1").await;
+        create_app_via_mcp(&app, &bob_key, "bobapp2").await;
+        // The test allocator only holds two ports, so Ana's app goes in as
+        // a row: the transfer path only touches rows (plus no-op fleet and
+        // mail calls), never a live fleet.
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+             VALUES ('shared-id', 'sharedapp', ?1, 299999, 0, 0)",
+        )
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app_id: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'sharedapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'bob@example.com', ?2, 1)",
+         )
+         .bind(&app_id)
+         .bind(&bob)
+         .execute(&pool)
+         .await
+         .unwrap();
+        let cookie = session_cookie(&pool, &ana).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([{"slug": "sharedapp", "heir_email": "bob@example.com"}])
+        );
+        // The transferred app parks as stopped; Bob's own apps keep serving.
+        let desired: String =
+            sqlx::query_scalar("SELECT desired_state FROM app WHERE slug = 'sharedapp'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(desired, "stopped");
+        for slug in ["bobapp1", "bobapp2"] {
+            let desired: String =
+                sqlx::query_scalar("SELECT desired_state FROM app WHERE slug = ?1")
+                    .bind(slug)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(desired, "running", "{slug}");
+        }
     }
 
     #[tokio::test]

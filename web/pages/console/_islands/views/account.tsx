@@ -1038,11 +1038,12 @@ export function AccountView({
       >
         <div class="card-body min-w-0">
           <h2 class="card-title m-0 text-base text-error">Danger zone</h2>
-          <p class="m-0 min-w-0 text-sm opacity-70">
+           <p class="m-0 min-w-0 text-sm opacity-70">
             Deleting your account removes your apps and signs every session
-            out. Apps shared with you stay with their owners. This cannot be
-            undone.
-          </p>
+            out. Apps shared with you stay with their owners, and an app you
+            own passes to its oldest collaborator with an active account instead of deleting. This
+            cannot be undone.
+           </p>
           <div class="min-w-0">
             <button
               type="button"
@@ -1087,11 +1088,12 @@ export function AccountView({
       )}
       {deleteOpen() && (
         <ShellModal label="Delete account" onClose={() => deleteOpen.set(false)}>
-          <p class="m-0 min-w-0 break-words text-sm">
-            This deletes your apps, API keys and connections, and signs
-            every session out. A live Pro subscription is canceled at once
-            (no automatic refund). Type your email to confirm.
-          </p>
+           <p class="m-0 min-w-0 break-words text-sm">
+            This deletes your apps with no collaborator, passes an app with a
+            collaborator to its oldest collaborator with an active account, and deletes API keys and
+            connections, signing every session out. A live Pro subscription is
+            canceled at once (no automatic refund). Type your email to confirm.
+           </p>
           <label class="form-control min-w-0" for="delete-confirm-email">
             <span class="label min-w-0">
               <span class="label-text truncate" title="Type your email exactly">Email</span>
