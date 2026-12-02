@@ -37,6 +37,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/console/admin/review", post(api_review))
         .route("/api/console/admin/apps/{slug}/suspend", post(api_suspend))
         .route("/api/console/admin/apps/{slug}/restore", post(api_restore))
+        .route("/api/console/admin/apps/{slug}/delete", post(api_delete))
         .route("/api/console/admin/accounts/ban", post(api_ban))
         .route("/api/console/admin/audit", get(api_audit))
 }
@@ -227,17 +228,25 @@ async fn audit_review_refusal(
 
 /// `POST /api/console/admin/apps/{slug}/suspend`: the `admin_suspend_app`
 /// path — flip the state, stop the fleet, purge the edge. Audited as
-/// `admin_suspend_app`.
+/// `admin_suspend_app`. The body carries the directory's `{reason?}`, which
+/// lands in the audit summary.
+#[derive(Debug, Deserialize)]
+struct SuspendBody {
+    #[serde(default)]
+    reason: String,
+}
 async fn api_suspend(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
+    Json(body): Json<SuspendBody>,
 ) -> Response {
     let mcp = &state.mcp;
     let account = match admin_guard(&mcp.auth, &headers).await {
         Ok(account) => account,
         Err(res) => return *res,
     };
+    let reason = super::console::admin_reason(&body.reason);
     let (app_id, slug) =
         match admin::set_moderation_state(&mcp.pool, slug.trim(), "suspended").await {
             Ok(pair) => pair,
@@ -245,12 +254,17 @@ async fn api_suspend(
         };
     mcp.fleets.stop_app(&slug).await;
     purge_host_cache(mcp, &slug).await;
+    let summary = if reason.is_empty() {
+        format!("admin_suspend_app {slug}")
+    } else {
+        format!("admin_suspend_app {slug}: {reason}")
+    };
     if let Err(res) = audit_mutation(
         &mcp.pool,
         &app_id,
         &account,
         "admin_suspend_app",
-        &format!("admin_suspend_app {slug}"),
+        &summary,
         "ok",
         None,
         0,
@@ -296,6 +310,156 @@ async fn api_restore(
         return *res;
     }
     ok_json(json!({"restored": true, "slug": slug}))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteBody {
+    /// Typed confirmation: must equal the slug exactly, like the
+    /// owner-side delete's `confirm`.
+    confirm: String,
+    /// Optional reason from the directory modal; lands in the audit summary.
+    #[serde(default)]
+    reason: String,
+}
+
+/// `POST /api/console/admin/apps/{slug}/delete {confirm, reason?}`: the
+/// `admin_delete_app` path — delete any app through the SAME
+/// [`crate::apps::delete::delete_app`] the owner-side delete uses, with the
+/// same rollback/deploy/wake locks [`crate::accounts::delete_account`] takes.
+/// Requires a fresh admin session (401 `reverify` past the step-up window)
+/// and shares the account-write rate limit with bans and user deletes, like
+/// `admin_delete_app` in `account_action` under the deleted app's owner —
+/// the app row and its `agent_action` rows are gone, so the per-app log
+/// cannot hold it — with the reason in the summary. Fail-closed: a lost row
+/// answers 500 and the app is kept. A mistyped confirm answers
+/// `invalid_argument` before any audit row; an unknown slug answers `not_found`.
+async fn api_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(body): Json<DeleteBody>,
+) -> Response {
+    let mcp = &state.mcp;
+    let account = match admin_guard_fresh(&mcp.auth, &headers).await {
+        Ok(account) => account,
+        Err(res) => return *res,
+    };
+    let started = crate::auth::now_ms();
+    if let Err(res) = check_write_rate_limit(&mcp.pool, &account.email).await {
+        return *res;
+    }
+    let reason = super::console::admin_reason(&body.reason);
+    let slug = slug.trim().to_string();
+    // id, slug, owner id. The owner row survives the delete, so the audit
+    // below stays joinable after the app is gone.
+    type AppRow = (String, String, String);
+    let row: Option<AppRow> = sqlx::query_as("SELECT id, slug, owner_id FROM app WHERE slug = ?1")
+        .bind(&slug)
+        .fetch_optional(&mcp.pool)
+        .await
+        .unwrap_or(None);
+    let Some((app_id, slug, owner_id)) = row else {
+        return tool_response(&ToolError::not_found(format!("no app named {slug:?}")));
+    };
+    // The exact confirm rule `delete_app` enforces, checked before the
+    // audit write so mistyped confirms leave no trace.
+    let confirm: String = body.confirm.chars().take(320).collect();
+    if confirm != slug {
+        return tool_response(&ToolError::invalid_argument(format!(
+            "confirm {confirm:?} does not match the slug {slug:?}: pass the slug exactly to delete it",
+        )));
+    }
+    let summary = if reason.is_empty() {
+        format!(
+            "admin {}: delete_app {} (app {}, owner {})",
+            account.email, slug, app_id, owner_id,
+        )
+    } else {
+        format!(
+            "admin {}: delete_app {} (app {}, owner {}): {reason}",
+            account.email, slug, app_id, owner_id,
+        )
+    };
+    if let Err(err) = crate::accounts::try_record_account_action(
+        &mcp.pool,
+        &owner_id,
+        "admin_delete_app",
+        &summary,
+        "ok",
+        None,
+        started,
+    )
+    .await
+    {
+        tracing::error!(user = %account.id, app = %app_id, error = %format!("{err:#}"), "admin app delete audit failed; app kept");
+        return nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not record the admin action right now",
+        );
+    }
+    // Same lock trio as the MCP tool and the owner delete: serialize
+    // against a racing rollback, deploy and wake.
+    let rollback = mcp.rollback_locks.lock(&app_id).await;
+    let deploy = mcp.deploys.app_lock(&app_id).lock_owned().await;
+    let wake_key = mcp.fleets.wake_lock(&slug).await;
+    let wake = wake_key.lock_owned().await;
+    let locks = crate::apps::delete::DeleteLocks {
+        deploy: &deploy,
+        rollback: Some(&rollback),
+        wake: Some(&wake),
+    };
+    let deps = crate::apps::delete::DeleteDeps {
+        pool: &mcp.pool,
+        store: &mcp.store,
+        git: &mcp.git,
+        sync: &mcp.sync,
+        fleets: Some(&mcp.fleets),
+    };
+    match crate::apps::delete::delete_app(&deps, &mcp.delete_cfg, &slug, &confirm, locks).await {
+        Ok(out) => {
+            // The uid set changed: reinstall at once (best-effort; the
+            // sweep tick is the backstop), like the owner delete.
+            mcp.egress.refresh(&mcp.pool).await;
+            ok_json(json!({"deleted": true, "slug": out.slug}))
+        }
+        Err(err) => {
+            // The audit row above was written before the delete, so a failed
+            // delete records its own outcome: the log never claims a delete
+            // that did not happen.
+            let code = match &err {
+                crate::apps::delete::DeleteError::ConfirmMismatch(_, _) => "invalid_argument",
+                crate::apps::delete::DeleteError::NotFound(_) => "not_found",
+                crate::apps::delete::DeleteError::Internal(_) => "internal",
+            };
+            if let Err(audit_err) = crate::accounts::try_record_account_action(
+                &mcp.pool,
+                &owner_id,
+                "admin_delete_app",
+                &format!("{summary}: failed"),
+                "error",
+                Some(code),
+                started,
+            )
+            .await
+            {
+                tracing::error!(user = %account.id, app = %app_id, error = %format!("{audit_err:#}"), "admin app delete failure audit not recorded");
+            }
+            tool_response(&match err {
+                crate::apps::delete::DeleteError::ConfirmMismatch(_, _) => {
+                    ToolError::invalid_argument(format!(
+                        "confirm {confirm:?} does not match the slug {slug:?}: pass the slug exactly to delete it",
+                    ))
+                }
+                crate::apps::delete::DeleteError::NotFound(slug) => {
+                    ToolError::not_found(format!("no app named {slug:?}"))
+                }
+                crate::apps::delete::DeleteError::Internal(err) => {
+                    crate::mcp::tools::internal(err)
+                }
+            })
+        }
+    }
 }
 
 async fn purge_host_cache(mcp: &McpState, slug: &str) {
@@ -674,6 +838,15 @@ mod tests {
             send(
                 &app,
                 post_json(
+                    "/api/console/admin/apps/shop/delete",
+                    &ana,
+                    serde_json::json!({"confirm": "shop", "reason": "spam"}),
+                ),
+            )
+            .await,
+            send(
+                &app,
+                post_json(
                     "/api/console/admin/accounts/ban",
                     &ana,
                     serde_json::json!({"email": "ana@example.com", "reason": "spam"}),
@@ -955,6 +1128,88 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn admin_delete_needs_exact_slug_confirm_and_deletes() {
+        let (app, pool) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_user(&pool, "ana@example.com", now).await;
+        seed_user(&pool, "owner@example.com", now).await;
+        seed_app(&pool, "ana@example.com", "shop", now).await;
+        let admin = login(&pool, "owner@example.com").await;
+
+        // Unknown slug: not_found, nothing audited.
+        let (status, _) = send(
+            &app,
+            post_json(
+                "/api/console/admin/apps/missing/delete",
+                &admin,
+                serde_json::json!({"confirm": "missing", "reason": "spam"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Mistyped confirm: refused before any audit row, app kept.
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/apps/shop/delete",
+                &admin,
+                serde_json::json!({"confirm": "SHOP", "reason": "spam"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "invalid_argument"
+        );
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app WHERE slug = 'shop'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM account_action WHERE tool = 'admin_delete_app'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        // Exact confirm: the app is gone, audited under the deleted app's
+        // owner with the reason in the summary.
+        let (status, body) = send(
+            &app,
+            post_json(
+                "/api/console/admin/apps/shop/delete",
+                &admin,
+                serde_json::json!({"confirm": "shop", "reason": "phishing kit"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = body.parse().unwrap();
+        assert_eq!(body["deleted"], true);
+        assert_eq!(body["slug"], "shop");
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app WHERE slug = 'shop'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        let (tool, outcome, summary): (String, String, String) = sqlx::query_as(
+            "SELECT tool, outcome, summary FROM account_action WHERE user_id = 'acct-ana@example.com'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (tool.as_str(), outcome.as_str()),
+            ("admin_delete_app", "ok")
+        );
+        assert!(
+            summary.contains("phishing kit"),
+            "reason missing: {summary}"
+        );
     }
 
     #[tokio::test]

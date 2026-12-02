@@ -19,3 +19,10 @@ export function adminAppsQuery(params: AdminAppsParams): string {
   const text = qs.toString();
   return text === "" ? "" : `?${text}`;
 }
+/** Row actions the directory offers: restore only for suspended apps,
+ * suspend otherwise; delete is always available. Drives which buttons the
+ * All Apps table shows for a row. */
+export type AdminAppActionKind = "suspend" | "restore" | "delete";
+export function appRowActions(moderationState: string): AdminAppActionKind[] {
+  return moderationState === "suspended" ? ["restore", "delete"] : ["suspend", "delete"];
+}
