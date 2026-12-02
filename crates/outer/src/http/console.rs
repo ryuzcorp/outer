@@ -3727,6 +3727,12 @@ mod tests {
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "bob@example.com", "bobshop", now).await;
+        // Collaborators count only while the owner is Pro (spec §7.4); the
+        // telemetry flag itself stays ungated on every plan.
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
         seed_account(&pool, "bruno@example.com").await;
         sqlx::query(
             "INSERT INTO app_collaborator (app_id, email, userId, added_at) \
@@ -4176,6 +4182,11 @@ mod tests {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // Collaborators count only while the owner is Pro (spec §7.4).
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
         seed_account(&pool, "cara@example.com").await;
         sqlx::query(
             "INSERT INTO app_collaborator (app_id, email, userId, added_at, notify) \
@@ -4297,6 +4308,11 @@ mod tests {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // Collaborators count only while the owner is Pro (spec §7.4).
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
         seed_account(&pool, "bob@example.com").await;
         seed_account(&pool, "cara@example.com").await;
         sqlx::query(
@@ -4524,12 +4540,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn console_collaborator_invite_free_gets_one() {
+    async fn console_collaborator_invite_free_refuses_as_pro_only() {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let owner = login(&pool, "ana@example.com").await;
-        let (status, _, _) = send(
+        let (status, _, body) = send(
             &app,
             post_json(
                 "/api/console/apps/groceries/collaborators",
@@ -4538,19 +4554,16 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        let (status, _, body) = send(
-            &app,
-            post_json(
-                "/api/console/apps/groceries/collaborators",
-                &owner,
-                serde_json::json!({"email": "cara@example.com"}),
-            ),
-        )
-        .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         let refused: serde_json::Value = body.parse().unwrap();
         assert_eq!(refused["error"], "quota_exceeded");
+        assert!(
+            refused["user_message"]
+                .as_str()
+                .unwrap()
+                .contains("Pro feature"),
+            "{refused}"
+        );
         assert!(refused["upgrade_url"].as_str().is_some());
     }
 

@@ -190,10 +190,9 @@ pub fn console_url(platform_url: &str, slug: &str) -> String {
 /// The subscribed recipient addresses for `app` on the owner's `plan`,
 /// oldest first: the owner when their toggle is on, then collaborators who
 /// opted in themselves, have a linked account, AND still have access under
-/// the plan rule ([`crate::collaborators::role`]: on Free only the oldest
-/// collaborator keeps access, so a downgrade pauses the rest out of mail
-/// too). Owner duplicates (an owner email also invited as a collaborator)
-/// send once.
+/// the plan rule ([`crate::collaborators::role`]: collaborators are
+/// Pro-only, so on Free no collaborator row gets mail). Owner duplicates
+/// (an owner email also invited as a collaborator) send once.
 pub async fn recipients(
     pool: &SqlitePool,
     app: &crate::apps::App,
@@ -209,30 +208,19 @@ pub async fn recipients(
             out.push(email);
         }
     }
-    // Free access is one collaborator wide: the oldest row. Pro admits
-    // every row. The oldest-row rule mirrors `role` (added_at, then
-    // insertion order), so mail and tool access never disagree.
-    let free_oldest: Option<String> = if crate::limits::is_pro(plan) {
-        None
-    } else {
-        sqlx::query_scalar(
+    // Collaborators are Pro-only: on Free no row gets mail, on Pro every
+    // opted-in linked row does. This mirrors `role`, so mail and tool
+    // access never disagree.
+    if crate::limits::is_pro(plan) {
+        let collabs: Vec<String> = sqlx::query_scalar(
             "SELECT email FROM app_collaborator \
-             WHERE app_id = ?1 ORDER BY added_at ASC, rowid ASC LIMIT 1",
+             WHERE app_id = ?1 AND notify = 1 AND userId IS NOT NULL ORDER BY email",
         )
         .bind(&app.id)
-        .fetch_optional(pool)
-        .await?
-    };
-    let collabs: Vec<String> = sqlx::query_scalar(
-        "SELECT email FROM app_collaborator \
-         WHERE app_id = ?1 AND notify = 1 AND userId IS NOT NULL \
-         AND (?2 IS NULL OR email = ?2) ORDER BY email",
-    )
-    .bind(&app.id)
-    .bind(&free_oldest)
-    .fetch_all(pool)
-    .await?;
-    out.extend(collabs);
+        .fetch_all(pool)
+        .await?;
+        out.extend(collabs);
+    }
     // One send per address: the owner row and a collaborator row can share
     // an email, and SQLite collation is case-sensitive while mail is not.
     let mut seen = std::collections::HashSet::new();
@@ -505,7 +493,7 @@ mod tests {
     async fn recipients_select_owner_and_opted_in_linked() {
         let pool = pool().await;
         seed(&pool).await;
-        let got = recipients(&pool, &app(&pool).await, "free").await.unwrap();
+        let got = recipients(&pool, &app(&pool).await, "pro").await.unwrap();
         assert_eq!(got, vec!["owner@example.com", "c1@example.com"]);
     }
 
@@ -517,12 +505,12 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let got = recipients(&pool, &app(&pool).await, "free").await.unwrap();
+        let got = recipients(&pool, &app(&pool).await, "pro").await.unwrap();
         assert_eq!(got, vec!["c1@example.com"]);
     }
 
     #[tokio::test]
-    async fn recipients_follow_the_free_access_rule() {
+    async fn recipients_follow_the_pro_only_rule() {
         let pool = pool().await;
         seed(&pool).await;
         // A second opted-in, linked collaborator joins after the first.
@@ -540,10 +528,9 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        // Free admits only the oldest collaborator (c1): c2 keeps no access
-        // after the owner's plan, so they get no mail either.
+        // Free is Pro-only for collaborators: no collaborator gets mail.
         let got = recipients(&pool, &app(&pool).await, "free").await.unwrap();
-        assert_eq!(got, vec!["owner@example.com", "c1@example.com"]);
+        assert_eq!(got, vec!["owner@example.com"]);
         // Pro admits every opted-in, linked collaborator.
         let got = recipients(&pool, &app(&pool).await, "pro").await.unwrap();
         assert_eq!(

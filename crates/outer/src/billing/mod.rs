@@ -11,9 +11,9 @@
 //! date for the 30-day retention. Custom hostnames are deleted on every
 //! owned app, public apps go back to `unlisted` (stored `public` must not
 //! survive on Free), and Pro bindings fail the next deploy with the usual
-//! clear error. Collaborator rows stay; only the oldest keeps access on
-//! Free (enforced by `collaborators::role`); keep-warm flags stay stored but
-//! ignored on Free.
+//! clear error. Collaborator rows stay but grant nothing on Free
+//! (collaborators are Pro-only, enforced by `collaborators::role`);
+//! keep-warm flags stay stored but ignored on Free.
 pub mod downgrade;
 pub mod stripe;
 pub use downgrade::RetentionDeps;

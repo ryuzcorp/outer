@@ -104,11 +104,11 @@ pub fn sleep_after(plan: &str, pro_default: Duration) -> Duration {
 // Collaborators
 // ---------------------------------------------------------------------------
 
-/// Collaborators per app: Free 1, Pro 10. Downgrade keeps the rows; only the
-/// oldest collaborator keeps access on Free (the rest pause until upgrade).
-pub const FREE_COLLABORATORS: u64 = 1;
-/// Collaborators per app: Free 1, Pro 10. Downgrade keeps the rows; only the
-/// oldest collaborator keeps access on Free (the rest pause until upgrade).
+/// Collaborators per app: Pro-only, up to 10 per app. Downgrade keeps the
+/// rows; every collaborator pauses until upgrade.
+pub const FREE_COLLABORATORS: u64 = 0;
+/// Collaborators per app: Pro-only, up to 10 per app. Downgrade keeps the
+/// rows; every collaborator pauses until upgrade.
 pub const PRO_COLLABORATORS: u64 = 10;
 
 pub fn collaborator_limit(plan: &str) -> u64 {
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(change_limit("pro"), 1_000);
         assert_eq!(build_minutes_limit("free"), 30);
         assert_eq!(build_minutes_limit("pro"), 300);
-        assert_eq!(collaborator_limit("free"), 1);
+        assert_eq!(collaborator_limit("free"), 0);
         assert_eq!(collaborator_limit("pro"), 10);
         assert_eq!(backups_keep("free"), 3);
         assert_eq!(backups_keep("pro"), 30);

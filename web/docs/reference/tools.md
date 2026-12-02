@@ -121,13 +121,13 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `set_collaborators`
 
 - **Access:** signed in
-- **Description:** Set an app's collaborators in one call: add emails, remove emails, then return the resulting list. Owner only; Free 1 collaborator per app, Pro 10. Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. A removal ends access at once and stales issued notify tokens.
+- **Description:** Set an app's collaborators in one call: add emails, remove emails, then return the resulting list. Owner only; collaborators are a Pro feature (up to 10 per app). Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. A removal ends access at once and stales issued notify tokens.
 
 **Input:**
 
 | Property | Type | Required | Description |
 | --- | --- | --- | --- |
-| `add` | array of string | no | Emails to invite: each gets an invite email and sees the app once they sign in. Owner only; Free 1 collaborator per app, Pro 10. Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. |
+| `add` | array of string | no | Emails to invite: each gets an invite email and sees the app once they sign in. Owner only; collaborators are a Pro feature (up to 10 per app). Collaborators can change and deploy the code, and every deploy makes the app's secrets available to that code as env vars. |
 | `app` | string | yes | The app slug. |
 | `remove` | array of string | no | Emails to remove: their access ends immediately, and the removal bumps the notify token generation so issued tokens go stale. |
 

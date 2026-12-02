@@ -1134,7 +1134,7 @@ async fn free_plan_caps_apps_at_two() {
     assert_eq!(who["limits"]["code_changes_per_day"], 40);
     assert_eq!(who["limits"]["build_minutes_per_day"], 30);
     assert_eq!(who["limits"]["requests_per_month"], 100_000);
-    assert_eq!(who["limits"]["collaborators_per_app"], 1);
+    assert_eq!(who["limits"]["collaborators_per_app"], 0);
     assert!(who["resets_at"].as_str().unwrap().ends_with('Z'));
 }
 
@@ -1475,7 +1475,7 @@ async fn frozen_storage_refuses_commit_until_back_under_cap() {
 }
 
 #[tokio::test]
-async fn downgrade_keeps_oldest_collaborator_only() {
+async fn downgrade_pauses_every_collaborator() {
     let (state, _) = setup().await;
     let owner = pro_app(&state, "ana@example.com", "groceries").await;
     invite(&state, &owner, "groceries", "bruno@example.com").await;
@@ -1493,30 +1493,36 @@ async fn downgrade_keeps_oldest_collaborator_only() {
             "both collaborators see the app while the owner is Pro"
         );
     }
-    // Downgrade: the oldest collaborator keeps access, the second pauses
-    // (no rows deleted).
+    // Downgrade: every collaborator pauses (no rows deleted).
     set_plan(&state, "ana@example.com", "free").await;
-    let (_, apps) = call(&state, Some(&bruno), "list_apps", json!({})).await;
-    assert_eq!(
-        result(&apps)["structuredContent"]["apps"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let (_, apps) = call(&state, Some(&cara), "list_apps", json!({})).await;
-    assert!(
-        result(&apps)["structuredContent"]["apps"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "the second collaborator loses access on Free"
-    );
+    for key in [&bruno, &cara] {
+        let (_, apps) = call(&state, Some(key), "list_apps", json!({})).await;
+        assert!(
+            result(&apps)["structuredContent"]["apps"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "no collaborator keeps access on Free"
+        );
+    }
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_collaborator")
         .fetch_one(&state.pool)
         .await
         .unwrap();
     assert_eq!(rows, 2, "downgrade pauses access, never deletes rows");
+    // Re-upgrade restores both with no re-invite.
+    set_plan(&state, "ana@example.com", "pro").await;
+    for key in [&bruno, &cara] {
+        let (_, apps) = call(&state, Some(key), "list_apps", json!({})).await;
+        assert_eq!(
+            result(&apps)["structuredContent"]["apps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "upgrade restores every paused collaborator"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3463,54 +3469,47 @@ async fn invite(state: &McpState, token: &str, slug: &str, email: &str) -> Value
 }
 
 #[tokio::test]
-async fn collaborator_invite_free_gets_one() {
+async fn collaborator_invite_free_refuses_as_pro_only() {
     let (state, codes) = setup().await;
     let owner = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &owner, "groceries").await;
 
-    let invited = invite(&state, &owner, "groceries", "Bruno@Example.com").await;
-    let added_body = result(&invited);
-    assert_eq!(
-        added_body["structuredContent"]["added"],
-        json!(["bruno@example.com"])
-    );
-    assert_eq!(
-        added_body["structuredContent"]["collaborators"][0]["email"],
-        "bruno@example.com"
-    );
-    assert_eq!(
-        added_body["structuredContent"]["collaborators"][0]["status"],
-        "pending"
-    );
-
-    // The second invite is refused: Free allows 1 per app.
-    let refused = invite(&state, &owner, "groceries", "cara@example.com").await;
+    // Collaborators are a Pro feature: the first Free invite refuses.
+    let refused = invite(&state, &owner, "groceries", "bruno@example.com").await;
     let err = is_error(&refused);
     assert_eq!(err["error"], "quota_exceeded");
     assert_eq!(err["quota"], "collaborators");
-    assert_eq!(err["limit"], 1);
-    assert_eq!(err["used"], 1);
+    assert_eq!(err["limit"], 0);
+    assert_eq!(err["used"], 0);
     let user = err["user_message"].as_str().unwrap();
-    assert!(user.contains("Pro allows"), "{user}");
+    assert!(user.contains("Pro feature"), "{user}");
     assert!(user.contains(&plans_url(&state)), "{user}");
     assert!(!user.contains('$'), "{user}");
     assert_eq!(err["plans_url"], plans_url(&state));
     assert!(err.get("upgrade_url").is_none(), "{err}");
+    // Nothing applied: no row, no allowlist entry, no email.
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_collaborator")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert!(codes.lock().unwrap().get("bruno@example.com").is_none());
 
     set_plan(&state, "ana@example.com", "pro").await;
-    // Pro raises the cap: the previously refused invite now lands.
-    let pro_invited = invite(&state, &owner, "groceries", "cara@example.com").await;
+    // Pro allows invites: the previously refused invite now lands.
+    let pro_invited = invite(&state, &owner, "groceries", "Bruno@Example.com").await;
     let pro_body = result(&pro_invited);
     assert_eq!(
         pro_body["structuredContent"]["added"],
-        json!(["cara@example.com"])
+        json!(["bruno@example.com"])
     );
     assert_eq!(
-        pro_body["structuredContent"]["collaborators"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+        pro_body["structuredContent"]["collaborators"][0]["email"],
+        "bruno@example.com"
+    );
+    assert_eq!(
+        pro_body["structuredContent"]["collaborators"][0]["status"],
+        "pending"
     );
 
     // The invite allowlists the email and emails the spec wording.
@@ -3897,16 +3896,14 @@ async fn set_collaborators_adds_and_removes_in_one_call() {
 }
 
 /// An add over capacity refuses before anything is applied: no invite
-/// goes out and the member list is untouched. A swap (remove + add) on a
-/// full Free app fits, because removes land first.
+/// goes out and the member list is untouched. On Free every add refuses,
+/// even a swap, because collaborators are Pro-only.
 #[tokio::test]
 async fn set_collaborators_net_capacity_refuses_cleanly() {
     let (state, _) = setup().await;
     let owner = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &owner, "groceries").await;
-    // Free allows 1: fill it, then try to add a second with no remove.
-    let filled = invite(&state, &owner, "groceries", "amy@example.com").await;
-    assert!(filled.get("isError").is_none());
+    // Free allows 0: any add refuses, and nothing is applied.
     let (_, body) = call(
         &state,
         Some(&owner),
@@ -3916,9 +3913,13 @@ async fn set_collaborators_net_capacity_refuses_cleanly() {
     .await;
     let err = is_error(&body);
     assert_eq!(err["error"], "quota_exceeded");
-    assert_eq!(err["limit"], 1);
-    assert_eq!(err["used"], 1);
-    // Nothing applied: still exactly amy, and bo got no invite row.
+    assert_eq!(err["limit"], 0);
+    assert_eq!(err["used"], 0);
+    assert!(err["user_message"]
+        .as_str()
+        .unwrap()
+        .contains("Pro feature"));
+    // Nothing applied: still no members, and bo got no invite row.
     let (_, list) = call(
         &state,
         Some(&owner),
@@ -3927,26 +3928,22 @@ async fn set_collaborators_net_capacity_refuses_cleanly() {
     )
     .await;
     let members = &result(&list)["structuredContent"]["collaborators"]["collaborators"];
-    assert_eq!(members.as_array().unwrap().len(), 1);
-    assert_eq!(members[0]["email"], "amy@example.com");
+    assert_eq!(members.as_array().unwrap().len(), 0);
     let invited: Option<String> =
         sqlx::query_scalar("SELECT email FROM app_collaborator WHERE email = 'bo@example.com'")
             .fetch_optional(&state.pool)
             .await
             .unwrap();
     assert_eq!(invited, None, "no invite row for the refused add");
-    // A swap on the full Free app succeeds: the remove lands first.
+    // Removing an address that was never added refuses as invalid.
     let (_, body) = call(
         &state,
         Some(&owner),
         "set_collaborators",
-        json!({"app": "groceries", "add": ["bo@example.com"], "remove": ["amy@example.com"]}),
+        json!({"app": "groceries", "remove": ["bo@example.com"]}),
     )
     .await;
-    assert!(result(&body).get("isError").is_none(), "{body}");
-    let structured = &result(&body)["structuredContent"];
-    assert_eq!(structured["added"], json!(["bo@example.com"]));
-    assert_eq!(structured["removed"], json!(["amy@example.com"]));
+    assert_eq!(is_error(&body)["error"], "invalid_argument");
 }
 
 /// A repeated address in one call refuses before anything applies: the
@@ -3995,6 +3992,8 @@ async fn open_app_include_refuses_owner_only_sections_for_collaborators() {
     let (state, _) = setup().await;
     let owner = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &owner, "groceries").await;
+    // Collaborators exist only on Pro: the invite needs an upgrade first.
+    set_plan(&state, "ana@example.com", "pro").await;
     let invited = invite(&state, &owner, "groceries", "bruno@example.com").await;
     assert!(invited.get("isError").is_none());
     let bob = api_key_for(&state, "bruno@example.com").await;
@@ -4103,27 +4102,20 @@ async fn collaborator_access_follows_the_owner_plan() {
     .await;
     assert!(result(&seen).get("isError").is_none());
 
-    // Downgrade: the rows stay, the oldest collaborator keeps access, the
-    // second reads the app as missing (Free allows 1 per app).
+    // Downgrade: the rows stay, but no collaborator keeps access on Free.
     set_plan(&state, "ana@example.com", "free").await;
-    let (_, seen) = call(
-        &state,
-        Some(&bruno),
-        "open_app",
-        json!({"app": "groceries"}),
-    )
-    .await;
-    assert!(result(&seen).get("isError").is_none(), "{seen}");
-    let (_, hidden) = call(&state, Some(&cara), "open_app", json!({"app": "groceries"})).await;
-    assert_eq!(is_error(&hidden)["error"], "not_found");
-    let (_, apps) = call(&state, Some(&cara), "list_apps", json!({})).await;
-    assert_eq!(
-        result(&apps)["structuredContent"]["apps"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0
-    );
+    for key in [&bruno, &cara] {
+        let (_, hidden) = call(&state, Some(key), "open_app", json!({"app": "groceries"})).await;
+        assert_eq!(is_error(&hidden)["error"], "not_found");
+        let (_, apps) = call(&state, Some(key), "list_apps", json!({})).await;
+        assert_eq!(
+            result(&apps)["structuredContent"]["apps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
     // The invite list itself stays put through the downgrade.
     let (_, listed) = call(
         &state,
@@ -4142,8 +4134,10 @@ async fn collaborator_access_follows_the_owner_plan() {
 
     // Re-upgrade: access is back with no re-invite.
     set_plan(&state, "ana@example.com", "pro").await;
-    let (_, back) = call(&state, Some(&cara), "open_app", json!({"app": "groceries"})).await;
-    assert!(result(&back).get("isError").is_none());
+    for key in [&bruno, &cara] {
+        let (_, back) = call(&state, Some(key), "open_app", json!({"app": "groceries"})).await;
+        assert!(result(&back).get("isError").is_none());
+    }
 }
 
 /// L-42: a banned owner's collaborators lose tool access — every app of
@@ -8593,6 +8587,10 @@ async fn db_query_access_follows_visibility() {
 #[tokio::test]
 async fn db_query_collaborator_may_read() {
     let q = query_setup("groceries", &[("DB", "app-db")]).await;
+    // `query_setup` flips the plan before the owner account exists, so the
+    // app is really on Free: upgrade for real before inviting (collaborators
+    // are Pro-only).
+    set_plan(&q.state, "ana@example.com", "pro").await;
     invite(&q.state, &q.token, "groceries", "bruno@example.com").await;
     let bruno = api_key_for(&q.state, "bruno@example.com").await;
     // A collaborator passes the access check: a write-shaped query is

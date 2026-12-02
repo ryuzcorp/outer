@@ -235,11 +235,7 @@ async fn api_invite(
             "quota_exceeded",
             format!("app quota: {limit} collaborator(s) allowed on {}", app.slug),
             if limit == crate::limits::FREE_COLLABORATORS {
-                format!(
-                    "{} already has its Free collaborator. Upgrade to Pro for up to {} per app.",
-                    app.slug,
-                    crate::limits::PRO_COLLABORATORS
-                )
+                "Collaborators are a Pro feature, not included on the Free plan. Upgrade to Pro to invite people to your apps — up to 10 per app.".to_string()
             } else {
                 format!(
                     "{} already has the maximum {} collaborators.",
