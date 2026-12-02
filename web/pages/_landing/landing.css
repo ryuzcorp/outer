@@ -420,6 +420,67 @@ input:focus-visible {
   border-left-color: rgb(255 255 255 / 0.3);
 }
 
+/* Starter prompt */
+.starter-card {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.starter-text {
+  margin: 0;
+  padding: 22px 24px;
+  font-size: var(--t-body);
+  line-height: 1.55;
+  white-space: pre-line;
+}
+
+.starter-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-left: 24px;
+  border-top: 1px solid var(--line);
+  font-size: var(--t-small);
+  color: var(--soft);
+}
+
+.starter-copy {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  height: 48px;
+  padding: 0 18px;
+  border-left: 1px solid var(--line);
+  font-size: var(--t-small);
+  font-weight: var(--w-strong);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color 160ms ease;
+}
+
+.starter-copy:active {
+  background: color-mix(in oklab, currentColor 8%, transparent);
+}
+
+.starter + .included {
+  border-top: 1px solid var(--line);
+}
+
+@media (width < 520px) {
+  .starter-note {
+    display: none;
+  }
+
+  .starter-foot {
+    justify-content: flex-end;
+  }
+}
+
 /* Agent panel: every region fixed, so the hero never changes height. */
 .hero-panel {
   width: 100%;
