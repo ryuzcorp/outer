@@ -176,7 +176,7 @@ export const signOutOthers: ConsoleAction<void, SignedOutOthers> = {
    name: "delete_account",
    title: "Delete account",
    description:
-    "Delete this account: pass confirm equal to the account email. Apps with no collaborator are deleted; an app with a collaborator passes to its oldest collaborator instead. Apps the account only collaborates on stay with their owners. Signs every session out. Irreversible.",
+    "Delete this account: pass confirm equal to the account email. Apps with no collaborator are deleted; an app with a collaborator passes to its oldest collaborator with an active account instead. Apps the account only collaborates on stay with their owners. Signs every session out. Irreversible.",
   inputSchema: {
     type: "object",
     properties: {

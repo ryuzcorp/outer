@@ -207,7 +207,7 @@ export function AdminUsersCard() {
            apps as stopped, canceling a live subscription without refund;
            unbans restore sign-in only (apps stay stopped until restored);
            deletes remove the account and apps without collaborators — an app
-           with a collaborator passes to its oldest collaborator instead.
+           with a collaborator passes to its oldest collaborator with an active account instead.
            Every write is audited, and acting needs a fresh sign-in
            (15&nbsp;min) — if the Console sends you through sign-in, come back
            and retry.
@@ -451,7 +451,7 @@ export function AdminUsersCard() {
                ? "Refuses sign-in and parks every owned app as stopped. Cancels a live Stripe subscription immediately (no refund). Audited with your reason."
                  : action.kind === "unban"
                    ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
-                  : "Removes the account, apps without collaborators, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). An app with a collaborator passes to its oldest collaborator instead of deleting. This cannot be undone. Audited with your reason."}
+                  : "Removes the account, apps without collaborators, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). An app with a collaborator passes to its oldest collaborator with an active account instead of deleting. This cannot be undone. Audited with your reason."}
              </p>
             <label class="form-control mt-3 min-w-0">
               <span class="label">

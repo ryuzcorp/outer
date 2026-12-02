@@ -1278,6 +1278,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_account_skips_banned_heir_but_keeps_expired_ban_heir() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let banned = account(&pool, "banned@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let cara = account(&pool, "cara@example.com").await;
+        let ana_key = api_key(&pool, &ana).await;
+        // Two ports only: one app per helper row is enough — the ban
+        // states are what this exercises.
+        create_app_via_mcp(&app, &ana_key, "app1").await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+              VALUES ('app2-id', 'app2', ?1, 299998, 0, 0)",
+        )
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app1: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'app1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let app2: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'app2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // app1: banned oldest collaborator, live Bob next — Bob inherits.
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'banned@example.com', ?2, 1)",
+         )
+         .bind(&app1)
+         .bind(&banned)
+         .execute(&pool)
+         .await
+         .unwrap();
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'bob@example.com', ?2, 2)",
+         )
+         .bind(&app1)
+         .bind(&bob)
+         .execute(&pool)
+         .await
+         .unwrap();
+        // app2: Cara's ban expired — she still inherits.
+        sqlx::query(
+             "INSERT INTO app_collaborator (app_id, email, userId, added_at) VALUES (?1, 'cara@example.com', ?2, 1)",
+         )
+         .bind(&app2)
+         .bind(&cara)
+         .execute(&pool)
+         .await
+         .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query("UPDATE user SET banned = 1, banExpires = NULL WHERE id = ?1")
+            .bind(&banned)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE user SET banned = 1, banExpires = ?1 WHERE id = ?2")
+            .bind(now - 100)
+            .bind(&cara)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cookie = session_cookie(&pool, &ana).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([
+                {"slug": "app1", "heir_email": "bob@example.com"},
+                {"slug": "app2", "heir_email": "cara@example.com"},
+            ])
+        );
+        let owner1: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = 'app1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner1, bob);
+        let owner2: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = 'app2'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner2, cara);
+    }
+
+    #[tokio::test]
     async fn delete_account_deletes_app_with_only_pending_invites() {
         let (app, pool) = setup().await;
         let ana = account(&pool, "ana@example.com").await;

@@ -1041,7 +1041,7 @@ export function AccountView({
            <p class="m-0 min-w-0 text-sm opacity-70">
             Deleting your account removes your apps and signs every session
             out. Apps shared with you stay with their owners, and an app you
-            own passes to its oldest collaborator instead of deleting. This
+            own passes to its oldest collaborator with an active account instead of deleting. This
             cannot be undone.
            </p>
           <div class="min-w-0">
@@ -1090,7 +1090,7 @@ export function AccountView({
         <ShellModal label="Delete account" onClose={() => deleteOpen.set(false)}>
            <p class="m-0 min-w-0 break-words text-sm">
             This deletes your apps with no collaborator, passes an app with a
-            collaborator to its oldest collaborator, and deletes API keys and
+            collaborator to its oldest collaborator with an active account, and deletes API keys and
             connections, signing every session out. A live Pro subscription is
             canceled at once (no automatic refund). Type your email to confirm.
            </p>
