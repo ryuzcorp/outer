@@ -280,6 +280,38 @@ struct CheckoutQuery {
     code: Option<String>,
 }
 
+/// Cap on typed-code checkout attempts per account: 10 per hour, counted on
+/// the `rate_limit_events` ledger under the `promo_code` action. Every guess
+/// costs a live Stripe lookup, so coded checkouts share one budget picked to
+/// survive honest typos (like the OTP-send budgets) while making brute force
+/// useless; uncoded checkouts never touch it.
+const PROMO_CODE_LIMIT: u32 = 10;
+const PROMO_CODE_WINDOW_MS: i64 = 3_600_000;
+
+/// Burn one code-guess attempt for `account_id`. `Ok(())` also records the
+/// attempt — only coded checkouts call this, so normal checkouts never burn
+/// the budget. `Err(Some(retry_after_s))` is over the limit;
+/// `Err(None)` is a ledger failure, failed closed like the admin limits.
+async fn check_promo_code_limit(
+    pool: &sqlx::SqlitePool,
+    account_id: &str,
+) -> Result<(), Option<u64>> {
+    match crate::auth::limits::check_and_record(
+        pool,
+        &format!("promo-code:{account_id}"),
+        "promo_code",
+        PROMO_CODE_LIMIT,
+        PROMO_CODE_WINDOW_MS,
+        crate::auth::now_ms(),
+    )
+    .await
+    {
+        Ok(None) => Ok(()),
+        Ok(Some(retry_after_s)) => Err(Some(retry_after_s)),
+        Err(_) => Err(None),
+    }
+}
+
 /// `GET /billing/checkout?t=`: the link every refusal's `upgrade_url`
 /// carries. Verifies the signed token, mints a fresh Checkout Session for
 /// that account, and redirects to Stripe. Fresh per click, so the link
@@ -337,6 +369,26 @@ async fn billing_checkout(
         };
     }
     let notice = state.legal.checkout_notice();
+    // A code guess costs a live Stripe lookup: coded attempts burn the
+    // per-account budget, uncoded checkouts skip it entirely.
+    let code = query.code.as_deref().filter(|code| !code.trim().is_empty());
+    if code.is_some() {
+        match check_promo_code_limit(&state.mcp.pool, &account_id).await {
+            Ok(()) => {}
+            Err(Some(retry_after_s)) => {
+                return text(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &format!("Too many code attempts. Try again in {retry_after_s}s."),
+                );
+            }
+            Err(None) => {
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Checkout is unavailable right now; try again in a minute.",
+                );
+            }
+        }
+    }
     match state
         .mcp
         .billing
@@ -345,7 +397,7 @@ async fn billing_checkout(
             &account.email,
             account.customer.as_deref(),
             notice.as_deref(),
-            query.code.as_deref(),
+            code,
         )
         .await
     {
@@ -508,6 +560,53 @@ async fn api_console_checkout(
     let customer = stored.and_then(|row| row.customer);
     let notice = state.legal.checkout_notice();
     let promo_code = body.and_then(|body| body.code.clone());
+    // A code guess costs a live Stripe lookup: coded attempts burn the
+    // per-account budget (10/hour) before Stripe is involved, uncoded
+    // checkouts skip it entirely.
+    if promo_code
+        .as_deref()
+        .is_some_and(|code| !code.trim().is_empty())
+    {
+        match check_promo_code_limit(&mcp.pool, &account.id).await {
+            Ok(()) => {}
+            Err(Some(retry_after_s)) => {
+                record_account_action(
+                    &mcp.pool,
+                    &account.id,
+                    "upgrade",
+                    "upgrade",
+                    "error",
+                    Some("rate_limited"),
+                    started,
+                )
+                .await;
+                return tool_response(
+                    &ToolError::rate_limited(
+                        format!("too many code attempts; try again in {retry_after_s}s"),
+                        retry_after_s,
+                    )
+                    .with_user(format!(
+                        "Too many code attempts. Try again in {retry_after_s}s."
+                    )),
+                );
+            }
+            Err(None) => {
+                record_account_action(
+                    &mcp.pool,
+                    &account.id,
+                    "upgrade",
+                    "upgrade",
+                    "error",
+                    Some("unavailable"),
+                    started,
+                )
+                .await;
+                return tool_response(&ToolError::internal(
+                    "checkout is unavailable right now; try again in a minute",
+                ));
+            }
+        }
+    }
     match mcp
         .billing
         .checkout_url(
@@ -796,6 +895,7 @@ mod tests {
         invoices: Arc<Mutex<HashMap<String, serde_json::Value>>>,
         refunds: Arc<Mutex<Vec<RecordedRefund>>>,
         fail_refund: Arc<Mutex<bool>>,
+        promo_lookups: Arc<Mutex<u64>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -849,6 +949,8 @@ mod tests {
             let refunded = refunds.clone();
             let fail_refund = Arc::new(Mutex::new(false));
             let failing_refund = fail_refund.clone();
+            let promo_lookups = Arc::new(Mutex::new(0u64));
+            let counted_promos = promo_lookups.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((conn, _)) = listener.accept().await else {
@@ -868,6 +970,7 @@ mod tests {
                     let pages_by_sub = pages_by_sub.clone();
                     let refunded = refunded.clone();
                     let failing_refund = failing_refund.clone();
+                    let counted_promos = counted_promos.clone();
                     tokio::spawn(async move {
                         let mut lines = tokio::io::BufReader::new(conn);
                         let mut request_line = String::new();
@@ -903,7 +1006,14 @@ mod tests {
                         // only the checkout/portal POSTs are recorded. The
                         // promo switch reads the coupon here: live, so the
                         // starter test pins the couponed checkout end to end.
-                        let reply = if path.starts_with("/v1/coupons/") {
+                        let reply = if method == "GET" && path.starts_with("/v1/promotion_codes") {
+                            // Coded checkouts look the code up here: no test
+                            // code is ever usable, so the reply is an empty
+                            // list and every coded attempt refuses as invalid.
+                            *counted_promos.lock().unwrap() += 1;
+                            let promos = "{\"object\":\"list\",\"data\":[],\"has_more\":false}";
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{promos}", promos.len())
+                        } else if path.starts_with("/v1/coupons/") {
                             let coupon = "{\"id\":\"launch50\",\"object\":\"coupon\",\"valid\":true,\"percent_off\":50,\"duration\":\"forever\"}";
                             format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{coupon}", coupon.len())
                         } else if method == "DELETE" && path.starts_with("/v1/subscriptions/") {
@@ -1026,6 +1136,7 @@ mod tests {
                 invoices,
                 refunds,
                 fail_refund,
+                promo_lookups,
                 task,
             }
         }
@@ -1040,6 +1151,10 @@ mod tests {
 
         fn deletes(&self) -> Vec<RecordedDelete> {
             self.deletes.lock().unwrap().clone()
+        }
+
+        fn promo_lookups(&self) -> u64 {
+            *self.promo_lookups.lock().unwrap()
         }
 
         fn set_fail_delete(&self, fail: bool) {
@@ -1907,6 +2022,99 @@ mod tests {
             "{posts:?}"
         );
     }
+
+    /// Typed-code checkouts burn a per-account guess budget (10/hour): the
+    /// 11th coded attempt refuses with `rate_limited` before any Stripe
+    /// lookup, while an uncoded checkout right after still mints a session.
+    #[tokio::test]
+    async fn coded_checkouts_are_rate_limited_per_account() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        let session = crate::auth::create_session(&pool, "a1").await.unwrap();
+        let cookie = format!("__Host-outer_sid={session}");
+        let post_checkout = |body: &str| {
+            Request::post("/api/console/billing/checkout")
+                .header("cookie", &cookie)
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        for _ in 0..10 {
+            let res = super::super::router(state.clone())
+                .oneshot(post_checkout(r#"{"code":"EXAMPLE-CODE"}"#))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(fake.promo_lookups(), 10);
+        let res = super::super::router(state.clone())
+            .oneshot(post_checkout(r#"{"code":"EXAMPLE-CODE"}"#))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "rate_limited");
+        // The 11th attempt never reached Stripe: still 10 lookups, and no
+        // Checkout Session was ever minted for a coded attempt.
+        assert_eq!(fake.promo_lookups(), 10);
+        assert!(!fake
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/v1/checkout/sessions"),);
+        // An uncoded checkout skips the budget and still mints a session.
+        let res = super::super::router(state.clone())
+            .oneshot(post_checkout(r#"{}"#))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            json["checkout_url"]
+                .as_str()
+                .is_some_and(|url| url.contains("checkout.stripe.com")),
+            "{json}"
+        );
+    }
+
+    /// The checkout starter burns the same guess budget: 10 coded clicks
+    /// refuse as invalid, the 11th answers 429 without a Stripe lookup.
+    #[tokio::test]
+    async fn starter_coded_checkouts_are_rate_limited() {
+        let fake = FakeStripe::start().await;
+        let (state, pool, _) = app_state(enabled_billing(fake.base.clone())).await;
+        seed_user(&pool).await;
+        let token = crate::billing::sign_checkout_token(
+            b"test-sign-key",
+            "a1",
+            chrono::Utc::now().timestamp() + 3600,
+        );
+        let uri = format!("/billing/checkout?t={token}&code=EXAMPLE-CODE");
+        for _ in 0..10 {
+            let res = super::super::router(state.clone())
+                .oneshot(Request::get(uri.clone()).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(fake.promo_lookups(), 10);
+        let res = super::super::router(state.clone())
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(fake.promo_lookups(), 10);
+    }
+
     /// The portal starter mints a fresh portal session for the stored
     /// customer and redirects to it.
     #[tokio::test]

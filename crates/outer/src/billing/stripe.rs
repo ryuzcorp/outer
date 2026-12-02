@@ -229,6 +229,22 @@ impl StripeClient {
     }
 
     async fn post(&self, path: &str, form: &str) -> anyhow::Result<String> {
+        let (status, body) = self.post_raw(path, form).await?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("stripe {path} answered {status}: {body}"));
+        }
+        Ok(body)
+    }
+
+    /// The same POST with the status kept: the promotion path maps a client
+    /// error to [`CheckoutError::InvalidCode`] (the code's own restrictions —
+    /// product, currency, minimum amount, a redemption race — rejected it),
+    /// so a dead code reads as invalid, not as a Stripe outage.
+    async fn post_raw(
+        &self,
+        path: &str,
+        form: &str,
+    ) -> anyhow::Result<(reqwest::StatusCode, String)> {
         let res = self
             .http
             .post(format!("{}{path}", self.api_base))
@@ -240,10 +256,7 @@ impl StripeClient {
             .await?;
         let status = res.status();
         let body = res.text().await?;
-        if !status.is_success() {
-            return Err(anyhow::anyhow!("stripe {path} answered {status}: {body}"));
-        }
-        Ok(body)
+        Ok((status, body))
     }
 
     /// The current subscription object, `GET /v1/subscriptions/{id}` (docs:
@@ -635,6 +648,7 @@ impl StripeClient {
                 coupon.map(CheckoutDiscount::Coupon)
             }
         };
+        let promotion_requested = matches!(discount, Some(CheckoutDiscount::Promotion(_)));
         let (coupon, promotion) = match &discount {
             Some(CheckoutDiscount::Coupon(coupon)) => (Some(*coupon), None),
             Some(CheckoutDiscount::Promotion(id)) => (None, Some(id.as_str())),
@@ -650,9 +664,29 @@ impl StripeClient {
             promotion,
             notice,
         );
+        if promotion_requested {
+            let (status, body) = self
+                .post_raw("/v1/checkout/sessions", &form)
+                .await
+                .map_err(CheckoutError::Stripe)?;
+            if status.is_client_error() {
+                tracing::warn!(
+                    "stripe refused a promotion checkout with {status}: {body}; reading the code as invalid"
+                );
+                return Err(CheckoutError::InvalidCode);
+            }
+            if !status.is_success() {
+                return Err(anyhow::anyhow!(
+                    "stripe /v1/checkout/sessions answered {status}: {body}"
+                )
+                .into());
+            }
+            return session_url(&body).map_err(CheckoutError::Stripe);
+        }
         session_url(&self.post("/v1/checkout/sessions", &form).await?)
             .map_err(CheckoutError::Stripe)
     }
+
     /// Resolve a normalized promotion code to its Stripe id (`GET
     /// `/v1/promotion_codes?code=<code>&active=true&limit=1`, same auth and
     /// pinned `Stripe-Version` as every other call). `Ok(None)` means the
@@ -1127,6 +1161,7 @@ mod tests {
         coupon_calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
         coupon_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         promo_calls: std::sync::Arc<std::sync::Mutex<Vec<RecordedCall>>>,
+        fail_checkout: std::sync::Arc<std::sync::Mutex<bool>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -1153,9 +1188,11 @@ mod tests {
             let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let coupon_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let promo_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fail_checkout = std::sync::Arc::new(std::sync::Mutex::new(false));
             let seen = calls.clone();
             let seen_coupons = coupon_calls.clone();
             let seen_promos = promo_calls.clone();
+            let failing_checkout = fail_checkout.clone();
             let seen_hits = hits.clone();
             let sub_body = std::sync::Arc::new(std::sync::Mutex::<Option<String>>::new(None));
             let served_sub = sub_body.clone();
@@ -1173,6 +1210,7 @@ mod tests {
                     let seen = seen.clone();
                     let seen_coupons = seen_coupons.clone();
                     let seen_promos = seen_promos.clone();
+                    let failing_checkout = failing_checkout.clone();
                     let seen_hits = seen_hits.clone();
                     let served_sub = served_sub.clone();
                     let served_invoices = served_invoices.clone();
@@ -1303,6 +1341,26 @@ mod tests {
                             let _ = stream.write_all(response.as_bytes()).await;
                             return;
                         }
+                        // A staged checkout refusal: Stripe answering 4xx on
+                        // the session (the code's own restrictions, a
+                        // redemption race) reads as an invalid code on the
+                        // promotion path, an outage anywhere else.
+                        if method == "POST"
+                            && path == "/v1/checkout/sessions"
+                            && *failing_checkout.lock().unwrap()
+                        {
+                            seen.lock().unwrap().push(RecordedCall {
+                                path,
+                                auth,
+                                version,
+                                body: String::from_utf8_lossy(&body).into_owned(),
+                            });
+                            let err = "{\"error\":{\"message\":\"That promotion code cannot be redeemed.\",\"type\":\"card_error\"}}";
+                            let response = format!("HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{err}", err.len());
+                            let mut stream = lines.into_inner();
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            return;
+                        }
                         seen.lock().unwrap().push(RecordedCall {
                             path,
                             auth,
@@ -1325,6 +1383,7 @@ mod tests {
                 coupon_calls,
                 coupon_hits: hits,
                 promo_calls,
+                fail_checkout,
                 task,
             }
         }
@@ -1363,6 +1422,9 @@ mod tests {
                 calls.len()
             );
             calls.pop().unwrap()
+        }
+        fn set_fail_checkout(&self, fail: bool) {
+            *self.fail_checkout.lock().unwrap() = fail;
         }
         fn session_posts(&self) -> usize {
             self.calls.lock().unwrap().len()
@@ -1726,6 +1788,50 @@ mod tests {
             "{malformed:?}"
         );
         assert_eq!(fake.session_posts(), 0);
+    }
+
+    /// Stripe refusing the session with 4xx after a usable lookup (the
+    /// code's own restrictions, a max_redemptions race) reads as an invalid
+    /// code, not as an outage: the human sees "That code isn't valid".
+    #[tokio::test]
+    async fn checkout_with_a_code_maps_a_session_4xx_to_invalid_code() {
+        let fake = FakeStripe::start_with_promo(CouponReply::Valid, PromoReply::Usable).await;
+        fake.set_fail_checkout(true);
+        let client = test_client(fake.base.clone(), Some("launch50"));
+        let err = client
+            .create_checkout_session(
+                "acct-1",
+                "me@example.com",
+                None,
+                "https://outer.now/billing/done",
+                None,
+                Some("EXAMPLE-CODE"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CheckoutError::InvalidCode), "{err:?}");
+        assert_eq!(err.to_string(), "That code isn't valid");
+    }
+
+    /// The same 4xx with no code in play stays an outage: a launch-coupon
+    /// checkout answers 503, never "invalid".
+    #[tokio::test]
+    async fn checkout_without_a_code_maps_a_session_4xx_to_an_outage() {
+        let fake = FakeStripe::start_with(CouponReply::Valid).await;
+        fake.set_fail_checkout(true);
+        let client = test_client(fake.base.clone(), Some("launch50"));
+        let err = client
+            .create_checkout_session(
+                "acct-1",
+                "me@example.com",
+                None,
+                "https://outer.now/billing/done",
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CheckoutError::Stripe(_)), "{err:?}");
     }
 
     /// The redeemability gate behind the lookup: active with a valid coupon
