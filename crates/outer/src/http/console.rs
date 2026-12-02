@@ -3727,6 +3727,12 @@ mod tests {
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "bob@example.com", "bobshop", now).await;
+        // Collaborators count only while the owner is Pro (spec §7.4); the
+        // telemetry flag itself stays ungated on every plan.
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
         seed_account(&pool, "bruno@example.com").await;
         sqlx::query(
             "INSERT INTO app_collaborator (app_id, email, userId, added_at) \
@@ -4302,6 +4308,11 @@ mod tests {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // Collaborators count only while the owner is Pro (spec §7.4).
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
+            .execute(&pool)
+            .await
+            .unwrap();
         seed_account(&pool, "bob@example.com").await;
         seed_account(&pool, "cara@example.com").await;
         sqlx::query(

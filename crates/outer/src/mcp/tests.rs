@@ -3992,6 +3992,8 @@ async fn open_app_include_refuses_owner_only_sections_for_collaborators() {
     let (state, _) = setup().await;
     let owner = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &owner, "groceries").await;
+    // Collaborators exist only on Pro: the invite needs an upgrade first.
+    set_plan(&state, "ana@example.com", "pro").await;
     let invited = invite(&state, &owner, "groceries", "bruno@example.com").await;
     assert!(invited.get("isError").is_none());
     let bob = api_key_for(&state, "bruno@example.com").await;
@@ -8585,6 +8587,10 @@ async fn db_query_access_follows_visibility() {
 #[tokio::test]
 async fn db_query_collaborator_may_read() {
     let q = query_setup("groceries", &[("DB", "app-db")]).await;
+    // `query_setup` flips the plan before the owner account exists, so the
+    // app is really on Free: upgrade for real before inviting (collaborators
+    // are Pro-only).
+    set_plan(&q.state, "ana@example.com", "pro").await;
     invite(&q.state, &q.token, "groceries", "bruno@example.com").await;
     let bruno = api_key_for(&q.state, "bruno@example.com").await;
     // A collaborator passes the access check: a write-shaped query is
