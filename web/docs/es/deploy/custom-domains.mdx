@@ -1,0 +1,25 @@
+---
+title: Usa un dominio personalizado
+description: Sirve tu aplicación Pro desde tu propio nombre de host con Cloudflare for SaaS.
+sidebar:
+  label: Dominio personalizado
+---
+
+Los dominios personalizados son una función de Pro, con un nombre de host por aplicación. Solo el propietario de la aplicación puede gestionarlos, en Console → Settings → «Custom domain».
+
+1. Añade el dominio en la tarjeta de Console.
+2. En tu proveedor de DNS, apunta un CNAME de tu nombre de host a `domains.outer.now`.
+3. Añade los registros TXT de propiedad y de certificado exactamente como se muestran.
+4. Pulsa «Refresh» hasta que el estado pase a activo.
+
+| Estado | Qué significa |
+| --- | --- |
+| pending | El nombre de host o el certificado aún no están validados. Revisa los registros DNS y actualiza. |
+| active | El dominio sirve tu aplicación. |
+| failed | La validación se detuvo. El motivo indica la solución: corrige el DNS y actualiza, o elimínalo y vuelve a añadirlo. |
+
+Los distintivos de estado se leen en tiempo real desde Cloudflare. Los subdominios funcionan en todas partes; un dominio apex necesita un proveedor con aplanamiento de CNAME.
+
+Cambiar el nombre de tu aplicación conserva su dominio, porque la asociación sigue a la aplicación. Bajar a Free o eliminar la aplicación lo elimina.
+
+Referencia para agentes: [Serve from a custom domain](/agents/deploy/custom-domains).

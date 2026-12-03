@@ -1,0 +1,17 @@
+---
+title: Ustawienia konta
+description: E-mail, połączenia, klucze, zużycie limitów i usuwanie konta.
+---
+
+Na stronie konta znajdziesz swój adres e-mail i zaakceptowane warunki, swoje połączenia i klucze API oraz zużycie limitów z datami odnowienia. `whoami` pokazuje to samo zużycie przez MCP. Gdy twoje konto powstaje, Outer zapisuje też, jak do niego trafiłeś: tagi kampanii i stronę odsyłającą z linku, przez który przyszedłeś, język strony, a przy rejestracji przez aplikację AI — która aplikacja cię przyprowadziła. Outer nigdy nie używa do tego plików cookie.
+
+Klienta lub klucz cofniesz w każdej chwili w Console w sekcji Połączenia i klucze. Klucz do skryptów utworzysz na stronie [Klucze](https://outer.now/keys). Sekretów po utworzeniu już nie zobaczysz.
+
+Jak usunąć konto:
+
+1. Otwórz Console → Account → delete-account.
+2. Wpisz adres e-mail konta, aby potwierdzić.
+
+Usunięcie usuwa należące do ciebie aplikacje, które nie mają współpracownika. Aplikacja ze współpracownikiem przechodzi zamiast tego na najstarszego współpracownika z aktywnym kontem: własność przechodzi na niego, jego wiersz współpracownika znika i dostaje e-mail. Swój kod i dane możesz wcześniej wyeksportować: [Własność kodu i danych](/security/data-ownership). Agent korzysta z instrukcji w sekcji Agenci → [Limity](/deploy/limits).
+
+Usunięcie anuluje też natychmiast, przed usunięciem czegokolwiek innego, każdą aktywną subskrypcję Pro na kliencie Stripe tego konta: bez dalszych opłat i bez automatycznego zwrotu za bieżący okres. Jeśli pobranie listy lub anulowanie się nie powiedzie (Stripe jest nieosiągalny), usunięcie zostanie odrzucone i nic nie zostanie usunięte — spróbuj ponownie lub skontaktuj się z pomocą.

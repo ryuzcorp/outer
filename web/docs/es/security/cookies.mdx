@@ -1,0 +1,23 @@
+---
+title: Aislamiento de cookies
+description: Cómo evita Outer que las cookies de una aplicación lleguen a otra en outer.now.
+---
+
+Cada aplicación se sirve en `<your-app>.outer.now`: un dominio registrable para todas las aplicaciones. Por eso los navegadores tratan a todas las aplicaciones como del mismo sitio: sin ayuda de la plataforma, una aplicación podría establecer una cookie `Domain=outer.now` que recibiría cada otra aplicación. El proxy de Outer lo impide en los hosts de dominio compartido (el host de tu aplicación y sus hosts de vista previa), en ambas direcciones.
+
+## Qué garantiza Outer [#what-outer-guarantees]
+
+- **Las respuestas quedan vinculadas al host.** El proxy reescribe cada `Set-Cookie` que envía tu aplicación: `sid` se convierte en `__Host-o.sid`, se elimina cualquier atributo `Domain` y se fuerzan `Path=/` y `Secure`. `Max-Age`, `Expires`, `HttpOnly`, `SameSite` y `Partitioned` se conservan; todo lo demás se elimina. Las cookies que tu aplicación ya marca como `__Host-` pasan sin cambios: los navegadores ya las limitan al host que las estableció.
+- **Las solicitudes solo llevan cookies del host.** El proxy solo reenvía cookies `__Host-` a tu aplicación: `__Host-o.sid` se convierte de nuevo en `sid`, tus propios nombres `__Host-` pasan tal cual, las cookies de la plataforma (`__Host-outer_sid`, las cookies de visitantes y de verificación de edad) quedan excluidas, y todo lo demás — incluida cualquier cookie `Domain` que otra aplicación haya creado, que nunca puede llevar un nombre `__Host-` — se elimina antes de que tu aplicación lo vea.
+- **Tu JavaScript ve lo mismo.** El proxy inyecta un pequeño shim en cada página HTML que envuelve `document.cookie` y `window.cookieStore` con la misma correspondencia: las lecturas omiten cookies ajenas y las escrituras quedan vinculadas al host. Si tu respuesta lleva una `Content-Security-Policy` con `script-src` o `default-src`, el proxy añade a la lista de permitidos exactamente el hash del shim y no debilita nada más.
+
+Los nombres que empiezan por `__Host-` (incluidas las tres cookies de la plataforma en cualquier mayúscula) están reservados: tu aplicación no puede establecerlos y nunca llegan a tu aplicación.
+
+## Límites restantes [#residual-limits]
+
+- **La inundación de cookies sigue siendo posible.** El aislamiento trata sobre *qué* cookies llegan, no *cuántas*: una aplicación hostil aún puede crear grandes volúmenes de cookies vinculadas al host en el navegador de una víctima (los límites del almacén del navegador se aplican por host, y la expulsión puede eliminar las propias cookies de la víctima). Limita la frecuencia de lo que guardas en el cliente para todo lo valioso.
+- **Una CSP estricta en la página solo pierde el shim de JS.** Si tu página lleva un `<meta http-equiv="Content-Security-Policy">` que bloquea los scripts en línea, o una CSP de respuesta en la que el proxy no puede insertar el hash, el shim de cliente no puede ejecutarse ahí. El aislamiento del servidor sigue vigente — el servidor de la aplicación nunca ve cookies ajenas —, pero el propio JavaScript de la página lee `document.cookie` sin filtrar. Prefiere la cabecera de respuesta a la metaetiqueta: el proxy añade el shim a la lista de permitidos en las cabeceras de respuesta de forma automática.
+- **El ámbito de `Path` pasa a ser `/`.** Cualquier `Path` que establezca tu aplicación se fuerza a `/`: las cookies son por aplicación (por host), no por ruta, en dominios compartidos.
+- **Los dominios personalizados no se ven afectados.** El aislamiento solo se aplica bajo `outer.now`. Tu [dominio personalizado](/deploy/custom-domains) es su propio sitio: las cookies pasan exactamente como las establece tu aplicación y no se inyecta ningún shim.
+
+Lectura relacionada: [Quién puede ver tu aplicación](/security/who-can-see).

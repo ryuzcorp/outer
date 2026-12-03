@@ -1,0 +1,56 @@
+---
+title: Añade una base de datos e inicio de sesión a la aplicación que creó tu IA
+description: Pide a tu agente datos guardados e inicio de sesión con correo, Google o GitHub en cualquier plan.
+sidebar:
+  label: Datos e inicio de sesión
+---
+
+Outer aloja las aplicaciones que crea tu agente de IA, con base de datos, inicio de sesión y correo electrónico, en un enlace que puedes compartir. Si tu aplicación ya existe, pídele a tu agente que le añada datos guardados e inicio de sesión. Las aplicaciones nuevas pueden empezar con ambas cosas desde la primera instrucción.
+
+## Dile a tu agente qué guardar y quién inicia sesión [#tell-your-agent-what-to-store-and-who-signs-in]
+
+Pega este texto y cambia el ejemplo por tus propios datos:
+
+```text
+En mi aplicación de Outer, guarda cada confirmación en la base de datos: nombre,
+correo electrónico, si asiste o no, elección de menú y una nota opcional. Deja que
+los visitantes inicien sesión con su correo electrónico y Google antes de confirmar,
+y muestra una página de miembros con quién viene. Lee primero las guías de D1 y de
+autenticación de Outer, luego cambia la aplicación y muéstrame el enlace a la aplicación publicada.
+```
+
+Sé específico con los campos y los proveedores: «correo electrónico y Google», «solo correo electrónico» o «correo electrónico, Google y GitHub». Las peticiones pequeñas como esta se despliegan en una ronda.
+
+## Qué hace tu agente [#what-your-agent-does]
+
+1. Crea tablas en la base de datos de tu aplicación para los datos nuevos, con filas iniciales si las necesitas.
+2. Añade páginas de inicio de sesión y protege las páginas que indicaste. Los proveedores OAuth necesitan credenciales de la consola de desarrollo de cada proveedor, con la URL de retorno apuntando a tu host `<slug>.outer.now`.
+3. Guarda el secreto de firma y las claves de los proveedores fuera del código, antes del primer despliegue con inicio de sesión.
+
+El inicio de sesión con correo no necesita nada de ti. Google y GitHub necesitan un registro de aplicación cada uno; tu agente te dice exactamente dónde hacer clic.
+
+## Pruébalo en el enlace publicado [#try-it-on-the-live-link]
+
+Abre el enlace, inicia sesión como lo haría un visitante y comprueba que los datos aparecen. Pide correcciones con palabras sencillas. Cada cambio despliega una nueva versión en segundos y se revierte en un solo paso.
+
+## Preguntas [#questions]
+
+**¿Cuánto cuesta?**
+
+El plan gratuito incluye dos aplicaciones con base de datos, almacenamiento de archivos, inicio de sesión, correo electrónico y copias de seguridad cada noche. Pro cuesta $8 al mes e incluye hasta 20 aplicaciones y un dominio personalizado. Los primeros usuarios pagan $4 al mes mientras dure el descuento de lanzamiento. Consulta los detalles en [Elige un plan](/account/plans).
+
+**¿Necesito Pro para esto?**
+
+No. La base de datos y el inicio de sesión propios de tu aplicación funcionan en el plan gratuito: 100 MB de base de datos y 250 MB de archivos, con copia de seguridad cada noche. Pro lo amplía a 5 GB y 25 GB con restauraciones de 30 días.
+
+**¿Dónde se guardan los datos de inicio de sesión?**
+
+En la base de datos de tu propia aplicación, junto al resto de sus datos. Las claves de inicio de sesión se guardan fuera del código como secretos. Consulta [Deja que las personas inicien sesión](/backend/user-sign-in).
+
+**¿Puede la aplicación enviar correos?**
+
+Sí. Tu aplicación puede escribir a su propio círculo sin configurar nada, y a cualquier otra persona a través de un servicio de correo HTTP con tu propia clave. Consulta [Envía correos](/backend/sending-email).
+
+**¿Puedo usar mi propio dominio?**
+
+Sí, con Pro: un nombre de host por aplicación. Las direcciones de retorno de OAuth deben coincidir con el host público de la aplicación, así que añade el inicio de sesión cuando el dominio ya esté activo. Consulta [Usa un dominio personalizado](/deploy/custom-domains).

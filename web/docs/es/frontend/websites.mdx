@@ -1,0 +1,17 @@
+---
+title: Lanza un sitio de contenido
+description: Los sitios de contenido se generan como HTML estático, así las páginas de presentación, portafolios y blogs cargan rápido.
+---
+
+Si tu proyecto es sobre todo contenido, como una página de presentación, un portafolio, un blog o una página de evento, parte de la plantilla para sitios web ([Template](/get-started/templates)). Las páginas se generan como HTML estático, que carga rápido y no necesita servidor.
+
+## Cómo encaja todo [#how-it-fits-together]
+
+- Cada página es su propio archivo. Una página nueva significa un archivo nuevo en el sitio.
+- Las entradas del blog son archivos Markdown con título, descripción y fecha. Los borradores quedan fuera de la compilación.
+- Las partes interactivas (formularios, widgets) se activan donde la página las necesita. Hasta que se activan, los controles deben verse utilizables o desactivados, nunca inactivos sin indicarlo.
+- Una página que necesita la [base de datos](/backend/database) no se genera como estática. Mantén esas páginas pocas y pequeñas.
+
+Los sitios que crecen hacia cuentas o colaboración en tiempo real superan esta forma. Dilo pronto: pide una aplicación en lugar de estirar el sitio.
+
+Para el detalle técnico, tu agente consulta [Build content sites](/agents/frontend/website).

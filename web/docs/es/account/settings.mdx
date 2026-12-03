@@ -1,0 +1,17 @@
+---
+title: Configuración de la cuenta
+description: Correo, conexiones, claves, uso y eliminación de tu cuenta.
+---
+
+Tu página de cuenta guarda tu correo y tus condiciones, tus conexiones y claves de API, y tu uso frente a la cuota con las fechas de renovación. `whoami` muestra el mismo uso por MCP. Cuando se crea tu cuenta, Outer también registra cómo la encontraste: las etiquetas de campaña y el sitio de origen del enlace por el que llegaste, el idioma de la página y, si te registraste desde una aplicación de IA, qué aplicación te trajo. Outer nunca usa cookies para esto.
+
+Revoca un cliente o una clave en cualquier momento en Console → Conexiones y claves. Crea una clave para tus scripts en [Claves](https://outer.now/keys). Los secretos no vuelven a mostrarse después de su creación.
+
+Para eliminar tu cuenta:
+
+1. Abre Console → Cuenta → eliminar cuenta.
+2. Escribe el correo de tu cuenta para confirmar.
+
+Al eliminar se borran las aplicaciones propias que no tengan ningún colaborador. Una aplicación con un colaborador pasa a su colaborador más antiguo con una cuenta activa en lugar de eliminarse: la propiedad pasa a esa persona, su fila de colaborador se elimina y recibe un correo. Antes puedes exportar tu código y tus datos: [Tus datos y tu código te pertenecen](/security/data-ownership). Referencia para el agente: [Límites y cuotas](/deploy/limits).
+
+Al eliminar también se cancela de inmediato cada suscripción Pro activa de la cuenta en su cliente de Stripe, antes de borrar nada más: sin más cargos y sin reembolso automático del periodo en curso. Si el listado o la cancelación fallan (Stripe no responde), la eliminación se rechaza y no se borra nada; inténtalo de nuevo o contacta con soporte.

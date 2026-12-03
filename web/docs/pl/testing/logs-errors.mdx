@@ -1,0 +1,26 @@
+---
+title: Czytaj logi i błędy
+description: Czytaj to, co wypisuje działająca aplikacja, i gdzie się psuje.
+---
+
+Gdy aplikacja zachowuje się źle, logi i grupowane awarie mówią dlaczego. Otwórz je w Console albo zapytaj agenta.
+
+1. Otwórz swoją aplikację w [Console](/get-started/console-tour).
+2. Czytaj Logs — najpierw najnowsze wyjście floty.
+3. Czytaj Errors — awarie pogrupowane według przyczyny.
+
+## Gdzie znaleźć każde wyjście [#where-each-output-lives]
+
+| Wyjście | Gdzie je znaleźć |
+| --- | --- |
+| Wyjście działającej aplikacji | Console → Logs, od najnowszych (stdout i stderr). |
+| Wynik budowania | Na wdrożeniu: rozwiń je w widoku Deploys. |
+| Awarie | Console → Errors, grupowane po odcisku z liczbami i czasami ostatniego wystąpienia. |
+
+Awarie mają źródło: problemy `server` pochodzą ze strumienia logów floty, problemy `browser` z sygnalizatora strony, który zgłasza awarie strony i nieudane wczytania z komunikatem, uciętym stosem i ścieżką strony (adresy URL są oczyszczane, IP nie jest zapisywane). Sygnalizator to skrypt z tego samego pochodzenia; proxy dopisuje `'self'` do dyrektywy skryptów strony (albo dodaje `script-src 'self'`, gdy strona nie nazywa żadnej), żeby działał w ramach własnego CSP aplikacji. Filtruj po źródle (All/Server/Browser) w widoku Errors. Zakładka Browser errors w Settings wyłącza zbieranie przez sygnalizator (każdy plan); Traffic analytics nie używa skryptów, jest osobna i nie da się jej wyłączyć.
+
+Poproś agenta o `app_logs`, `deploy_status` (`log: true`) albo `app_errors`, jeśli wolisz czat. Klasyfikacja (open, resolved, ignored) idzie przez `triage_error` twojego agenta. Outer pisze ci też o nieudanych wdrożeniach i skokach błędów: [Powiadomienia e-mail](/account/email-alerts). Jak agenci je czytają: [Read logs and errors after deploys](/agents/testing/logs).
+
+:::note
+Nieudane wdrożenie podaje plik i linię w końcówce swojego logu. Wklej ją agentowi i poproś o poprawkę.
+:::

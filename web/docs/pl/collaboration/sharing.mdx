@@ -1,0 +1,26 @@
+---
+title: Udostępnij swoją aplikację
+description: Udostępnij link, tekst i kod QR — domyślnie niepublicznie, publicznie w Pro.
+---
+
+Poproś swojego agenta o udostępnienie aplikacji, a zwróci adres URL, jednowierszowy tekst do udostępnienia i kod QR.
+
+Nowe aplikacje są niepubliczne: każdy z linkiem może je otworzyć, ale wyszukiwarki jej nie indeksują. Aplikacje publiczne są listowane i indeksowane, a publiczna widoczność to funkcja Pro. Tylko właściciel może zmienić widoczność w Console → Settings.
+
+Jeśli przejdziesz na niższy plan, aplikacje publiczne wracają do niepublicznych. Bramka dostępu do aplikacji zostaje włączona, dopóki jej nie wyłączysz.
+
+## Zablokuj aplikację PIN-em lub hasłem [#lock-your-app-with-a-pin-or-password]
+
+W Pro właściciel może założyć bramkę dla odwiedzających w Console → Settings → Visitor access (albo poprosić agenta o wywołanie `configure_app` z polem `access`): PIN 4–8 cyfr lub hasło (8–128 znaków). Bramka blokuje każdy adres, który udostępnia aplikację — jej stronę, linki podglądu i każdą własną domenę — oraz każdą stronę, w tym zasoby. Odwiedzający widzą formularz odblokowania; po jednym poprawnym wpisaniu zostają odblokowani pod tym adresem przez 30 dni. Zmiana sekretu wylogowuje wszystkich. Automatyczne powiadomienia o płatnościach przechodzą: żądania maszynowe (nigdy przeglądarki) pod ścieżki `/webhooks/` omijają bramkę, żeby Stripe mógł potwierdzać płatności, a aplikacja sprawdza, czy każde naprawdę pochodzi ze Stripe.
+
+Ponowne otwieranie aplikacji jest zawsze darmowe. Jeśli przejdziesz na niższy plan, ustawiona bramka zostaje egzekwowana — wyłącz ją w Settings, ale nowej nie ustawisz, dopóki nie wrócisz na subskrypcję.
+
+## Oznacz aplikację jako tylko dla dorosłych (18+) [#mark-your-app-adults-only-18]
+
+Właściciel może oznaczyć aplikację jako 18+ w Console → Settings → Adults only (albo poprosić agenta o wywołanie `configure_app` z `adults_only: true`). Odwiedzający zobaczą wtedy krótki ekran pośredni — „Ta aplikacja jest dla dorosłych (18+)” — i potwierdzą pełnoletność, zanim aplikacja im się wyświetli. Potwierdzenie to jedno kliknięcie, trwa 30 dni na adres (strona, link podglądu, własna domena) i działa w każdym planie.
+
+Gdy aplikacja ma też bramkę z PIN-em lub hasłem, odwiedzający najpierw odblokowują, a potem potwierdzają wiek. Linki podglądu i widoki samego właściciela podlegają tej samej zasadzie, więc sprawdź, jak wygląda ekran pośredni, zanim udostępnisz link.
+
+Aplikacje Free pokazują małe oznaczenie outer.now w prawym dolnym rogu swoich stron. Pro je usuwa.
+
+Więcej o podglądach znajdziesz na stronie [Wdrożenia podglądowe](/testing/preview-deploys).

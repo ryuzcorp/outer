@@ -1,0 +1,34 @@
+---
+title: Zapisuj dane aplikacji w bazie danych
+description: Twoja aplikacja ma od razu włączoną bazę danych; zmiany schematu wdrażają się razem z nią, a nieudana zmiana zostawia starą wersję na żywo.
+sidebar:
+  label: Baza danych
+---
+
+Twoja aplikacja ma od razu włączoną bazę danych. Prosisz o funkcje, które wymagają zapisywania, a dane zostają między odwiedzinami. Kolejne strony opisują pliki, logowanie, harmonogramy, prace w tle, aktualizacje na żywo, e-maile i kopie zapasowe.
+
+## Jak przechowywane są twoje dane [#how-your-data-is-stored]
+
+Twoja aplikacja dostaje jedną bazę danych (D1) i jeden kubełek na pliki. Prośba o drugą bazę danych sprawi, że wdrożenie się nie powiedzie, więc trzymaj wszystko w jednej bazie.
+
+Wzorzec listy z przykładów — strona, która czyta z bazy, plus formularze, które do niej zapisują — pokrywa większość potrzeb.
+
+## Jak wdrażają się zmiany schematu [#how-schema-changes-ship]
+
+Gdy aplikacja potrzebuje nowych pól albo tabel, zmiana jest dostarczana z kolejnym wdrożeniem:
+
+1. Najpierw nowa wersja przechodzi przegląd.
+2. Baza aktualizuje się, zanim nowa wersja zacznie obsługiwać ruch.
+3. Jeśli aktualizacja się nie powiedzie, nic nie zostaje wdrożone, a stara wersja działa dalej.
+
+:::note
+Nieudana zmiana w bazie nigdy nie kładzie aplikacji. Poprzednia wersja działa, dopóki nie wdrożysz poprawionej zmiany.
+:::
+
+## Jak przeglądać dane [#how-to-browse-your-data]
+
+Otwórz swoją aplikację w [Console](/get-started/console-tour). Wejdź w Data i otwórz przeglądarkę D1 — zobaczysz tabele, liczby wierszy, możesz sortować, szukać oraz dodawać, edytować i usuwać wiersze.
+
+Kopie zapasowe powstają automatycznie. Zobacz [Twórz kopie zapasowe i przywracaj dane](/backend/backups).
+
+Szczegóły techniczne znajdzie twój agent na stronie [Store data in D1](/agents/backend/database).

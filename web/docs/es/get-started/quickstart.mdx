@@ -11,7 +11,7 @@ mismos pasos.
 
 Una línea por cliente (consulta la tabla completa en [Conecta tu agente](/get-started/connect)):
 
-- claude.ai, Desktop, móvil: añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer) e inicia sesión
+- claude.ai, Desktop, teléfono: añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer) e inicia sesión
 - Claude Code: ejecuta `claude mcp add --transport http outer https://outer.now/mcp` y luego usa `/mcp` → `outer` para iniciar sesión
  - Codex CLI, IDE, aplicación de escritorio de ChatGPT: ejecuta `codex mcp add outer --url https://outer.now/mcp`. La primera llamada a una herramienta abre el inicio de sesión y Codex confirma «Authentication complete». No hay un paso aparte para iniciar sesión (usa `codex mcp login outer` solo si no se abre el navegador)
 - Cualquier otro cliente: usa OAuth si el cliente lo admite. Si no, crea una clave en [Claves](https://outer.now/keys) y envíala en un encabezado Bearer
@@ -63,5 +63,5 @@ del registro. Pega esa información en el chat y pídele que corrija el error.
 
 - Menciona por su nombre las herramientas que quieres usar. Tu agente lee las guías de Ilha y Void antes de escribir código, y consulta Agentes → [Guía rápida](/agents/start-here/quickstart) para conocer el proceso completo.
 - Evita las groserías fuertes en el texto de las páginas, los datos iniciales y el nombre de la aplicación. Si aparecen, se bloquea el despliegue y la versión anterior sigue disponible. Consulta [Moderación](/security/moderation).
- - Después de cada cambio, pregúntale a tu agente qué comprobó. Para deshacerlo, pídele un rollback, que nunca cuenta como un cambio. Para eliminar la aplicación, confirma la eliminación escribiendo de nuevo su slug. Quedará disponible de inmediato.
+ - Después de cada cambio, pregúntale a tu agente qué comprobó. Para deshacerlo, pide una reversión, que nunca cuenta como un cambio. Para eliminar la aplicación, confirma la eliminación escribiendo de nuevo su slug. Quedará disponible de inmediato.
 - El plan gratuito incluye 2 aplicaciones y 40 cambios de código al día ([Límites](/deploy/limits)). Si tu agente te informa de que se rechazó una operación, pídele que te transmita palabra por palabra el mensaje que Outer redactó para ti.

@@ -1,0 +1,47 @@
+---
+title: Instantáneas del estado de la plataforma
+description: Linaje, historial por horas, copias previas a cada versión y restauración de la base de datos de la plataforma.
+sidebar:
+  label: Instantáneas de estado
+---
+
+Outer guarda instantáneas de su base de datos de la plataforma (cuentas, planes, concesiones de OAuth, secretos de aplicaciones) en el bucket como `outer/state/outer.sqlite.zst` cada vez que cambia, como máximo cada 15 segundos tras una pausa de 5 segundos, así que en el peor caso se pierden unos 22 segundos. Esta página es la vista del operador.
+
+## Linaje: el sidecar [#lineage-the-sidecar]
+
+Cada subida registra el sha256 de la instantánea en el objeto meta del bucket y en un sidecar local (`/data/outer.sqlite.snapshot-sha`, escrito de forma atómica después de que la subida llega). Antes de cada subida, el host compara el sha del bucket con el del sidecar: si el bucket está vacío, sube; si el sha coincide con el del sidecar (o con los bytes recién volcados, para la ventana de fallo), sube; si el meta lo escribió un binario anterior al linaje bajo el id de este host, lo adopta (más abajo); cualquier otra cosa — incluida una base de datos sin sidecar frente a una instantánea marcada con linaje — **se rechaza de forma explícita** (`refusing state snapshot upload`, nombrando bucket y clave), sigue sirviendo y reintenta la comprobación. Nunca sobrescribe.
+
+## Cuando una subida se rechaza [#when-an-upload-refuses]
+
+- Bucket o prefijo equivocados en `OUTER_R2_*`: corrige la configuración y reinicia. Si ese arranque erróneo ya creó una base de datos local nueva, detén outer, elimina ese archivo (y su sidecar) y arranca de nuevo; la restauración descarga la instantánea real.
+- Un segundo host reclamó el mismo bucket: el reclamante más reciente gana y el anterior deja de subir. Dale a cada instalación su propio bucket.
+- No existe `--force`: cada recuperación pasa por la restauración descrita más abajo.
+
+## Linaje entre versiones [#lineage-across-upgrades]
+
+Las subidas también registran `"lineage": 1` en el meta del bucket. Un meta *sin* la marca lo escribió un binario anterior al linaje: si nombra a este host como `instance`, la puerta de subida adopta su sha en el sidecar y continúa (avisado en el registro), volviendo a comprobar en cada intento mientras el meta del bucket siga siendo anterior al linaje. Eso cubre traspasos de versiones y cambios de contenedor: las últimas subidas de un binario antiguo durante la transición no pueden bloquear al nuevo, y en cuanto un binario con linaje sube, se aplica la regla estricta. Un meta anterior al linaje que nombra a otro host sigue rechazándose. La otra cara: cualquier bucket con meta anterior al linaje que este id de host haya escrito alguna vez (un prefijo `OUTER_R2_*` mal apuntado de antes de la actualización, por ejemplo) se adopta y sobrescribe de la misma forma, así que revisa el bucket y el prefijo antes del primer arranque con linaje. Volver a un binario anterior al linaje sigue arrancando — su lector solo busca campos meta conocidos e ignora `lineage` —, pero sube sin puerta mientras dure la reversión; la siguiente versión con linaje vuelve a adoptar con la misma regla.
+
+`outer state adopt-lineage --expect-instance <id>` sigue existiendo como comando manual del operador: escribe el sidecar desde el sha del meta del bucket cuando la base de datos local existe, no hay sidecar y el `instance` del meta coincide con el id indicado (sale con 0 y `already adopted` cuando el sidecar existe; cualquier otra discrepancia sale con código distinto de cero nombrando el motivo). La adopción se basa solo en el `instance` autor, no en los bytes de la base de datos: nunca sueltes archivos en su lugar, usa la restauración descrita más abajo.
+
+## Manual: ¿este host está haciendo copias? [#runbook-is-this-host-backing-up]
+
+`/ready` informa de `snapshot.last_error` (el último fallo, truncado) y `snapshot.consecutive_lineage_refusals`. Tras 30 rechazos de linaje consecutivos, `/ready` responde 503 con `snapshot: refusing uploads (N consecutive, backups stopped)`. Compara las tres identidades:
+
+- bucket: el objeto meta `outer/state/outer.sqlite.meta.json` (`sha256`, `instance`, `generation`);
+- sidecar: `cat /data/outer.sqlite.snapshot-sha`;
+- volcado local: `sqlite3 /data/outer.sqlite "VACUUM INTO '/tmp/check.sqlite'" && sha256sum /tmp/check.sqlite`.
+
+Sidecar igual a bucket significa que el host está al día (el próximo cambio se sube). Bucket igual al volcado local con un sidecar desactualizado es la ventana de fallo: la próxima subida lo repara. Cualquier otra cosa es un bucket o prefijo equivocado, o una base de datos ajena: corrige la configuración o restaura como se indica más abajo.
+
+## Historial y copias previas a cada versión [#history-and-pre-release-copies]
+
+Cada subida correcta también archiva `outer/state/history/<UTC yyyy-mm-ddTHH>.sqlite.zst` (la primera copia de cada hora gana) y poda: las copias por hora de más de 48 h se reducen a la primera copia de cada día, los días de más de 30 d se eliminan, con un máximo de 10 eliminaciones por pasada. Las copias de versión (`history/release-<UTC timestamp>-<git sha>.sqlite.zst`, archivadas por `deploy/release.sh` antes del traspaso) se conservan hasta que se eliminen a mano: el podador nunca las toca, así que cada versión deja una instantánea permanente que se puede restaurar. Todo lo que el podador no reconoce, y la clave activa, tampoco se eliminan nunca.
+
+## Restaura una instantánea [#restore-a-snapshot]
+
+Detén outer primero. Con cualquier cliente compatible con S3 (el bucket, el endpoint y las claves son los valores `OUTER_R2_*` de `/srv/outer/outer.env`):
+
+1. Elige una clave del historial y descárgala; descomprímela (`zstd -d`) y compruébala: `sqlite3 file "PRAGMA integrity_check;"` debe mostrar `ok`.
+2. Sustituye `/data/outer.sqlite` por el archivo descomprimido y escribe su sidecar: `sha256sum /data/outer.sqlite | cut -d' ' -f1 > /data/outer.sqlite.snapshot-sha`.
+3. Sube los bytes comprimidos de vuelta a la clave activa y fija el `sha256` del objeto meta con el valor del sidecar (deja `generation` como está; el próximo arranque lo continúa).
+4. Arranca outer: la comprobación de linaje pasa, los bytes coinciden así que nada se vuelve a subir, y el próximo cambio genera su instantánea con normalidad.

@@ -1,0 +1,18 @@
+---
+title: Muestra las novedades en tiempo real
+description: El chat, los marcadores y las novedades se mantienen al día con sockets o flujos; los clientes deben reconectarse tras los despliegues y la entrada en reposo.
+sidebar:
+  label: En tiempo real
+---
+
+Pide actualizaciones en tiempo real, como salas de chat, marcadores en vivo y novedades compartidas, y tu agente configura una conexión en tiempo real. El tráfico bidireccional como el chat usa salas sobre WebSockets. Los flujos unidireccionales como los marcadores usan eventos enviados por el servidor.
+
+## Por qué se cortan las conexiones [#why-connections-drop]
+
+Las conexiones en tiempo real se cortan con cada despliegue y cuando tu aplicación entra en reposo tras unos 15 minutos sin actividad (30 en Pro sin `keep-warm`). Tu agente programa el cliente para reconectarse con espera progresiva y volver a leer de la base de datos los mensajes perdidos.
+
+En los flujos unidireccionales, el servidor envía un comentario de keep-alive cada pocos segundos. Los flujos silenciosos alcanzan el tiempo límite del proxy y se cortan. Cuando un espectador cierra un flujo, tu agente detiene ese flujo en el servidor en lugar de dejarlo correr hasta el límite de tiempo de la solicitud.
+
+La distribución entre solicitudes corresponde a los [trabajos en segundo plano](/backend/background-jobs).
+
+Para el detalle técnico, tu agente consulta [Add realtime rooms](/agents/backend/websockets) y [Stream updates with SSE](/agents/backend/sse).

@@ -1,0 +1,26 @@
+---
+title: Wysyłaj e-maile z aplikacji
+description: Wiadomości do właściciela aplikacji i współpracowników przez wbudowane powiadomienia; Resend z własnym kluczem dla wszystkich innych.
+---
+
+Twoja aplikacja może pisać e-maile do swoich ludzi bez żadnej konfiguracji. Każde wdrożenie daje kodowi serwera dwie wartości, `OUTER_NOTIFY_URL` i `OUTER_NOTIFY_TOKEN`, a wywołanie tego adresu wysyła zwykły tekstowy e-mail do wszystkich zapisanych: do ciebie (dopóki masz włączony przełącznik) oraz do współpracowników, którzy się zapisali. Poproś agenta o e-maile, które chcesz: alerty z formularza kontaktowego, nowych użytkowników, sygnały o błędach.
+
+## Jak to działa [#how-it-works]
+
+Twój serwer woła adres powiadomień po zapisie do bazy — na przykład formularz kontaktowy, który wstawia wiersz, a potem daje ci znać. Temat to jedna linia, treść to zwykły tekst, a e-mail podpisuje się nazwą twojej aplikacji i linkiem, pod którym każdy może wypisać się z tych e-maili. Dzienny budżet dzielą wszyscy zapisani: 20 e-maili we Free, 500 w Pro.
+
+Własną subskrypcję kontrolujesz na stronie aplikacji w Console, w zakładce **Notification emails**. Wyłączenie zatrzymuje twoje e-maile, nie ruszając cudzych. Twoi współpracownicy robią to samo dla siebie.
+
+## E-maile do wszystkich innych [#emailing-anyone-else]
+
+Poczta do ludzi spoza kręgu twojej aplikacji — paragony dla klientów, newslettery, podsumowania — wciąż idzie przez usługę e-mailową HTTP, taką jak Resend, z twoim własnym kluczem:
+
+1. Załóż konto Resend i zweryfikuj domenę nadawcy, którą kontrolujesz.
+2. Poproś agenta o zapisanie klucza jako [sekretu](/security/secrets). Nigdy nie wkładaj go do kodu.
+3. Poproś o e-maile, które chcesz: zaproszenia, paragony, podsumowania.
+
+Twój agent sprawdza adresy odbiorców przed wysyłką. Odrzucony spam psuje reputację twojej domeny, więc dbaj o czystość list.
+
+Wychodzące porty SMTP (25, 465, 587) są zablokowane, więc aplikacje wysyłają pocztę tylko przez HTTP. Nie ma skrzynki odbiorczej pod `<slug>.outer.now`. Odbieranie poczty wymaga usługi pośredniczącej, która przekaże ją do twojej aplikacji jako HTTP.
+
+Szczegóły techniczne znajdzie twój agent na stronie [Send email from your app](/agents/backend/email).

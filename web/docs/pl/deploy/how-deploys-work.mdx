@@ -1,0 +1,18 @@
+---
+title: Jak działają wdrożenia
+description: Każda zmiana przechodzi budowanie, kontrolę treści i publikację — a nieudane wdrożenie nigdy nie trafia do odwiedzających.
+---
+
+Każda twoja zmiana przechodzi te same trzy etapy: budowanie, kontrolę treści i publikację. Twój agent robi to za ciebie. Kolejne strony opisują wycofywanie zmian, własne domeny, keep-warm i limity.
+
+1. Poproś agenta o zmianę.
+2. Agent buduje nową wersję i przeprowadza ją przez kontrolę treści.
+3. Nowa wersja zostaje opublikowana, a adres ją udostępnia.
+
+Gdy wdrożenie się nie powiedzie, stara wersja działa dalej. Nic niedokończonego nie trafia do odwiedzających.
+
+Pierwsze wdrożenie pokazuje stronę budowania, dopóki się nie powiedzie. Jeśli trwa dłużej niż minutę, poproś agenta o stan wdrożenia.
+
+Gdy aplikacja przez dłuższy czas nie dostaje żądań, jej flota usypia po około 30 minutach. Kolejne żądanie ją budzi — już na najnowszym wdrożeniu. W planie Pro możesz pominąć usypianie dzięki opcji [Utrzymaj aplikację w gotowości](/deploy/keep-warm).
+
+Szczegóły techniczne dla twojego agenta: [Follow the deploy pipeline](/agents/deploy/pipeline).

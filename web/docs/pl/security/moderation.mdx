@@ -1,0 +1,37 @@
+---
+title: Przestrzegaj zasad treści
+description: Co sprawdza kontrola przed publikacją i co dzieje się z działającymi aplikacjami.
+---
+
+Outer dzieli jedną domenę między platformę a każdą aplikację, więc jedna zła aplikacja może zaszkodzić wszystkim. Każde wdrożenie przechodzi kontrolę, zanim zacznie cokolwiek udostępniać.
+
+## Przejdź kontrolę przed publikacją [#pass-the-pre-live-gate]
+
+Kontrola czyta to, co mogą czytać odwiedzający: tekst stron, pliki tekstowe i publiczne ciągi danych. Czyta też tekst w SVG, ciągi SQL w migracjach i seedach, zbudowany HTML oraz slug i nazwę aplikacji.
+
+- Mocne przekleństwa, obelgi, zamaskowane pisownie i najcięższe treści blokują wdrożenie. Łagodne słowa („damn”, „hell”, „crap”) przechodzą.
+- Zablokowane wdrożenie zostawia starą wersję na żywo. Popraw oznaczone linie i zatwierdź ponownie.
+- Zablokowane wdrożenie liczy się jako zmianę w kodzie. Nigdy nie jest celem wycofania.
+- Powyżej limitów przeglądu (3000 plików, po 256 KiB każdy, łącznie 8 MiB) wdrożenie jest blokowane jako `too_large_to_review`.
+- Gdy klasyfikator jest niedostępny, wdrożenie kończy się niepowodzeniem w bezpieczną stronę, a stara wersja działa dalej.
+
+## Zachowaj czystość po publikacji [#stay-clean-after-going-live]
+
+Outer ponownie indeksuje wyrenderowane strony po każdym udanym wdrożeniu: `/` plus do 10 linków z tej samej domeny, pobieranych wewnętrznie. Publiczne aplikacje są indeksowane codziennie, gdy są wybudzone, niepubliczne co tydzień.
+
+- Formularz logowania albo płatności wysyłający dane w nieoczekiwane miejsce, nazwa marki obok pola na hasło albo link do znanego złego hosta zawiesza aplikację: przestaje działać (strona 451), dopóki kontrola jej nie oczyści.
+- Mocne przekleństwa na wyrenderowanej stronie (często treści wpisane przez odwiedzających w twojej bazie) wstrzymują aplikację: odwiedzający widzą stronę „w przeglądzie”. Popraw tekst i wdróż ponownie — czyste indeksowanie po kolejnym wdrożeniu zdejmuje wstrzymanie automatycznie — albo poproś o przegląd.
+- Wszystko łagodniejsze trafia do kolejki przeglądów bez zmiany tego, co widzą odwiedzający.
+- Gdy sama kontrola treści nie działa, twoja aplikacja działa dalej; indeksowanie ponowi się później.
+
+## Zgłoś nadużycie [#report-abuse]
+
+Każdy host aplikacji udostępnia `/.outer/report`: krótki formularz (z limitem), który kolejkuje zgłoszenie dla człowieka i wywołuje ponowne indeksowanie. Możesz też napisać na abuse@outer.now.
+
+## Odwołaj się od decyzji [#appeal-a-decision]
+
+Nie ma samodzielnego odwołania: odwołanie rozpatrywane przez człowieka trafia do właściciela platformy do przeglądu. Poproś agenta, żeby przekazywał każdy `user_message` słowo w słowo zamiast wymyślać obejście. Szczegóły dla agenta: [Moderation](/agents/security/moderation).
+
+:::note
+Nigdy nie obchodź kontroli. Usuń przyczynę i poproś o kolejne wdrożenie. Zablokowane? Zobacz [FAQ](/help/faq). Żeby cofnąć, [wycofaj wdrożenie](/deploy/rollback).
+:::

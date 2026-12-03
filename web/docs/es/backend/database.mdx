@@ -1,0 +1,34 @@
+---
+title: Guarda los datos en una base de datos
+description: Tu aplicación incluye una base de datos activada; los cambios de esquema viajan con cada despliegue y, si un cambio falla, la versión anterior sigue activa.
+sidebar:
+  label: Base de datos
+---
+
+Tu aplicación incluye su base de datos activada. Pide funciones que necesiten guardar datos y los datos se conservan entre visitas. Las siguientes páginas tratan los archivos, el inicio de sesión, las tareas programadas, el trabajo en segundo plano, el tiempo real, el correo y las copias de seguridad.
+
+## Cómo se guardan tus datos [#how-your-data-is-stored]
+
+Tu aplicación recibe una base de datos (D1) y un depósito de archivos. Pedir una segunda base de datos hace fallar el despliegue, así que guarda todo en la única base de datos.
+
+El patrón de lista de los ejemplos — una página que lee la base de datos más formularios que escriben en ella — cubre la mayoría de las necesidades.
+
+## Cómo se publican los cambios de esquema [#how-schema-changes-ship]
+
+Cuando tu aplicación necesita campos o tablas nuevos, el cambio viaja con el siguiente despliegue:
+
+1. La nueva versión pasa primero la revisión.
+2. La base de datos se actualiza antes de que la nueva versión reciba tráfico.
+3. Si la actualización falla, no se sube nada y tu versión anterior sigue activa.
+
+:::note
+Un cambio fallido en la base de datos nunca deja tu aplicación fuera de servicio. La versión anterior sigue activa hasta que se despliega un cambio corregido.
+:::
+
+## Cómo ver tus datos [#how-to-browse-your-data]
+
+Abre tu aplicación en [Console](/get-started/console-tour). Ve a Data y abre el explorador D1, que muestra las tablas, el número de filas y te permite ordenar, buscar, añadir, editar y eliminar filas.
+
+Las copias de seguridad se ejecutan solas. Consulta [Haz copias de seguridad de tus datos](/backend/backups).
+
+Para el detalle técnico, tu agente consulta [Store data in D1](/agents/backend/database).

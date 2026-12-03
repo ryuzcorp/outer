@@ -1,0 +1,20 @@
+---
+title: Haz copias de seguridad de tus datos
+description: Los volcados diarios de la base de datos se ejecutan tras la actividad y se conservan 3 días (30 en Pro con restauración de cualquier día); haz copias, descárgalas o restaura desde Console.
+sidebar:
+  label: Copias de seguridad
+---
+
+Una aplicación con base de datos recibe un volcado diario automático una vez que ha tenido actividad en las 24 horas anteriores. Los volcados son exportaciones `.sql` completas, guardadas aparte de los archivos de tu aplicación. Se conservan 3 días, o 30 en [Pro](/account/plans) con restauración de cualquier día.
+
+## Cómo gestionar las copias [#how-to-manage-backups]
+
+1. Abre tu aplicación en [Console](/get-started/console-tour).
+2. Ve a **Data → D1 → Backups**.
+3. Usa **Back up now** para un volcado a petición, **Download** para guardar uno como `.sql` o **Restore** para sustituir las tablas activas por un volcado.
+
+:::note
+Al restaurar, primero se hace una copia nueva, tras una confirmación que nombra esa copia. Una mala restauración sigue siendo restaurable.
+:::
+
+Para el detalle técnico, tu agente consulta [Back up the database](/agents/backend/backups).

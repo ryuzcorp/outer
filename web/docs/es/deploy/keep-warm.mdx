@@ -1,0 +1,15 @@
+---
+title: Mantén tu aplicación activa
+description: Evita el reposo por inactividad en Pro para que tu aplicación responda al instante.
+---
+
+`keep-warm` es una función de Pro. Las flotas marcadas evitan el reposo por inactividad, así que la primera solicitud nunca paga un arranque en frío.
+
+1. Abre Console → Settings.
+2. Activa «Keep warm».
+
+Puedes desactivarlo en cualquier momento, en cualquier plan.
+
+Un despliegue en una aplicación activa también la reactiva y hace pasar una solicitud por ella, así que la nueva versión está sirviendo antes de que llegue el siguiente visitante. Sin `keep-warm` (o por encima del límite), la aplicación adopta el despliegue la próxima vez que se reactive, que puede ser con un visitante.
+
+El host impone un límite de flotas activas: por encima del límite, la flota activa con más tiempo inactiva entra en reposo. Una aplicación cuyo despliegue sea más reciente que su última actividad se reactiva primero, así que un despliegue nunca queda bloqueado por aplicaciones con más tráfico. Los detalles de compilación están en [Follow the deploy pipeline](/agents/deploy/pipeline).

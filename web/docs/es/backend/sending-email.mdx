@@ -1,0 +1,28 @@
+---
+title: Envía correos desde tu aplicación
+description: Escribe al propietario de la aplicación y a los colaboradores con el aviso integrado; Resend con tu propia clave para los demás.
+sidebar:
+  label: Enviar correos
+---
+
+Tu aplicación puede escribir por correo a su propia gente sin configurar nada. Cada despliegue entrega a tu código de servidor dos valores, `OUTER_NOTIFY_URL` y `OUTER_NOTIFY_TOKEN`, y llamar a esa URL envía un correo de texto plano a todos los suscritos: tú (mientras tu interruptor esté activado) más los colaboradores que lo hayan aceptado. Pídele a tu agente los correos que quieras: avisos de formularios de contacto, nuevas altas, avisos de errores.
+
+## Cómo funciona [#how-it-works]
+
+Tu servidor llama a la URL de aviso después de guardar en la base de datos; un formulario de contacto que inserta una fila y luego te avisa, por ejemplo. El asunto es de una línea, el cuerpo es texto plano y el correo firma con el nombre de tu aplicación y un enlace donde cualquiera puede dejar de recibir estos correos. El presupuesto diario se comparte entre todos los suscritos: 20 correos en Free, 500 en Pro.
+
+Tú controlas tu propia suscripción en la página de la aplicación en Console, en la tarjeta **Notification emails**. Desactivarla detiene tus correos sin afectar a los demás. Tus colaboradores hacen lo mismo con los suyos.
+
+## Correos a cualquier otra persona [#emailing-anyone-else]
+
+El correo a personas fuera del círculo de tu aplicación — recibos de clientes, boletines, resúmenes — sigue pasando por un servicio de correo HTTP como Resend, con tu propia clave:
+
+1. Crea una cuenta de Resend y verifica un dominio de envío que controles.
+2. Pídele a tu agente que guarde tu clave como [secreto](/security/secrets). Nunca la pongas en el código.
+3. Pide los correos que quieras: invitaciones, recibos, resúmenes.
+
+Tu agente valida las direcciones antes de enviar. El spam rebotado quema tu dominio, así que mantén limpias las listas.
+
+Los puertos SMTP de salida (25, 465, 587) están bloqueados, así que las aplicaciones envían correo solo por HTTP. No hay camino de entrada hacia `<slug>.outer.now`. Recibir correo necesita un servicio delante que lo reenvíe a tu aplicación como HTTP.
+
+Para el detalle técnico, tu agente consulta [Send email from your app](/agents/backend/email).

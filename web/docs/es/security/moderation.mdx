@@ -1,0 +1,37 @@
+---
+title: Normas de contenido
+description: Qué comprueba la revisión previa a la publicación y qué pasa con las aplicaciones en producción.
+---
+
+Outer comparte un dominio entre la plataforma y cada aplicación, así que una sola aplicación problemática puede perjudicar a todas. Cada despliegue pasa una revisión antes de poder servir nada.
+
+## Pasa la revisión previa a la publicación [#pass-the-pre-live-gate]
+
+La revisión lee lo que los visitantes pueden leer: el texto de las páginas, los archivos de texto y las cadenas de datos públicas. También lee el texto de los SVG, las cadenas SQL de las migraciones y los datos iniciales, el HTML compilado, y el slug más el nombre de la aplicación.
+
+- El lenguaje fuertemente soez, los insultos discriminatorios, la ortografía enmascarada y el contenido más grave bloquean el despliegue. Las expresiones leves ("damn", "hell", "crap") pasan.
+- Un despliegue bloqueado mantiene la versión anterior en producción. Corrige las líneas marcadas y haz un commit de nuevo.
+- Un despliegue bloqueado cuenta como cambio de código. Nunca es un objetivo de reversión.
+- Por encima de los límites de revisión (3000 archivos, 256 KiB cada uno, 8 MiB en total), el despliegue se bloquea como `too_large_to_review`.
+- Cuando el clasificador no está disponible, el despliegue falla en modo cerrado y la versión anterior sigue sirviendo.
+
+## Mantén tu aplicación limpia tras publicar [#stay-clean-after-going-live]
+
+Outer vuelve a rastrear las páginas renderizadas tras cada despliegue correcto: `/` más hasta 10 enlaces del mismo origen, obtenidos de forma interna. Las aplicaciones públicas se vuelven a rastrear a diario mientras están activas, y las sin listar cada semana.
+
+- Un formulario de inicio de sesión o de pago que envía datos a un lugar inesperado, una marca junto a un campo de contraseña o un enlace a un host malicioso conocido suspenden la aplicación: deja de servir (una página 451) hasta que la revisión la aprueba.
+- El lenguaje fuertemente soez en una página renderizada (a menudo contenido escrito por visitantes en tu base de datos) retiene la aplicación: los visitantes ven una página de «en revisión». Corrige el texto y despliega de nuevo — un rastreo limpio tras el siguiente despliegue levanta la retención de forma automática — o pide una revisión.
+- Todo lo más leve entra en la cola de revisión sin cambiar lo que ven los visitantes.
+- Si la propia comprobación de contenido falla, tu aplicación sigue sirviendo; el rastreo se reintenta más tarde.
+
+## Denuncia un abuso [#report-abuse]
+
+Cada host de aplicación sirve `/.outer/report`: un formulario breve (con límite de frecuencia) que pone el aviso en cola para un revisor humano y activa un nuevo rastreo. También puedes escribir a abuse@outer.now.
+
+## Apela una decisión [#appeal-a-decision]
+
+No hay apelación de autoservicio: una apelación humana llega al propietario de la plataforma para su revisión. Pide a tu agente que transmita cualquier `user_message` palabra por palabra en lugar de inventar una solución alternativa. Detalles para agentes: [Moderation](/agents/security/moderation).
+
+:::note
+Nunca evites la revisión. Corrige la causa y pide otro despliegue. ¿Bloqueado? Consulta [Preguntas frecuentes](/help/faq). Para deshacer, [revierte un despliegue](/deploy/rollback).
+:::

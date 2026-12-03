@@ -1,0 +1,20 @@
+---
+title: Czego twoja aplikacja jeszcze nie potrafi
+description: Piaskownice do wykonywania kodu nie są dostępne w Outer; zamiast nich użyj pracy w czasie budowania, kolejek albo zewnętrznego API.
+sidebar:
+  label: Ograniczenia
+---
+
+Piaskownice do wykonywania kodu nie są dostępne. Nie proś o funkcje, które uruchamiają niezaufany kod wewnątrz twojej aplikacji. Za aplikacjami nie stoi dziś żadne środowisko kontenerowe.
+
+## O co prosić zamiast tego [#what-to-ask-for-instead]
+
+| Czego chcesz | O co poprosić |
+| --- | --- |
+| Uruchamianie kodu w czasie żądania | Policz to w czasie budowania i wyślij wynik jako statyczne dane |
+| Wolna albo zawodna praca | [Zadanie w tle](/backend/background-jobs) z ponowieniami |
+| Wywołanie uruchamiacza kodu | Wywołanie HTTP do zewnętrznego API wykonawczego, z kluczem w [sekretach](/security/secrets) |
+
+Gdy pojawi się obsługa kontenerów, ta strona o tym powie.
+
+Szczegóły techniczne znajdzie twój agent na stronie [Avoid sandboxes](/agents/backend/sandboxes).

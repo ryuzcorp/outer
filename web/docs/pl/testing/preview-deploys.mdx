@@ -1,0 +1,31 @@
+---
+title: Podejrzyj zmiany
+description: Przeklikaj zmianę pod tymczasowym adresem Pro, zanim wyjdzie na żywo.
+---
+
+Wdrożenie podglądowe testuje zmianę pod tymczasowym adresem, zanim wyjdzie na żywo. Twoja żywa aplikacja zostaje nietknięta, dopóki nie zatwierdzisz. Podglądy wymagają Pro.
+
+1. Poproś agenta o wypróbowanie zmiany jako podglądu.
+2. Otwórz link podglądu (wygląda jak `<slug>--preview.outer.now`) i przeklikaj go.
+3. Powiedz agentowi, żeby zmianę wdrożył albo wyrzucił.
+
+## Czym jest podgląd [#what-a-preview-is]
+
+- Podgląd przechodzi ten sam potok co żywe wdrożenie, łącznie z kontrolą treści.
+- Zaczyna z pustymi danymi: to, co podgląd zapisze, nigdy nie dotyka żywych danych, a jego wdrożenie przenosi sam kod.
+- Dostaje twoje żywe sekrety: wdrożenie podglądowe wstrzykuje te same zmienne środowiskowe co żywe wdrożenie, więc kod podglądu może czytać każdy sekret.
+- Podgląd niepublicznej aplikacji też zostaje niepubliczny.
+- W danej chwili istnieje jeden podgląd na aplikację. Nowy podgląd go odświeża.
+- Podgląd bez odwiedzin przez 24 godziny jest odrzucany automatycznie.
+
+## Zasady, które przechodzą dalej [#rules-that-carry-over]
+
+- Wypróbowanie podglądu liczy się jako zmiana w kodzie. Jego wdrożenie już nie.
+- Wdrożenie wymaga czystej linii: gdy wersja live poszła do przodu po odgałęzieniu podglądu, twój agent najpierw odrzuca podgląd i próbuje od nowa.
+- Host trzyma najwyżej 20 podglądów (`OUTER_PREVIEW_MAX`). Powyżej poproś agenta o odrzucenie bezczynnego albo poczekaj.
+
+Widok Deploys w Console pokazuje aktywny podgląd z przyciskami Promote i Discard. Jak podglądy działają pod spodem: [Trial changes with preview deploys](/agents/testing/previews).
+
+:::note
+Zmiana nazwy aplikacji z aktywnym podglądem jest odrzucana. Najpierw odrzuć podgląd, potem zmień nazwę.
+:::

@@ -1,0 +1,16 @@
+---
+title: Uruchamiaj zadania w tle
+description: Wolna albo zawodna praca działa w kolejkach za kulisami, z ponowieniami, gdy jakiś krok się nie powiedzie.
+---
+
+Niektóre prace nie powinny blokować strony: wysyłka paczki e-maili, przetwarzanie przesłanych plików, ponawianie zawodnego wywołania. Poproś, żeby działały w tle, a twój agent włoży je do kolejki.
+
+## Jak to działa [#how-it-works]
+
+Twój agent deklaruje kolejkę, aplikacja wrzuca do niej prace, a konsument przetwarza każdą paczkę. Każdą kolejkę czyta dokładnie jeden konsument.
+
+Dostarczenie jest „co najmniej raz” i bez kolejności: wiadomość może przyjść dwa razy, a kolejność nie jest gwarantowana. Prace powinny znosić powtórki.
+
+Wiadomości, które wciąż się nie udają, są usuwane po wyczerpaniu budżetu ponowień. Nie ma kolejki martwych wiadomości, więc poproś, żeby ważne porażki były zapisywane tam, gdzie je zobaczysz.
+
+Szczegóły techniczne znajdzie twój agent na stronie [Queue background work](/agents/backend/queues).

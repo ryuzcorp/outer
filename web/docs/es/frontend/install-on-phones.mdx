@@ -1,0 +1,21 @@
+---
+title: Instala tu aplicación en teléfonos
+description: Cada aplicación se puede instalar por defecto. Pide un icono o un nombre nuevos y tu agente los aplica.
+sidebar:
+  label: Instalar en teléfonos
+---
+
+Cada aplicación se puede instalar por defecto. Los visitantes con un teléfono pueden añadirla a su pantalla de inicio y abrirla como una aplicación nativa.
+
+## Cómo funciona [#how-it-works]
+
+El icono de instalación viene de un único archivo fuente. Pídele a tu agente un icono nuevo y la compilación regenera los iconos correspondientes y el manifiesto.
+
+Dos reglas mantienen las instalaciones en funcionamiento:
+
+- Los iconos y el manifiesto siguen generados. Tu agente nunca añade archivos de imagen de iconos ni un manifiesto escrito a mano.
+- Las recargas siempre traen datos nuevos. Las páginas nunca sirven HTML antiguo en caché.
+
+Para cambiar el nombre de la aplicación en las pantallas de inicio, pídele a tu agente que actualice el nombre y el título de la página.
+
+Para el detalle técnico, tu agente consulta [Run inside the Cello runtime](/agents/platform/cello).

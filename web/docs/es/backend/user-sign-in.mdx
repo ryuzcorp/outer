@@ -1,0 +1,24 @@
+---
+title: Permite iniciar sesión en tu aplicación
+description: Ofrece inicio de sesión con correo, Google o GitHub; las claves de inicio de sesión deben estar configuradas antes del primer despliegue con autenticación.
+sidebar:
+  label: Inicio de sesión
+---
+
+Tu aplicación puede tener su propio inicio de sesión, respaldado por la base de datos de tu aplicación. Ofrece inicio de sesión con correo, Google, GitHub o una mezcla.
+
+## Cómo añadir el inicio de sesión [#how-to-add-sign-in]
+
+Pídele a tu agente los proveedores que quieras, por ejemplo «quiero que se pueda iniciar sesión con correo y Google». Las páginas de inicio de sesión y las páginas protegidas vienen con la petición.
+
+Los proveedores OAuth necesitan credenciales de la consola de desarrollador de cada proveedor. La URL de retorno debe apuntar a tu host `<slug>.outer.now`.
+
+## Qué pasa con los secretos [#what-happens-with-secrets]
+
+El inicio de sesión necesita un secreto de firma más un par de claves por cada proveedor OAuth. Tu agente los guarda fuera del código antes del primer despliegue con inicio de sesión, y se aplican en el siguiente despliegue.
+
+Prueba el inicio de sesión en el enlace público, no solo en local. Las URL de retorno de OAuth deben coincidir con el host público de la aplicación.
+
+Guarda las claves de API en [Guarda las claves de API como secretos](/security/secrets), nunca en el código.
+
+Para el detalle técnico, tu agente consulta [Add user sign-in](/agents/backend/auth).
