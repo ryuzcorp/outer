@@ -46,12 +46,12 @@ export const es: LandingCopy = {
     ask: "Crea una página de pedidos anticipados para Maple Street Bakery. Los pedidos se recogen el sábado, de 9 a 12. Envíame un correo con cada pedido.",
     whatDid: "Qué hizo el agente",
     buildLog: "Registro de creación",
-    sampleRun: "Demostración de aproximadamente un minuto",
-    replay: "Volver a reproducir",
+    sampleRun: "Ejemplo de un minuto",
+    replay: "Repetir",
     finishedApp: "Aplicación terminada: pedidos anticipados de Maple Street Bakery",
     bakeryName: "Maple Street Bakery",
     bakerySub: "Recogida el sábado, de 9 a 12",
-    order: "Hacer un pedido",
+    order: "Pedir",
     soldOut: "Agotado",
     steps: [
       {

@@ -697,9 +697,12 @@ input:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+/* Pills and the replay link stay on one line in every language: a wrapped
+   pill turns into a blob and pushes the row out of the card. */
 .bakery-order,
 .bakery-sold {
   justify-self: end;
+  white-space: nowrap;
 }
 
 .bakery-order {
@@ -718,6 +721,7 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 16px;
   padding: 12px 18px 14px;
   font-family: var(--font-mono);
   font-size: var(--t-micro);
@@ -726,6 +730,7 @@ input:focus-visible {
 
 .panel-replay {
   color: #c9c5bc;
+  white-space: nowrap;
   cursor: pointer;
   text-underline-offset: 3px;
 }
