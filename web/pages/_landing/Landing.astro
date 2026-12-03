@@ -363,11 +363,34 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
     </footer>
     <script>
       // The footer language picker opens the landing in the chosen language.
-      // Back/forward cache restores the page with the picker still showing the
-      // language the visitor left for, so reset it to this page's language.
+      // A pointer pick navigates at once. On a closed select, arrow keys (and
+      // Home/End, type-ahead) change the value and fire `change` per step in
+      // every major browser, so keyboard steps only move the selection and
+      // Enter confirms; leaving without confirming puts the current language
+      // back. Back/forward cache restores the page still showing the language
+      // the visitor left for, so `pageshow` resets it too.
       for (const select of document.querySelectorAll<HTMLSelectElement>("select[data-lang-select]")) {
         const current = select.value;
-        select.addEventListener("change", () => globalThis.location.assign(select.value));
+        let keyed = false;
+        const open = () => {
+          if (select.value !== current) globalThis.location.assign(select.value);
+        };
+        select.addEventListener("pointerdown", () => {
+          keyed = false;
+        });
+        select.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") open();
+          else if (event.key !== "Tab") keyed = true;
+        });
+        select.addEventListener("change", () => {
+          if (!keyed) open();
+        });
+        // Only a keyboard step can leave an unconfirmed value; a touch pick may
+        // blur before its `change` (iOS), so it must keep its value.
+        select.addEventListener("blur", () => {
+          if (keyed) select.value = current;
+          keyed = false;
+        });
         globalThis.addEventListener("pageshow", () => {
           select.value = current;
         });

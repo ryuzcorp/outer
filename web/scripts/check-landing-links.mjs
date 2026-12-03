@@ -31,6 +31,7 @@ const LANDINGS = ["index.html", "pl/index.html", "es/index.html"];
  const refs = (html) => [
    ...html.matchAll(/<(?:a|link)[^>]*?\shref="(\/[^"#]*)(?:#[^"]*)?"/g),
    ...html.matchAll(/<(?:script|img|source)[^>]*?\ssrc="(\/[^"#]*)(?:#[^"]*)?"/g),
+   ...html.matchAll(/<option[^>]*?\svalue="(\/[^"#]*)"/g),
  ].map((m) => m[1]);
 
 function resolves(distDir, href) {
