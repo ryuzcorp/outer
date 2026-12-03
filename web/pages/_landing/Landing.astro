@@ -364,10 +364,12 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
     <script>
       // The footer language picker opens the landing in the chosen language.
       // A pointer pick navigates at once. On a closed select, arrow keys (and
-      // Home/End, type-ahead) change the value and fire `change` per step in
-      // every major browser, so keyboard steps only move the selection and
-      // Enter confirms; leaving without confirming puts the current language
-      // back. Back/forward cache restores the page still showing the language
+      // Home/End, Page Up/Down, type-ahead) change the value and fire `change`
+      // per step in every major browser, so those keys only move the selection
+      // and Enter confirms; leaving without confirming puts the current language
+      // back. Keys that only open the popup (Space, Alt) don't count, so a mouse
+      // choice in a keyboard-opened popup still navigates.
+      // Back/forward cache restores the page still showing the language
       // the visitor left for, so `pageshow` resets it too.
       for (const select of document.querySelectorAll<HTMLSelectElement>("select[data-lang-select]")) {
         const current = select.value;
@@ -380,7 +382,7 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
         });
         select.addEventListener("keydown", (event) => {
           if (event.key === "Enter") open();
-          else if (event.key !== "Tab") keyed = true;
+          else if (/^(Arrow|Home$|End$|Page)/.test(event.key) || /^\S$/.test(event.key)) keyed = true;
         });
         select.addEventListener("change", () => {
           if (!keyed) open();
