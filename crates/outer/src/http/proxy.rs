@@ -179,13 +179,7 @@ fn strip_port(host: &str) -> &str {
 /// The single label in front of the apps domain, if the host is exactly
 /// `<slug>.<apps_domain>`.
 fn slug_for(host: &str, apps_domain: &str) -> Option<String> {
-    let domain = apps_domain.trim().trim_matches('.').to_lowercase();
-    let host = host.trim().trim_matches('.').to_lowercase();
-    let slug = host.strip_suffix(&domain)?.strip_suffix('.')?;
-    if slug.is_empty() || slug.contains('.') {
-        return None;
-    }
-    Some(slug.to_string())
+    outer_guards::slug_for(host, apps_domain)
 }
 
 /// A 308 to the renamed app's hostname, preserving any dev port on the

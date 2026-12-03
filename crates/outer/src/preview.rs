@@ -25,7 +25,8 @@ use crate::apps::{self, App};
 /// The host suffix marking a preview: `<slug>--preview.<apps_domain>`.
 /// One DNS label, so `*.outer.now` covers `<slug>--preview.outer.now`.
 /// (`preview.<slug>.outer.now` would be two labels and is NOT covered.)
-pub const PREVIEW_HOST_SUFFIX: &str = "--preview";
+/// Single source: [`outer_guards::PREVIEW_HOST_SUFFIX`].
+pub use outer_guards::PREVIEW_HOST_SUFFIX;
 
 /// A preview with no request for this long is discarded by the sweep.
 pub const PREVIEW_IDLE_TTL_MS: i64 = 24 * 60 * 60 * 1000;

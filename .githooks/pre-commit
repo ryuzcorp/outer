@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# pre-commit: fast local gates on STAGED files only (seconds, not minutes).
+# Bypass: git commit --no-verify, or OUTER_HOOKS_SKIP=1.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if [ "${OUTER_HOOKS_SKIP:-0}" = "1" ]; then
+  echo "pre-commit: skipped (OUTER_HOOKS_SKIP=1)"
+  exit 0
+fi
+
+mapfile -d '' -t staged < <(git diff --cached --name-only --no-renames -z --)
+if [ "${#staged[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+if ! scripts/check-secrets.sh --staged; then
+  exit 1
+fi
+
+fail=0
+report() { # $1: name, $2: status ("$3": hint)
+  if [ "$2" -eq 0 ]; then
+    echo "pre-commit: $1 OK${3:+ ($3)}"
+  else
+    echo "pre-commit: FAIL: $1${3:+ ($3)}" >&2
+    fail=1
+  fi
+}
+
+# Check indexed blobs, not unstaged edits or the absence of a file in
+# the worktree. Repository-wide checks below run once when relevant.
+mapfile -d '' -t blobs < <(git diff --cached --name-only --no-renames --diff-filter=ACMT -z --)
+have_shellcheck=0
+if command -v shellcheck >/dev/null 2>&1; then
+  have_shellcheck=1
+fi
+warned_shellcheck=0
+for f in "${blobs[@]}"; do
+  case "$f" in
+    *.rs)
+      # On stdin rustfmt --check reports diffs on stdout but may return 0.
+      if diff=$(git show ":$f" | rustfmt --check --color never --edition 2021) && [ -z "$diff" ]; then
+        report "fmt" 0 "$f"
+      else
+        if [ -n "$diff" ]; then printf '%s\n' "$diff" >&2; fi
+        report "fmt" 1 "$f; run cargo fmt and restage"
+      fi
+      ;;
+    *.sh|.githooks/pre-*)
+      if [ "$have_shellcheck" -eq 1 ]; then
+        if git show ":$f" | shellcheck -; then
+          report "shellcheck" 0 "$f"
+        else
+          report "shellcheck" 1 "$f; fix the findings and restage"
+        fi
+      elif [ "$warned_shellcheck" -eq 0 ]; then
+        echo "pre-commit: WARN: shellcheck not installed, skipping shell checks"
+        warned_shellcheck=1
+      fi
+      ;;
+  esac
+done
+
+paths=$(printf '%s\n' "${staged[@]}")
+if grep -q '^crates/outer/migrations/' <<<"$paths"; then
+  if scripts/check-migrations.sh --staged; then
+    report "migrations" 0
+  else
+    report "migrations" 1
+  fi
+fi
+
+if grep -qE '^(\.github/workflows/.*\.yml|rust-toolchain\.toml|docker/Dockerfile)$' <<<"$paths"; then
+  if scripts/check-pins.sh; then
+    report "pins" 0
+  else
+    report "pins" 1
+  fi
+fi
+
+if grep -q '^web/pages/_landing/' <<<"$paths"; then
+  if (cd web && bun run typecheck:landing); then
+    report "landing typecheck" 0
+  else
+    report "landing typecheck" 1
+  fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+  echo "pre-commit: FAILED (bypass: git commit --no-verify)" >&2
+  exit 1
+fi
+echo "pre-commit: all checks passed (${#staged[@]} staged file(s))"

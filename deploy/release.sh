@@ -18,8 +18,10 @@
 #   refuses at once. The VPS side always uses docker (provision.sh installs
 #   it; compose and `docker load` run there).
 #
-#   Refuses a dirty tree. Builds the image, streams it with save|load (no
-#   registry), then runs the new image's own `outer check-config` on the host
+#   Refuses a dirty tree and a commit without green CI on main (required
+#   jobs rust, hostile-gates, docs, shell; OUTER_RELEASE_UNVERIFIED=1
+#   overrides in an emergency). Builds the image, streams it with save|load
+#   (no registry), then runs the new image's own `outer check-config` on the host
 #   — as a `docker run --rm` one-off with exactly the environment and mounts
 #   the compose `outer` service gets (`--env-file /srv/outer/outer.env`, the
 #   read-only /tls and /data mounts, same OUTER_HOST_ID handling) — BEFORE anything
@@ -67,6 +69,119 @@ SHA="$(git rev-parse --short HEAD)"
     echo "release.sh: unexpected short SHA: $SHA" >&2
     exit 1
 }
+
+FULL_SHA="$(git rev-parse HEAD)"
+[[ "$FULL_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "release.sh: unexpected full SHA: $FULL_SHA" >&2
+    exit 1
+}
+
+# CI gate: refuse a commit without green CI, before any build or ssh work.
+# The gate binds to the real `ci` workflow run for this exact commit: the
+# latest push-to-main run with head_sha == HEAD, then the jobs of its latest
+# attempt. Every required job (rust, hostile-gates, docs, shell) in that
+# attempt must be status=completed with conclusion=success. Binding by
+# head_sha (not by check name alone) keeps a green run on another commit
+# from releasing this one, and reading the latest attempt keeps a stale
+# green attempt from hiding a red rerun. HEAD must also be on origin/main:
+# CI cannot have run on an unpushed commit. OUTER_RELEASE_UNVERIFIED=1 is
+# the sole override; it skips the whole gate with a loud warning and is
+# for emergencies only.
+REQUIRED_CI_CHECKS=(rust hostile-gates docs shell)
+
+# ci_verdict <jobs-json-file> <full-sha>: exit 0 when every required job
+# has at least one row in the attempt and every row for it is
+# completed/success; otherwise print one refusal line per offending job
+# (naming it and how to proceed) and exit 1.
+ci_verdict() {
+    local json_file="$1" sha="$2"
+    local name lines status conclusion bad=0
+    for name in "${REQUIRED_CI_CHECKS[@]}"; do
+        lines="$(jq -r --arg name "$name" \
+            '[.jobs[]? | select(.name == $name) | "\(.status)\t\(.conclusion)"] | .[]' \
+            "$json_file")"
+        if [[ -z "$lines" ]]; then
+            echo "release.sh: refusing to release $sha: CI check '$name' has no run on this commit (push the commit first, then wait for CI to run; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+            bad=1
+        else
+            while IFS=$'\t' read -r status conclusion; do
+                if [[ "$status" != "completed" ]]; then
+                    echo "release.sh: refusing to release $sha: CI check '$name' is still $status (wait for CI to finish; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+                    bad=1
+                    break
+                elif [[ "$conclusion" != "success" ]]; then
+                    echo "release.sh: refusing to release $sha: CI check '$name' concluded '$conclusion' (fix CI first, then release the green commit; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+                    bad=1
+                    break
+                fi
+            done <<<"$lines"
+        fi
+    done
+    return "$bad"
+}
+
+if [[ "${OUTER_RELEASE_UNVERIFIED:-}" == "1" ]]; then
+    echo "release.sh: WARNING: releasing $FULL_SHA without green CI (OUTER_RELEASE_UNVERIFIED=1); use only in an emergency" >&2
+else
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "release.sh: refusing to release $FULL_SHA: 'jq' is not on PATH (needed to read CI workflow runs; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    if ! command -v gh >/dev/null 2>&1; then
+        echo "release.sh: refusing to release $FULL_SHA: 'gh' is not on PATH (install gh and run 'gh auth login' so the gate can check CI; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main 2>/dev/null; then
+        echo "release.sh: refusing to release $FULL_SHA: HEAD is not on origin/main (push the commit first so CI can run on it; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    if ! gh auth status >/dev/null 2>&1; then
+        echo "release.sh: refusing to release $FULL_SHA: 'gh' is not authenticated (run 'gh auth login' so the gate can check CI; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    RUNS_JSON="$(mktemp)"
+    JOBS_JSON="$(mktemp)"
+    # shellcheck disable=SC2064
+    trap "rm -f '$RUNS_JSON' '$JOBS_JSON'" EXIT
+    if ! gh api "repos/ryuzcorp/outer/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$FULL_SHA&per_page=1" >"$RUNS_JSON" 2>/dev/null; then
+        echo "release.sh: refusing to release $FULL_SHA: cannot read CI workflow runs from GitHub for $FULL_SHA (push the commit first so CI can run on it, and check 'gh auth status'; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    if ! jq -e '.workflow_runs | type == "array"' "$RUNS_JSON" >/dev/null 2>&1; then
+        echo "release.sh: refusing to release $FULL_SHA: CI workflow-runs payload for $FULL_SHA is not a workflow-runs object (check 'gh auth status'; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    RUN_ROW="$(jq -c '.workflow_runs[0] // empty' "$RUNS_JSON")"
+    if [[ -z "$RUN_ROW" ]]; then
+        echo "release.sh: refusing to release $FULL_SHA: no CI run for $FULL_SHA on a push to main yet (push the commit first, then wait for CI to run; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    RUN_SHA="$(jq -r '.head_sha // empty' <<<"$RUN_ROW")"
+    RUN_BRANCH="$(jq -r '.head_branch // empty' <<<"$RUN_ROW")"
+    RUN_EVENT="$(jq -r '.event // empty' <<<"$RUN_ROW")"
+    if [[ "$RUN_SHA" != "$FULL_SHA" || "$RUN_BRANCH" != "main" || "$RUN_EVENT" != "push" ]]; then
+        echo "release.sh: refusing to release $FULL_SHA: latest CI run is for head_sha=$RUN_SHA on $RUN_EVENT to $RUN_BRANCH, not a push of $FULL_SHA to main (wait for CI on this commit; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    RUN_ID="$(jq -r '.id // empty' <<<"$RUN_ROW")"
+    RUN_ATTEMPT="$(jq -r '.run_attempt // empty' <<<"$RUN_ROW")"
+    if [[ -z "$RUN_ID" || -z "$RUN_ATTEMPT" ]]; then
+        echo "release.sh: refusing to release $FULL_SHA: CI run for $FULL_SHA names no run id or attempt (check 'gh auth status'; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    # Every jobs page, merged into one {jobs: [...]}: a rerun attempt can
+    # page, and a required job may sit on a later one.
+    if ! gh api --paginate "repos/ryuzcorp/outer/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" 2>/dev/null \
+        | jq -se 'select(length > 0 and all(.[]; (.jobs | type) == "array")) | {jobs: [.[].jobs[]]}' >"$JOBS_JSON" 2>/dev/null; then
+        echo "release.sh: refusing to release $FULL_SHA: cannot read CI jobs from GitHub for run $RUN_ID attempt $RUN_ATTEMPT (check 'gh auth status'; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+    ci_verdict "$JOBS_JSON" "$FULL_SHA" || exit 1
+    if ! jq -e '.status == "completed" and .conclusion == "success"' <<<"$RUN_ROW" >/dev/null; then
+        echo "release.sh: refusing to release $FULL_SHA: CI workflow run $RUN_ID attempt $RUN_ATTEMPT has not completed successfully (wait or fix CI first; or OUTER_RELEASE_UNVERIFIED=1 to override in an emergency)" >&2
+        exit 1
+    fi
+fi
 
 # Migrations are append-only. sqlx refuses to boot when an applied
 # migration's file is gone or its bytes changed (its checksum is the

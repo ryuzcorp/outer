@@ -98,11 +98,13 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          # Full history: scripts/check-migrations.sh diffs shipped migrations
-          # against the merge base with origin/main.
+          # Migration immutability compares against the previous main tip
+          # on push and the PR base on pull requests.
           fetch-depth: 0
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-      - run: shellcheck deploy/*.sh scripts/*.sh
+      - run: shellcheck .githooks/pre-{commit,push} deploy/*.sh scripts/*.sh
       - run: bash deploy/test-release-preflight.sh
       - run: scripts/check-pins.sh
       - run: scripts/check-migrations.sh
+        env:
+          OUTER_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

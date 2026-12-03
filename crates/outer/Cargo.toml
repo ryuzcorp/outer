@@ -29,6 +29,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
 libc = "0.2"
 maud = "0.27.0"
+outer-guards = { path = "../outer-guards" }
 oxc_allocator = "0.155"
 oxc_ast = "0.155"
 oxc_ast_visit = "0.155"

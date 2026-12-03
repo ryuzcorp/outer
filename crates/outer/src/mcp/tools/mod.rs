@@ -390,7 +390,7 @@ pub async fn check_build_quota(
         .await
         .map_err(internal)?;
     let limit_ms = crate::limits::build_ms_limit(&plan);
-    if used_ms >= limit_ms {
+    if crate::limits::build_quota_refuses(used_ms, limit_ms) {
         let used_min = used_ms / 60_000;
         let resets_at = resets_at_utc();
         return Err(with_plans(

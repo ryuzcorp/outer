@@ -1732,6 +1732,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "maud",
+ "outer-guards",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -1762,6 +1763,10 @@ dependencies = [
  "zip",
  "zstd",
 ]
+
+[[package]]
+name = "outer-guards"
+version = "0.1.0"
 
 [[package]]
 name = "outref"

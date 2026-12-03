@@ -7,6 +7,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 dir=crates/outer/migrations
+case "${1:-}" in
+  "") staged=0 ;;
+  --staged) staged=1 ;;
+  *) echo "usage: $0 [--staged]" >&2; exit 2 ;;
+esac
 
 status=0
 fail() {
@@ -14,9 +19,17 @@ fail() {
   status=1
 }
 
-if [ ! -d "$dir" ]; then
-  fail "$dir: directory not found"
-  exit 1
+if [ "$staged" -eq 1 ]; then
+  paths=$(git ls-files --cached -- "$dir/")
+elif [ -d "$dir" ]; then
+  paths=$(for path in "$dir"/*; do
+    if [ -e "$path" ]; then printf '%s\n' "$path"; fi
+  done)
+else
+  paths=""
+fi
+if [ -z "$paths" ]; then
+  fail "$dir: no migration files found"
 fi
 
 # entries holds one "NNNN file" line per well-named file; bad holds the rest.
@@ -24,11 +37,7 @@ entries=""
 bad=""
 count=0
 
-for path in "$dir"/*; do
-  if [ ! -e "$path" ]; then
-    fail "$dir: no migration files found"
-    break
-  fi
+while IFS= read -r path; do
   file=${path##*/}
   if printf '%s\n' "$file" | grep -Eq '^[0-9]{4}_[a-z][a-z0-9_]*\.sql$'; then
     num=${file%%_*}
@@ -45,7 +54,9 @@ for path in "$dir"/*; do
     bad="$bad$file
 "
   fi
-done
+done <<EOF
+$paths
+EOF
 
 suggestion=0001
 if [ "$count" -gt 0 ]; then
@@ -101,12 +112,15 @@ $bad
 EOF
 fi
 
-# A migration merged to origin/main is shipped. Comparing against the merge
-# base (not HEAD~1) keeps this quiet on push-to-main runs, where the new
-# migrations show as added. Needs full history (fetch-depth: 0 in CI);
-# without a merge base this check is skipped, the naming checks still run.
-if base=$(git merge-base origin/main HEAD 2>/dev/null); then
-  rewritten=$(git diff --name-only --diff-filter=DMR "$base" HEAD -- "$dir")
+# A migration already on main is shipped. CI supplies the base of its PR
+# or the previous main tip (origin/main already points at HEAD on pushes).
+# Local checks use the common ancestor with the most recently fetched main.
+if base=$(git merge-base "${OUTER_MIGRATION_BASE:-origin/main}" HEAD 2>/dev/null); then
+  if [ "$staged" -eq 1 ]; then
+    rewritten=$(git diff --cached --name-only --no-renames --diff-filter=DMT "$base" -- "$dir")
+  else
+    rewritten=$(git diff --name-only --no-renames --diff-filter=DMT "$base" HEAD -- "$dir")
+  fi
   while IFS= read -r path; do
     if [ -n "$path" ]; then
       fail "$path was already merged to origin/main; never edit or rename a shipped migration, add a new one instead"
@@ -115,7 +129,11 @@ if base=$(git merge-base origin/main HEAD 2>/dev/null); then
 $rewritten
 EOF
 else
-  echo "check-migrations: no merge base with origin/main; skipping shipped-migration check"
+  if [ -n "${OUTER_MIGRATION_BASE:-}" ]; then
+    fail "could not resolve migration base $OUTER_MIGRATION_BASE"
+  else
+    echo "check-migrations: no merge base with origin/main; skipping shipped-migration check"
+  fi
 fi
 
 if [ "$status" -eq 0 ]; then

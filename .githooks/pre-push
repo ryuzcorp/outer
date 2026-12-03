@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# pre-push: runs only when the push updates refs/heads/main. Reads pushed
+# refs from stdin (local-ref local-sha remote-ref remote-sha per line).
+# Other branches: no-op. Bypass: git push --no-verify, or OUTER_HOOKS_SKIP=1.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if [ "${OUTER_HOOKS_SKIP:-0}" = "1" ]; then
+  echo "pre-push: skipped (OUTER_HOOKS_SKIP=1)"
+  exit 0
+fi
+
+zero=0000000000000000000000000000000000000000
+empty=4b825dc642cb6eb9a060e54bf8d69288fbee4904 # empty tree
+files=""
+while read -r _local_ref local_sha remote_ref remote_sha; do
+  [ -z "${remote_ref:-}" ] && continue
+  [ "$remote_ref" != "refs/heads/main" ] && continue
+  case "$local_sha" in "$zero"*) continue ;; esac # delete: nothing to check
+  case "$remote_sha" in "$zero"*) base=$empty ;; *) base=$remote_sha ;; esac
+  files+=$'\n'$(git diff --name-only "$base" "$local_sha" --)
+done
+
+changed=$(printf '%s\n' "$files" | grep -v '^$' || true)
+if [ -z "$changed" ]; then
+  echo "pre-push: no main update, nothing to run"
+  exit 0
+fi
+count=$(printf '%s\n' "$changed" | wc -l)
+
+fail=0
+ran=()
+if grep -Eq '(\.rs$|(^|/)(Cargo\.(lock|toml)|rust-toolchain\.toml)$)' <<<"$changed"; then
+  if cargo clippy --all-targets --locked -- -D warnings; then
+    ran+=("clippy OK")
+  else
+    ran+=("clippy FAILED"); fail=1
+  fi
+fi
+if grep -q '^web/' <<<"$changed"; then
+  if (cd web && bun run build && bun ./scripts/check-landing-links.mjs); then
+    ran+=("web build OK")
+  else
+    ran+=("web build FAILED"); fail=1
+  fi
+fi
+if [ "${#ran[@]}" -eq 0 ]; then
+  ran+=("no Rust/web changes, nothing to run")
+fi
+echo "pre-push: main ($count file(s)): ${ran[*]}"
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+exit 0

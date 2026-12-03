@@ -1430,19 +1430,7 @@ pub(crate) fn layout(title: &str, body: Markup) -> Markup {
 /// characters). Anything else falls back to `/console`, so an attacker
 /// cannot turn sign-in into an open redirect.
 fn safe_next(next: Option<&str>) -> String {
-    let Some(next) = next else {
-        return "/console".to_string();
-    };
-    let local = next.starts_with('/')
-        && !next.starts_with("//")
-        && !next.contains('\\')
-        && !next.contains("://")
-        && !next.chars().any(char::is_control);
-    if local {
-        next.to_string()
-    } else {
-        "/console".to_string()
-    }
+    outer_guards::safe_next(next)
 }
 
 /// Hidden inputs carrying first-touch signup attribution through the

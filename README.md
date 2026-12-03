@@ -79,7 +79,20 @@ OUTER_STORE=memory cargo run -- serve
 curl http://127.0.0.1:8080/ready
 ```
 
-`OUTER_STORE=memory` keeps bucket objects (git bundles, state snapshots) in process, so they vanish on restart. Only the SQLite file in `OUTER_DATA` persists. That's fine for local development. Production uses a Cloudflare R2 bucket (`OUTER_R2_ENDPOINT`, `OUTER_R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`). `outer check-config` prints every configuration problem at once.
+### Workflow
+
+Maintainers push directly to `main`; CI (`.github/workflows/ci.yml`) runs on
+every push to `main` and on pull requests. Enable the fast local gates once
+per checkout:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Pre-commit checks staged Rust and shell files and looks for live credentials.
+It also runs migration, pin and landing checks when those paths are staged.
+Pre-push runs clippy and the web build for relevant changes to `main`.
+`deploy/release.sh` requires green CI for the exact commit pushed to `main`.
 
 ## License
 

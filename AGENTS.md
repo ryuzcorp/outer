@@ -36,7 +36,10 @@ Localhost `serve` warns and runs without the per-app nft egress policy
 (`table inet outer` needs root + `CAP_NET_ADMIN`); `OUTER_EGRESS_FIREWALL=off`
 above silences it. Production refuses to boot without the policy.
 
-CI (`.github/workflows/ci.yml`) runs exactly the first three. A PR is ready when they pass locally. Web console unit tests: `cd web && bun test pages/console` (also runs in CI's docs job).
+CI (`.github/workflows/ci.yml`) runs those checks on every push to `main` and
+on PRs. Pre-commit checks staged Rust and shell blobs, scans the staged diff
+for secrets, and runs migration/pin/landing checks when those paths are staged.
+Web console unit tests: `cd web && bun test pages/console` (also in CI's docs job).
 
 ## Hostile suite (spec §12.7 beta gate)
 
@@ -44,8 +47,8 @@ Hostile fixtures live in `e2e/hostile/` (`manifest.json` names every probe;
 `worker.js` + `build-probe.mjs` + `r2-probe.mjs` try to escape). The harness
 is `crates/outer/tests/hostile.rs`, in two layers:
 
-- **Safe** (`cargo test --locked hostile`, runs in CI on every PR touching
-  `fleet/`, `deploy/`, `store/credentials.rs` or the Dockerfile): asserts the
+- **Safe** (`cargo test --locked hostile`, runs in CI on PRs and pushes to
+  `main` touching `fleet/`, `deploy/`, `store/credentials.rs` or the Dockerfile):
   generated sandbox config for each fixture category — nft ruleset, cgroup
   limits, the fleet's two credential grants (read-write state prefixes,
   read-only `deploy/` + `deploy-blobs/`, so no fleet credential can publish),
@@ -86,4 +89,4 @@ relevant behavior adds a fixture probe first, then the containment.
 - **Errors.** `anyhow` inside modules. Typed `thiserror` enums where a caller must branch (for example `git::commit::CommitError`).
 - **Style** (Noite's "ryu" dialect): `let … else` over `?` inside expressions, positional `format!` arguments, early returns.
 - **Tests.** Deterministic, no network, no root. Privileged paths (uid drop, real cgroupfs, nft) are `#[ignore]` with a reason. Test behavior a caller would notice, never wiring.
-- **Git.** One branch and one PR per item. Never push to `main`. The agent squash-merges its own PR once CI is green and review threads are handled (owner, 2026-10-23); an item is done only when it is on `main`.
+- **Git.** Maintainers push routine changes directly to `main` (one commit per item; PRs for outside contributors and risky changes). Enable the local hooks once per clone: `git config core.hooksPath .githooks` (shared across worktrees). `deploy/release.sh` requires green `ci` for that exact SHA's push to `main`; `OUTER_RELEASE_UNVERIFIED=1` overrides in an emergency.

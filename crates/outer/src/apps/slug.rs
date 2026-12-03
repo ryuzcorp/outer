@@ -30,13 +30,6 @@ static BRANDS: std::sync::LazyLock<Vec<(&'static str, bool)>> = std::sync::LazyL
     entries
 });
 
-/// Slugs that would collide with platform routes or invite abuse (spec §7.1).
-/// Checked before the shape rule so the error names the real problem.
-const RESERVED_SLUGS: &[&str] = &[
-    "www", "mcp", "api", "app", "git", "admin", "auth", "oauth", "login", "billing", "docs",
-    "help", "status", "mail", "static", "cdn", "outer", "abuse", "ilha", "ssh",
-];
-
 /// Why a slug was refused. Every message tells the calling agent what to change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SlugError {
@@ -132,19 +125,12 @@ pub fn validate_slug(slug: &str) -> Result<(), SlugError> {
             len: chars,
         });
     }
-    if RESERVED_SLUGS.contains(&slug) {
+    // Reserved names and the preview suffix refuse before the shape rule so
+    // the error names the real problem; single source: `outer-guards`.
+    if outer_guards::slug_is_reserved(slug) {
         return Err(SlugError::Reserved(slug.to_string()));
     }
-    // Preview hosts live at `<slug>--preview`: no app may claim that shape,
-    // or its live URL and its preview URL would collide on one hostname.
-    if slug.ends_with(crate::preview::PREVIEW_HOST_SUFFIX) {
-        return Err(SlugError::Reserved(slug.to_string()));
-    }
-    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        // Static invariant: a compile-time literal, so construction never fails.
-        regex::Regex::new(r"^[a-z0-9]([a-z0-9\-]{0,46}[a-z0-9])?$").expect("slug re")
-    });
-    if !RE.is_match(slug) {
+    if !outer_guards::slug_shape_ok(slug) {
         return Err(SlugError::BadShape(slug.to_string()));
     }
     if let Some(entry) = brand_hit(slug) {
@@ -270,8 +256,34 @@ mod tests {
     #[test]
     fn every_reserved_slug_is_refused() {
         for slug in [
-            "www", "mcp", "api", "app", "git", "admin", "auth", "oauth", "login", "billing",
-            "docs", "help", "status", "mail", "static", "cdn", "outer", "abuse", "ilha", "ssh",
+            "www",
+            "mcp",
+            "api",
+            "app",
+            "git",
+            "admin",
+            "auth",
+            "oauth",
+            "login",
+            "billing",
+            "docs",
+            "help",
+            "status",
+            "mail",
+            "static",
+            "cdn",
+            "outer",
+            "abuse",
+            "ilha",
+            "ssh",
+            "console",
+            "keys",
+            "account",
+            "dashboard",
+            "support",
+            "security",
+            "privacy",
+            "terms",
         ] {
             assert_eq!(
                 validate_slug(slug),

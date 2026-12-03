@@ -86,9 +86,6 @@ pub fn router(state: AppState) -> Router {
 /// future verifiers) need a host file, never a release. Anything rejected
 /// falls through to the site exactly as today.
 const WELL_KNOWN_PREFIX: &str = "/.well-known/";
-/// Bounds keeping one verification read small and host-shaped.
-const WELL_KNOWN_MAX_REST_BYTES: usize = 256;
-const WELL_KNOWN_MAX_SEGMENTS: usize = 4;
 const WELL_KNOWN_MAX_FILE_BYTES: usize = 64 * 1024;
 /// Google Connected Apps domain verification path: the configured tokens
 /// serve here as `{"verification_tokens":[...]}` JSON.
@@ -113,7 +110,7 @@ async fn serve_well_known_file(
     use std::os::unix::fs::OpenOptionsExt as _;
     use tokio::io::AsyncReadExt as _;
     let rest = path.strip_prefix(WELL_KNOWN_PREFIX)?;
-    if !valid_well_known_rest(rest) {
+    if !outer_guards::valid_well_known_rest(rest) {
         return None;
     }
     // A symlinked base is refused outright rather than resolved, so the
@@ -195,33 +192,6 @@ async fn serve_well_known_file(
         "no-store".parse().expect("static cache value parses"),
     );
     Some(res)
-}
-
-/// The raw remainder must be at most 256 bytes in at most 4 `/`-separated
-/// segments of `[A-Za-z0-9._-]+`, none empty and none `.`/`..`. Raw means
-/// still percent-encoded here (`%` is not in the alphabet), so an encoded
-/// traversal (`%2e%2e`) never decodes into anything else.
-fn valid_well_known_rest(rest: &str) -> bool {
-    if rest.is_empty() || rest.len() > WELL_KNOWN_MAX_REST_BYTES {
-        return false;
-    }
-    let mut segments = 0;
-    for segment in rest.split('/') {
-        segments += 1;
-        if segments > WELL_KNOWN_MAX_SEGMENTS {
-            return false;
-        }
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return false;
-        }
-        if !segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
-        {
-            return false;
-        }
-    }
-    true
 }
 
 /// Platform-host fallback: auth-owned paths (OAuth, well-known discovery)

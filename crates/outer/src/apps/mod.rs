@@ -580,7 +580,7 @@ async fn create_inner(
         .map_err(internal)?
         .unwrap_or(0);
     let used = owned.max(0) as u64;
-    if used >= app_limit {
+    if crate::limits::app_quota_refuses(used, app_limit) {
         return Err(CreateError::Quota {
             limit: app_limit,
             used,

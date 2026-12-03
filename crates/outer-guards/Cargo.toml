@@ -1,0 +1,10 @@
+[package]
+name = "outer-guards"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Dependency-free pure guard functions for Outer. The canonical home of the plan-limit table, slug shape rules, redirect/host validation and attribution sanitizers; the `outer` crate delegates to these."
+repository = "https://github.com/ryuzcorp/outer"
+publish = false
+

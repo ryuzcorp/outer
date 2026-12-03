@@ -1,8 +1,9 @@
 //! Plan limits (spec §3, owner-set 2026-10-26): one table feeding
 //! enforcement, `whoami`, `/llms.txt` and error messages.
 //!
-//! Every number below is the approved 2026-10-26 table. Enforcement reads
-//! these functions, never a second copy of the number:
+//! The approved 2026-10-26 numbers live in `outer-guards` (re-exported
+//! below, so Kani proves the admission predicates on them). Enforcement
+//! reads these functions, never a second copy of the number:
 //! - apps/changes/build minutes/collaborators/storage: hard refusals
 //!   (`quota_exceeded`, §8.3) at the call sites in [`crate::mcp::tools`],
 //!   [`crate::apps`], [`crate::collaborators`], [`crate::deploy`] and the
@@ -15,221 +16,23 @@
 //! cap (sustained, not a spike) the operator reviews the app by hand; the
 //! per-app nft counters stay observability only.
 
-use std::time::Duration;
+pub use outer_guards::{
+    app_limit, app_quota_refuses, backups_keep, build_minutes_limit, build_ms_limit,
+    build_quota_refuses, change_limit, collaborator_limit, d1_cap_bytes, is_pro, log_retention_ms,
+    notify_limit, r2_cap_bytes, requests_cap, sleep_after, storage_freezes, FREE_APPS,
+    FREE_BACKUPS_KEEP, FREE_BUILD_MINUTES_PER_DAY, FREE_CHANGES_PER_DAY, FREE_COLLABORATORS,
+    FREE_D1_BYTES, FREE_LOG_RETENTION_MS, FREE_NOTIFY_PER_DAY, FREE_R2_BYTES,
+    FREE_REQUESTS_PER_MONTH, FREE_SLEEP_AFTER, NOTIFY_SHARE_OF_EMAIL_BUDGET, PRO_APPS,
+    PRO_BACKUPS_KEEP, PRO_BUILD_MINUTES_PER_DAY, PRO_CHANGES_PER_DAY, PRO_COLLABORATORS,
+    PRO_D1_BYTES, PRO_LOG_RETENTION_MS, PRO_NOTIFY_PER_DAY, PRO_R2_BYTES, PRO_REQUESTS_PER_MONTH,
+    REQUESTS_ABUSE_MULTIPLE,
+};
 
 use chrono::Datelike as _;
 
 use crate::auth::EmailSender;
 use crate::billing::BillingState;
 use crate::store::Store;
-
-/// Free unless the `user` row says `pro`.
-pub fn is_pro(plan: &str) -> bool {
-    plan == "pro"
-}
-
-// ---------------------------------------------------------------------------
-// Apps, code changes, build minutes
-// ---------------------------------------------------------------------------
-
-/// App slots: Free 2, Pro 20. Enforced in [`crate::apps::create`] and the
-/// MCP early check.
-pub const FREE_APPS: u64 = 2;
-/// App slots: Free 2, Pro 20. Enforced in [`crate::apps::create`] and the
-/// MCP early check.
-pub const PRO_APPS: u64 = 20;
-
-/// Code changes per UTC day: Free 40, Pro 1,000 (fair use).
-pub const FREE_CHANGES_PER_DAY: u64 = 40;
-/// Code changes per UTC day: Free 40, Pro 1,000 (fair use).
-pub const PRO_CHANGES_PER_DAY: u64 = 1_000;
-
-/// Build minutes per UTC day: Free 30, Pro 300. Charged from the deploy
-/// pipeline's install+build wall time; a build in flight always finishes.
-pub const FREE_BUILD_MINUTES_PER_DAY: u64 = 30;
-/// Build minutes per UTC day: Free 30, Pro 300. Charged from the deploy
-/// pipeline's install+build wall time; a build in flight always finishes.
-pub const PRO_BUILD_MINUTES_PER_DAY: u64 = 300;
-
-pub fn app_limit(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_APPS
-    } else {
-        FREE_APPS
-    }
-}
-
-pub fn change_limit(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_CHANGES_PER_DAY
-    } else {
-        FREE_CHANGES_PER_DAY
-    }
-}
-
-pub fn build_minutes_limit(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_BUILD_MINUTES_PER_DAY
-    } else {
-        FREE_BUILD_MINUTES_PER_DAY
-    }
-}
-
-/// The build-minutes cap in ms, for comparing against `usage_day.build_ms`.
-pub fn build_ms_limit(plan: &str) -> u64 {
-    build_minutes_limit(plan) * 60_000
-}
-
-// ---------------------------------------------------------------------------
-// Sleep
-// ---------------------------------------------------------------------------
-
-/// Free fleets sleep after 15 minutes idle (cold start on next request).
-/// The sweep's startup guard stays on the host value, so a fleet younger
-/// than that never sleeps whatever the plan says.
-pub const FREE_SLEEP_AFTER: Duration = Duration::from_secs(15 * 60);
-
-/// Pro fleets keep the existing keep-warm behaviour; a Pro app without
-/// keep-warm keeps the current host idle time (the `OUTER_SLEEP_AFTER_S`
-/// default, 30 minutes), passed in by the caller.
-pub fn sleep_after(plan: &str, pro_default: Duration) -> Duration {
-    if is_pro(plan) {
-        pro_default
-    } else {
-        FREE_SLEEP_AFTER
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Collaborators
-// ---------------------------------------------------------------------------
-
-/// Collaborators per app: Pro-only, up to 10 per app. Downgrade keeps the
-/// rows; every collaborator pauses until upgrade.
-pub const FREE_COLLABORATORS: u64 = 0;
-/// Collaborators per app: Pro-only, up to 10 per app. Downgrade keeps the
-/// rows; every collaborator pauses until upgrade.
-pub const PRO_COLLABORATORS: u64 = 10;
-
-pub fn collaborator_limit(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_COLLABORATORS
-    } else {
-        FREE_COLLABORATORS
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Retention: logs, errors, backups
-// ---------------------------------------------------------------------------
-
-/// Agent-action log, metrics and error history: Free 24 h, Pro 30 days.
-pub const FREE_LOG_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
-/// Agent-action log, metrics and error history: Free 24 h, Pro 30 days.
-pub const PRO_LOG_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-
-pub fn log_retention_ms(plan: &str) -> i64 {
-    if is_pro(plan) {
-        PRO_LOG_RETENTION_MS
-    } else {
-        FREE_LOG_RETENTION_MS
-    }
-}
-
-/// Daily D1 dumps kept: Free 3, Pro 30 (any-day restore from the kept set).
-pub const FREE_BACKUPS_KEEP: i64 = 3;
-/// Daily D1 dumps kept: Free 3, Pro 30 (any-day restore from the kept set).
-pub const PRO_BACKUPS_KEEP: i64 = 30;
-
-pub fn backups_keep(plan: &str) -> i64 {
-    if is_pro(plan) {
-        PRO_BACKUPS_KEEP
-    } else {
-        FREE_BACKUPS_KEEP
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Storage
-// ---------------------------------------------------------------------------
-
-/// D1 bytes per app: Free 100 MB, Pro 5 GB. Writes refused at the cap;
-/// nothing is ever deleted.
-pub const FREE_D1_BYTES: u64 = 100 * 1024 * 1024;
-/// D1 bytes per app: Free 100 MB, Pro 5 GB. Writes refused at the cap;
-/// nothing is ever deleted.
-pub const PRO_D1_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-
-/// R2 bytes per app: Free 250 MB, Pro 25 GB. Writes refused at the cap;
-/// nothing is ever deleted.
-pub const FREE_R2_BYTES: u64 = 250 * 1024 * 1024;
-/// R2 bytes per app: Free 250 MB, Pro 25 GB. Writes refused at the cap;
-/// nothing is ever deleted.
-pub const PRO_R2_BYTES: u64 = 25 * 1024 * 1024 * 1024;
-
-pub fn d1_cap_bytes(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_D1_BYTES
-    } else {
-        FREE_D1_BYTES
-    }
-}
-
-pub fn r2_cap_bytes(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_R2_BYTES
-    } else {
-        FREE_R2_BYTES
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Requests (soft)
-// ---------------------------------------------------------------------------
-
-/// Requests per calendar month: Free soft 100k, Pro soft 5M. At the cap the
-/// owner gets one email per month with an upgrade ask; the app keeps
-/// serving. No pausing.
-pub const FREE_REQUESTS_PER_MONTH: u64 = 100_000;
-/// Requests per calendar month: Free soft 100k, Pro soft 5M. At the cap the
-/// owner gets one email per month with an upgrade ask; the app keeps
-/// serving. No pausing.
-pub const PRO_REQUESTS_PER_MONTH: u64 = 5_000_000;
-
-/// Past this multiple of the monthly cap the operator reviews the app by
-/// hand. Documented, never automatic.
-pub const REQUESTS_ABUSE_MULTIPLE: u64 = 10;
-
-pub fn requests_cap(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_REQUESTS_PER_MONTH
-    } else {
-        FREE_REQUESTS_PER_MONTH
-    }
-}
-
-/// Notification emails per owner account per UTC day, counted per delivered
-/// recipient email (feature F3): Free 20, Pro 500. The app's owner and its
-/// opted-in collaborators share the owner's budget; over the cap the
-/// endpoint refuses with `notify_limit` linking the plans page.
-pub const FREE_NOTIFY_PER_DAY: u64 = 20;
-/// Notification emails per owner account per UTC day, counted per delivered
-/// recipient email (feature F3): Free 20, Pro 500.
-pub const PRO_NOTIFY_PER_DAY: u64 = 500;
-
-pub fn notify_limit(plan: &str) -> u64 {
-    if is_pro(plan) {
-        PRO_NOTIFY_PER_DAY
-    } else {
-        FREE_NOTIFY_PER_DAY
-    }
-}
-
-/// Share of the platform's monthly email budget (`EMAIL_MONTHLY_CAP`,
-/// shared with sign-in codes) notify may consume before it stops to leave
-/// room for sign-in: at half the cap the endpoint refuses with 503
-/// `notify_unavailable` until the next UTC month.
-pub const NOTIFY_SHARE_OF_EMAIL_BUDGET: f64 = 0.5;
 
 /// UTC day (`usage_day.day`).
 pub(crate) fn today_utc() -> String {
@@ -577,7 +380,8 @@ pub async fn check_storage(deps: &LimitsSweep, now_ms: i64) -> anyhow::Result<(u
                 r2_cap / 1_048_576
             ));
         }
-        if over.is_empty() {
+        // The proven predicate decides; `over` only words the alert.
+        if !storage_freezes(d1, d1_cap, r2, r2_cap) {
             if app.storage_frozen_at.is_some() && unfreeze_storage(&deps.pool, &app.id).await? {
                 unfrozen += 1;
             }
