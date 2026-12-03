@@ -1445,7 +1445,36 @@ fn safe_next(next: Option<&str>) -> String {
     }
 }
 
-fn email_form(error: Option<&str>, password_error: Option<&str>, next: &str) -> Markup {
+/// Hidden inputs carrying first-touch signup attribution through the
+/// sign-in forms (`utm_source`, `utm_medium`, `utm_campaign`, `ref`,
+/// `src_ref`, `src_lang`). Only known values ride along; the server
+/// re-validates everything before storing it on the new account.
+fn attribution_inputs(attr: &crate::auth::attribution::SignupAttribution) -> Markup {
+    html! {
+        @if let Some(source) = &attr.source { input type="hidden" name="utm_source" value=(source); }
+        @if let Some(medium) = &attr.medium { input type="hidden" name="utm_medium" value=(medium); }
+        @if let Some(campaign) = &attr.campaign { input type="hidden" name="utm_campaign" value=(campaign); }
+        @if let Some(referrer) = &attr.referrer { input type="hidden" name="src_ref" value=(referrer); }
+        @if let Some(lang) = &attr.lang { input type="hidden" name="src_lang" value=(lang); }
+    }
+}
+
+/// The `ref` tag counterpart: `from_query` folds it into `source`, so its
+/// sanitized value rides along to survive a later step's rebuild.
+fn ref_input(ref_tag: Option<&str>) -> Markup {
+    let tag = ref_tag.and_then(crate::auth::attribution::sanitize_tag);
+    html! {
+        @if let Some(tag) = tag { input type="hidden" name="ref" value=(tag); }
+    }
+}
+
+fn email_form(
+    error: Option<&str>,
+    password_error: Option<&str>,
+    next: &str,
+    attr: &crate::auth::attribution::SignupAttribution,
+    ref_tag: Option<&str>,
+) -> Markup {
     layout(
         "Sign in",
         html! {
@@ -1456,6 +1485,8 @@ fn email_form(error: Option<&str>, password_error: Option<&str>, next: &str) -> 
             form method="post" action="/console/sign-in" {
                 input type="hidden" name="step" value="email";
                 input type="hidden" name="next" value=(next);
+                (attribution_inputs(attr))
+                (ref_input(ref_tag))
                 label {
                     "Email" br;
                     input type="email" name="email" required autocomplete="email"
@@ -1472,6 +1503,8 @@ fn email_form(error: Option<&str>, password_error: Option<&str>, next: &str) -> 
             form method="post" action="/console/sign-in" {
                 input type="hidden" name="step" value="password";
                 input type="hidden" name="next" value=(next);
+                (attribution_inputs(attr))
+                (ref_input(ref_tag))
                 label {
                     "Email" br;
                     input type="email" name="email" required autocomplete="username"
@@ -1489,7 +1522,13 @@ fn email_form(error: Option<&str>, password_error: Option<&str>, next: &str) -> 
     )
 }
 
-fn code_form(email: &str, error: Option<&str>, next: &str) -> Markup {
+fn code_form(
+    email: &str,
+    error: Option<&str>,
+    next: &str,
+    attr: &crate::auth::attribution::SignupAttribution,
+    ref_tag: Option<&str>,
+) -> Markup {
     layout(
         "Enter code",
         html! {
@@ -1501,6 +1540,8 @@ fn code_form(email: &str, error: Option<&str>, next: &str) -> Markup {
                 input type="hidden" name="step" value="code";
                 input type="hidden" name="email" value=(email);
                 input type="hidden" name="next" value=(next);
+                (attribution_inputs(attr))
+                (ref_input(ref_tag))
                 label {
                     "Code" br;
                     input type="text" name="code" required inputmode="numeric"
@@ -1576,7 +1617,9 @@ fn request_ip(
 
 /// `GET /console/sign-in`: a signed-in session with current terms skips
 /// straight to `next` (or `/console`); a session owing terms sees the terms
-/// step; else the email form. `next` must be a local path.
+/// step; else the email form. `next` must be a local path. Signup
+/// attribution (`utm_source`, `ref`, `src_ref`, `src_lang`, …) rides hidden
+/// fields from here through the `code`/`password` step to account creation.
 async fn sign_in_get(
     State(state): State<super::AppState>,
     headers: HeaderMap,
@@ -1596,7 +1639,24 @@ async fn sign_in_get(
             );
         }
     }
-    page(StatusCode::OK, email_form(None, None, &target), None)
+    let attr = attribution_of(&query);
+    page(
+        StatusCode::OK,
+        email_form(
+            None,
+            None,
+            &target,
+            &attr,
+            query.get("ref").map(String::as_str),
+        ),
+        None,
+    )
+}
+
+/// First-touch signup attribution from sign-in params, or empty when none
+/// arrived. The account-creating steps re-validate before storing.
+fn attribution_of(params: &HashMap<String, String>) -> crate::auth::attribution::SignupAttribution {
+    crate::auth::attribution::SignupAttribution::from_query(params).unwrap_or_default()
 }
 
 /// `POST /console/sign-in`: one step per form (`email` → `code`, or
@@ -1620,6 +1680,8 @@ async fn sign_in_post(
                 Some("Open the sign-in page on outer.now and try again."),
                 None,
                 "/console",
+                &crate::auth::attribution::SignupAttribution::default(),
+                None,
             ),
             None,
         );
@@ -1627,13 +1689,23 @@ async fn sign_in_post(
     let mcp = &state.mcp;
     let ip = request_ip(&headers, mcp.auth.config.behind_tunnel, Some(peer));
     let target = safe_next(form.get("next").map(String::as_str));
+    // First-touch attribution rides hidden fields from the `email` form
+    // through the `code`/`password` step to account creation below.
+    let attr = attribution_of(&form);
+    let ref_tag = form.get("ref").map(String::as_str);
     match form.get("step").map(String::as_str) {
         Some("email") => {
             let email = form.get("email").cloned().unwrap_or_default();
             match crate::auth::send_code(&mcp.pool, &mcp.auth.config, &email, ip.as_deref()).await {
                 Ok(_) => page(
                     StatusCode::OK,
-                    code_form(&crate::auth::normalize_email(&email), None, &target),
+                    code_form(
+                        &crate::auth::normalize_email(&email),
+                        None,
+                        &target,
+                        &attr,
+                        ref_tag,
+                    ),
                     None,
                 ),
                 Err(err) => {
@@ -1648,6 +1720,8 @@ async fn sign_in_post(
                             Some(crate::auth::pages::friendly_error(err.code)),
                             None,
                             &target,
+                            &attr,
+                            ref_tag,
                         ),
                         None,
                     )
@@ -1657,12 +1731,13 @@ async fn sign_in_post(
         Some("code") => {
             let email = form.get("email").cloned().unwrap_or_default();
             let code = form.get("code").cloned().unwrap_or_default();
-            match crate::auth::verify_code_core(
+            match crate::auth::verify_code_attributed(
                 &mcp.pool,
                 &mcp.auth.config,
                 &email,
                 &code,
                 ip.as_deref(),
+                Some(&attr),
             )
             .await
             {
@@ -1690,6 +1765,8 @@ async fn sign_in_post(
                         &crate::auth::normalize_email(&email),
                         Some(crate::auth::pages::friendly_error(err.code)),
                         &target,
+                        &attr,
+                        ref_tag,
                     ),
                     None,
                 ),
@@ -1698,12 +1775,13 @@ async fn sign_in_post(
         Some("password") => {
             let email = form.get("email").cloned().unwrap_or_default();
             let password = form.get("password").cloned().unwrap_or_default();
-            match crate::auth::reviewer_sign_in(
+            match crate::auth::reviewer_sign_in_attributed(
                 &mcp.pool,
                 &mcp.auth.config,
                 &email,
                 &password,
                 ip.as_deref(),
+                Some(&attr),
             )
             .await
             {
@@ -1733,6 +1811,8 @@ async fn sign_in_post(
                             None,
                             Some(crate::auth::pages::friendly_error(err.code)),
                             &target,
+                            &attr,
+                            ref_tag,
                         ),
                         None,
                     )
@@ -1740,10 +1820,20 @@ async fn sign_in_post(
             }
         }
         Some("terms") => {
+            // The account already exists by the terms step: attribution was
+            // stamped at the `code`/`password` step, so these renders carry
+            // none.
+            let no_attr = crate::auth::attribution::SignupAttribution::default();
             let Some(session) = crate::auth::session_from_headers(&headers) else {
                 return page(
                     StatusCode::BAD_REQUEST,
-                    email_form(Some("Sign in with email first."), None, "/console"),
+                    email_form(
+                        Some("Sign in with email first."),
+                        None,
+                        "/console",
+                        &no_attr,
+                        None,
+                    ),
                     None,
                 );
             };
@@ -1751,7 +1841,13 @@ async fn sign_in_post(
             else {
                 return page(
                     StatusCode::BAD_REQUEST,
-                    email_form(Some("Sign in with email first."), None, "/console"),
+                    email_form(
+                        Some("Sign in with email first."),
+                        None,
+                        "/console",
+                        &no_attr,
+                        None,
+                    ),
                     None,
                 );
             };
@@ -1784,7 +1880,13 @@ async fn sign_in_post(
         }
         _ => page(
             StatusCode::BAD_REQUEST,
-            email_form(Some("Unknown sign-in step."), None, "/console"),
+            email_form(
+                Some("Unknown sign-in step."),
+                None,
+                "/console",
+                &crate::auth::attribution::SignupAttribution::default(),
+                None,
+            ),
             None,
         ),
     }
@@ -1934,6 +2036,136 @@ mod tests {
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(headers["location"], "/console");
         cookie
+    }
+
+    /// One `user` row's six signup columns, in storage order.
+    type ConsoleAttributionRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    /// The campaign params on `GET /console/sign-in` ride hidden fields
+    /// through the email→code steps and land on the new account row only.
+    #[tokio::test]
+    async fn sign_in_carries_signup_attribution_to_the_new_account() {
+        let (app, pool, _config, codes) = test_app().await;
+        let landing =
+            "/console/sign-in?utm_source=x&utm_campaign=launch&src_ref=news.example.com&src_lang=en";
+        let (status, _, body) = send(
+            &app,
+            same_origin(Request::get(landing))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for field in [
+            r#"name="utm_source" value="x""#,
+            r#"name="utm_campaign" value="launch""#,
+            r#"name="src_ref" value="news.example.com""#,
+            r#"name="src_lang" value="en""#,
+        ] {
+            assert!(
+                body.contains(field),
+                "email form keeps {field}, got: {body}"
+            );
+        }
+        let email = "attr@example.com";
+        let (status, _, body) = send(
+            &app,
+            post_form(
+                "/console/sign-in",
+                &form(&[
+                    ("step", "email"),
+                    ("email", email),
+                    ("utm_source", "x"),
+                    ("utm_campaign", "launch"),
+                    ("src_ref", "news.example.com"),
+                    ("src_lang", "en"),
+                ]),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(r#"name="utm_source" value="x""#),
+            "code form keeps attribution, got: {body}"
+        );
+        let code = captured(&codes, email);
+        let (status, headers, body) = send(
+            &app,
+            post_form(
+                "/console/sign-in",
+                &form(&[
+                    ("step", "code"),
+                    ("email", email),
+                    ("code", &code),
+                    ("utm_source", "x"),
+                    ("utm_campaign", "launch"),
+                    ("src_ref", "news.example.com"),
+                    ("src_lang", "en"),
+                ]),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "terms step renders, got: {body}");
+        assert!(body.contains("Terms"), "terms step renders, got: {body}");
+        let row: (Option<String>, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT signupSource, signupCampaign, signupReferrer, signupLang FROM user WHERE email = ?",
+            )
+            .bind(email)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                Some("x".to_string()),
+                Some("launch".to_string()),
+                Some("news.example.com".to_string()),
+                Some("en".to_string()),
+            )
+        );
+        // Accepting the terms afterwards changes nothing about attribution.
+        let cookie = session_cookie(&headers);
+        let (status, _, _) = send(
+            &app,
+            post_form(
+                "/console/sign-in",
+                &form(&[("step", "terms"), ("accept", "yes")]),
+                Some(&cookie),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        // The terms step wrote no attribution: all six columns read back the
+        // values stamped at the `code` step (nulls where none arrived).
+        let row: ConsoleAttributionRow = sqlx::query_as(
+            "SELECT signupSource, signupMedium, signupCampaign, signupReferrer, signupLang, signupVia \
+             FROM user WHERE email = ?",
+        )
+        .bind(email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                Some("x".to_string()),
+                None,
+                Some("launch".to_string()),
+                Some("news.example.com".to_string()),
+                Some("en".to_string()),
+                None,
+            )
+        );
     }
 
     #[tokio::test]

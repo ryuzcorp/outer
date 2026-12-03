@@ -6,6 +6,7 @@
 //! and `beta_allowlist` tables. Secret columns hold ONLY sha256 hashes.
 //! The MCP handler only calls the functions below; names and shapes are binding.
 
+pub mod attribution;
 pub mod cimd;
 pub mod disposable;
 pub mod email;
@@ -420,15 +421,31 @@ pub async fn send_code(
     }
 }
 
-/// Shared verify path. On success the code row is gone and the account
-/// exists; `terms_ok` tells the caller whether the terms step still owes.
-/// Account creation counts against 3/day per IP when the IP is known.
+/// Shared verify path. `attribution` rides along only when the caller round-
+/// tripped it through the sign-in flow's own state (hidden form fields, the
+/// `oauth_request` row): no new tracking cookie. `None` keeps old behavior.
 pub async fn verify_code_core(
     pool: &SqlitePool,
     cfg: &AuthConfig,
     email: &str,
     code: &str,
     client_ip: Option<&str>,
+) -> Result<(String, bool), AuthError> {
+    verify_code_attributed(pool, cfg, email, code, client_ip, None).await
+}
+
+/// Shared verify path with first-touch signup attribution. On success the
+/// code row is gone and the account exists; `terms_ok` tells the caller
+/// whether the terms step still owes. Account creation counts against 3/day
+/// per IP when the IP is known. Attribution is written ONLY on the INSERT
+/// that creates the user row, never on later sign-ins.
+pub async fn verify_code_attributed(
+    pool: &SqlitePool,
+    cfg: &AuthConfig,
+    email: &str,
+    code: &str,
+    client_ip: Option<&str>,
+    attribution: Option<&attribution::SignupAttribution>,
 ) -> Result<(String, bool), AuthError> {
     let db = |err: sqlx::Error| AuthError::new("db", format!("{err}"));
     let now = now_ms();
@@ -572,12 +589,39 @@ pub async fn verify_code_core(
             // invite waiting for this address.
             let mut tx = pool.begin().await.map_err(db)?;
             let id = tokens::new_id();
+            let none: Option<String> = None;
+            let (source, medium, campaign, referrer, lang, via) = match attribution {
+                Some(attr) => (
+                    attr.source.clone(),
+                    attr.medium.clone(),
+                    attr.campaign.clone(),
+                    attr.referrer.clone(),
+                    attr.lang.clone(),
+                    attr.via.clone(),
+                ),
+                None => (
+                    none.clone(),
+                    none.clone(),
+                    none.clone(),
+                    none.clone(),
+                    none.clone(),
+                    none,
+                ),
+            };
             sqlx::query(
-                "INSERT INTO user (id, email, emailVerified, lastActiveAt, createdAt, updatedAt) \
-                 VALUES (?, ?, 1, ?, ?, ?)",
+                "INSERT INTO user (id, email, emailVerified, signupSource, signupMedium, \
+                 signupCampaign, signupReferrer, signupLang, signupVia, \
+                 lastActiveAt, createdAt, updatedAt) \
+                 VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&email)
+            .bind(source)
+            .bind(medium)
+            .bind(campaign)
+            .bind(referrer)
+            .bind(lang)
+            .bind(via)
             .bind(now)
             .bind(now)
             .bind(now)
@@ -638,6 +682,21 @@ pub async fn reviewer_sign_in(
     password: &str,
     client_ip: Option<&str>,
 ) -> Result<(String, bool), AuthError> {
+    reviewer_sign_in_attributed(pool, cfg, email, password, client_ip, None).await
+}
+
+/// Password sign-in with first-touch signup attribution, carried the same
+/// way as the email-code path and written only when the account row is
+/// created (review accounts are seeded on first sign-in through
+/// [`crate::apps::ensure_account_with_attribution`]).
+pub async fn reviewer_sign_in_attributed(
+    pool: &SqlitePool,
+    cfg: &AuthConfig,
+    email: &str,
+    password: &str,
+    client_ip: Option<&str>,
+    attribution: Option<&attribution::SignupAttribution>,
+) -> Result<(String, bool), AuthError> {
     let db = |err: sqlx::Error| AuthError::new("db", format!("{err}"));
     let now = now_ms();
     let email = normalize_email(email);
@@ -689,7 +748,7 @@ pub async fn reviewer_sign_in(
             .map_err(|err| AuthError::new("db", format!("{err}")))?;
         return Err(invalid_credentials());
     }
-    let account_id = crate::apps::ensure_account(pool, &email)
+    let account_id = crate::apps::ensure_account_with_attribution(pool, &email, attribution)
         .await
         .map_err(|err| AuthError::new("db", format!("{err}")))?;
     let account = account_by_email(pool, &email)

@@ -414,9 +414,15 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The account id for `email` (lowercased), creating the row when missing and
-/// refreshing `last_active_at` either way.
-pub async fn ensure_account(pool: &SqlitePool, email: &str) -> anyhow::Result<String> {
+/// Find-or-create an account for `email` (lowercased), refreshing
+/// `last_active_at` either way. First-touch signup attribution is stamped
+/// on the created row only: existing rows come back untouched, so a later
+/// sign-in never rewrites where the account came from.
+pub async fn ensure_account_with_attribution(
+    pool: &SqlitePool,
+    email: &str,
+    attribution: Option<&crate::auth::attribution::SignupAttribution>,
+) -> anyhow::Result<String> {
     let email = email.trim().to_lowercase();
     anyhow::ensure!(!email.is_empty(), "email is empty");
     let now = now_ms();
@@ -433,12 +439,39 @@ pub async fn ensure_account(pool: &SqlitePool, email: &str) -> anyhow::Result<St
         return Ok(id);
     }
     let id = uuid::Uuid::new_v4().to_string();
+    let none: Option<String> = None;
+    let (source, medium, campaign, referrer, lang, via) = match attribution {
+        Some(attr) => (
+            attr.source.clone(),
+            attr.medium.clone(),
+            attr.campaign.clone(),
+            attr.referrer.clone(),
+            attr.lang.clone(),
+            attr.via.clone(),
+        ),
+        None => (
+            none.clone(),
+            none.clone(),
+            none.clone(),
+            none.clone(),
+            none.clone(),
+            none,
+        ),
+    };
     let insert = sqlx::query(
-        "INSERT INTO user (id, email, emailVerified, lastActiveAt, createdAt, updatedAt) \
-         VALUES (?1, ?2, 1, ?3, ?3, ?3)",
+        "INSERT INTO user (id, email, emailVerified, signupSource, signupMedium, \
+         signupCampaign, signupReferrer, signupLang, signupVia, \
+         lastActiveAt, createdAt, updatedAt) \
+         VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
     )
     .bind(&id)
     .bind(&email)
+    .bind(source)
+    .bind(medium)
+    .bind(campaign)
+    .bind(referrer)
+    .bind(lang)
+    .bind(via)
     .bind(now)
     .execute(pool)
     .await;
@@ -459,6 +492,13 @@ pub async fn ensure_account(pool: &SqlitePool, email: &str) -> anyhow::Result<St
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// The account id for `email` (lowercased), creating the row when missing and
+/// refreshing `last_active_at` either way. No signup attribution: use
+/// [`ensure_account_with_attribution`] on sign-in paths that carry it.
+pub async fn ensure_account(pool: &SqlitePool, email: &str) -> anyhow::Result<String> {
+    ensure_account_with_attribution(pool, email, None).await
 }
 
 /// The lowest `n` integers in `[lo, hi]` absent from `used` (sorted). `None`

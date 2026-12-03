@@ -248,6 +248,10 @@ struct PendingRequest {
     scope: String,
     account_id: Option<String>,
     csrf: String,
+    /// First-touch signup attribution from the authorize URL. Read at
+    /// account creation (the `code`/`password` steps) with the client's
+    /// name as `via`; never written to an existing account.
+    attribution: super::attribution::SignupAttribution,
 }
 
 /// The CSRF token is a live credential: `Debug` names it, never its value.
@@ -260,13 +264,15 @@ impl std::fmt::Debug for PendingRequest {
             .field("state", &self.state)
             .field("scope", &self.scope)
             .field("account_id", &self.account_id)
+            .field("attribution", &self.attribution)
             .field("csrf", &"<redacted>")
             .finish()
     }
 }
 
 /// One pending authorization row: id, client_id, redirect_uri, state,
-/// code_challenge, scope, resource, userId, csrf, expires_at.
+/// code_challenge, scope, resource, userId, csrf, expires_at, then the
+/// five `src*` signup-attribution columns.
 type PendingRow = (
     String,
     String,
@@ -278,6 +284,11 @@ type PendingRow = (
     Option<String>,
     String,
     i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
 );
 /// One issued authorization code row: id, client_id, redirect_uri, state,
 /// code_challenge, scope, resource, userId, expires_at.
@@ -318,14 +329,31 @@ async fn load_request(
 ) -> anyhow::Result<Option<PendingRequest>> {
     let row: Option<PendingRow> =
         sqlx::query_as(
-            "SELECT id, client_id, redirect_uri, state, code_challenge, scope, resource, userId, csrf, expires_at \
+            "SELECT id, client_id, redirect_uri, state, code_challenge, scope, resource, userId, csrf, expires_at, \
+             srcSource, srcMedium, srcCampaign, srcReferrer, srcLang \
              FROM oauth_request WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(pool)
         .await?;
     Ok(row.filter(|row| now <= row.9).map(
-        |(id, client_id, redirect_uri, state, _, scope, _, account_id, csrf, _)| PendingRequest {
+        |(
+            id,
+            client_id,
+            redirect_uri,
+            state,
+            _,
+            scope,
+            _,
+            account_id,
+            csrf,
+            _,
+            src_source,
+            src_medium,
+            src_campaign,
+            src_referrer,
+            src_lang,
+        )| PendingRequest {
             id,
             client_id,
             redirect_uri,
@@ -333,6 +361,14 @@ async fn load_request(
             scope: scope.unwrap_or_else(|| "apps".to_string()),
             account_id,
             csrf,
+            attribution: super::attribution::SignupAttribution {
+                source: src_source,
+                medium: src_medium,
+                campaign: src_campaign,
+                referrer: src_referrer,
+                lang: src_lang,
+                via: None,
+            },
         },
     ))
 }
@@ -435,9 +471,24 @@ async fn authorize_get(
         };
     let id = tokens::new_id();
     let csrf = tokens::new_csrf();
+    // First-touch attribution rides the pending row, the same state the
+    // flow already round-trips: parsed once here, read at account creation.
+    let none: Option<String> = None;
+    let (src_source, src_medium, src_campaign, src_referrer, src_lang) =
+        match super::attribution::SignupAttribution::from_query(&query) {
+            Some(attr) => (
+                attr.source,
+                attr.medium,
+                attr.campaign,
+                attr.referrer,
+                attr.lang,
+            ),
+            None => (none.clone(), none.clone(), none.clone(), none.clone(), none),
+        };
     if sqlx::query(
-        "INSERT INTO oauth_request (id, client_id, redirect_uri, state, code_challenge, scope, resource, csrf, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO oauth_request (id, client_id, redirect_uri, state, code_challenge, scope, resource, csrf, expires_at, \
+         srcSource, srcMedium, srcCampaign, srcReferrer, srcLang) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(client_id)
@@ -448,6 +499,11 @@ async fn authorize_get(
     .bind(&resource)
     .bind(&csrf)
     .bind(now + PENDING_TTL_MS)
+    .bind(src_source)
+    .bind(src_medium)
+    .bind(src_campaign)
+    .bind(src_referrer)
+    .bind(src_lang)
     .execute(&state.pool)
     .await
     .is_err()
@@ -580,8 +636,19 @@ async fn authorize_post(
         "code" => {
             let email = form.get("email").cloned().unwrap_or_default();
             let code = form.get("code").cloned().unwrap_or_default();
-            match super::verify_code_core(&state.pool, &state.config, &email, &code, ip.as_deref())
-                .await
+            // First touch only: the pending row's attribution, stamped with
+            // this client's name, lands on the new account; an existing
+            // account signs in unchanged.
+            let via = pending.attribution.clone().with_via(&client.name);
+            match super::verify_code_attributed(
+                &state.pool,
+                &state.config,
+                &email,
+                &code,
+                ip.as_deref(),
+                Some(&via),
+            )
+            .await
             {
                 Ok((account_id, terms_ok)) => {
                     sqlx::query("UPDATE oauth_request SET userId = ? WHERE id = ?")
@@ -631,12 +698,14 @@ async fn authorize_post(
         "password" => {
             let email = form.get("email").cloned().unwrap_or_default();
             let password = form.get("password").cloned().unwrap_or_default();
-            match super::reviewer_sign_in(
+            let via = pending.attribution.clone().with_via(&client.name);
+            match super::reviewer_sign_in_attributed(
                 &state.pool,
                 &state.config,
                 &email,
                 &password,
                 ip.as_deref(),
+                Some(&via),
             )
             .await
             {
@@ -1886,6 +1955,7 @@ mod tests {
                 scope: "apps".to_string(),
                 account_id: None,
                 csrf: "csrf-live-token".to_string(),
+                attribution: super::super::attribution::SignupAttribution::default(),
             }
         );
         assert!(shown.contains("req-1"), "keeps context: {shown}");
