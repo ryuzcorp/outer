@@ -3,6 +3,7 @@
 // `actions/*.ts` modules so the later ⌘K and WebMCP layer can import it
 // as-is. Log and error content is app/user text, so every entry that
 // returns it sets `untrusted: true`.
+import { signInHref } from "../sign-in.ts";
 import type { ActionContext } from "./settings.ts";
 import type {
   ErrorCounts,
@@ -44,7 +45,7 @@ function slugSchema(extra: Record<string, unknown> = {}): object {
 async function request<T>(path: string, init?: RequestInit, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, { headers: { accept: "application/json" }, ...init, signal });
   if (res.status === 401) {
-    globalThis.location.assign("/console/sign-in");
+    globalThis.location.assign(signInHref());
     throw new Error("signed out");
   }
   if (!res.ok) {
