@@ -3,18 +3,18 @@ title: Wybierz plan
 description: Porównanie planów Free i Pro oraz informacje o zniżce na start.
 ---
 
-Outer ma dwa plany, Free i Pro. Pro kosztuje 8 USD miesięcznie. Jeśli dołączysz w trakcie promocji, zapłacisz 4 USD miesięcznie dzięki 50% zniżce na start. Na kolejnych stronach znajdziesz informacje o rozliczeniach, powiadomieniach i ustawieniach.
+Outer ma dwa plany, Free i Pro. Pro kosztuje $8 miesięcznie. Jeśli dołączysz w trakcie promocji, zapłacisz $4 miesięcznie dzięki 50% zniżce na start. Na kolejnych stronach znajdziesz informacje o rozliczeniach, powiadomieniach i ustawieniach.
 
 W trakcie promocji Stripe automatycznie nalicza zniżkę przy płatności za pomocą kuponu. Właściciel kończy promocję w Stripe. Warunki dla osób, które już mają subskrypcję, zależą od ustawień w Stripe. Stripe Tax oblicza podatek przy płatności.
 
-Masz kod promocyjny z udostępnionego linku? W Console otwórz kartę **Plan**, kliknij **Upgrade** i wklej kod w polu **Have a code**. Okno uzupełni to pole automatycznie, jeśli otworzysz je z linku do Console zawierającego oba parametry, takiego jak `/console?t=account&acctab=usage&upgrade=1&code=EXAMPLE-CODE`. Prawidłowy kod zastępuje zniżkę na start przy płatności, więc kwota może wynieść 0 USD i możesz przejść dalej bez podawania karty. Jeśli kod jest nieprawidłowy, zobaczysz komunikat „That code isn't valid”, a sesja płatności nie zostanie utworzona. (Parametr `?code=` na tej stronie nic nie robi. Kod podajesz w oknie **Upgrade** w Console.)
+Masz kod promocyjny z udostępnionego linku? W Console otwórz kartę **Plan**, kliknij **Upgrade** i wklej kod w polu **Have a code**. Okno uzupełni to pole automatycznie, jeśli otworzysz je z linku do Console zawierającego oba parametry, takiego jak `/console?t=account&acctab=usage&upgrade=1&code=EXAMPLE-CODE`. Prawidłowy kod zastępuje zniżkę na start przy płatności, więc kwota może wynieść $0 i możesz przejść dalej bez podawania karty. Jeśli kod jest nieprawidłowy, zobaczysz komunikat „That code isn't valid”, a sesja płatności nie zostanie utworzona. (Parametr `?code=` na tej stronie nic nie robi. Kod podajesz w oknie **Upgrade** w Console.)
 
 | | Free | Pro |
 | --- | --- | --- |
 | Liczba aplikacji, których jesteś właścicielem | 2 | 20 |
 | Zmiany w kodzie na dzień (UTC) | 40 | 1000 (w ramach zasad uczciwego korzystania) |
-| Minuty kompilacji na dzień | 30 | 300 |
-| Usypianie | Po 15 min bezczynności | Możesz utrzymywać aplikację w gotowości. Bez tej opcji zasypia po 30 min bezczynności. |
+| Minuty budowania na dzień | 30 | 300 |
+| Usypianie | Po 15 min bezczynności | Zawsze gotowa (keep-warm); bez tej opcji usypia po 30 min bezczynności. |
  | Widoczność | Tylko niepubliczne | Publiczne, z możliwością indeksowania |
 | Dostęp dla odwiedzających (PIN lub hasło) | — | Możesz wymagać PIN-u lub hasła na każdym hoście i pod każdą ścieżką |
 | Własne domeny i wdrożenia podglądowe | — | Jedna nazwa hosta na aplikację, wdrożenia podglądowe |
@@ -29,6 +29,6 @@ Masz kod promocyjny z udostępnionego linku? W Console otwórz kartę **Plan**, 
 
 Po osiągnięciu limitu miejsca zapis nowych danych jest blokowany, a zapisane dane zostają. Po przejściu na Free twoje 2 najstarsze aplikacje dalej działają. Pozostałe zostaną zatrzymane i zachowane przez 30 dni. Do czasu powrotu na Pro odwiedzający zobaczą stronę z informacją o zatrzymaniu aplikacji. Jeśli aplikacja wymaga PIN-u lub hasła, zabezpieczenie działa, dopóki go nie wyłączysz. W planie Free nie możesz ustawić nowego zabezpieczenia. Wszyscy współpracownicy tracą dostęp po przejściu na Free. Gdy wrócisz na Pro, odzyskają go automatycznie, bez ponownego zapraszania.
 
-Aplikacje w planie Free są usuwane po 90 dniach bez aktywności właściciela. Dostaniesz e-maile z przypomnieniem na 30 dni, 7 dni i 1 dzień przed terminem. Gdy się zalogujesz albo poprosisz swojego agenta o dowolne działanie, odliczanie zacznie się od nowa. Samo otwarcie aplikacji nie liczy się jako aktywność. Narzędzia `whoami`, `list_apps` i `open_app` pokazują termin usunięcia w polu `deletes_at`. W Console znajdziesz go na liście aplikacji i w widoku ogólnym aplikacji.
+Aplikacje w planie Free są usuwane po 90 dniach bez aktywności właściciela. Dostaniesz e-maile z przypomnieniem na 30 dni, 7 dni i 1 dzień przed terminem. Gdy się zalogujesz albo poprosisz swojego agenta o dowolne działanie, licznik zacznie się od nowa. Samo otwarcie aplikacji nie liczy się jako aktywność. Narzędzia `whoami`, `list_apps` i `open_app` pokazują termin usunięcia w polu `deletes_at`. W Console znajdziesz go na liście aplikacji i w widoku ogólnym aplikacji.
 
  Pełne zestawienie znajdziesz na stronie [Limity](/deploy/limits). Szczegóły rozliczeń znajdziesz na stronie [Zarządzanie rozliczeniami](/account/billing).

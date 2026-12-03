@@ -43,9 +43,9 @@ export const pl: LandingCopy = {
     session: "Sesja agenta",
     live: "Na żywo",
     building: "Tworzenie aplikacji",
-    ask: "Zrób stronę do składania zamówień z wyprzedzeniem dla Maple Street Bakery. Odbiór w sobotę od 9 do 12. Wysyłaj mi każde zamówienie e-mailem.",
+    ask: "Zrób stronę do zamawiania z wyprzedzeniem dla Maple Street Bakery. Odbiór w sobotę od 9 do 12. Wysyłaj mi każde zamówienie e-mailem.",
     whatDid: "Co zrobił agent",
-    buildLog: "Dziennik kompilacji",
+    buildLog: "Dziennik tworzenia",
     sampleRun: "Przykładowa sesja, około minuty",
     replay: "Odtwórz ponownie",
     finishedApp: "Gotowa aplikacja do zamawiania wypieków w Maple Street Bakery",
@@ -121,7 +121,7 @@ export const pl: LandingCopy = {
         tone: "t-slate",
         category: "Praca",
         prompt:
-          "Zrób tablicę, na której nasz zespół wpisze, co zrobił wczoraj i nad czym będzie teraz pracować.",
+          "Zrób tablicę, na której nasz zespół wpisze, co zrobił wczoraj i nad czym pracuje teraz.",
       },
       {
         id: "rsvp",
@@ -130,7 +130,7 @@ export const pl: LandingCopy = {
         tone: "t-rose",
         category: "Dom",
         prompt:
-          "Zrób stronę, na której goście potwierdzą obecność na naszym weselu i wybiorą posiłek.",
+          "Zrób stronę, na której goście potwierdzą obecność na naszym weselu i wybiorą danie.",
       },
       {
         id: "bookclub",
@@ -139,7 +139,7 @@ export const pl: LandingCopy = {
         tone: "t-plum",
         category: "Społeczność",
         prompt:
-          "Zrób aplikację, w której sprawdzimy, co czytamy w naszym klubie książki i kto już skończył.",
+          "Zrób aplikację, w której sprawdzimy, co czytamy w naszym klubie książkowym i kto już skończył.",
       },
     ],
     choresCaption: "Tydzień od 24 listopada",
@@ -163,7 +163,7 @@ export const pl: LandingCopy = {
     standupCaption: "Poniedziałek · wpisy od 6 z 7 osób",
     standupPosts: [
       { who: "Ines", text: "Eksport faktur już działa. Dziś zajmę się przypomnieniami." },
-      { who: "Dev", text: "Czekam na plik z logo od Ana." },
+      { who: "Dev", text: "Czekam na plik z logo od Any." },
     ],
     rsvpCaption: "13 czerwca · odpowiedziały 64 z 80 osób",
     rsvpYes: "Z przyjemnością przyjdę",
@@ -212,7 +212,7 @@ Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres aplikacji, stwórz j�
     title: "Co ma każda aplikacja",
     lede: "Strona wyświetla treść. Te aplikacje dodatkowo zapisują dane użytkowników, wysyłają im wiadomości i działają, kiedy śpisz.",
     items: [
-      ["Zapis danych", "Zapisy, zamówienia i odpowiedzi trafiają do bazy danych aplikacji."],
+      ["Zapisane dane", "Zapisy, zamówienia i odpowiedzi trafiają do bazy danych aplikacji."],
       ["Logowanie", "Każdy użytkownik ma własne konto, więc aplikacja wie, kto z niej korzysta."],
       ["Przesyłanie plików", "Zdjęcia i dokumenty przechowujesz w aplikacji."],
       ["E-mail", "Potwierdzenia i przypomnienia wysyłają się automatycznie."],
@@ -223,7 +223,7 @@ Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres aplikacji, stwórz j�
       ["Aktualizacje na żywo", "Każdy, kto ma otwartą stronę, od razu widzi zmiany."],
       [
         "Kopie zapasowe",
-        "Co noc powstaje kopia, z której możesz przywrócić dane. Pro przechowuje kopie z 30 dni.",
+        "Co noc powstaje kopia, z której możesz przywrócić dane. Pro przechowuje kopie z ostatnich 30 dni.",
       ],
       ["Odwiedziny i błędy", "Statystyki odwiedzin i raporty o błędach bez skryptu śledzącego."],
       ["Cofanie wdrożeń", "Każde wdrożenie możesz cofnąć w jednym kroku."],
@@ -247,7 +247,7 @@ Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres aplikacji, stwórz j�
         "Każdy, kto ma link",
         "Dostęp publiczny, aplikacja może pojawić się w wynikach wyszukiwania",
       ],
-      ["Bez ruchu", "Usypia po 15 minutach", "Cały czas gotowa do działania"],
+      ["Bez odwiedzin", "Usypia po 15 minutach", "Cały czas gotowa do działania"],
       ["Oznaczenie outer.now", "Małe oznaczenie", "Brak"],
       ["Baza danych i pliki", "100 MB i 250 MB", "5 GB i 25 GB"],
       [
@@ -258,7 +258,7 @@ Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres aplikacji, stwórz j�
       ["Logi", "24 godziny", "30 dni"],
       ["Własna domena", "Nie", "Tak"],
       ["PIN lub hasło dla odwiedzających", "Nie", "Tak"],
-      ["Współpracownicy", "Nie", "Do 10 na aplikację"],
+      ["Współpracownicy", "Nie", "Do 10 osób na aplikację"],
       ["Testowanie zmian na kopii aplikacji", "Nie", "Tak"],
     ],
     startFree: "Zacznij za darmo",
@@ -295,7 +295,7 @@ Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres aplikacji, stwórz j�
       ],
       [
         "Co się stanie z moimi aplikacjami, jeśli zrezygnuję?",
-        "Możesz wyeksportować kod w dowolnym momencie. Usunięcie konta usuwa aplikacje wraz z danymi i wstrzymuje naliczanie opłat za Pro.",
+        "Możesz wyeksportować kod w dowolnym momencie. Usunięcie konta usuwa twoje aplikacje wraz z danymi i kończy rozliczenia Pro.",
       ],
     ],
   },

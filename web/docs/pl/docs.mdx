@@ -3,8 +3,8 @@ title: Dokumentacja Outer
 description: Dokumentacja Outer. Podłącz agenta, poproś go o stworzenie aplikacji i udostępnij link, który dostaniesz.
 ---
 
-Outer hostuje aplikacje tworzone przez twojego agenta AI. Aplikacje mają bazę danych, logowanie i obsługę poczty, a link do nich możesz udostępnić. W Claude dodaj
-Outer z [katalogu Claude](https://claude.ai/directory/outer). Inne agenty łączą się przez MCP pod tym adresem. Pierwsze wywołanie narzędzia rozpoczyna logowanie:
+Outer hostuje aplikacje tworzone przez twojego agenta AI. Aplikacje mają bazę danych, logowanie i obsługę e-maili, a link do nich możesz udostępnić. W Claude dodaj
+Outer z [katalogu Claude](https://claude.ai/directory/outer). Pozostali agenci łączą się przez MCP pod tym adresem. Pierwsze wywołanie narzędzia rozpoczyna logowanie:
 
 ```text MCP endpoint
 https://outer.now/mcp
@@ -20,10 +20,10 @@ i udostępnij link do działającej aplikacji. Całość zajmuje około dziesię
 W całej dokumentacji używamy trzech pojęć:
 
  - **Aplikacja** — aplikacja internetowa lub strona, którą stworzył twój agent. Działa pod adresem `https://<slug>.outer.now`.
-  Domyślnie nie ma jej w katalogu. Każdy, kto ma link, może ją otworzyć.
+  Domyślnie jest niepubliczna: każdy, kto ma link, może ją otworzyć, ale nikt jej nie znajdzie przez przeglądanie.
 - **Agent** — twój agent AI (Claude, Codex, ChatGPT, …), połączony z Outer
   przez MCP. Agent pisze kod, wdraża go i odczytuje wynik wdrożenia.
- - **Wdrożenie** — jedna opublikowana zmiana. Przy każdej zmianie agent czeka na wynik wdrożenia
+ - **Wdrożenie** — jedna wdrożona zmiana. Przy każdej zmianie agent czeka na wynik wdrożenia
   i przekazuje go tobie: `success` z adresem URL, `failed` z ostatnimi wierszami logu
   albo `blocked` ze wskazaniem konkretnych wierszy do poprawy.
 
@@ -45,5 +45,5 @@ Outer jest w otwartej becie. Każdy może się zarejestrować za pomocą adresu 
   Te komunikaty są skierowane do ciebie. Poproś agenta, żeby się ich trzymał.
 - Wdrożenie utknęło? [Najczęstsze pytania i rozwiązywanie problemów](/help/faq) opisuje typowe problemy
   z logowaniem, zablokowanymi wdrożeniami i zimnym startem.
-- Żeby agent od razu zrozumiał, czego potrzebujesz, skorzystaj ze wskazówek na stronie
+- Żeby agent zrozumiał cię za pierwszym razem, skorzystaj ze wskazówek na stronie
   [Jak pisać prompty dla agenta](/get-started/prompting).

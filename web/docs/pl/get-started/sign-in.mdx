@@ -50,7 +50,7 @@ Współpracownicy dołączają w ten sam sposób. Aplikacja pojawi się u nich
 
 ## Konta testowe [#review-accounts]
 
- Operator umieszcza wybrane konta na liście do weryfikacji w katalogu.
+Na potrzeby weryfikacji w katalogu wybrane konta trafiają na specjalną listę.
 Jeśli twój adres jest na tej liście, logujesz się hasłem. Zarówno na stronie
 logowania, jak i na stronie OAuth pod polem adresu e-mail znajdziesz
 formularz „Konto testowe? Zaloguj się hasłem”. Outer nie wysyła kodów
@@ -65,10 +65,10 @@ loguje się przez MCP do działającego serwera. Tworzy dwie małe aplikacje
 korzystające z D1 (notatki i zadania), zapisuje ich strony i migrację
 w commitach oraz czeka na zakończenie każdego wdrożenia. Podaj adres
 platformy w `--url`, jeśli różni się od skonfigurowanego adresu bazowego.
-Lokalnie zwykle użyjesz `--url http://outer.localhost:8080`. Po ponownym
-uruchomieniu polecenie sprawdzi każdą aplikację. Jeśli ostatnie wdrożenie
-się nie powiodło lub brakuje migracji demonstracyjnej, zapisze zmiany
-ponownie w commicie. Skróty haseł wygenerujesz poleceniem
+Lokalnie zwykle użyjesz `--url http://outer.localhost:8080`. Ponowne
+uruchomienie zostawia aplikację w spokoju, jeśli jej ostatnie wdrożenie
+się powiodło i nadal ma migrację demonstracyjną. W przeciwnym razie zapisuje
+zmiany ponownie w commicie. Skróty haseł wygenerujesz poleceniem
 `outer hash-password`, które odczytuje hasło ze standardowego wejścia.
 Jeśli chcesz bezpłatnie włączyć Pro dla konta z listy bez tworzenia
 aplikacji demonstracyjnych, uruchom `outer account pro EMAIL` na działającym
