@@ -1,8 +1,8 @@
 ---
-// Shared marketing landing for all three locales. index.astro, pl/index.astro
-// and es/index.astro each pass their own dictionary; this file holds no
-// English of its own. Any <script> include added to one landing page must be
-// added to the other two (see the three page files).
+ // Shared marketing landing for all three locales. index.astro, pl/index.astro
+ // and es/index.astro each pass their own dictionary; this file holds no
+ // English of its own. Page-wide includes (like the signup-source script)
+ // live here, so all three languages get them at once.
 import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
 import { DeployTimeline } from "./deploy";
 import { CopyMcp, CopyPrompt, Ideas } from "./ideas";

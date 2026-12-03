@@ -1,7 +1,7 @@
 ---
-// English landing (unprefixed). The page is Landing.astro; this file only
-// picks the dictionary. pl/index.astro and es/index.astro do the same for
-// their locales. A <script> include added here must be added there too.
+ // English landing (unprefixed). The page is Landing.astro; this file only
+ // picks the dictionary. Page-wide includes live in Landing.astro, so there
+ // is nothing locale-specific to carry over here.
  import Landing from "./_landing/Landing.astro";
  import { en } from "./_landing/copy/en";
 ---
