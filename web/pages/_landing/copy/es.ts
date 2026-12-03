@@ -263,7 +263,7 @@ Mantén sencilla la primera versión. Confirma conmigo la dirección de la aplic
         "Cualquiera que tenga el enlace",
         "Acceso público, con posibilidad de aparecer en buscadores",
       ],
-      ["Cuando no hay visitas", "Entra en reposo a los 15 minutos", "Sigue activa"],
+      ["En reposo", "Entra en reposo a los 15 minutos", "Sigue activa"],
       ["Distintivo de outer.now", "Distintivo pequeño", "Ninguno"],
       ["Base de datos y archivos", "100 MB y 250 MB", "5 GB y 25 GB"],
       [
