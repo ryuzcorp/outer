@@ -100,8 +100,9 @@ const GOOGLE_CONNECTED_APPS_PATH: &str = "/.well-known/google-connected-apps";
 /// path, and robust to the operator recreating the dir) and a symlinked
 /// base is refused outright; the joined path must canonicalize back under
 /// the base, so no symlink on the way down can escape it. The final file
-/// is opened with `O_NOFOLLOW`, fstat-checked for regular-file + size, and
-/// read from the handle with a bound, closing the check-then-read gap.
+/// is opened with `O_NOFOLLOW`, fstat-checked for regular-file + size,
+/// verified against the base through `/proc/self/fd`, and read from the
+/// handle with a bound, closing the check-then-read gap.
 /// Files are read per request (small; no caching) so operators add/remove
 /// challenges without a restart.
 async fn serve_well_known_file(
@@ -152,6 +153,18 @@ async fn serve_well_known_file(
         .ok()?;
     let meta = std_file.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > WELL_KNOWN_MAX_FILE_BYTES as u64 {
+        return None;
+    }
+    // Defense in depth: verify the opened handle really lives under the
+    // canonical base. `/proc/self/fd` resolves the fd itself, so even a
+    // fully swapped path between the checks above and the open is
+    // caught; fail closed when `/proc` is unavailable. `read_link` runs
+    // on the blocking pool, so the runtime stays responsive.
+    use std::os::unix::io::AsRawFd as _;
+    let target = tokio::fs::read_link(format!("/proc/self/fd/{}", std_file.as_raw_fd()))
+        .await
+        .ok()?;
+    if !target.starts_with(&base) {
         return None;
     }
     let file = tokio::fs::File::from_std(std_file);

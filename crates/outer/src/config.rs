@@ -866,24 +866,26 @@ impl Config {
     /// Cross-field rules that keep a production boot from running on dev settings.
     fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        // The operator dir must never overlap the data dir: `/.well-known/`
-        // only serves safe segments, but `<dir>/outer.sqlite` (or the WAL,
-        // or git objects) would still expose the database unauthenticated
-        // when the dir points at, above, or inside `.git` of the data dir.
+        // The operator dir must be disjoint from the data dir, except the
+        // default `<data>/well-known`: `/.well-known/` only serves safe
+        // segments, but anything else under the data dir — the database
+        // and its WAL, app mirrors, worktrees, caches, fleets, git
+        // objects — would be served unauthenticated if the dir pointed at
+        // the data dir, above it, or anywhere else inside it. Everything
+        // derives from the canonicalized data dir, so a symlinked
+        // `OUTER_DATA` cannot make a rule silently pass.
         {
             let data = canonical_or_absolute(&self.data_dir);
-            let db = canonical_or_absolute(&data.join("outer.sqlite"));
+            let default = canonical_or_absolute(&data.join("well-known"));
             let well_known = canonical_or_absolute(&self.well_known_dir);
-            if db.starts_with(&well_known) {
+            if well_known != default
+                && (data.starts_with(&well_known) || well_known.starts_with(&data))
+            {
                 problems.push(format!(
-                    "OUTER_WELL_KNOWN_DIR={} must not contain the database {} (it would serve the database unauthenticated at /.well-known/...)",
+                    "OUTER_WELL_KNOWN_DIR={} must be the default {} or a directory fully outside the data dir {} (anything else would serve data-dir files unauthenticated at /.well-known/...)",
                     self.well_known_dir.display(),
-                    db.display(),
-                ));
-            } else if well_known.starts_with(data.join(".git")) {
-                problems.push(format!(
-                    "OUTER_WELL_KNOWN_DIR={} must not live inside the data dir's git directory (it would serve git objects unauthenticated at /.well-known/...)",
-                    self.well_known_dir.display(),
+                    default.display(),
+                    data.display(),
                 ));
             }
         }
@@ -1591,26 +1593,58 @@ mod tests {
     fn well_known_dir_must_not_overlap_the_data_dir() {
         let base = tempfile::tempdir().unwrap();
         let data = base.path().join("data");
-        let vars_with = |wk: &std::path::Path| {
+        let vars_with = |data: &std::path::Path, wk: &std::path::Path| {
             vars(&[
                 ("OUTER_STORE", "memory"),
                 ("OUTER_DATA", data.to_str().unwrap()),
                 ("OUTER_WELL_KNOWN_DIR", wk.to_str().unwrap()),
             ])
         };
-        // The default and an unrelated dir are accepted.
-        let cfg = Config::from_vars(&vars_with(&data.join("well-known"))).unwrap();
+        // The default and a fully outside dir are accepted.
+        let cfg = Config::from_vars(&vars_with(&data, &data.join("well-known"))).unwrap();
         assert_eq!(cfg.well_known_dir, data.join("well-known"));
-        // The data dir itself, an ancestor of it, and the git dir inside
-        // it are refused: they would serve the database (or git objects)
-        // unauthenticated.
+        let outside = tempfile::tempdir().unwrap();
+        let cfg = Config::from_vars(&vars_with(&data, outside.path())).unwrap();
+        assert_eq!(cfg.well_known_dir, outside.path());
+        // The data dir itself, an ancestor of it, and anything else
+        // inside it (siblings of the database included) are refused.
         for bad in [
             data.clone(),
             data.parent().unwrap().to_path_buf(),
+            data.join("git"),
+            data.join("work").join("slug"),
+            data.join("cache"),
+            data.join("fleets"),
             data.join(".git"),
-            data.join(".git").join("objects"),
         ] {
-            let err = Config::from_vars(&vars_with(&bad)).unwrap_err();
+            let err = Config::from_vars(&vars_with(&data, &bad)).unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("OUTER_WELL_KNOWN_DIR")),
+                "{bad:?}: {err:?}"
+            );
+        }
+        // A symlinked data dir cannot make a rule silently pass: with
+        // `OUTER_DATA` a symlink, the default still resolves to the
+        // canonical default (accepted), while the link itself — equal to
+        // the data dir through the symlink — is refused.
+        let real = base.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_DATA", link.to_str().unwrap()),
+        ]))
+        .unwrap();
+        // The stored dir stays lexical; the default is accepted because
+        // nothing overlaps (it resolves to the canonical default).
+        assert_eq!(cfg.well_known_dir, link.join("well-known"));
+        // The link itself — equal to the data dir through the symlink —
+        // is refused, and so is the link target named directly: only the
+        // canonical comparison catches the latter (lexically it looks
+        // disjoint from `OUTER_DATA`).
+        for bad in [link.clone(), real.clone()] {
+            let err = Config::from_vars(&vars_with(&link, &bad)).unwrap_err();
             assert!(
                 err.iter().any(|p| p.contains("OUTER_WELL_KNOWN_DIR")),
                 "{bad:?}: {err:?}"
