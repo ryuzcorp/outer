@@ -89,39 +89,55 @@ fn is_tag_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '~')
 }
 
-/// A campaign tag: trimmed, truncated to [`MAX_LEN`] chars, dropped
-/// entirely when any char falls outside `[A-Za-z0-9._~-]`.
+/// A campaign tag: trimmed, dropped entirely when any char falls outside
+/// `[A-Za-z0-9._~-]`, then truncated to [`MAX_LEN`] chars. Validation runs
+/// on the whole value first, so a bad char past the cap still drops it.
 pub fn sanitize_tag(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let capped: String = trimmed.chars().take(MAX_LEN).collect();
-    if !capped.chars().all(is_tag_char) {
+    if !trimmed.chars().all(is_tag_char) {
         return None;
     }
-    Some(capped)
+    Some(trimmed.chars().take(MAX_LEN).collect())
 }
 
 /// A referring host: trimmed, lowercased, one trailing dot stripped (the
 /// FQDN root, not a different domain). Must be a dotted hostname of at
 /// most [`MAX_LEN`] chars whose labels are `[a-z0-9-]` without leading or
-/// trailing hyphens; anything else (ports, paths, single labels, overlong)
-/// drops the value.
+/// trailing hyphens; all-numeric hosts (IPv4) and numeric final labels
+/// (a port that slipped through, a version string) are not referrers.
+/// Anything else (ports, paths, single labels, overlong) drops the value.
 pub fn sanitize_host(raw: &str) -> Option<String> {
     let lower = raw.trim().to_lowercase();
     let host = lower.strip_suffix('.').unwrap_or(&lower);
     if host.is_empty() || host.len() > MAX_LEN || !host.contains('.') {
         return None;
     }
+    let mut all_numeric = true;
     let labels_ok = host.split('.').all(|label| {
-        !label.is_empty()
+        let label_ok = !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if label_ok && !label.chars().all(|c| c.is_ascii_digit()) {
+            all_numeric = false;
+        }
+        label_ok
     });
-    labels_ok.then(|| host.to_string())
+    if !labels_ok || all_numeric {
+        return None;
+    }
+    if host
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(host.to_string())
 }
 
 /// A page language: only the site's own locales survive.
@@ -132,10 +148,33 @@ pub fn sanitize_lang(raw: &str) -> Option<String> {
     }
 }
 
-/// An OAuth client name: server-side text, trimmed and truncated to
-/// [`MAX_LEN`] chars. No charset gate: names like `Flow App` carry spaces.
+/// An OAuth client name: server-side text, so the gate is light but real.
+/// Control characters and `<> &"'` never survive (names render into admin
+/// HTML and audit text); runs of whitespace collapse to one space; then
+/// trim and truncate to [`MAX_LEN`] chars. `None` when nothing remains.
+/// Names like `Flow App` keep their space.
 pub fn sanitize_via(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut last_was_space = true;
+    for c in raw.chars() {
+        if matches!(c, '<' | '>' | '&' | '"' | '\'') {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        // Remaining controls (NUL and friends) never survive.
+        if c.is_control() {
+            continue;
+        }
+        cleaned.push(c);
+        last_was_space = false;
+    }
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -168,6 +207,9 @@ mod tests {
         // Capped at 64 chars, on a char boundary.
         let long = "a".repeat(200);
         assert_eq!(sanitize_tag(&long).unwrap().len(), MAX_LEN);
+        // The charset gate sees the whole value: a bad char past the cap
+        // still drops the tag instead of truncating into a clean one.
+        assert_eq!(sanitize_tag(&("a".repeat(64) + "<script>")), None);
     }
 
     #[test]
@@ -182,6 +224,14 @@ mod tests {
         assert_eq!(sanitize_host("example.com:8080/x"), None);
         assert_eq!(sanitize_host("-bad.example.com"), None);
         assert_eq!(sanitize_host(&("a".repeat(70) + ".com")), None);
+        // IPv4 and numeric TLDs are not referring sites.
+        assert_eq!(sanitize_host("127.0.0.1"), None);
+        assert_eq!(sanitize_host("203.0.113.9"), None);
+        assert_eq!(sanitize_host("example.123"), None);
+        assert_eq!(
+            sanitize_host("3com.example.com"),
+            Some("3com.example.com".to_string())
+        );
     }
 
     #[test]
@@ -199,6 +249,16 @@ mod tests {
         assert_eq!(sanitize_via("  Flow App  "), Some("Flow App".to_string()));
         assert_eq!(sanitize_via(""), None);
         assert_eq!(sanitize_via(&"n".repeat(200)).unwrap().len(), MAX_LEN);
+        // Markup-significant characters never survive; whitespace collapses.
+        assert_eq!(sanitize_via("a<b"), Some("ab".to_string()));
+        assert_eq!(
+            sanitize_via("\"quoted\" & 'apos'"),
+            Some("quoted apos".to_string())
+        );
+        assert_eq!(sanitize_via("a  b\tc"), Some("a b c".to_string()));
+        assert_eq!(sanitize_via("a\u{0}b"), Some("ab".to_string()));
+        assert_eq!(sanitize_via("<>"), None);
+        assert_eq!(sanitize_via("   "), None);
     }
 
     #[test]

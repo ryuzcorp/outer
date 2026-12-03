@@ -69,13 +69,18 @@
 
   function apply(link, attrib, names) {
     var href = link.getAttribute("href");
-    if (!href) return;
+    // In-page anchors stay in-page: absolutizing them would turn a same-
+    // document jump into a cross-document navigation.
+    if (!href || href[0] === "#") return;
     var url;
     try {
       url = new URL(href, window.location.href);
     } catch (e) {
       return;
     }
+    // Only decorate web links: mailto:, tel:, javascript: and friends keep
+    // their meaning untouched.
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
     var sameOrigin = url.origin === window.location.origin;
     var isConsole = sameOrigin && (url.pathname === CONSOLE_PREFIX || url.pathname.indexOf(CONSOLE_PREFIX + "/") === 0);
     var keep = isConsole ? PARAMS : sameOrigin ? INTERNAL : null;

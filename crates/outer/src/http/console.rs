@@ -2038,6 +2038,16 @@ mod tests {
         cookie
     }
 
+    /// One `user` row's six signup columns, in storage order.
+    type ConsoleAttributionRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
     /// The campaign params on `GET /console/sign-in` ride hidden fields
     /// through the email→code steps and land on the new account row only.
     #[tokio::test]
@@ -2135,6 +2145,27 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
+        // The terms step wrote no attribution: all six columns read back the
+        // values stamped at the `code` step (nulls where none arrived).
+        let row: ConsoleAttributionRow = sqlx::query_as(
+            "SELECT signupSource, signupMedium, signupCampaign, signupReferrer, signupLang, signupVia \
+             FROM user WHERE email = ?",
+        )
+        .bind(email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                Some("x".to_string()),
+                None,
+                Some("launch".to_string()),
+                Some("news.example.com".to_string()),
+                Some("en".to_string()),
+                None,
+            )
+        );
     }
 
     #[tokio::test]
