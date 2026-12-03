@@ -275,7 +275,7 @@ Mantén sencilla la primera versión. Confirma conmigo la dirección de la aplic
       ["Dominio propio", "No", "Sí"],
       ["PIN o contraseña para visitantes", "No", "Sí"],
       ["Colaboradores", "No", "Hasta 10 por aplicación"],
-      ["Pruebas de cambios en una copia de vista previa", "No", "Sí"],
+      ["Vistas previas para probar cambios", "No", "Sí"],
     ],
     startFree: "Empieza gratis",
     goPro: "Cambia a Pro",
