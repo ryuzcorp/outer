@@ -69,9 +69,6 @@ export interface LandingCopy {
   };
   switcher: {
     label: string;
-    /** The footer's copy of the language links; distinct from `label` so the
-     * two navigation landmarks have different names. */
-    footerLabel: string;
     en: string;
     pl: string;
     es: string;
@@ -230,7 +227,6 @@ export const en: LandingCopy = {
   },
   switcher: {
     label: "Language",
-    footerLabel: "Choose a language",
     en: "English",
     pl: "Polski",
     es: "Español",

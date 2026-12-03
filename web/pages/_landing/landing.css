@@ -272,38 +272,6 @@ input:focus-visible {
   gap: 18px;
   font-size: var(--t-small);
 }
-/* Language switcher: plain links like the docs header switcher. Hidden on
-    narrow screens where the header keeps sign-in and the CTA on one line. */
-.site-switcher {
-  display: none;
-  align-items: center;
-  gap: 10px;
-}
-
-.site-switcher a {
-  color: var(--muted);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: color 160ms ease;
-}
-
-.site-switcher a[aria-current="page"] {
-  color: var(--ink);
-  font-weight: var(--w-strong);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .site-switcher a:hover {
-    color: var(--ink);
-  }
-}
-
-@media (width >= 1024px) {
-  .site-switcher {
-    display: flex;
-  }
-}
-
 /* Hero */
 .hero {
   padding-block: 56px 72px;
@@ -1603,14 +1571,30 @@ input:focus-visible {
   text-decoration: none;
 }
 
-/* The footer carries the language links on every width: the header
-   switcher is hidden below 1024px. */
-.site-foot nav a[aria-current="page"] {
-  color: var(--paper);
+/* Native select chrome (WebKit's grey pill) ignores the dark footer, so draw
+   the control: footer text colour, footer border, a small chevron. */
+.site-foot-lang {
+  appearance: none;
+  color-scheme: dark;
+  font: inherit;
+  color: inherit;
+  background: transparent
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5l3 3 3-3' fill='none' stroke='%238e8a84' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+    no-repeat right 8px center / 12px;
+  border: 1px solid #2e2c28;
+  border-radius: 6px;
+  padding: 4px 28px 4px 10px;
+  cursor: pointer;
+}
+
+.site-foot-lang:focus-visible {
+  outline: 2px solid var(--paper);
+  outline-offset: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .site-foot nav a:hover {
+  .site-foot nav a:hover,
+  .site-foot-lang:hover {
     color: var(--paper);
   }
 }

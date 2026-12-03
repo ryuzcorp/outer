@@ -157,11 +157,6 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
               ))
             }
           </nav>
-          <nav class="site-switcher" aria-label={t.switcher.label}>
-            <a href="/" aria-current={localePath === "" ? "page" : undefined}>{t.switcher.en}</a>
-             <a href="/pl" aria-current={localePath === "/pl" ? "page" : undefined}>{t.switcher.pl}</a>
-             <a href="/es" aria-current={localePath === "/es" ? "page" : undefined}>{t.switcher.es}</a>
-          </nav>
           <a href="/console" class="site-signin">{t.header.signIn}</a>
           <a href={connectHref} class="btn btn-neutral btn-sm">{t.header.connect}</a>
         </div>
@@ -358,13 +353,50 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
           <a href="/terms">{t.footer.terms}</a>
            <a href={t.footer.privacyHref}>{t.footer.privacy}</a>
         </nav>
-        <nav aria-label={t.switcher.footerLabel}>
-          <a href="/" aria-current={localePath === "" ? "page" : undefined}>{t.switcher.en}</a>
-          <a href="/pl" aria-current={localePath === "/pl" ? "page" : undefined}>{t.switcher.pl}</a>
-          <a href="/es" aria-current={localePath === "/es" ? "page" : undefined}>{t.switcher.es}</a>
-        </nav>
+        <select class="site-foot-lang" data-lang-select aria-label={t.switcher.label} autocomplete="off">
+          <option value="/" lang="en" selected={localePath === ""}>{t.switcher.en}</option>
+          <option value="/pl" lang="pl" selected={localePath === "/pl"}>{t.switcher.pl}</option>
+          <option value="/es" lang="es" selected={localePath === "/es"}>{t.switcher.es}</option>
+        </select>
         <p>{t.footer.rights}</p>
       </div>
     </footer>
+    <script>
+      // The footer language picker opens the landing in the chosen language.
+      // A pointer pick navigates at once. On a closed select, arrow keys (and
+      // Home/End, Page Up/Down, type-ahead) change the value and fire `change`
+      // per step in every major browser, so those keys only move the selection
+      // and Enter confirms; leaving without confirming puts the current language
+      // back. Keys that only open the popup (Space, Alt) don't count, so a mouse
+      // choice in a keyboard-opened popup still navigates.
+      // Back/forward cache restores the page still showing the language
+      // the visitor left for, so `pageshow` resets it too.
+      for (const select of document.querySelectorAll<HTMLSelectElement>("select[data-lang-select]")) {
+        const current = select.value;
+        let keyed = false;
+        const open = () => {
+          if (select.value !== current) globalThis.location.assign(select.value);
+        };
+        select.addEventListener("pointerdown", () => {
+          keyed = false;
+        });
+        select.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") open();
+          else if (/^(Arrow|Home$|End$|Page)/.test(event.key) || /^\S$/.test(event.key)) keyed = true;
+        });
+        select.addEventListener("change", () => {
+          if (!keyed) open();
+        });
+        // Only a keyboard step can leave an unconfirmed value; a touch pick may
+        // blur before its `change` (iOS), so it must keep its value.
+        select.addEventListener("blur", () => {
+          if (keyed) select.value = current;
+          keyed = false;
+        });
+        globalThis.addEventListener("pageshow", () => {
+          select.value = current;
+        });
+      }
+    </script>
   </body>
 </html>
