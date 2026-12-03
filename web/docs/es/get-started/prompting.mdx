@@ -1,0 +1,43 @@
+---
+title: Cómo dar instrucciones a tu agente
+description: Cómo pedirle cambios en tu aplicación a tu agente para que los haga bien a la primera.
+---
+
+Tu agente se encarga de crear la aplicación. Con estas pautas necesitarás menos intercambios. Todas se basan en cómo funciona Outer.
+
+Para crear la aplicación, tu agente consulta Agentes → [Inicio rápido](/agents/start-here/quickstart).
+
+## Di qué quieres y dónde [#say-what-show-where]
+
+Indica la página y el cambio exacto. Deja que el agente decida cómo implementarlo:
+
+> En la página de la lista de compras, debajo del campo de entrada, añade una fila de filtros: Todos / Pendientes /
+> Comprados. Cambia solo esa página y deja todo lo demás como está.
+
+«Cambia solo X y deja el resto como está» es la frase más útil que puedes escribir. Por defecto, los agentes tienden a mejorar todo lo que tocan.
+
+## Un cambio a la vez [#one-change-at-a-time]
+
+Outer compila, revisa y despliega cada cambio en cuestión de segundos. `rollback` deshace exactamente un despliegue. Los cambios pequeños agilizan ese ciclo. Si la moderación bloquea un cambio, sabrás qué líneas provocaron el bloqueo.
+
+## Empieza con lo básico y amplía después [#start-scoped-grow-later]
+
+Para la primera versión, empieza con una sola pantalla, sin inicio de sesión y sin base de datos si todavía no la necesitas. Cuando lo esencial funcione, añade el [inicio de sesión de usuarios](/backend/user-sign-in), las [tareas programadas](/backend/scheduled-jobs) o la [subida y el almacenamiento de archivos](/backend/files-storage). La instrucción de [Inicio rápido](/get-started/quickstart) te sirve de ejemplo: ponle un nombre a la aplicación, enumera qué debe incluir e indica qué queda fuera.
+
+## Pega el error en el chat [#paste-the-error-back]
+
+Cuando algo falle, pega el informe que te dio el agente (la URL, el estado del despliegue y las últimas líneas del registro) y pídele que corrija el fallo:
+
+> El despliegue falló. Te pego el registro abajo. Corrige el fallo y vuelve a desplegar la aplicación.
+
+La vista [Errores](/get-started/console-tour) de la console agrupa los mismos fallos que tu agente ve con `app_errors`. Puedes empezar por ahí, y tu agente también. Consulta las [preguntas frecuentes](/help/faq) para ver los casos habituales.
+
+## Pide el enlace y compruébalo tú [#ask-for-the-link-check-it-yourself]
+
+Termina siempre con «muéstrame el enlace de la aplicación publicada» y ábrelo. Tu agente comprueba que el despliegue se completó. Solo tú puedes comprobar si la aplicación se ve como querías. La vista general de la [console](/get-started/console-tour) muestra el despliegue que acaba de publicar tu agente.
+
+## Cosas que nunca ayudan [#things-that-never-help]
+
+- Pedir aplicaciones móviles nativas, ramas o `git push`. Outer no admite estas opciones ([Límites](/deploy/limits)).
+- Usar insultos fuertes o expresiones muy vulgares en cualquier texto que puedan leer los visitantes, incluidos los datos iniciales y el nombre de la aplicación. Esto bloquea el despliegue. Las expresiones leves sí se permiten ([Moderación](/security/moderation)).
+- Pedirle al agente que eluda un rechazo. Los mensajes `user_message` de las herramientas están dirigidos a ti. Pídele al agente que te los transmita palabra por palabra.

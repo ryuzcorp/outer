@@ -1,0 +1,65 @@
+---
+title: Udostępnij aplikację stworzoną z Claude
+description: Dodaj Outer z katalogu Claude, wklej polecenie i udostępnij link do działającej aplikacji.
+---
+
+Outer hostuje aplikacje, które tworzy twój agent AI. Każda może mieć bazę danych, logowanie i obsługę e-maili. Dostajesz też link, który możesz udostępnić. Połącz Claude z Outer, opisz aplikację, której potrzebujesz, a Claude na twoich oczach ją zbuduje i wdroży w Outer.
+
+## Połącz Claude z Outer [#connect-claude-to-outer]
+
+1. Otwórz Outer w [katalogu Claude](https://claude.ai/directory/outer), dodaj go i zaloguj się za pomocą adresu e-mail i kodu, który dostaniesz na ten adres.
+2. Z Outer możesz teraz korzystać w Claude w przeglądarce oraz w aplikacjach na komputerze i telefonie. W Claude Code uruchom `claude mcp add --transport http outer https://outer.now/mcp`, a potem wybierz `outer` w menu `/mcp`, żeby się zalogować.
+
+Robisz to tylko raz. Każda kolejna aplikacja, którą stworzysz, korzysta z tego samego połączenia.
+
+## Poproś Claude o stworzenie aplikacji [#ask-claude-to-build-it]
+
+Wklej poniższe polecenie do Claude i zastąp listę zakupów własnym pomysłem:
+
+```text
+Stwórz w Outer aplikację z listą zakupów dla mojej rodziny. Ma mieć jedną
+stronę z polem do dodawania produktów, listą z polami do odhaczania i filtrem,
+który pozwala wyświetlić kupione produkty albo te, które jeszcze trzeba kupić.
+Na razie bez logowania i udostępniania, tylko lista. Najpierw przeczytaj
+poradnik szybkiego startu Outer, potem stwórz aplikację i podaj mi link
+do działającej wersji.
+```
+
+Nie wiesz, co stworzyć? Wklej poniższe polecenie i odpowiadaj po kolei na pytania Claude:
+
+```text
+Zbudujmy aplikację w Outer. Najpierw przeczytaj poradnik szybkiego startu
+Outer (narzędzie docs, temat "quickstart").
+
+Jeśli nie wiesz jeszcze, jakiej aplikacji potrzebuję, pomóż mi znaleźć pomysł.
+Zadawaj krótkie pytania, po jednym naraz. Zapytaj, dla kogo ma być aplikacja,
+co te osoby mają w niej robić i czy mają się logować lub dostawać e-maile.
+Potem zaproponuj dwie lub trzy proste aplikacje, które pasują do moich
+odpowiedzi, i daj mi wybrać.
+
+Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres aplikacji, zbuduj ją
+i wyślij mi link do działającej wersji. Potem zapytaj, co zmienić w następnej
+wersji.
+```
+
+## Otwórz link do aplikacji [#get-the-link]
+
+Claude tworzy aplikację, wdraża ją i odsyła link, na przykład `https://grocery-list.outer.now`. Otwórz go na telefonie i na komputerze. Opisz własnymi słowami, co chcesz zmienić. Za każdym razem nowa wersja wdraża się w kilka sekund, a każde wdrożenie możesz cofnąć w jednym kroku.
+
+## Pytania [#questions]
+
+**Ile to kosztuje?**
+
+Plan Free obejmuje dwie aplikacje z bazą danych, miejscem na pliki, logowaniem, obsługą e-maili i kopiami zapasowymi tworzonymi co noc. Pro kosztuje 8 USD miesięcznie i obejmuje do 20 aplikacji oraz własną domenę. Pierwsi użytkownicy płacą 4 USD miesięcznie, dopóki trwa promocja na start. Szczegóły znajdziesz na stronie [Wybierz plan](/account/plans).
+
+**Gdzie są przechowywane moje dane?**
+
+W bazie danych twojej aplikacji. Kopia zapasowa powstaje co noc. Plan Free przechowuje trzy ostatnie kopie, a Pro przechowuje kopie z ostatnich 30 dni i pozwala przywrócić dane z dowolnego dnia w tym okresie. Zobacz [Kopie zapasowe](/backend/backups).
+
+**Czy mogę użyć własnej domeny?**
+
+Tak, w planie Pro każda aplikacja może działać pod jedną nazwą hosta w twojej domenie zamiast w `outer.now`. Zobacz [Użyj własnej domeny](/deploy/custom-domains).
+
+**Czy odwiedzający mogą się logować?**
+
+Tak. W każdym planie twoja aplikacja może umożliwiać logowanie za pomocą e-maila, Google lub GitHub. Zobacz [Dodaj bazę danych i logowanie](/guides/database-sign-in).

@@ -1,0 +1,106 @@
+---
+title: Conecta tu agente
+description: Conecta tu agente al endpoint MCP de Outer con un comando por cliente y autentícate con OAuth o una clave de API.
+---
+
+Tu agente se comunica con Outer mediante MCP en `https://outer.now/mcp` (Streamable HTTP, OAuth 2.1). En Claude, añade Outer desde el directorio de Claude. En los demás clientes, usa esa dirección. Solo tienes que añadirlo una vez. La primera llamada a una herramienta de cuenta abre el inicio de sesión en tu navegador.
+
+## Añade el servidor [#add-the-server]
+
+### claude.ai, Claude Desktop y Claude para móviles [#claudeai-claude-desktop-claude-mobile]
+
+Abre Outer en el [directorio de Claude](https://claude.ai/directory/outer), añádelo e inicia sesión. Después podrás usarlo en Claude en la web, en la aplicación de escritorio y en el móvil.
+
+### Claude Code [#claude-code]
+
+```bash
+claude mcp add --transport http outer https://outer.now/mcp
+```
+
+Después, ejecuta `/mcp` en Claude Code, selecciona `outer` e inicia sesión en el navegador que se abre.
+
+### Codex CLI, IDE y aplicación de escritorio de ChatGPT [#codex-cli-ide-chatgpt-desktop-app]
+
+```bash
+codex mcp add outer --url https://outer.now/mcp
+```
+
+ Después, pídele a tu agente que cree la aplicación. La primera llamada a una herramienta abre el inicio de sesión y, cuando esté listo, Codex muestra «Authentication complete». Si el navegador no se abre, ejecuta `codex mcp login outer` y vuelve a intentar la llamada.
+
+:::note
+Es posible que Codex no inicie OAuth si recibe un `401` en mitad de una sesión. Si el inicio de sesión no se abre, abre una sesión nueva y vuelve a intentarlo.
+:::
+
+### ChatGPT [#chatgpt]
+
+Añade un conector personalizado con `https://outer.now/mcp` e inicia sesión. Se ha probado en chatgpt.com y en la aplicación de escritorio.
+
+### Gemini [#gemini]
+
+Añade un servidor MCP personalizado con `https://outer.now/mcp` e inicia sesión.
+
+### Perplexity [#perplexity]
+
+Ve a Ajustes → Conectores y añade un conector MCP personalizado con `https://outer.now/mcp`. En un chat, menciona el conector por su nombre (`@Outer build me …`).
+
+### Otros clientes [#anything-else]
+
+Puedes usar cualquier cliente MCP con OAuth 2.1. Si tu cliente no admite OAuth, crea una clave de API en [Claves](https://outer.now/keys) y envíala en la cabecera de autorización como token Bearer. Consulta [Inicia sesión](/get-started/sign-in).
+
+### Dónde aparece Outer [#where-outer-is-listed]
+
+Outer aparece en el [directorio de Claude](https://claude.ai/directory/outer), en el registro oficial MCP Registry como `now.outer/outer` y en [Glama](https://glama.ai/mcp/connectors/now.outer/outer), donde puedes consultar sus herramientas antes de conectarte.
+
+## Pide tu primera aplicación [#ask-for-your-first-app]
+
+Pega este mensaje y sustituye la idea por la tuya.
+
+```text
+Crea en Outer una aplicación de lista de compras para mi familia. Quiero una
+sola página con un campo para añadir productos, una lista con casillas y un
+filtro para ver lo que ya compramos o lo que falta. Por ahora solo necesito
+la lista, sin inicio de sesión ni opciones para compartirla. Lee primero la
+guía de inicio rápido de Outer, luego crea la aplicación y pásame el enlace
+para abrirla.
+```
+
+¿Todavía no tienes una idea? Pega el siguiente mensaje. Tu agente leerá la guía de Outer, te hará unas preguntas y te sugerirá aplicaciones que encajen con lo que necesitas.
+
+```text
+Vamos a crear una aplicación en Outer. Primero, lee la guía de inicio rápido
+de Outer (herramienta docs, tema "quickstart").
+
+Si todavía no te he dicho qué quiero, ayúdame a decidirlo. Hazme preguntas
+breves, de una en una, para saber quién usará la aplicación, qué necesita
+hacer y si tendrá que iniciar sesión o recibir correos. Luego propón dos o
+tres aplicaciones sencillas que encajen y deja que elija.
+
+Limita la primera versión a lo esencial. Confirma conmigo la dirección de la
+aplicación, créala y pásame el enlace para abrirla. Después, pregúntame qué
+quiero cambiar.
+```
+
+Claude, Codex, ChatGPT y Gemini llaman directamente a las herramientas. En Perplexity, empieza el primer mensaje con `@Outer`. Encontrarás todos los pasos en [Inicio rápido](/get-started/quickstart) y ayuda para redactar tus próximas solicitudes en [Cómo pedirle cosas a tu agente](/get-started/prompting).
+
+## Cómo funciona el inicio de sesión [#how-sign-in-works]
+
+Claude, Codex, ChatGPT y Perplexity usan OAuth. Cuando tu cliente abra la página de inicio de sesión de Outer, sigue estos pasos.
+
+1. Introduce tu dirección de correo electrónico y el código que recibas.
+2. Acepta las condiciones la primera vez que inicies sesión.
+3. Autoriza al cliente.
+
+Si tu cliente no admite OAuth, crea una clave de API en [Claves](https://outer.now/keys). Consulta [Inicia sesión](/get-started/sign-in) para más detalles.
+
+Si alcanzas un límite o se rechaza una solicitud, la respuesta de la herramienta incluye un `user_message` para ti. Tu agente te lo transmite palabra por palabra.
+
+## Qué crea tu agente [#what-your-agent-builds]
+
+Tu agente parte de una de dos plantillas vacías. Consulta [Elige una plantilla](/get-started/templates).
+
+- `app` es una aplicación interactiva con Ilha y Void, para listas, paneles o aplicaciones con cuentas de usuario.
+- `website` es un sitio de contenido con Astro, para páginas de presentación, portafolios o blogs.
+
+Indica cuál quieres en tu primera solicitud. Si no lo especificas, tu agente usa `app`.
+
+Cuando crea la aplicación, tu agente consulta la sección Agentes → [Inicio rápido](/agents/start-here/quickstart).

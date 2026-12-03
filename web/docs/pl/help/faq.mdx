@@ -1,0 +1,106 @@
+---
+title: FAQ i rozwiązywanie problemów
+description: Krótkie odpowiedzi na pytania, które pojawiają się na początku pracy z Outer, i wskazówki na wypadek nieudanego wdrożenia.
+---
+
+## Tworzenie aplikacji [#building]
+
+**Co mogę zbudować?**
+
+Wszystko, co da się zbudować na podstawie szablonu. Masz do dyspozycji D1, KV, Durable Objects, R2, kolejki, cron i funkcje czasu rzeczywistego.
+
+**Ile trwa wprowadzenie zmiany?**
+
+Od kilku sekund do około minuty. Outer buduje aplikację, sprawdza wdrożenie i je publikuje. Wywołanie narzędzia czeka na wynik i go zwraca, więc twój agent nie musi co chwilę sprawdzać stanu wdrożenia.
+
+**Moja aplikacja wolno odpowiada na pierwsze żądanie.**
+
+Po okresie bezczynności flota przechodzi w stan uśpienia. Następne żądanie ją uruchamia i przez to trwa dłużej. Przy uruchomieniu flota przełącza się na najnowsze wdrożenie. W planie Pro możesz zapobiec usypianiu aplikacji. Zobacz, [jak utrzymać aplikację w gotowości](/deploy/keep-warm).
+
+**Na stronie widzę ekran budowania albo błąd.**
+
+Te ekrany wyświetla proxy. Ekran budowania oznacza, że aplikacja nie ma jeszcze żadnego udanego wdrożenia. Jeśli komunikat o błędzie prosi o ponowienie próby, flota nie mogła się uruchomić. Poproś agenta o sprawdzenie stanu wdrożenia.
+
+## Logowanie i konta [#signin-and-accounts]
+
+**W których klientach mogę się zalogować?**
+
+W Claude, Codex, ChatGPT, Gemini i Perplexity. Jeśli używasz innego klienta, utwórz klucz API na stronie [Klucze](https://outer.now/keys).
+
+**Dlaczego Codex wylogował mnie w trakcie sesji i zwrócił błąd 401?**
+
+Autoryzacja wygasła albo została cofnięta. Zaloguj się ponownie w Codex i powtórz wywołanie.
+
+**Dlaczego nie dostaję kodu e-mailem na konto do weryfikacji?**
+
+Jeśli operator dodał twoje konto do listy kont do weryfikacji, zaloguj się hasłem na stronie logowania. Na stronie OAuth znajdziesz ten sam formularz. Na adresy tych kont nie wysyłamy kodów.
+
+**Jak cofnąć dostęp klienta lub unieważnić klucz?**
+
+W Console otwórz sekcję Połączenia i klucze. Kluczami możesz zarządzać w [ustawieniach konta](/account/settings).
+
+**Jak utworzyć kolejny klucz?**
+
+Otwórz stronę [Klucze](https://outer.now/keys) i wybierz „Create API key”. Klucz zobaczysz tylko raz.
+
+## Plany i limity [#plans-and-limits]
+
+**Czym różnią się Free i Pro?**
+
+W Free masz 2 aplikacje, 40 zmian w kodzie i 30 minut budowania dziennie. W Pro masz 20 aplikacji, 1000 zmian w kodzie i 300 minut budowania dziennie. W Pro obowiązują zasady uczciwego korzystania. Pełne porównanie znajdziesz na stronie [Plany](/account/plans). Rozliczenia są już dostępne. Możesz przejść na Pro w sekcji [Zarządzanie rozliczeniami](/account/billing).
+
+**Dlaczego moja aplikacja wyświetla znaczek outer.now?**
+
+Aplikacje w planie Free mają mały znaczek outer.now w prawym dolnym rogu każdej strony. Aby go usunąć, [przejdź na Pro](/account/billing).
+
+**Co się stanie, gdy wykorzystam cały limit?**
+
+Po wyczerpaniu limitu zmian, aplikacji, minut budowania, współpracowników lub miejsca na dane narzędzie odrzuci operację i zwróci `quota_exceeded` oraz `user_message`, który twój agent przekaże słowo w słowo. Po osiągnięciu limitu żądań dostaniesz e-mail z prośbą o przejście na wyższy plan, a aplikacja nadal będzie odpowiadać na żądania. Wszystkie wartości znajdziesz w tabeli [limitów](/deploy/limits).
+
+**Dlaczego moja aplikacja została usunięta?**
+
+Outer usuwa aplikacje w planie Free po 90 dniach bez aktywności właściciela. Liczy się twoje logowanie, wywołanie narzędzia albo wizyta w Console. Otwarcie samej aplikacji się nie liczy. Przypomnienia przychodzą e-mailem 30 dni, 7 dni i 1 dzień przed terminem. W Console i w wyniku `list_apps` zobaczysz tę datę w polu `deletes_at`. Po terminie pod adresem aplikacji przez 7 dni wyświetla się strona z informacją o braku aktywności. Jeśli zalogujesz się w tym czasie, odzyskasz aplikację. Po upływie tych 7 dni Outer usuwa ją bezpowrotnie, a jej nazwę można zająć ponownie. Dopóki masz aktywną subskrypcję Pro, Outer nie usuwa aplikacji z powodu braku aktywności.
+
+## Wdrożenia [#deploys]
+
+**Wdrożenie się nie powiodło. Co teraz?**
+
+Wklej agentowi końcowe linie logu i poproś o poprawkę. Komunikaty o błędach budowania wskazują plik i numer wiersza.
+
+**Wdrożenie jest zablokowane. Co teraz?**
+
+Blokada oznacza, że kontrola przed publikacją oznaczyła fragmenty tekstu na stronie. Popraw wskazane fragmenty i poproś o ponowne wdrożenie. Poprzednia wersja aplikacji działa dalej. Wystarczy złagodzić sformułowania we wskazanych fragmentach.
+
+**Jak cofnąć wdrożenie?**
+
+ Możesz wrócić do dowolnego wcześniejszego SHA, dla którego wdrożenie się powiodło. [Rollback](/deploy/rollback) nie wlicza się do limitu zmian i nie podlega moderacji.
+
+**Gdzie znajdę logi?**
+
+Logi działającej aplikacji znajdziesz w Console w sekcji Logi. Aby zobaczyć logi budowania, rozwiń odpowiednie wdrożenie w sekcji Wdrożenia. Awarie aplikacji są grupowane w sekcji Błędy.
+
+**Jak sprawdzić, czy poprawka jest już dostępna?**
+
+Otwórz link do działającej aplikacji, który podał ci agent, i odśwież stronę. Jeśli nadal widzisz starszą wersję, poproś agenta o sprawdzenie stanu wdrożenia, zanim znów zmienisz kod.
+
+**Czy mogę wysłać zmiany przez git?**
+
+Nie. Outer nie obsługuje `git push`. Twój agent zmienia kod za pomocą `commit`, a ty możesz go pobrać przez [eksport kodu](/collaboration/export).
+
+**Czy moja aplikacja może wysyłać e-maile?**
+
+Tak, przez API HTTP do wysyłki e-maili, takie jak Resend, z twoim własnym kluczem. Porty SMTP są zablokowane, a Outer nie ma wbudowanej usługi wysyłki.
+
+**Czy mogę użyć własnej domeny?**
+
+Tak. W planie Pro możesz przypisać jedną nazwę hosta do każdej aplikacji. Zobacz, [jak podłączyć własną domenę](/deploy/custom-domains).
+
+**Czy mogę wyeksportować swój kod?**
+
+Tak. Jako właściciel aplikacji możesz w każdym planie pobrać całe drzewo plików dla dowolnego SHA w archiwum ZIP. Zobacz, [jak wyeksportować kod](/collaboration/export).
+
+## Gdzie szukać pomocy [#getting-help]
+
+Najpierw zapytaj swojego agenta. Ma dostęp do tej dokumentacji. Jeśli narzędzie odrzuci operację, poproś agenta, żeby przekazał ci treść `user_message` słowo w słowo i powstrzymał się od prób obejścia odmowy.
+
+Dokumentacja dla agenta opisuje, [jak śledzić przebieg wdrożenia](/agents/deploy/pipeline).

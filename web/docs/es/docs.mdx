@@ -1,0 +1,38 @@
+---
+title: Documentación de Outer
+description: Documentación de Outer. Conecta tu agente, pídele que cree una aplicación y comparte el enlace que te devuelve.
+---
+
+Outer aloja las aplicaciones que crea tu agente de IA, con base de datos, inicio de sesión y correo electrónico, y te da un enlace que puedes compartir. En Claude, añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer). Los demás agentes se conectan mediante MCP en esta dirección. La primera llamada a una herramienta inicia el proceso de inicio de sesión:
+
+```text MCP endpoint
+https://outer.now/mcp
+```
+
+## Cómo funciona [#how-it-works]
+
+Conecta tu agente, pídele que cree una aplicación, ajústala conversando con él y comparte el enlace para acceder a ella. El proceso completo lleva unos diez minutos. Consulta la [guía de inicio rápido](/get-started/quickstart).
+
+## Conceptos básicos [#core-concepts]
+
+En esta documentación se usan tres términos:
+
+- **Aplicación** — una aplicación web o un sitio web que ha creado tu agente y que está disponible en `https://<slug>.outer.now`.
+  De forma predeterminada, solo se puede encontrar si se conoce el enlace. Cualquiera que lo tenga puede acceder.
+- **Agente** — tu agente de IA (Claude, Codex, ChatGPT, …), conectado a Outer
+  mediante MCP. El agente escribe el código, lo despliega y consulta el resultado.
+ - **Despliegue** — un cambio publicado. Para cada cambio, el agente espera a que termine el despliegue y te comunica el resultado: `success` con la URL, `failed` con las últimas líneas del registro o `blocked` con las líneas exactas que debes corregir.
+
+## Qué puedes crear [#what-you-can-build]
+
+Puedes crear todo lo que permita la plantilla de Ilha + Void, con D1, KV, Durable Objects, R2, colas, cron y funciones en tiempo real. Por ejemplo, herramientas para la familia, listas de inscripción, paneles, juegos, salas de chat y resúmenes programados. En [Qué puedes crear](/get-started/what-you-can-build) encontrarás ejemplos con instrucciones listas para copiar y pegar.
+
+:::::note
+Outer está en beta abierta. Cualquiera puede registrarse con una dirección de correo electrónico. Consulta [Iniciar sesión](/get-started/sign-in) para más detalles.
+:::::
+
+## Cómo obtener ayuda [#get-help]
+
+- Pregúntale primero a tu agente. Consulta esta documentación mediante MCP (con la herramienta `docs`) y, si rechaza una solicitud, te transmite literalmente cualquier `user_message` de la respuesta. Esos mensajes están escritos para ti. Pídele que los siga tal como aparecen.
+- Si un despliegue no avanza, consulta [Preguntas frecuentes y solución de problemas](/help/faq). Allí se explican los problemas habituales de inicio de sesión, los despliegues bloqueados y los arranques en frío.
+- En [Cómo darle instrucciones a tu agente](/get-started/prompting) encontrarás consejos para que entienda lo que quieres desde el primer intento.

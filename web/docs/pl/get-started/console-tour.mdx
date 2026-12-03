@@ -1,0 +1,159 @@
+---
+title: Przewodnik po Console
+description: Sprawdzaj swoje aplikacje w przeglądarce — wdrożenia, logi, błędy, dane, sekrety, ustawienia i paletę poleceń.
+---
+
+ W Console głównie sprawdzasz, co twój agent zrobił w twoich aplikacjach
+ i jak są one używane. Zmiany wprowadzasz przez agenta. W Console możesz
+ edytować dane i ustawienia, ale kod jest tylko do odczytu. Otwórz Console
+ z nagłówka witryny. Na pasku bocznym wybierz aplikację lub swoje konto.
+ Z palety poleceń przejdziesz do dowolnego widoku.
+
+## Jedna aplikacja [#one-app]
+
+### Przegląd [#overview]
+
+Tu szybko sprawdzisz stan aplikacji. Zobaczysz ostatnie wdrożenie, ostatnie
+działania agenta, otwarte błędy oraz karty z liczbą żądań, liczbą
+odwiedzających, odsetkiem błędów i wartością p95. Jeśli coś wygląda
+podejrzanie, na tej stronie sprawdzisz, który z poniższych widoków otworzyć.
+
+### Metryki [#metrics]
+
+Zobaczysz liczbę żądań i błędów w czasie, w podziale na dni lub godziny,
+najczęściej wywoływane ścieżki i te same karty co w Przeglądzie. Ustaw
+zakres (`?r=`) tak, by obejmował czas trwania incydentu.
+
+Pod tabelami żądań sekcja **Ruch** pokazuje statystyki odwiedzin na podstawie
+żądań, które twoja aplikacja już obsługuje. Nie używa skryptu śledzącego ani
+plików cookie. Odsłony to wczytania dokumentów (GET, 2xx, z pominięciem
+botów i ścieżek platformy). Zobaczysz najczęściej odwiedzane strony, hosty
+odsyłające (`(direct)`, gdy brak odsyłacza lub pochodzi on z tego samego
+hosta), wartości `utm_source`, kraje ustalone przez Cloudflare oraz typy
+urządzeń i przeglądarek. Adresy IP odwiedzających są haszowane z użyciem
+soli, która zmienia się codziennie i jest trzymana tylko w pamięci. Adresy IP
+nie są zapisywane. Statystyki ruchu działają niezależnie od skryptu
+zgłaszającego błędy przeglądarki (zobacz sekcję Błędy). Statystyki ruchu są
+zawsze włączone, a zgłaszanie błędów przeglądarki możesz wyłączyć w Ustawieniach.
+
+### Działania agenta [#agent-actions]
+
+Zobaczysz każde wywołanie narzędzia przez agenta w tej aplikacji, od
+najnowszego. Przy każdym wpisie sprawdzisz, kto je wykonał, co zrobiło
+narzędzie i jaki był wynik. Jeśli wdrożenie cię zaskoczy, tutaj sprawdzisz,
+co do niego doprowadziło.
+
+### Wdrożenia [#deploys]
+
+Przy każdym wdrożeniu zobaczysz status, skrócony SHA i czas od wdrożenia.
+Rozwiń wpis, by zobaczyć pełny SHA, wyniki sprawdzeń, adres URL działającej
+wersji i komunikat błędu, jeśli wdrożenie się nie powiodło.
+
+1. Otwórz widok Wdrożenia w swojej aplikacji.
+2. Rozwiń wdrożenie, by przeczytać wyniki sprawdzeń i komunikat błędu.
+ 3. Aby cofnąć wdrożenie, wybierz wcześniejsze udane wdrożenie i potwierdź przyciskiem „Roll back”.
+
+ **Rollback znajdziesz tutaj.** Przy każdym wcześniejszym udanym
+ wdrożeniu znajdziesz przycisk „Roll back”, który otwiera okno potwierdzenia.
+ Przywrócenie wersji nie liczy się jako zmiana kodu. Link „Co się zmieniło”
+ otwiera kartę zmian w widoku Kod dla tego SHA.
+
+### Kod [#code]
+
+ Przeglądaj pliki aplikacji dla dowolnego SHA i sprawdzaj, co zmieniło to
+ wdrożenie (karta zmian, `?view=code&ct=changes`). Ten widok służy do odczytu.
+Kod zmieniasz przez agenta.
+
+### Logi [#logs]
+
+Tutaj zobaczysz stdout i stderr floty, od najnowszych wpisów. Log z budowania
+znajdziesz w szczegółach wdrożenia. Jeśli wdrożenie się nie powiedzie,
+rozwiń je w widoku Wdrożenia albo poproś agenta o ostatnie wpisy z logu.
+
+### Błędy [#errors]
+
+Awarie są grupowane według sygnatury błędu. Przy każdej grupie zobaczysz,
+ile razy błąd wystąpił i kiedy zdarzyło się to ostatnio. Twój agent odczytuje
+te same grupy przez `app_errors`. Status zmieniasz przez MCP (`resolve`,
+ `ignore`, `reopen`), a w Console widzisz aktualny stan.
+
+Błędy serwera pochodzą ze strumienia logów floty. Błędy oznaczone `browser`
+pochodzą ze skryptu strony, który zgłasza awarie i nieudane wczytania stron.
+Przesyła komunikat błędu, skrócony ślad stosu i ścieżkę strony. Adresy URL
+są oczyszczane, a adresy IP nie są zapisywane. Skrypt jest ładowany z tego
+samego źródła co strona. Proxy dopisuje `'self'` do dyrektywy skryptów
+strony (lub dodaje `script-src 'self'`, jeśli nie ma takiej dyrektywy),
+żeby skrypt mógł działać zgodnie z CSP aplikacji. Przefiltruj listę według
+źródła (Wszystkie/Serwer/Przeglądarka), żeby zobaczyć wybrany rodzaj błędów.
+Aby wyłączyć zgłaszanie błędów przeglądarki, wyłącz przełącznik na karcie
+Błędy przeglądarki w Ustawieniach. Skrypt przestanie zgłaszać błędy tej aplikacji.
+
+### Sekrety [#secrets]
+
+Klucze API i tokeny, które aplikacja odczytuje jako zmienne środowiskowe
+Workera (`env.MY_KEY`). Tutaj możesz je dodać, zastąpić lub usunąć. Możesz
+też poprosić agenta o użycie `set_secret` (`value: null` usuwa sekret).
+Nazwy muszą pasować do `^[A-Z_][A-Z0-9_]{0,63}$`. Wartość może mieć najwyżej
+4 KiB, a aplikacja może mieć do 50 sekretów. Po zapisaniu wartości nie da
+się ponownie wyświetlić.
+Sekrety zaczną działać przy następnym wdrożeniu. Zapisanie sekretu nie
+wpływa na działającą flotę.
+
+### Ustawienia [#settings]
+
+Zobaczysz slug, URL, status, swoją rolę i ostatnie żądanie. Poniższe
+ustawienia są dostępne tylko dla właściciela.
+
+- **Widoczność** — niepubliczna (dla każdego, kto ma link) lub publiczna.
+  Widoczność publiczna wymaga planu Pro ([Kto może zobaczyć twoją aplikację](/security/who-can-see)).
+- **Własna domena** — jedna nazwa hosta na aplikację w planie Pro ([Własne domeny](/deploy/custom-domains)).
+  (Kod, dane i pliki zostają usunięte, a nazwę można od razu zająć ponownie).
+- **Błędy przeglądarki** — zgłaszanie awarii przez skrypt strony w każdym
+  planie. Gdy je włączysz, awarie i nieudane wczytania stron pojawią się w
+  widoku Błędy ze źródłem `browser`. Gdy je wyłączysz, skrypt przestanie
+  zgłaszać te błędy.
+
+### Dane [#data]
+
+Jeśli jesteś właścicielem, możesz przeglądać zasoby podłączone do działającej
+aplikacji.
+
+- **D1** — baza danych aplikacji. Na karcie **Tabele** zobaczysz tabele i
+  wiersze. Jako właściciel możesz dodawać, edytować i usuwać wiersze. Na
+  karcie **Kopie zapasowe** znajdziesz codzienne zrzuty. Możesz też zrobić
+  kopię od razu, pobrać zrzut lub go przywrócić.
+- **R2** — przeglądaj foldery, wyświetlaj podgląd tekstu i obrazów, pobieraj,
+  przesyłaj i usuwaj pliki. Do odczytu służą te same poświadczenia z
+  ograniczonym zakresem uprawnień, których używa aplikacja. Operacje zapisu
+  przechodzą przez Cello i trafiają do dziennika działań agenta.
+- **Durable Objects** — lista instancji dostępna tylko do odczytu. Po
+  wybraniu instancji zobaczysz odpowiedź funkcji aplikacji obsługującej
+  `?read=1`. Poproś agenta, który buduje aplikację, o dodanie tej obsługi w
+  trybie tylko do odczytu, żeby zobaczyć tutaj stan instancji.
+
+## Twoje konto [#your-account]
+
+Sekcję **Konto** otworzysz z menu awatara na dole listy wyboru aplikacji.
+Znajdziesz tam karty, tak jak w przeglądzie aplikacji.
+
+- **Konto** — adres e-mail, warunki korzystania i usunięcie konta.
+- **Użycie i plan** — plan, wykorzystanie limitów i daty ich resetowania
+ (te same informacje zwraca `whoami` przez MCP). Jeśli masz plan Free,
+  na dole paska bocznego zobaczysz też przycisk „Upgrade to Pro”, który
+  otwiera to samo okno płatności za Pro. Zobacz [Plany](/account/plans)
+  i [Limity](/deploy/limits).
+- **Połączenia i klucze** — uprawnienia OAuth dla poszczególnych klientów,
+  które możesz w każdej chwili cofnąć, oraz nazwy i prefiksy kluczy API.
+  Wartości kluczy są ukryte. Klucz do skryptów utworzysz na stronie
+  [Klucze](https://outer.now/keys).
+- **Administracja** — statystyki platformy i kolejka moderacji.
+  Na karcie **Użytkownicy** zobaczysz wszystkie konta, ich plany, aplikacje
+  i status blokady. Blokada uniemożliwia zalogowanie się i wstrzymuje
+  aplikacje właściciela. Zdjęcie blokady przywraca tylko możliwość
+  logowania. Usunięcie konta usuwa też jego aplikacje. Na karcie
+  **Aplikacje** zobaczysz wszystkie aplikacje w Outer. Gdy otworzysz jedną
+ z nich, zobaczysz jej zwykłe widoki w Console. Każda zmiana jest
+  rejestrowana i wymaga ponownego zalogowania.
+
+Stare linki wciąż działają. `/console?t=usage` i pozostałe linki do widoków
+konta otwierają odpowiednie karty.

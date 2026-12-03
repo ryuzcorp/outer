@@ -1,0 +1,67 @@
+---
+title: Guía rápida
+description: Conecta tu aplicación de chat, pide que cree una aplicación y ábrela en línea. El proceso con Outer lleva unos diez minutos.
+---
+
+Pon una aplicación en línea en unos diez minutos. En este ejemplo, crearás
+una lista de compras familiar. Puedes usar tu propia idea y seguir los
+mismos pasos.
+
+## Conecta tu agente [#connect-your-agent]
+
+Una línea por cliente (consulta la tabla completa en [Conecta tu agente](/get-started/connect)):
+
+- claude.ai, Desktop, móvil: añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer) e inicia sesión
+- Claude Code: ejecuta `claude mcp add --transport http outer https://outer.now/mcp` y luego usa `/mcp` → `outer` para iniciar sesión
+ - Codex CLI, IDE, aplicación de escritorio de ChatGPT: ejecuta `codex mcp add outer --url https://outer.now/mcp`. La primera llamada a una herramienta abre el inicio de sesión y Codex confirma «Authentication complete». No hay un paso aparte para iniciar sesión (usa `codex mcp login outer` solo si no se abre el navegador)
+- Cualquier otro cliente: usa OAuth si el cliente lo admite. Si no, crea una clave en [Claves](https://outer.now/keys) y envíala en un encabezado Bearer
+
+## Pide que cree la aplicación [#ask-for-the-app]
+
+Pega una primera solicitud sencilla: una pantalla, sin inicio de sesión y,
+por ahora, sin base de datos.
+
+> Crea en Outer una aplicación de lista de compras para mi familia. Usa una
+> sola página con un campo para añadir productos, una lista con casillas para
+> marcarlos y un filtro para ver los que ya compramos o los que aún faltan.
+> Por ahora, solo necesito la lista, sin inicio de sesión ni opciones para
+> compartirla. Lee primero la guía rápida de Outer y las guías de Ilha.
+> Luego crea la aplicación y pásame el enlace para abrirla.
+
+1. Dile a tu agente qué slug quieres usar.
+2. Tu agente llama a `create_app` con ese slug.
+3. Abre el enlace que te devuelve: `https://<your-slug>.outer.now`.
+
+Si un slug ya está en uso, Outer lo rechaza. Si eliminas una aplicación, su
+slug queda disponible de inmediato. Una aplicación de Ilha + Void queda
+disponible en segundos. De forma predeterminada, puedes acceder mediante el
+enlace y los buscadores no la indexan. Si quieres crear una página de
+presentación, un portafolio o un blog, indícalo en tu solicitud. El agente usa
+`template: "website"` para crear la estructura del sitio y reutiliza soluciones
+de los ejemplos con la herramienta `examples`. Consulta [Plantillas](/get-started/templates).
+
+## Haz un cambio [#make-one-change]
+
+> Añade una etiqueta que diga «Quién lo compró». Al tocar un producto que
+> ya compramos, quiero poder escribir un nombre.
+
+1. Pide el cambio en un mensaje breve.
+2. Tu agente hace el cambio y lo despliega.
+3. Revisa el resultado que te comunica: `success` con la URL, `failed` con las últimas líneas del registro o `blocked` con las líneas que debes corregir.
+
+El código se formatea antes de que se incorpore el cambio. Si falla el
+despliegue, tu agente te indica el archivo y la línea que aparecen al final
+del registro. Pega esa información en el chat y pídele que corrija el error.
+
+## Comparte la aplicación [#share-it]
+
+1. Pídele a tu agente que comparta la aplicación.
+2. Te devuelve la URL, un texto para compartir y un código QR para el chat familiar.
+ 3. Abre la [Console](/get-started/console-tour) para seguir el despliegue, consultar los registros y ver quién visita la aplicación. Para más detalles, consulta [Cómo compartir tu aplicación](/collaboration/sharing).
+
+## Reglas que conviene conocer al empezar [#rules-that-bite-newcomers]
+
+- Menciona por su nombre las herramientas que quieres usar. Tu agente lee las guías de Ilha y Void antes de escribir código, y consulta Agentes → [Guía rápida](/agents/start-here/quickstart) para conocer el proceso completo.
+- Evita las groserías fuertes en el texto de las páginas, los datos iniciales y el nombre de la aplicación. Si aparecen, se bloquea el despliegue y la versión anterior sigue disponible. Consulta [Moderación](/security/moderation).
+ - Después de cada cambio, pregúntale a tu agente qué comprobó. Para deshacerlo, pídele un rollback, que nunca cuenta como un cambio. Para eliminar la aplicación, confirma la eliminación escribiendo de nuevo su slug. Quedará disponible de inmediato.
+- El plan gratuito incluye 2 aplicaciones y 40 cambios de código al día ([Límites](/deploy/limits)). Si tu agente te informa de que se rechazó una operación, pídele que te transmita palabra por palabra el mensaje que Outer redactó para ti.

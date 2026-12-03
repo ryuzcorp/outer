@@ -1,0 +1,64 @@
+---
+title: Aloja una aplicación que creaste con ChatGPT
+description: Conecta ChatGPT al endpoint MCP de Outer, pega una instrucción y comparte el enlace de la aplicación publicada.
+---
+
+Outer aloja las aplicaciones que crea tu agente de IA, con base de datos, inicio de sesión y correo electrónico, y te da un enlace que puedes compartir. Conecta ChatGPT a Outer una sola vez, describe la aplicación que quieres y verás cómo ChatGPT la crea y la publica.
+
+## Conecta ChatGPT a Outer [#connect-chatgpt-to-outer]
+
+1. Añade un conector personalizado con `https://outer.now/mcp` (probado en chatgpt.com y en la aplicación de escritorio).
+2. Cuando el conector te lo pida, inicia sesión con tu correo electrónico y el código que recibas por correo.
+
+Solo tienes que hacerlo una vez. Todas las aplicaciones que crees después usarán la misma conexión.
+
+## Pide a ChatGPT que cree la aplicación [#ask-chatgpt-to-build-it]
+
+Pega este texto en ChatGPT y sustituye la lista de compras por tu propia idea:
+
+```text
+Crea en Outer una aplicación de lista de compras para mi familia. Que tenga una sola
+página con un campo para añadir productos, una lista con casillas para marcar
+y un filtro para ver lo que ya compramos o lo que aún falta. Por ahora, solo
+quiero la lista, sin inicio de sesión ni opciones para compartir. Lee primero
+la guía de inicio rápido de Outer, crea la aplicación y muéstrame el enlace para abrirla.
+```
+
+¿No sabes qué crear? Pega este otro texto y responde las preguntas de una en una:
+
+```text
+Vamos a crear una aplicación en Outer. Primero, lee la guía de inicio rápido de Outer
+(herramienta docs, tema "quickstart").
+
+Si todavía no te he dicho qué quiero, ayúdame a definirlo. Hazme preguntas
+breves, de una en una, sobre quién usará la aplicación, qué necesita hacer y si
+necesitará iniciar sesión o recibir correos electrónicos. Después, propón dos
+o tres aplicaciones sencillas que encajen con lo que te he contado y déjame elegir.
+
+Mantén sencilla la primera versión. Confirma conmigo la dirección de la aplicación,
+créala y envíame el enlace para abrirla. Después, pregúntame qué quiero cambiar.
+```
+
+Consulta todos los pasos en [Conecta tu agente](/get-started/connect).
+
+## Obtén el enlace [#get-the-link]
+
+ ChatGPT crea la aplicación, la publica y te responde con un enlace como `https://grocery-list.outer.now`. Ábrelo tanto en el teléfono como en la computadora. Pide los cambios con tus propias palabras. Cada vez se publica una nueva versión en segundos y puedes revertir cualquier publicación en un solo paso.
+
+## Preguntas [#questions]
+
+**¿Cuánto cuesta?**
+
+El plan gratuito incluye dos aplicaciones con base de datos, almacenamiento de archivos, inicio de sesión, correo electrónico y copias de seguridad cada noche. Pro cuesta $8 al mes e incluye hasta 20 aplicaciones y un dominio personalizado. Los primeros usuarios pagan $4 al mes mientras dure el descuento de lanzamiento. Consulta los detalles en [Elige un plan](/account/plans).
+
+**¿Dónde se guardan mis datos?**
+
+En la base de datos de tu aplicación, de la que se hace una copia de seguridad cada noche. El plan gratuito conserva las 3 últimas copias. Pro conserva las de los últimos 30 días y te permite restaurar la copia de cualquiera de esos días. Consulta [Copias de seguridad](/backend/backups).
+
+**¿Puedo usar mi propio dominio?**
+
+Sí, con Pro puedes asignar a cada aplicación un nombre de host de tu propio dominio y acceder a ella desde ahí en lugar de `outer.now`. Consulta [Usa un dominio personalizado](/deploy/custom-domains).
+
+**¿Pueden iniciar sesión los visitantes?**
+
+Sí. En cualquier plan, tu aplicación puede ofrecer inicio de sesión por correo electrónico, con Google o con GitHub. Consulta [Añade una base de datos e inicio de sesión](/guides/database-sign-in).

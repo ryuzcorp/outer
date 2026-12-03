@@ -1,0 +1,144 @@
+---
+title: Co możesz zbudować
+description: Pomysły na aplikacje z gotowymi promptami do wklejenia i listą przewodników do każdego przykładu.
+---
+
+Każdy z poniższych przykładów możesz zbudować na jednym z dwóch
+[szablonów](/get-started/templates), korzystając z powiązań (bindings) dostępnych
+w Outer. Skopiuj prompt, dostosuj go do swojego pomysłu i powiedz agentowi,
+które przewodniki ma przeczytać.
+
+ Gdy zaczniesz budować, skieruj agenta do sekcji Agenci → [Szybki start](/agents/start-here/quickstart).
+
+Trafiłeś tu z wyszukiwarki? Jeśli budujesz z Claude, ChatGPT lub Codex,
+zacznij od instrukcji krok po kroku dla [Claude](/guides/claude),
+[ChatGPT](/guides/chatgpt) lub [Codex](/guides/codex). Jeśli chcesz dodać
+zapisywanie danych lub logowanie do aplikacji, którą już zbudował twój agent,
+zajrzyj do przewodnika [Dodaj bazę danych i logowanie](/guides/database-sign-in).
+
+## Zacznij tutaj [#start-here]
+
+<CardGroup cols={2}>
+ <Card title="Panel rodzinny" href="/frontend/interactive-pages" icon="layout-grid">
+ Linki, urodziny i głosowanie na kolację — statyczne strony i jeden formularz. Daj agentowi do przeczytania szybki start i przewodnik po Ilha.
+ </Card>
+
+</CardGroup>
+
+> Zbuduj panel rodzinny w Outer. Dodaj linki do stron szkół wszystkich
+> domowników, listę urodzin i głosowanie na piątkową kolację z trzema opcjami.
+> Każda sekcja ma mieć osobną stronę. Użyj kart daisyUI. Najpierw przeczytaj
+> szybki start Outer i przewodnik po Ilha.
+
+## Aplikacje z bazą danych [#data-backed-apps]
+
+D1 jest domyślnie włączona. Strony odczytują z niej dane, a formularze je
+zapisują ([przewodnik po D1](/backend/database)). KV nadaje się do sesji,
+liczników i flag ([Pliki i przechowywanie](/backend/files-storage)).
+
+<CardGroup cols={2}>
+<Card title="Lista zapisów" href="/backend/database" icon="clipboard-list">
+Wiersze w D1 i osobny formularz dla każdego miejsca. Daj agentowi do przeczytania szybki start i przewodniki po Ilha oraz D1.
+</Card>
+<Card title="Głosowanie w klubie książki" href="/backend/database" icon="book-open">
+Propozycje książek i wyniki głosowania. Dane początkowe dodaje migracja. Daj agentowi do przeczytania przewodnik po D1.
+</Card>
+</CardGroup>
+
+> Zbuduj listę zapisów na wspólny posiłek. Przygotuj 12 miejsc. Przy każdym
+> ma się dać wpisać imię i nazwę potrawy. Zapisuj dane w D1 i dodaj
+> w migracji 12 pustych miejsc. Najpierw przeczytaj przewodnik Outer po D1.
+
+Instrukcje krok po kroku z działającymi przykładami znajdziesz w przewodnikach
+[Zapisy na zajęcia](/guides/class-signup) i [Aplikacja dla klubu książki](/guides/book-club).
+
+## Zadania zaplanowane i zadania w tle [#scheduled-and-background-work]
+
+Cron wybudza uśpioną aplikację i uruchamia zaplanowane zadanie
+([Cron](/backend/scheduled-jobs)). Kolejki rozdzielają czasochłonne zadania,
+takie jak wysyłanie wiadomości ([Kolejki](/backend/background-jobs)).
+
+<CardGroup cols={2}>
+<Card title="Poranne podsumowanie" href="/backend/scheduled-jobs" icon="alarm-clock">
+Zadanie cron co rano wysyła e-mailem listę spraw na dany dzień. Daj agentowi do przeczytania przewodniki po cron i wysyłaniu e-maili.
+</Card>
+<Card title="Wiadomości powitalne" href="/backend/background-jobs" icon="inbox">
+Formularz dodaje zadanie do kolejki, a proces obsługujący kolejkę wysyła wiadomość. Daj agentowi do przeczytania przewodnik po kolejkach.
+</Card>
+</CardGroup>
+
+> W każdy dzień roboczy o 7:00 odczytaj tabelę zakupów i wyślij rodzinie
+> e-mailem przez Resend listę rzeczy, które wciąż trzeba kupić. Najpierw
+> przeczytaj przewodniki Outer po cron i wysyłaniu e-maili. Zanim utworzysz
+> aplikację, poproś mnie o klucz Resend.
+
+## Czas rzeczywisty [#realtime]
+
+Do czatów i aktualizacji na żywo użyj WebSockets, a do jednokierunkowych
+strumieni danych użyj SSE ([Czas rzeczywisty](/backend/realtime)). Oba
+mechanizmy działają w tej samej aplikacji i nie wymagają dodatkowych usług.
+
+<CardGroup cols={2}>
+<Card title="Czat rodzinny" href="/backend/realtime" icon="messages-square">
+Każdy kanał ma osobny pokój. Żeby dołączyć, trzeba podać nazwę. Daj agentowi do przeczytania przewodniki po WebSockets i uwierzytelnianiu.
+</Card>
+<Card title="Tablica wyników na żywo" href="/backend/realtime" icon="activity">
+Wyniki trafiają na bieżąco do wszystkich oglądających bez cyklicznego odpytywania serwera. Daj agentowi do przeczytania przewodnik po SSE.
+</Card>
+</CardGroup>
+
+> Zbuduj rodzinny czat z jednym pokojem, pseudonimami i historią wiadomości
+> w D1. Najpierw przeczytaj przewodnik Outer po WebSockets. Na razie do
+> dołączenia ma wystarczyć pseudonim. Czat ma służyć do rozmów, które nie
+> są prywatne, bo aplikację spoza listy może otworzyć każdy, kto ma link.
+> Zanim zaczniesz używać czatu do prywatnych rozmów, dodaj logowanie
+> ([Logowanie użytkowników](/backend/user-sign-in)).
+
+## Pliki i konta [#files-and-accounts]
+
+Przesłane pliki trafiają do R2 ([Pliki i przechowywanie](/backend/files-storage)).
+Logowanie użytkowników twojej aplikacji korzysta z jej bazy danych
+([Logowanie użytkowników](/backend/user-sign-in)).
+
+<CardGroup cols={2}>
+<Card title="Galeria zdjęć" href="/backend/files-storage" icon="image">
+Przesłane zdjęcia trafiają do R2, a na stronie widać miniatury. Daj agentowi do przeczytania przewodnik po przechowywaniu plików.
+</Card>
+<Card title="Strefa dla członków" href="/backend/user-sign-in" icon="key-round">
+Czytelnicy mogą się logować przez e-mail lub Google. Strony publiczne pozostają dostępne. Daj agentowi do przeczytania przewodniki po uwierzytelnianiu i D1.
+</Card>
+</CardGroup>
+
+> Zbuduj galerię zdjęć z wakacji. Przesłane zdjęcia mają trafiać do R2,
+> a strona główna ma pokazywać 20 najnowszych. Dodaj stronę dla członków,
+> dostępną po zalogowaniu przez e-mail. Najpierw przeczytaj przewodniki
+> Outer po przechowywaniu plików i uwierzytelnianiu.
+
+## Strony z treścią [#content-sites]
+
+Szablon `website` generuje strony z wyprzedzeniem ([Strony WWW](/frontend/websites)).
+Większość treści jest statyczna, a interaktywne są tylko małe fragmenty.
+Z bazy danych korzystają tylko strony, które potrzebują danych.
+
+<CardGroup cols={2}>
+<Card title="Portfolio i blog" href="/frontend/websites" icon="newspaper">
+Wpisy w Markdown od najnowszego i jedna interaktywna wyspa z formularzem zapisu na newsletter. Daj agentowi do przeczytania szybki start i przewodnik po szablonie website.
+</Card>
+<Card title="Strona wydarzenia" href="/frontend/websites" icon="calendar-days">
+Statyczny harmonogram i formularz potwierdzenia udziału, który zapisuje odpowiedzi w D1. Daj agentowi do przeczytania przewodniki po szablonie website i D1.
+</Card>
+</CardGroup>
+
+> Zbuduj portfolio w Outer na szablonie website. Dodaj stronę główną,
+> blog w Markdown i formularz zapisu na newsletter, który zapisuje dane
+> w D1. Najpierw przeczytaj przewodnik Outer po szablonie website.
+
+Instrukcję krok po kroku z działającym przykładem znajdziesz w przewodniku
+[Strona do potwierdzania udziału w weselu](/guides/wedding-rsvp).
+
+## Jeszcze niedostępne [#not-yet]
+
+- **Izolowane środowiska do uruchamiania kodu** są niedostępne.
+- **AI w twojej aplikacji** (Workers AI, Vectorize) jest niedostępna. Żaden klucz powiązania dla tych usług nie przechodzi walidacji przy wdrożeniu.
+- Do **wysyłania e-maili** użyj Resend przez HTTP ([Wysyłanie e-maili](/backend/sending-email)).
+- Natywne aplikacje mobilne, gałęzie i `git push` wykraczają poza zakres Outer ([Limity](/deploy/limits)).

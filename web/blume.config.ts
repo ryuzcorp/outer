@@ -40,15 +40,56 @@ export default defineConfig({
   // against React's runtime and break hydration. Blume's own React islands
   // (search, playground) render unmemoized without it.
   react: { compiler: false },
+  // Two translated locales: Polish and Spanish. English stays unprefixed.
+  // Fallbacks stay on (Blume default): untranslated pages render the
+  // English copy at the localized URL without competing for ranking.
+  // No routeByBrowserLanguage: no redirect, the switcher remembers.
+  i18n: {
+    defaultLocale: "en",
+    locales: [
+      { code: "en", label: "English" },
+      {
+        code: "pl",
+        label: "Polski",
+        style:
+          'Polish, informal "ty" form, plain and concrete, no marketing hype; keep product and technical names in English (Outer, Claude, ChatGPT, Cursor, Codex, MCP, OAuth, Pro, console); keep code, URLs and commands untranslated.',
+      },
+      {
+        code: "es",
+        label: "Español",
+        style:
+          'Neutral international Spanish that reads naturally in Spain and Latin America, "tú" form, no voseo and no regional slang, plain and concrete, no hype; keep product and technical names in English (Outer, Claude, ChatGPT, Cursor, Codex, MCP, OAuth, Pro, console); keep code, URLs and commands untranslated.',
+      },
+    ],
+  },
   navigation: {
     tabs: [
       // `/` is the marketing landing; the Guide tab stays the root tab for
       // active-state matching and links to the docs welcome page.
-      { label: "Guide", path: "/", href: "/docs", icon: "book-open" },
-      { label: "For agents", path: "/agents", icon: "bot" },
-      { label: "Reference", path: "/reference", icon: "braces" },
-      { label: "Changelog", path: "/changelog", icon: "scroll-text" },
+      {
+        label: { en: "Guide", pl: "Przewodnik", es: "Guía" },
+        path: "/",
+        href: "/docs",
+        icon: "book-open",
+      },
+      {
+        label: { en: "For agents", pl: "Agenci", es: "Agentes" },
+        path: "/agents",
+        icon: "bot",
+      },
+      {
+        label: { en: "Reference", pl: "Referencja", es: "Referencia" },
+        path: "/reference",
+        icon: "braces",
+      },
+      {
+        label: { en: "Changelog", pl: "Dziennik zmian", es: "Registro de cambios" },
+        path: "/changelog",
+        icon: "scroll-text",
+      },
     ],
+    // "Console" is the product name (see web/docs/STYLE.md), kept in
+    // English in every locale.
     actions: [{ href: "/console", label: "Console" }],
   },
   // Generated changelog index at /changelog (entries live in docs/changelog/).
@@ -91,7 +132,11 @@ export default defineConfig({
   },
   footer: {
     links: [
-      { label: "Changelog", href: "/changelog" },
+      {
+        label: { en: "Changelog", pl: "Dziennik zmian", es: "Registro de cambios" },
+        href: "/changelog",
+      },
+      // Legal pages stay English, so their labels do too.
       { label: "Terms", href: "/terms" },
       { label: "Privacy", href: "/privacy" },
     ],

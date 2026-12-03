@@ -1,0 +1,56 @@
+---
+title: Jak prosić agenta o zmiany
+description: Jak opisywać agentowi zmiany w aplikacji, żeby zrobił je dobrze za pierwszym razem.
+---
+
+To agent buduje aplikację. Dzięki tym wskazówkom załatwisz zmiany w mniejszej liczbie wiadomości.
+Każda z nich wynika z tego, jak działa Outer.
+
+Tworzysz aplikację? Agent korzysta z instrukcji w sekcji Agenci → [Szybki start](/agents/start-here/quickstart).
+
+## Powiedz, co i gdzie zmienić [#say-what-show-where]
+
+Podaj nazwę strony i dokładnie opisz efekt, jaki chcesz uzyskać:
+
+> Na stronie z listą zakupów dodaj pod polem tekstowym wiersz z filtrami: Wszystko / Do kupienia /
+> Kupione. Zmień tylko tę stronę. Resztę zostaw bez zmian.
+
+„Zmień tylko X. Resztę zostaw bez zmian” to najważniejsze zdanie, jakie możesz napisać.
+Agenci zwykle próbują przy okazji poprawić wszystko, czego dotykają.
+
+## Wprowadzaj po jednej zmianie [#one-change-at-a-time]
+
+Outer w kilka sekund buduje aplikację ze zmianą, sprawdza ją i wdraża.
+Polecenie `rollback` cofa dokładnie jedno wdrożenie. Przy małych zmianach łatwiej szybko powtórzyć ten cykl.
+Jeśli moderacja zablokuje wdrożenie, wiesz, które linie to spowodowały.
+
+## Zacznij od podstaw, rozbuduj później [#start-scoped-grow-later]
+
+W pierwszej wersji wystarczy jeden ekran. Pomiń logowanie i bazę danych, jeśli na tym etapie ich nie potrzebujesz.
+Gdy podstawowa funkcja już działa, dodaj logowanie ([Logowanie użytkowników](/backend/user-sign-in)),
+zadania cykliczne ([Cron](/backend/scheduled-jobs)) lub przesyłanie plików
+([Pliki i przechowywanie](/backend/files-storage)). W poleceniu z sekcji [Szybki start](/get-started/quickstart)
+zobaczysz, jak to ująć. Podaj nazwę aplikacji, wypisz jej elementy i wskaż, co pominąć.
+
+## Wklej agentowi komunikat o błędzie [#paste-the-error-back]
+
+Gdy coś się nie uda, wklej raport agenta z adresem URL, statusem wdrożenia i ostatnimi wierszami logu. Poproś o naprawę:
+
+> Wdrożenie się nie udało. Poniżej wklejam log. Napraw błąd i wdróż aplikację ponownie.
+
+ Widok [Błędy](/get-started/console-tour) w Console grupuje te same awarie, które agent widzi przez
+`app_errors`. Możesz zacząć od tego widoku albo poprosić o to agenta. Typowe przypadki znajdziesz w [FAQ](/help/faq).
+
+## Poproś o link i sprawdź go samodzielnie [#ask-for-the-link-check-it-yourself]
+
+Na koniec zawsze napisz „pokaż mi link do działającej aplikacji” i otwórz go.
+Agent sprawdzi, czy wdrożenie się udało. Tylko ty możesz ocenić, czy aplikacja wygląda tak, jak chcesz.
+ W widoku Przegląd w [Console](/get-started/console-tour) zobaczysz wdrożenie, które agent właśnie wykonał.
+
+## Co nigdy nie pomaga [#things-that-never-help]
+
+ - Proszenie o natywne aplikacje mobilne, gałęzie lub `git push`. Outer ich nie obsługuje ([Limity](/deploy/limits)).
+- Używanie mocnych wulgaryzmów w treściach widocznych dla odwiedzających, w tym w danych początkowych i nazwie aplikacji.
+  Mocne wulgaryzmy blokują wdrożenie. Łagodniejsze słowa przechodzą ([Moderacja](/security/moderation)).
+- Proszenie agenta o obejście odmowy. Komunikaty `user_message` z narzędzi są przeznaczone dla ciebie.
+  Poproś agenta, żeby przekazał ci je słowo w słowo.

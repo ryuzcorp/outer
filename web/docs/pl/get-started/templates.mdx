@@ -1,0 +1,33 @@
+---
+title: Wybierz szablon
+description: Wybierz punkt wyjścia dla swojego pomysłu — pustą aplikację interaktywną albo pustą stronę z treścią.
+---
+
+Twoja aplikacja automatycznie dostaje nazwę, kolor i ikonę na podstawie tego, o co poprosisz. W pierwszej wiadomości podaj agentowi nazwę aplikacji i opisz, co ma robić. Jeśli później zechcesz zmienić nazwę, poproś o to agenta. Wystarczy, że zmieni jeden plik (`brand.json`), a nowa nazwa pojawi się wszędzie, gdzie jest używana.
+
+Każda aplikacja w Outer zaczyna od jednego z dwóch prostych szablonów. Dostajesz układ, wygląd i ustawienia, więc niczego nie musisz usuwać. Funkcje takie jak listy, konta, przesyłanie plików, blog czy newsletter agent dodaje, kopiując sprawdzone rozwiązania za pomocą narzędzia `examples`. W pierwszej wiadomości powiedz agentowi, którego szablonu chcesz użyć. Domyślnie użyje `app`.
+
+Gdy agent buduje aplikację, szczegóły techniczne znajdzie w sekcji Agenci → [Szablony](/agents/start-here/templates).
+
+## Wybierz szablon w pierwszej wiadomości [#pick-one-in-your-first-prompt]
+
+| Twój pomysł | O co poprosić |
+| --- | --- |
+| Strona docelowa, portfolio, blog, strona wydarzenia | Poproś o `website` |
+| Lista zakupów, panel, dowolna aplikacja z kontami lub danymi aktualizowanymi na żywo | Poproś o `app` |
+| Strona na początku będzie statyczna, ale później możesz dodać konta | Poproś o `app`. Ten szablon przyda się, gdy strona wyrośnie z `website` |
+
+Możesz napisać „Zbuduj w Outer stronę z moim portfolio, używając szablonu website”.
+Albo „Zbuduj w Outer aplikację z listą zakupów dla mojej rodziny”.
+
+## Szablon `app` [#the-app-shell]
+
+Szablon `app` służy do budowania interaktywnych aplikacji z kontami, stanem aktualizowanym na żywo, panelami lub więcej niż jedną tabelą w bazie danych. Strony odczytują i zapisują dane bezpośrednio w bazie. Wybierz ten szablon, jeśli użytkownicy mają się logować, zapisywać dane lub widzieć aktualizacje na żywo. Każdą aplikację możesz zainstalować na telefonie. [Zainstaluj aplikację na telefonie](/frontend/install-on-phones).
+
+## Szablon `website` [#the-website-shell]
+
+Szablon `website` służy do tworzenia stron z treścią, takich jak strony docelowe, portfolio, blogi i strony wydarzeń. Większość podstron to statyczny HTML generowany z wyprzedzeniem. Za routing odpowiada Astro. Małe interaktywne elementy, takie jak formularz zapisu na newsletter, działają jako wyspy. Ten szablon sprawdzi się, jeśli do obsługi D1 wystarczy jedna lub najwyżej dwie trasy po stronie serwera.
+
+## Gdy twoja strona wyrasta z szablonu `website` [#when-your-site-outgrows-the-website-shell]
+
+Jeśli twoja strona potrzebuje logowania, współpracy na żywo lub drugiej tabeli w bazie danych, przebuduj ją na szablonie `app`. Gdy prosisz agenta o konta lub współpracę na żywo, podaj te wymagania wprost i poproś o przejście na `app`.

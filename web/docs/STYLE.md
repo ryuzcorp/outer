@@ -51,3 +51,29 @@ One term per concept. Left column wins everywhere.
 - Every claim must match the code and the spec. Never promise unbuilt features.
 - Inactive-app deletion is NOT built. Do not document it.
 - Billing figures: Pro $8/month, 50% launch discount ($4) while the promo runs.
+
+ ## Translations (pl, es)
+
+ - Translated docs pages live under `web/docs/pl/` and `web/docs/es/`, mirroring
+   the English tree. Translated today: `docs.mdx`, all of `get-started/`,
+   `account/plans.mdx`, `help/faq.mdx`, `guides/claude.mdx`,
+   `guides/chatgpt.mdx`, `guides/codex.mdx`, `guides/wedding-rsvp.mdx`,
+   `guides/bakery-preorders.mdx`, plus the `meta.ts` titles of those four
+   folders. Everything else (agent/reference docs, changelog, legal) stays
+   English and falls back automatically. The landing is a custom page:
+   per-locale copy lives in `web/pages/_landing/copy/{en,pl,es}.ts` behind one
+   shared `LandingCopy` type, rendered by `web/pages/_landing/Landing.astro`
+   from `web/pages/index.astro`, `web/pages/pl/index.astro`,
+   `web/pages/es/index.astro`.
+ - `blume translate` has no per-file mode, so these files are hand-written
+   translations. They need no ledger: Blume adopts existing files as-is and
+   never overwrites them. There is no `blume.translations.json` in the repo;
+   do not add `translate --check` to CI (it reports every untranslated page).
+ - When an English source page changes, update its pl/es copies in the same
+   PR. Keep the `[#english-anchor]` heading markers (cross-locale anchors),
+   translate pasted chat prompts (a Polish visitor pastes a Polish prompt),
+   and keep code, URLs, commands, tool names and product names in English.
+ - Locale style: pl is informal "ty", plain and concrete; es is neutral
+   international Spanish, "tú", no voseo, no regional slang. Glossary:
+   app→aplikacja/aplicación, deploy→wdrożenie/despliegue (rollback stays
+   "rollback"), sign in→zaloguj się/iniciar sesión, Console stays "Console".

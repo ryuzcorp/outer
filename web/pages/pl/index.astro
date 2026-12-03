@@ -1,0 +1,9 @@
+---
+// Polish landing at /pl. Same page as the English landing, different
+// dictionary. A <script> include added here must be added to the English
+// and Spanish landings too.
+import Landing from "../_landing/Landing.astro";
+import { pl } from "../_landing/copy/pl";
+---
+
+<Landing t={pl} lang="pl" localePath="/pl" ogLocale="pl_PL" />

@@ -3,9 +3,14 @@
 // it plays: steps are single lines, and the result pane swaps the build
 // log for the finished app in place. Plays once on load; reduced motion
 // renders the finished state.
+// All user-visible copy comes in through props (per-locale dictionaries in
+// ./copy/); this file holds no English of its own.
 
 import { atom, h } from "ilha";
 import { Check, type IconNode } from "lucide";
+import type { LandingCopy } from "./copy/en";
+
+type PanelCopy = LandingCopy["panel"];
 
 function Icon({ node, size = 13 }: { node: IconNode; size?: number }) {
   return (
@@ -25,27 +30,7 @@ function Icon({ node, size = 13 }: { node: IconNode; size?: number }) {
   );
 }
 
-interface Step {
-  title: string;
-  log: string;
-  time: string;
-}
-
-const STEPS: Step[] = [
-  { title: "Read the request", log: "pre-order page · pickup slots · order email", time: "0:03" },
-  { title: "Created the app", log: "maple-street-bakery · 14 files", time: "0:12" },
-  { title: "Added a database and sign-in", log: "tables: loaves, slots, orders", time: "0:27" },
-  { title: "Checked the build", log: "check passed · screenshot looks right", time: "0:45" },
-  { title: "Deployed", log: "maple-street-bakery.outer.now · 200", time: "0:58" },
-];
-
 const STEP_MS = 1100;
-
-const LOAVES = [
-  { name: "Country sourdough", price: "$9", left: "12 left" },
-  { name: "Seeded rye", price: "$10", left: "5 left" },
-  { name: "Morning buns, 4", price: "$12", left: null },
-];
 
 function reducedMotion(): boolean {
   return (
@@ -55,22 +40,22 @@ function reducedMotion(): boolean {
   );
 }
 
-function BakeryApp() {
+function BakeryApp({ t }: { t: PanelCopy }) {
   return (
-    <div class="bakery" aria-label="The finished app: Maple Street Bakery pre-orders">
+    <div class="bakery" aria-label={t.finishedApp}>
       <div class="bakery-head">
-        <p class="bakery-name">Maple Street Bakery</p>
-        <p class="bakery-sub">Saturday pickup, 9 to 12</p>
+        <p class="bakery-name">{t.bakeryName}</p>
+        <p class="bakery-sub">{t.bakerySub}</p>
       </div>
       <ul class="bakery-list">
-        {LOAVES.map((l) => (
+        {t.loaves.map((l) => (
           <li key={l.name} class="bakery-row">
             <span class="bakery-loaf">{l.name}</span>
             <span class="bakery-price">{l.price}</span>
             {l.left ? (
-              <span class="bakery-order">Order</span>
+              <span class="bakery-order">{t.order}</span>
             ) : (
-              <span class="bakery-sold">Sold out</span>
+              <span class="bakery-sold">{t.soldOut}</span>
             )}
           </li>
         ))}
@@ -79,9 +64,10 @@ function BakeryApp() {
   );
 }
 
-export function DeployTimeline() {
+export function DeployTimeline({ t }: { t: PanelCopy }) {
   // -1 before hydration; 0..STEPS.length-1 while building; STEPS.length when live.
-  const at = atom(STEPS.length);
+  const steps = t.steps;
+  const at = atom(steps.length);
   const started = atom(false);
   const token = atom(0);
 
@@ -95,7 +81,7 @@ export function DeployTimeline() {
       }
       const next = at() + 1;
       at.set(next);
-      if (next < STEPS.length) {
+      if (next < steps.length) {
         window.setTimeout(tick, STEP_MS);
       }
     };
@@ -109,26 +95,23 @@ export function DeployTimeline() {
     }
   }
 
-  const live = at() >= STEPS.length;
-  const done = STEPS.filter((_, i) => i < at());
+  const live = at() >= steps.length;
+  const done = steps.filter((_, i) => i < at());
 
   return (
     <div class="panel">
       <div class="panel-bar">
-        <span class="panel-label">Agent session</span>
+        <span class="panel-label">{t.session}</span>
         <span class={live ? "panel-status is-live" : "panel-status"}>
           <span class="panel-dot" aria-hidden="true" />
-          {live ? "Live" : "Building"}
+          {live ? t.live : t.building}
         </span>
       </div>
 
-      <p class="panel-ask">
-        Make a pre-order page for Maple Street Bakery. Saturday pickup, 9 to 12.
-        Email me each order.
-      </p>
+      <p class="panel-ask">{t.ask}</p>
 
-      <ol class="panel-steps" aria-label="What the agent did">
-        {STEPS.map((s, i) => {
+      <ol class="panel-steps" aria-label={t.whatDid}>
+        {steps.map((s, i) => {
           const state = i < at() ? "is-done" : i === at() ? "is-active" : "is-todo";
           return (
             <li key={s.title} class={`panel-step ${state}`}>
@@ -149,24 +132,26 @@ export function DeployTimeline() {
               <span class="panel-dot is-on" aria-hidden="true" />
               maple-street-bakery.outer.now
             </p>
-            <BakeryApp />
+            <BakeryApp t={t} />
           </div>
         ) : (
-          <ul class="panel-log" aria-label="Build log">
+          <ul class="panel-log" aria-label={t.buildLog}>
             {done.slice(-4).map((s) => (
               <li key={s.log}>
                 <span class="panel-log-time">{s.time}</span> {s.log}
               </li>
             ))}
-            <li class="panel-log-now">{STEPS[Math.max(0, Math.min(at(), STEPS.length - 1))].title}…</li>
+            <li class="panel-log-now">
+              {steps[Math.max(0, Math.min(at(), steps.length - 1))].title}…
+            </li>
           </ul>
         )}
       </div>
 
       <div class="panel-foot">
-        <span>Sample run, about a minute</span>
+        <span>{t.sampleRun}</span>
         <button type="button" class="panel-replay" onclick={run}>
-          Replay
+          {t.replay}
         </button>
       </div>
     </div>

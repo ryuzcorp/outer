@@ -1,0 +1,76 @@
+---
+title: Logowanie
+description: Logowanie przez OAuth w Claude, Codex, ChatGPT, Gemini i Perplexity oraz strona /keys z kluczami API do skryptów i hasłami do kont testowych.
+---
+
+Z każdym kontem Outer jest powiązany jeden adres e-mail. Możesz zalogować się
+na dwa sposoby. Oba prowadzą do tego samego konta.
+
+Kroki techniczne wykona twój agent. Instrukcję dla niego znajdziesz w sekcji Agenci → [Szybki start](/agents/start-here/quickstart).
+
+## Aplikacje z OAuth [#oauth-apps]
+
+Claude, Codex, ChatGPT, Gemini i Perplexity obsługują logowanie przez OAuth.
+Klient otworzy stronę logowania Outer:
+
+1. Wpisz swój adres e-mail. Rejestracja jest otwarta dla wszystkich.
+2. Wpisz 6-cyfrowy kod z wiadomości e-mail.
+3. Przy pierwszym logowaniu zaakceptuj regulamin i politykę prywatności.
+4. Zatwierdź dostęp klienta. Gdy zobaczysz pytanie „Czy zezwalasz Claude (claude.ai) na działanie w twoim imieniu w Outer?”, sprawdź, na co się zgadzasz. Klient może odczytywać kod twoich aplikacji, wiersze baz danych, logi i działające strony. Może tworzyć, zmieniać, wdrażać i usuwać aplikacje, a także usunąć całe twoje konto. Może ustawiać sekrety aplikacji i klucze API, zarządzać udostępnianiem, dostępem odwiedzających i własnymi domenami. Może też sprawdzać i odwoływać twoje pozostałe połączenia z Outer oraz wysyłać e-maile do osób, które wskażesz, na przykład zaproszenia dla współpracowników. Klient nie może zmienić twojego planu ani za nic zapłacić. Rozliczeniami zarządzasz w Console.
+
+Klient ponowi wywołanie z nowym tokenem. W każdej chwili możesz odebrać mu
+dostęp na stronie Połączenia i klucze w Console albo poprosić o to agenta.
+
+## Bez OAuth przez stronę /keys [#without-oauth-the-keys-page]
+
+Jeśli używasz skryptów, starszych klientów lub środowisk uruchomieniowych
+agentów bez OAuth, zaloguj się w przeglądarce i skopiuj klucz API ze strony
+[Klucze](https://outer.now/keys):
+
+1. Otwórz stronę [Klucze](https://outer.now/keys). Najpierw trafisz na stronę logowania. Wpisz swój adres e-mail. Outer wyśle ci 6-cyfrowy kod, który jest ważny przez 10 minut. Masz 5 prób.
+2. Wpisz kod z wiadomości e-mail. Przy pierwszym logowaniu zaakceptuj regulamin.
+3. Możesz nadać kluczowi nazwę. Następnie wybierz „Create API key”. Klucz wyświetli się tylko raz.
+4. Dodaj klucz do konfiguracji MCP lub skryptu w nagłówku `Authorization: Bearer`.
+
+Klucz służy wyłącznie do uwierzytelniania. Twój agent nie może cię zalogować
+ani utworzyć klucza przez MCP. Punkt końcowy MCP nie udostępnia narzędzi do
+logowania ani tworzenia kluczy.
+
+## Otwarta beta [#open-beta]
+
+Rejestracja jest otwarta. Każdy, kto ma adres e-mail, może założyć konto.
+Współpracownicy dołączają w ten sam sposób. Aplikacja pojawi się u nich
+ w wynikach `list_apps`, gdy zalogują się adresem, na który wysłano zaproszenie.
+
+## Klucze API [#api-keys]
+
+1. Utwórz klucz na stronie [Klucze](https://outer.now/keys) albo w Console → Połączenia i klucze. Klucz wyświetli się tylko raz, więc od razu go zapisz.
+2. Listę kluczy znajdziesz w Console. `whoami` pokazuje te same identyfikatory, nazwy i prefiksy. Wartości kluczy są ukryte.
+3. Unieważnij klucz po jego prefiksie w Console albo przez `revoke_access`.
+
+## Konta testowe [#review-accounts]
+
+ Operator umieszcza wybrane konta na liście do weryfikacji w katalogu.
+Jeśli twój adres jest na tej liście, logujesz się hasłem. Zarówno na stronie
+logowania, jak i na stronie OAuth pod polem adresu e-mail znajdziesz
+formularz „Konto testowe? Zaloguj się hasłem”. Outer nie wysyła kodów
+na adresy z listy. Po zalogowaniu kroki OAuth są takie same. Przy pierwszym
+użyciu akceptujesz regulamin, a potem zatwierdzasz dostęp klienta.
+
+Jeśli obsługujesz serwer, przygotuj konto testowe i jego aplikacje
+demonstracyjne poleceniem `outer seed demo --owner EMAIL [--url URL]`
+na działającym serwerze. Adres e-mail musi być w `OUTER_REVIEW_LOGINS_FILE`.
+Polecenie włącza plan Pro na koncie, akceptuje bieżący regulamin, a potem
+loguje się przez MCP do działającego serwera. Tworzy dwie małe aplikacje
+korzystające z D1 (notatki i zadania), zapisuje ich strony i migrację
+w commitach oraz czeka na zakończenie każdego wdrożenia. Podaj adres
+platformy w `--url`, jeśli różni się od skonfigurowanego adresu bazowego.
+Lokalnie zwykle użyjesz `--url http://outer.localhost:8080`. Po ponownym
+uruchomieniu polecenie sprawdzi każdą aplikację. Jeśli ostatnie wdrożenie
+się nie powiodło lub brakuje migracji demonstracyjnej, zapisze zmiany
+ponownie w commicie. Skróty haseł wygenerujesz poleceniem
+`outer hash-password`, które odczytuje hasło ze standardowego wejścia.
+Jeśli chcesz bezpłatnie włączyć Pro dla konta z listy bez tworzenia
+aplikacji demonstracyjnych, uruchom `outer account pro EMAIL` na działającym
+serwerze. Polecenie korzysta z tej samej listy i wypisuje wprowadzone zmiany.
+Przy kolejnym uruchomieniu zgłosi aktualizację istniejącego wiersza.
