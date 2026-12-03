@@ -1,0 +1,16 @@
+---
+title: Exporta tu código
+description: Descarga cualquier versión del código de tu aplicación como un zip.
+---
+
+Todo el mundo puede exportar: propietarios de Free y Pro por igual. Puedes exportar tu aplicación en la versión publicada o en cualquier SHA anterior.
+
+1. Abre Console → Configuración → Exportar código.
+2. Elige una versión; la publicada aparece primero.
+3. Pulsa Descargar .zip.
+
+El zip contiene exactamente el árbol confirmado bajo `<slug>-<shortsha>/`. Las exportaciones de hasta 256 MiB pasan; cualquier tamaño mayor se rechaza con un error claro.
+
+Los enlaces de descarga funcionan durante una hora. El zip guardado se elimina tras 24 horas. No hay git push. Tu agente cambia el código con `commit`.
+
+Referencia para el agente: [Export app code as a zip](/agents/deploy/export).

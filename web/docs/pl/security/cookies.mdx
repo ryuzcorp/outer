@@ -1,0 +1,23 @@
+---
+title: Izolacja plików cookie
+description: Jak Outer nie pozwala, by pliki cookie jednej aplikacji trafiały do innej aplikacji na outer.now.
+---
+
+Każda aplikacja działa pod adresem `<your-app>.outer.now` — jedna domena rejestrowalna dla wszystkich aplikacji. Przeglądarki traktują więc wszystkie aplikacje jako same-site: bez pomocy platformy jedna aplikacja mogłaby ustawić cookie `Domain=outer.now`, które dostałaby każda inna aplikacja. Proxy Outer zatrzymuje to na hostach współdzielonej domeny (host twojej aplikacji i jej hosty podglądowe), w obie strony.
+
+## Co gwarantuje Outer [#what-outer-guarantees]
+
+- **Odpowiedzi są przypięte do hosta.** Proxy przepisuje każdy `Set-Cookie` wysyłany przez twoją aplikację: `sid` staje się `__Host-o.sid`, każdy atrybut `Domain` jest usuwany, a `Path=/` i `Secure` są wymuszane. `Max-Age`, `Expires`, `HttpOnly`, `SameSite` i `Partitioned` przetrwają; reszta jest usuwana. Cookie, które twoja aplikacja już oznacza jako `__Host-`, przechodzą bez zmian — przeglądarki i tak przypisują je do ustawiającego hosta.
+- **Żądania niosą tylko cookie hosta.** Proxy przekazuje do twojej aplikacji tylko cookie `__Host-`: `__Host-o.sid` wraca do `sid`, twoje własne nazwy `__Host-` przechodzą bez zmian, cookie platformy (`__Host-outer_sid`, cookie odwiedzającego i cookie bramki wiekowej) zostają zdjęte, a reszta — w tym każde cookie `Domain` podrzucone przez inną aplikację, które nigdy nie może nosić nazwy `__Host-` — jest usuwana, zanim twoja aplikacja je zobaczy.
+- **Twój JavaScript widzi ten sam obraz.** Proxy wstrzykuje maleńką podkładkę do każdej strony HTML, która owija `document.cookie` i `window.cookieStore` tym samym mapowaniem: odczyty pomijają obce cookie, zapisy lądują przypięte do hosta. Jeśli twoja odpowiedź niesie `Content-Security-Policy` z `script-src` albo `default-src`, proxy dopisuje dokładnie hash podkładki i niczego innego nie osłabia.
+
+Nazwy zaczynające się od `__Host-` (w tym wszystkie warianty wielkości liter trzech cookie platformy) są zastrzeżone: twoja aplikacja nie może ich ustawiać i nigdy do niej nie docierają.
+
+## Pozostałe ograniczenia [#residual-limits]
+
+- **Zalewanie cookie jest nadal możliwe.** Izolacja dotyczy tego, *które* cookie docierają, a nie *ilu*: wroga aplikacja nadal może ustawiać w przeglądarce ofiary duże ilości cookie przypiętych do hosta (limity magazynu cookie przeglądarki obowiązują na hosta, a czyszczenie może usunąć własne cookie ofiary). Ograniczaj ilość danych, które przechowujesz po stronie klienta, dla wszystkiego cennego.
+- **Surowy CSP strony traci tylko podkładkę JS.** Jeśli twoja strona niesie `<meta http-equiv="Content-Security-Policy">` blokujący skrypty wstawiane, albo nagłówkowy CSP, do którego proxy nie może dopisać hasha, podkładka kliencka tam nie zadziała. Izolacja serwerowa nadal obowiązuje — serwer aplikacji nigdy nie widzi obcych cookie — ale własny JavaScript strony czyta surowe `document.cookie`. Używaj raczej nagłówka odpowiedzi niż meta tagu: proxy dopisuje podkładkę do nagłówków odpowiedzi automatycznie.
+- **Zakres `Path` sprowadza się do `/`.** Każdy `Path` ustawiony przez twoją aplikację jest wymuszany na `/`: na współdzielonych domenach cookie są na aplikację (na hosta), a nie na ścieżkę.
+- **Własne domeny nie są dotknięte.** Izolacja obowiązuje tylko pod `outer.now`. Twoja [własna domena](/deploy/custom-domains) to osobna witryna: cookie przechodzą dokładnie tak, jak ustawia je twoja aplikacja, i żadna podkładka nie jest wstrzykiwana.
+
+Powiązana lektura: [Kto widzi twoją aplikację](/security/who-can-see).

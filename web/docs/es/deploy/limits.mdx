@@ -1,0 +1,37 @@
+---
+title: Límites y cuotas
+description: Las cuotas aplicadas en Free y Pro, y qué pasa cuando llegas a una.
+---
+
+Tu agente ve las mismas cifras en `whoami`, que muestra el uso y las fechas de restablecimiento.
+
+| Cuota | Free | Pro |
+| --- | --- | --- |
+| Aplicaciones propias | 2 | 20 |
+| Cambios de código al día (UTC) | 40 | 1000 (uso razonable) |
+| Minutos de compilación al día | 30 | 300 |
+| Distintivo de outer.now | Distintivo pequeño en la esquina inferior derecha de sus páginas | Eliminado: páginas limpias en Pro |
+| Visibilidad | Solo sin listar | Públicas e indexables |
+| Dominios personalizados por aplicación | — | 1 |
+| Reposo | Entra en reposo tras 15 min de inactividad (arranque en frío al reactivarse) | Con `keep-warm`; sin `keep-warm`, entra en reposo tras 30 min |
+| Colaboradores por aplicación | — | Hasta 10 |
+| Despliegues de vista previa activos | — | 1 por aplicación |
+| Registros y errores conservados | 24 horas | 30 días |
+| Copias de seguridad | Diarias, se conservan 3 | Diarias, se conservan 30 y puedes restaurar la copia de cualquier día |
+| Base de datos (D1) | 100 MB | 5 GB |
+| Archivos (R2) | 250 MB | 25 GB |
+| Solicitudes al mes | Flexible, 100 000 | Flexible, 5 millones |
+| Exportación de código | Sí para todos (solo el propietario) | Sí |
+| Eliminación por inactividad | Tras 90 días sin actividad, con recordatorios | Nunca mientras mantengas la suscripción |
+
+El commit de plantilla que crea tu aplicación y una reversión nunca cuentan como cambios de código. Los cambios de código se cargan al propietario de la aplicación, los haga quien los haga.
+
+Cuando llegas a una cuota, la herramienta devuelve `quota_exceeded` con un `plans_url` (la página informativa de planes, nunca un pago) y un `user_message`. Pide a tu agente que transmita ese mensaje palabra por palabra. Los cambios de código se restablecen a medianoche UTC, y `whoami` muestra tus cifras actuales y las fechas de restablecimiento.
+
+Los límites de almacenamiento rechazan las escrituras al llegar al límite; nunca se elimina nada. Los límites de solicitudes son flexibles: al 100 % recibes un correo con una invitación a cambiar de plan y la aplicación sigue sirviendo. Una aplicación en funcionamiento nunca se pausa por superar una cuota.
+
+Al bajar de plan, tus 2 aplicaciones más antiguas siguen activas; las demás se detienen pero se conservan durante 30 días. Cada colaborador pierde el acceso hasta que vuelvas a subir de plan (las invitaciones se conservan; el acceso vuelve sin necesidad de invitar de nuevo).
+
+Las aplicaciones de Free se eliminan tras 90 días sin actividad del propietario, contados desde tu último inicio de sesión, llamada a herramienta o visita a Console. Visitar la aplicación no cuenta. Los recordatorios por correo se envían 30, 7 y 1 día antes de la fecha límite. `whoami`, `list_apps` y `open_app` muestran la fecha límite como `deletes_at`; tras la fecha límite, la aplicación se detiene y su dirección sirve una página de inactividad durante 7 días más, durante los cuales cualquier inicio de sesión o llamada a herramienta la restaura. Después se elimina por completo: el código, los datos y los archivos desaparecen, y el nombre vuelve a estar disponible. Bajar a Free reinicia el plazo de 90 días en esa fecha; las aplicaciones adicionales detenidas por la bajada de plan siguen la conservación de 30 días de las aplicaciones detenidas.
+
+Los detalles de aplicación están en [Stay inside quotas and caps](/agents/platform/limits).

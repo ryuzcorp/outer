@@ -1,0 +1,16 @@
+---
+title: Pokazuj aktualizacje na żywo
+description: Czat, wyniki i kanały na żywo są świeże dzięki gniazdom i strumieniom; po wdrożeniach i uśpieniu z bezczynności klienci muszą łączyć się od nowa.
+---
+
+Poproś o aktualizacje na żywo, jak pokoje czatu, wyniki na żywo i wspólne kanały, a twój agent skonfiguruje połączenie na żywo. Ruch w dwie strony, jak czat, korzysta z pokoi przez WebSocket. Strumienie w jedną stronę, jak bieżące wyniki, korzystają ze zdarzeń wysyłanych przez serwer.
+
+## Dlaczego połączenia padają [#why-connections-drop]
+
+Żywe połączenia padają przy każdym wdrożeniu i gdy aplikacja uśnie po około 15 minutach bezczynności (30 minut w Pro bez keep-warm). Twój agent pisze klienta tak, żeby łączył się od nowa z coraz dłuższymi przerwami i pobierał z bazy pominięte wiadomości.
+
+W strumieniach w jedną stronę serwer wysyła komentarz keep-alive co kilka sekund. Ciche strumienie trafiają w limit czasu proxy i się urywają. Gdy oglądający zamknie strumień, twój agent zatrzymuje ten strumień na serwerze, zamiast pozwalać mu działać do limitu czasu żądania.
+
+Rozsyłanie między żądaniami należy do [zadań w tle](/backend/background-jobs).
+
+Szczegóły techniczne znajdzie twój agent na stronach [Add realtime rooms](/agents/backend/websockets) i [Stream updates with SSE](/agents/backend/sse).

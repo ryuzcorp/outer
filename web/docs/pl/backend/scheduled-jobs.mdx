@@ -1,0 +1,19 @@
+---
+title: Uruchamiaj zadania według harmonogramu
+description: Poproś o powtarzalne zadania, jak cogodzinne podsumowania; Outer rejestruje harmonogram i budzi twoją aplikację za każdym razem.
+sidebar:
+  label: Zadania cykliczne
+---
+
+Poproś o powtarzalną pracę, jak cogodzinne podsumowanie albo nocne sprzątanie, a twój agent zapisze plik z harmonogramem. Outer zarejestruje go przy wdrożeniu i obudzi twoją aplikację za każdym razem.
+
+## Zasady, które warto znać [#rules-worth-knowing]
+
+- Zadania jednej aplikacji działają po jednym naraz. Wolne zadanie opóźnia następne.
+- Nieudane zadanie ponawia próby z coraz dłuższymi przerwami, a potem rezygnuje po 6 niepowodzeniach albo przy kolejnym terminie.
+- Po przestoju Outer uruchamia jedno zaległe wywołanie, a resztę pomija. Zadania powinny znosić powtórki.
+- W planie Free trzymaj harmonogramy cogodzinne lub rzadsze, w [Pro](/account/plans) możesz ustawić zadania nawet co minutę.
+
+Długą albo zawodną pracę przenieś do [zadań w tle](/backend/background-jobs).
+
+Szczegóły techniczne znajdzie twój agent na stronie [Schedule repeating work](/agents/backend/cron).

@@ -1,0 +1,51 @@
+---
+title: Crea un tablero de avances del equipo con tu IA
+description: Un tablero para las novedades diarias de ayer y lo siguiente, creado a partir de una frase y compartido mediante un enlace.
+sidebar:
+  label: Tablero del equipo
+---
+
+Pídele a tu IA que cree un tablero de avances del equipo en Outer. Creará una página donde cada compañero publica qué hizo ayer y qué sigue, guardado en la base de datos de la aplicación. Recibirás un enlace como `https://fieldnotes-standup.outer.now` para compartirlo con el equipo.
+
+## La frase con la que se creó [#the-sentence-that-built-it]
+
+> «Un tablero donde nuestro equipo publique qué hizo ayer y qué sigue».
+
+Con esa frase se creó [Standup](https://fieldnotes-standup.outer.now), un tablero de avances que ya está en línea: una entrada por compañero y día, primero las más recientes.
+
+## Copia estas instrucciones [#copy-this-prompt]
+
+```text
+Crea un tablero de avances del equipo en Outer. Una sola página donde cada
+compañero publique una entrada diaria: nombre, fecha, qué hizo ayer y qué sigue.
+Guarda cada entrada en la base de datos y muestra primero el día más
+reciente. De momento, sin inicio de sesión, solo apodos. Lee primero la guía de
+inicio rápido y las guías de D1 de Outer, confirma conmigo la dirección de la
+aplicación, luego créala y muéstrame el enlace a la aplicación publicada.
+```
+
+## Crea el tuyo en tres pasos [#make-yours-in-three-steps]
+
+1. Conecta tu agente a Outer. Si usas Claude, añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer). Si usas otro cliente, configúralo para que se conecte a `https://outer.now/mcp`. Consulta [Conecta tu agente](/get-started/connect).
+2. Pega las instrucciones de arriba con el tamaño de tu equipo y tu zona horaria.
+3. Comparte el enlace con el equipo. Añade inicio de sesión antes de publicar nada privado, y más adelante un resumen matutino por correo, con [Añade una base de datos e inicio de sesión](/guides/database-sign-in).
+
+Encontrarás más ideas en [Qué puedes crear](/get-started/what-you-can-build).
+
+## Preguntas [#questions]
+
+**¿Cuánto cuesta?**
+
+El plan gratuito incluye dos aplicaciones con base de datos, almacenamiento de archivos, inicio de sesión, correo electrónico y copias de seguridad cada noche. Pro cuesta $8 al mes e incluye hasta 20 aplicaciones y un dominio personalizado. Los primeros usuarios pagan $4 al mes mientras dure el descuento de lanzamiento. Consulta los detalles en [Elige un plan](/account/plans).
+
+**¿Dónde se guardan las entradas?**
+
+Se guardan en la base de datos de tu propia aplicación, de la que se hace una copia de seguridad cada noche. Consulta [Copias de seguridad](/backend/backups).
+
+**¿Puedo usar nuestro propio dominio?**
+
+Sí, con Pro puedes usar un nombre de host por aplicación, como `standup.our-team.com`. Consulta [Usa un dominio personalizado](/deploy/custom-domains).
+
+**¿Debe iniciar sesión el equipo?**
+
+Para cualquier cosa más allá de los apodos, sí: inicio de sesión con correo electrónico, Google o GitHub en cualquier plan. Mantén las conversaciones no privadas solo con apodos hasta activar el inicio de sesión. Consulta [Añade una base de datos e inicio de sesión](/guides/database-sign-in).

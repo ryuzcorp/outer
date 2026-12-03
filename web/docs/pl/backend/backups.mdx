@@ -1,0 +1,20 @@
+---
+title: Twórz kopie zapasowe i przywracaj dane
+description: Codzienne zrzuty bazy robią się po aktywności i trzymamy je 3 dni (30 dni w Pro z przywracaniem z dowolnego dnia); kopie robisz, pobierasz i przywracasz z Console.
+sidebar:
+  label: Kopie zapasowe
+---
+
+Aplikacja z bazą danych dostaje codzienny zrzut automatycznie, gdy była aktywna w poprzednich 24 godzinach. Zrzuty to pełne eksporty `.sql`, trzymane na boku, poza plikami twojej aplikacji. Trzymamy je 3 dni, a w [Pro](/account/plans) 30 dni z przywracaniem z dowolnego dnia.
+
+## Jak zarządzać kopiami [#how-to-manage-backups]
+
+1. Otwórz swoją aplikację w [Console](/get-started/console-tour).
+2. Wejdź w **Data → D1 → Backups**.
+3. Użyj **Back up now**, żeby zrobić zrzut na żądanie, **Download**, żeby zapisać go jako `.sql`, albo **Restore**, żeby podmienić żywe tabele na zrzut.
+
+:::note
+Przywracanie najpierw robi świeżą kopię, po potwierdzeniu, które nazywa tę kopię. Nieudane przywrócenie też da się cofnąć.
+:::
+
+Szczegóły techniczne znajdzie twój agent na stronie [Back up the database](/agents/backend/backups).

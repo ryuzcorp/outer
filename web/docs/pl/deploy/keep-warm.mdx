@@ -1,0 +1,17 @@
+---
+title: Utrzymaj aplikację w gotowości
+description: Pomiń usypianie z bezczynności w planie Pro, żeby aplikacja odpowiadała natychmiast.
+sidebar:
+  label: Keep-warm
+---
+
+Keep-warm to funkcja Pro. Oznaczone floty pomijają usypianie z bezczynności, więc pierwsze żądanie nigdy nie płaci za zimny start.
+
+1. Otwórz Console → Settings.
+2. Włącz Keep warm.
+
+Możesz ją wyłączyć w każdej chwili, w każdym planie.
+
+Wdrożenie na rozgrzaną aplikację też ją budzi i przepuszcza przez nią jedno żądanie, więc nowa wersja działa, zanim dotrze kolejny odwiedzający. Bez keep-warm (albo powyżej limitu) aplikacja przejmuje wdrożenie przy najbliższym obudzeniu — którym może być odwiedzający.
+
+Host trzyma limit rozgrzanych flot: powyżej limitu najdłużej bezczynna rozgrzana flota usypia. Aplikacja, której wdrożenie jest nowsze niż jej ostatnia aktywność, budzi się jako pierwsza, więc wdrożenie nigdy nie zostanie zagłodzone przez bardziej ruchliwe aplikacje. Szczegóły budowania: [Follow the deploy pipeline](/agents/deploy/pipeline).

@@ -1,0 +1,20 @@
+---
+title: Cómo funcionan los despliegues
+description: Cada cambio pasa por compilación, revisión de contenido y publicación, y un despliegue fallido nunca toca el tráfico en producción.
+sidebar:
+  label: Cómo se publica
+---
+
+Cada cambio que haces pasa por las mismas tres etapas: compilación, revisión de contenido y publicación. Tu agente las ejecuta por ti. Las siguientes páginas tratan sobre reversiones, dominios personalizados, mantener la aplicación activa y las cuotas.
+
+1. Pide a tu agente un cambio.
+2. Compila la nueva versión y pasa la revisión de contenido.
+3. La nueva versión se publica y la dirección la sirve.
+
+Si un despliegue falla, tu versión anterior sigue activa. Nada a medio compilar llega a los visitantes.
+
+Tu primer despliegue muestra una página de compilación hasta que sale bien. Pregunta a tu agente por el estado del despliegue si tarda más de un minuto.
+
+Cuando tu aplicación queda inactiva sin solicitudes, su flota entra en reposo tras unos 30 minutos. La siguiente solicitud la reactiva, y se reactiva con el despliegue más reciente. Con Pro puedes evitar el reposo con [Mantén tu aplicación activa](/deploy/keep-warm).
+
+Los detalles técnicos para tu agente están en [Follow the deploy pipeline](/agents/deploy/pipeline).

@@ -1,0 +1,19 @@
+---
+title: Ejecuta trabajo de forma programada
+description: Pide tareas repetidas como resúmenes cada hora; Outer registra la programación y despierta tu aplicación en cada ocasión.
+sidebar:
+  label: Tareas programadas
+---
+
+Pide trabajo repetido, como un resumen cada hora o una limpieza nocturna, y tu agente escribe un archivo de programación. Outer lo registra al desplegar y despierta tu aplicación en cada ocasión.
+
+## Reglas que conviene conocer [#rules-worth-knowing]
+
+- Los trabajos de una aplicación se ejecutan de uno en uno. Un trabajo lento retrasa el siguiente.
+- Un trabajo que falla se reintenta con espera progresiva y desiste tras 6 fallos o en la siguiente ocasión.
+- Tras una caída, Outer ejecuta una ocasión perdida y omite las demás. Los trabajos deben tolerar repeticiones.
+- En Free, mantén las programaciones cada hora o más lentas; en [Pro](/account/plans), hasta cada minuto.
+
+El trabajo largo o poco fiable debe derivarse a los [trabajos en segundo plano](/backend/background-jobs).
+
+Para el detalle técnico, tu agente consulta [Schedule repeating work](/agents/backend/cron).

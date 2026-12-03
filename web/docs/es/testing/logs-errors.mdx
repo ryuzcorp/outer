@@ -1,0 +1,36 @@
+---
+title: Lee los registros y los errores
+description: Lee lo que imprime tu aplicación en ejecución y dónde falla.
+sidebar:
+  label: Registros y errores
+---
+
+Cuando tu aplicación se porta mal, los registros y los fallos agrupados te dicen por qué. Ábrelos en Console o pregúntale a tu agente.
+
+1. Abre tu aplicación en [Console](/get-started/console-tour).
+2. Lee Logs para ver primero la salida más reciente de la flota.
+3. Lee Errors para ver los fallos agrupados por causa.
+
+## Dónde vive cada salida [#where-each-output-lives]
+
+| Salida | Dónde vive |
+| --- | --- |
+| Salida de la aplicación en ejecución | Console → Logs, lo más reciente primero (stdout y stderr). |
+| Salida de la compilación | En el despliegue: expándelo en la vista Deploys. |
+| Fallos | Console → Errors, agrupados por huella con recuentos y horas de última aparición. |
+
+Los fallos tienen un origen: los de `server` vienen del flujo de registros de la flota,
+los de `browser` vienen de la baliza de la página, que informa de fallos de página y cargas
+fallidas de páginas con el mensaje, una pila truncada y la ruta de la página (las URL se
+depuran, no se guarda ninguna IP). La baliza es un script del mismo origen; el proxy
+añade `'self'` a la directiva de scripts de la página (o añade `script-src 'self'`
+cuando no nombra ninguna) para que se ejecute con la propia CSP de la aplicación. Filtra por origen
+(Todos/Servidor/Navegador) en la vista Errors. La tarjeta de errores del navegador en Settings
+desactiva la captura de la baliza (todos los planes); la analítica de tráfico no usa scripts
+y es aparte, sin opción de exclusión.
+
+Pídele a tu agente `app_logs`, `deploy_status` (`log: true`) o `app_errors` cuando prefieras el chat. La clasificación (abierto, resuelto, ignorado) se hace con el `triage_error` de tu agente. Outer también te escribe sobre despliegues fallidos y picos de errores: [Recibe alertas por correo](/account/email-alerts). Cómo los leen los agentes: [Read logs and errors after deploys](/agents/testing/logs).
+
+:::note
+Un despliegue fallido nombra el archivo y la línea en su cola de registro. Pégala a tu agente y pídele la corrección.
+:::

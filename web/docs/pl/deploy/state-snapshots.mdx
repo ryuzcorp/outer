@@ -1,0 +1,45 @@
+---
+title: Migawki stanu platformy
+description: Pochodzenie, historia godzinowa, kopie przedwydaniowe i przywracanie bazy danych platformy.
+---
+
+Outer zapisuje migawki swojej bazy danych platformy (konta, plany, zgody OAuth, sekrety aplikacji) do bucketa jako `outer/state/outer.sqlite.zst` przy każdej zmianie — najwyżej co 15 sekund po 5-sekundowym odczekaniu, więc w najgorszym razie tracisz około 22 sekund. Ta strona to widok operatora.
+
+## Pochodzenie: plik sidecar [#lineage-the-sidecar]
+
+Każde przesłanie zapisuje sha256 migawki w obiekcie meta bucketa oraz w lokalnym pliku sidecar (`/data/outer.sqlite.snapshot-sha`, zapisywanym atomowo po wylądowaniu wysyłki). Przed każdym przesłaniem host porównuje sha z bucketa z plikiem sidecar: pusty bucket przesyła; sha zgodne z plikiem sidecar (albo z bajtami świeżo zrzuconymi, w oknie awarii) przesyła; meta zapisane przez binarkę sprzed pochodzenia pod identyfikatorem tego hosta jest przejmowane (niżej); wszystko inne — w tym baza danych bez pliku sidecar wobec migawki oznaczonej pochodzeniem — **stanowczo odmawia** (`refusing state snapshot upload`, z nazwą bucketa i klucza), działa dalej i ponawia sprawdzenie. Nigdy nie nadpisuje.
+
+## Gdy przesłanie odmawia [#when-an-upload-refuses]
+
+- Zły bucket albo prefiks w `OUTER_R2_*`: popraw konfigurację i zrestartuj. Jeśli błędny rozruch zdążył utworzyć świeżą lokalną bazę, zatrzymaj outer, usuń ten plik (i jego sidecar) i wystartuj ponownie — przywracanie pobierze prawdziwą migawkę.
+- Drugi host przejął ten sam bucket: wygrywa najnowszy zgłaszający, a stary przestaje przesyłać. Daj każdej instalacji własny bucket.
+- Nie ma `--force`: każde odzyskiwanie przechodzi przez przywracanie poniżej.
+
+## Pochodzenie po aktualizacjach [#lineage-across-upgrades]
+
+Przesyłki zapisują też `"lineage": 1` w mecie bucketa. Meta *bez* tego znacznika została zapisana przez binarkę sprzed pochodzenia: jeśli wskazuje ten host jako `instance`, brama przesyłania przejmuje jej sha do pliku sidecar i działa dalej (z ostrzeżeniem w logu), sprawdzając ponownie przy każdej próbie, dopóki meta w buckecie pozostaje stara. Obejmuje to przekazania wydań i podmiany kontenerów: ostatnie przesyłki starej binarki w czasie nakładania się nie zablokują nowej, a gdy binarka rozumiejąca pochodzenie raz prześle, obowiązuje ścisła reguła. Stara meta wskazująca inny host nadal odmawia. Druga strona: każdy bucket ze starą metą, który ten identyfikator hosta kiedyś zapisał (np. źle wskazany prefiks `OUTER_R2_*` sprzed aktualizacji), zostanie przejęty i nadpisany tak samo, więc przed pierwszym rozruchem z pochodzeniem sprawdź bucket i prefiks. Wycofanie do binarki sprzed pochodzenia nadal startuje — jej czytnik szuka tylko znanych pól mety i ignoruje `lineage` — ale przesyła bez bramy, dopóki jest wycofane; kolejne wydanie rozumiejące pochodzenie przejmuje je z powrotem na tej samej zasadzie.
+
+`outer state adopt-lineage --expect-instance <id>` zostaje jako ręczne polecenie operatora: zapisuje plik sidecar z sha mety bucketa, gdy lokalna baza istnieje, pliku sidecar nie ma, a `instance` w mecie zgadza się z podanym identyfikatorem (kończy się kodem 0 z komunikatem `already adopted`, gdy plik sidecar istnieje; każda inna niezgodność kończy się kodem niezerowym z podaniem przyczyny). Przejmowanie opiera się wyłącznie na autorze `instance`, nie na bajtach bazy: nigdy nie podkładaj plików ręcznie, użyj przywracania poniżej.
+
+## Procedura: czy ten host robi kopie? [#runbook-is-this-host-backing-up]
+
+`/ready` zgłasza `snapshot.last_error` (ostatni błąd, obcięty) i `snapshot.consecutive_lineage_refusals`. Po 30 kolejnych odmowach pochodzenia `/ready` odpowiada 503 z komunikatem `snapshot: refusing uploads (N consecutive, backups stopped)`. Porównaj te trzy tożsamości:
+
+- bucket: obiekt meta `outer/state/outer.sqlite.meta.json` (`sha256`, `instance`, `generation`);
+- sidecar: `cat /data/outer.sqlite.snapshot-sha`;
+- lokalny zrzut: `sqlite3 /data/outer.sqlite "VACUUM INTO '/tmp/check.sqlite'" && sha256sum /tmp/check.sqlite`.
+
+Sidecar == bucket oznacza, że host jest aktualny (kolejna zmiana prześle migawkę). Bucket == lokalny zrzut przy nieaktualnym pliku sidecar to okno awarii — naprawi je kolejne przesłanie. Wszystko inne to zły bucket albo prefiks, bądź obca baza: popraw konfigurację albo wykonaj przywracanie poniżej.
+
+## Historia i kopie przedwydaniowe [#history-and-pre-release-copies]
+
+Każde udane przesłanie odkłada też plik `outer/state/history/<UTC yyyy-mm-ddTHH>.sqlite.zst` (wygrywa pierwsza kopia z danej godziny) i czyści: kopie godzinowe starsze niż 48 h zwijają się do pierwszej kopii z każdego dnia, dni starsze niż 30 d znikają, najwyżej 10 usunięć na przebieg. Kopie wydaniowe (`history/release-<UTC timestamp>-<git sha>.sqlite.zst`, odkładane przez `deploy/release.sh` przed przekazaniem) są trzymane do ręcznego usunięcia — czyszczenie nigdy ich nie rusza, więc każde wydanie zostawia trwałą migawkę do przywrócenia. Wszystkiego, czego czyszczenie nie rozpoznaje, ani żywego klucza, nigdy nie usuwa.
+
+## Przywróć migawkę [#restore-a-snapshot]
+
+Najpierw zatrzymaj outer. Dowolnym klientem zgodnym z S3 (bucket, endpoint i klucze to wartości `OUTER_R2_*` z `/srv/outer/outer.env`):
+
+1. Wybierz klucz z historii i go pobierz; rozpakuj (`zstd -d`) i sprawdź: `sqlite3 file "PRAGMA integrity_check;"` musi wypisać `ok`.
+2. Podmień `/data/outer.sqlite` na rozpakowany plik i zapisz jego sidecar: `sha256sum /data/outer.sqlite | cut -d' ' -f1 > /data/outer.sqlite.snapshot-sha`.
+3. Prześlij spakowane bajty z powrotem pod żywy klucz i ustaw `sha256` obiektu meta na wartość z pliku sidecar (zostaw `generation` w spokoju — kolejny rozruch je pociągnie).
+4. Wystartuj outer: sprawdzenie pochodzenia przejdzie, bajty się zgadzają, więc nic nie prześle się ponownie, a kolejna zmiana zapisze migawkę normalnie.

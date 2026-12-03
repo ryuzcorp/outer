@@ -1,0 +1,57 @@
+---
+title: Dodaj bazę danych i logowanie
+description: Poproś swojego agenta o zapisywanie danych oraz logowanie przez e-mail, Google lub GitHub — w każdym planie.
+sidebar:
+  label: Baza danych i logowanie
+---
+
+Outer hostuje aplikacje, które buduje twój agent AI — z bazą danych, logowaniem i obsługą e-maili, pod linkiem, który możesz udostępnić. Jeśli twoja aplikacja już istnieje, poproś agenta o dodanie zapisywania danych i logowania. Nowe aplikacje mogą mieć oba od pierwszego polecenia.
+
+## Powiedz agentowi, co zapisać i kto się loguje [#tell-your-agent-what-to-store-and-who-signs-in]
+
+Wklej to, a potem zamień przykład na własne dane:
+
+```text
+W mojej aplikacji Outer zapisuj każdą odpowiedź w bazie danych: imię,
+adres e-mail, odpowiedź „przyjdę” lub „nie przyjdę”, wybór posiłku
+i opcjonalną wiadomość. Pozwól odwiedzającym zalogować się przez e-mail
+i Google, zanim potwierdzą udział, i pokaż stronę dla zalogowanych
+z listą osób, które przyjdą. Najpierw przeczytaj przewodniki Outer po D1
+i uwierzytelnianiu, potem zmień aplikację i pokaż mi działający link.
+```
+
+Bądź konkretny co do pól i dostawców: „e-mail i Google”, „tylko e-mail” albo „e-mail, Google i GitHub”. Takie małe prośby wdrażają się w jednej rundzie.
+
+## Co robi twój agent [#what-your-agent-does]
+
+1. Tworzy tabele w bazie danych twojej aplikacji na nowe dane, z wierszami startowymi, jeśli ich potrzebujesz.
+2. Dodaje strony logowania i chroni wskazane strony. Dostawcy OAuth potrzebują danych z konsoli deweloperskiej każdego dostawcy, z adresem zwrotnym wskazującym na twój host `<slug>.outer.now`.
+3. Przechowuje sekret podpisywania i klucze dostawców poza kodem, jeszcze przed pierwszym wdrożeniem z logowaniem.
+
+Logowanie przez e-mail nie wymaga od ciebie niczego. Google i GitHub wymagają rejestracji aplikacji u każdego z nich; twój agent powie ci dokładnie, gdzie kliknąć.
+
+## Wypróbuj na działającym linku [#try-it-on-the-live-link]
+
+Otwórz link i zaloguj się tak jak odwiedzający, a potem sprawdź, czy dane się pokazują. Poprawki opisuj zwykłymi słowami. Każda zmiana wdraża nową wersję w kilka sekund i można ją cofnąć w jednym kroku.
+
+## Pytania [#questions]
+
+**Ile to kosztuje?**
+
+Plan Free obejmuje dwie aplikacje z bazą danych, miejscem na pliki, logowaniem, obsługą e-maili i kopiami zapasowymi tworzonymi co noc. Pro kosztuje $8 miesięcznie i obejmuje do 20 aplikacji oraz własną domenę. Pierwsi użytkownicy płacą $4 miesięcznie, dopóki trwa promocja na start. Szczegóły znajdziesz na stronie [Wybierz plan](/account/plans).
+
+**Czy to wymaga Pro?**
+
+Nie. Baza danych twojej aplikacji i logowanie działają we Free: 100 MB bazy danych i 250 MB plików, z kopiami zapasowymi co noc. Pro podnosi to do 5 GB i 25 GB z przywracaniem danych z 30 dni.
+
+**Gdzie trafiają dane logowania?**
+
+Do bazy danych twojej aplikacji, obok reszty jej danych. Klucze logowania są przechowywane poza kodem jako sekrety. Zobacz [Logowanie użytkowników](/backend/user-sign-in).
+
+**Czy aplikacja może wysyłać e-maile?**
+
+Tak. Twoja aplikacja może wysyłać e-maile do własnego grona bez żadnej konfiguracji, a do wszystkich innych przez usługę e-mail HTTP z własnym kluczem. Zobacz [Wysyłanie e-maili](/backend/sending-email).
+
+**Czy może działać pod moją domeną?**
+
+Tak, w planie Pro: jedna nazwa hosta na aplikację. Zwrotne adresy OAuth muszą wtedy pasować do publicznego hosta aplikacji, więc dodaj logowanie po aktywacji domeny. Zobacz [Użyj własnej domeny](/deploy/custom-domains).

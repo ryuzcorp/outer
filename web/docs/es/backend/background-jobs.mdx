@@ -1,0 +1,18 @@
+---
+title: Ejecuta trabajo en segundo plano
+description: El trabajo lento o poco fiable se ejecuta en colas en segundo plano, con reintentos cuando falla un paso.
+sidebar:
+  label: En segundo plano
+---
+
+Hay trabajo que no debe bloquear la página: enviar una tanda de correos, procesar subidas, reintentar una llamada poco fiable. Pide que se ejecute en segundo plano y tu agente lo pone en una cola.
+
+## Cómo funciona [#how-it-works]
+
+Tu agente declara la cola, tu aplicación envía trabajo a ella y un consumidor procesa cada tanda. Solo un consumidor lee cada cola.
+
+La entrega es de al menos una vez y sin orden: un mensaje puede llegar dos veces y el orden no está garantizado. El trabajo debe tolerar repeticiones.
+
+Los mensajes que siguen fallando se eliminan cuando se agota su presupuesto de reintentos. No hay cola de mensajes fallidos, así que pide que los fallos importantes queden registrados donde puedas verlos.
+
+Para el detalle técnico, tu agente consulta [Queue background work](/agents/backend/queues).

@@ -1,0 +1,37 @@
+---
+title: Limity i kwoty
+description: Egzekwowane limity w planach Free i Pro oraz co się dzieje po ich przekroczeniu.
+---
+
+Twój agent widzi te same liczby przez `whoami`, które pokazuje zużycie i daty odnowienia.
+
+| Limit | Free | Pro |
+| --- | --- | --- |
+| Liczba aplikacji, których jesteś właścicielem | 2 | 20 |
+| Zmiany w kodzie na dzień (UTC) | 40 | 1000 (w ramach uczciwego korzystania) |
+| Minuty budowania na dzień | 30 | 300 |
+| Oznaczenie „outer.now” | Małe oznaczenie w prawym dolnym rogu stron | Usunięte — czyste strony w Pro |
+| Widoczność | Tylko niepubliczne | Publiczne, z możliwością indeksowania |
+| Własne domeny na aplikację | — | 1 |
+| Usypianie | Usypia po 15 min bezczynności (zimny start po obudzeniu) | Keep-warm; bez tej opcji usypia po 30 min bezczynności |
+| Współpracownicy na aplikację | — | Do 10 |
+| Aktywne wdrożenia podglądowe | — | 1 na aplikację |
+| Przechowywanie logów i błędów | 24 godziny | 30 dni |
+| Kopie zapasowe | Codziennie, zachowujemy 3 kopie | Codziennie, zachowujemy 30 kopii i możesz przywrócić stan z dowolnego dnia objętego kopiami |
+| Baza danych (D1) | 100 MB | 5 GB |
+| Pliki (R2) | 250 MB | 25 GB |
+| Żądania na miesiąc | Miękki limit 100 tys. | Miękki limit 5 mln |
+| Eksport kodu | Tak, dla wszystkich (tylko właściciel) | Tak |
+| Usuwanie po okresie bezczynności | Po 90 dniach bez aktywności właściciela, po wcześniejszych przypomnieniach | Nigdy, dopóki masz aktywną subskrypcję |
+
+Szablonowy commit tworzący aplikację oraz wycofanie zmiany nigdy nie liczą się jako zmiany w kodzie. Zmiany w kodzie obciążają właściciela aplikacji, niezależnie od tego, kto je robi.
+
+Gdy osiągniesz limit, narzędzie zwróci `quota_exceeded` z adresem `plans_url` (stroną informacyjną o planach, nigdy płatnością) i komunikatem `user_message`. Poproś agenta, żeby przekazał ten komunikat słowo w słowo. Zmiany w kodzie odnawiają się o północy UTC, a `whoami` pokazuje bieżące liczniki i daty odnowienia.
+
+Limity miejsca odrzucają zapisy na limicie — nic nigdy nie jest usuwane. Limity żądań są miękkie: przy 100% dostajesz e-mail z prośbą o przejście na wyższy plan, a aplikacja działa dalej. Działająca aplikacja nigdy nie zatrzymuje się z powodu limitu.
+
+Po przejściu na niższy plan twoje 2 najstarsze aplikacje działają dalej; reszta zatrzymuje się, ale jest przechowywana przez 30 dni. Każdy współpracownik traci dostęp, dopóki nie wrócisz na wyższy plan (zaproszenia zostają; dostęp wraca bez ponownego zapraszania).
+
+Aplikacje Free są usuwane po 90 dniach bez aktywności właściciela, liczonych od ostatniego logowania, wywołania narzędzia albo wizyty w Console. Odwiedzenie aplikacji się nie liczy. Przypomnienia e-mail wychodzą na 30, 7 i 1 dzień przed terminem. `whoami`, `list_apps` i `open_app` pokazują termin w polu `deletes_at`; po terminie aplikacja zatrzymuje się, a jej adres przez kolejne 7 dni udostępnia stronę o braku aktywności, w czasie których każde logowanie albo wywołanie narzędzia ją przywraca. Potem jest czyszczona: kod, dane i pliki znikają, a nazwa znowu jest do wzięcia. Przejście na Free restartuje 90-dniowy licznik w dniu zmiany; dodatkowe aplikacje zatrzymane przez zmianę planu podlegają 30-dniowemu przechowywaniu zatrzymanych aplikacji.
+
+Szczegóły egzekwowania: [Stay inside quotas and caps](/agents/platform/limits).

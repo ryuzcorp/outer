@@ -1,0 +1,24 @@
+---
+title: Ver capturas de tu aplicación
+description: Pídele a tu agente una captura de cualquier página, en teléfono o en escritorio.
+sidebar:
+  label: Capturas
+---
+
+Tu agente puede abrir cualquier página de tu aplicación y mostrarte cómo se ve. Pregunta tras cada cambio que te importe.
+
+1. Nombra la página (la página de inicio vale cuando no nombras ninguna).
+2. Nombra el dispositivo: teléfono (390 de ancho) o escritorio (1280 de ancho).
+3. Pide la página entera cuando necesites lo que queda bajo el pliegue.
+
+| Opción | Qué recibes |
+| --- | --- |
+| Teléfono | Una vista de 390 de ancho, como una pantalla de teléfono. |
+| Escritorio | Una vista de 1280 de ancho, la predeterminada. |
+| Página entera | Todo el desplazamiento, no solo la ventana. |
+
+Tu agente carga la dirección propia de tu aplicación, así que las aplicaciones sin listar funcionan. Cada captura también devuelve el estado y el título de la página, más los errores de consola (hasta 50) y las solicitudes fallidas (hasta 50). Cuando la grabadora no puede ejecutarse, tu agente dice por qué y revisa los registros del servidor en su lugar. Las capturas son un paso de [Revisa antes de compartir](/testing/check-before-sharing). Detalle para curiosos: [Verify with look_at_app screenshots](/agents/testing/look).
+
+:::note
+La salida de la compilación vive en el despliegue, no en las capturas. Para un despliegue fallido, abre el despliegue en [Console](/get-started/console-tour) o pídele a tu agente la cola del registro.
+:::

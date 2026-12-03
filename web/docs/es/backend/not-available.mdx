@@ -1,0 +1,20 @@
+---
+title: Lo que tu aplicación aún no puede hacer
+description: Los entornos aislados de ejecución de código no están disponibles en Outer; usa trabajo en la compilación, colas o una API externa.
+sidebar:
+  label: No disponible
+---
+
+Los entornos aislados de ejecución de código no están disponibles. No pidas funciones que ejecuten código no fiable dentro de tu aplicación. Hoy no hay ningún motor de contenedores detrás de las aplicaciones.
+
+## Qué pedir en su lugar [#what-to-ask-for-instead]
+
+| Quieres | Pide |
+| --- | --- |
+| Ejecutar código al recibir la solicitud | Calcúlalo en la compilación y publica el resultado como datos estáticos |
+| Trabajo lento o poco fiable | Un [trabajo en segundo plano](/backend/background-jobs) con reintentos |
+| Llamar a un ejecutor de código | Una llamada HTTP a una API externa de ejecución, con la clave en [secretos](/security/secrets) |
+
+Si llega la compatibilidad con contenedores, esta página lo dirá.
+
+Para el detalle técnico, tu agente consulta [Avoid sandboxes](/agents/backend/sandboxes).

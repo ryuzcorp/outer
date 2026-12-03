@@ -1,0 +1,23 @@
+---
+title: Użyj własnej domeny
+description: Udostępniaj aplikację w planie Pro pod własną nazwą hosta dzięki Cloudflare for SaaS.
+---
+
+Własne domeny to funkcja Pro: jedna nazwa hosta na aplikację. Zarządza nimi tylko właściciel aplikacji, w Console → Settings → Custom domain.
+
+1. Dodaj domenę w zakładce w Console.
+2. U swojego dostawcy DNS skieruj CNAME z własnej nazwy hosta na `domains.outer.now`.
+3. Dodaj rekordy TXT potwierdzające własność i certyfikat dokładnie tak, jak pokazano.
+4. Naciskaj Refresh, aż status zmieni się na aktywny.
+
+| Status | Co oznacza |
+| --- | --- |
+| pending | Nazwa hosta albo certyfikat nie są jeszcze zweryfikowane. Sprawdź rekordy DNS i odśwież. |
+| active | Domena udostępnia twoją aplikację. |
+| failed | Weryfikacja utknęła. Przyczyna wskazuje rozwiązanie: napraw DNS i odśwież albo usuń domenę i dodaj ją ponownie. |
+
+Statusy są odczytywane na żywo z Cloudflare. Subdomeny działają wszędzie; domena główna (apex) wymaga dostawcy ze spłaszczaniem CNAME.
+
+Zmiana nazwy aplikacji zachowuje jej domenę, bo powiązanie idzie za aplikacją. Przejście na Free albo usunięcie aplikacji usuwa domenę.
+
+Materiał dla agenta: [Serve from a custom domain](/agents/deploy/custom-domains).

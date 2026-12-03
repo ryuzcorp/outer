@@ -1,0 +1,31 @@
+---
+title: Vista previa de los cambios
+description: Prueba un cambio en una URL temporal de Pro antes de publicarlo.
+---
+
+Un despliegue de vista previa prueba un cambio en una URL temporal antes de publicarlo. Tu aplicación activa queda intacta hasta que lo apruebas. Las vistas previas necesitan Pro.
+
+1. Pídele a tu agente que pruebe el cambio como vista previa.
+2. Abre el enlace de vista previa (se parece a `<slug>--preview.outer.now`) y navega por él.
+3. Dile a tu agente que lo publique o lo descarte.
+
+## Qué es una vista previa [#what-a-preview-is]
+
+- La vista previa ejecuta el mismo proceso que un despliegue activo, incluida la revisión de contenido.
+- Empieza con datos vacíos: lo que la vista previa escriba nunca toca los datos activos, y publicarla solo publica código.
+- Recibe tus secretos activos: el despliegue de vista previa inyecta las mismas variables de entorno que un despliegue activo, así que el código de vista previa puede leer cada secreto.
+- La vista previa de una aplicación sin listar también queda sin listar.
+- Existe una vista previa por aplicación a la vez. Una vista previa nueva la actualiza.
+- Una vista previa sin visitas durante 24 horas se descarta sola.
+
+## Reglas que se mantienen [#rules-that-carry-over]
+
+- Probar una vista previa cuenta como cambio de código. Publicarla no.
+- Publicar necesita una línea limpia: cuando la versión activa avanzó tras ramificarse la vista previa, tu agente primero descarta y vuelve a probar.
+- El host admite como máximo 20 vistas previas (`OUTER_PREVIEW_MAX`). Pasado ese número, pídele a tu agente que descarte una inactiva o espera.
+
+En Console, la vista Deploys muestra la vista previa activa con los botones Promote y Discard. Cómo funcionan las vistas previas por dentro: [Trial changes with preview deploys](/agents/testing/previews).
+
+:::note
+Cambiar el nombre de una aplicación con una vista previa activa se rechaza. Descarta primero la vista previa y luego cambia el nombre.
+:::

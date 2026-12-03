@@ -1,0 +1,52 @@
+---
+title: Organiza tu club de lectura con tu IA
+description: Un registro de lectura que muestra quién terminó cada libro, creado a partir de una frase y compartido mediante un enlace.
+sidebar:
+  label: Club de lectura
+---
+
+Pídele a tu IA que cree un registro para tu club de lectura en Outer. Creará una página con el libro actual, las propuestas y quién terminó cada libro, guardada en la base de datos de la aplicación. Recibirás un enlace como `https://chapter-and-verse.outer.now` para compartirlo con los miembros.
+
+## La frase con la que se creó [#the-sentence-that-built-it]
+
+> «Lleva la cuenta de lo que lee nuestro club de lectura y quién ha terminado».
+
+Con esa frase se creó [Chapter & Verse](https://chapter-and-verse.outer.now), una página del club que ya está en línea: el libro actual, las propuestas y el progreso de cada miembro.
+
+## Copia estas instrucciones [#copy-this-prompt]
+
+```text
+Crea un registro para un club de lectura en Outer. Una sola página con el libro
+actual, una lista de propuestas a la que cualquiera puede añadir títulos y una
+lista de progreso por miembro: libro, nombre del miembro y si lo terminó o no.
+Guarda todo en la base de datos. De momento, sin inicio de sesión, con nombres
+escritos a mano. Lee primero la guía de inicio rápido y las guías de D1 de
+Outer, confirma conmigo la dirección de la aplicación, luego créala y muéstrame
+el enlace a la aplicación publicada.
+```
+
+## Crea el tuyo en tres pasos [#make-yours-in-three-steps]
+
+1. Conecta tu agente a Outer. Si usas Claude, añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer). Si usas otro cliente, configúralo para que se conecte a `https://outer.now/mcp`. Consulta [Conecta tu agente](/get-started/connect).
+2. Pega las instrucciones de arriba con tu libro y tus miembros.
+3. Comparte el enlace con el club. Más adelante, añade inicio de sesión o correos de recordatorio de las reuniones con [Añade una base de datos e inicio de sesión](/guides/database-sign-in).
+
+El mismo patrón sirve para cualquier votación o recuento; encontrarás más ideas en [Qué puedes crear](/get-started/what-you-can-build).
+
+## Preguntas [#questions]
+
+**¿Cuánto cuesta?**
+
+El plan gratuito incluye dos aplicaciones con base de datos, almacenamiento de archivos, inicio de sesión, correo electrónico y copias de seguridad cada noche. Pro cuesta $8 al mes e incluye hasta 20 aplicaciones y un dominio personalizado. Los primeros usuarios pagan $4 al mes mientras dure el descuento de lanzamiento. Consulta los detalles en [Elige un plan](/account/plans).
+
+**¿Dónde se guardan los datos del club?**
+
+Se guardan en la base de datos de tu propia aplicación, de la que se hace una copia de seguridad cada noche. Consulta [Copias de seguridad](/backend/backups).
+
+**¿Puedo usar mi propio dominio?**
+
+Sí, con Pro puedes usar un nombre de host por aplicación. Consulta [Usa un dominio personalizado](/deploy/custom-domains).
+
+**¿Pueden iniciar sesión los miembros?**
+
+Sí: inicio de sesión con correo electrónico, Google o GitHub en cualquier plan, para que el progreso quede vinculado a una cuenta real. Consulta [Añade una base de datos e inicio de sesión](/guides/database-sign-in).

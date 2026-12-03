@@ -1,0 +1,18 @@
+---
+title: Gestiona la facturación
+description: Mejora tu plan con Stripe Checkout y gestiona el pago en el portal.
+---
+
+La facturación está activa. Mejora tu plan con el botón Upgrade de la tarjeta del plan en Console, o pídeselo a tu agente. Ambas opciones abren una página de pago de Stripe Checkout. Tu plan sube a Pro en la siguiente llamada después del pago.
+
+1. Pulsa Upgrade en Console (la interfaz del agente nunca enlaza un pago).
+2. Completa el pago en Stripe Checkout.
+3. Haz cualquier llamada. Tu plan ya aparece como Pro.
+
+Gestiona el pago (actualizar la tarjeta, cancelar) con el botón Manage billing de la tarjeta del plan. Un pago fallido inicia un periodo de gracia de 7 días como Pro, con correos los días 0 y 5. Outer también te avisa por correo cuando falla un despliegue, cuando se disparan los errores y cuando llegas a un límite de cuota: [Alertas por correo electrónico](/account/email-alerts).
+
+Las cuentas suspendidas no pueden pagar para volver: la página de pago y el botón Upgrade lo rechazan con el aviso de suspensión, y un pago que se cuele nunca mejora la cuenta. Suspender una cuenta también cancela de inmediato sus suscripciones activas de Stripe (sin reembolso); si esa cancelación falla, la suspensión se mantiene y el administrador la reintenta. Si dos pagos se solapan, Outer conserva la suscripción guardada y cancela de inmediato la más reciente, devolviendo su último pago, para que nunca pagues dos veces (un duplicado que siga en periodo de prueba, sin factura pagada, se cancela sin reembolso). El historial de la cuenta en Console registra lo ocurrido.
+
+Bajar de plan te devuelve a Free: tus aplicaciones más antiguas siguen funcionando y las demás se detienen, con la fecha marcada. Los visitantes de una aplicación detenida ven una página que indica que está detenida. Las aplicaciones detenidas se eliminan 30 días después, con un correo de aviso alrededor del día 23. Al bajar de plan también se eliminan todos los nombres de host personalizados y las aplicaciones públicas vuelven a estar sin listar. El código y los datos se conservan, pero las funciones de Pro se pausan: el acceso de los colaboradores y la opción de mantener la aplicación activa vuelven a aplicarse al volver a suscribirte. Si vuelves a Pro antes del día 30, la eliminación se cancela y las aplicaciones que se detuvieron vuelven a funcionar. Al bajar de plan también se reinicia el contador de 90 días de inactividad en esa fecha. Los dos plazos no se solapan: las aplicaciones adicionales detenidas siguen el plazo de eliminación de 30 días (iniciar sesión no lo cancela, volver a suscribirte sí), mientras que la aplicación que sigue funcionando sigue el contador de inactividad de 90 días con sus recordatorios.
+
+Referencia para el agente: [Límites y cuotas](/deploy/limits).

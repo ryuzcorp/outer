@@ -1,0 +1,18 @@
+---
+title: Zarządzanie rozliczeniami
+description: Przejdź na wyższy plan przez Stripe Checkout i zarządzaj płatnościami w portalu.
+---
+
+Rozliczenia już działają. Przejdź na wyższy plan przyciskiem Upgrade na zakładce Plan w Console albo poproś swojego agenta. W obu przypadkach otworzy się strona płatności Stripe Checkout. Twój plan zmieni się przy następnym wywołaniu po płatności.
+
+1. Kliknij Upgrade w Console (agent nigdy nie podlinkowuje płatności).
+2. Dokończ płatność w Stripe Checkout.
+3. Wykonaj dowolne wywołanie. Twój plan to teraz Pro.
+
+Płatnościami (zmiana karty, anulowanie) zarządzisz przyciskiem Manage billing na zakładce Plan. Nieudana płatność rozpoczyna 7-dniowy okres przejściowy w planie Pro, z e-mailami w dniu 0 i dniu 5. Outer wysyła ci też e-maile o nieudanych wdrożeniach, skokach błędów i zużyciu limitów: [Powiadomienia e-mail](/account/email-alerts).
+
+Zablokowane konta nie mogą wykupić się płatnością: płatność i przycisk Upgrade odmawiają z komunikatem o blokadzie, a płatność, która mimo to przejdzie, nigdy nie podnosi planu konta. Zablokowanie konta natychmiast anuluje też jego aktywne subskrypcje w Stripe (bez zwrotu); jeśli anulowanie się nie powiedzie, blokada i tak obowiązuje, a administrator ponowi próbę. Jeśli dwie płatności się nałożą, Outer zachowuje zapisaną subskrypcję i natychmiast anuluje nowszą, zwracając jej ostatnią płatność, więc nigdy nie zapłacisz podwójnie (duplikat w okresie próbnym, bez opłaconej faktury, jest anulowany bez zwrotu). Historia konta w Console zapisuje, co się wydarzyło.
+
+Powrót do planu Free: twoje najstarsze aplikacje zostają włączone, a reszta się zatrzymuje, z datą. Odwiedzający zatrzymaną aplikację zobaczą stronę o zatrzymaniu. Zatrzymane aplikacje są usuwane po 30 dniach, z e-mailem z ostrzeżeniem około dnia 23. Przejście na niższy plan usuwa też każdą własną nazwę hosta i zmienia aplikacje publiczne w niepubliczne. Kod i dane zostają, ale zachowania z Pro pauzują: dostęp współpracowników i keep-warm wrócą po ponownym wykupieniu subskrypcji. Powrót na wyższy plan przed dniem 30 anuluje usuwanie i ponownie uruchamia zatrzymane aplikacje. Przejście na niższy plan restartuje też w tym dniu 90-dniowy licznik bezczynności. Te dwa okresy nie nakładają się: zatrzymane dodatkowe aplikacje podlegają 30-dniowemu usunięciu (logowanie go nie anuluje, ponowna subskrypcja tak), a aplikacja, która została włączona, podlega 90-dniowemu licznikowi bezczynności z przypomnieniami.
+
+Agent korzysta z instrukcji w sekcji Agenci → [Limity](/deploy/limits).

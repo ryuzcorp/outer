@@ -1,0 +1,16 @@
+---
+title: Eksportuj swój kod
+description: Pobierz dowolną wersję kodu swojej aplikacji jako zip.
+---
+
+Każdy może eksportować: właściciele Free i Pro. Możesz wyeksportować aplikację w wersji działającej albo dowolnym wcześniejszym SHA.
+
+1. Otwórz Console → Settings → Export code.
+2. Wybierz wersję — najpierw tę działającą.
+3. Kliknij Download .zip.
+
+Zip zawiera dokładnie zatwierdzone drzewo w katalogu `<slug>-<shortsha>/`. Eksporty do 256 MiB przechodzą; większe są odrzucane z jasnym błędem.
+
+Linki do pobierania działają przez godzinę. Zapisany zip jest usuwany po 24 godzinach. Nie ma git push. Twój agent zmienia kod poleceniem `commit`.
+
+Agent korzysta z instrukcji w sekcji Agenci → [Eksport kodu aplikacji jako zip](/agents/deploy/export).

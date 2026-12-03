@@ -1,0 +1,24 @@
+---
+title: Pozwól innym logować się do twojej aplikacji
+description: Daj logowanie e-mailem, przez Google albo GitHub; klucze do logowania muszą być ustawione przed pierwszym wdrożeniem z logowaniem.
+sidebar:
+  label: Logowanie użytkowników
+---
+
+Twoja aplikacja może mieć własne logowanie oparte na bazie danych aplikacji. Daj logowanie e-mailem, przez Google, przez GitHub albo mieszane.
+
+## Jak dodać logowanie [#how-to-add-sign-in]
+
+Poproś agenta o dostawców, których chcesz, na przykład „niech da się logować e-mailem i przez Google”. Strony logowania i strony chronione dostajesz w ramach prośby.
+
+Dostawcy OAuth potrzebują danych z konsoli deweloperskiej każdego dostawcy. Adres zwrotny (callback) musi wskazywać twój host `<slug>.outer.now`.
+
+## Co dzieje się z sekretami [#what-happens-with-secrets]
+
+Logowanie potrzebuje sekretu do podpisywania plus jednej pary kluczy na dostawcę OAuth. Twój agent zapisuje je poza kodem przed pierwszym wdrożeniem z logowaniem i zaczynają działać przy kolejnym wdrożeniu.
+
+Testuj logowanie na żywym linku, nie tylko lokalnie. Adresy zwrotne OAuth muszą pasować do publicznego hosta aplikacji.
+
+Klucze API trzymaj w [sekretach](/security/secrets), nigdy w kodzie.
+
+Szczegóły techniczne znajdzie twój agent na stronie [Add user sign-in](/agents/backend/auth).

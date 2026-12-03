@@ -1,0 +1,26 @@
+---
+title: Comparte tu aplicación
+description: Comparte un enlace, un texto y un código QR, sin listar por defecto y pública con Pro.
+---
+
+Pídele a tu agente que comparta tu aplicación y te devolverá la URL, un texto de una línea para compartir y un código QR.
+
+Las aplicaciones nuevas están sin listar: cualquiera con el enlace puede abrirlas, pero los buscadores no las indexan. Las aplicaciones públicas aparecen listadas y se pueden indexar, y la visibilidad pública es una función de Pro. Solo la persona propietaria puede cambiar la visibilidad en Console → Configuración.
+
+Si bajas de plan, las aplicaciones públicas vuelven a estar sin listar. Un control de acceso que ya tenga la aplicación sigue activo hasta que lo desactives.
+
+## Protege tu aplicación con un PIN o una contraseña [#lock-your-app-with-a-pin-or-password]
+
+Con Pro, la persona propietaria puede poner un control de acceso para visitantes en Console → Configuración → Acceso de visitantes (o pedirle a tu agente que llame a `configure_app` con un campo `access`): un PIN de 4 a 8 dígitos o una contraseña (de 8 a 128 caracteres). El control bloquea todas las direcciones que sirven la aplicación —su página, los enlaces de vista previa y cualquier dominio personalizado— y todas las páginas, incluidos los recursos. Los visitantes ven un formulario de desbloqueo; tras un acceso correcto, siguen desbloqueados en esa dirección durante 30 días. Cambiar el secreto cierra la sesión de todo el mundo. Las notificaciones automáticas de pago siguen llegando: las peticiones de máquinas (nunca de navegadores) a rutas bajo `/webhooks/` omiten el control para que Stripe pueda confirmar los pagos, y la aplicación comprueba que cada una venga realmente de Stripe.
+
+Volver a abrir la aplicación siempre es gratis. Si bajas de plan, un control que ya hayas configurado sigue aplicándose: desactívalo en Configuración, pero no podrás crear uno nuevo hasta que vuelvas a suscribirte.
+
+## Marca tu aplicación solo para adultos (18+) [#mark-your-app-adults-only-18]
+
+La persona propietaria puede marcar la aplicación como 18+ en Console → Configuración → Solo adultos (o pedirle a tu agente que llame a `configure_app` con `adults_only: true`). Los visitantes ven entonces un breve aviso —«Esta aplicación es para adultos (18+)»— y confirman que son adultos antes de que la aplicación les sirva contenido. La confirmación es un clic, dura 30 días por dirección (página, enlace de vista previa, dominio personalizado) y funciona en todos los planes.
+
+Cuando la aplicación también tiene un control con PIN o contraseña, los visitantes primero desbloquean y después confirman su edad. Los enlaces de vista previa y las visitas de la propia persona propietaria siguen la misma regla, así que comprueba que el aviso se lea como quieres antes de compartir el enlace.
+
+Las aplicaciones gratuitas muestran un pequeño distintivo de outer.now en la esquina inferior derecha de sus páginas. Con Pro desaparece.
+
+Los detalles sobre la vista previa de clics están en [Vista previa de cambios](/testing/preview-deploys).
