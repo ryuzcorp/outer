@@ -1,0 +1,64 @@
+---
+title: Aloja una aplicación que creaste con Claude
+description: Añade Outer desde el directorio de Claude, pega una instrucción y comparte el enlace a la aplicación publicada.
+---
+
+Outer aloja las aplicaciones que crea tu agente de IA. Cada aplicación tiene una base de datos, inicio de sesión, correo electrónico y un enlace que puedes compartir. Conecta Claude una vez, describe la aplicación que quieres y verás cómo Claude la crea y la despliega en Outer.
+
+## Conecta Claude a Outer [#connect-claude-to-outer]
+
+1. Abre Outer en el [directorio de Claude](https://claude.ai/directory/outer), añádelo e inicia sesión con tu correo electrónico y el código que recibas por correo.
+2. Una vez conectado, Outer estará disponible en Claude en la web, en la aplicación de escritorio y en el móvil. En Claude Code, ejecuta `claude mcp add --transport http outer https://outer.now/mcp` y luego selecciona `outer` en `/mcp` para iniciar sesión.
+
+Solo tienes que hacerlo una vez. Todas las aplicaciones que crees después usarán la misma conexión.
+
+## Pídele a Claude que cree la aplicación [#ask-claude-to-build-it]
+
+Pega este texto en Claude y sustituye la lista de compras por tu propia idea:
+
+```text
+Crea en Outer una aplicación de lista de compras para mi familia. Quiero una sola
+página con un campo para añadir productos, una lista con casillas y un filtro
+para ver qué hemos comprado y qué falta. Por ahora solo necesito la lista,
+sin inicio de sesión ni opciones para compartirla. Lee primero la guía de
+inicio rápido de Outer, luego crea la aplicación y muéstrame el enlace a la aplicación
+publicada.
+```
+
+¿No sabes qué crear? Pega este texto y responde las preguntas de Claude de una en una:
+
+```text
+Vamos a crear una aplicación en Outer. Primero, lee la guía de inicio rápido de
+Outer (herramienta docs, tema "quickstart").
+
+Si todavía no te he dicho qué quiero, ayúdame a decidirlo. Hazme preguntas
+breves, de una en una, para saber quién usará la aplicación, qué necesita hacer y
+si necesita iniciar sesión o recibir correos electrónicos. Luego propón
+dos o tres aplicaciones sencillas que encajen y deja que elija una.
+
+Mantén la primera versión sencilla. Confirma conmigo la dirección de la
+aplicación, créala y envíame el enlace a la aplicación publicada. Luego pregúntame qué
+quiero cambiar.
+```
+
+## Obtén el enlace [#get-the-link]
+
+Claude crea la aplicación, la despliega y te responde con un enlace como `https://grocery-list.outer.now`. Ábrelo tanto en el teléfono como en el equipo. Pide los cambios con tus propias palabras. Cada vez se despliega una nueva versión en segundos y puedes revertir cualquier despliegue en un solo paso.
+
+## Preguntas [#questions]
+
+**¿Cuánto cuesta?**
+
+El plan gratuito incluye dos aplicaciones con base de datos, almacenamiento de archivos, inicio de sesión, correo electrónico y copias de seguridad cada noche. Pro cuesta $8 al mes e incluye hasta 20 aplicaciones y un dominio personalizado. Los primeros usuarios pagan $4 al mes mientras dure el descuento de lanzamiento. Consulta [Elige un plan](/account/plans).
+
+**¿Dónde se guardan mis datos?**
+
+En la base de datos de tu aplicación, de la que se hace una copia de seguridad cada noche. El plan gratuito conserva las 3 últimas copias. Pro conserva las copias de los últimos 30 días y te permite restaurar los datos al estado de cualquiera de esos días. Consulta [Copias de seguridad](/backend/backups).
+
+**¿Puedo usar mi propio dominio?**
+
+Sí, con Pro. Puedes usar un nombre de host por aplicación y servirla desde tu propio dominio en lugar de `outer.now`. Consulta [Usa un dominio personalizado](/deploy/custom-domains).
+
+**¿Pueden iniciar sesión los visitantes?**
+
+Sí. En cualquier plan, tu aplicación puede ofrecer inicio de sesión por correo electrónico, con Google o con GitHub. Consulta [Añade una base de datos e inicio de sesión](/guides/database-sign-in).

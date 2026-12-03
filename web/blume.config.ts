@@ -40,15 +40,56 @@ export default defineConfig({
   // against React's runtime and break hydration. Blume's own React islands
   // (search, playground) render unmemoized without it.
   react: { compiler: false },
+  // Two translated locales: Polish and Spanish. English stays unprefixed.
+  // Fallbacks stay on (Blume default): untranslated pages render the
+  // English copy at the localized URL without competing for ranking.
+  // No routeByBrowserLanguage: no redirect, the switcher remembers.
+  i18n: {
+    defaultLocale: "en",
+    locales: [
+      { code: "en", label: "English" },
+      {
+        code: "pl",
+        label: "Polski",
+        style:
+          'Polish, informal "ty" form, plain and concrete, no marketing hype; keep product and technical names in English (Outer, Claude, ChatGPT, Cursor, Codex, MCP, OAuth, Pro, console); keep code, URLs and commands untranslated.',
+      },
+      {
+        code: "es",
+        label: "Español",
+        style:
+          'Neutral international Spanish that reads naturally in Spain and Latin America, "tú" form, no voseo and no regional slang, plain and concrete, no hype; keep product and technical names in English (Outer, Claude, ChatGPT, Cursor, Codex, MCP, OAuth, Pro, console); keep code, URLs and commands untranslated.',
+      },
+    ],
+  },
   navigation: {
     tabs: [
       // `/` is the marketing landing; the Guide tab stays the root tab for
       // active-state matching and links to the docs welcome page.
-      { label: "Guide", path: "/", href: "/docs", icon: "book-open" },
-      { label: "For agents", path: "/agents", icon: "bot" },
-      { label: "Reference", path: "/reference", icon: "braces" },
-      { label: "Changelog", path: "/changelog", icon: "scroll-text" },
+      {
+        label: { en: "Guide", pl: "Przewodnik", es: "Guía" },
+        path: "/",
+        href: "/docs",
+        icon: "book-open",
+      },
+      {
+        label: { en: "For agents", pl: "Agenci", es: "Agentes" },
+        path: "/agents",
+        icon: "bot",
+      },
+      {
+        label: { en: "Reference", pl: "Referencja", es: "Referencia" },
+        path: "/reference",
+        icon: "braces",
+      },
+      {
+        label: { en: "Changelog", pl: "Dziennik zmian", es: "Registro de cambios" },
+        path: "/changelog",
+        icon: "scroll-text",
+      },
     ],
+    // "Console" is the product name (see web/docs/STYLE.md), kept in
+    // English in every locale.
     actions: [{ href: "/console", label: "Console" }],
   },
   // Generated changelog index at /changelog (entries live in docs/changelog/).
@@ -56,6 +97,9 @@ export default defineConfig({
     title: "Changelog",
     description: "What changed in Outer, newest first.",
   },
+  // Short links from before the docs restructure. Locale twins (`/pl…`,
+  // `/es…`) point at the translated page or its English fallback, so
+  // `/pl/connect` and `/es/faq` work like the unprefixed originals.
   redirects: [
     { from: "/connect", to: "/get-started/connect", status: 301 },
     { from: "/what-you-can-build", to: "/get-started/what-you-can-build", status: 301 },
@@ -85,13 +129,73 @@ export default defineConfig({
     { from: "/guides/limits", to: "/agents/platform/limits", status: 301 },
     { from: "/guides/storage", to: "/agents/backend/files", status: 301 },
     { from: "/guides/export", to: "/agents/deploy/export", status: 301 },
+    { from: "/pl/connect", to: "/pl/get-started/connect", status: 301 },
+    { from: "/pl/what-you-can-build", to: "/pl/get-started/what-you-can-build", status: 301 },
+    { from: "/pl/prompting", to: "/pl/get-started/prompting", status: 301 },
+    { from: "/pl/sign-in", to: "/pl/get-started/sign-in", status: 301 },
+    { from: "/pl/plans", to: "/pl/account/plans", status: 301 },
+    { from: "/pl/faq", to: "/pl/help/faq", status: 301 },
+    { from: "/pl/moderation", to: "/pl/security/moderation", status: 301 },
+    { from: "/pl/agents", to: "/pl/agents/start-here", status: 301 },
+    { from: "/pl/guides/quickstart", to: "/pl/agents/start-here/quickstart", status: 301 },
+    { from: "/pl/guides/templates", to: "/pl/agents/start-here/templates", status: 301 },
+    { from: "/pl/guides/d1", to: "/pl/agents/backend/database", status: 301 },
+    { from: "/pl/guides/kv", to: "/pl/agents/backend/kv", status: 301 },
+    { from: "/pl/guides/auth", to: "/pl/agents/backend/auth", status: 301 },
+    { from: "/pl/guides/cron", to: "/pl/agents/backend/cron", status: 301 },
+    { from: "/pl/guides/queues", to: "/pl/agents/backend/queues", status: 301 },
+    { from: "/pl/guides/websockets", to: "/pl/agents/backend/websockets", status: 301 },
+    { from: "/pl/guides/sse", to: "/pl/agents/backend/sse", status: 301 },
+    { from: "/pl/guides/email", to: "/pl/agents/backend/email", status: 301 },
+    { from: "/pl/guides/sandboxes", to: "/pl/agents/backend/sandboxes", status: 301 },
+    { from: "/pl/guides/look", to: "/pl/agents/testing/look", status: 301 },
+    { from: "/pl/guides/custom-domains", to: "/pl/agents/deploy/custom-domains", status: 301 },
+    { from: "/pl/guides/previews", to: "/pl/agents/testing/previews", status: 301 },
+    { from: "/pl/guides/ilha", to: "/pl/agents/frontend/ilha", status: 301 },
+    { from: "/pl/guides/void", to: "/pl/agents/frontend/void", status: 301 },
+    { from: "/pl/guides/website", to: "/pl/agents/frontend/website", status: 301 },
+    { from: "/pl/guides/limits", to: "/pl/agents/platform/limits", status: 301 },
+    { from: "/pl/guides/storage", to: "/pl/agents/backend/files", status: 301 },
+    { from: "/pl/guides/export", to: "/pl/agents/deploy/export", status: 301 },
+    { from: "/es/connect", to: "/es/get-started/connect", status: 301 },
+    { from: "/es/what-you-can-build", to: "/es/get-started/what-you-can-build", status: 301 },
+    { from: "/es/prompting", to: "/es/get-started/prompting", status: 301 },
+    { from: "/es/sign-in", to: "/es/get-started/sign-in", status: 301 },
+    { from: "/es/plans", to: "/es/account/plans", status: 301 },
+    { from: "/es/faq", to: "/es/help/faq", status: 301 },
+    { from: "/es/moderation", to: "/es/security/moderation", status: 301 },
+    { from: "/es/agents", to: "/es/agents/start-here", status: 301 },
+    { from: "/es/guides/quickstart", to: "/es/agents/start-here/quickstart", status: 301 },
+    { from: "/es/guides/templates", to: "/es/agents/start-here/templates", status: 301 },
+    { from: "/es/guides/d1", to: "/es/agents/backend/database", status: 301 },
+    { from: "/es/guides/kv", to: "/es/agents/backend/kv", status: 301 },
+    { from: "/es/guides/auth", to: "/es/agents/backend/auth", status: 301 },
+    { from: "/es/guides/cron", to: "/es/agents/backend/cron", status: 301 },
+    { from: "/es/guides/queues", to: "/es/agents/backend/queues", status: 301 },
+    { from: "/es/guides/websockets", to: "/es/agents/backend/websockets", status: 301 },
+    { from: "/es/guides/sse", to: "/es/agents/backend/sse", status: 301 },
+    { from: "/es/guides/email", to: "/es/agents/backend/email", status: 301 },
+    { from: "/es/guides/sandboxes", to: "/es/agents/backend/sandboxes", status: 301 },
+    { from: "/es/guides/look", to: "/es/agents/testing/look", status: 301 },
+    { from: "/es/guides/custom-domains", to: "/es/agents/deploy/custom-domains", status: 301 },
+    { from: "/es/guides/previews", to: "/es/agents/testing/previews", status: 301 },
+    { from: "/es/guides/ilha", to: "/es/agents/frontend/ilha", status: 301 },
+    { from: "/es/guides/void", to: "/es/agents/frontend/void", status: 301 },
+    { from: "/es/guides/website", to: "/es/agents/frontend/website", status: 301 },
+    { from: "/es/guides/limits", to: "/es/agents/platform/limits", status: 301 },
+    { from: "/es/guides/storage", to: "/es/agents/backend/files", status: 301 },
+    { from: "/es/guides/export", to: "/es/agents/deploy/export", status: 301 },
   ],
   deployment: {
     site: "https://outer.now",
   },
   footer: {
     links: [
-      { label: "Changelog", href: "/changelog" },
+      {
+        label: { en: "Changelog", pl: "Dziennik zmian", es: "Registro de cambios" },
+        href: "/changelog",
+      },
+      // Legal pages stay English, so their labels do too.
       { label: "Terms", href: "/terms" },
       { label: "Privacy", href: "/privacy" },
     ],

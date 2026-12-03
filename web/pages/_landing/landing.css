@@ -272,6 +272,37 @@ input:focus-visible {
   gap: 18px;
   font-size: var(--t-small);
 }
+/* Language switcher: plain links like the docs header switcher. Hidden on
+    narrow screens where the header keeps sign-in and the CTA on one line. */
+.site-switcher {
+  display: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.site-switcher a {
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 160ms ease;
+}
+
+.site-switcher a[aria-current="page"] {
+  color: var(--ink);
+  font-weight: var(--w-strong);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .site-switcher a:hover {
+    color: var(--ink);
+  }
+}
+
+@media (width >= 1024px) {
+  .site-switcher {
+    display: flex;
+  }
+}
 
 /* Hero */
 .hero {
@@ -1563,7 +1594,8 @@ input:focus-visible {
 
 .site-foot nav {
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 8px 20px;
 }
 
 .site-foot nav a {
@@ -1595,5 +1627,15 @@ input:focus-visible {
   .filter-btn,
   .mock {
     transition: none;
+  }
+}
+
+@media (width >= 1024px) {
+  /* The no-wrap hero lines were sized for the short English copy. Polish
+     and Spanish run longer, so let them wrap instead of sliding under the
+     panel. Specificity beats the base rule wherever this lands. */
+  html[lang="pl"] .hero-title > span,
+  html[lang="es"] .hero-title > span {
+    white-space: normal;
   }
 }

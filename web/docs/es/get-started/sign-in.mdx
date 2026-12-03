@@ -1,0 +1,46 @@
+---
+title: Iniciar sesión
+description: OAuth para Claude, Codex, ChatGPT, Gemini y Perplexity. La página /keys sirve para scripts, contraseñas de cuentas de revisión y claves de API.
+---
+
+Cada cuenta de Outer está asociada a una dirección de correo electrónico. Puedes iniciar sesión de dos formas y ambas te llevan a la misma cuenta.
+
+Tu agente se encarga de los pasos técnicos. La versión para agentes está en Agentes → [Inicio rápido](/agents/start-here/quickstart).
+
+## Aplicaciones con OAuth [#oauth-apps]
+
+Claude, Codex, ChatGPT, Gemini y Perplexity usan OAuth para iniciar sesión. Tu cliente abre la página de inicio de sesión de Outer.
+
+1. Introduce tu dirección de correo electrónico. El registro está abierto a todo el mundo.
+2. Introduce el código de 6 dígitos que recibiste por correo.
+3. La primera vez que inicies sesión, acepta los Términos y la Política de privacidad.
+4. Autoriza al cliente cuando se te pregunte «¿Permitir que Claude (claude.ai) actúe en tu nombre en Outer?». Podrá leer el código de tus aplicaciones, las filas de sus bases de datos, los registros y las páginas publicadas. También podrá crear, modificar, desplegar y eliminar aplicaciones, eliminar tu cuenta entera, configurar los secretos de las aplicaciones, las claves de API, las opciones para compartir, el acceso de visitantes y los dominios personalizados, y ver y revocar tus otras conexiones con Outer. Podrá enviar correos a las personas que indiques, por ejemplo, para invitarlas a colaborar. No puede cambiar tu plan ni realizar pagos. La facturación se gestiona en Console.
+
+El cliente vuelve a intentar la llamada con su nuevo token. Puedes revocar el acceso del cliente en cualquier momento desde la página «Conexiones y claves» de Console o pedirle a tu agente que lo haga.
+
+## La página /keys para iniciar sesión sin OAuth [#without-oauth-the-keys-page]
+
+Si usas scripts, clientes antiguos o entornos de ejecución para agentes sin OAuth, inicia sesión en la web y copia una clave de API desde [Claves](https://outer.now/keys).
+
+1. Abre [Claves](https://outer.now/keys). Se abrirá primero la página de inicio de sesión. Introduce tu dirección de correo electrónico. Outer te enviará un código de 6 dígitos que caduca en 10 minutos y admite 5 intentos.
+2. Introduce el código que recibiste por correo. Si es la primera vez que inicias sesión, acepta los Términos.
+3. Si quieres, ponle un nombre a la clave y selecciona «Create API key». La clave se muestra una sola vez.
+4. Añade la clave a tu configuración de MCP o a tu script en el encabezado `Authorization: Bearer`.
+
+La clave solo sirve como credencial. Tu agente no puede iniciar sesión por ti ni generar claves a través de MCP, ya que el endpoint carece de herramientas para esas operaciones.
+
+## Beta abierta [#open-beta]
+
+Cualquiera que tenga una dirección de correo electrónico puede registrarse. Las personas que invites a colaborar se registran de la misma forma. La aplicación aparece en su `list_apps` cuando inician sesión con la dirección a la que enviaste la invitación.
+
+## Claves de API [#api-keys]
+
+1. Crea una clave en [Claves](https://outer.now/keys) o en Console → Conexiones y claves. La clave se muestra una sola vez, así que guárdala en ese momento.
+2. Consulta la lista de claves en Console. `whoami` muestra los mismos identificadores, nombres y prefijos, y nunca muestra los secretos.
+3. Revoca una clave por su prefijo en Console o con `revoke_access`.
+
+## Cuentas de revisión [#review-accounts]
+
+El operador incluye algunas cuentas en una lista para la revisión del directorio. Si tu dirección figura en esa lista, inicias sesión con una contraseña en lugar de un código por correo. Tanto la página de inicio de sesión como la de OAuth muestran el formulario «¿Tienes una cuenta de revisión? Inicia sesión con una contraseña» debajo del formulario de correo electrónico. Las direcciones de la lista nunca reciben códigos. Después de iniciar sesión se siguen los mismos pasos de OAuth. La primera vez, aceptas los Términos y luego autorizas al cliente.
+
+Para preparar una cuenta de revisión y sus aplicaciones de demostración, ejecuta `outer seed demo --owner EMAIL [--url URL]` con el servidor en funcionamiento. La dirección de correo debe figurar en `OUTER_REVIEW_LOGINS_FILE`. El comando activa Pro para la cuenta, acepta los Términos vigentes, inicia sesión en el servidor a través de MCP y crea dos aplicaciones pequeñas con D1, una de notas y otra de tareas. Registra las páginas y la migración de cada aplicación en un commit y espera a que termine cada despliegue. Usa `--url` para indicar la URL de la plataforma si difiere del origen configurado. En localhost, normalmente se usa `--url http://outer.localhost:8080`. Si vuelves a ejecutar el comando, conserva cada aplicación cuyo último despliegue se completó correctamente y que aún tiene la migración de demostración. Si el despliegue falló o la aplicación perdió la migración, vuelve a hacer el commit de esa aplicación. Los hashes de contraseña se generan con `outer hash-password`, que lee la contraseña de la entrada estándar. Para activar Pro gratis en una cuenta de la lista sin crear las aplicaciones de demostración, ejecuta `outer account pro EMAIL` con el servidor en funcionamiento. El comando usa la misma lista de direcciones autorizadas y muestra los cambios. Si lo vuelves a ejecutar, informa de una actualización sin crear una segunda fila.

@@ -1,0 +1,106 @@
+---
+title: Preguntas frecuentes y solución de problemas
+description: Respuestas breves a las preguntas más comunes al empezar a usar Outer y qué hacer cuando falla un despliegue.
+---
+
+## Creación de aplicaciones [#building]
+
+**¿Qué puedo crear?**
+
+Todo lo que permita la plantilla, con D1, KV, Durable Objects, R2, colas, cron y funciones en tiempo real.
+
+**¿Cuánto tarda un cambio?**
+
+Entre unos segundos y alrededor de un minuto. Se compila, pasa por una revisión y se publica. La llamada a la herramienta espera hasta que termina el proceso e informa del resultado, así que tu agente no tiene que consultar el estado repetidamente.
+
+**Mi aplicación tarda en responder a la primera solicitud.**
+
+La flota entra en reposo tras un periodo de inactividad y se reactiva con la siguiente solicitud. Esa primera solicitud tarda más por el arranque en frío. Al reactivarse, la flota usa el despliegue más reciente. Con Pro puedes mantenerla activa. Consulta [Mantén tu aplicación activa](/deploy/keep-warm).
+
+**La página muestra una pantalla de compilación o un error.**
+
+Ambos avisos vienen del proxy. Si ves una pantalla de compilación, la aplicación aún no tiene ningún despliegue correcto. Si el error te indica que vuelvas a intentarlo, la flota no pudo arrancar. Pide a tu agente que compruebe el estado del despliegue.
+
+## Inicio de sesión y cuentas [#sign-in-and-accounts]
+
+**¿Desde qué clientes puedo iniciar sesión?**
+
+Claude, Codex, ChatGPT, Gemini y Perplexity. Si usas otro cliente, crea una clave de API en [Claves](https://outer.now/keys).
+
+**¿Por qué Codex cerró mi sesión con un error 401 mientras lo usaba?**
+
+La autorización caducó o se revocó. Vuelve a iniciar sesión en Codex y repite la llamada.
+
+**¿Por qué no recibo un código por correo para mi cuenta de revisión?**
+
+Si el operador ha incluido tu cuenta en la lista de cuentas de revisión, inicia sesión con una contraseña. La página de inicio de sesión y la de OAuth tienen el mismo formulario. Esas direcciones nunca reciben códigos por correo.
+
+**¿Cómo revoco el acceso de un cliente o una clave?**
+
+En Console, abre «Conexiones y claves». Puedes gestionar tus claves en [Configuración de la cuenta](/account/settings).
+
+**¿Cómo creo otra clave?**
+
+Abre [Claves](https://outer.now/keys) y selecciona «Create API key». La clave se muestra una sola vez.
+
+## Planes y límites [#plans-and-limits]
+
+**¿En qué se diferencian el plan gratuito y Pro?**
+
+El plan gratuito incluye 2 aplicaciones, 40 cambios de código al día y 30 minutos de compilación al día. Pro incluye 20 aplicaciones, 1000 cambios de código al día (sujetos a un uso razonable) y 300 minutos de compilación al día. Consulta la comparación completa en [Planes](/account/plans). La facturación ya está activa. Puedes cambiar de plan en [Gestiona la facturación](/account/billing).
+
+**¿Por qué mi aplicación muestra un distintivo de outer.now?**
+
+Las aplicaciones del plan gratuito muestran un pequeño distintivo de outer.now en la esquina inferior derecha de sus páginas. [Cambia a Pro](/account/billing) para quitarlo.
+
+**¿Qué pasa cuando llego al 100 % de una cuota?**
+
+Cuando alcanzas la cuota de cambios, aplicaciones, minutos de compilación, colaboradores o almacenamiento, la herramienta rechaza la operación con `quota_exceeded` y devuelve un `user_message` que tu agente te transmite palabra por palabra. Si llegas al límite de solicitudes, recibes un correo que te pide cambiar de plan y la aplicación sigue respondiendo. Consulta la tabla completa de [límites y cuotas](/deploy/limits).
+
+**¿Por qué se eliminó mi aplicación?**
+
+Las aplicaciones del plan gratuito se eliminan tras 90 días sin actividad del propietario. Si la aplicación es tuya, cuentan tus inicios de sesión, tus llamadas a herramientas y tus visitas a Console. Las visitas a la aplicación no cuentan. Recibes recordatorios por correo 30 días, 7 días y 1 día antes de que venza el plazo. Console y `list_apps` muestran la fecha en `deletes_at`. Una vez vencido el plazo, la dirección muestra una página de inactividad durante 7 días. Si inicias sesión durante esa semana, recuperas la aplicación. Después, se elimina de forma definitiva y el nombre vuelve a estar disponible. Ninguna acción puede recuperar una aplicación eliminada de forma definitiva. Las aplicaciones de Pro quedan exentas de la eliminación por inactividad mientras mantengas la suscripción.
+
+## Despliegues [#deploys]
+
+**El despliegue falló. ¿Qué hago?**
+
+Pega las últimas líneas del registro en el chat con tu agente y pídele que corrija el problema. Los errores de compilación indican el archivo y la línea.
+
+**El despliegue está bloqueado. ¿Qué hago?**
+
+La revisión previa a la publicación marcó parte del texto de la página. Corrige esas líneas y pide otro despliegue. Mientras el despliegue esté bloqueado, la versión anterior sigue activa. Un lenguaje moderado pasa la revisión. Solo tienes que corregir las líneas marcadas.
+
+**¿Cómo deshago un despliegue?**
+
+Puedes volver al SHA de cualquier despliegue anterior que haya salido bien. El [rollback](/deploy/rollback) no cuenta como cambio ni pasa por moderación.
+
+**¿Dónde están los registros?**
+
+Para ver los registros de la aplicación en ejecución, abre «Registros» en Console. Para ver los de compilación, abre «Despliegues» en Console y expande el despliegue. Los fallos que interrumpen la ejecución se agrupan en «Errores».
+
+**¿Cómo compruebo que la corrección está publicada?**
+
+Abre el enlace a la aplicación que te devuelve tu agente y recarga la página. Si sigues viendo la versión anterior, pide a tu agente que compruebe el estado del despliegue antes de volver a cambiar el código.
+
+**¿Puedo subir cambios con git?**
+
+Outer no admite `git push`. Tu agente modifica el código con `commit` y tú puedes descargarlo desde [Exporta tu código](/collaboration/export).
+
+**¿Mi aplicación puede enviar correos?**
+
+Solo mediante una API HTTP de correo, como Resend, con tu propia clave. Los puertos de SMTP están bloqueados y Outer no ofrece un servicio de envío integrado.
+
+**¿Puedo usar mi propio dominio?**
+
+Sí. Pro admite un nombre de host por aplicación. Consulta [Usa un dominio personalizado](/deploy/custom-domains).
+
+**¿Puedo exportar mi código?**
+
+Sí. Si eres el propietario de la aplicación, puedes descargar en cualquier plan un ZIP con el árbol completo de archivos en el SHA que elijas. Consulta [Exporta tu código](/collaboration/export).
+
+## Cómo pedir ayuda [#getting-help]
+
+Pregunta primero a tu agente. Puede leer esta documentación. Si una herramienta rechaza una operación, la respuesta está en `user_message`. Pídele a tu agente que te transmita el mensaje palabra por palabra y respete la restricción.
+
+Referencia para el agente en [Sigue el proceso de despliegue](/agents/deploy/pipeline).

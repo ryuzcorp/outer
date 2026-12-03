@@ -1,0 +1,9 @@
+---
+ // Spanish landing at /es. Same page as the English landing, different
+ // dictionary. Page-wide includes live in Landing.astro, so there is nothing
+ // locale-specific to carry over here.
+import Landing from "../_landing/Landing.astro";
+import { es } from "../_landing/copy/es";
+---
+
+<Landing t={es} lang="es" localePath="/es" ogLocale="es_ES" />

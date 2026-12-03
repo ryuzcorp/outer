@@ -1,0 +1,71 @@
+---
+title: Udostępnij aplikację stworzoną z Codex
+description: Połącz Codex z adresem MCP Outer, wklej polecenie i udostępnij link do działającej aplikacji.
+---
+
+Outer udostępnia pod linkiem aplikacje tworzone przez twojego agenta AI wraz z bazą danych, logowaniem i obsługą e-maili. Połącz Codex z Outer, opisz aplikację, której potrzebujesz, i patrz, jak Codex ją tworzy i wdraża. Te same kroki wykonasz w dowolnym innym kliencie MCP.
+
+## Połącz Codex z Outer [#connect-codex-to-outer]
+
+1. W Codex CLI, w IDE lub w aplikacji komputerowej ChatGPT uruchom:
+   ```bash
+   codex mcp add outer --url https://outer.now/mcp
+   ```
+2. Poproś o stworzenie aplikacji. Gdy Codex po raz pierwszy wywoła narzędzie, w przeglądarce otworzy się strona logowania. Podaj adres e-mail i wpisz kod, który dostaniesz w wiadomości. Po zalogowaniu Codex wyświetli komunikat „Authentication complete”.
+3. Jeśli przeglądarka się nie otworzy, uruchom `codex mcp login outer` i spróbuj ponownie. Jeśli w trakcie sesji pojawi się błąd `401` i logowanie się nie rozpocznie, otwórz nową sesję i spróbuj jeszcze raz.
+
+Wystarczy zrobić to raz. Każda kolejna aplikacja, którą stworzysz, skorzysta z tego samego połączenia. Inne klienty MCP łączą się tak samo przez OAuth 2.1. W klientach bez obsługi OAuth użyj klucza API ze strony [Klucze](https://outer.now/keys) i przekaż go w nagłówku jako token Bearer.
+
+## Poproś Codex o stworzenie aplikacji [#ask-codex-to-build-it]
+
+Wklej to polecenie do Codex i zastąp listę zakupów własnym pomysłem:
+
+```text
+Stwórz w Outer aplikację z listą zakupów dla mojej rodziny. Ma mieć jedną
+stronę z polem do dodawania produktów, listą z polami do odhaczania
+i filtrem, który pozwala zobaczyć, co już kupiliśmy, a co jeszcze trzeba
+kupić. Na razie wystarczy sama lista, bez logowania i udostępniania.
+Najpierw przeczytaj przewodnik szybkiego startu Outer, potem stwórz
+aplikację i podaj mi link do działającej wersji.
+```
+
+Nie wiesz, co stworzyć? Wklej poniższe polecenie i odpowiadaj na pytania po kolei:
+
+```text
+Stwórzmy aplikację w Outer. Najpierw przeczytaj przewodnik szybkiego startu
+Outer (narzędzie docs, temat "quickstart").
+
+Jeśli jeszcze nie wiesz, jakiej aplikacji potrzebuję, pomóż mi znaleźć
+pomysł. Zadawaj krótkie pytania, po jednym naraz. Zapytaj, dla kogo ma być
+aplikacja, co te osoby mają w niej robić oraz czy będą się logować lub
+otrzymywać e-maile. Potem zaproponuj dwie lub trzy proste aplikacje,
+które pasują do odpowiedzi, i daj mi wybrać.
+
+Ogranicz pierwszą wersję do podstaw. Ustal ze mną adres
+aplikacji, stwórz ją i wyślij mi link do działającej wersji.
+Potem zapytaj, co zmienić.
+```
+
+Pełną instrukcję znajdziesz w przewodniku [Połącz swojego agenta](/get-started/connect).
+
+## Otwórz link do aplikacji [#get-the-link]
+
+Codex tworzy aplikację, wdraża ją i podaje link, np. `https://grocery-list.outer.now`. Otwórz go na komputerze i na telefonie. Opisz własnymi słowami, co chcesz zmienić. Po każdej serii zmian nowa wersja pojawia się w kilka sekund. Każde wdrożenie możesz cofnąć w jednym kroku.
+
+## Pytania [#questions]
+
+**Ile to kosztuje?**
+
+Plan Free obejmuje dwie aplikacje z bazą danych, miejscem na pliki, logowaniem, obsługą e-maili i kopiami zapasowymi tworzonymi co noc. Pro kosztuje $8 miesięcznie i obejmuje do 20 aplikacji oraz własną domenę. Pierwsi użytkownicy płacą $4 miesięcznie, dopóki trwa promocja na start. Szczegóły znajdziesz na stronie [Wybierz plan](/account/plans).
+
+**Gdzie są przechowywane moje dane?**
+
+Każda aplikacja ma własną bazę danych, której kopia zapasowa powstaje co noc. Plan Free przechowuje 3 ostatnie kopie. W Pro możesz przywrócić dane z dowolnego dnia z ostatnich 30 dni. Zobacz [Kopie zapasowe](/backend/backups).
+
+**Czy mogę użyć własnej domeny?**
+
+Tak, w planie Pro możesz przypisać każdej aplikacji jedną nazwę hosta w swojej domenie. Aplikacja będzie wtedy dostępna pod tym adresem zamiast pod adresem w domenie `outer.now`. Zobacz [Użyj własnej domeny](/deploy/custom-domains).
+
+**Czy osoby odwiedzające aplikację mogą się zalogować?**
+
+Tak. W każdym planie możesz włączyć w swojej aplikacji logowanie przez e-mail, Google lub GitHub. Zobacz [Dodaj bazę danych i logowanie](/guides/database-sign-in).

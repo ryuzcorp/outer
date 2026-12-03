@@ -1,0 +1,168 @@
+---
+title: Recorrido por Console
+description: Consulta tus aplicaciones en el navegador y accede a sus despliegues, registros, errores, datos, secretos, ajustes y la paleta de comandos.
+---
+
+ Console está pensada principalmente para consultar qué ha hecho tu agente
+ en tus aplicaciones y cómo se usan. Los cambios siguen pasando por tu agente. Desde
+ Console puedes editar datos y ajustes, pero no el código. Ábrela desde el
+ encabezado del sitio. Elige una aplicación o tu cuenta en la barra lateral. La paleta
+ de comandos te lleva directamente a cualquier sección.
+
+## Una aplicación [#one-app]
+
+### Resumen [#overview]
+
+Consulta el estado de la aplicación de un vistazo. Verás el último despliegue, las
+últimas acciones del agente, los errores abiertos y las tarjetas de solicitudes,
+visitantes, tasa de errores y p95. Si algo parece ir mal, esta página te indica
+cuál de las vistas siguientes debes abrir.
+
+### Métricas [#metrics]
+
+Consulta la evolución de las solicitudes y compárala con la de los errores.
+Puedes agrupar los datos por día o por hora, ver las rutas más solicitadas y
+consultar las mismas tarjetas que en Resumen. Elige el intervalo (`?r=`) que
+coincida con el periodo del incidente.
+
+Debajo de las tablas de solicitudes, **Tráfico** muestra estadísticas de
+visitantes a partir de las solicitudes que ya atiende tu aplicación, sin scripts de
+seguimiento ni cookies. Las vistas de página cuentan las cargas de documentos
+(GET, 2xx, excluidos los bots y las rutas de la plataforma). Puedes consultar
+las páginas más visitadas, los hosts de origen (`(direct)` si falta el host
+de origen o coincide con el de la aplicación), los valores de `utm_source`, los
+países según Cloudflare y los tipos de dispositivo y navegador. Las IP de los
+visitantes se convierten en hashes con un valor de sal diario que solo se
+mantiene en memoria y nunca se guarda. Tráfico funciona por separado del
+script de página que captura los errores del navegador (consulta Errores
+más abajo). En Ajustes puedes desactivar la captura de errores del navegador.
+Tráfico no se puede desactivar.
+
+### Acciones del agente [#agent-actions]
+
+Consulta todas las llamadas a herramientas que hizo tu agente en esta aplicación.
+Cada entrada indica quién hizo la llamada, qué hizo y cuál fue el resultado.
+Las más recientes aparecen primero. Si un despliegue te sorprende, aquí
+puedes revisar el historial de acciones.
+
+### Despliegues [#deploys]
+
+Cada despliegue muestra una etiqueta de estado, el SHA abreviado y el tiempo
+transcurrido desde que se hizo. Despliega los detalles para ver el SHA
+completo, los hallazgos, la URL activa y, si falló, el mensaje de error.
+
+1. Abre la vista Despliegues de tu aplicación.
+2. Despliega los detalles de un despliegue para leer los hallazgos y el mensaje de error.
+ 3. Para deshacerlo, elige un despliegue anterior que haya finalizado correctamente y confirma con «Roll back».
+
+ **El rollback vive aquí**. Cada despliegue anterior que
+ haya finalizado correctamente tiene un botón «Roll back» que abre un cuadro de
+ confirmación. Los rollbacks nunca cuentan como cambios de código. El enlace
+ «Qué cambió» abre la pestaña Cambios de la vista Código para ese SHA.
+
+### Código [#code]
+
+Explora los archivos de la aplicación en cualquier SHA y revisa las diferencias
+introducidas por un despliegue en la pestaña Cambios (`?view=code&ct=changes`).
+Esta vista es de solo lectura. Para editar el código, hazlo a través de tu
+agente.
+
+### Registros [#logs]
+
+Consulta `stdout` y `stderr` de la flota, con las entradas más recientes
+primero. La salida de compilación aparece en los detalles del despliegue. Si
+un despliegue falla, abre sus detalles en Despliegues o pídele a tu agente
+las últimas líneas del registro.
+
+### Errores [#errors]
+
+Los fallos se agrupan por huella y cada grupo muestra cuántas veces ocurrió
+el fallo y cuándo se detectó por última vez. Tu agente consulta esos mismos
+grupos con `app_errors`. La gestión de errores (`resolve`, `ignore`, `reopen`)
+ se hace por MCP. Console muestra su estado.
+
+Los problemas del servidor provienen del flujo de registros de la flota.
+Los problemas con la etiqueta `browser` provienen del script de página, que
+informa de fallos de página y errores de carga e incluye el mensaje, un
+seguimiento de pila truncado y la ruta de la página. Las URL se depuran y
+no se guarda ninguna IP. El script se sirve desde el mismo origen. El proxy
+añade `'self'` a la directiva de scripts de la página o, si no hay ninguna,
+añade `script-src 'self'`. Así, el script puede ejecutarse con la propia CSP
+de la aplicación. Filtra la lista por origen (Todos/Servidor/Navegador) para ver
+solo los problemas del servidor o del navegador.
+
+Para detener la captura en el navegador, desactiva la tarjeta Errores del
+navegador en Ajustes. El script de página dejará de enviar informes para
+esa aplicación.
+
+### Secretos [#secrets]
+
+Son claves de API y tokens que la aplicación lee como variables de entorno de Worker
+(`env.MY_KEY`). Puedes añadirlos, reemplazarlos o eliminarlos aquí, o pedirle
+a tu agente que use `set_secret` (`value: null` elimina el secreto).
+Los nombres deben ajustarse a `^[A-Z_][A-Z0-9_]{0,63}$`. Cada valor admite hasta
+4 KiB y puedes tener hasta 50 secretos por aplicación. Los valores no vuelven a
+mostrarse después de guardarlos.
+
+Los secretos se aplican en el siguiente despliegue. Configurar uno no afecta
+a la flota en ejecución.
+
+### Ajustes [#settings]
+
+Consulta el slug, la URL, el estado, tu rol y la última solicitud. Si eres
+titular de la aplicación, también tienes acceso a estas opciones.
+
+ - **Visibilidad** — Sin listar (cualquiera que tenga el enlace) o Pública. La opción Pública requiere Pro ([Quién puede ver tu aplicación](/security/who-can-see)).
+ - **Dominio personalizado** — un nombre de host por aplicación con Pro ([Dominios personalizados](/deploy/custom-domains)).
+  (Se eliminan el código, los datos y los archivos. El nombre queda disponible de inmediato).
+- **Errores del navegador**. La captura de fallos mediante el script de
+  página está disponible en todos los planes. Al activarla, los fallos de
+  página y los errores de carga aparecen en Errores con el origen `browser`.
+  Al desactivarla, se detiene la captura.
+
+### Datos [#data]
+
+Si eres titular de la aplicación, puedes explorar los recursos que tiene vinculados
+y que usa en ese momento.
+
+- **D1**. En la pestaña **Tablas** puedes consultar las tablas y filas de la
+  base de datos de la aplicación. Si eres titular, también puedes insertar, editar
+  y eliminar filas. En **Copias de seguridad** puedes consultar los
+  volcados diarios, crear una copia en el momento, descargar un volcado o
+  restaurarlo.
+- **R2**. Explora carpetas, previsualiza textos e imágenes y descarga, sube
+  o elimina archivos. Las lecturas usan las mismas credenciales de alcance
+  limitado que la aplicación. Las escrituras pasan por Cello y quedan en el
+  registro de acciones del agente.
+- **Durable Objects**. Consulta la lista de instancias en modo de solo
+  lectura. Al seleccionar una, verás lo que devuelve el manejador
+  `?read=1` de la aplicación. Pídele al agente que construye tu aplicación que añada esa
+  rama de solo lectura para que puedas previsualizar el estado aquí.
+
+## Tu cuenta [#your-account]
+
+Abre **Cuenta** desde el menú del avatar, al pie del selector de aplicaciones. La
+sección se organiza en pestañas, igual que el resumen de una aplicación.
+
+- **Cuenta**. Consulta tu correo electrónico y las condiciones, o elimina
+  tu cuenta.
+- **Uso y plan**. Consulta tu plan, cuánto has consumido de tu cuota y
+  las fechas de reinicio (`whoami` muestra la misma información por MCP).
+ Si tienes una cuenta gratuita, al pie de la barra lateral verás el botón
+ «Upgrade to Pro», que abre el mismo cuadro de compra de Pro. Consulta
+  [Planes](/account/plans) y [Límites](/deploy/limits).
+- **Conexiones y claves**. Consulta los permisos OAuth de cada cliente y
+  revócalos en cualquier momento. De las claves de API solo se muestran los
+  nombres y prefijos. Puedes crear una clave para tus scripts en
+  [Claves](https://outer.now/keys).
+- **Administración**. Consulta las estadísticas de la plataforma y la cola
+  de moderación. La pestaña **Usuarios** muestra todas las cuentas con su
+  plan, sus aplicaciones y su estado de bloqueo. Bloquear una cuenta impide iniciar
+  sesión y suspende sus aplicaciones. Desbloquearla solo restablece el acceso a la
+  cuenta. Eliminarla borra la cuenta y sus aplicaciones. La pestaña **Apps** muestra
+ todas las aplicaciones de Outer. Al abrir una, verás sus vistas habituales de
+ Console. Cada operación de escritura queda registrada y requiere que
+  vuelvas a iniciar sesión.
+
+Los enlaces antiguos siguen funcionando. `/console?t=usage` y los enlaces
+a las demás vistas de la cuenta abren la pestaña correspondiente.

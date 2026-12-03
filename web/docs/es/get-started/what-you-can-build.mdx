@@ -1,0 +1,146 @@
+---
+title: Qué puedes crear
+description: Un catálogo de ideas de aplicaciones con prompts para copiar y pegar y las guías que necesitas para cada una.
+---
+
+ Cada ejemplo usa una de las dos [plantillas](/get-started/templates) y los
+ bindings de Outer. Copia un prompt, adáptalo a tu idea e indica
+ a tu agente qué guías debe leer.
+
+¿Ya vas a crear la aplicación? Tu agente puede ir a Agentes → [Inicio rápido](/agents/start-here/quickstart).
+
+¿Llegaste desde un buscador? Si creas aplicaciones con Claude, ChatGPT o Codex,
+empieza con la guía paso a paso de [Claude](/guides/claude), [ChatGPT](/guides/chatgpt)
+o [Codex](/guides/codex). Si quieres guardar datos o añadir el inicio de sesión
+a una aplicación que ya creó tu IA, consulta
+[Añade una base de datos y el inicio de sesión](/guides/database-sign-in).
+
+## Empieza aquí [#start-here]
+
+<CardGroup cols={2}>
+ <Card title="Panel familiar" href="/frontend/interactive-pages" icon="layout-grid">
+ Páginas estáticas con enlaces y cumpleaños, y un formulario para votar qué cenar. Tu agente lee las guías de inicio rápido y de Ilha.
+ </Card>
+
+</CardGroup>
+
+> Crea un panel familiar en Outer con enlaces a las páginas de los centros
+> educativos de cada persona, una lista de cumpleaños y una encuesta con
+> tres opciones para la cena del viernes. Usa una página por sección y
+> tarjetas de daisyUI. Lee primero las guías de inicio rápido de Outer y de Ilha.
+
+## Aplicaciones con base de datos [#data-backed-apps]
+
+D1 está activado de forma predeterminada. Las páginas consultan sus datos
+y los formularios los guardan allí ([guía de D1](/backend/database)).
+KV sirve para guardar sesiones, contadores e indicadores
+([Archivos y almacenamiento](/backend/files-storage)).
+
+<CardGroup cols={2}>
+<Card title="Lista de inscripción" href="/backend/database" icon="clipboard-list">
+Una fila en D1 y un formulario por plaza. Tu agente lee las guías de inicio rápido, Ilha y D1.
+</Card>
+<Card title="Votación de un club de lectura" href="/backend/database" icon="book-open">
+Propuestas de libros y recuento de votos, con datos iniciales cargados mediante una migración. Tu agente lee la guía de D1.
+</Card>
+</CardGroup>
+
+> Crea una lista para una comida en la que cada persona trae un plato.
+> Debe haber 12 plazas, cada una con un campo para el nombre y otro para el
+> plato. Guarda la lista en D1 y crea las 12 plazas vacías mediante una
+> migración. Lee primero la guía de D1 de Outer.
+
+Consulta las guías paso a paso con ejemplos en funcionamiento para una
+[lista de inscripción a una clase](/guides/class-signup) y un
+[registro para un club de lectura](/guides/book-club).
+
+## Tareas programadas y en segundo plano [#scheduled-and-background-work]
+
+Cron reactiva una aplicación inactiva y ejecuta la tarea programada
+([Cron](/backend/scheduled-jobs)). Las colas distribuyen tareas que tardan
+en completarse, como el envío de mensajes ([Colas](/backend/background-jobs)).
+
+<CardGroup cols={2}>
+<Card title="Resumen matutino" href="/backend/scheduled-jobs" icon="alarm-clock">
+Una tarea de Cron envía cada mañana un correo con los elementos del día. Tu agente lee las guías de Cron y de envío de correo.
+</Card>
+<Card title="Mensajes de bienvenida" href="/backend/background-jobs" icon="inbox">
+Un formulario añade una tarea a la cola y el consumidor de la cola envía el mensaje. Tu agente lee la guía de colas.
+</Card>
+</CardGroup>
+
+> De lunes a viernes, a las 7:00 de la mañana, consulta la tabla de la
+> compra y envía a la familia por correo, a través de Resend, los productos
+> que falten por comprar. Lee primero las guías de Cron y de envío de correo
+> de Outer. Pídeme la clave de Resend antes de crear la aplicación.
+
+## Tiempo real [#realtime]
+
+Usa WebSockets para salas de chat y actualizaciones en directo, y SSE para
+flujos de datos unidireccionales ([Tiempo real](/backend/realtime)).
+Ambas opciones funcionan en la misma aplicación sin servicios adicionales.
+
+<CardGroup cols={2}>
+<Card title="Chat familiar" href="/backend/realtime" icon="messages-square">
+Una sala por canal. Cada persona debe indicar un nombre para entrar. Tu agente lee las guías de WebSockets y de autenticación.
+</Card>
+<Card title="Marcador en directo" href="/backend/realtime" icon="activity">
+Todas las personas que miran el marcador reciben las actualizaciones sin hacer consultas periódicas. Tu agente lee la guía de SSE.
+</Card>
+</CardGroup>
+
+> Crea un chat familiar con una sola sala, apodos y un historial de mensajes
+> en D1. Lee primero la guía de WebSockets de Outer. Por ahora, usa solo
+> apodos para entrar y limita el chat a conversaciones que se puedan
+> compartir, porque cualquiera con el enlace puede abrir una aplicación
+> que no figura en el listado. Añade el inicio de sesión
+> ([Inicio de sesión de usuarios](/backend/user-sign-in)) antes de permitir mensajes privados.
+
+## Archivos y cuentas [#files-and-accounts]
+
+Los archivos que se suben se guardan en R2 ([Archivos y almacenamiento](/backend/files-storage)).
+El inicio de sesión de los usuarios de tu aplicación usa la base de datos
+de la propia aplicación ([Inicio de sesión de usuarios](/backend/user-sign-in)).
+
+<CardGroup cols={2}>
+<Card title="Muro de fotos" href="/backend/files-storage" icon="image">
+Las fotos se guardan en R2 y la página muestra miniaturas. Tu agente lee la guía de almacenamiento.
+</Card>
+<Card title="Área de miembros" href="/backend/user-sign-in" icon="key-round">
+Los lectores pueden iniciar sesión con su correo electrónico o con Google y las páginas públicas siguen abiertas. Tu agente lee las guías de autenticación y D1.
+</Card>
+</CardGroup>
+
+> Crea un muro de fotos de vacaciones. Guarda las fotos en R2 y muestra las
+> 20 más recientes en la página de inicio. Añade una página para miembros
+> que requiera iniciar sesión con el correo electrónico. Lee primero las
+> guías de almacenamiento y autenticación de Outer.
+
+## Sitios de contenido [#content-sites]
+
+La plantilla `website` genera las páginas de antemano ([Sitios web](/frontend/websites)).
+Las páginas son principalmente estáticas, con pequeños componentes
+interactivos y una base de datos solo donde haga falta consultar datos.
+
+<CardGroup cols={2}>
+<Card title="Portafolio y blog" href="/frontend/websites" icon="newspaper">
+Entradas en Markdown, con las más recientes primero, y una isla interactiva para el formulario de suscripción al boletín. Tu agente lee las guías de inicio rápido y de sitios web.
+</Card>
+<Card title="Página de un evento" href="/frontend/websites" icon="calendar-days">
+Un programa estático y un formulario de confirmación de asistencia que guarda las respuestas en D1. Tu agente lee las guías de sitios web y D1.
+</Card>
+</CardGroup>
+
+> Crea un sitio de portafolio en Outer con la plantilla `website`. Incluye
+> una página de presentación, un blog en Markdown y un formulario de
+> suscripción al boletín que guarde los datos en D1. Lee primero la guía
+> de sitios web de Outer.
+
+Consulta la guía paso a paso para un [sitio de confirmación de asistencia a una boda](/guides/wedding-rsvp) con un ejemplo en funcionamiento.
+
+## Funciones aún no disponibles [#not-yet]
+
+- **Entornos aislados para ejecutar código**. Aún no están disponibles.
+- **IA en tu aplicación** (Workers AI, Vectorize). Aún no está disponible. La validación del despliegue no acepta ninguna clave de enlace a estos servicios.
+- **Envío nativo de correo electrónico**. Usa Resend por HTTP ([Envío de correo electrónico](/backend/sending-email)).
+- Las aplicaciones móviles nativas, las ramas y git push quedan fuera del alcance de Outer ([Límites](/deploy/limits)).

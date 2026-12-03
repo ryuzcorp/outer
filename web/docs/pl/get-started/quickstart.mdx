@@ -1,0 +1,67 @@
+---
+title: Szybki start
+description: Połącz aplikację do czatu z Outer, poproś o stworzenie aplikacji i zobacz ją na żywo. Całość zajmie około dziesięciu minut.
+---
+
+W około dziesięć minut uruchomisz aplikację dostępną przez link. W tym
+przykładzie stworzysz rodzinną listę zakupów. Jeśli masz własny pomysł,
+użyj go. Kroki są takie same.
+
+## Połącz agenta [#connect-your-agent]
+
+Wybierz instrukcję dla swojego klienta. Pełną tabelę znajdziesz na stronie
+[Połącz agenta](/get-started/connect).
+
+- claude.ai, Desktop, mobile: dodaj Outer z [katalogu Claude](https://claude.ai/directory/outer) i zaloguj się.
+- Claude Code: wpisz `claude mcp add --transport http outer https://outer.now/mcp`, a potem wybierz `/mcp` → `outer`, żeby się zalogować.
+ - Codex CLI, IDE, aplikacja komputerowa ChatGPT: wpisz `codex mcp add outer --url https://outer.now/mcp`. Pierwsze wywołanie narzędzia otworzy stronę logowania, a Codex zgłosi „Authentication complete”. To wszystko, bez osobnego kroku logowania (`codex mcp login outer` tylko wtedy, gdy przeglądarka się nie otworzy).
+- Inni klienci: użyj OAuth, jeśli klient go obsługuje. W przeciwnym razie utwórz klucz na stronie [Klucze](https://outer.now/keys) i przekaż go w nagłówku jako token Bearer.
+
+## Poproś o stworzenie aplikacji [#ask-for-the-app]
+
+Na początek wklej polecenie o jasno określonym zakresie. Wystarczy jeden
+ekran, bez logowania i na razie bez bazy danych.
+
+> Stwórz w Outer aplikację z listą zakupów dla mojej rodziny. Na jednej stronie
+> umieść pole do dodawania produktów, listę z polami do odhaczania i filtr,
+> który pozwala wyświetlić kupione produkty albo te, które jeszcze trzeba kupić.
+> Na razie wystarczy sama lista, bez logowania i udostępniania. Najpierw
+> przeczytaj przewodnik szybkiego startu Outer i poradniki Ilha, a potem utwórz
+> aplikację i podaj mi link do działającej wersji.
+
+1. Podaj agentowi slug, którego chcesz użyć.
+2. Agent wywoła `create_app` z podanym slugiem.
+ 3. Otwórz link, który dostaniesz: `https://<your-slug>.outer.now`.
+
+Jeśli slug jest zajęty, nie możesz go użyć. Po usunięciu aplikacji jej slug
+od razu można zająć ponownie. Aplikacja Ilha + Void zaczyna działać w kilka
+sekund. Domyślnie jest dostępna przez link i nie jest indeksowana przez
+wyszukiwarki. Tworzysz stronę docelową, portfolio albo blog? Napisz o tym w poleceniu.
+Agent przekaże `template: "website"`, żeby wybrać szablon
+witryny z treścią, a potem skopiuje sprawdzone wzorce za pomocą narzędzia
+`examples`. Zobacz [Szablony](/get-started/templates).
+
+## Wprowadź jedną zmianę [#make-one-change]
+
+> Dodaj etykietę „Kto kupił?”. Po dotknięciu kupionego produktu można wpisać imię.
+
+1. Opisz zmianę w jednej krótkiej wiadomości.
+2. Agent wprowadzi zmianę i ją wdroży.
+3. Sprawdź wynik wdrożenia w odpowiedzi agenta. `success` zawiera adres URL, `failed` zawiera końcowy fragment logu, a `blocked` wskazuje wiersze do poprawy.
+
+Kod zostanie sformatowany przed zapisaniem zmiany. Jeśli wdrożenie się nie
+powiedzie, agent poda nazwę pliku i numer wiersza z końcowego fragmentu
+logu. Wklej te informacje do czatu i poproś o poprawkę.
+
+## Udostępnij aplikację [#share-it]
+
+1. Poproś agenta o udostępnienie aplikacji.
+2. Dostaniesz adres URL, tekst do udostępnienia i kod QR do wysłania na rodzinnym czacie.
+ 3. Otwórz [Console](/get-started/console-tour), żeby śledzić wdrożenie, przeglądać logi i sprawdzać, kto odwiedza aplikację. Zasady znajdziesz na stronie [Udostępnianie aplikacji](/collaboration/sharing).
+
+## Zasady, które łatwo przeoczyć na początku [#rules-that-bite-newcomers]
+
+- Podaj w poleceniu nazwy technologii, których chcesz użyć. Zanim agent zacznie pisać kod, przeczyta poradniki Ilha i Void. Pełny przebieg pracy znajdzie w sekcji Agenci → [Szybki start](/agents/start-here/quickstart).
+- Unikaj mocnych wulgaryzmów w treści strony, danych startowych i nazwie aplikacji. Jeśli się pojawią, wdrożenie zostanie zablokowane, a poprzednia wersja będzie nadal działać. Zobacz [Moderacja](/security/moderation).
+ - Po każdej zmianie zapytaj agenta, co sprawdził. Żeby cofnąć zmianę, poproś o wycofanie zmiany (rollback) — nigdy nie wlicza się ono do limitu zmian. Żeby usunąć aplikację, potwierdź usunięcie, wpisując ponownie jej slug. Od razu można go zająć ponownie.
+- W planie Free możesz mieć 2 aplikacje i wprowadzać 40 zmian w kodzie dziennie. Zobacz [Limity](/deploy/limits). Gdy agent zgłosi odmowę, komunikat o niej jest przeznaczony dla ciebie. Poproś agenta, żeby przekazał go słowo w słowo.

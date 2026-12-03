@@ -1,0 +1,34 @@
+---
+title: Elige un plan
+description: Compara Free y Pro y consulta el descuento de lanzamiento.
+---
+
+Outer tiene dos planes: Free y Pro, que cuesta $8 al mes. Durante la promoción, los primeros usuarios pagan $4 al mes con un descuento de lanzamiento del 50 %. En las siguientes páginas puedes consultar la facturación, las alertas y la configuración.
+
+Mientras dure la promoción, el descuento se aplica automáticamente mediante un cupón de Stripe al pagar. El propietario pone fin a la promoción en Stripe. Para las suscripciones existentes se mantienen las condiciones que indique Stripe. Stripe Tax calcula los impuestos al pagar.
+
+¿Tienes un código promocional de un enlace compartido? Abre la tarjeta del plan en Console, pulsa «Upgrade» y pega el código en el campo «Have a code». El cuadro de diálogo también rellena ese campo automáticamente si lo abres desde un enlace de Console que incluye los dos parámetros, como `/console?t=account&acctab=usage&upgrade=1&code=EXAMPLE-CODE`. Si el código es válido, sustituye al descuento de lanzamiento al pagar, así que el importe puede quedar en $0 sin que tengas que introducir una tarjeta. Si el código no es válido, aparece el mensaje «That code isn't valid» y no se crea una sesión de pago. (Añadir `?code=` a esta página no tiene ningún efecto. El código se aplica desde el cuadro de diálogo «Upgrade».)
+
+| | Free | Pro |
+| --- | --- | --- |
+| Aplicaciones propias | 2 | 20 |
+| Cambios de código al día (UTC) | 40 | 1000 (uso razonable) |
+| Minutos de compilación al día | 30 | 300 |
+| Reposo | A los 15 min | Opción para mantener la aplicación activa. Si está desactivada, a los 30 min |
+| Visibilidad | Solo sin listar | Públicas e indexables |
+| Acceso de visitantes (PIN o contraseña) | — | Acceso protegido con PIN o contraseña en todos los hosts y rutas |
+| Dominios personalizados y despliegues de vista previa | — | Un nombre de host por aplicación y despliegues de vista previa |
+| Colaboradores | — | Hasta 10 por aplicación |
+ | Exportación de código | Sí para todos (solo el propietario) | Sí |
+| Distintivo «outer.now» | Distintivo pequeño en la esquina inferior derecha de las páginas de la aplicación | Sin distintivo |
+| Registros y errores | 24 horas | 30 días |
+| Copias de seguridad | Diarias, se conservan 3 | Diarias, se conservan 30 y puedes restaurar la copia de cualquier día |
+| Base de datos / archivos | 100 MB / 250 MB | 5 GB / 25 GB |
+| Solicitudes al mes | Límite flexible de 100 000 (recibes un correo con una invitación a cambiar de plan y la aplicación sigue funcionando) | Límite flexible de 5 millones (las aplicaciones en funcionamiento nunca se pausan por superarlo) |
+| Eliminación por inactividad | Tras 90 días sin actividad del propietario, con avisos previos | Nunca mientras mantengas la suscripción |
+
+Si alcanzas el límite de almacenamiento, se rechazan las nuevas escrituras. Los datos guardados se conservan. Si bajas a Free, tus 2 aplicaciones más antiguas siguen funcionando. Las demás se detienen y se conservan durante 30 días. Mientras estén detenidas, los visitantes ven una página que indica que la aplicación está detenida. Si vuelves a Pro dentro de ese plazo, las aplicaciones vuelven a funcionar. La protección de acceso que ya tenga una aplicación sigue activa hasta que la desactives. En Free no puedes configurar una nueva. Al bajar a Free, todos los colaboradores pierden el acceso. Si vuelves a Pro, lo recuperan sin que tengas que volver a invitarlos.
+
+Las aplicaciones de Free se eliminan tras 90 días sin actividad del propietario. Recibes recordatorios por correo 30 días, 7 días y 1 día antes de la fecha límite. Si inicias sesión o le pides a tu agente que haga algo, el plazo vuelve a empezar. Visitar la aplicación no cuenta como actividad. `whoami`, `list_apps` y `open_app` muestran la fecha límite en `deletes_at`. Console la muestra en la lista de aplicaciones y en la vista general de la aplicación.
+
+Consulta todas las cifras en [Límites y cuotas](/deploy/limits). Para obtener más información sobre los cobros, consulta [Gestiona la facturación](/account/billing).

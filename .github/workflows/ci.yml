@@ -89,7 +89,9 @@ jobs:
       - run: bun test pages/console
       - run: bun run doctor
       - run: bun run validate
+      - run: bun run typecheck:landing
       - run: bun run build
+      - run: bun ./scripts/check-landing-links.mjs
 
   shell:
     runs-on: ubuntu-latest

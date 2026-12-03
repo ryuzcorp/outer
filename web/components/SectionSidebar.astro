@@ -26,12 +26,16 @@ interface Props {
 
 const { items, currentRoute, strings, ids, fragmentBase } = Astro.props;
 const n = { ...EN_UI.nav, ...strings };
-const tabs = data.navigation.tabs;
-const activeTab = currentTabForRoute(
-  tabs,
-  currentRoute,
-  data.navigation.root
-);
+ // Tabs (labels, hrefs, active state) follow the reader's locale, the same
+ // navigation object the header uses. Default-locale fallback keeps this
+ // rendering when a locale has no tree of its own.
+ const locale =
+   data.config.i18n?.locales.some((l) => l.code === currentRoute.split("/")[1]) ?? false
+     ? currentRoute.split("/")[1]
+     : (data.config.i18n?.defaultLocale ?? "en");
+ const nav = data.navigationByLocale[locale] ?? data.navigation;
+ const tabs = nav.tabs;
+ const activeTab = currentTabForRoute(tabs, currentRoute, nav.root);
 ---
 
 {

@@ -1,0 +1,366 @@
+---
+ // Shared marketing landing for all three locales. index.astro, pl/index.astro
+ // and es/index.astro each pass their own dictionary; this file holds no
+ // English of its own. Page-wide includes (like the signup-source script)
+ // live here, so all three languages get them at once.
+import geistLatin from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
+import { DeployTimeline } from "./deploy";
+import { CopyMcp, CopyPrompt, Ideas } from "./ideas";
+import "./landing.css";
+import markDither from "./mark-dither.png";
+import { socials } from "./socials";
+import type { LandingCopy } from "./copy/en";
+
+interface Props {
+  t: LandingCopy;
+  lang: "en" | "pl" | "es";
+  localePath: "" | "/pl" | "/es";
+  ogLocale: string;
+}
+
+const { t, lang, localePath, ogLocale } = Astro.props;
+
+const base = "https://outer.now";
+ // The server 301s `/pl/` to `/pl`, so locale canonicals carry no trailing
+ // slash. English keeps `https://outer.now/`.
+ const canonical = localePath ? `${base}${localePath}` : `${base}/`;
+ const alternates = [
+   { lang: "en", href: `${base}/` },
+   { lang: "pl", href: `${base}/pl` },
+   { lang: "es", href: `${base}/es` },
+ ];
+const ogAlternates = ["en_US", "pl_PL", "es_ES"].filter((l) => l !== ogLocale);
+
+const description = t.meta.description;
+const connectHref = `${localePath}/get-started/connect`;
+const plansHref = `${localePath}/account/plans`;
+const docsHref = `${localePath}/docs`;
+
+const socialLabels: Record<string, string> = {
+  github: t.header.github,
+  discord: t.header.discord,
+  x: t.header.x,
+};
+
+const structuredData = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "https://outer.now/#org",
+      name: "Outer",
+      legalName: "Ryuz Corp",
+      url: "https://outer.now/",
+      logo: "https://outer.now/apple-touch-icon.png",
+      sameAs: socials.map((social) => social.href),
+    },
+    {
+      "@type": "WebSite",
+      "@id": `${base}/#website`,
+      name: "Outer",
+      url: canonical,
+      inLanguage: lang,
+      publisher: { "@id": "https://outer.now/#org" },
+    },
+    {
+      "@type": "SoftwareApplication",
+      name: "Outer",
+      url: canonical,
+      inLanguage: lang,
+      description: t.meta.jsonLdDescription,
+      applicationCategory: "DeveloperApplication",
+      operatingSystem: "Web",
+      publisher: { "@id": "https://outer.now/#org" },
+      offers: [
+        { "@type": "Offer", name: t.pricing.free, price: "0", priceCurrency: "USD" },
+        {
+          "@type": "Offer",
+          name: "Pro",
+          price: "8",
+          priceCurrency: "USD",
+          priceSpecification: {
+            "@type": "UnitPriceSpecification",
+            price: "8",
+            priceCurrency: "USD",
+            billingDuration: "P1M",
+          },
+        },
+      ],
+    },
+    {
+      "@type": "FAQPage",
+      inLanguage: lang,
+      mainEntity: t.faq.items.map(([question, answer]) => ({
+        "@type": "Question",
+        name: question,
+        acceptedAnswer: { "@type": "Answer", text: answer },
+      })),
+    },
+  ],
+};
+// JSON inside <script> must not contain "</script>"; escaping "<" covers it.
+const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u003c");
+---
+
+<!doctype html>
+<html lang={lang}>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    {alternates.map((a) => <link rel="alternate" hreflang={a.lang} href={a.href} />)}
+    <link rel="alternate" hreflang="x-default" href="https://outer.now/" />
+    <link rel="preload" href={geistLatin} as="font" type="font/woff2" crossorigin />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Outer" />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:title" content={t.meta.ogTitle} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content="https://outer.now/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content={t.meta.ogImageAlt} />
+    <meta property="og:locale" content={ogLocale} />
+    {ogAlternates.map((l) => <meta property="og:locale:alternate" content={l} />)}
+    <meta name="twitter:card" content="summary_large_image" />
+     <title>{t.meta.title}</title>
+     <script src="/signup-source.js" defer></script>
+     <script type="application/ld+json" set:html={structuredDataJson} />
+  </head>
+  <body>
+    <a href="#main" class="skip-link">{t.skip}</a>
+
+    <header class="site-head">
+      <div class="wrap site-head-row">
+        <a href={localePath || "/"} class="brand">
+          <img src="/logo.svg" alt="" width="22" height="22" />
+          <span>Outer</span>
+        </a>
+        <nav class="site-nav" aria-label={t.header.mainNav}>
+          <a href="#ideas">{t.header.ideas}</a>
+          <a href="#how">{t.header.how}</a>
+          <a href="#pricing">{t.header.pricing}</a>
+          <a href={docsHref}>{t.header.docs}</a>
+        </nav>
+        <div class="site-head-end">
+          <nav class="site-social" aria-label={t.header.elsewhere}>
+            {
+              socials.map((social) => (
+                <a href={social.href} aria-label={socialLabels[social.key]} title={socialLabels[social.key]}>
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                    <path d={social.path} fill="currentColor" />
+                  </svg>
+                </a>
+              ))
+            }
+          </nav>
+          <nav class="site-switcher" aria-label={t.switcher.label}>
+            <a href="/" aria-current={localePath === "" ? "page" : undefined}>{t.switcher.en}</a>
+             <a href="/pl" aria-current={localePath === "/pl" ? "page" : undefined}>{t.switcher.pl}</a>
+             <a href="/es" aria-current={localePath === "/es" ? "page" : undefined}>{t.switcher.es}</a>
+          </nav>
+          <a href="/console" class="site-signin">{t.header.signIn}</a>
+          <a href={connectHref} class="btn btn-neutral btn-sm">{t.header.connect}</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="wrap hero-grid">
+          <div class="hero-copy">
+            <h1 id="hero-title" class="hero-title">
+              <span>{t.hero.line1}</span>
+              <span class="hero-accent">{t.hero.line2}</span>
+            </h1>
+            <p class="hero-lede">{t.hero.lede}</p>
+            <div class="hero-actions">
+              <a href="https://claude.ai/directory/outer" class="btn btn-primary btn-lg">{t.hero.addClaude}</a>
+              <CopyMcp client:load id="hero-mcp" t={t.mcp} />
+            </div>
+            <p class="hero-note">
+              {t.hero.notePre}
+              <a href={connectHref}>{t.hero.noteLink}</a>{t.hero.notePost}
+            </p>
+          </div>
+          <div class="hero-panel">
+            <DeployTimeline client:load t={t.panel} />
+          </div>
+        </div>
+      </section>
+
+      <section id="ideas" class="ideas" aria-labelledby="ideas-title">
+        <div class="wrap">
+          <div class="ideas-intro">
+            <h2 id="ideas-title" class="h2">{t.ideas.title}</h2>
+            <p class="lede">{t.ideas.lede}</p>
+          </div>
+          <Ideas client:load t={t.ideas} />
+        </div>
+      </section>
+
+      <section id="how" class="how" aria-labelledby="how-title">
+        <div class="wrap">
+          <h2 id="how-title" class="h2 how-title">{t.how.title}</h2>
+          <ol class="how-steps">
+            <li class="how-step">
+              <span class="how-num" aria-hidden="true">1</span>
+              <h3 class="how-h">{t.how.step1Title}</h3>
+              <p class="how-p">
+                {t.how.step1Pre} <a href="https://claude.ai/directory/outer">{t.how.step1Link}</a>{t.how.step1Post}
+              </p>
+              <CopyMcp client:visible id="how-mcp" tone="dark" t={t.mcp} />
+            </li>
+            <li class="how-step">
+              <span class="how-num" aria-hidden="true">2</span>
+              <h3 class="how-h">{t.how.step2Title}</h3>
+              <p class="how-p">{t.how.step2Body}</p>
+              <div class="how-chat">
+                <p class="how-you">{t.how.step2You}</p>
+                <p class="how-agent">{t.how.step2Agent}</p>
+              </div>
+            </li>
+            <li class="how-step">
+              <span class="how-num" aria-hidden="true">3</span>
+              <h3 class="how-h">{t.how.step3Title}</h3>
+              <p class="how-p">{t.how.step3Body}</p>
+              <a class="how-link" href="https://saturday-yoga.outer.now">{t.how.step3Link}</a>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section id="start" class="included starter" aria-labelledby="start-title">
+        <div class="wrap included-grid">
+          <div>
+            <h2 id="start-title" class="h2">{t.starter.title}</h2>
+            <p class="lede">{t.starter.lede}</p>
+          </div>
+          <CopyPrompt client:visible t={t.starter} />
+        </div>
+      </section>
+
+      <section id="included" class="included" aria-labelledby="included-title">
+        <div class="wrap included-grid">
+          <div>
+            <h2 id="included-title" class="h2">{t.included.title}</h2>
+            <p class="lede">{t.included.lede}</p>
+          </div>
+          <dl class="spec">
+            {
+              t.included.items.map(([term, desc]) => (
+                <div class="spec-row">
+                  <dt>{term}</dt>
+                  <dd>{desc}</dd>
+                </div>
+              ))
+            }
+          </dl>
+        </div>
+      </section>
+
+      <section id="pricing" class="pricing" aria-labelledby="pricing-title">
+        <div class="wrap">
+          <div class="pricing-intro">
+            <h2 id="pricing-title" class="h2">{t.pricing.title}</h2>
+            <p class="lede">{t.pricing.lede}</p>
+          </div>
+
+          <table class="plans">
+            <caption class="sr-only">{t.pricing.caption}</caption>
+            <thead>
+              <tr>
+                <td></td>
+                <th scope="col">
+                  <span class="plan-name">{t.pricing.free}</span>
+                  <span class="plan-price">{t.pricing.freePrice}</span>
+                </th>
+                <th scope="col" class="is-pro">
+                  <span class="plan-name">{t.pricing.pro}</span>
+                  <span class="plan-price">{t.pricing.proPrice}<small>{t.pricing.perMonth}</small></span>
+                  <span class="plan-note">{t.pricing.proNote}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                t.pricing.rows.map(([row, free, pro]) => (
+                  <tr>
+                    <th scope="row">{row}</th>
+                    <td data-plan={t.pricing.free}>{free}</td>
+                    <td data-plan="Pro" class="is-pro">{pro}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+             <tfoot>
+               <tr>
+                <td></td>
+                <td><a href={connectHref} class="btn btn-outline">{t.pricing.startFree}</a></td>
+                <td class="is-pro"><a href={plansHref} class="btn btn-primary">{t.pricing.goPro}</a></td>
+              </tr>
+            </tfoot>
+          </table>
+          <p class="pricing-more">
+            {t.pricing.morePre} <a href={plansHref}>{t.pricing.moreLink}</a>{t.pricing.morePost}
+          </p>
+        </div>
+      </section>
+
+      <section id="faq" class="included faq" aria-labelledby="faq-title">
+        <div class="wrap included-grid">
+          <div>
+            <h2 id="faq-title" class="h2">{t.faq.title}</h2>
+            <p class="lede">
+              {t.faq.ledePre} <a href={docsHref}>{t.faq.ledeLink}</a>{t.faq.ledePost}
+            </p>
+          </div>
+          <dl class="spec">
+            {
+              t.faq.items.map(([question, answer]) => (
+                <div class="spec-row">
+                  <dt>{question}</dt>
+                  <dd>{answer}</dd>
+                </div>
+              ))
+            }
+          </dl>
+        </div>
+      </section>
+
+      <section class="closing" aria-labelledby="closing-title">
+        <img class="closing-mark" src={markDither.src} alt="" aria-hidden="true" width="100" height="111" />
+        <div class="wrap">
+          <h2 id="closing-title" class="closing-title">
+            <span>{t.closing.line1}</span>
+            <span class="closing-accent">{t.closing.line2}</span>
+          </h2>
+          <a href={connectHref} class="btn btn-primary btn-lg">{t.closing.connect}</a>
+          <ul class="closing-facts">
+            {t.closing.facts.map((fact) => <li>{fact}</li>)}
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-foot">
+      <div class="wrap site-foot-row">
+        <a href={localePath || "/"} class="brand">
+          <img src="/logo.svg" alt="" width="18" height="18" />
+          <span>Outer</span>
+        </a>
+        <nav aria-label={t.footer.navAria}>
+          <a href={docsHref}>{t.footer.docs}</a>
+          <a href="/changelog">{t.footer.changelog}</a>
+          <a href="/console">{t.footer.console}</a>
+          <a href="/terms">{t.footer.terms}</a>
+           <a href={t.footer.privacyHref}>{t.footer.privacy}</a>
+        </nav>
+        <p>{t.footer.rights}</p>
+      </div>
+    </footer>
+  </body>
+</html>

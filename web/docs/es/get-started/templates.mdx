@@ -1,0 +1,33 @@
+---
+title: Elige una plantilla
+description: Elige la base adecuada para tu idea entre una aplicación interactiva vacía y un sitio de contenido vacío.
+---
+
+Tu aplicación recibe automáticamente un nombre, un color y un icono según lo que pidas. En tu primer mensaje, dile a tu agente cómo se llama la aplicación y qué hace. Si quieres cambiarle el nombre más adelante, pídeselo a tu agente. Solo tiene que editar un archivo (`brand.json`) para que el cambio se aplique en todas partes.
+
+Cada aplicación de Outer parte de una de dos plantillas mínimas. Ambas incluyen una estructura, una identidad visual y una configuración, sin nada que borrar. Las funciones concretas (listas, cuentas, subida de archivos, blog, boletín) se añaden a partir de patrones probados que tu agente copia con la herramienta `examples`. Dile a tu agente qué plantilla quieres en el primer mensaje. La opción predeterminada es `app`.
+
+ Si estás creando la aplicación, tu agente consulta Agentes → [Plantillas](/agents/start-here/templates) para conocer los detalles técnicos.
+
+## Elige una plantilla en tu primer mensaje [#pick-one-in-your-first-prompt]
+
+| Tu idea | Qué pedir |
+| --- | --- |
+| Página de destino, portafolio, blog o página de un evento | Pide un `website` |
+| Lista de compras, panel o cualquier proyecto con cuentas o datos en tiempo real | Pide un `app` |
+| Sitio estático que quizá necesite cuentas más adelante | Pide un `app`. Si la plantilla `website` se queda corta para tu sitio, usa la plantilla `app` |
+
+Puedes pedirlo así: «Crea un sitio para mi portafolio en Outer con la plantilla `website`».
+O así: «Crea una aplicación de lista de compras para mi familia en Outer».
+
+## La plantilla `app` [#the-app-shell]
+
+La plantilla `app` sirve para crear aplicaciones interactivas con cuentas, estado en tiempo real, paneles o más de una tabla en la base de datos. Las páginas leen y escriben directamente en la base de datos. Elígela si los usuarios van a iniciar sesión, guardar información o ver actualizaciones en tiempo real. Todas las aplicaciones se pueden [instalar en el móvil](/frontend/install-on-phones).
+
+## La plantilla `website` [#the-website-shell]
+
+La plantilla `website` sirve para crear sitios de contenido, como páginas de destino, portafolios, blogs o páginas de eventos. Las páginas son, en su mayoría, HTML estático generado de antemano y usan el enrutamiento de Astro. Los elementos interactivos pequeños, como un formulario de suscripción a un boletín, funcionan como islas. Esta plantilla admite como máximo una o dos rutas de servidor que se comunican con D1.
+
+## Cuando la plantilla `website` se queda corta para tu sitio [#when-your-site-outgrows-the-website-shell]
+
+Si tu sitio necesita inicio de sesión, colaboración en tiempo real o una segunda tabla en la base de datos, vuelve a crearlo con la plantilla `app`. Así evitas convertir las rutas de servidor en una aplicación completa. Si añades cuentas o colaboración en tiempo real a tu sitio, díselo a tu agente para que use la plantilla `app` en lugar de añadir más islas.

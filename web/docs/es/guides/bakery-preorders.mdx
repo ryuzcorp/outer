@@ -1,0 +1,52 @@
+---
+title: Pedidos anticipados para tu panadería
+description: Una página de pedidos anticipados con cantidades disponibles, creada a partir de una frase y compartida mediante un enlace.
+---
+
+Pídele a tu IA que cree una página de pedidos anticipados para tu panadería en Outer. Creará una página con los productos de la semana y las cantidades disponibles, además de un formulario que guarda cada pedido en la base de datos de la aplicación. Recibirás un enlace como `https://maple-street-bakery.outer.now` para compartirlo con tus clientes.
+
+## La frase con la que se creó [#the-sentence-that-built-it]
+
+> «Recibe pedidos anticipados para la hornada de pan de masa madre del sábado de nuestra panadería».
+
+Con esa frase se creó [Maple Street Bakery](https://maple-street-bakery.outer.now), una página de pedidos anticipados que ya está en línea y muestra los productos de la semana, cuántas unidades quedan y un formulario para hacer pedidos.
+
+## Copia estas instrucciones [#copy-this-prompt]
+
+```text
+Crea una página de pedidos anticipados para una panadería en Outer. En una
+sola página, muestra los productos de esta semana con sus nombres, precios
+y las unidades que quedan. Añade un formulario de pedido con campos para
+el nombre, el teléfono, el producto y la cantidad. Guarda cada pedido en
+la base de datos, marca los productos como agotados cuando queden cero
+unidades y muéstrame una lista de pedidos. De momento, no añadas inicio
+de sesión. Lee primero la guía de inicio rápido de Outer y las guías de D1.
+Confirma conmigo la dirección de la aplicación, luego créala y muéstrame el enlace
+a la aplicación publicada.
+```
+
+## Crea tu página en tres pasos [#make-yours-in-three-steps]
+
+1. Conecta tu agente a Outer. Si usas Claude, añade Outer desde el [directorio de Claude](https://claude.ai/directory/outer). Si usas otro cliente, configúralo para que se conecte a `https://outer.now/mcp`. Consulta [Conecta tu agente](/get-started/connect).
+2. Pega las instrucciones de arriba junto con tu lista de productos y precios.
+3. Comparte el enlace con tus clientes. Más adelante, puedes añadir confirmaciones por correo electrónico o un resumen semanal por correo siguiendo la guía [Añade una base de datos e inicio de sesión](/guides/database-sign-in).
+
+Encuentra más ideas en [Qué puedes crear](/get-started/what-you-can-build).
+
+## Preguntas [#questions]
+
+**¿Cuánto cuesta?**
+
+El plan gratuito incluye dos aplicaciones con base de datos, almacenamiento de archivos, inicio de sesión, correo electrónico y copias de seguridad cada noche. Pro cuesta $8 al mes e incluye hasta 20 aplicaciones y un dominio personalizado. Los primeros usuarios pagan $4 al mes mientras dure el descuento de lanzamiento. Consulta los detalles en [Elige un plan](/account/plans).
+
+**¿Dónde se guardan los pedidos?**
+
+Se guardan en la base de datos de tu aplicación, de la que se hace una copia de seguridad cada noche. Consulta [Copias de seguridad](/backend/backups).
+
+**¿Puedo usar mi propio dominio?**
+
+Sí, con Pro puedes usar un nombre de host por aplicación, como `orders.our-bakery.com`. Consulta [Usa un dominio personalizado](/deploy/custom-domains).
+
+**¿Pueden iniciar sesión los clientes habituales?**
+
+Sí. En cualquier plan, pueden iniciar sesión con su correo electrónico, Google o GitHub y conservar su historial de pedidos. Consulta [Añade una base de datos e inicio de sesión](/guides/database-sign-in).
