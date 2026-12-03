@@ -9,7 +9,8 @@
     "build": "bun ./node_modules/blume/bin/blume.mjs build && bun ./scripts/strip-private-sitemap.mjs",
     "preview": "bun ./node_modules/blume/bin/blume.mjs preview",
     "doctor": "bun ./node_modules/blume/bin/blume.mjs doctor",
-    "validate": "bun ./node_modules/blume/bin/blume.mjs validate"
+     "validate": "bun ./node_modules/blume/bin/blume.mjs validate",
+     "typecheck:landing": "bun ./node_modules/typescript/bin/tsc -p tsconfig.landing.json"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",

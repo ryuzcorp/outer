@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemagrid.org/tsconfig",
+  // Scoped typecheck for the marketing landing dictionaries and islands.
+  // The console islands (`pages/console/`) have pre-existing TS5097 module
+  // errors, so they stay out; plain `tsc` cannot parse `.astro`, so the
+  // three page wrappers stay out too. What this guards: `copy/*.ts` share
+  // one `LandingCopy` shape, and the islands only read keys that exist.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": [
+    "pages/_landing/copy/en.ts",
+    "pages/_landing/copy/pl.ts",
+    "pages/_landing/copy/es.ts",
+    "pages/_landing/socials.ts",
+    "pages/_landing/ideas.tsx",
+    "pages/_landing/deploy.tsx"
+  ]
+}

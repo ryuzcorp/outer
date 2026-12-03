@@ -1629,3 +1629,13 @@ input:focus-visible {
     transition: none;
   }
 }
+
+@media (width >= 1024px) {
+  /* The no-wrap hero lines were sized for the short English copy. Polish
+     and Spanish run longer, so let them wrap instead of sliding under the
+     panel. Specificity beats the base rule wherever this lands. */
+  html[lang="pl"] .hero-title > span,
+  html[lang="es"] .hero-title > span {
+    white-space: normal;
+  }
+}

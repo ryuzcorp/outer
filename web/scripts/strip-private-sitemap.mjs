@@ -73,8 +73,9 @@ if (import.meta.main) {
       writeFileSync(path, stripped);
     }
     console.log(
-      `strip-private-sitemap: ${file}: ${before} -> ${after} urls` +
-        (removed.length > 0 ? ` (removed ${removed.join(", ")})` : ""),
+       `strip-private-sitemap: ${file}: ${before} -> ${after} urls` +
+         (removed.length > 0 ? ` (removed ${removed.join(", ")})` : "") +
+         (added.length > 0 ? ` (added ${added.map((e) => e.match(/<loc>([^<]*)<\//)[1]).join(", ")})` : ""),
     );
   }
 }

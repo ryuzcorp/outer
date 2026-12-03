@@ -92,9 +92,12 @@ export interface LandingCopy {
     sampleRun: string;
     replay: string;
     finishedApp: string;
-    bakeryName: string;
-    bakerySub: string;
-    loaves: LoafCopy[];
+     bakeryName: string;
+     bakerySub: string;
+     order: string;
+     soldOut: string;
+     steps: StepCopy[];
+     loaves: LoafCopy[];
   };
   ideas: {
     title: string;
