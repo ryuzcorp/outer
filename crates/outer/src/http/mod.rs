@@ -96,34 +96,70 @@ const GOOGLE_CONNECTED_APPS_PATH: &str = "/.well-known/google-connected-apps";
 
 /// Serve one operator verification file, or `None` to fall through to the
 /// site. The raw (still percent-encoded) remainder must be short, dot-safe
-/// segments; symlinks are never followed; the final entry must be a
-/// regular file under the cap. Files are read per request (small; no
-/// caching) so operators add/remove challenges without a restart.
+/// segments; the base is canonicalized per request (cheap on this cold
+/// path, and robust to the operator recreating the dir) and a symlinked
+/// base is refused outright; the joined path must canonicalize back under
+/// the base, so no symlink on the way down can escape it. The final file
+/// is opened with `O_NOFOLLOW`, fstat-checked for regular-file + size, and
+/// read from the handle with a bound, closing the check-then-read gap.
+/// Files are read per request (small; no caching) so operators add/remove
+/// challenges without a restart.
 async fn serve_well_known_file(
     dir: &std::path::Path,
     method: &str,
     path: &str,
 ) -> Option<Response> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use tokio::io::AsyncReadExt as _;
     let rest = path.strip_prefix(WELL_KNOWN_PREFIX)?;
     if !valid_well_known_rest(rest) {
         return None;
     }
-    let mut full = dir.to_path_buf();
+    // A symlinked base is refused outright rather than resolved, so the
+    // served tree is always exactly the configured directory; a missing
+    // base errors the same way (feature off: fall through).
+    if tokio::fs::symlink_metadata(dir)
+        .await
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let base = tokio::fs::canonicalize(dir).await.ok()?;
+    // Safe segments (`..`, `/`, and empties rejected above) keep the
+    // lexical join under the base; the canonical check below confines the
+    // resolved path, so intermediate symlinks cannot escape either.
+    let mut full = base.clone();
     for segment in rest.split('/') {
         full.push(segment);
-        // `symlink_metadata` never follows the final component, so
-        // checking every prefix also refuses a symlinked directory on the
-        // way down (a missing component errors the same way: fall through).
-        let meta = tokio::fs::symlink_metadata(&full).await.ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
     }
-    let meta = tokio::fs::symlink_metadata(&full).await.ok()?;
+    if !tokio::fs::canonicalize(&full)
+        .await
+        .ok()?
+        .starts_with(&base)
+    {
+        return None;
+    }
+    // Open the lexical path (not the resolved one) with `O_NOFOLLOW` so
+    // a final component swapped for a symlink between the check above and
+    // the open fails instead of serving elsewhere; fstat the handle for
+    // regular-file + size, then read bounded from the handle.
+    let std_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&full)
+        .ok()?;
+    let meta = std_file.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > WELL_KNOWN_MAX_FILE_BYTES as u64 {
         return None;
     }
-    let bytes = tokio::fs::read(&full).await.ok()?;
+    let file = tokio::fs::File::from_std(std_file);
+    let mut bytes = Vec::new();
+    file.take(WELL_KNOWN_MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
     if bytes.len() > WELL_KNOWN_MAX_FILE_BYTES {
         return None;
     }
@@ -198,12 +234,18 @@ async fn platform_fallback(State(state): State<AppState>, req: axum::extract::Re
             && (method == "GET" || method == "HEAD")
             && !state.auth.config.google_connected_apps_tokens.is_empty()
         {
-            let body = json!({
-                "verification_tokens": state.auth.config.google_connected_apps_tokens,
-            })
-            .to_string();
-            // HEAD answers the same headers and body length; hyper sends
-            // no body for it.
+            // HEAD answers the same headers with an empty body, matching
+            // the operator dir handler below.
+            let body = if method == "HEAD" {
+                axum::body::Body::empty()
+            } else {
+                axum::body::Body::from(
+                    json!({
+                        "verification_tokens": state.auth.config.google_connected_apps_tokens,
+                    })
+                    .to_string(),
+                )
+            };
             return (
                 StatusCode::OK,
                 [
@@ -749,6 +791,15 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
             assert_eq!(body, "<h1>Missing</h1>", "{path}");
         }
+
+        // A symlinked base is refused outright, even when it resolves to
+        // the real dir: the served tree is always exactly the configured
+        // directory.
+        let linkbase = dir.path().join("linkbase");
+        std::os::unix::fs::symlink(dir.path().join("well-known"), &linkbase).unwrap();
+        let res =
+            serve_well_known_file(&linkbase, "GET", "/.well-known/muse-challenge/abc123").await;
+        assert!(res.is_none());
 
         // An oversized file falls through instead of serving.
         std::fs::write(dir.path().join("well-known/big"), "x".repeat(64 * 1024 + 1)).unwrap();

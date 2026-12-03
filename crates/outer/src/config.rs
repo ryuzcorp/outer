@@ -866,6 +866,27 @@ impl Config {
     /// Cross-field rules that keep a production boot from running on dev settings.
     fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        // The operator dir must never overlap the data dir: `/.well-known/`
+        // only serves safe segments, but `<dir>/outer.sqlite` (or the WAL,
+        // or git objects) would still expose the database unauthenticated
+        // when the dir points at, above, or inside `.git` of the data dir.
+        {
+            let data = canonical_or_absolute(&self.data_dir);
+            let db = canonical_or_absolute(&data.join("outer.sqlite"));
+            let well_known = canonical_or_absolute(&self.well_known_dir);
+            if db.starts_with(&well_known) {
+                problems.push(format!(
+                    "OUTER_WELL_KNOWN_DIR={} must not contain the database {} (it would serve the database unauthenticated at /.well-known/...)",
+                    self.well_known_dir.display(),
+                    db.display(),
+                ));
+            } else if well_known.starts_with(data.join(".git")) {
+                problems.push(format!(
+                    "OUTER_WELL_KNOWN_DIR={} must not live inside the data dir's git directory (it would serve git objects unauthenticated at /.well-known/...)",
+                    self.well_known_dir.display(),
+                ));
+            }
+        }
         if !is_hostname(&self.domain) {
             problems.push(format!("OUTER_DOMAIN={:?} is not a hostname", self.domain));
         }
@@ -1240,6 +1261,14 @@ fn absolutize(dir: PathBuf) -> PathBuf {
         .join(dir)
 }
 
+/// Absolute form for containment checks: canonicalized when the path
+/// exists (resolving symlinks), otherwise the absolutized lexical form.
+/// Best-effort on purpose: a missing operator dir is feature-off, not an
+/// error, but it is still checked lexically.
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| absolutize(path.to_path_buf()))
+}
+
 fn is_cpu_max(s: &str) -> bool {
     let mut parts = s.split_whitespace();
     let (Some(quota), Some(period), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -1556,6 +1585,37 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(cfg.well_known_dir, cfg.data_dir.join("well-known"));
+    }
+
+    #[test]
+    fn well_known_dir_must_not_overlap_the_data_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let data = base.path().join("data");
+        let vars_with = |wk: &std::path::Path| {
+            vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_DATA", data.to_str().unwrap()),
+                ("OUTER_WELL_KNOWN_DIR", wk.to_str().unwrap()),
+            ])
+        };
+        // The default and an unrelated dir are accepted.
+        let cfg = Config::from_vars(&vars_with(&data.join("well-known"))).unwrap();
+        assert_eq!(cfg.well_known_dir, data.join("well-known"));
+        // The data dir itself, an ancestor of it, and the git dir inside
+        // it are refused: they would serve the database (or git objects)
+        // unauthenticated.
+        for bad in [
+            data.clone(),
+            data.parent().unwrap().to_path_buf(),
+            data.join(".git"),
+            data.join(".git").join("objects"),
+        ] {
+            let err = Config::from_vars(&vars_with(&bad)).unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("OUTER_WELL_KNOWN_DIR")),
+                "{bad:?}: {err:?}"
+            );
+        }
     }
 
     #[test]
