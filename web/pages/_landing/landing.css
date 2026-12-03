@@ -685,7 +685,8 @@ input:focus-visible {
 
 .bakery-row {
   display: grid;
-  grid-template-columns: 1fr auto 72px;
+  /* The pill column keeps 72px but grows for a longer label (pl "Wyprzedane"). */
+  grid-template-columns: 1fr auto minmax(72px, max-content);
   align-items: center;
   gap: 12px;
   padding: 4px 0;
