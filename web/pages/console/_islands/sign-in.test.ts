@@ -7,21 +7,17 @@ import { signInHref } from "./sign-in.ts";
 
 describe("signInHref", () => {
   test("hands the attribution to the sign-in form and comes back here", () => {
-    const url = new URL(
-      signInHref({
-        pathname: "/console",
-        search: "?utm_source=x&utm_campaign=launch&src_ref=news.example&src_lang=pl",
-      }),
-      "https://outer.now",
-    );
+    const search =
+      "?utm_source=x&utm_medium=post&utm_campaign=launch&ref=hn&src_ref=news.example&src_lang=pl";
+    const url = new URL(signInHref({ pathname: "/console", search }), "https://outer.now");
     expect(url.pathname).toBe("/console/sign-in");
     expect(url.searchParams.get("utm_source")).toBe("x");
+    expect(url.searchParams.get("utm_medium")).toBe("post");
     expect(url.searchParams.get("utm_campaign")).toBe("launch");
+    expect(url.searchParams.get("ref")).toBe("hn");
     expect(url.searchParams.get("src_ref")).toBe("news.example");
     expect(url.searchParams.get("src_lang")).toBe("pl");
-    expect(url.searchParams.get("next")).toBe(
-      "/console?utm_source=x&utm_campaign=launch&src_ref=news.example&src_lang=pl",
-    );
+    expect(url.searchParams.get("next")).toBe(`/console${search}`);
   });
 
   test("keeps other params only inside next", () => {
