@@ -282,7 +282,7 @@ impl std::fmt::Debug for Config {
             .field("domain", &self.domain)
             .field("data_dir", &self.data_dir)
             .field("site_dir", &self.site_dir)
-            .field("legal_dir", &self.legal_dir)
+            .field("well_known_dir", &self.well_known_dir)
             .field("listen", &self.listen)
             .field("host_id", &self.host_id)
             .field("store", &self.store)
@@ -359,10 +359,13 @@ pub struct Config {
     /// header so Chrome enables WebMCP. The console's strict CSP is
     /// untouched.
     pub webmcp_origin_trial: Option<String>,
-    /// OpenAI app submission domain check (`OUTER_OPENAI_APPS_CHALLENGE`,
-    /// absent = none): when set, `GET /.well-known/openai-apps-challenge`
-    /// on the platform host serves the exact token as `text/plain`.
-    pub openai_apps_challenge: Option<String>,
+    /// Domain-verification files (`OUTER_WELL_KNOWN_DIR`, default
+    /// `<data dir>/well-known`): `GET`/`HEAD /.well-known/<rest>` on the
+    /// platform host serves `<dir>/<rest>` as `text/plain` when it is an
+    /// existing regular file (read per request, so host edits go live
+    /// without a rollout). A missing dir serves nothing and falls through
+    /// to the site; never an error.
+    pub well_known_dir: PathBuf,
     /// Google Connected Apps domain verification
     /// (`OUTER_GOOGLE_CONNECTED_APPS_TOKENS`, absent = none): when
     /// non-empty, `GET /.well-known/google-connected-apps` on the platform
@@ -611,7 +614,9 @@ impl Config {
             .map(|raw| raw.trim().to_string())
             .filter(|parsed| !parsed.is_empty());
         let webmcp_origin_trial = get("OUTER_WEBMCP_ORIGIN_TRIAL").map(str::to_string);
-        let openai_apps_challenge = get("OUTER_OPENAI_APPS_CHALLENGE").map(str::to_string);
+        let well_known_dir = get("OUTER_WELL_KNOWN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("well-known"));
         let google_connected_apps_tokens = get("OUTER_GOOGLE_CONNECTED_APPS_TOKENS")
             .map(|raw| {
                 raw.split(',')
@@ -834,7 +839,7 @@ impl Config {
             email_from,
             webmcp_origin_trial,
             notify_from,
-            openai_apps_challenge,
+            well_known_dir,
             google_connected_apps_tokens,
             oauth_access_ttl,
             oauth_refresh_ttl,
@@ -861,6 +866,29 @@ impl Config {
     /// Cross-field rules that keep a production boot from running on dev settings.
     fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        // The operator dir must be disjoint from the data dir, except the
+        // default `<data>/well-known`: `/.well-known/` only serves safe
+        // segments, but anything else under the data dir — the database
+        // and its WAL, app mirrors, worktrees, caches, fleets, git
+        // objects — would be served unauthenticated if the dir pointed at
+        // the data dir, above it, or anywhere else inside it. Everything
+        // derives from the canonicalized data dir, so a symlinked
+        // `OUTER_DATA` cannot make a rule silently pass.
+        {
+            let data = canonical_or_absolute(&self.data_dir);
+            let default = canonical_or_absolute(&data.join("well-known"));
+            let well_known = canonical_or_absolute(&self.well_known_dir);
+            if well_known != default
+                && (data.starts_with(&well_known) || well_known.starts_with(&data))
+            {
+                problems.push(format!(
+                    "OUTER_WELL_KNOWN_DIR={} must be the default {} or a directory fully outside the data dir {} (anything else would serve data-dir files unauthenticated at /.well-known/...)",
+                    self.well_known_dir.display(),
+                    default.display(),
+                    data.display(),
+                ));
+            }
+        }
         if !is_hostname(&self.domain) {
             problems.push(format!("OUTER_DOMAIN={:?} is not a hostname", self.domain));
         }
@@ -943,25 +971,6 @@ impl Config {
                 problems.push(format!(
                     "OUTER_WEBMCP_ORIGIN_TRIAL={token:?} is not a valid HTTP header value"
                 ));
-            }
-        }
-        // OpenAI compares the domain-check body byte for byte: whitespace,
-        // control characters or an oversized value only ever fail the check.
-        if let Some(challenge) = &self.openai_apps_challenge {
-            if challenge.len() > 512 {
-                problems.push(format!(
-                    "OUTER_OPENAI_APPS_CHALLENGE is {} bytes; it must be at most 512",
-                    challenge.len()
-                ));
-            }
-            if challenge
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            {
-                problems.push(
-                    "OUTER_OPENAI_APPS_CHALLENGE must not contain whitespace or control characters (it is served verbatim as the domain-check body)"
-                        .to_string(),
-                );
             }
         }
         // Google compares each verification token byte for byte:
@@ -1252,6 +1261,14 @@ fn absolutize(dir: PathBuf) -> PathBuf {
     std::env::current_dir()
         .unwrap_or(PathBuf::from("."))
         .join(dir)
+}
+
+/// Absolute form for containment checks: canonicalized when the path
+/// exists (resolving symlinks), otherwise the absolutized lexical form.
+/// Best-effort on purpose: a missing operator dir is feature-off, not an
+/// error, but it is still checked lexically.
+fn canonical_or_absolute(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| absolutize(path.to_path_buf()))
 }
 
 fn is_cpu_max(s: &str) -> bool {
@@ -1553,26 +1570,84 @@ mod tests {
     }
 
     #[test]
-    fn openai_apps_challenge_must_be_a_single_short_token() {
+    fn well_known_dir_defaults_under_data_dir() {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
-        assert_eq!(cfg.openai_apps_challenge, None);
+        assert_eq!(cfg.well_known_dir, cfg.data_dir.join("well-known"));
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_WELL_KNOWN_DIR", "/srv/well-known"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.well_known_dir, PathBuf::from("/srv/well-known"));
+        // The pre-cutover challenge var is ignored, never fatal: old
+        // outer.env files keep booting after the release.
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
             ("OUTER_OPENAI_APPS_CHALLENGE", "abc123-def"),
         ]))
         .unwrap();
-        assert_eq!(cfg.openai_apps_challenge.as_deref(), Some("abc123-def"));
-        let long = "a".repeat(513);
-        for bad in ["abc def", "abc\ndef", long.as_str()] {
-            let err = Config::from_vars(&vars(&[
+        assert_eq!(cfg.well_known_dir, cfg.data_dir.join("well-known"));
+    }
+
+    #[test]
+    fn well_known_dir_must_not_overlap_the_data_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let data = base.path().join("data");
+        let vars_with = |data: &std::path::Path, wk: &std::path::Path| {
+            vars(&[
                 ("OUTER_STORE", "memory"),
-                ("OUTER_OPENAI_APPS_CHALLENGE", bad),
-            ]))
-            .unwrap_err();
+                ("OUTER_DATA", data.to_str().unwrap()),
+                ("OUTER_WELL_KNOWN_DIR", wk.to_str().unwrap()),
+            ])
+        };
+        // The default and a fully outside dir are accepted.
+        let cfg = Config::from_vars(&vars_with(&data, &data.join("well-known"))).unwrap();
+        assert_eq!(cfg.well_known_dir, data.join("well-known"));
+        let outside = tempfile::tempdir().unwrap();
+        let cfg = Config::from_vars(&vars_with(&data, outside.path())).unwrap();
+        assert_eq!(cfg.well_known_dir, outside.path());
+        // The data dir itself, an ancestor of it, and anything else
+        // inside it (siblings of the database included) are refused.
+        for bad in [
+            data.clone(),
+            data.parent().unwrap().to_path_buf(),
+            data.join("git"),
+            data.join("work").join("slug"),
+            data.join("cache"),
+            data.join("fleets"),
+            data.join(".git"),
+        ] {
+            let err = Config::from_vars(&vars_with(&data, &bad)).unwrap_err();
             assert!(
-                err.iter()
-                    .any(|p| p.contains("OUTER_OPENAI_APPS_CHALLENGE")),
-                "{err:?}"
+                err.iter().any(|p| p.contains("OUTER_WELL_KNOWN_DIR")),
+                "{bad:?}: {err:?}"
+            );
+        }
+        // A symlinked data dir cannot make a rule silently pass: with
+        // `OUTER_DATA` a symlink, the default still resolves to the
+        // canonical default (accepted), while the link itself — equal to
+        // the data dir through the symlink — is refused.
+        let real = base.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_DATA", link.to_str().unwrap()),
+        ]))
+        .unwrap();
+        // The stored dir stays lexical; the default is accepted because
+        // nothing overlaps (it resolves to the canonical default).
+        assert_eq!(cfg.well_known_dir, link.join("well-known"));
+        // The link itself — equal to the data dir through the symlink —
+        // is refused, and so is the link target named directly: only the
+        // canonical comparison catches the latter (lexically it looks
+        // disjoint from `OUTER_DATA`).
+        for bad in [link.clone(), real.clone()] {
+            let err = Config::from_vars(&vars_with(&link, &bad)).unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("OUTER_WELL_KNOWN_DIR")),
+                "{bad:?}: {err:?}"
             );
         }
     }
