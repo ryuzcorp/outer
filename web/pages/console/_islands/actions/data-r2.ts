@@ -4,6 +4,7 @@
 // and are audited (client "Console").
 
 import { request } from "./http.ts";
+import { signInHref } from "../sign-in.ts";
 import type { ActionContext, ConsoleAction } from "./settings.ts";
 
 export interface R2Bucket {
@@ -206,7 +207,7 @@ const r2Upload: ConsoleAction<R2UploadInput, { key: string; size: number }> = {
       },
     );
     if (res.status === 401) {
-      globalThis.location.assign("/console/sign-in");
+      globalThis.location.assign(signInHref());
       throw new Error("signed out");
     }
     if (!res.ok) {

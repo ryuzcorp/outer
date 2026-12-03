@@ -2,6 +2,8 @@
 // expired web session sends the human through the Rust sign-in flow.
 // Failures throw ApiError carrying the parsed `{error, message,
 // user_message}` body, so views can show the server's human message.
+import { signInHref } from "./sign-in.ts";
+
 export class ApiError extends Error {
   status: number;
   body: unknown;
@@ -37,7 +39,7 @@ async function fail(res: Response): Promise<never> {
 export async function api<T>(path: string): Promise<T> {
   const res = await fetch(path, { headers: { accept: "application/json" } });
   if (res.status === 401) {
-    globalThis.location.assign("/console/sign-in");
+    globalThis.location.assign(signInHref());
     throw new Error("signed out");
   }
   if (!res.ok) {
@@ -53,7 +55,7 @@ export async function apiPost<T>(path: string, body: unknown): Promise<T> {
     body: JSON.stringify(body),
   });
   if (res.status === 401) {
-    globalThis.location.assign("/console/sign-in");
+    globalThis.location.assign(signInHref());
     throw new Error("signed out");
   }
   if (!res.ok) {

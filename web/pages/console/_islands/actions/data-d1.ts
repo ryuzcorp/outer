@@ -8,6 +8,7 @@
 // `consequential` (they change app data and audit to the action log). Row
 // content is app/user data, so reads of rows are `untrusted`.
 
+import { signInHref } from "../sign-in.ts";
 import type { ActionContext } from "./settings.ts";
 import type {
   D1Database,
@@ -65,7 +66,7 @@ export function d1run<I, O>(
 async function d1get<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, { headers: { accept: "application/json" }, signal });
   if (res.status === 401) {
-    globalThis.location.assign("/console/sign-in");
+    globalThis.location.assign(signInHref());
     throw new Error("signed out");
   }
   const body = (await res.json()) as {
@@ -90,7 +91,7 @@ async function d1post<T>(path: string, payload: unknown, signal?: AbortSignal): 
     signal,
   });
   if (res.status === 401) {
-    globalThis.location.assign("/console/sign-in");
+    globalThis.location.assign(signInHref());
     throw new Error("signed out");
   }
   const body = (await res.json()) as {
