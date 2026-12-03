@@ -358,7 +358,7 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
           <a href="/terms">{t.footer.terms}</a>
            <a href={t.footer.privacyHref}>{t.footer.privacy}</a>
         </nav>
-        <nav aria-label={t.switcher.label}>
+        <nav aria-label={t.switcher.footerLabel}>
           <a href="/" aria-current={localePath === "" ? "page" : undefined}>{t.switcher.en}</a>
           <a href="/pl" aria-current={localePath === "/pl" ? "page" : undefined}>{t.switcher.pl}</a>
           <a href="/es" aria-current={localePath === "/es" ? "page" : undefined}>{t.switcher.es}</a>
