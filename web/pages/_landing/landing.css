@@ -1603,6 +1603,12 @@ input:focus-visible {
   text-decoration: none;
 }
 
+/* The footer carries the language links on every width: the header
+   switcher is hidden below 1024px. */
+.site-foot nav a[aria-current="page"] {
+  color: var(--paper);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .site-foot nav a:hover {
     color: var(--paper);
