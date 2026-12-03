@@ -1,3 +1,4 @@
+import { script } from "blume/analytics";
 import ilha from "@ilha/astro";
 import { defineConfig } from "blume";
 
@@ -11,6 +12,14 @@ export default defineConfig({
   // Logo mark beside the wordmark (Blume inlines web/public/logo.svg; the
   // same file ships as /favicon.svg for the favicon).
   logo: { image: "/logo.svg", text: "Outer" },
+  // First-touch signup attribution (`web/public/signup-source.js`): appends
+  // the campaign tags, referrer host and page language in the URL to
+  // /console and internal links. Stores nothing on the visitor's device;
+  // the server records the values on the new account row at sign-up only.
+  // `script()` injects it into the `<head>` of every Blume page (guides,
+  // docs, locale pages); the custom landing (`pages/index.astro`) includes
+  // the same file with a one-line `<script>` tag instead.
+  analytics: [script({ src: "/signup-source.js", strategy: "defer" })],
   // Typography: Geist everywhere, self-hosted (Blume downloads the files
   // at build time and serves them locally — no Google Fonts requests at
   // runtime). Same two families as the console (see pages/console/console.css).

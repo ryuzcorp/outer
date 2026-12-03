@@ -3403,3 +3403,175 @@ async fn plus_variants_share_the_otp_limit() {
         .await
         .unwrap();
 }
+
+/// First-touch signup attribution on the email-code path: the values arrive
+/// only at creation, and a later sign-in with different values changes
+/// nothing.
+/// One `user` row's six signup columns, in storage order.
+type AttributionRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+#[tokio::test]
+async fn signup_attribution_email_code_flow_is_first_touch_only() {
+    use crate::auth::attribution::SignupAttribution;
+
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    let first = SignupAttribution {
+        source: Some("x".to_string()),
+        medium: None,
+        campaign: Some("launch".to_string()),
+        referrer: None,
+        lang: Some("en".to_string()),
+        via: None,
+    };
+    auth::send_code(&pool, &config, "ana@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "ana@example.com");
+    let (account_id, _) =
+        auth::verify_code_attributed(&pool, &config, "ana@example.com", &code, None, Some(&first))
+            .await
+            .unwrap();
+    let row: AttributionRow = sqlx::query_as(
+        "SELECT signupSource, signupMedium, signupCampaign, signupReferrer, signupLang, signupVia \
+         FROM user WHERE id = ?",
+    )
+    .bind(&account_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            Some("x".to_string()),
+            None,
+            Some("launch".to_string()),
+            None,
+            Some("en".to_string()),
+            None,
+        )
+    );
+
+    // A second sign-in with different attribution leaves the stored row alone.
+    auth::send_code(&pool, &config, "ana@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "ana@example.com");
+    let second = SignupAttribution {
+        source: Some("other".to_string()),
+        medium: Some("email".to_string()),
+        campaign: None,
+        referrer: Some("evil.example".to_string()),
+        lang: Some("pl".to_string()),
+        via: Some("Evil".to_string()),
+    };
+    let (again_id, _) = auth::verify_code_attributed(
+        &pool,
+        &config,
+        "ana@example.com",
+        &code,
+        None,
+        Some(&second),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again_id, account_id);
+    let row: AttributionRow = sqlx::query_as(
+        "SELECT signupSource, signupMedium, signupCampaign, signupReferrer, signupLang, signupVia \
+         FROM user WHERE id = ?",
+    )
+    .bind(&account_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            Some("x".to_string()),
+            None,
+            Some("launch".to_string()),
+            None,
+            Some("en".to_string()),
+            None,
+        )
+    );
+}
+
+/// The OAuth authorize flow carries attribution from the authorize URL to
+/// the created account and stamps the client's name as `signupVia`.
+#[tokio::test]
+async fn signup_attribution_oauth_flow_sets_source_and_via() {
+    let flow = flow().await;
+    let client_id = dcr_client(&flow.app, "https://app.example/cb").await;
+    let url = format!(
+        "{}&utm_source=x&utm_campaign=launch&src_lang=en",
+        authorize_url(&client_id, "https://app.example/cb")
+    );
+    let (status, _, body) = send(&flow.app, get(&url)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request_id = hidden(&body, "request_id");
+    let csrf = hidden(&body, "csrf");
+
+    let email = "oauth-attr@example.com";
+    let (status, _, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "email"),
+                ("email", email),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let code = captured(&flow.codes, email);
+
+    let (status, _, body) = send(
+        &flow.app,
+        post_form(
+            "/oauth/authorize",
+            &form(&[
+                ("request_id", &request_id),
+                ("csrf", &csrf),
+                ("step", "code"),
+                ("email", email),
+                ("code", &code),
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Terms"), "first sign-in owes terms: {body}");
+
+    let row: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT signupSource, signupCampaign, signupLang, signupVia FROM user WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_one(&flow.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        (
+            Some("x".to_string()),
+            Some("launch".to_string()),
+            Some("en".to_string()),
+            Some("Flow App".to_string()),
+        ),
+        "attribution from the authorize URL plus the DCR client name"
+    );
+}

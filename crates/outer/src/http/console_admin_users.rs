@@ -204,6 +204,7 @@ async fn api_list(
         query.status.as_deref(),
     )
     .await;
+    let source_counts = source_counts(&mcp.pool).await;
     ok_json(json!({
         "users": page.iter().map(|row| {
             json!({
@@ -217,10 +218,32 @@ async fn api_list(
                 "has_subscription": row.has_subscription,
                 "apps_count": row.apps_count,
                 "banned": row.banned,
+                "signup_source": row.signup_source,
+                "signup_via": row.signup_via,
             })
         }).collect::<Vec<_>>(),
         "next": next,
+        "source_counts": source_counts,
     }))
+}
+
+/// Accounts per signup source: `COALESCE(signupSource, '(direct)')` grouped
+/// and counted. Best-effort like the read audit: an empty map on error, the
+/// directory still answers.
+async fn source_counts(pool: &sqlx::SqlitePool) -> serde_json::Value {
+    let rows: Vec<(Option<String>, i64)> =
+        sqlx::query_as("SELECT signupSource, COUNT(*) FROM user GROUP BY signupSource")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let mut map = serde_json::Map::new();
+    for (source, count) in rows {
+        map.insert(
+            source.unwrap_or_else(|| "(direct)".to_string()),
+            count.into(),
+        );
+    }
+    serde_json::Value::Object(map)
 }
 
 /// One throttled `account_action` row per admin directory read (tool
@@ -266,8 +289,9 @@ async fn audit_list(
     .await;
 }
 
-/// One directory row: the account plus its owned-app count and latest web
-/// session creation (last sign-in, if the account ever signed in).
+/// One directory row: the account plus its owned-app count, latest web
+/// session creation (last sign-in, if the account ever signed in), and its
+/// first-touch signup source and OAuth-client name.
 struct ListRow {
     id: String,
     email: String,
@@ -280,6 +304,8 @@ struct ListRow {
     has_subscription: bool,
     apps_count: i64,
     banned: bool,
+    signup_source: Option<String>,
+    signup_via: Option<String>,
     /// The sort column value, for the page cursor.
     sort_key: i64,
 }
@@ -308,6 +334,8 @@ async fn list_users(
         Option<String>,
         i64,
         i64,
+        Option<String>,
+        Option<String>,
         i64,
     );
     // One static query shape: empty filters match everything. Only the sort
@@ -335,6 +363,7 @@ async fn list_users(
                 (SELECT MAX(s.createdAt) FROM session s WHERE s.userId = u.id), \
                 u.plan, u.planStatus, u.stripeCustomerId, u.stripeSubscriptionId, u.banned, \
                 (SELECT COUNT(*) FROM app WHERE owner_id = u.id), \
+                u.signupSource, u.signupVia, \
                 {key_col} \
          FROM user u \
          WHERE u.email LIKE ?1 ESCAPE '\\' \
@@ -372,6 +401,8 @@ async fn list_users(
                 stripe_subscription,
                 banned,
                 apps_count,
+                signup_source,
+                signup_via,
                 sort_key,
             )| {
                 ListRow {
@@ -386,6 +417,8 @@ async fn list_users(
                     has_subscription: stripe_subscription.is_some(),
                     apps_count,
                     banned: banned != 0,
+                    signup_source,
+                    signup_via,
                     sort_key,
                 }
             },
@@ -1079,6 +1112,41 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
             assert_eq!(body["error"], error, "{path}");
         }
+    }
+
+    /// The directory carries each account's first-touch source and via,
+    /// plus accounts-per-source. Unattributed rows read `(direct)`.
+    #[tokio::test]
+    async fn users_list_shows_signup_source_and_counts() {
+        let (app, pool, admin, _) = harness().await;
+        sqlx::query(
+            "UPDATE user SET signupSource = 'x', signupVia = 'Claude' WHERE email = 'ana@example.com'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, body) = send(
+            &app,
+            authed("/api/console/admin/users?q=ana%40example", &admin),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let row = &body["users"].as_array().unwrap()[0];
+        assert_eq!(row["email"], "ana@example.com");
+        assert_eq!(row["signup_source"], "x");
+        assert_eq!(row["signup_via"], "Claude");
+        assert_eq!(body["source_counts"]["x"], 1);
+        let (status, body) = send(&app, authed("/api/console/admin/users", &admin)).await;
+        assert_eq!(status, StatusCode::OK);
+        let row = body["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["email"] == "owner@example.com")
+            .unwrap();
+        assert!(row["signup_source"].is_null(), "unset stays null: {row}");
+        assert!(row["signup_via"].is_null(), "unset stays null: {row}");
+        assert!(body["source_counts"]["(direct)"].as_i64().unwrap() > 0);
     }
 
     #[tokio::test]
