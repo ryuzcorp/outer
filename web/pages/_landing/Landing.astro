@@ -157,11 +157,6 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
               ))
             }
           </nav>
-          <nav class="site-switcher" aria-label={t.switcher.label}>
-            <a href="/" aria-current={localePath === "" ? "page" : undefined}>{t.switcher.en}</a>
-             <a href="/pl" aria-current={localePath === "/pl" ? "page" : undefined}>{t.switcher.pl}</a>
-             <a href="/es" aria-current={localePath === "/es" ? "page" : undefined}>{t.switcher.es}</a>
-          </nav>
           <a href="/console" class="site-signin">{t.header.signIn}</a>
           <a href={connectHref} class="btn btn-neutral btn-sm">{t.header.connect}</a>
         </div>
@@ -358,13 +353,25 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
           <a href="/terms">{t.footer.terms}</a>
            <a href={t.footer.privacyHref}>{t.footer.privacy}</a>
         </nav>
-        <nav aria-label={t.switcher.footerLabel}>
-          <a href="/" aria-current={localePath === "" ? "page" : undefined}>{t.switcher.en}</a>
-          <a href="/pl" aria-current={localePath === "/pl" ? "page" : undefined}>{t.switcher.pl}</a>
-          <a href="/es" aria-current={localePath === "/es" ? "page" : undefined}>{t.switcher.es}</a>
-        </nav>
+        <select class="site-foot-lang" data-lang-select aria-label={t.switcher.label} autocomplete="off">
+          <option value="/" lang="en" selected={localePath === ""}>{t.switcher.en}</option>
+          <option value="/pl" lang="pl" selected={localePath === "/pl"}>{t.switcher.pl}</option>
+          <option value="/es" lang="es" selected={localePath === "/es"}>{t.switcher.es}</option>
+        </select>
         <p>{t.footer.rights}</p>
       </div>
     </footer>
+    <script>
+      // The footer language picker opens the landing in the chosen language.
+      // Back/forward cache restores the page with the picker still showing the
+      // language the visitor left for, so reset it to this page's language.
+      for (const select of document.querySelectorAll<HTMLSelectElement>("select[data-lang-select]")) {
+        const current = select.value;
+        select.addEventListener("change", () => globalThis.location.assign(select.value));
+        globalThis.addEventListener("pageshow", () => {
+          select.value = current;
+        });
+      }
+    </script>
   </body>
 </html>

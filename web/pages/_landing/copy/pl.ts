@@ -26,7 +26,6 @@ export const pl: LandingCopy = {
   },
   switcher: {
     label: "Język",
-    footerLabel: "Wybierz język",
     en: "English",
     pl: "Polski",
     es: "Español",
