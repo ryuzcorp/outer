@@ -79,16 +79,106 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// OpenAI's app-submission domain check path: the configured token serves
-/// here verbatim, as plain text.
-const OPENAI_APPS_CHALLENGE_PATH: &str = "/.well-known/openai-apps-challenge";
+/// Operator-managed domain-verification files (`OUTER_WELL_KNOWN_DIR`,
+/// default `<data dir>/well-known`): `GET`/`HEAD /.well-known/<rest>`
+/// serves `<dir>/<rest>` as `text/plain` when it is an existing regular
+/// file, so directory listings (OpenAI app submissions, Muse connectors,
+/// future verifiers) need a host file, never a release. Anything rejected
+/// falls through to the site exactly as today.
+const WELL_KNOWN_PREFIX: &str = "/.well-known/";
+/// Bounds keeping one verification read small and host-shaped.
+const WELL_KNOWN_MAX_REST_BYTES: usize = 256;
+const WELL_KNOWN_MAX_SEGMENTS: usize = 4;
+const WELL_KNOWN_MAX_FILE_BYTES: usize = 64 * 1024;
 /// Google Connected Apps domain verification path: the configured tokens
 /// serve here as `{"verification_tokens":[...]}` JSON.
 const GOOGLE_CONNECTED_APPS_PATH: &str = "/.well-known/google-connected-apps";
 
-/// Platform-host fallback, in order: the built web site (static files
-/// from `OUTER_SITE_DIR`), then the auth router (OAuth, well-known
-/// discovery) with its own 404 for anything else.
+/// Serve one operator verification file, or `None` to fall through to the
+/// site. The raw (still percent-encoded) remainder must be short, dot-safe
+/// segments; symlinks are never followed; the final entry must be a
+/// regular file under the cap. Files are read per request (small; no
+/// caching) so operators add/remove challenges without a restart.
+async fn serve_well_known_file(
+    dir: &std::path::Path,
+    method: &str,
+    path: &str,
+) -> Option<Response> {
+    let rest = path.strip_prefix(WELL_KNOWN_PREFIX)?;
+    if !valid_well_known_rest(rest) {
+        return None;
+    }
+    let mut full = dir.to_path_buf();
+    for segment in rest.split('/') {
+        full.push(segment);
+        // `symlink_metadata` never follows the final component, so
+        // checking every prefix also refuses a symlinked directory on the
+        // way down (a missing component errors the same way: fall through).
+        let meta = tokio::fs::symlink_metadata(&full).await.ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let meta = tokio::fs::symlink_metadata(&full).await.ok()?;
+    if !meta.file_type().is_file() || meta.len() > WELL_KNOWN_MAX_FILE_BYTES as u64 {
+        return None;
+    }
+    let bytes = tokio::fs::read(&full).await.ok()?;
+    if bytes.len() > WELL_KNOWN_MAX_FILE_BYTES {
+        return None;
+    }
+    // HEAD answers the same headers; hyper sends no body for it.
+    let body = if method == "HEAD" {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(bytes)
+    };
+    let mut res = (StatusCode::OK, body).into_response();
+    let headers = res.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "text/plain; charset=utf-8"
+            .parse()
+            .expect("static content type parses"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().expect("static cache value parses"),
+    );
+    Some(res)
+}
+
+/// The raw remainder must be at most 256 bytes in at most 4 `/`-separated
+/// segments of `[A-Za-z0-9._-]+`, none empty and none `.`/`..`. Raw means
+/// still percent-encoded here (`%` is not in the alphabet), so an encoded
+/// traversal (`%2e%2e`) never decodes into anything else.
+fn valid_well_known_rest(rest: &str) -> bool {
+    if rest.is_empty() || rest.len() > WELL_KNOWN_MAX_REST_BYTES {
+        return false;
+    }
+    let mut segments = 0;
+    for segment in rest.split('/') {
+        segments += 1;
+        if segments > WELL_KNOWN_MAX_SEGMENTS {
+            return false;
+        }
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        if !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Platform-host fallback: auth-owned paths (OAuth, well-known discovery)
+/// reach the auth router first; then the configured Google tokens and the
+/// operator well-known dir; then the built web site (static files from
+/// `OUTER_SITE_DIR`); the auth router's own 404 answers anything else.
 async fn platform_fallback(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
@@ -96,27 +186,11 @@ async fn platform_fallback(State(state): State<AppState>, req: axum::extract::Re
     let headers = req.headers().clone();
     // OAuth and the exact well-known discovery paths belong to the auth
     // router even when the site has no file for them: the site's 404 must
-    // not swallow them. Every other `/.well-known/*` path is the site's
-    // (Blume ships `ai-catalog.json`, `ard.json`, `agent-skills/…` there).
+    // not swallow them. Every other `/.well-known/*` path tries the
+    // operator dir first, then the site's files (Blume ships
+    // `ai-catalog.json`, `ard.json`, `agent-skills/…` there).
     let auth_owned = crate::auth::owns_path(&path);
     if !auth_owned {
-        // OpenAI's app-submission domain check: the portal-issued token,
-        // served verbatim. Unset leaves the path to the site and its 404.
-        if path == OPENAI_APPS_CHALLENGE_PATH && (method == "GET" || method == "HEAD") {
-            if let Some(challenge) = &state.auth.config.openai_apps_challenge {
-                // HEAD answers the same headers and body length; hyper sends
-                // no body for it.
-                return (
-                    StatusCode::OK,
-                    [
-                        ("content-type", "text/plain; charset=utf-8"),
-                        ("cache-control", "no-store"),
-                    ],
-                    challenge.clone(),
-                )
-                    .into_response();
-            }
-        }
         // Google Connected Apps domain verification: the configured
         // tokens, served as JSON. Empty leaves the path to the site and
         // its 404.
@@ -139,6 +213,17 @@ async fn platform_fallback(State(state): State<AppState>, req: axum::extract::Re
                 body,
             )
                 .into_response();
+        }
+        // Operator-managed domain-verification files: auth-owned discovery
+        // paths already returned above, so they keep priority over a
+        // same-named file. Anything rejected (missing dir, bad path,
+        // symlink, oversized file) falls through to the site below.
+        if method == "GET" || method == "HEAD" {
+            if let Some(res) =
+                serve_well_known_file(&state.auth.config.well_known_dir, &method, &path).await
+            {
+                return res;
+            }
         }
         if let Some(res) = state
             .site
@@ -247,18 +332,27 @@ mod tests {
         (status, headers, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    /// The platform router over a temp database and site dir, carrying an
-    /// optional OpenAI challenge token and Google Connected Apps
-    /// verification tokens in the auth config.
+    /// The platform router over a temp database and site dir, carrying
+    /// `well-known/<rel> = body` operator files and Google Connected Apps
+    /// verification tokens in the auth config. The dir defaults to
+    /// `<dir>/well-known` (absent = feature off) unless files are given.
     async fn test_router(
         dir: &std::path::Path,
         site_root: &std::path::Path,
-        challenge: Option<&str>,
+        well_known_files: &[(&str, &str)],
         google_tokens: &[&str],
     ) -> Router {
         let pool = crate::db::open(&dir.join("outer.sqlite")).await.unwrap();
         let mut auth = crate::auth::test_support::test_state(pool.clone());
-        auth.config.openai_apps_challenge = challenge.map(str::to_string);
+        let well_known = dir.join("well-known");
+        for (rel, body) in well_known_files {
+            let dest = well_known.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&dest, body).unwrap();
+        }
+        auth.config.well_known_dir = well_known;
         auth.config.google_connected_apps_tokens =
             google_tokens.iter().map(|t| t.to_string()).collect();
         router(AppState {
@@ -447,10 +541,9 @@ mod tests {
     }
 
     /// `/.well-known/*`: only the auth router's exact discovery paths are
-    /// auth-owned; everything else is a site file, and the OpenAI challenge
-    /// token (when configured) wins over both.
+    /// auth-owned; everything else tries the operator dir, then the site.
     #[tokio::test]
-    async fn well_known_is_site_except_auth_paths_and_openai_challenge() {
+    async fn well_known_is_site_except_auth_paths() {
         let site_root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(site_root.path().join(".well-known/agent-skills")).unwrap();
         std::fs::write(
@@ -478,7 +571,7 @@ mod tests {
         .unwrap();
         std::fs::write(site_root.path().join("404.html"), "<h1>Missing</h1>").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let app = test_router(dir.path(), site_root.path(), None, &[]).await;
+        let app = test_router(dir.path(), site_root.path(), &[], &[]).await;
 
         // Blume's own well-known files are served, nested paths included.
         let (status, headers, body) = get(&app, "/.well-known/ai-catalog.json", None).await;
@@ -513,34 +606,66 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, "<h1>Missing</h1>");
 
-        // Unset challenge: no handler, so the path falls through to the
-        // site's 404 too.
+        // Absent operator dir: no handler, so the challenge path falls
+        // through to the site's 404 too.
         let (status, _, _) = get(&app, "/.well-known/openai-apps-challenge", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 
-        // Set: the exact token, as plain text, never cached.
+    /// `OUTER_WELL_KNOWN_DIR` files: `GET`/`HEAD /.well-known/<rest>`
+    /// serves the exact bytes as plain text with `no-store`; auth-owned
+    /// paths still win over a same-named file; every rejected path falls
+    /// through to the site and never reads outside the dir.
+    #[tokio::test]
+    async fn well_known_dir_serves_operator_files() {
+        let site_root = tempfile::tempdir().unwrap();
+        std::fs::write(site_root.path().join("404.html"), "<h1>Missing</h1>").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let app = test_router(
             dir.path(),
             site_root.path(),
-            Some("openai-apps-challenge-token-abc123"),
+            &[
+                ("muse-challenge/abc123", "claude-code-token"),
+                (
+                    "openai-apps-challenge",
+                    "openai-apps-challenge-token-abc123",
+                ),
+                ("a/b/c/d", "four-deep"),
+            ],
             &[],
         )
         .await;
-        let (status, headers, body) = get(&app, "/.well-known/openai-apps-challenge", None).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers[axum::http::header::CONTENT_TYPE],
-            "text/plain; charset=utf-8"
-        );
-        assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
-        assert_eq!(body, "openai-apps-challenge-token-abc123");
+
+        // Files serve with their exact bytes, as plain text, never cached —
+        // including the migrated OpenAI challenge path.
+        for (path, body) in [
+            ("/.well-known/muse-challenge/abc123", "claude-code-token"),
+            (
+                "/.well-known/openai-apps-challenge",
+                "openai-apps-challenge-token-abc123",
+            ),
+            ("/.well-known/a/b/c/d", "four-deep"),
+        ] {
+            let (status, headers, got) = get(&app, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert_eq!(
+                headers[axum::http::header::CONTENT_TYPE],
+                "text/plain; charset=utf-8",
+                "{path}"
+            );
+            assert_eq!(
+                headers[axum::http::header::CACHE_CONTROL],
+                "no-store",
+                "{path}"
+            );
+            assert_eq!(got, body, "{path}");
+        }
 
         // HEAD gets the same status and headers (hyper sends no body).
         let res = app
             .clone()
             .oneshot(
-                Request::head("/.well-known/openai-apps-challenge")
+                Request::head("/.well-known/muse-challenge/abc123")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -552,6 +677,125 @@ mod tests {
             "text/plain; charset=utf-8"
         );
         assert_eq!(res.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+
+        // Reads happen per request: a host edit goes live with no restart.
+        std::fs::write(
+            dir.path().join("well-known/muse-challenge/abc123"),
+            "rotated-token",
+        )
+        .unwrap();
+        let (status, _, body) = get(&app, "/.well-known/muse-challenge/abc123", None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "rotated-token"));
+
+        // Missing files fall through to the site's 404.
+        let (status, _, body) = get(&app, "/.well-known/nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "<h1>Missing</h1>");
+
+        // Traversal, encoded traversal, empty segments, over-deep and
+        // bad-character paths all fall through to the site's 404.
+        let mut rejected = vec![
+            "/.well-known/%2e%2e/secret".to_string(),
+            "/.well-known/%2E%2E/secret".to_string(),
+            "/.well-known//abs".to_string(),
+            "/.well-known/a/b/c/d/e".to_string(),
+            "/.well-known/price$now".to_string(),
+            "/.well-known/.".to_string(),
+            "/.well-known/a/./b".to_string(),
+            "/.well-known".to_string(),
+            format!("/.well-known/{}", "a".repeat(257)),
+        ];
+        for path in rejected.drain(..) {
+            let (status, _, body) = get(&app, &path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body, "<h1>Missing</h1>", "{path}");
+        }
+
+        // A literal `..` falls through to the site too; the site answers
+        // its own plain 404 for dot-dot paths (same as today, no new page).
+        let (status, _, body) = get(&app, "/.well-known/../secret", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "not found");
+
+        // Trailing-slash paths fall through to the site's redirect, exactly
+        // as today (no special error page).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/.well-known/trailing/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            res.headers()[axum::http::header::LOCATION],
+            "/.well-known/trailing"
+        );
+
+        // Symlinks never resolve: a file link and a directory link on the
+        // way down both fall through, never reading outside the dir.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "outside-bytes").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret"),
+            dir.path().join("well-known/link-file"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("well-known/link-dir")).unwrap();
+        for path in ["/.well-known/link-file", "/.well-known/link-dir/secret"] {
+            let (status, _, body) = get(&app, path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(body, "<h1>Missing</h1>", "{path}");
+        }
+
+        // An oversized file falls through instead of serving.
+        std::fs::write(dir.path().join("well-known/big"), "x".repeat(64 * 1024 + 1)).unwrap();
+        let (status, _, body) = get(&app, "/.well-known/big", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "<h1>Missing</h1>");
+
+        // Auth-owned discovery paths still win over a same-named file.
+        std::fs::write(
+            dir.path().join("well-known/oauth-authorization-server"),
+            "from-operator-dir",
+        )
+        .unwrap();
+        let (status, headers, body) =
+            get(&app, "/.well-known/oauth-authorization-server", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[axum::http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        assert!(body.contains("\"issuer\""), "{body}");
+
+        // Only GET/HEAD serve: other methods fall through to the router.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::post("/.well-known/muse-challenge/abc123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A missing operator dir is feature-off: every challenge path falls
+    /// through to the site (no error, no handler).
+    #[tokio::test]
+    async fn well_known_dir_missing_is_feature_off() {
+        let site_root = tempfile::tempdir().unwrap();
+        std::fs::write(site_root.path().join("404.html"), "<h1>Missing</h1>").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_router(dir.path(), site_root.path(), &[], &[]).await;
+        assert!(!dir.path().join("well-known").exists());
+        let (status, _, body) = get(&app, "/.well-known/openai-apps-challenge", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "<h1>Missing</h1>");
     }
 
     /// `/.well-known/google-connected-apps`: unset falls through to the
@@ -561,7 +805,7 @@ mod tests {
         let site_root = tempfile::tempdir().unwrap();
         std::fs::write(site_root.path().join("404.html"), "<h1>Missing</h1>").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let app = test_router(dir.path(), site_root.path(), None, &[]).await;
+        let app = test_router(dir.path(), site_root.path(), &[], &[]).await;
 
         // Unset: no handler, so the path falls through to the site's 404.
         let (status, _, body) = get(&app, "/.well-known/google-connected-apps", None).await;
@@ -570,7 +814,7 @@ mod tests {
 
         // Set: exact JSON body, in order, never cached.
         let dir = tempfile::tempdir().unwrap();
-        let app = test_router(dir.path(), site_root.path(), None, &["a", "b"]).await;
+        let app = test_router(dir.path(), site_root.path(), &[], &["a", "b"]).await;
         let (status, headers, body) = get(&app, "/.well-known/google-connected-apps", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(

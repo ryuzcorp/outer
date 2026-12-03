@@ -29,7 +29,8 @@ pub use tokens::{ACCESS_PREFIX, API_KEY_PREFIX, REFRESH_PREFIX};
 
 /// True for a platform-host path the auth router owns: `/oauth` and its
 /// subpaths, plus the exact well-known discovery paths it defines. Every
-/// other `/.well-known/*` path belongs to the site and falls through to it.
+/// other `/.well-known/*` path falls through to the operator dir
+/// (`OUTER_WELL_KNOWN_DIR`) and then the site.
 pub fn owns_path(path: &str) -> bool {
     path == "/oauth" || path.starts_with("/oauth/") || oauth::WELL_KNOWN_PATHS.contains(&path)
 }
@@ -63,10 +64,11 @@ pub struct AuthConfig {
     pub signup_open: bool,
     /// `OUTER_TERMS_VERSION`.
     pub terms_version: String,
-    /// `OUTER_OPENAI_APPS_CHALLENGE`: when set, `GET
-    /// /.well-known/openai-apps-challenge` serves it verbatim (OpenAI app
-    /// submission domain check). `None` leaves the path to the site/404.
-    pub openai_apps_challenge: Option<String>,
+    /// `OUTER_WELL_KNOWN_DIR` (default `<data dir>/well-known`):
+    /// `GET`/`HEAD /.well-known/<rest>` serves `<dir>/<rest>` as
+    /// `text/plain` when it is an existing regular file. A missing dir
+    /// serves nothing and falls through to the site.
+    pub well_known_dir: std::path::PathBuf,
     /// `OUTER_GOOGLE_CONNECTED_APPS_TOKENS`: when non-empty, `GET
     /// /.well-known/google-connected-apps` serves them as
     /// `{"verification_tokens":[...]}` JSON (Google Connected Apps domain
@@ -1214,7 +1216,7 @@ pub mod test_support {
             password_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             signup_open: true,
             terms_version: "2026-10-23".to_string(),
-            openai_apps_challenge: None,
+            well_known_dir: std::path::PathBuf::from("/nonexistent"),
             google_connected_apps_tokens: Vec::new(),
             access_ttl: Duration::from_secs(3600),
             refresh_ttl: Duration::from_secs(90 * 86400),
