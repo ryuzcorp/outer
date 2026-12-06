@@ -21,7 +21,7 @@ use crate::store::Store;
 pub const TEMPLATES_URL: &str = "https://github.com/ryuzcorp/vice";
 /// The pinned commit `outer templates sync` vendors. Repinning is a
 /// one-line change, then `outer templates sync`.
-pub const TEMPLATES_SHA: &str = "32cca330911b8189414ab7ed3473a5564b644f2f";
+pub const TEMPLATES_SHA: &str = "f105400374685067d6dc9510838ced1f87b17756";
 /// Outer's MCP instructions, written first into every materialized
 /// `AGENTS.md` ahead of the template's own file: `open_app` only shows the
 /// agent the first 40 lines, so the platform rules (no shell, MCP tools) and
@@ -106,6 +106,21 @@ pub async fn current_reference(store: &Store) -> anyhow::Result<Option<TemplateR
         None => Ok(None),
         Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
     }
+}
+
+/// Fail fast when the store's vendored templates are not the pinned ones:
+/// creating an app (or applying an example) from a stale bundle would only
+/// surface as a broken build. The operator fix is `outer templates sync`.
+/// Unit tests vendor synthetic repos, so the callers invoke this outside
+/// `cfg(test)`; the check itself is unit-tested below.
+pub(crate) fn ensure_pinned(reference: &TemplateRef) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        reference.sha == TEMPLATES_SHA && reference.source == TEMPLATES_URL,
+        "vendored templates are {} from {} (want {TEMPLATES_SHA} from {TEMPLATES_URL}); run `outer templates sync` to re-vendor",
+        reference.sha,
+        reference.source,
+    );
+    Ok(())
 }
 
 /// Key of the vendored bundle for `sha` in the store.
@@ -314,6 +329,10 @@ pub async fn materialize(
         )
     })?;
     let reference: TemplateRef = serde_json::from_slice(&bytes)?;
+    // A repin without a sync leaves a stale bundle behind: refuse before
+    // cloning anything. (Unit tests vendor synthetic repos, hence the gate.)
+    #[cfg(not(test))]
+    ensure_pinned(&reference)?;
     let tmp = tempfile::tempdir().context("template scratch dir")?;
     let bundle_path = tmp.path().join("templates.bundle");
     if !store
@@ -566,10 +585,19 @@ mod tests {
     #[tokio::test]
     async fn materialize_writes_outer_overlay_before_template_agents() {
         let store = Store::memory();
+        // Synthetic stand-ins for the templates' tool-neutral Start-here
+        // sections: they defer to host tools exactly like the real guides,
+        // so the digest below pins the no-contradiction contract.
         vendor_test_templates_with(
             &store,
-            &[("AGENTS.md", "# App template rules\n")],
-            &[("AGENTS.md", "# Website template rules\n")],
+            &[(
+                "AGENTS.md",
+                "# App template rules\n\nIf your host gives you tools instead of a shell, use those, and the host's own rules above this guide win.\n",
+            )],
+            &[(
+                "AGENTS.md",
+                "# Website template rules\n\nIf your host gives you tools instead of a shell, use those: they run the same scripts, and the host's own rules above this guide win.\n",
+            )],
             &[],
         )
         .await;
@@ -591,15 +619,34 @@ mod tests {
             agents.contains("coatx"),
             "overlay names the styling stack:\n{agents}"
         );
+        // The digest the agent sees (first 40 lines, see `open_app`): the
+        // overlay's "no shell" rule plus the template's deference, with none
+        // of the old shell contradictions.
+        let digest: Vec<&str> = agents.lines().take(40).collect();
+        let digest_text = digest.join("\n");
         assert!(
-            agents
-                .lines()
-                .take(40)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .contains("coatx"),
-            "the 40-line digest carries the styling rules"
+            digest_text
+                .contains("You edit this app through Outer's MCP tools — you have no shell."),
+            "digest carries the overlay's no-shell rule:\n{digest_text}"
         );
+        assert!(
+            digest_text.contains("the host's own rules above this guide win"),
+            "digest carries the template's deference to host rules:\n{digest_text}"
+        );
+        assert!(
+            digest_text.contains("coatx"),
+            "digest carries the styling stack:\n{digest_text}"
+        );
+        for marker in [
+            "there is no commit tool",
+            "Shell: `bun run dev`",
+            "shell commands",
+        ] {
+            assert!(
+                !digest_text.contains(marker),
+                "digest contradicts the overlay with {marker:?}:\n{digest_text}"
+            );
+        }
 
         let site = tempfile::tempdir().unwrap();
         materialize(&store, Template::Website, site.path())
@@ -616,6 +663,40 @@ mod tests {
         assert!(
             !agents.contains("# App template rules"),
             "no app files in a website:\n{agents}"
+        );
+    }
+
+    #[test]
+    fn ensure_pinned_accepts_the_pinned_reference() {
+        let reference = TemplateRef {
+            sha: TEMPLATES_SHA.to_string(),
+            bundle_key: format!("outer/templates/{TEMPLATES_SHA}.bundle"),
+            source: TEMPLATES_URL.to_string(),
+        };
+        ensure_pinned(&reference).unwrap();
+    }
+
+    #[test]
+    fn ensure_pinned_refuses_a_stale_sha_and_a_foreign_source() {
+        let stale = TemplateRef {
+            sha: "004537d93a5aa5aeeaa1fb12e52cce1bf458c7bb".to_string(),
+            bundle_key: "outer/templates/004537d.bundle".to_string(),
+            source: TEMPLATES_URL.to_string(),
+        };
+        let err = ensure_pinned(&stale).unwrap_err();
+        assert!(
+            err.to_string().contains("run `outer templates sync`"),
+            "stale sha names the fix: {err:#}"
+        );
+        let foreign = TemplateRef {
+            sha: TEMPLATES_SHA.to_string(),
+            bundle_key: "outer/templates/pin.bundle".to_string(),
+            source: "https://github.com/ryuzcorp/outer-templates".to_string(),
+        };
+        let err = ensure_pinned(&foreign).unwrap_err();
+        assert!(
+            err.to_string().contains("run `outer templates sync`"),
+            "foreign source names the fix: {err:#}"
         );
     }
 

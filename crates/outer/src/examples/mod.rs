@@ -204,6 +204,11 @@ async fn ensure_extracted(store: &Store, data_dir: &Path) -> anyhow::Result<Opti
     let Some(reference) = crate::templates::current_reference(store).await? else {
         return Ok(None);
     };
+    // Same stale-bundle guard as `materialize`: a repin without a sync must
+    // refuse here, before anything is extracted. (Unit tests vendor
+    // synthetic repos, hence the gate.)
+    #[cfg(not(test))]
+    crate::templates::ensure_pinned(&reference)?;
     let root = cache_root(data_dir);
     std::fs::create_dir_all(&root)?;
     let target = root.join(&reference.sha);

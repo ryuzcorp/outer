@@ -19,7 +19,7 @@ Reach for coatx recipes before hand-rolled styles:
 2. Use StyleX (`stylex.create` blocks next to the markup) only for layout (`flex`, `gap-*`, `max-w-*`) — never for what a recipe covers.
 3. Colors come from `coatx/tokens.stylex` (`colors.foreground`, `colors.mutedForeground`), never hardcoded hex. Mark faint text with `cardDescription()` or the muted token, never gray utilities.
 4. Ship `light` and `dark` modes only: coatx `theme(mode)` classes on `<html>` (see the template's `_theme.ts`); brand tokens through `brandThemeStyle()`. Switching needs no code.
-5. Keep the stylesheet order the template sets: the ui-sdk base layer first, then `coatx/styles.css`, then the app's own StyleX atoms. Never reorder.
+5. Keep the stylesheet order the template sets in `layout.tsx`: `ui-sdk-layer.css` first — it declares `@layer ui-sdk, coatx;` before everything, then nests the ui-sdk base under `layer(ui-sdk)` — then `coatx-layer.css`, which nests all of `coatx/styles.css` under `layer(coatx)`, then `app.css` (document defaults). The app's own top-level StyleX `priority*` layers emit last and always beat coatx on the same element. Never reorder: StyleX names layers by priority index per compile, so only this explicit nesting keeps the app above coatx.
 
 ## Lay out phones first
 
