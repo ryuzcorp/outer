@@ -1,7 +1,7 @@
 //! Copy-paste patterns served over the public `examples` MCP tool, and
 //! applied by `add_example` / `create_app {examples}`.
 //!
-//! The patterns live in `examples/` in the `outer-templates` repo, vendored
+//! The patterns live in `examples/` in the `vice` repo, vendored
 //! into the store as a git bundle at the pinned sha (see [`crate::templates`]).
 //! [`list`] and [`get`] extract only `examples/` into a cache dir under
 //! Outer's data dir, once per sha, and serve from there. A pinned sha with no

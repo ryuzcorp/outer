@@ -704,35 +704,64 @@ export type PageProps = InferProps<typeof loader>;
 ";
 
 const NOTES_PAGE: &str = "\
+import * as stylex from \"@stylexjs/stylex\";
 import { Form, useForm } from \"@ilha/void\";
+import { button } from \"coatx/button\";
+import { card, cardContent, cardDescription, cardHeader } from \"coatx/card\";
+import { fieldError } from \"coatx/field\";
+import { input, inputGroup } from \"coatx/input\";
+import { item, itemGroup } from \"coatx/item\";
 
 import { MAX_TEXT } from \"./_notes.ts\";
 import type { Props } from \"./notes.server.ts\";
 
+// Page chrome in StyleX (stack, title, row); surfaces are coatx recipes.
+const styles = stylex.create({
+  stack: {
+    display: \"flex\",
+    flexDirection: \"column\",
+    gap: \"1rem\",
+  },
+  title: {
+    margin: 0,
+    fontSize: \"1.875rem\",
+    lineHeight: 1.2,
+    fontWeight: 700,
+    letterSpacing: \"-0.02em\",
+  },
+  row: {
+    minWidth: 0,
+    flexGrow: 1,
+    overflowWrap: \"break-word\",
+  },
+});
+
 export default function Notes({ notes }: Props) {
   const add = useForm(\"/notes\" as string, { intent: \"add\", text: \"\" });
   return (
-    <div class=\"flex flex-col gap-5\">
-      <section class=\"card bg-base-100 shadow-sm\">
-        <div class=\"card-body gap-2\">
-          <h1 class=\"card-title text-2xl sm:text-3xl\">Notes</h1>
-          <p class=\"opacity-70\">A short list saved in this app's database.</p>
+    <div class={stylex.attrs(styles.stack).class}>
+      <section class={card()}>
+        <div class={cardHeader()}>
+          <h1 class={stylex.attrs(styles.title).class}>Notes</h1>
+          <p class={cardDescription()}>A short list saved in this app's database.</p>
         </div>
       </section>
-      <section aria-label=\"Notes\" class=\"card bg-base-100 shadow-sm\">
-        <div class=\"card-body gap-4\">
+      <section aria-label=\"Notes\" class={card()}>
+        <div class={cardContent()}>
           {notes.length ? (
-            <ul class=\"list rounded-box bg-base-200\">
+            <ul class={itemGroup()}>
               {notes.map((note) => (
-                <li key={note.id} class=\"list-row break-words\">
-                  {note.text}
+                <li key={note.id} class={item()}>
+                  <span class={stylex.attrs(styles.row).class}>{note.text}</span>
                 </li>
               ))}
             </ul>
           ) : (
-            <p role=\"status\" class=\"opacity-70\">Nothing here yet — add the first note below.</p>
+            <p role=\"status\" class={cardDescription()}>
+              Nothing here yet — add the first note below.
+            </p>
           )}
-          <Form form={add} class=\"join w-full\">
+          <Form form={add} class={inputGroup()}>
             <input
               name=\"text\"
               aria-label=\"New note\"
@@ -740,13 +769,13 @@ export default function Notes({ notes }: Props) {
               maxlength={MAX_TEXT}
               value={add.data.text}
               oninput={(event) => add.setData(\"text\", event.currentTarget.value)}
-              class=\"input join-item min-w-0 grow\"
+              class={input({ invalid: add.errors.text != null })}
             />
-            <button type=\"submit\" disabled={add.pending} class=\"btn btn-primary join-item\">
+            <button type=\"submit\" disabled={add.pending} class={button()}>
               {add.pending ? \"Adding…\" : \"Add\"}
             </button>
           </Form>
-          {add.errors.text ? <p class=\"text-error\">{add.errors.text}</p> : null}
+          {add.errors.text ? <p class={fieldError()}>{add.errors.text}</p> : null}
         </div>
       </section>
     </div>
@@ -759,7 +788,7 @@ const NOTES_NAV: &str = "\
 // desktop sidebar, and the phone tab bar. Adding a page means one new route
 // file plus one line here. Icons are Lucide icon nodes — pick any name from
 // https://lucide.dev/icons and import it; no new component needed.
-import { House, NotebookPen, Settings } from \"lucide\"; // outer:nav-icons
+import { House, NotebookPen, Settings } from \"lucide\"; // vice:nav-icons
 import type { IconNode } from \"lucide\";
 
 export interface NavItem {
@@ -770,7 +799,7 @@ export interface NavItem {
 
 export const NAV: readonly NavItem[] = [
   { href: \"/\", label: \"Home\", icon: House },
-  // outer:nav-items — add_example inserts pages above this line
+  // vice:nav-items — add_example inserts pages above this line
   { href: \"/notes\", label: \"Notes\", icon: NotebookPen },
   { href: \"/settings\", label: \"Settings\", icon: Settings },
 ];
@@ -878,31 +907,67 @@ export type PageProps = InferProps<typeof loader>;
 ";
 
 const TASKS_PAGE: &str = "\
+import * as stylex from \"@stylexjs/stylex\";
+import { Checkbox, CheckboxIndicator } from \"@ilha/ui-sdk/checkbox\";
 import { Form, useForm } from \"@ilha/void\";
+import { badge } from \"coatx/badge\";
+import { button } from \"coatx/button\";
+import { card, cardContent, cardDescription, cardHeader } from \"coatx/card\";
+import { checkbox, checkboxIndicator } from \"coatx/checkbox\";
+import { fieldError } from \"coatx/field\";
+import { input, inputGroup } from \"coatx/input\";
+import { item, itemGroup } from \"coatx/item\";
 
 import { MAX_TEXT } from \"./_tasks.ts\";
 import type { Task } from \"./tasks.server.ts\";
 import type { Props } from \"./tasks.server.ts\";
 
+// Page chrome in StyleX (stack, title, rows); surfaces are coatx recipes.
+const styles = stylex.create({
+  stack: {
+    display: \"flex\",
+    flexDirection: \"column\",
+    gap: \"1rem\",
+  },
+  title: {
+    margin: 0,
+    fontSize: \"1.875rem\",
+    lineHeight: 1.2,
+    fontWeight: 700,
+    letterSpacing: \"-0.02em\",
+  },
+  titleRow: {
+    display: \"flex\",
+    alignItems: \"center\",
+    justifyContent: \"space-between\",
+    gap: \"0.5rem\",
+  },
+  rowText: {
+    minWidth: 0,
+    flexGrow: 1,
+    overflowWrap: \"break-word\",
+  },
+});
+
 function ItemRow({ task }: { task: Task }) {
   const toggle = useForm(\"/tasks\" as string, { intent: \"toggle\", id: task.id });
+  const label = task.done ? `Mark ${task.text} as not done` : `Mark ${task.text} as done`;
   return (
-    <li class=\"list-row items-center gap-2\">
-      <Form form={toggle}>
-        <label class=\"flex min-h-11 min-w-11 cursor-pointer items-center justify-center\">
-          <input
-            type=\"checkbox\"
-            checked={task.done}
-            disabled={toggle.pending}
-            aria-label={task.done ? `Mark ${task.text} as not done` : `Mark ${task.text} as done`}
-            onchange={(event) => event.currentTarget.form?.requestSubmit()}
-            class=\"checkbox checkbox-primary\"
-          />
-        </label>
-      </Form>
-      <span class={`list-col-grow min-w-0 break-words ${task.done ? \"opacity-60 line-through\" : \"\"}`}>
-        {task.text}
-      </span>
+    <li class={item()}>
+      <Checkbox
+        checked={task.done}
+        disabled={toggle.pending}
+        aria-label={label}
+        onCheckedChange={() => void toggle.post()}
+        class={checkbox({ checked: task.done, disabled: toggle.pending })}
+      >
+        <CheckboxIndicator class={checkboxIndicator({ checked: task.done })}>✓</CheckboxIndicator>
+      </Checkbox>
+      {task.done ? (
+        <s class={stylex.attrs(styles.rowText).class}>{task.text}</s>
+      ) : (
+        <span class={stylex.attrs(styles.rowText).class}>{task.text}</span>
+      )}
     </li>
   );
 }
@@ -911,32 +976,34 @@ export default function Tasks({ tasks }: Props) {
   const add = useForm(\"/tasks\" as string, { intent: \"add\", text: \"\" });
   const done = tasks.filter((task) => task.done).length;
   return (
-    <div class=\"flex flex-col gap-5\">
-      <section class=\"card bg-base-100 shadow-sm\">
-        <div class=\"card-body gap-2\">
-          <div class=\"flex items-center justify-between gap-2\">
-            <h1 class=\"card-title text-2xl sm:text-3xl\">Tasks</h1>
+    <div class={stylex.attrs(styles.stack).class}>
+      <section class={card()}>
+        <div class={cardHeader()}>
+          <div class={stylex.attrs(styles.titleRow).class}>
+            <h1 class={stylex.attrs(styles.title).class}>Tasks</h1>
             {tasks.length ? (
-              <span role=\"status\" class=\"badge badge-primary shrink-0\">
+              <span role=\"status\" class={badge()}>
                 {done} of {tasks.length} done
               </span>
             ) : null}
           </div>
-          <p class=\"opacity-70\">A small list saved in this app's database.</p>
+          <p class={cardDescription()}>A small list saved in this app's database.</p>
         </div>
       </section>
-      <section aria-label=\"Tasks\" class=\"card bg-base-100 shadow-sm\">
-        <div class=\"card-body gap-4\">
+      <section aria-label=\"Tasks\" class={card()}>
+        <div class={cardContent()}>
           {tasks.length ? (
-            <ul class=\"list rounded-box bg-base-200\">
+            <ul class={itemGroup()}>
               {tasks.map((task) => (
                 <ItemRow key={task.id} task={task} />
               ))}
             </ul>
           ) : (
-            <p role=\"status\" class=\"opacity-70\">Nothing here yet — add the first task below.</p>
+            <p role=\"status\" class={cardDescription()}>
+              Nothing here yet — add the first task below.
+            </p>
           )}
-          <Form form={add} class=\"join w-full\">
+          <Form form={add} class={inputGroup()}>
             <input
               name=\"text\"
               aria-label=\"New task\"
@@ -944,13 +1011,13 @@ export default function Tasks({ tasks }: Props) {
               maxlength={MAX_TEXT}
               value={add.data.text}
               oninput={(event) => add.setData(\"text\", event.currentTarget.value)}
-              class=\"input join-item min-w-0 grow\"
+              class={input({ invalid: add.errors.text != null })}
             />
-            <button type=\"submit\" disabled={add.pending} class=\"btn btn-primary join-item\">
+            <button type=\"submit\" disabled={add.pending} class={button()}>
               {add.pending ? \"Adding…\" : \"Add\"}
             </button>
           </Form>
-          {add.errors.text ? <p class=\"text-error\">{add.errors.text}</p> : null}
+          {add.errors.text ? <p class={fieldError()}>{add.errors.text}</p> : null}
         </div>
       </section>
     </div>
@@ -963,7 +1030,7 @@ const TASKS_NAV: &str = "\
 // desktop sidebar, and the phone tab bar. Adding a page means one new route
 // file plus one line here. Icons are Lucide icon nodes — pick any name from
 // https://lucide.dev/icons and import it; no new component needed.
-import { House, ListChecks, Settings } from \"lucide\"; // outer:nav-icons
+import { House, ListChecks, Settings } from \"lucide\"; // vice:nav-icons
 import type { IconNode } from \"lucide\";
 
 export interface NavItem {
@@ -974,7 +1041,7 @@ export interface NavItem {
 
 export const NAV: readonly NavItem[] = [
   { href: \"/\", label: \"Home\", icon: House },
-  // outer:nav-items — add_example inserts pages above this line
+  // vice:nav-items — add_example inserts pages above this line
   { href: \"/tasks\", label: \"Tasks\", icon: ListChecks },
   { href: \"/settings\", label: \"Settings\", icon: Settings },
 ];

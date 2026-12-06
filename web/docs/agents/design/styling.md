@@ -1,34 +1,36 @@
 ---
-title: Style with daisyUI
-description: Use daisyUI components, layout-only Tailwind, and 360px-first responsive rules.
+title: Style with coatx and StyleX
+description: Use coatx recipes on ui-sdk parts for surfaces, StyleX for layout, and 360px-first responsive rules.
 ---
 
-## Use daisyUI components first
+## Use coatx recipes first
 
-Reach for daisyUI component classes before utilities:
+Reach for coatx recipes before hand-rolled styles:
 
-| Need | Classes |
+| Need | Recipe |
 | --- | --- |
-| Bar, card | `navbar`, `card card-body card-title` |
-| Actions, inputs | `btn btn-primary btn-ghost btn-sm`, `input` |
-| Groups, lists | `join join-item`, `list list-row list-col-grow` |
-| Feedback | `badge`, `alert alert-soft`, `text-error` |
-| Structure | `fieldset`, `footer`, `link` |
+| Bar, card | `card`, `cardHeader`, `cardTitle`, `cardDescription`, `cardContent` |
+| Actions, inputs | `button`, `input`, `inputGroup` |
+| Groups, lists | `buttonGroup`, `item`, `itemGroup` |
+| Feedback | `badge`, `alert`, `fieldError` |
+| Overlays, navigation | `dialog`, `menu`, `popover`, `tabs` |
 
-1. Use Tailwind utilities only for layout (`flex`, `gap-*`, `max-w-*`).
-2. Mark faint text with `opacity-70`, never gray color utilities.
-3. Ship `light` and `dark` themes only; switching needs no code.
+1. Behavior comes from `@ilha/ui-sdk` parts: one recipe class per part, static strings so server HTML and hydration match. `class={(state) => ...}` callbacks only for state-driven variants.
+2. Use StyleX (`stylex.create` blocks next to the markup) only for layout (`flex`, `gap-*`, `max-w-*`) — never for what a recipe covers.
+3. Colors come from `coatx/tokens.stylex` (`colors.foreground`, `colors.mutedForeground`), never hardcoded hex. Mark faint text with `cardDescription()` or the muted token, never gray utilities.
+4. Ship `light` and `dark` modes only: coatx `theme(mode)` classes on `<html>` (see the template's `_theme.ts`); brand tokens through `brandThemeStyle()`. Switching needs no code.
+5. Keep the stylesheet order the template sets: the ui-sdk base layer first, then `coatx/styles.css`, then the app's own StyleX atoms. Never reorder.
 
 ## Lay out phones first
 
 1. Keep `charset` and `viewport` meta tags first in `head`.
 2. Verify every page at 360px wide before desktop widths.
-3. Stack by default; spread out from `sm:` up (`grid grid-cols-1 sm:grid-cols-3`, `flex flex-col sm:flex-row`).
+3. Stack by default; spread out from `40rem`/`64rem` up.
 4. Use widths that fit the screen; never set fixed widths wider than 360px.
 5. Shorten long text with `truncate` or `break-words`.
 6. Wrap wide tables in `overflow-x-auto`.
-7. Use `btn` tap targets for primary actions and `w-full` inputs.
-8. Prefer `min-h-dvh` over `min-h-screen` so mobile browser bars never cut content.
+7. Use standard button sizes for primary actions and full-width inputs.
+8. Prefer `100dvh` over `100vh` so mobile browser bars never cut content.
 9. Keep fixed bottom UI (bottom nav, FABs, toasts, cookie bars) clear of the Free badge: offset with `bottom: calc(env(safe-area-inset-bottom) + var(--outer-badge-space, 0px))`. The proxy appends the badge (`#outer-badge`) to Free apps; Pro pages unset the variable so it falls back to 0. Never hide, cover, or restyle the badge.
 
 For the person-side walkthrough, see [Start from phones](/design/phones-first).

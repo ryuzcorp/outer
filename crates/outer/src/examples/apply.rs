@@ -6,28 +6,29 @@
 //! No filesystem or git here, so the TypeScript apply engine (slice T,
 //! `scripts/apply-example.ts`) and this one stay byte-identical on the same
 //! inputs: every formatting rule is pinned below and by the shared golden
-//! fixtures in `tests/fixtures/apply/` (a verbatim copy of outer-templates'
+//! fixtures in `tests/fixtures/apply/` (a verbatim copy of vice's
 //! `scripts/apply-fixtures/`), including every refusal message byte for byte.
-//!
 //! Formatting rules (both engines must match exactly):
 //!
-//! - Nav items insert above the `// outer:nav-items` marker at the marker's
+//! - Nav items insert above the `// vice:nav-items` marker at the marker's
 //!   own indentation, one per line:
 //!   `{ href: "/photos", label: "Photos", icon: Camera },`.
-//! - Nav icons merge into the braces on the `// outer:nav-icons` line,
+//! - Nav icons merge into the braces on the `// vice:nav-icons` line,
 //!   deduplicated and sorted byte-wise, joined with `", "`. An href already
 //!   in the file is skipped. Nav is app-only: a website apply with nav
 //!   refuses.
-//! - Binding lines insert above the `// outer:bindings` marker at the
+//! - Binding lines insert above the `// vice:bindings` marker at the
 //!   marker's own indentation, one key per line:
 //!   `r2_buckets: [{ binding: "PHOTOS", bucket_name: "photos" }],`.
 //!   Object keys sort byte-wise; entries join with `", "`. Keys insert in
 //!   byte-wise order per example. A key already in the file skips when its
 //!   normalised value is equal, refuses when it differs.
-//! - `dependencies` is not supported: an `example.json` carrying it is
+//!   `dependencies` is not supported: an `example.json` carrying it is
 //!   rejected by the loader, and neither engine touches `package.json`
 //!   (merging it needs order-preserving edits neither engine does, and
-//!   re-serialising would reorder the user's file).
+//!   re-serialising would reorder the user's file). `package.json` is still
+//!   read: the tree must carry a `coatx` dependency (see
+//!   [`LEGACY_APP_REFUSAL`]), or the apply refuses up front.
 //! - Migrations (`db/migrations/NNNN_*.sql`) renumber to the next free
 //!   numbers after the app's highest existing migration number, keeping
 //!   their relative (byte-wise path) order. Numbers pad to at least 4
@@ -90,12 +91,41 @@ fn refuse(message: impl Into<String>) -> Refusal {
     Refusal(message.into())
 }
 
+/// A tree that predates the VICE stack refuses every example, byte for byte
+/// like the TypeScript engine: pre-VICE apps have no `coatx` dependency in
+/// `package.json` and carry the old `outer:` markers, so even a file-only
+/// example would break their Tailwind/daisyUI build.
+pub const LEGACY_APP_REFUSAL: &str = "this app predates the VICE stack: package.json has no \"coatx\" dependency, so examples can't be applied. Copy the example's files by hand instead.";
+
+/// Whether `tree` proves it is a VICE app: its `package.json` names `coatx`
+/// in `dependencies` or `devDependencies`. A missing or unparsable
+/// `package.json` proves nothing, so it refuses too.
+fn has_coatx_dependency(tree: &BTreeMap<String, String>) -> bool {
+    let Some(package) = tree.get("package.json") else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(package) else {
+        return false;
+    };
+    ["dependencies", "devDependencies"].iter().any(|section| {
+        parsed
+            .get(section)
+            .and_then(|deps| deps.get("coatx"))
+            .is_some()
+    })
+}
+
 pub fn plan_apply(
     tree: &BTreeMap<String, String>,
     app_template: &str,
     examples: &[ExampleInput],
     requested: &[&str],
 ) -> Result<ApplyPlan, Refusal> {
+    // The VICE gate first: a legacy tree refuses before any other check,
+    // so even file-only examples name the hand-copy path.
+    if !has_coatx_dependency(tree) {
+        return Err(refuse(LEGACY_APP_REFUSAL));
+    }
     let known: HashMap<&str, &ExampleInput> = examples
         .iter()
         .map(|example| (example.name.as_str(), example))
@@ -378,12 +408,12 @@ fn apply_nav(nav_ts: &str, items: &[NavItem]) -> Result<(String, Vec<String>), R
 
     let icons_idx = nav_ts
         .lines()
-        .position(|line| line.contains("outer:nav-icons"))
-        .ok_or_else(|| manual("// outer:nav-icons"))?;
+        .position(|line| line.contains("vice:nav-icons"))
+        .ok_or_else(|| manual("// vice:nav-icons"))?;
     let items_idx = nav_ts
         .lines()
-        .position(|line| line.contains("outer:nav-items"))
-        .ok_or_else(|| manual("// outer:nav-items"))?;
+        .position(|line| line.contains("vice:nav-items"))
+        .ok_or_else(|| manual("// vice:nav-items"))?;
     let mut lines: Vec<String> = nav_ts.lines().map(str::to_string).collect();
     let trailing_newline = nav_ts.ends_with('\n');
     // Hrefs already in the file are skipped.
@@ -404,10 +434,10 @@ fn apply_nav(nav_ts: &str, items: &[NavItem]) -> Result<(String, Vec<String>), R
     let icons_line = lines[icons_idx].clone();
     let (open, close) = (icons_line.find('{'), icons_line.find('}'));
     let (Some(open), Some(close)) = (open, close) else {
-        return Err(manual("// outer:nav-icons"));
+        return Err(manual("// vice:nav-icons"));
     };
     if open >= close {
-        return Err(manual("// outer:nav-icons"));
+        return Err(manual("// vice:nav-icons"));
     }
     let mut icons: HashSet<String> = icons_line[open + 1..close]
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -478,10 +508,10 @@ fn apply_bindings(
 ) -> Result<String, Refusal> {
     let marker_idx = config
         .lines()
-        .position(|line| line.contains("outer:bindings"))
+        .position(|line| line.contains("vice:bindings"))
         .ok_or_else(|| {
             refuse(
-                "refusing to apply bindings: void.config.ts has no // outer:bindings marker (the config was restructured). Add the bindings by hand — see the example README \"Without add_example\"",
+                "refusing to apply bindings: void.config.ts has no // vice:bindings marker (the config was restructured). Add the bindings by hand — see the example README \"Without add_example\"",
             )
         })?;
     let mut lines: Vec<String> = config.lines().map(str::to_string).collect();

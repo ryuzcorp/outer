@@ -1,5 +1,5 @@
 // The nav in one place.
-import { House, Settings } from "lucide"; // outer:nav-icons
+import { House, Settings } from "lucide"; // vice:nav-icons
 import type { IconNode } from "lucide";
 
 export interface NavItem {
@@ -10,6 +10,6 @@ export interface NavItem {
 
 export const NAV: readonly NavItem[] = [
   { href: "/", label: "Home", icon: House },
-  // outer:nav-items — add_example inserts pages above this line
+  // vice:nav-items — add_example inserts pages above this line
   { href: "/settings", label: "Settings", icon: Settings },
 ];

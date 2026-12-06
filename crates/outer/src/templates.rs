@@ -1,7 +1,7 @@
 //! The vendored starter templates (spec §16): the interactive `app` (Ilha +
 //! Void) and the content-site `website` (Astro + Ilha islands).
 //!
-//! Both live in one repo, `ryuzcorp/outer-templates`, as `templates/app/` and
+//! Both live in one repo, `ryuzcorp/vice`, as `templates/app/` and
 //! `templates/website/`. `outer templates sync` pins that repo at one sha into
 //! the store as a git bundle plus a `current.json` pointer; app creation
 //! [`materialize`]s one template's folder into a fresh directory. No network
@@ -18,10 +18,17 @@ use crate::store::Store;
 
 /// Where the templates live upstream: one folder per template under
 /// `templates/`.
-pub const TEMPLATES_URL: &str = "https://github.com/ryuzcorp/outer-templates";
+pub const TEMPLATES_URL: &str = "https://github.com/ryuzcorp/vice";
 /// The pinned commit `outer templates sync` vendors. Repinning is a
 /// one-line change, then `outer templates sync`.
 pub const TEMPLATES_SHA: &str = "004537d93a5aa5aeeaa1fb12e52cce1bf458c7bb";
+/// Outer's MCP instructions, written first into every materialized
+/// `AGENTS.md` ahead of the template's own file: `open_app` only shows the
+/// agent the first 40 lines, so the platform rules (no shell, MCP tools) and
+/// the coatx + StyleX styling rules come before the template's own guide.
+const AGENTS_OVERLAY_APP: &str = include_str!("../templates/agents-app.md");
+/// Website half of [`AGENTS_OVERLAY_APP`].
+const AGENTS_OVERLAY_WEBSITE: &str = include_str!("../templates/agents-website.md");
 
 /// The store pointer to the vendored bundle.
 const CURRENT_KEY: &str = "outer/templates/current.json";
@@ -212,6 +219,9 @@ pub async fn sync(store: &Store, url: &str, sha: &str) -> anyhow::Result<Templat
     .await?;
     let bundle_path = tmp.path().join("templates.bundle");
     let bundle_str = bundle_path.to_string_lossy().into_owned();
+    // Bundle only the pinned commit (`HEAD` after the detached checkout
+    // above): `--all` would also sweep in docs or pages branches that share
+    // the repo but never belong in an app.
     run_git(
         &[
             "-C",
@@ -219,8 +229,7 @@ pub async fn sync(store: &Store, url: &str, sha: &str) -> anyhow::Result<Templat
             "bundle",
             "create",
             bundle_str.as_str(),
-            sha,
-            "--all",
+            "HEAD",
         ],
         None,
         &[],
@@ -289,7 +298,9 @@ fn copy_tree_contents(src: &Path, dest: &Path) -> anyhow::Result<()> {
 
 /// Read the `current.json` pointer, download the bundle, clone it, and copy
 /// `template`'s folder (without `.git`) into `dest_dir`, creating it when
-/// missing.
+/// missing. `AGENTS.md` in the fresh tree is Outer's overlay first, then
+/// the template's own `AGENTS.md`, so the `open_app` rules digest carries
+/// the platform instructions.
 pub async fn materialize(
     store: &Store,
     template: Template,
@@ -351,6 +362,23 @@ pub async fn materialize(
         template.dir()
     );
     copy_tree(&folder, dest_dir)?;
+    // Outer's platform rules first: `open_app` digests only the first 40
+    // lines of `AGENTS.md`, so the overlay (no shell, MCP tools, coatx +
+    // StyleX) leads and the template's own guide follows. A template with
+    // no `AGENTS.md` still gets the overlay.
+    let overlay = match template {
+        Template::App => AGENTS_OVERLAY_APP,
+        Template::Website => AGENTS_OVERLAY_WEBSITE,
+    };
+    let agents_path = dest_dir.join("AGENTS.md");
+    let template_agents = std::fs::read_to_string(&agents_path).unwrap_or_default();
+    let mut agents = String::with_capacity(overlay.len() + template_agents.len() + 1);
+    agents.push_str(overlay);
+    if !overlay.ends_with('\n') {
+        agents.push('\n');
+    }
+    agents.push_str(&template_agents);
+    std::fs::write(&agents_path, agents)?;
     Ok(reference)
 }
 
@@ -528,6 +556,58 @@ mod tests {
         assert!(
             !site.path().join("src/app.ts").exists(),
             "no app files in a website"
+        );
+    }
+
+    #[tokio::test]
+    async fn materialize_writes_outer_overlay_before_template_agents() {
+        let store = Store::memory();
+        vendor_test_templates_with(
+            &store,
+            &[("AGENTS.md", "# App template rules\n")],
+            &[("AGENTS.md", "# Website template rules\n")],
+            &[],
+        )
+        .await;
+        let app = tempfile::tempdir().unwrap();
+        materialize(&store, Template::App, app.path())
+            .await
+            .unwrap();
+        let agents = std::fs::read_to_string(app.path().join("AGENTS.md")).unwrap();
+        let overlay_at = agents
+            .find("You edit this app through Outer's MCP tools")
+            .expect("app overlay leads");
+        let template_at = agents.find("# App template rules").expect("template kept");
+        assert!(overlay_at < template_at, "overlay first:\n{agents}");
+        assert!(
+            agents.contains("coatx"),
+            "overlay names the styling stack:\n{agents}"
+        );
+        assert!(
+            agents
+                .lines()
+                .take(40)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .contains("coatx"),
+            "the 40-line digest carries the styling rules"
+        );
+
+        let site = tempfile::tempdir().unwrap();
+        materialize(&store, Template::Website, site.path())
+            .await
+            .unwrap();
+        let agents = std::fs::read_to_string(site.path().join("AGENTS.md")).unwrap();
+        let overlay_at = agents
+            .find("You edit this site through Outer's MCP tools")
+            .expect("website overlay leads");
+        let template_at = agents
+            .find("# Website template rules")
+            .expect("template kept");
+        assert!(overlay_at < template_at, "overlay first:\n{agents}");
+        assert!(
+            !agents.contains("# App template rules"),
+            "no app files in a website:\n{agents}"
         );
     }
 

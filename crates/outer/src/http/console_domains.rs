@@ -17,7 +17,7 @@
 //! (spec §7.4), and the card itself only renders for owners. Errors carry
 //! the `{error, message, user_message?}` MCP shape via
 //! [`super::console_actions::tool_response`], so the UI shows `user_message`
-//! in an `alert`. Mutations confirm in a daisyUI modal first.
+//! in an `alert`. Mutations confirm in a `dialog` first.
 
 use std::time::Instant;
 

@@ -9344,9 +9344,9 @@ async fn draft_stale_expect_blob_conflicts_at_stage() {
 /// apply-examples behaviour tests: `add_example`, `create_app {examples}`
 /// and the slimmer `examples` shape, against a vendored templates repo that
 /// carries markers plus `passkeys`/`photos` (app) and `newsletter` (website).
-const APPLY_NAV: &str = "import { House, Settings } from \"lucide\"; // outer:nav-icons\nimport type { LucideIcon } from \"lucide\";\n\nexport const NAV: readonly NavItem[] = [\n  { href: \"/\", label: \"Home\", icon: House },\n  // outer:nav-items\n  { href: \"/settings\", label: \"Settings\", icon: Settings },\n];\n";
-const APPLY_VOID: &str = "export default {\n  cloudflare: {\n    // outer:bindings\n  },\n};\n";
-const APPLY_PACKAGE: &str = "{\n  \"name\": \"seed\",\n  \"private\": true\n}\n";
+const APPLY_NAV: &str = "import { House, Settings } from \"lucide\"; // vice:nav-icons\nimport type { LucideIcon } from \"lucide\";\n\nexport const NAV: readonly NavItem[] = [\n  { href: \"/\", label: \"Home\", icon: House },\n  // vice:nav-items\n  { href: \"/settings\", label: \"Settings\", icon: Settings },\n];\n";
+const APPLY_VOID: &str = "export default {\n  cloudflare: {\n    // vice:bindings\n  },\n};\n";
+const APPLY_PACKAGE: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
 
 async fn setup_apply() -> (McpState, Codes) {
     let dir = tempfile::tempdir().unwrap();
