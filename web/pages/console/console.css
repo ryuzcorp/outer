@@ -68,3 +68,51 @@ body {
    table headers, counts), semibold for headings and primary labels.
    font-mono (Geist Mono) is for code/logs/timestamps/hashes and machine
    identifiers (slugs, SHAs, paths, URLs, key names) only — never prose. */
+
+/* Skip link: off-screen until focused. */
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: 8px 14px;
+  border-radius: 0 0 10px 10px;
+  font-weight: 600;
+}
+
+.skip-link:focus {
+  left: 12px;
+}
+
+/* Shell tooltips: every rail trigger and icon button carries its hint in
+   `data-tip` (the triggers are anchors, and ui-sdk `TooltipTrigger`
+   renders a `button`, so the `Tooltip` parts cannot wrap them). One
+   plain-CSS rule covers all twelve usages, including the peer-owned
+   `CopyButton`, with no dependency and no positioning JS. All shell tips
+   open on the inline-end (right) side; the account menu's upward flip
+   the old CSS did is gone — the `Popover` parts flip and shift the
+   menus themselves when the viewport is short. */
+[data-tip] {
+  position: relative;
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  inset-inline-start: calc(100% + 8px);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 60;
+  max-width: 16rem;
+  background-color: light-dark(#121110, #f3f1ec);
+  color: light-dark(#f3f1ec, #121110);
+  padding: 0.375rem 0.625rem;
+  border-radius: 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: break-word;
+  pointer-events: none;
+}

@@ -11,12 +11,12 @@ const dark = themeClasses("dark");
 <!doctype html>
 <html
   lang="en"
-  class={light.coatx}
+  class={`${light.coatx} ${light.outer}`}
+  data-theme="outer"
   data-theme-coatx-light={light.coatx}
   data-theme-coatx-dark={dark.coatx}
   data-theme-outer-light={light.outer}
   data-theme-outer-dark={dark.outer}
-  data-mode="light"
 >
   <head>
     <meta charset="utf-8" />
@@ -27,17 +27,22 @@ const dark = themeClasses("dark");
     <meta name="robots" content="noindex, nofollow" />
     <meta name="description" content="Your Outer apps: status, metrics and agent activity." />
     <title>Console · Outer</title>
-    <!-- Apply the OS mode before first paint so dark never flashes light.
-      The class lists ride on the root's own data attributes (coatx/StyleX
-      hash them at build time), so this swaps without knowing their values.
-      `colorScheme` goes through CSSOM (allowed by the CSP: no `style=`
-      attribute is written). The Console island re-runs the same swap on
-      mount and follows later OS changes. -->
+    <!-- Apply the mode before first paint so dark never flashes light.
+      `data-theme` ("outer" | "outer-dark") is the single source of truth:
+      any value containing "dark" (verification tooling forces
+      "outer-dark") wins, otherwise the OS decides and the attribute is
+      synced to it. The class lists ride on the root's own data attributes
+      (coatx/StyleX hash them at build time), so this swaps without knowing
+      their values. `colorScheme` goes through CSSOM (allowed by the CSP:
+      no `style=` attribute is written). The Console island re-runs the
+      same sync on mount and follows later OS changes. -->
     <script is:inline>
       try {
         var root = document.documentElement;
-        var darkMode =
-          window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var forced = root.getAttribute("data-theme") || "";
+        var darkMode = /dark/i.test(forced) ||
+          (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        root.setAttribute("data-theme", darkMode ? "outer-dark" : "outer");
         var pairs = [
           [root.dataset.themeCoatxLight, root.dataset.themeCoatxDark],
           [root.dataset.themeOuterLight, root.dataset.themeOuterDark],
