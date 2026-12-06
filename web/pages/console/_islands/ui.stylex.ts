@@ -18,7 +18,7 @@ import { colors } from "coatx/tokens.stylex";
 import { statusTokens } from "./theme.stylex.ts";
 
 /** Resolve StyleX atoms to a class string. Never emits `style`. */
-export function x(...styles: Parameters<typeof stylex.props>): string {
+export function x(...styles: Array<stylex.StyleXStyles | false | null | undefined>): string {
   return stylex.props(...styles).className ?? "";
 }
 
