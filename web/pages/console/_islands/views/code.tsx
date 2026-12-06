@@ -9,8 +9,25 @@
 // scripts/styles, so a highlighter would churn the bundle and the CSP for
 // cosmetic value. Plain monospace with line numbers keeps every byte
 // server-rendered and the CSP intact.
+import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
-import { ariaState } from "../popover.ts";
+
+import { alert } from "coatx/alert";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { card } from "coatx/card";
+import { checkbox, checkboxIndicator } from "coatx/checkbox";
+import { colors } from "coatx/tokens.stylex";
+import { field } from "coatx/field";
+import { label } from "coatx/label";
+import { nativeSelect } from "coatx/native-select";
+import { skeleton } from "coatx/skeleton";
+import { tabs, tabsList, tabsTab } from "coatx/tabs";
+import { Checkbox, CheckboxIndicator } from "@ilha/ui-sdk/checkbox";
+import { Tabs, TabsList, TabsTab } from "@ilha/ui-sdk/tabs";
+
+import { x, ui } from "../ui.stylex.ts";
+import { statusTokens } from "../theme.stylex.ts";
 
 import {
   shortSha,
@@ -32,25 +49,121 @@ import { DeploysIcon } from "../icons.tsx";
 
 const [treeAction, fileAction, historyAction, diffAction, compareAction] = actions;
 
+const s = stylex.create({
+  anchor: {
+    color: colors.primary,
+    cursor: "pointer",
+    ":hover": { textDecoration: "underline" },
+  },
+  badgeOk: {
+    alignItems: "center",
+    backgroundColor: "color-mix(in oklab, #1e7a4c 14%, transparent)",
+    borderRadius: "9999px",
+    color: statusTokens.success,
+    display: "inline-flex",
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    paddingBlock: "0.125rem",
+    paddingInline: "0.5rem",
+    whiteSpace: "nowrap",
+  },
+  badgeWarn: {
+    alignItems: "center",
+    backgroundColor: "color-mix(in oklab, #94620c 14%, transparent)",
+    borderRadius: "9999px",
+    color: statusTokens.warning,
+    display: "inline-flex",
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    paddingBlock: "0.125rem",
+    paddingInline: "0.5rem",
+    whiteSpace: "nowrap",
+  },
+  changeList: { display: "flex", flexDirection: "column", listStyle: "none", margin: 0, padding: 0 },
+  changeRow: { alignItems: "center", display: "flex", fontSize: "13px", gap: "0.5rem" },
+  codeGrid: {
+    display: "grid",
+    gap: "1rem",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    "@media (min-width: 1024px)": { gridTemplateColumns: "minmax(0, 1fr) minmax(0, 2fr)" },
+  },
+  diffAdd: { backgroundColor: "color-mix(in oklab, #1e7a4c 12%, transparent)" },
+  diffDel: { backgroundColor: "color-mix(in oklab, #b4321f 12%, transparent)" },
+  diffHunk: { opacity: 0.6 },
+  filePane: {
+    "@media (min-width: 1024px)": {
+      borderLeftColor: colors.border,
+      borderLeftStyle: "solid",
+      borderLeftWidth: "1px",
+      paddingLeft: "1rem",
+    },
+  },
+  hideSm: { "@media (max-width: 639px)": { display: "none" } },
+  iconCircle: { backgroundColor: colors.muted, height: "2.75rem", width: "2.75rem" },
+  mb2: { marginBottom: "0.5rem" },
+  pt3: { paddingTop: "0.75rem" },
+  scrollMt: { scrollMarginTop: "1rem" },
+  skelLg: { height: "7rem" },
+  skelMd: { height: "5rem" },
+  skelSm: { height: "2.25rem" },
+  skelXl: { height: "16rem" },
+  tabCap: { textTransform: "capitalize" },
+  treeFile: {
+    alignItems: "center",
+    backgroundColor: "transparent",
+    borderStyle: "none",
+    borderWidth: 0,
+    borderRadius: "0.375rem",
+    cursor: "pointer",
+    display: "flex",
+    fontSize: "13px",
+    gap: "0.5rem",
+    minWidth: 0,
+    paddingBlock: "0.25rem",
+    paddingInline: "0.5rem",
+    textAlign: "left",
+    width: "100%",
+    ":hover": { backgroundColor: colors.muted },
+  },
+  treeFileOn: { backgroundColor: colors.muted, fontWeight: 600 },
+  treeList: { listStyle: "none", margin: 0, minWidth: 0, padding: 0 },
+  treeScroll: { maxHeight: "480px" },
+  treeSub: { paddingLeft: "0.75rem" },
+  treeSummary: {
+    borderRadius: "0.375rem",
+    cursor: "pointer",
+    fontSize: "13px",
+    fontWeight: 500,
+    minWidth: 0,
+    paddingBlock: "0.25rem",
+    paddingInline: "0.5rem",
+    ":hover": { backgroundColor: colors.muted },
+  },
+  versionBar: {
+    "@media (min-width: 640px)": { alignItems: "center", flexDirection: "row" },
+  },
+  w10: { width: "2.5rem" },
+});
+
 function Loading({ label }: { label: string }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3" role="status" aria-label={label}>
-      <div class="skeleton rounded-box h-28 w-full" aria-hidden="true" />
-      <div class="skeleton rounded-box h-64 w-full" aria-hidden="true" />
-      <span class="sr-only">Loading…</span>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)} role="status" aria-label={label}>
+      <div class={`${skeleton()} ${x(ui.wFull, s.skelLg)}`} aria-hidden="true" />
+      <div class={`${skeleton()} ${x(ui.wFull, s.skelXl)}`} aria-hidden="true" />
+      <span class={x(ui.srOnly)}>Loading…</span>
     </div>
   );
 }
 
 function Err({ message, onRetry }: { message: string; onRetry?: () => void }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="alert alert-error alert-soft min-w-0" role="alert">
-        <span class="min-w-0 break-words">Couldn't load this view: {message}</span>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+        <span class={x(ui.minW0, ui.breakWords)}>Couldn't load this view: {message}</span>
       </div>
       {onRetry && (
-        <div class="min-w-0">
-          <button type="button" class="btn btn-sm" onclick={onRetry}>
+        <div class={x(ui.minW0)}>
+          <button type="button" class={button({ size: "sm", variant: "outline" })} onclick={onRetry}>
             Retry
           </button>
         </div>
@@ -61,13 +174,13 @@ function Err({ message, onRetry }: { message: string; onRetry?: () => void }) {
 
 function Empty({ title, children }: { title: string; children?: unknown }) {
   return (
-    <section class="card card-border bg-base-100 min-w-0" role="status" aria-label={title}>
-      <div class="card-body items-center gap-2 py-8 text-center">
-        <span class="bg-base-200 flex h-11 w-11 items-center justify-center rounded-full opacity-70" aria-hidden="true">
+    <section class={`${card()} ${x(ui.minW0)}`} role="status" aria-label={title}>
+      <div class={x(ui.minW0, ui.flexCol, ui.itemsCenter, ui.gap2, ui.py8, ui.textCenter)}>
+        <span class={x(s.iconCircle, ui.flex, ui.itemsCenter, ui.justifyCenter, ui.roundedFull, ui.opacity70)} aria-hidden="true">
           <DeploysIcon />
         </span>
-        <h3 class="m-0 min-w-0 text-base font-semibold">{title}</h3>
-        {children && <p class="m-0 min-w-0 text-sm opacity-60">{children}</p>}
+        <h3 class={x(ui.m0, ui.minW0, ui.textBase, ui.fontSemibold)}>{title}</h3>
+        {children && <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>{children}</p>}
       </div>
     </section>
   );
@@ -85,15 +198,15 @@ export function fmtSize(size: number): string {
 
 function statusBadge(status: string): string {
   if (status === "A") {
-    return "badge-success";
+    return x(s.badgeOk);
   }
   if (status === "D") {
-    return "badge-error";
+    return badge({ variant: "destructive" });
   }
   if (status === "M") {
-    return "badge-warning";
+    return x(s.badgeWarn);
   }
-  return "badge-neutral";
+  return badge({ variant: "secondary" });
 }
 
 // --- File tree ---------------------------------------------------------------
@@ -151,13 +264,13 @@ function TreeNodes({
   onSelect: (path: string) => void;
 }) {
   return (
-    <ul class={`m-0 min-w-0 list-none p-0${depth > 0 ? " pl-3" : ""}`}>
+    <ul class={depth > 0 ? x(s.treeList, s.treeSub) : x(s.treeList)}>
       {nodes.map((node) =>
         node.size === null ? (
-          <li key={node.path} class="min-w-0">
-            <details open={depth < 2} class="min-w-0">
+          <li key={node.path} class={x(ui.minW0)}>
+            <details open={depth < 2} class={x(ui.minW0)}>
               <summary
-                class="min-w-0 cursor-pointer truncate rounded-field px-2 py-1 text-[13px] font-medium hover:bg-base-200"
+                class={`${x(s.treeSummary)} ${x(ui.truncate)}`}
                 title={node.path}
               >
                 {node.name}/
@@ -166,15 +279,15 @@ function TreeNodes({
             </details>
           </li>
         ) : (
-          <li key={node.path} class="min-w-0">
+          <li key={node.path} class={x(ui.minW0)}>
             <button
               type="button"
-              class={`flex w-full min-w-0 items-center gap-2 rounded-field px-2 py-1 text-left text-[13px] hover:bg-base-200${selected === node.path ? " bg-base-200 font-semibold" : ""}`}
+              class={selected === node.path ? x(s.treeFile, s.treeFileOn) : x(s.treeFile)}
               title={`${node.path} (${fmtSize(node.size)})`}
               onclick={() => onSelect(node.path)}
             >
-              <span class="min-w-0 flex-1 truncate font-mono">{node.name}</span>
-              <span class="shrink-0 text-xs opacity-50">{fmtSize(node.size)}</span>
+              <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)}>{node.name}</span>
+              <span class={x(ui.shrink0, ui.textXs, ui.opacity50)}>{fmtSize(node.size)}</span>
             </button>
           </li>
         ),
@@ -203,13 +316,13 @@ function splitSections(patch: string): { path: string; lines: string[] }[] {
 
 function diffLineClass(line: string): string {
   if (line.startsWith("+") && !line.startsWith("+++")) {
-    return "bg-success/10";
+    return x(s.diffAdd);
   }
   if (line.startsWith("-") && !line.startsWith("---")) {
-    return "bg-error/10";
+    return x(s.diffDel);
   }
   if (line.startsWith("@@")) {
-    return "opacity-60";
+    return x(s.diffHunk);
   }
   return "";
 }
@@ -217,7 +330,7 @@ function diffLineClass(line: string): string {
 function DiffSection({ path, lines }: { path: string; lines: string[] }) {
   const big = lines.length > 120;
   const body = (
-    <ol class="log-list m-0" aria-label={`Patch for ${path}`}>
+    <ol class={`log-list ${x(ui.m0)}`} aria-label={`Patch for ${path}`}>
       {lines.map((line, i) => (
         <li key={i} class={`log-line ${diffLineClass(line)}`}>
           <code>{line === "" ? " " : line}</code>
@@ -229,8 +342,8 @@ function DiffSection({ path, lines }: { path: string; lines: string[] }) {
     return body;
   }
   return (
-    <details class="min-w-0">
-      <summary class="btn btn-sm mb-2" title={`Show all ${lines.length} patch lines for ${path}`}>
+    <details class={x(ui.minW0)}>
+      <summary class={`${button({ size: "sm", variant: "outline" })} ${x(s.mb2)}`} title={`Show all ${lines.length} patch lines for ${path}`}>
         Show all {lines.length} lines
       </summary>
       {body}
@@ -438,19 +551,19 @@ export function CodeView({
   const pickerValue = sha ?? "";
 
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center" aria-label="Version">
-        <label class="form-control min-w-0 flex-1" for="code-version">
-          <span class="label min-w-0">
-            <span class="label-text truncate" title="The repo version to browse (recent commits with their deploy status)">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={`${x(ui.minW0, ui.flex, ui.flexCol, ui.gap2, s.versionBar)}`} aria-label="Version">
+        <label class={`${field()} ${x(ui.minW0, ui.flex1)}`} for="code-version">
+          <span class={`${label()} ${x(ui.minW0)}`}>
+            <span class={x(ui.truncate)} title="The repo version to browse (recent commits with their deploy status)">
               Version{live && sha === live ? " · live" : ""}
             </span>
           </span>
-          {historyPanel.kind === "loading" && <div class="skeleton h-9 w-full" aria-hidden="true" />}
+          {historyPanel.kind === "loading" && <div class={`${skeleton()} ${x(ui.wFull, s.skelSm)}`} aria-hidden="true" />}
           {historyPanel.kind === "error" && (
-            <p class="m-0 min-w-0 break-words text-sm text-error" role="alert">
-              Couldn't load versions: {historyPanel.message}{" "}
-              <button type="button" class="btn btn-xs" onclick={() => void loadHistory()}>
+            <p class={`${x(ui.m0, ui.minW0, ui.breakWords, ui.textSm)}`} role="alert">
+              <span class={x(ui.dangerText)}>Couldn&apos;t load versions: {historyPanel.message}</span>{" "}
+              <button type="button" class={button({ size: "xs", variant: "outline" })} onclick={() => void loadHistory()}>
                 Retry
               </button>
             </p>
@@ -458,7 +571,7 @@ export function CodeView({
           {historyPanel.kind === "ready" && (
             <select
               id="code-version"
-              class="select select-bordered select-sm w-full min-w-0"
+              class={`${nativeSelect({ size: "sm" })} ${x(ui.wFull, ui.minW0)}`}
               value={pickerValue}
               onchange={(e: Event) => {
                 const value = (e.target as HTMLSelectElement).value;
@@ -481,35 +594,35 @@ export function CodeView({
             </select>
           )}
         </label>
-        <div class="tabs tabs-box shrink-0" role="tablist" aria-label="Code sections">
-          {(["files", "changes"] as const).map((id) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={ariaState(initialTab === id)}
-              class={`tab shrink-0 capitalize${initialTab === id ? " tab-active" : ""}`}
-              onclick={() => switchTab(id)}
-            >
-              {id}
-            </button>
-          ))}
-        </div>
+        <Tabs value={initialTab} onValueChange={(v) => { if (v === "files" || v === "changes") switchTab(v); }} class={tabs()} aria-label="Code sections">
+          <TabsList class={tabsList()}>
+            <TabsTab value="files" class={(st) => `${tabsTab({ selected: st.selected })} ${x(s.tabCap)}`}>
+              files
+            </TabsTab>
+            <TabsTab value="changes" class={(st) => `${tabsTab({ selected: st.selected })} ${x(s.tabCap)}`}>
+              changes
+            </TabsTab>
+          </TabsList>
+        </Tabs>
       </div>
       {initialTab === "changes" && live && sha && sha !== live && (
-        <label class="label min-w-0 cursor-pointer justify-start gap-2">
-          <input
-            type="checkbox"
-            class="checkbox checkbox-sm shrink-0"
+        <label class={x(ui.minW0, ui.flex, ui.itemsCenter, ui.gap2, ui.cursorPointer)}>
+          <Checkbox
             checked={compareOn()}
-            onchange={() => toggleCompare()}
-          />
-          <span class="label-text min-w-0 truncate" title={`Diff this version against the live sha ${shortSha(live)}`}>
+            onCheckedChange={() => toggleCompare()}
+            aria-label={`Diff this version against the live sha ${shortSha(live ?? "")}`}
+            class={(st) => checkbox({ checked: st.checked })}
+          >
+            <CheckboxIndicator keepMounted class={(st) => checkboxIndicator({ checked: st.checked })}>
+              ✓
+            </CheckboxIndicator>
+          </Checkbox>
+          <span class={`${label()} ${x(ui.minW0, ui.truncate)}`} title={`Diff this version against the live sha ${shortSha(live)}`}>
             Compare with live ({shortSha(live)})
           </span>
         </label>
       )}
-      <div class="border-base-300 border-t" aria-hidden="true" />
+      <div class={x(ui.borderT, ui.hairline)} aria-hidden="true" />
       {initialTab === "files" ? (
         <FilesTab
           tree={treePanel}
@@ -559,29 +672,29 @@ function FilesTab({
   }
   const nodes = buildTree(tree.value.files);
   return (
-    <div class="flex min-w-0 flex-col gap-3">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       {tree.value.truncated && (
-        <p class="alert alert-warning alert-soft m-0 min-w-0 text-[13px]" role="note">
-          <span class="min-w-0 break-words">
+        <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+          <span class={x(ui.minW0, ui.breakWords)}>
             Listing cut at {tree.value.files.length.toLocaleString()} files — narrow it with a version that touches fewer paths.
           </span>
         </p>
       )}
-      <div class="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-3">
-        <div class="min-w-0 lg:col-span-1" aria-label="File tree">
-          <h2 class="m-0 min-w-0 truncate text-base font-semibold" title={`${tree.value.files.length.toLocaleString()} files at ${tree.value.sha}`}>
+      <div class={`${x(ui.minW0, s.codeGrid)}`}>
+        <div class={x(ui.minW0)} aria-label="File tree">
+          <h2 class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={`${tree.value.files.length.toLocaleString()} files at ${tree.value.sha}`}>
             Files{" "}
-            <span class="opacity-60">({tree.value.files.length.toLocaleString()})</span>
+            <span class={x(ui.opacity60)}>({tree.value.files.length.toLocaleString()})</span>
           </h2>
           {nodes.length === 0 ? (
-            <p class="m-0 min-w-0 text-sm opacity-60">This version has no files.</p>
+            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>This version has no files.</p>
           ) : (
-            <div class="code-fill-tree max-h-[480px] min-w-0 overflow-auto">
+            <div class={`code-fill-tree ${x(ui.minW0, ui.overflowAuto, s.treeScroll)}`}>
               <TreeNodes nodes={nodes} depth={0} selected={filePath} onSelect={onSelect} />
             </div>
           )}
         </div>
-        <div class="min-w-0 lg:col-span-2 lg:border-l lg:border-base-300 lg:pl-4">
+        <div class={`${x(ui.minW0, s.filePane)}`}>
           <FileViewer file={file} filePath={filePath} wrap={wrap} onToggleWrap={onToggleWrap} onRetry={onRetry} />
         </div>
       </div>
@@ -604,7 +717,7 @@ function FileViewer({
 }) {
   if (!filePath) {
     return (
-      <p class="m-0 min-w-0 text-sm opacity-60" aria-label="File viewer">
+      <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)} aria-label="File viewer">
         Pick a file to read it.
       </p>
     );
@@ -623,59 +736,68 @@ function FileViewer({
     lines.pop();
   }
   return (
-    <div class="flex min-w-0 flex-col gap-2" aria-label={`File ${value.path}`}>
-      <div class="min-w-0">
-        <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 class="m-0 min-w-0 flex-1 truncate font-mono text-sm font-semibold" title={value.path}>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap2)} aria-label={`File ${value.path}`}>
+      <div class={x(ui.minW0)}>
+        <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+          <h2 class={x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.fontMono, ui.textSm, ui.fontSemibold)} title={value.path}>
             {value.path}
           </h2>
           {value.kind === "text" && <CopyButton value={value.text ?? ""} label="Copy file contents" />}
           {value.kind === "text" && value.text && (
             <button
               type="button"
-              class="btn btn-sm shrink-0"
+              class={`${button({ size: "sm", variant: "outline" })} ${x(ui.shrink0)}`}
               title="Download this version of the file"
               onclick={() => downloadFile(value.path, value.text ?? "")}
             >
               Download
             </button>
           )}
-          <label class="label shrink-0 cursor-pointer gap-2" title="Wrap long lines">
-            <span class="label-text text-xs">Wrap</span>
-            <input type="checkbox" class="checkbox checkbox-sm" checked={wrap} onchange={onToggleWrap} />
+          <label class={x(ui.shrink0, ui.flex, ui.itemsCenter, ui.gap2, ui.cursorPointer)} title="Wrap long lines">
+            <span class={`${label()} ${x(ui.textXs)}`}>Wrap</span>
+            <Checkbox
+              checked={wrap}
+              onCheckedChange={() => onToggleWrap()}
+              aria-label="Wrap long lines"
+              class={(st) => checkbox({ checked: st.checked })}
+            >
+              <CheckboxIndicator keepMounted class={(st) => checkboxIndicator({ checked: st.checked })}>
+                ✓
+              </CheckboxIndicator>
+            </Checkbox>
           </label>
         </div>
-        <p class="m-0 min-w-0 truncate text-xs opacity-60" title={`SHA ${value.sha}`}>
+        <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={`SHA ${value.sha}`}>
           {shortSha(value.sha)} · {fmtSize(value.size)}
           {value.total_lines !== undefined && ` · ${value.total_lines.toLocaleString()} lines`}
         </p>
         {value.kind === "binary" && (
-          <p class="alert alert-soft m-0 min-w-0 text-[13px]" role="note">
-            <span class="min-w-0 break-words">
+          <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+            <span class={x(ui.minW0, ui.breakWords)}>
               Binary file ({fmtSize(value.size)}) — not shown. Only the type and size leave the server.
             </span>
           </p>
         )}
         {value.kind === "too_large" && (
-          <p class="alert alert-warning alert-soft m-0 min-w-0 text-[13px]" role="note">
-            <span class="min-w-0 break-words">
+          <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+            <span class={x(ui.minW0, ui.breakWords)}>
               {value.path} is {fmtSize(value.size)}, over the 256 KiB read cap — not shown. Pick a smaller file or an earlier version.
             </span>
           </p>
         )}
         {value.kind === "text" && (
-          <div class="min-w-0">
+          <div class={x(ui.minW0)}>
             {value.truncated && (
-              <p class="alert alert-warning alert-soft m-0 mb-2 min-w-0 text-[13px]" role="note">
-                <span class="min-w-0 break-words">
+              <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2, s.mb2)}`} role="note">
+                <span class={x(ui.minW0, ui.breakWords)}>
                   Shown text cut at 64 KiB of {fmtSize(value.size)} — the rest stays on the server.
                 </span>
               </p>
             )}
-            <ol class="log-list code-fill-lines m-0" aria-label={`Contents of ${value.path}`}>
+            <ol class={`log-list code-fill-lines ${x(ui.m0)}`} aria-label={`Contents of ${value.path}`}>
               {lines.map((line, i) => (
                 <li key={i} class={`log-line${wrap ? "" : " is-nowrap"}`}>
-                  <span class="log-stream w-10 shrink-0 text-right" aria-hidden="true">
+                  <span class={`log-stream ${x(ui.shrink0, ui.textRight, s.w10)}`} aria-hidden="true">
                     {i + 1}
                   </span>
                   <code>{line === "" ? " " : line}</code>
@@ -731,25 +853,25 @@ function ChangesTab({
   const sections = splitSections(shown.patch);
   const sectionByPath = new Map(sections.map((s, i) => [s.path, i]));
   return (
-    <div class="flex min-w-0 flex-col gap-4">
-      <div class="flex min-w-0 flex-col gap-1 text-[13px]" aria-label="Commit">
-        <div class="flex min-w-0 items-center gap-2">
-          <span class="min-w-0 flex-1 truncate font-mono" title={value.commit.sha}>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap4)}>
+      <div class={`${x(ui.minW0, ui.flexCol, ui.gap1, ui.textSm2)}`} aria-label="Commit">
+        <div class={x(ui.minW0, ui.flex, ui.itemsCenter, ui.gap2)}>
+          <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={value.commit.sha}>
             {shortSha(value.commit.sha)}
           </span>
           <CopyButton value={value.commit.sha} label="Copy full SHA" />
         </div>
-        <p class="m-0 min-w-0 break-words font-medium" title={value.commit.message}>
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.fontMedium)} title={value.commit.message}>
           {value.commit.message || "(no message)"}
         </p>
-        <p class="m-0 min-w-0 truncate text-xs opacity-60" title={`${value.commit.author} <${value.commit.email}> · ${when(value.commit.at * 1000)}`}>
+        <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={`${value.commit.author} <${value.commit.email}> · ${when(value.commit.at * 1000)}`}>
           {value.commit.author} · {timeAgo(value.commit.at * 1000)}
         </p>
-        <p class="m-0 min-w-0 truncate text-xs opacity-60" title={value.parent ? `Diff vs parent ${value.parent}` : "Initial commit: diff vs the empty tree"}>
+        <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={value.parent ? `Diff vs parent ${value.parent}` : "Initial commit: diff vs the empty tree"}>
           {value.parent ? (
             <span>
               vs parent{" "}
-              <button type="button" class="link font-mono" title={value.parent} onclick={() => onOpenVersion(value.parent as string)}>
+              <button type="button" class={`${x(s.anchor)} ${x(ui.fontMono)}`} title={value.parent} onclick={() => onOpenVersion(value.parent as string)}>
                 {shortSha(value.parent)}
               </button>
             </span>
@@ -759,15 +881,15 @@ function ChangesTab({
         </p>
       </div>
       {compareOn && (
-        <div class="min-w-0 text-[13px]" aria-label="Compare with live">
-          {compared.kind === "loading" && <div class="skeleton h-20 w-full" aria-hidden="true" />}
+        <div class={`${x(ui.minW0, ui.textSm2)}`} aria-label="Compare with live">
+          {compared.kind === "loading" && <div class={`${skeleton()} ${x(ui.wFull, s.skelMd)}`} aria-hidden="true" />}
           {compared.kind === "error" && (
-            <p class="m-0 min-w-0 break-words text-error" role="alert">
-              Couldn't compare: {compared.message}
+            <p class={`${x(ui.m0, ui.minW0, ui.breakWords, s.mb2)}`} role="alert">
+              <span class={x(ui.dangerText)}>Couldn&apos;t compare: {compared.message}</span>
             </p>
           )}
           {compared.kind === "ready" && (
-            <p class="m-0 min-w-0 break-words" title={`Diff ${compared.value.from} against live ${compared.value.to}`}>
+            <p class={x(ui.m0, ui.minW0, ui.breakWords)} title={`Diff ${compared.value.from} against live ${compared.value.to}`}>
               {compared.value.from === compared.value.to
                 ? "This version is live — nothing differs."
                 : `Diff against live (${shortSha(compared.value.to)}): ${compared.value.files.length} file(s).`}
@@ -775,30 +897,30 @@ function ChangesTab({
           )}
         </div>
       )}
-      <div class="min-w-0 border-t border-base-300 pt-3" aria-label="Changed files">
-        <h2 class="m-0 min-w-0 text-base font-semibold" title={`${shown.files.length} changed files`}>
+      <div class={`${x(ui.minW0, ui.borderT, ui.hairline, s.pt3)}`} aria-label="Changed files">
+        <h2 class={x(ui.m0, ui.minW0, ui.textBase, ui.fontSemibold)} title={`${shown.files.length} changed files`}>
           Changed files{" "}
-          <span class="opacity-60">({shown.files.length})</span>
+          <span class={x(ui.opacity60)}>({shown.files.length})</span>
         </h2>
         {shown.files.length === 0 ? (
-          <p class="m-0 min-w-0 text-sm opacity-60">
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
             {compareOn ? "Still comparing…" : "No changes in this range."}
           </p>
         ) : (
-          <ul class="list min-w-0">
+          <ul class={`${x(s.changeList)} ${x(ui.minW0)}`}>
             {shown.files.map((f) => (
-              <li key={f.path} class="list-row min-w-0 items-center gap-2 text-[13px]">
-                <span class={`badge badge-soft ${statusBadge(f.status)} shrink-0`} title={f.status === "A" ? "Added" : f.status === "D" ? "Deleted" : f.status === "M" ? "Modified" : `Status ${f.status}`}>
+              <li key={f.path} class={`${x(s.changeRow)} ${x(ui.minW0)}`}>
+                <span class={`${statusBadge(f.status)} ${x(ui.shrink0)}`} title={f.status === "A" ? "Added" : f.status === "D" ? "Deleted" : f.status === "M" ? "Modified" : `Status ${f.status}`}>
                   {f.status}
                 </span>
                 <a
-                  class="min-w-0 flex-1 truncate font-mono"
+                  class={`${x(s.anchor)} ${x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)}`}
                   href={`#code-diff-${sectionByPath.get(f.path.replace(/^[ab]\//, "")) ?? 0}`}
                   title={f.path}
                 >
                   {f.path}
                 </a>
-                <span class="shrink-0 whitespace-nowrap font-mono text-xs opacity-60" title={`${f.added} added, ${f.removed} removed`}>
+                <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.fontMono, ui.textXs, ui.opacity60)} title={`${f.added} added, ${f.removed} removed`}>
                   {f.binary ? "binary" : `+${f.added} −${f.removed}`}
                 </span>
               </li>
@@ -810,18 +932,18 @@ function ChangesTab({
         <div
           key={`${section.path}-${i}`}
           id={`code-diff-${i}`}
-          class="min-w-0 scroll-mt-4 border-t border-base-300 pt-3"
+          class={`${x(ui.minW0, ui.borderT, ui.hairline, s.scrollMt, s.pt3)}`}
           aria-label={`Patch for ${section.path}`}
         >
-          <h3 class="m-0 min-w-0 truncate font-mono text-sm font-semibold" title={section.path}>
+          <h3 class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textSm, ui.fontSemibold)} title={section.path}>
             {section.path}
           </h3>
           <DiffSection path={section.path} lines={section.lines} />
         </div>
       ))}
       {shown.truncated && (
-        <p class="alert alert-warning alert-soft m-0 min-w-0 text-[13px]" role="note">
-          <span class="min-w-0 break-words">Patch cut at 64 KiB — the remaining files stay on the server.</span>
+        <p class={`${alert()} ${x(ui.m0, ui.minW0, ui.textSm2)}`} role="note">
+          <span class={x(ui.minW0, ui.breakWords)}>Patch cut at 64 KiB — the remaining files stay on the server.</span>
         </p>
       )}
     </div>

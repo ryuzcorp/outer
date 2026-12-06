@@ -1,7 +1,45 @@
 // Console account views: connections + API keys, usage + plan, account
 // hygiene (spec §13.1, wave 2). Every query/mutation runs through
 // `actions/account.ts`; the views only call `run` and render.
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+
+import { alert } from "coatx/alert";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { card, cardContent, cardTitle } from "coatx/card";
+import {
+  dialogBackdrop,
+  dialogContent,
+  dialogDescription,
+  dialogFooter,
+  dialogTitle,
+} from "coatx/dialog";
+import { colors } from "coatx/tokens.stylex";
+import { field } from "coatx/field";
+import { input } from "coatx/input";
+import { label } from "coatx/label";
+import { skeleton } from "coatx/skeleton";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { switchRoot, switchThumb } from "coatx/switch";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ilha/ui-sdk/dialog";
+import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
+
+import { x, ui } from "../ui.stylex.ts";
 
 import {
   createApiKey,
@@ -30,24 +68,56 @@ import {
 } from "../api.ts";
 import { CloseIcon } from "../icons.tsx";
 
+const s = stylex.create({
+  skelLg: { height: "7rem" },
+  skelXl: { height: "16rem" },
+  bullets: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.25rem",
+    listStyle: "disc",
+    paddingLeft: "1.25rem",
+  },
+  colSm20: { "@media (min-width: 640px)": { width: "5rem" } },
+  colSm24: { "@media (min-width: 640px)": { width: "6rem" } },
+  colSm32: { "@media (min-width: 640px)": { width: "8rem" } },
+  hideSm: { "@media (max-width: 639px)": { display: "none" } },
+  iconCircle: { backgroundColor: colors.muted, height: "2.75rem", width: "2.75rem" },
+  my2: { marginBlock: "0.5rem" },
+  progress: { accentColor: colors.primary, width: "100%" },
+  py4: { paddingBlock: "1rem" },
+  statsGrid2: {
+    display: "grid",
+    gap: "0.5rem",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    "@media (min-width: 640px)": { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" },
+  },
+  statsGrid3: {
+    display: "grid",
+    gap: "0.5rem",
+    gridTemplateColumns: "minmax(0, 1fr)",
+    "@media (min-width: 640px)": { gridTemplateColumns: "repeat(3, minmax(0, 1fr))" },
+  },
+});
+
 function Loading({ label }: { label: string }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3" role="status" aria-label={label}>
-      <div class="skeleton rounded-box h-28 w-full" aria-hidden="true" />
-      <div class="skeleton rounded-box h-64 w-full" aria-hidden="true" />
-      <span class="sr-only">Loading…</span>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)} role="status" aria-label={label}>
+      <div class={`${skeleton()} ${x(ui.wFull, s.skelLg)}`} aria-hidden="true" />
+      <div class={`${skeleton()} ${x(ui.wFull, s.skelXl)}`} aria-hidden="true" />
+      <span class={x(ui.srOnly)}>Loading…</span>
     </div>
   );
 }
 
 function Failed({ message, onRetry }: { message: string; onRetry: () => void }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="alert alert-error alert-soft min-w-0" role="alert">
-        <span class="min-w-0 break-words">{message}</span>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+        <span class={x(ui.minW0, ui.breakWords)}>{message}</span>
       </div>
-      <div class="min-w-0">
-        <button type="button" class="btn btn-sm" onclick={onRetry}>
+      <div class={x(ui.minW0)}>
+        <button type="button" class={button({ size: "sm", variant: "outline" })} onclick={onRetry}>
           Retry
         </button>
       </div>
@@ -65,13 +135,14 @@ function ShellModal({
   children?: unknown;
 }) {
   return (
-    <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={label}>
-      <div class="modal-box min-w-0">
-        <div class="mb-2 flex min-w-0 items-start justify-between gap-2">
-          <h3 class="m-0 min-w-0 flex-1 text-base font-semibold">{label}</h3>
+    <Dialog open={true} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogBackdrop class={dialogBackdrop()} />
+      <DialogContent class={dialogContent({ size: "sm" })} aria-label={label}>
+        <div class={x(ui.minW0, ui.flex, ui.itemsStart, ui.justifyBetween, ui.gap2)}>
+          <DialogTitle class={`${dialogTitle()} ${x(ui.minW0, ui.flex1)}`}>{label}</DialogTitle>
           <button
             type="button"
-            class="btn btn-ghost btn-square btn-xs shrink-0"
+            class={`${button({ variant: "ghost", size: "iconSm" })} ${x(ui.shrink0)}`}
             aria-label="Close"
             onclick={onClose}
           >
@@ -79,8 +150,8 @@ function ShellModal({
           </button>
         </div>
         {children}
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -95,33 +166,33 @@ function ConnectionRow({
 }) {
   const label = entry.client_name ?? entry.client_id;
   return (
-    <tr>
-      <td class="min-w-0">
-        <span class="block min-w-0 truncate font-medium" title={label}>
+    <tr class={tableRow()}>
+      <td class={tableCell()}>
+        <span class={x(ui.block, ui.minW0, ui.truncate, ui.fontMedium)} title={label}>
           {label}
         </span>
         {entry.client_name && (
-          <span class="block min-w-0 truncate text-xs opacity-60" title={entry.client_id}>
+          <span class={x(ui.block, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={entry.client_id}>
             {entry.client_id}
           </span>
         )}
       </td>
-      <td class="min-w-0 truncate max-sm:hidden" title={entry.host ?? "—"}>
+      <td class={`${tableCell()} ${x(ui.truncate, s.hideSm)}`} title={entry.host ?? "—"}>
         {entry.host ?? "—"}
       </td>
-      <td class="min-w-0 truncate max-sm:hidden" title={entry.scope}>
+      <td class={`${tableCell()} ${x(ui.truncate, s.hideSm)}`} title={entry.scope}>
         {entry.scope}
       </td>
-      <td class="whitespace-nowrap" title={when(entry.created_at)}>
+      <td class={tableCell()} title={when(entry.created_at)}>
         {timeAgo(entry.created_at)}
       </td>
-      <td class="whitespace-nowrap max-sm:hidden" title={when(entry.last_used_at)}>
+      <td class={`${tableCell()} ${x(s.hideSm)}`} title={when(entry.last_used_at)}>
         {entry.last_used_at == null ? "never" : timeAgo(entry.last_used_at)}
       </td>
-      <td class="text-right">
+      <td class={`${tableCell()} ${x(ui.textRight)}`}>
         <button
           type="button"
-          class="btn btn-sm btn-error btn-soft shrink-0"
+          class={`${button({ size: "sm", variant: "destructive" })} ${x(ui.shrink0)}`}
           onclick={() => onRevoke(entry)}
         >
           Revoke
@@ -139,25 +210,25 @@ function ApiKeyRow({
   onRevoke: (entry: ApiKeyEntry) => void;
 }) {
   return (
-    <tr>
-      <td class="min-w-0 truncate font-medium" title={entry.name ?? "Unnamed key"}>
+    <tr class={tableRow()}>
+      <td class={`${tableCell()} ${x(ui.truncate, ui.fontMedium)}`} title={entry.name ?? "Unnamed key"}>
         {entry.name ?? "Unnamed key"}
       </td>
-      <td class="min-w-0">
-        <span class="font-mono text-xs" title={`Prefix ${entry.prefix} — the full key is never shown again`}>
+      <td class={tableCell()}>
+        <span class={x(ui.fontMono, ui.textXs)} title={`Prefix ${entry.prefix} — the full key is never shown again`}>
           {entry.prefix}…
         </span>
       </td>
-      <td class="whitespace-nowrap max-sm:hidden" title={when(entry.created_at)}>
+      <td class={`${x(ui.whitespaceNowrap, s.hideSm)}`} title={when(entry.created_at)}>
         {timeAgo(entry.created_at)}
       </td>
-      <td class="whitespace-nowrap max-sm:hidden" title={when(entry.last_used_at)}>
+      <td class={`${tableCell()} ${x(s.hideSm)}`} title={when(entry.last_used_at)}>
         {entry.last_used_at == null ? "never" : timeAgo(entry.last_used_at)}
       </td>
-      <td class="text-right">
+      <td class={`${tableCell()} ${x(ui.textRight)}`}>
         <button
           type="button"
-          class="btn btn-sm btn-error btn-soft shrink-0"
+          class={`${button({ size: "sm", variant: "destructive" })} ${x(ui.shrink0)}`}
           onclick={() => onRevoke(entry)}
         >
           Revoke
@@ -253,56 +324,48 @@ export function ConnectionsView({
   }
 
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="alert alert-info alert-soft min-w-0" role="note">
-        <span class="min-w-0 break-words">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={`${alert()} ${x(ui.minW0)}`} role="note">
+        <span class={x(ui.minW0, ui.breakWords)}>
           This browser is signed in with a web session — revoking a
           connection or key below never signs you out here.
         </span>
       </div>
       {notice() && (
-        <div class="alert alert-success alert-soft min-w-0" role="status">
-          <span class="min-w-0 break-words">{notice()}</span>
+        <div class={`${alert()} ${x(ui.minW0)}`} role="status">
+          <span class={x(ui.minW0, ui.breakWords)}>{notice()}</span>
         </div>
       )}
       {error() && (
-        <div class="alert alert-error alert-soft min-w-0" role="alert">
-          <span class="min-w-0 break-words">{error()}</span>
+        <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+          <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
         </div>
       )}
-      <section class="card card-border bg-base-100 min-w-0" aria-label="OAuth connections">
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 text-base">Connections</h2>
-          <p class="m-0 min-w-0 text-sm opacity-60">
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="OAuth connections">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Connections</h2>
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
             Apps and agents signed in with OAuth on your account. Revoking
             signs that client out everywhere.
           </p>
           {conns.length === 0 ? (
-            <p class="m-0 min-w-0 py-4 text-center text-sm opacity-60" role="status">
+            <p class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`} role="status">
               No connections — sign in with Claude, Codex or ChatGPT to add one.
             </p>
           ) : (
-            <div class="min-w-0 overflow-x-auto">
-              <table class="table table-fixed w-full max-sm:[&_td]:px-2 max-sm:[&_th]:px-2">
-                <colgroup>
-                  <col />
-                  <col class="max-sm:hidden sm:w-32" />
-                  <col class="max-sm:hidden sm:w-20" />
-                  <col class="w-20" />
-                  <col class="max-sm:hidden sm:w-24" />
-                  <col class="w-20" />
-                </colgroup>
-                <thead>
-                  <tr>
-                    <th scope="col">Client</th>
-                    <th scope="col" class="max-sm:hidden">Host</th>
-                    <th scope="col" class="max-sm:hidden">Scope</th>
-                    <th scope="col">Added</th>
-                    <th scope="col" class="max-sm:hidden">Last used</th>
-                    <th scope="col"><span class="sr-only">Actions</span></th>
+            <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+              <table class={table()}>
+                <thead class={tableHeader()}>
+                  <tr class={tableRow()}>
+                    <th class={tableHead()} scope="col">Client</th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Host</th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Scope</th>
+                    <th class={tableHead()} scope="col">Added</th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Last used</th>
+                    <th class={tableHead()} scope="col"><span class={x(ui.srOnly)}>Actions</span></th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class={tableBody()}>
                   {conns.map((entry) => (
                     <ConnectionRow
                       key={entry.id}
@@ -320,13 +383,13 @@ export function ConnectionsView({
           )}
         </div>
       </section>
-      <section class="card card-border bg-base-100 min-w-0" aria-label="API keys">
-        <div class="card-body min-w-0">
-          <div class="flex min-w-0 items-center justify-between gap-2">
-            <h2 class="card-title m-0 text-base">API keys</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="API keys">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
+          <div class={x(ui.minW0, ui.flex, ui.itemsCenter, ui.justifyBetween, ui.gap2)}>
+            <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1)}`}>API keys</h2>
             <button
               type="button"
-              class="btn btn-sm btn-neutral shrink-0"
+              class={`${button({ size: "sm" })} ${x(ui.shrink0)}`}
               onclick={() => {
                 error.set(null);
                 notice.set(null);
@@ -336,34 +399,27 @@ export function ConnectionsView({
               Create key
             </button>
           </div>
-          <p class="m-0 min-w-0 text-sm opacity-60">
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
             For clients without OAuth: scripts and older agent harnesses.
             Keys are shown once, at creation.
           </p>
           {list.length === 0 ? (
-            <p class="m-0 min-w-0 py-4 text-center text-sm opacity-60" role="status">
+            <p class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`} role="status">
               No API keys yet.
             </p>
           ) : (
-            <div class="min-w-0 overflow-x-auto">
-              <table class="table table-fixed w-full max-sm:[&_td]:px-2 max-sm:[&_th]:px-2">
-                <colgroup>
-                  <col />
-                  <col class="w-24" />
-                  <col class="max-sm:hidden sm:w-24" />
-                  <col class="max-sm:hidden sm:w-24" />
-                  <col class="w-20" />
-                </colgroup>
-                <thead>
-                  <tr>
-                    <th scope="col">Name</th>
-                    <th scope="col">Prefix</th>
-                    <th scope="col" class="max-sm:hidden">Created</th>
-                    <th scope="col" class="max-sm:hidden">Last used</th>
-                    <th scope="col"><span class="sr-only">Actions</span></th>
+            <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+              <table class={table()}>
+                <thead class={tableHeader()}>
+                  <tr class={tableRow()}>
+                    <th class={tableHead()} scope="col">Name</th>
+                    <th class={tableHead()} scope="col">Prefix</th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Created</th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Last used</th>
+                    <th class={tableHead()} scope="col"><span class={x(ui.srOnly)}>Actions</span></th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class={tableBody()}>
                   {list.map((entry) => (
                     <ApiKeyRow
                       key={entry.id}
@@ -383,16 +439,16 @@ export function ConnectionsView({
       </section>
       {revokeConn() && (
         <ShellModal label="Revoke connection" onClose={() => revokeConn.set(null)}>
-          <p class="m-0 min-w-0 break-words text-sm">
+          <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
             Revoke access for{" "}
             <strong>{revokeConn()?.client_name ?? revokeConn()?.client_id}</strong>?
             That client signs in again from scratch. This browser stays
             signed in.
-          </p>
-          <div class="modal-action">
+          </DialogDescription>
+          <div class={dialogFooter()}>
             <button
               type="button"
-              class="btn btn-ghost"
+              class={button({ variant: "ghost" })}
               disabled={busy()}
               onclick={() => revokeConn.set(null)}
             >
@@ -400,7 +456,7 @@ export function ConnectionsView({
             </button>
             <button
               type="button"
-              class="btn btn-error"
+              class={button({ variant: "destructive" })}
               disabled={busy()}
               onclick={() => void doRevokeConn()}
             >
@@ -411,15 +467,15 @@ export function ConnectionsView({
       )}
       {revokeKey() && (
         <ShellModal label="Revoke API key" onClose={() => revokeKey.set(null)}>
-          <p class="m-0 min-w-0 break-words text-sm">
+          <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
             Revoke the key “{revokeKey()?.name ?? revokeKey()?.prefix}”
-            (<span class="font-mono">{revokeKey()?.prefix}…</span>)? Clients
+            (<span class={x(ui.fontMono)}>{revokeKey()?.prefix}…</span>)? Clients
             using it stop working at once. This browser stays signed in.
-          </p>
-          <div class="modal-action">
+          </DialogDescription>
+          <div class={dialogFooter()}>
             <button
               type="button"
-              class="btn btn-ghost"
+              class={button({ variant: "ghost" })}
               disabled={busy()}
               onclick={() => revokeKey.set(null)}
             >
@@ -427,7 +483,7 @@ export function ConnectionsView({
             </button>
             <button
               type="button"
-              class="btn btn-error"
+              class={button({ variant: "destructive" })}
               disabled={busy()}
               onclick={() => void doRevokeKey()}
             >
@@ -438,24 +494,24 @@ export function ConnectionsView({
       )}
       {createOpen() && (
         <ShellModal label="Create API key" onClose={() => createOpen.set(false)}>
-          <label class="form-control min-w-0" for="new-key-name">
-            <span class="label min-w-0">
-              <span class="label-text truncate" title="A label shown in the key list">
+          <label class={`${field()} ${x(ui.minW0)}`} for="new-key-name">
+            <span class={`${label()} ${x(ui.minW0)}`}>
+              <span class={x(ui.truncate)} title="A label shown in the key list">
                 Name (optional)
               </span>
             </span>
             <input
               type="text"
               id="new-key-name"
-              class="input input-bordered w-full min-w-0"
+              class={`${input()} ${x(ui.wFull, ui.minW0)}`}
               maxlength="100"
               placeholder="e.g. laptop"
             />
           </label>
-          <div class="modal-action">
+          <div class={dialogFooter()}>
             <button
               type="button"
-              class="btn btn-ghost"
+              class={button({ variant: "ghost" })}
               disabled={busy()}
               onclick={() => createOpen.set(false)}
             >
@@ -463,7 +519,7 @@ export function ConnectionsView({
             </button>
             <button
               type="button"
-              class="btn btn-neutral"
+              class={button()}
               disabled={busy()}
               onclick={() => void doCreate()}
             >
@@ -480,22 +536,22 @@ export function ConnectionsView({
             notice.set("Key created.");
           }}
         >
-          <p class="m-0 min-w-0 break-words text-sm font-medium text-error">
-            You won't see this key again.
-          </p>
-          <p class="my-2 flex min-w-0 items-center gap-2">
+          <DialogDescription class={`${x(ui.textSm, ui.breakWords, ui.minW0, ui.m0, ui.fontMedium)}`}>
+            <span class={x(ui.dangerText)}>You won&apos;t see this key again.</span>
+          </DialogDescription>
+          <p class={`${x(ui.minW0, ui.flex, ui.itemsCenter, ui.gap2, s.my2)}`}>
             <code
-              class="min-w-0 flex-1 truncate font-mono text-xs"
+              class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono, ui.textXs)}
               title={created()?.api_key}
             >
               {created()?.api_key}
             </code>
             <CopyButton value={created()?.api_key ?? ""} label="Copy API key" />
           </p>
-          <div class="modal-action">
+          <div class={dialogFooter()}>
             <button
               type="button"
-              class="btn btn-neutral"
+              class={button()}
               onclick={() => {
                 created.set(null);
                 notice.set("Key created.");
@@ -553,14 +609,14 @@ function QuotaBar({
 }) {
   const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
   return (
-    <div class="min-w-0">
-      <div class="flex min-w-0 items-baseline justify-between gap-2">
-        <span class="min-w-0 truncate text-sm font-medium" title={label}>{label}</span>
-        <span class="shrink-0 font-mono text-sm" title={hint}>
+    <div class={x(ui.minW0)}>
+      <div class={x(ui.minW0, ui.flex, ui.itemsBaseline, ui.justifyBetween, ui.gap2)}>
+        <span class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title={label}>{label}</span>
+        <span class={x(ui.shrink0, ui.fontMono, ui.textSm)} title={hint}>
           {used} / {limit}
         </span>
       </div>
-      <progress class="progress w-full" value={used} max={Math.max(limit, 1)} aria-label={`${label}: ${used} of ${limit}`}>
+      <progress class={x(s.progress)} value={used} max={Math.max(limit, 1)} aria-label={`${label}: ${used} of ${limit}`}>
         {pct}%
       </progress>
     </div>
@@ -650,26 +706,26 @@ export function UsageView({
     }
   }
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Plan">
-        <div class="card-body min-w-0">
-          <div class="flex min-w-0 flex-wrap items-center gap-2">
-            <h2 class="card-title m-0 min-w-0 flex-1 text-base">Plan</h2>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Plan">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
+          <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+            <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1)}`}>Plan</h2>
             <span
-              class={`badge badge-soft shrink-0 ${isPro ? "badge-primary" : "badge-neutral"}`}
+              class={`${isPro ? badge() : badge({ variant: "secondary" })} ${x(ui.shrink0)}`}
               title={`On the ${summary.plan} plan`}
             >
               {summary.plan === "pro" ? "Pro" : "Free"}
             </span>
             {summary.plan_status && (
-              <span class="badge badge-soft badge-ghost shrink-0" title={`Plan status: ${summary.plan_status}`}>
+              <span class={`${badge({ variant: "outline" })} ${x(ui.shrink0)}`} title={`Plan status: ${summary.plan_status}`}>
                 {summary.plan_status}
               </span>
             )}
             {!isPro && (
               <button
                 type="button"
-                class="btn btn-sm btn-neutral shrink-0"
+                class={`${button({ size: "sm" })} ${x(ui.shrink0)}`}
                 onclick={() => {
                   checkoutError.set(null);
                   upgradeOpen.set(true);
@@ -681,7 +737,7 @@ export function UsageView({
             {isPro && summary.has_customer && summary.billing_enabled && (
               <button
                 type="button"
-                class="btn btn-sm shrink-0"
+                class={`${button({ size: "sm", variant: "outline" })} ${x(ui.shrink0)}`}
                 disabled={checkoutBusy()}
                 onclick={() => void openPortal()}
               >
@@ -689,36 +745,36 @@ export function UsageView({
               </button>
             )}
           </div>
-          <p class="m-0 min-w-0 truncate text-sm opacity-60" title={`Member since ${when(summary.member_since)}`}>
+          <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title={`Member since ${when(summary.member_since)}`}>
             Member since {when(summary.member_since)}
           </p>
           {pastDue && summary.grace_until && (
-            <div class="alert alert-warning alert-soft min-w-0" role="alert">
-              <span class="min-w-0 break-words text-sm">
+            <div class={`${alert()} ${x(ui.minW0)}`} role="alert">
+              <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>
                 Payment failed — update payment details by {when(summary.grace_until)} to keep Pro, or the account returns to Free.
               </span>
             </div>
           )}
           {canceled && isPro && (
-            <p class="m-0 min-w-0 truncate text-sm opacity-60" title="Subscription canceled at period end">
+            <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title="Subscription canceled at period end">
               Subscription canceled — Pro until the period ends.
             </p>
           )}
           {canceled && !isPro && (
-            <p class="m-0 min-w-0 truncate text-sm opacity-60" title="Downgraded to Free">
+            <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title="Downgraded to Free">
               Downgraded to Free — upgrade to restore Pro.
             </p>
           )}
           {checkoutError() && (
-            <div class="alert alert-error alert-soft min-w-0" role="alert">
-              <span class="min-w-0 break-words text-sm">{checkoutError()}</span>
+            <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+              <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>{checkoutError()}</span>
             </div>
           )}
         </div>
       </section>
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Today's usage">
-        <div class="card-body min-w-0 gap-4">
-          <h2 class="card-title m-0 text-base">Today</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Today's usage">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap4)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Today</h2>
           <QuotaBar
             label="Code changes"
             used={usage.code_changes_today}
@@ -732,7 +788,7 @@ export function UsageView({
             hint="App slots on your plan"
           />
           {usage.rollbacks.length === 0 ? (
-            <p class="m-0 min-w-0 text-sm opacity-60">No apps yet — nothing to roll back.</p>
+            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>No apps yet — nothing to roll back.</p>
           ) : (
             usage.rollbacks.map((row) => (
               <QuotaBar
@@ -744,48 +800,48 @@ export function UsageView({
               />
             ))
           )}
-          <div class="min-w-0">
-            <div class="flex min-w-0 items-baseline justify-between gap-2">
-              <span class="min-w-0 truncate text-sm font-medium" title="Build minutes charged today">
+          <div class={x(ui.minW0)}>
+            <div class={x(ui.minW0, ui.flex, ui.itemsBaseline, ui.justifyBetween, ui.gap2)}>
+              <span class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title="Build minutes charged today">
                 Build minutes today
               </span>
-              <span class="shrink-0 font-mono text-sm">{formatMinutes(usage.build_ms_today)}</span>
+              <span class={x(ui.shrink0, ui.fontMono, ui.textSm)}>{formatMinutes(usage.build_ms_today)}</span>
             </div>
-            <p class="m-0 min-w-0 text-xs opacity-60">{usage.build_minutes_limit} min per day on your plan · Resets at {summary.resets_at}</p>
+            <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>{usage.build_minutes_limit} min per day on your plan · Resets at {summary.resets_at}</p>
           </div>
         </div>
       </section>
-      <section class="card card-border bg-base-100 min-w-0" aria-label="This month">
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 text-base">This month</h2>
-          <dl class="m-0 grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-3">
-            <div class="min-w-0">
-              <dt class="truncate text-xs opacity-60" title={`App requests served this month (soft cap ${usage.requests_limit.toLocaleString()})`}>Requests</dt>
-              <dd class="m-0 truncate font-mono text-lg" title={`${usage.requests_month} of ${usage.requests_limit} soft cap`}>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="This month">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>This month</h2>
+          <dl class={`${x(ui.m0, ui.minW0, s.statsGrid3)}`}>
+            <div class={x(ui.minW0)}>
+              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)} title={`App requests served this month (soft cap ${usage.requests_limit.toLocaleString()})`}>Requests</dt>
+              <dd class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)} title={`${usage.requests_month} of ${usage.requests_limit} soft cap`}>
                 {usage.requests_month.toLocaleString()}
               </dd>
             </div>
-            <div class="min-w-0">
-              <dt class="truncate text-xs opacity-60" title="Largest app storage footprint seen this month">Storage peak</dt>
-              <dd class="m-0 truncate font-mono text-lg" title={`${usage.storage_peak_bytes} bytes`}>
+            <div class={x(ui.minW0)}>
+              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)} title="Largest app storage footprint seen this month">Storage peak</dt>
+              <dd class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)} title={`${usage.storage_peak_bytes} bytes`}>
                 {formatBytes(usage.storage_peak_bytes)}
               </dd>
             </div>
-            <div class="min-w-0">
-              <dt class="truncate text-xs opacity-60" title="Outbound traffic from your apps this month">Egress</dt>
-              <dd class="m-0 truncate font-mono text-lg" title={`${usage.egress_bytes_month} bytes`}>
+            <div class={x(ui.minW0)}>
+              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)} title="Outbound traffic from your apps this month">Egress</dt>
+              <dd class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)} title={`${usage.egress_bytes_month} bytes`}>
                 {formatBytes(usage.egress_bytes_month)}
               </dd>
             </div>
           </dl>
-          <p class="m-0 min-w-0 text-xs opacity-60">
+          <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
             Metered from your apps' traffic. Over the soft cap ({usage.requests_limit.toLocaleString()}/month) the apps keep serving; the owner gets one upgrade email a month.
           </p>
         </div>
       </section>
       {upgradeOpen() && (
         <ShellModal label="Outer Pro" onClose={closeUpgrade}>
-          <ul class="m-0 min-w-0 list-disc space-y-1 pl-5 text-sm">
+          <ul class={`${x(ui.m0, ui.minW0, ui.textSm, s.bullets)}`}>
             <li>20 app slots, 1,000 code changes and 300 build minutes a day</li>
             <li>Public visibility, 10 collaborators and custom domains</li>
             <li>Code export, R2 file uploads, 30-day log and error history</li>
@@ -794,35 +850,35 @@ export function UsageView({
             <li>No outer.now badge on your apps</li>
           </ul>
           {summary.billing_enabled ? (
-            <div class="flex min-w-0 flex-col gap-2">
-              <p class="m-0 min-w-0 break-words text-sm opacity-60">
+            <div class={x(ui.minW0, ui.flexCol, ui.gap2)}>
+              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
                 Pro is $8/month
                 {summary.plan === "free" && summary.launch_discount_active && " ($4 launch price while the coupon lasts)"}
                 , tax calculated at checkout. The plan lifts on your agent's next call after payment.
               </p>
               {summary.billing_test_mode && (
-                <div class="alert alert-info alert-soft min-w-0" role="note">
-                  <span class="min-w-0 break-words text-sm">
+                <div class={`${alert()} ${x(ui.minW0)}`} role="note">
+                  <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>
                     Test mode: nothing is charged. Pay with card 4242 4242 4242 4242, any future
                     expiry date, any CVC, and any billing address.
                   </span>
                 </div>
               )}
               {checkoutError() && (
-                <div class="alert alert-error alert-soft min-w-0" role="alert">
-                  <span class="min-w-0 break-words text-sm">{checkoutError()}</span>
+                <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+                  <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>{checkoutError()}</span>
                 </div>
               )}
-              <label class="form-control min-w-0" for="promo-code">
-                <span class="label min-w-0">
-                  <span class="label-text truncate" title="A promotion code from a share link replaces the launch price when it is valid">
+              <label class={`${field()} ${x(ui.minW0)}`} for="promo-code">
+                <span class={`${label()} ${x(ui.minW0)}`}>
+                  <span class={x(ui.truncate)} title="A promotion code from a share link replaces the launch price when it is valid">
                     Have a code? (optional)
                   </span>
                 </span>
                 <input
                   type="text"
                   id="promo-code"
-                  class="input input-bordered w-full min-w-0"
+                  class={`${input()} ${x(ui.wFull, ui.minW0)}`}
                   maxlength="32"
                   autocomplete="off"
                   spellcheck={false}
@@ -831,10 +887,10 @@ export function UsageView({
                   oninput={(e: Event) => promoCode.set((e.target as HTMLInputElement).value)}
                 />
               </label>
-              <div class="modal-action">
+              <div class={dialogFooter()}>
                 <button
                   type="button"
-                  class="btn"
+                  class={button({ variant: "outline" })}
                   disabled={checkoutBusy()}
                   onclick={closeUpgrade}
                 >
@@ -842,7 +898,7 @@ export function UsageView({
                 </button>
                 <button
                   type="button"
-                  class="btn btn-neutral"
+                  class={button()}
                   disabled={checkoutBusy()}
                   onclick={() => void openCheckout()}
                 >
@@ -851,15 +907,15 @@ export function UsageView({
               </div>
             </div>
           ) : (
-            <div class="flex min-w-0 flex-col gap-2">
-              <p class="m-0 min-w-0 break-words text-sm opacity-60">
+            <div class={x(ui.minW0, ui.flexCol, ui.gap2)}>
+              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
                 Pro is $8/month. Billing isn't wired up yet — there is nothing
                 to pay today, and this button goes nowhere on purpose.
               </p>
-              <div class="modal-action">
+              <div class={dialogFooter()}>
                 <button
                   type="button"
-                  class="btn btn-neutral"
+                  class={button()}
                   onclick={closeUpgrade}
                 >
                   Got it
@@ -918,30 +974,31 @@ function EmailAlertsCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Email alerts">
-      <div class="card-body min-w-0 gap-3">
-        <h2 class="card-title m-0 text-base">Email alerts</h2>
-        <p class="m-0 min-w-0 text-sm opacity-60">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Email alerts">
+      <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Email alerts</h2>
+        <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
           Plain-text emails to your account address, one click to unsubscribe in every email.
         </p>
         {rows.map((row) => (
-          <label class="flex min-w-0 cursor-pointer items-start justify-between gap-3" key={row.key}>
-            <span class="min-w-0">
-              <span class="block min-w-0 truncate text-sm font-medium" title={row.label}>
+          <label class={x(ui.minW0, ui.flex, ui.cursorPointer, ui.itemsStart, ui.justifyBetween, ui.gap3)} key={row.key}>
+            <span class={x(ui.minW0)}>
+              <span class={x(ui.block, ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title={row.label}>
                 {row.label}
               </span>
-              <span class="block min-w-0 break-words text-xs opacity-60" title={row.hint}>
+              <span class={x(ui.block, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)} title={row.hint}>
                 {row.hint}
               </span>
             </span>
-            <input
-              type="checkbox"
-              class="toggle toggle-sm shrink-0"
+            <Switch
               checked={prefs[row.key]}
               disabled={busy()}
+              onCheckedChange={(value) => void flip(row.key, value)}
               aria-label={row.label}
-              onchange={(e: Event) => void flip(row.key, (e.target as HTMLInputElement).checked)}
-            />
+              class={(st) => switchRoot({ checked: st.checked })}
+            >
+              <SwitchThumb class={(st) => switchThumb({ checked: st.checked })} />
+            </Switch>
           </label>
         ))}
       </div>
@@ -1008,36 +1065,36 @@ export function AccountView({
     typed().trim().toLowerCase() === summary.email.toLowerCase();
 
   return (
-    <div class="flex min-w-0 flex-col gap-3">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       {notice() && (
-        <div class="alert alert-success alert-soft min-w-0" role="status">
-          <span class="min-w-0 break-words">{notice()}</span>
+        <div class={`${alert()} ${x(ui.minW0)}`} role="status">
+          <span class={x(ui.minW0, ui.breakWords)}>{notice()}</span>
         </div>
       )}
       {error() && (
-        <div class="alert alert-error alert-soft min-w-0" role="alert">
-          <span class="min-w-0 break-words">{error()}</span>
+        <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+          <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
         </div>
       )}
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Account">
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 text-base">Account</h2>
-          <dl class="m-0 grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2">
-            <div class="min-w-0">
-              <dt class="truncate text-xs opacity-60">Email</dt>
-              <dd class="m-0 min-w-0 truncate" title={summary.email}>{summary.email}</dd>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Account">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Account</h2>
+          <dl class={`${x(ui.m0, ui.minW0, s.statsGrid2)}`}>
+            <div class={x(ui.minW0)}>
+              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)}>Email</dt>
+              <dd class={x(ui.m0, ui.minW0, ui.truncate)} title={summary.email}>{summary.email}</dd>
             </div>
-            <div class="min-w-0">
-              <dt class="truncate text-xs opacity-60">Member since</dt>
-              <dd class="m-0 min-w-0 truncate" title={when(summary.member_since)}>
+            <div class={x(ui.minW0)}>
+              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)}>Member since</dt>
+              <dd class={x(ui.m0, ui.minW0, ui.truncate)} title={when(summary.member_since)}>
                 {when(summary.member_since)}
               </dd>
             </div>
           </dl>
-          <div class="min-w-0">
+          <div class={x(ui.minW0)}>
             <button
               type="button"
-              class="btn btn-sm shrink-0"
+              class={`${button({ size: "sm", variant: "outline" })} ${x(ui.shrink0)}`}
               onclick={() => {
                 error.set(null);
                 notice.set(null);
@@ -1058,21 +1115,21 @@ export function AccountView({
         onError={(message) => error.set(message)}
       />
       <section
-        class="card card-border border-error bg-base-100 min-w-0"
+        class={`${card()} ${x(ui.minW0)}`}
         aria-label="Danger zone"
       >
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 text-base text-error">Danger zone</h2>
-           <p class="m-0 min-w-0 text-sm opacity-70">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.dangerText)}`}>Danger zone</h2>
+           <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity70)}>
             Deleting your account removes your apps and signs every session
             out. Apps shared with you stay with their owners, and an app you
             own passes to its oldest collaborator with an active account instead of deleting. This
             cannot be undone.
            </p>
-          <div class="min-w-0">
+          <div class={x(ui.minW0)}>
             <button
               type="button"
-              class="btn btn-sm btn-error shrink-0"
+              class={`${button({ size: "sm", variant: "destructive" })} ${x(ui.shrink0)}`}
               onclick={() => {
                 error.set(null);
                 notice.set(null);
@@ -1087,14 +1144,14 @@ export function AccountView({
       </section>
       {signOutOpen() && (
         <ShellModal label="Sign out other sessions" onClose={() => signOutOpen.set(false)}>
-          <p class="m-0 min-w-0 break-words text-sm">
+          <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
             Sign out every other browser and device on this account? This
             browser stays signed in.
-          </p>
-          <div class="modal-action">
+          </DialogDescription>
+          <div class={dialogFooter()}>
             <button
               type="button"
-              class="btn btn-ghost"
+              class={button({ variant: "ghost" })}
               disabled={busy()}
               onclick={() => signOutOpen.set(false)}
             >
@@ -1102,7 +1159,7 @@ export function AccountView({
             </button>
             <button
               type="button"
-              class="btn btn-neutral"
+              class={button()}
               disabled={busy()}
               onclick={() => void doSignOutOthers()}
             >
@@ -1113,30 +1170,30 @@ export function AccountView({
       )}
       {deleteOpen() && (
         <ShellModal label="Delete account" onClose={() => deleteOpen.set(false)}>
-           <p class="m-0 min-w-0 break-words text-sm">
+           <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
             This deletes your apps with no collaborator, passes an app with a
             collaborator to its oldest collaborator with an active account, and deletes API keys and
             connections, signing every session out. A live Pro subscription is
             canceled at once (no automatic refund). Type your email to confirm.
-           </p>
-          <label class="form-control min-w-0" for="delete-confirm-email">
-            <span class="label min-w-0">
-              <span class="label-text truncate" title="Type your email exactly">Email</span>
+           </DialogDescription>
+          <label class={`${field()} ${x(ui.minW0)}`} for="delete-confirm-email">
+            <span class={`${label()} ${x(ui.minW0)}`}>
+              <span class={x(ui.truncate)} title="Type your email exactly">Email</span>
             </span>
             <input
               type="email"
               id="delete-confirm-email"
-              class="input input-bordered w-full min-w-0"
+              class={`${input()} ${x(ui.wFull, ui.minW0)}`}
               maxlength="320"
               placeholder={summary.email}
               value={typed()}
               oninput={(e: Event) => typed.set((e.target as HTMLInputElement).value)}
             />
           </label>
-          <div class="modal-action">
+          <div class={dialogFooter()}>
             <button
               type="button"
-              class="btn btn-ghost"
+              class={button({ variant: "ghost" })}
               disabled={busy()}
               onclick={() => deleteOpen.set(false)}
             >
@@ -1144,7 +1201,7 @@ export function AccountView({
             </button>
             <button
               type="button"
-              class="btn btn-error"
+              class={button({ variant: "destructive" })}
               disabled={busy() || !typedMatches}
               onclick={() => void doDelete()}
             >

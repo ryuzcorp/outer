@@ -8,7 +8,43 @@
 // POST /api/console/admin/users/delete. All three writes need a fresh
 // admin sign-in (15 min): a 401 here sends the admin through the sign-in
 // flow, exactly like a session expiry.
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+
+import { alert } from "coatx/alert";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { card, cardContent, cardTitle } from "coatx/card";
+import {
+  dialogBackdrop,
+  dialogContent,
+  dialogFooter,
+  dialogTitle,
+  dialogDescription,
+} from "coatx/dialog";
+import { field } from "coatx/field";
+import { input } from "coatx/input";
+import { label } from "coatx/label";
+import { nativeSelect } from "coatx/native-select";
+import { skeleton } from "coatx/skeleton";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ilha/ui-sdk/dialog";
+
+import { x, ui } from "../ui.stylex.ts";
 
 import { api, apiPost, when } from "../api.ts";
 import { swr } from "../swr.ts";
@@ -34,6 +70,16 @@ export interface AdminUsersPage {
   next: string | null;
   source_counts: Record<string, number>;
 }
+
+const s = stylex.create({
+  mt05: { marginTop: "0.125rem" },
+  mt2: { marginTop: "0.5rem" },
+  mt3: { marginTop: "0.75rem" },
+  py6: { paddingBlock: "1.5rem" },
+  skel: { height: "6rem" },
+  w28: { width: "7rem" },
+  w36: { width: "9rem" },
+});
 
 type SortKey = "created:desc" | "created:asc" | "active:desc" | "active:asc";
 
@@ -219,10 +265,10 @@ export function AdminUsersCard() {
 
   const action = pending();
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Users">
-      <div class="card-body min-w-0">
-        <h2 class="card-title m-0 min-w-0 text-base">Users</h2>
-         <p class="text-sm opacity-70 min-w-0">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Users">
+      <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0)}`}>Users</h2>
+         <p class={`${x(ui.textSm, ui.opacity70, ui.minW0, ui.m0)}`}>
            Every account on Outer. Bans refuse sign-in and park the owner's
            apps as stopped, canceling a live subscription without refund;
            unbans restore sign-in only (apps stay stopped until restored);
@@ -233,7 +279,7 @@ export function AdminUsersCard() {
            and retry.
         </p>
         {Object.keys(sourceCounts()).length > 0 ? (
-          <p class="text-xs opacity-70 min-w-0">
+          <p class={`${x(ui.textXs, ui.opacity70, ui.minW0, ui.m0)}`}>
             Sources:{" "}
             {Object.entries(sourceCounts())
               .sort((a, b) => b[1] - a[1])
@@ -246,18 +292,16 @@ export function AdminUsersCard() {
           </p>
         ) : null}
         {notice() !== null ? (
-          <div class="alert alert-success alert-soft min-w-0" role="status">
-            <span class="min-w-0">{notice()}</span>
+          <div class={`${alert()} ${x(ui.minW0)}`} role="status">
+            <span class={x(ui.minW0)}>{notice()}</span>
           </div>
         ) : null}
-        <div class="flex min-w-0 flex-wrap items-end gap-2">
-          <label class="form-control min-w-0 flex-1">
-            <span class="label">
-              <span class="label-text">Search email</span>
-            </span>
+        <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.itemsEnd, ui.gap2)}>
+          <label class={`${field()} ${x(ui.minW0, ui.flex1)}`}>
+            <span class={label()}>Search email</span>
             <input
               type="search"
-              class="input input-bordered min-w-0"
+              class={`${input()} ${x(ui.minW0)}`}
               placeholder="ana@example.com"
               value={draft()}
               oninput={(e) => draft.set((e.target as HTMLInputElement).value)}
@@ -266,12 +310,10 @@ export function AdminUsersCard() {
               }}
             />
           </label>
-          <label class="form-control w-28">
-            <span class="label">
-              <span class="label-text">Plan</span>
-            </span>
+          <label class={`${field()} ${x(ui.minW0, s.w28)}`}>
+            <span class={label()}>Plan</span>
             <select
-              class="select select-bordered"
+              class={`${nativeSelect()} ${x(ui.minW0)}`}
               value={applied().plan}
               onchange={(e) => {
                 const params = { ...applied(), plan: (e.target as HTMLSelectElement).value };
@@ -284,12 +326,10 @@ export function AdminUsersCard() {
               <option value="pro">pro</option>
             </select>
           </label>
-          <label class="form-control w-28">
-            <span class="label">
-              <span class="label-text">Status</span>
-            </span>
+          <label class={`${field()} ${x(ui.minW0, s.w28)}`}>
+            <span class={label()}>Status</span>
             <select
-              class="select select-bordered"
+              class={`${nativeSelect()} ${x(ui.minW0)}`}
               value={applied().status}
               onchange={(e) => {
                 const params = { ...applied(), status: (e.target as HTMLSelectElement).value };
@@ -302,12 +342,10 @@ export function AdminUsersCard() {
               <option value="banned">banned</option>
             </select>
           </label>
-          <label class="form-control w-28">
-            <span class="label">
-              <span class="label-text">Signed up</span>
-            </span>
+          <label class={`${field()} ${x(ui.minW0, s.w28)}`}>
+            <span class={label()}>Signed up</span>
             <select
-              class="select select-bordered"
+              class={`${nativeSelect()} ${x(ui.minW0)}`}
               value={applied().created}
               onchange={(e) => {
                 const params = { ...applied(), created: (e.target as HTMLSelectElement).value };
@@ -320,12 +358,10 @@ export function AdminUsersCard() {
               <option value="30d">Last 30 days</option>
             </select>
           </label>
-          <label class="form-control w-36">
-            <span class="label">
-              <span class="label-text">Sort</span>
-            </span>
+          <label class={`${field()} ${x(ui.minW0, s.w36)}`}>
+            <span class={label()}>Sort</span>
             <select
-              class="select select-bordered"
+              class={`${nativeSelect()} ${x(ui.minW0)}`}
               value={applied().sort}
               onchange={(e) => {
                 const params = { ...applied(), sort: (e.target as HTMLSelectElement).value as SortKey };
@@ -339,11 +375,12 @@ export function AdminUsersCard() {
               <option value="active:asc">Least active</option>
             </select>
           </label>
-          <button class="btn btn-sm btn-neutral" onclick={search}>
+          <button type="button" class={button({ size: "sm" })} onclick={search}>
             Search
           </button>
           <button
-            class="btn btn-sm"
+            type="button"
+            class={button({ size: "sm", variant: "outline" })}
             onclick={() => {
               draft.set("");
               const params = { q: "", plan: "", status: "", created: "", sort: "created:desc" as SortKey };
@@ -355,82 +392,73 @@ export function AdminUsersCard() {
           </button>
         </div>
         {loading() ? (
-          <div class="skeleton h-24 w-full" role="status" aria-label="Loading users" />
+          <div class={`${skeleton()} ${x(ui.wFull, s.skel)}`} role="status" aria-label="Loading users" />
         ) : error() !== null ? (
-          <div class="alert alert-error alert-soft min-w-0" role="alert">
-            <span class="min-w-0">{error()}</span>
-            <button class="btn btn-sm" onclick={search}>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0)}>{error()}</span>
+            <button type="button" class={button({ size: "sm", variant: "outline" })} onclick={search}>
               Retry
             </button>
           </div>
         ) : rows().length === 0 ? (
-          <div class="py-6 text-center text-sm opacity-70">No users match.</div>
+          <div class={`${x(ui.textSm, ui.textCenter, ui.opacity70, ui.minW0, ui.m0, s.py6)}`}>No users match.</div>
         ) : (
-          <div class="overflow-x-auto min-w-0">
-            <table class="table table-fixed w-full">
-              <colgroup>
-                <col style="width: 22%" />
-                <col style="width: 12%" />
-                <col style="width: 12%" />
-                <col style="width: 10%" />
-                <col style="width: 6%" />
-                <col style="width: 8%" />
-                <col style="width: 14%" />
-                <col style="width: 16%" />
-              </colgroup>
-              <thead>
-                <tr>
-                  <th>Email</th>
-                  <th>Created</th>
-                  <th>Last active</th>
-                  <th>Plan</th>
-                  <th>Apps</th>
-                  <th>State</th>
-                  <th>Source</th>
-                  <th>
-                    <span class="sr-only">Actions</span>
+          <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+            <table class={table()}>
+              <thead class={tableHeader()}>
+                <tr class={tableRow()}>
+                  <th class={tableHead()}>Email</th>
+                  <th class={tableHead()}>Created</th>
+                  <th class={tableHead()}>Last active</th>
+                  <th class={tableHead()}>Plan</th>
+                  <th class={tableHead()}>Apps</th>
+                  <th class={tableHead()}>State</th>
+                  <th class={tableHead()}>Source</th>
+                  <th class={tableHead()}>
+                    <span class={x(ui.srOnly)}>Actions</span>
                   </th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody class={tableBody()}>
                 {rows().map((row) => (
-                  <tr>
-                    <td class="truncate min-w-0 font-mono" title={row.email}>
-                      {row.email}
+                  <tr class={tableRow()}>
+                    <td class={tableCell()} title={row.email}>
+                      <span class={x(ui.truncate, ui.fontMono)}>{row.email}</span>
                     </td>
-                    <td class="min-w-0">{when(row.created_at)}</td>
-                    <td class="min-w-0" title={row.last_sign_in_at === null ? "never signed in" : `last sign-in ${when(row.last_sign_in_at)}`}>
+                    <td class={tableCell()}>{when(row.created_at)}</td>
+                    <td class={tableCell()} title={row.last_sign_in_at === null ? "never signed in" : `last sign-in ${when(row.last_sign_in_at)}`}>
                       {when(row.last_active_at)}
                     </td>
-                    <td>
-                      <span class={row.plan === "pro" ? "badge badge-soft badge-info" : "badge badge-soft badge-ghost"}>{row.plan}</span>
+                    <td class={tableCell()}>
+                      <span class={row.plan === "pro" ? badge() : badge({ variant: "outline" })}>{row.plan}</span>
                       {row.plan_status !== null && row.plan_status !== "active" ? (
-                        <div class="mt-0.5 text-xs opacity-70" title={`plan status: ${row.plan_status}`}>
+                        <div class={`${x(ui.textXs, ui.opacity70, ui.minW0, ui.m0, s.mt05)}`} title={`plan status: ${row.plan_status}`}>
                           {row.plan_status}
                         </div>
                       ) : null}
                       {row.has_subscription ? (
-                        <div class="mt-0.5 text-xs opacity-70" title="holds a live Stripe subscription">
+                        <div class={`${x(ui.textXs, ui.opacity70, ui.minW0, ui.m0, s.mt05)}`} title="holds a live Stripe subscription">
                           billed
                         </div>
                       ) : null}
                     </td>
-                    <td>{row.apps_count}</td>
-                    <td>
+                    <td class={tableCell()}>{row.apps_count}</td>
+                    <td class={tableCell()}>
                       {row.banned ? (
-                        <span class="badge badge-soft badge-error">banned</span>
+                        <span class={badge({ variant: "destructive" })}>banned</span>
                       ) : (
-                        <span class="badge badge-soft badge-ghost">active</span>
+                        <span class={badge({ variant: "outline" })}>active</span>
                       )}
                     </td>
-                    <td class="truncate min-w-0 text-xs" title={sourceTitle(row)}>
-                      {sourceLabel(row)}
+                    <td class={tableCell()} title={sourceTitle(row)}>
+                      <span class={x(ui.truncate, ui.textXs)}>{sourceLabel(row)}</span>
                     </td>
-                    <td class="min-w-0">
-                      <div class="flex min-w-0 flex-wrap gap-1">
+                    <td class={tableCell()}>
+                      <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.gap1)}>
                         {row.banned ? (
                           <button
-                            class="btn btn-xs"
+                            type="button"
+                            class={button({ size: "xs", variant: "outline" })}
                             onclick={() =>
                               openAction({ kind: "unban", email: row.email })
                             }
@@ -439,7 +467,8 @@ export function AdminUsersCard() {
                           </button>
                         ) : (
                           <button
-                            class="btn btn-xs btn-warning"
+                            type="button"
+                            class={button({ size: "xs", variant: "outline" })}
                             onclick={() =>
                               openAction({ kind: "ban", email: row.email })
                             }
@@ -448,7 +477,8 @@ export function AdminUsersCard() {
                           </button>
                         )}
                         <button
-                          class="btn btn-xs btn-error btn-soft"
+                          type="button"
+                          class={button({ size: "xs", variant: "destructive" })}
                           onclick={() =>
                             openAction({ kind: "delete", email: row.email })
                           }
@@ -464,9 +494,10 @@ export function AdminUsersCard() {
           </div>
         )}
         {next() !== null && !loading() ? (
-          <div class="mt-2">
+          <div class={`${x(ui.minW0, s.mt2)}`}>
             <button
-              class="btn btn-sm"
+              type="button"
+              class={button({ size: "sm", variant: "outline" })}
               disabled={loadingMore()}
               onclick={() => {
                 const params = applied();
@@ -479,38 +510,35 @@ export function AdminUsersCard() {
         ) : null}
       </div>
       {action !== null ? (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Confirm ${action.kind} ${action.email}`}>
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={`${action.kind} ${action.email}`}>
+        <Dialog open={true} onOpenChange={(open) => { if (!open) pending.set(null); }}>
+          <DialogBackdrop class={dialogBackdrop()} />
+          <DialogContent class={dialogContent({ size: "sm" })} aria-label={`Confirm ${action.kind} ${action.email}`}>
+            <DialogTitle class={dialogTitle()} title={`${action.kind} ${action.email}`}>
               {action.kind === "ban" ? `Ban ${action.email}?` : action.kind === "unban" ? `Unban ${action.email}?` : `Delete ${action.email}?`}
-            </h3>
-             <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            </DialogTitle>
+             <DialogDescription class={`${x(ui.textSm, ui.breakWords, ui.minW0, ui.m0, ui.opacity70)}`}>
                {action.kind === "ban"
                ? "Refuses sign-in and parks every owned app as stopped. Cancels a live Stripe subscription immediately (no refund). Audited with your reason."
                  : action.kind === "unban"
                    ? "Restores sign-in. Owned apps stay stopped until you restore each one. Audited with your reason."
                   : "Removes the account, apps without collaborators, sessions and usage through the same path as self-deletion, canceling a live Stripe subscription first (no automatic refund). An app with a collaborator passes to its oldest collaborator with an active account instead of deleting. This cannot be undone. Audited with your reason."}
-             </p>
-            <label class="form-control mt-3 min-w-0">
-              <span class="label">
-                <span class="label-text">Reason (audited)</span>
-              </span>
+             </DialogDescription>
+            <label class={`${field()} ${x(ui.minW0, s.mt3)}`}>
+              <span class={label()}>Reason (audited)</span>
               <input
                 type="text"
-                class="input input-bordered min-w-0"
+                class={`${input()} ${x(ui.minW0)}`}
                 placeholder="spam, chargeback, …"
                 value={reason()}
                 oninput={(e) => reason.set((e.target as HTMLInputElement).value)}
               />
             </label>
             {action.kind === "delete" ? (
-              <label class="form-control mt-2 min-w-0">
-                <span class="label">
-                  <span class="label-text">Type the account email to confirm</span>
-                </span>
+              <label class={`${field()} ${x(ui.minW0, s.mt2)}`}>
+                <span class={label()}>Type the account email to confirm</span>
                 <input
                   type="text"
-                  class="input input-bordered min-w-0 font-mono"
+                  class={`${input()} ${x(ui.minW0, ui.fontMono)}`}
                   placeholder={action.email}
                   autocomplete="off"
                   value={confirm()}
@@ -519,20 +547,22 @@ export function AdminUsersCard() {
               </label>
             ) : null}
             {modalError() !== null ? (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words text-sm">{modalError()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0, s.mt3)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>{modalError()}</span>
               </div>
             ) : null}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
-                class="btn btn-sm"
+                type="button"
+                class={button({ size: "sm", variant: "outline" })}
                 disabled={busy()}
                 onclick={() => pending.set(null)}
               >
                 Cancel
               </button>
               <button
-                class={action.kind === "delete" ? "btn btn-sm btn-error" : action.kind === "ban" ? "btn btn-sm btn-warning" : "btn btn-sm btn-neutral"}
+                type="button"
+                class={button({ size: "sm", variant: action.kind === "delete" ? "destructive" : "default" })}
                 disabled={busy()}
                 onclick={() => void runPending()}
               >
@@ -545,8 +575,8 @@ export function AdminUsersCard() {
                       : "Delete account"}
               </button>
             </div>
-          </div>
-        </div>
+          </DialogContent>
+        </Dialog>
       ) : null}
     </section>
   );
