@@ -414,6 +414,7 @@ const shell = stylex.create({
   },
   onlyMobileBlock: {
     display: "block",
+    overflowX: "auto",
     "@media (min-width: 768px)": { display: "none" },
   },
   code: {

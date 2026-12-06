@@ -2615,7 +2615,7 @@ function VisibilityCard({
     title: string,
     explainer: string,
     disabled: boolean,
-    badge: string | null,
+    badgeText: string | null,
   ) {
     return (
       <label
@@ -2632,9 +2632,9 @@ function VisibilityCard({
         <span class={x(ui.minW0, ui.flex1)}>
           <span class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
             <strong class={x(ui.minW0, ui.truncate)}>{title}</strong>
-            {badge && (
-              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title={badge}>
-                {badge}
+            {badgeText && (
+              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title={badgeText}>
+                {badgeText}
               </span>
             )}
           </span>
@@ -2741,7 +2741,7 @@ function VisitorAccessCard({
     title: string,
     explainer: string,
     disabled: boolean,
-    badge: string | null,
+    badgeText: string | null,
   ) {
     return (
       <label
@@ -2763,9 +2763,9 @@ function VisitorAccessCard({
                 Current
               </span>
             )}
-            {badge && (
-              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title={badge}>
-                {badge}
+            {badgeText && (
+              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title={badgeText}>
+                {badgeText}
               </span>
             )}
           </span>
