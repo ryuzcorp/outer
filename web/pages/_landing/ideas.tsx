@@ -25,7 +25,12 @@ function Glyph({ node, size = 14 }: { node: IconNode; size?: number }) {
       stroke-linejoin="round"
       aria-hidden="true"
     >
-      {node.map(([tag, attrs], i) => h(tag, { ...attrs, key: i }))}
+      {node.map(([tag, attrs], i) =>
+        h(tag as "path" | "circle" | "rect" | "line" | "polyline" | "polygon" | "ellipse", {
+          ...attrs,
+          key: i,
+        }),
+      )}
     </svg>
   );
 }
@@ -75,7 +80,7 @@ function Mock({ id, t }: { id: string; t: IdeasCopy }) {
           <span class="mock-dim">{t.signupTotal}</span>
         </p>
         <div class="mock-meter" role="img" aria-label={t.signupMeter}>
-          <span class="mock-meter-fill w-[70%]" />
+          <span class="mock-meter-fill is-70" />
         </div>
         <p class="mock-foot">{t.signupFoot}</p>
       </div>
@@ -122,7 +127,7 @@ function Mock({ id, t }: { id: string; t: IdeasCopy }) {
           </p>
           <div class="mock-meter" role="img" aria-label={`${b.title}: ${b.note}`}>
             <span
-              class={`mock-meter-fill ${b.note === t.bookBooks[0].note ? "w-full" : "w-[62%]"}`}
+              class={`mock-meter-fill ${b.note === t.bookBooks[0].note ? "is-full" : "is-62"}`}
             />
           </div>
         </div>

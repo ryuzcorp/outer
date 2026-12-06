@@ -13,15 +13,20 @@
     "typecheck:landing": "bun ./node_modules/typescript/bin/tsc -p tsconfig.landing.json"
   },
   "dependencies": {
+    "@babel/core": "^7.29.17",
+    "@babel/plugin-syntax-typescript": "^7.27.1",
     "@fontsource-variable/geist": "^5.3.0",
     "@fontsource-variable/geist-mono": "^5.3.0",
-    "@ilha/astro": "^0.4.3",
+    "@ilha/astro": "^0.4.5",
+    "@ilha/ui-sdk": "0.1.0-beta.1",
+    "@stylexjs/babel-plugin": "^0.19.2",
+    "@stylexjs/stylex": "^0.19.2",
+    "@ui-sdk/core": "0.1.0-beta.23",
     "blume": "^2.2.7",
-    "daisyui": "^5.8.0",
-    "ilha": "^0.16.3",
+    "coatx": "^0.1.0-beta.2",
+    "ilha": "^0.17.2",
     "lucide": "1.64.0",
-    "simple-icons": "^16.37.0",
-    "tailwindcss": "^4.3.5"
+    "simple-icons": "^16.37.0"
   },
   "devDependencies": {
     "typescript": "6.0.3"

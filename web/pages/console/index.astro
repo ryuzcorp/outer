@@ -1,10 +1,23 @@
 ---
 import { Console } from "./_islands/console";
+import { themeClasses } from "./_islands/theme.stylex";
 import "./console.css";
+import "virtual:outer-stylex.css";
+
+const light = themeClasses("light");
+const dark = themeClasses("dark");
 ---
 
 <!doctype html>
-<html lang="en">
+<html
+  lang="en"
+  class={light.coatx}
+  data-theme-coatx-light={light.coatx}
+  data-theme-coatx-dark={dark.coatx}
+  data-theme-outer-light={light.outer}
+  data-theme-outer-dark={dark.outer}
+  data-mode="light"
+>
   <head>
     <meta charset="utf-8" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -14,6 +27,35 @@ import "./console.css";
     <meta name="robots" content="noindex, nofollow" />
     <meta name="description" content="Your Outer apps: status, metrics and agent activity." />
     <title>Console · Outer</title>
+    <!-- Apply the OS mode before first paint so dark never flashes light.
+      The class lists ride on the root's own data attributes (coatx/StyleX
+      hash them at build time), so this swaps without knowing their values.
+      `colorScheme` goes through CSSOM (allowed by the CSP: no `style=`
+      attribute is written). The Console island re-runs the same swap on
+      mount and follows later OS changes. -->
+    <script is:inline>
+      try {
+        var root = document.documentElement;
+        var darkMode =
+          window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var pairs = [
+          [root.dataset.themeCoatxLight, root.dataset.themeCoatxDark],
+          [root.dataset.themeOuterLight, root.dataset.themeOuterDark],
+        ];
+        for (var i = 0; i < pairs.length; i++) {
+          var off = (pairs[i][darkMode ? 0 : 1] || "").split(" ").filter(Boolean);
+          var on = (pairs[i][darkMode ? 1 : 0] || "").split(" ").filter(Boolean);
+          for (var j = 0; j < off.length; j++) {
+            root.classList.remove(off[j]);
+          }
+          for (var k = 0; k < on.length; k++) {
+            root.classList.add(on[k]);
+          }
+        }
+        root.style.colorScheme = darkMode ? "dark" : "light";
+        root.dataset.mode = darkMode ? "dark" : "light";
+      } catch (_) {}
+    </script>
   </head>
   <body>
     <main>
