@@ -19,7 +19,7 @@ Pass `name` (1–60 chars) and `description` (1–160 chars) to `create_app`: bo
 | Grocery list, dashboard, anything with accounts or live data | `app` |
 | Starts static, might grow accounts later | `app` — a site that outgrows islands wants loaders and actions, not more of them |
 
-Both live in [ryuzcorp/outer-templates](https://github.com/ryuzcorp/outer-templates): `templates/app/` and `templates/website/`. A new app gets a copy of one folder as its first commit, so its repo starts at the project root. The person-facing picker lives at [Pick a template](/get-started/templates).
+Both live in [ryuzcorp/vice](https://github.com/ryuzcorp/vice) ([vice.ryuz.eu](https://vice.ryuz.eu)): `templates/app/` and `templates/website/`. A new app gets a copy of one folder as its first commit, so its repo starts at the project root. The person-facing picker lives at [Pick a template](/get-started/templates).
 
 ## Know what each ships
 

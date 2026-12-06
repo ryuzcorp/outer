@@ -1,0 +1,6 @@
+{
+  "name": "hello",
+  "title": "Hello",
+  "summary": "Fixture file-only example.",
+  "template": "app"
+}

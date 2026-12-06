@@ -1,7 +1,7 @@
 //! Copy-paste patterns served over the public `examples` MCP tool, and
 //! applied by `add_example` / `create_app {examples}`.
 //!
-//! The patterns live in `examples/` in the `outer-templates` repo, vendored
+//! The patterns live in `examples/` in the `vice` repo, vendored
 //! into the store as a git bundle at the pinned sha (see [`crate::templates`]).
 //! [`list`] and [`get`] extract only `examples/` into a cache dir under
 //! Outer's data dir, once per sha, and serve from there. A pinned sha with no
@@ -204,6 +204,11 @@ async fn ensure_extracted(store: &Store, data_dir: &Path) -> anyhow::Result<Opti
     let Some(reference) = crate::templates::current_reference(store).await? else {
         return Ok(None);
     };
+    // Same stale-bundle guard as `materialize`: a repin without a sync must
+    // refuse here, before anything is extracted. (Unit tests vendor
+    // synthetic repos, hence the gate.)
+    #[cfg(not(test))]
+    crate::templates::ensure_pinned(&reference)?;
     let root = cache_root(data_dir);
     std::fs::create_dir_all(&root)?;
     let target = root.join(&reference.sha);

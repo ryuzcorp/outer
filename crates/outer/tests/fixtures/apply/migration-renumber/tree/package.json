@@ -1,1 +1,1 @@
-{"name": "fixture", "private": true}
+{"name": "fixture", "private": true, "dependencies": {"coatx": "^0.1.0-beta.2"}}

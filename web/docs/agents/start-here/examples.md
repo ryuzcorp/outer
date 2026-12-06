@@ -43,14 +43,19 @@ An unknown name refuses with `invalid_argument` and lists the valid names.
 A misspelled template (`"Website"`, `"static"`) refuses the same way: only
 `"app"` and `"website"` exist.
 
+Apps created before the VICE stack refuse every example: their
+`package.json` has no `coatx` dependency and they carry the old `outer:`
+markers, so even a file-only example would break their Tailwind/daisyUI
+build. Copy the example's files by hand instead.
+
 ## Without add_example
 
 Prefer `add_example`. If you must hand-copy (the app's files diverged and
 the engine refused), the README's "What add_example does" section is the
 checklist: copy each file to the same path, add the page to `pages/_nav.ts`
-at the `// outer:nav-items` marker (icons into `// outer:nav-icons`), add
+at the `// vice:nav-items` marker (icons into `// vice:nav-icons`), add
 any dependency to `package.json` or binding to `void.config.ts` at the
-`// outer:bindings` marker, and renumber migrations past the app's highest.
+`// vice:bindings` marker, and renumber migrations past the app's highest.
 Finish with the README's gotchas, then verify with `look_at_app`.
 
 Never hand-write `bun.lock`: adding the dependency to `package.json` is

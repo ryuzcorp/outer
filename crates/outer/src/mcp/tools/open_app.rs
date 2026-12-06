@@ -102,7 +102,7 @@ pub fn role_for(path: &str) -> &'static str {
     {
         return "config";
     }
-    if file.ends_with(".css") {
+    if file.ends_with(".css") || file.ends_with(".stylex.ts") {
         return "style";
     }
     if file.ends_with(".md") || file.ends_with(".mdx") {

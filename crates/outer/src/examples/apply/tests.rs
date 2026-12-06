@@ -1,8 +1,7 @@
 //! Behaviour tests for the apply engine: the contract's formatting rules.
 //!
-//! `tests/fixtures/apply/` is a verbatim copy of outer-templates'
+//! `tests/fixtures/apply/` is a verbatim copy of vice's
 //! `scripts/apply-fixtures/`, the cases the TypeScript engine is tested on;
-//! [`shared_golden_cases_match_the_typescript_engine`] runs them here.
 
 use super::*;
 use std::collections::BTreeMap;
@@ -28,9 +27,9 @@ fn example(name: &str, template: &str, files: &[(&str, &str)]) -> ExampleInput {
     }
 }
 
-const NAV_TS: &str = "import { House, Settings } from \"lucide\"; // outer:nav-icons\nimport type { LucideIcon } from \"lucide\";\n\nexport const NAV: readonly NavItem[] = [\n  { href: \"/\", label: \"Home\", icon: House },\n  // outer:nav-items — add_example inserts pages above this line\n  { href: \"/settings\", label: \"Settings\", icon: Settings },\n];\n";
-const VOID_CONFIG: &str = "export default {\n  cloudflare: {\n    // outer:bindings — add_example inserts bindings above this line\n  },\n};\n";
-const PACKAGE_JSON: &str = "{\n  \"name\": \"seed\",\n  \"private\": true\n}\n";
+const NAV_TS: &str = "import { House, Settings } from \"lucide\"; // vice:nav-icons\nimport type { LucideIcon } from \"lucide\";\n\nexport const NAV: readonly NavItem[] = [\n  { href: \"/\", label: \"Home\", icon: House },\n  // vice:nav-items — add_example inserts pages above this line\n  { href: \"/settings\", label: \"Settings\", icon: Settings },\n];\n";
+const VOID_CONFIG: &str = "export default {\n  cloudflare: {\n    // vice:bindings — add_example inserts bindings above this line\n  },\n};\n";
+const PACKAGE_JSON: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
 
 fn app_tree() -> BTreeMap<String, String> {
     tree(&[
@@ -217,7 +216,7 @@ fn nav_inserts_items_and_merges_icons() {
     );
     assert!(
         nav.contains(
-            "  { href: \"/photos\", label: \"Photos\", icon: Camera },\n  // outer:nav-items"
+            "  { href: \"/photos\", label: \"Photos\", icon: Camera },\n  // vice:nav-items"
         ),
         "items: {nav}"
     );
@@ -229,8 +228,8 @@ fn nav_skips_hrefs_already_present() {
     tree.insert(
         "pages/_nav.ts".to_string(),
         NAV_TS.replace(
-            "  // outer:nav-items",
-            "  { href: \"/photos\", label: \"Pics\", icon: Camera },\n  // outer:nav-items",
+            "  // vice:nav-items",
+            "  { href: \"/photos\", label: \"Pics\", icon: Camera },\n  // vice:nav-items",
         ),
     );
     let mut example = example("photos", "app", &[("pages/photos.tsx", "p\n")]);
@@ -286,7 +285,7 @@ fn bindings_insert_skip_and_refuse() {
         .1
         .clone();
     assert!(
-        config.contains("    r2_buckets: [{ binding: \"PHOTOS\", bucket_name: \"photos\" }],\n    // outer:bindings"),
+        config.contains("    r2_buckets: [{ binding: \"PHOTOS\", bucket_name: \"photos\" }],\n    // vice:bindings"),
         "bindings: {config}"
     );
     // Applying onto the updated tree skips the equal key (files still fresh here, so force via tree).
@@ -302,8 +301,8 @@ fn bindings_insert_skip_and_refuse() {
     tree3.insert(
         "void.config.ts".to_string(),
         VOID_CONFIG.replace(
-            "    // outer:bindings",
-            "    r2_buckets: [{ binding: \"OTHER\", bucket_name: \"other\" }],\n    // outer:bindings",
+            "    // vice:bindings",
+            "    r2_buckets: [{ binding: \"OTHER\", bucket_name: \"other\" }],\n    // vice:bindings",
         ),
     );
     let err = plan_apply(&tree3, "app", &[example], &["photos"]).unwrap_err();
@@ -339,6 +338,55 @@ fn icon_names_validate() {
     assert!(!is_valid_icon("Has Space"));
 }
 
+#[test]
+fn legacy_app_without_coatx_refuses_even_file_only_examples() {
+    let mut tree = app_tree();
+    tree.insert(
+        "package.json".to_string(),
+        "{\n  \"name\": \"legacy\",\n  \"dependencies\": {\n    \"tailwindcss\": \"^4.3.5\"\n  }\n}\n".to_string(),
+    );
+    let example = example(
+        "list-form",
+        "app",
+        &[("pages/list.tsx", "export default 1;\n")],
+    );
+    let err = plan_apply(&tree, "app", &[example], &["list-form"]).unwrap_err();
+    assert_eq!(err.0, super::LEGACY_APP_REFUSAL);
+}
+
+#[test]
+fn legacy_gate_covers_website_trees_and_missing_package_json() {
+    let file_only = || example("hello", "website", &[("src/pages/hello.astro", "x\n")]);
+    let mut tree = app_tree();
+    tree.insert(
+        "package.json".to_string(),
+        "{\n  \"name\": \"legacy-site\",\n  \"dependencies\": {}\n}\n".to_string(),
+    );
+    let err = plan_apply(&tree, "website", &[file_only()], &["hello"]).unwrap_err();
+    assert_eq!(err.0, super::LEGACY_APP_REFUSAL);
+    // A tree with no package.json at all proves nothing either.
+    let mut bare = app_tree();
+    bare.remove("package.json");
+    let err = plan_apply(&bare, "app", &[file_only()], &["hello"]).unwrap_err();
+    assert_eq!(err.0, super::LEGACY_APP_REFUSAL);
+}
+
+#[test]
+fn dev_dependency_coatx_passes_the_gate() {
+    let mut tree = app_tree();
+    tree.insert(
+        "package.json".to_string(),
+        "{\n  \"name\": \"seed\",\n  \"devDependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n".to_string(),
+    );
+    let example = example(
+        "list-form",
+        "app",
+        &[("pages/list.tsx", "export default 1;\n")],
+    );
+    let plan = plan_apply(&tree, "app", &[example], &["list-form"]).unwrap();
+    assert_eq!(plan.added, vec!["list-form".to_string()]);
+}
+
 /// Every file under `dir` as app-relative path → text, byte-wise sorted.
 fn read_tree(dir: &std::path::Path) -> BTreeMap<String, String> {
     fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeMap<String, String>) {
@@ -363,7 +411,7 @@ fn read_tree(dir: &std::path::Path) -> BTreeMap<String, String> {
     out
 }
 
-/// The golden cases shared with the TypeScript engine in outer-templates
+/// The golden cases shared with the TypeScript engine in vice
 /// (`scripts/apply-fixtures/`, vendored verbatim into
 /// `tests/fixtures/apply/`): each case is `tree/` + `examples/<name>/` +
 /// `request.json` → `expected/` (exactly the written files) or

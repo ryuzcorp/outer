@@ -7,7 +7,7 @@
 //! account, the SAME domain functions the MCP tools call
 //! ([`crate::accounts`], [`crate::auth`]), `account_action` audit rows
 //! with the MCP tool name and client "Console", `{error, message,
-//! user_message}` errors, and daisyUI `modal` confirms in the UI.
+//! user_message}` errors, and `dialog` confirms in the UI.
 //!
 //! The console itself never appears in these lists: it signs in with a
 //! `__Host-outer_sid` web session (the `session` table), not an OAuth

@@ -171,9 +171,9 @@ fn add_summary(
 
 /// The head sha and the tree as the apply engine sees it at that sha: every
 /// non-migration file the closure touches (with text), plus the
-/// `db/migrations/` names (numbers only) and the two edited files. Every
-/// read pins the sha the listing resolved, so the plan and the commit's CAS
-/// base are the same commit.
+/// `db/migrations/` names (numbers only), the two edited files, and
+/// `package.json` for the VICE gate. Every read pins the sha the listing
+/// resolved, so the plan and the commit's CAS base are the same commit.
 async fn head_tree(
     bare: &std::path::Path,
     inputs: &[crate::examples::apply::ExampleInput],
@@ -197,6 +197,9 @@ async fn head_tree(
     }
     need.insert("pages/_nav.ts");
     need.insert("void.config.ts");
+    // The VICE gate in `plan_apply` reads it: a tree without a `coatx`
+    // dependency refuses as a pre-VICE app.
+    need.insert("package.json");
     let mut tree = BTreeMap::new();
     for path in need {
         match crate::git::local::read_blob(bare, Some(&head), path).await {

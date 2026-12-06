@@ -43,7 +43,7 @@ const add = useForm("/" as string, { intent: "add", text: "" });
 2. Prefix shared components with `_`; they never become routes.
 3. Wrap pages in `layout` files placed beside the routes.
 4. Navigate with `Link` from `@ilha/void`: `<Link href="/about" prefetch>About</Link>`.
-5. Style with daisyUI classes (`card`, `btn`, `input`, `join`, `list`, `badge`, `alert`); reserve Tailwind for layout.
+5. Style with coatx recipes (`card`, `button`, `input`, `item`, `badge`, `alert`) on `@ilha/ui-sdk` parts; reserve StyleX for layout (see [Style with coatx and StyleX](/agents/design/styling)).
 6. Build island pages as `*.island.tsx` with `with { island: "visible" }` imports and `useIslandForm()`.
 
 For the person-side walkthrough, see [Add interactive pages](/frontend/interactive-pages).
