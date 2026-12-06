@@ -6,6 +6,21 @@
 import { api } from "../api.ts";
 import type { Panel } from "../common.tsx";
 import { Err, Loading } from "../views.tsx";
+import {
+  card,
+  cardContent,
+  cardTitle,
+} from "coatx/card";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { x, ui } from "../ui.stylex.ts";
 
 export interface ToolTelemetry {
   tool: string;
@@ -36,30 +51,30 @@ export function fetchTelemetry(): Promise<TelemetrySummary> {
 
 function WindowTable({ window }: { window: TelemetryWindow }) {
   if (window.tools.length === 0) {
-    return <p class="m-0 opacity-60">No tool calls in this window yet.</p>;
+    return <p class={x(ui.m0, ui.opacity60)}>No tool calls in this window yet.</p>;
   }
   return (
-    <div class="min-w-0 overflow-x-auto">
-      <table class="table table-sm min-w-0">
-        <thead>
-          <tr>
-            <th scope="col">Tool</th>
-            <th scope="col" class="text-right">Calls</th>
-            <th scope="col" class="text-right">p50</th>
-            <th scope="col" class="text-right">p95</th>
-            <th scope="col" class="text-right">Errors</th>
-            <th scope="col" class="text-right">Avg bytes</th>
+    <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+      <table class={`${table()} ${x(ui.minW0)}`}>
+        <thead class={tableHeader()}>
+          <tr class={tableRow()}>
+            <th class={tableHead()} scope="col">Tool</th>
+            <th class={`${tableHead()} ${x(ui.textRight)}`} scope="col">Calls</th>
+            <th class={`${tableHead()} ${x(ui.textRight)}`} scope="col">p50</th>
+            <th class={`${tableHead()} ${x(ui.textRight)}`} scope="col">p95</th>
+            <th class={`${tableHead()} ${x(ui.textRight)}`} scope="col">Errors</th>
+            <th class={`${tableHead()} ${x(ui.textRight)}`} scope="col">Avg bytes</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody class={tableBody()}>
           {window.tools.map((t) => (
-            <tr key={t.tool}>
-              <td class="min-w-0 font-mono">{t.tool}</td>
-              <td class="text-right">{t.calls.toLocaleString()}</td>
-              <td class="text-right">{t.p50_ms}ms</td>
-              <td class="text-right">{t.p95_ms}ms</td>
-              <td class="text-right">{(t.error_rate * 100).toFixed(1)}%</td>
-              <td class="text-right">{t.calls > 0 ? t.avg_bytes.toLocaleString() : "—"}</td>
+            <tr key={t.tool} class={tableRow()}>
+              <td class={`${tableCell()} ${x(ui.minW0, ui.fontMono)}`}>{t.tool}</td>
+              <td class={`${tableCell()} ${x(ui.textRight)}`}>{t.calls.toLocaleString()}</td>
+              <td class={`${tableCell()} ${x(ui.textRight)}`}>{t.p50_ms}ms</td>
+              <td class={`${tableCell()} ${x(ui.textRight)}`}>{t.p95_ms}ms</td>
+              <td class={`${tableCell()} ${x(ui.textRight)}`}>{(t.error_rate * 100).toFixed(1)}%</td>
+              <td class={`${tableCell()} ${x(ui.textRight)}`}>{t.calls > 0 ? t.avg_bytes.toLocaleString() : "—"}</td>
             </tr>
           ))}
         </tbody>
@@ -80,9 +95,9 @@ export function TelemetryCard({
   }
   if (panel.kind === "error") {
     return (
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Tool telemetry">
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 min-w-0 text-base">Tool telemetry</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Tool telemetry">
+        <div class={`${cardContent()} ${x(ui.minW0)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Tool telemetry</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
       </section>
@@ -90,17 +105,17 @@ export function TelemetryCard({
   }
   const s = panel.value;
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Tool telemetry">
-      <div class="card-body min-w-0">
-        <h2 class="card-title m-0 min-w-0 text-base">Tool telemetry</h2>
-        <p class="m-0 min-w-0 text-sm opacity-70">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Tool telemetry">
+      <div class={`${cardContent()} ${x(ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Tool telemetry</h2>
+        <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity70)}>
           24h: {s.day.sessions_with_commits === 0 ? "no commits yet" : `${s.day.calls_per_commit.toFixed(1)} calls/commit over ${s.day.sessions_with_commits} session(s)`}
           {" · "}
           7d: {s.week.sessions_with_commits === 0 ? "no commits yet" : `${s.week.calls_per_commit.toFixed(1)} calls/commit over ${s.week.sessions_with_commits} session(s)`}
         </p>
-        <h3 class="m-0 min-w-0 text-sm font-semibold">Last 24 hours</h3>
+        <h3 class={x(ui.m0, ui.minW0, ui.textSm, ui.fontSemibold)}>Last 24 hours</h3>
         <WindowTable window={s.day} />
-        <h3 class="m-0 min-w-0 text-sm font-semibold">Last 7 days</h3>
+        <h3 class={x(ui.m0, ui.minW0, ui.textSm, ui.fontSemibold)}>Last 7 days</h3>
         <WindowTable window={s.week} />
       </div>
     </section>

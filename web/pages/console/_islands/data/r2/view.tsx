@@ -5,8 +5,22 @@
 // island instead of the URL (one view per app, not per bucket route), and
 // both deletes confirm in the shared daisyUI modal.
 
+import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
-import { ariaState } from "../../popover.ts";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@ilha/ui-sdk/segmented-control";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { card, cardContent, cardTitle } from "coatx/card";
+import { input, inputAddon, inputGroup } from "coatx/input";
+import {
+  segmentedControl,
+  segmentedControlItem,
+} from "coatx/segmented-control";
+import { skeleton } from "coatx/skeleton";
+import { x, ui } from "../../ui.stylex.ts";
 
 import {
   r2Actions,
@@ -37,6 +51,42 @@ import {
 /** Largest object the browser sends (the server enforces the same cap). */
 const R2_UPLOAD_LIMIT = 67_108_864;
 
+const s = stylex.create({
+  searchInput: { width: "14rem", maxWidth: "100%" },
+  gapY1: { rowGap: "0.25rem" },
+  entryCard: { margin: "1rem" },
+  emptyCopy: { maxWidth: "28rem" },
+  skeletonTall: { height: "2rem", width: "100%" },
+  skeletonRow: { height: "1.5rem", width: "100%" },
+  barBorder: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    paddingInline: "0.75rem",
+    paddingBlock: "0.5rem",
+  },
+  footBorder: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    paddingInline: "0.75rem",
+    paddingBlock: "0.5rem",
+  },
+  splitRow: {
+    display: "flex",
+    minHeight: 0,
+    flex: "1 1 auto",
+    flexDirection: "column",
+    "@media (min-width: 1024px)": { flexDirection: "row" },
+  },
+  iconCircle: {
+    display: "flex",
+    height: "2.75rem",
+    width: "2.75rem",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: "9999px",
+    opacity: 0.7,
+  },
+});
 function ViewSwitch({
   onPick,
   view,
@@ -45,21 +95,26 @@ function ViewSwitch({
   view: R2View;
 }) {
   return (
-    <div class="join" role="group" aria-label="View">
+    <SegmentedControl
+      value={view}
+      onValueChange={(value) => {
+        if (value === "list" || value === "columns") {
+          onPick(value);
+        }
+      }}
+      aria-label="View"
+      class={segmentedControl()}
+    >
       {R2_VIEWS.map((option) => (
-        <button
+        <SegmentedControlItem
           key={option}
-          type="button"
-          class={`btn btn-sm join-item ${view === option ? "btn-active" : ""}`}
-          aria-pressed={ariaState(view === option)}
-          onclick={() => {
-            onPick(option);
-          }}
+          value={option}
+          class={(state) => segmentedControlItem({ checked: state.checked })}
         >
           {R2_VIEW_LABELS[option]}
-        </button>
+        </SegmentedControlItem>
       ))}
-    </div>
+    </SegmentedControl>
   );
 }
 
@@ -125,15 +180,15 @@ function R2Page({
   });
 
   if (loadError() && data() === null) {
-    return <p class="text-error m-0 p-4 text-sm">{loadError()}</p>;
+    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (data() === null) {
     return (
-      <div class="flex flex-col gap-2 p-4">
-        <span class="skeleton h-8 w-full" />
-        <span class="skeleton h-6 w-full" />
-        <span class="skeleton h-6 w-full" />
+      <div class={x(ui.flexCol, ui.gap2)}>
+        <span class={`${skeleton()} ${x(s.skeletonTall)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
       </div>
     );
   }
@@ -310,12 +365,15 @@ function R2Page({
   }
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col">
-      <div class="border-base-300 flex flex-wrap items-center gap-2 border-b px-3 py-2">
-        <label class="input input-sm w-56 max-w-full">
-          <SearchIcon />
+    <div class={x(ui.flex, ui.flexCol, ui.minH0, ui.flex1)}>
+      <div class={x(s.barBorder, ui.hairline, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.minW0)}>
+        <span class={`${inputGroup()} ${x(s.searchInput)}`}>
+          <span class={inputAddon()} aria-hidden="true">
+            <SearchIcon />
+          </span>
           <input
             type="search"
+            class={input({ size: "sm" })}
             aria-label="Search in this folder"
             placeholder="Search in this folder…"
             value={search()}
@@ -323,10 +381,10 @@ function R2Page({
               search.set(event.currentTarget.value);
             }}
           />
-        </label>
+        </span>
         <button
           type="button"
-          class="btn btn-square btn-ghost btn-sm"
+          class={button({ variant: "ghost", size: "iconSm" })}
           aria-label="Refresh"
           title="Refresh"
           onclick={() => {
@@ -336,22 +394,22 @@ function R2Page({
           <RefreshIcon />
         </button>
         <ViewSwitch onPick={setView} view={view} />
-        <div class="ml-auto flex items-center gap-2">
+        <div class={x(ui.mlAuto, ui.flex, ui.itemsCenter, ui.gap2)}>
           <NewFolderButton busy={busy()} disabled={false} onCreate={createFolder} />
           <UploadButton busy={busy()} disabled={false} onUpload={upload} />
         </div>
       </div>
       {failure() ? (
-        <p class="text-error m-0 px-3 py-1 text-sm whitespace-pre-wrap">
+        <p class={x(ui.m0, ui.textSm, ui.dangerText, ui.breakWords, ui.px3, ui.py1)}>
           {failure()}
         </p>
       ) : null}
       {checkedKeys.length > 0 ? (
-        <div class="bg-base-200 dark:bg-base-300/50 flex flex-wrap items-center gap-2 px-3 py-1.5 text-sm">
-          <span class="font-medium">{checkedKeys.length} selected</span>
+        <div class={x(ui.sunken, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.minW0, ui.px3, ui.py15, ui.textSm)}>
+          <span class={x(ui.fontMedium)}>{checkedKeys.length} selected</span>
           <button
             type="button"
-            class="btn btn-sm btn-ghost"
+            class={button({ variant: "ghost", size: "sm" })}
             onclick={() => {
               confirming.set(true);
             }}
@@ -360,7 +418,7 @@ function R2Page({
           </button>
           <button
             type="button"
-            class="btn btn-sm btn-ghost ml-auto"
+            class={`${button({ variant: "ghost", size: "sm" })} ${x(ui.mlAuto)}`}
             onclick={() => {
               checked.set(new Set());
               confirming.set(false);
@@ -370,18 +428,18 @@ function R2Page({
           </button>
         </div>
       ) : null}
-      <div class="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div class={x(s.splitRow)}>
+        <div class={x(ui.flex, ui.flexCol, ui.minH0, ui.minW0, ui.flex1)}>
           {browser}
-          <div class="border-base-300 flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-sm">
-            <span class="opacity-60">
+          <div class={x(s.footBorder, ui.hairline, ui.flex, ui.flexWrap, ui.itemsCenter, ui.justifyBetween, ui.gap2, ui.minW0, ui.textSm)}>
+            <span class={x(ui.opacity60)}>
               {page.folders.length} folder{page.folders.length === 1 ? "" : "s"} ·{" "}
               {page.objects.length} file{page.objects.length === 1 ? "" : "s"}
             </span>
-            <div class="flex items-center gap-1">
+            <div class={x(ui.flex, ui.itemsCenter, ui.gap1)}>
               <button
                 type="button"
-                class="btn btn-square btn-ghost btn-sm"
+                class={button({ variant: "ghost", size: "iconSm" })}
                 aria-label="Previous page"
                 disabled={!hasPrev}
                 onclick={onPrev}
@@ -390,7 +448,7 @@ function R2Page({
               </button>
               <button
                 type="button"
-                class="btn btn-square btn-ghost btn-sm"
+                class={button({ variant: "ghost", size: "iconSm" })}
                 aria-label="Next page"
                 disabled={page.nextCursor === null}
                 onclick={() => {
@@ -494,14 +552,14 @@ function R2Browser({ slug, bucket }: { slug: string; bucket: R2Bucket }) {
   const { notify, toasts } = useToasts();
 
   return (
-    <div class="flex h-full min-h-0 w-full flex-col overflow-hidden">
-      <div class="border-base-300 flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-2">
+    <div class={x(ui.flex, ui.flexCol, ui.hFull, ui.minH0, ui.wFull, ui.overflowHidden)}>
+      <div class={x(s.barBorder, s.gapY1, ui.hairline, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gapX3, ui.minW0)}>
         <DataBreadcrumb
           crumbs={r2Crumbs(bucket.bucket, prefix(), (next) => {
             prefix.set(next);
           })}
         />
-        <span class="badge badge-sm ml-auto shrink-0" title={`Binding ${bucket.binding}`}>
+        <span class={`${badge()} ${x(ui.mlAuto, ui.shrink0)}`} title={`Binding ${bucket.binding}`}>
           {bucket.binding}
         </span>
       </div>
@@ -550,33 +608,33 @@ export function R2View({ slug }: { slug: string }) {
   });
 
   if (loadError() && buckets() === null) {
-    return <p class="text-error m-0 p-4 text-sm">{loadError()}</p>;
+    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (buckets() === null) {
     return (
-      <div class="flex flex-col gap-2 p-4">
-        <span class="skeleton h-8 w-full" />
-        <span class="skeleton h-6 w-full" />
-        <span class="skeleton h-6 w-full" />
+      <div class={x(ui.flexCol, ui.gap2)}>
+        <span class={`${skeleton()} ${x(s.skeletonTall)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
       </div>
     );
   }
 
   if (buckets()!.length === 0) {
     return (
-      <section class="card card-border bg-base-100 m-4 min-w-0">
-        <div class="card-body items-center gap-2 py-8 text-center">
-          <span class="bg-base-200 flex h-11 w-11 items-center justify-center rounded-full opacity-70" aria-hidden="true">
+      <section class={`${card()} ${x(ui.minW0, s.entryCard)}`}>
+        <div class={`${cardContent()} ${x(ui.minW0, ui.itemsCenter, ui.gap2, ui.textCenter, ui.py8)}`}>
+          <span class={x(s.iconCircle, ui.sunken)} aria-hidden="true">
             <DatabaseIcon />
           </span>
-          <h3 class="m-0 text-base font-semibold">No R2 buckets yet</h3>
-          <p class="m-0 max-w-md text-sm opacity-60">
+          <h3 class={`${cardTitle()} ${x(ui.m0, ui.textBase)}`}>No R2 buckets yet</h3>
+          <p class={x(ui.m0, ui.textSm, ui.opacity60, s.emptyCopy)}>
             Declare an <code>r2_buckets</code> binding in{" "}
             <code>void.config.ts</code> and deploy. Then browse, preview,
             upload and delete the files your app stores there.
           </p>
-          <a class="btn btn-sm btn-neutral" href="/agents/backend/files" target="_blank" rel="noopener noreferrer">
+          <a class={button({ variant: "secondary", size: "sm" })} href="/agents/backend/files" target="_blank" rel="noopener noreferrer">
             Read the storage guide
           </a>
         </div>

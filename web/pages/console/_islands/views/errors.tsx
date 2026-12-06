@@ -2,9 +2,34 @@
 // per-issue and bulk resolve/ignore/reopen, and an expandable detail
 // (message, top frame, first/last seen, count, an hourly sparkline, and
 // the most recent matching log lines).
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
-import { ariaState } from "../popover.ts";
 
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@ilha/ui-sdk/segmented-control";
+import { Checkbox, CheckboxIndicator } from "@ilha/ui-sdk/checkbox";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { card, cardContent } from "coatx/card";
+import { checkbox, checkboxIndicator } from "coatx/checkbox";
+import {
+  segmentedControl,
+  segmentedControlItem,
+} from "coatx/segmented-control";
+import { spinner } from "coatx/spinner";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { ariaState } from "../popover.ts";
+import { x, ui } from "../ui.stylex.ts";
 import {
   action,
   type BulkTriageInput,
@@ -26,14 +51,24 @@ const TABS: Tab[] = ["open", "resolved", "ignored"];
 type Source = "all" | "server" | "browser";
 const SOURCES: Source[] = ["all", "server", "browser"];
 
-function issueBadge(status: string): string {
+const s = stylex.create({
+  colCheck: { width: "2.5rem" },
+  colSeen: { width: "6rem" },
+  colCount: { width: "5rem" },
+  colStatus: { width: "6rem" },
+  colActions: { width: "7rem" },
+  toolbar: { borderRadius: "0.5rem", padding: "0.5rem" },
+  detailCell: { minWidth: 0 },
+});
+
+function issueBadgeVariant(status: string): "destructive" | "secondary" | "outline" {
   if (status === "open") {
-    return "badge-error";
+    return "destructive";
   }
   if (status === "resolved") {
-    return "badge-success";
+    return "secondary";
   }
-  return "badge-ghost";
+  return "outline";
 }
 
 function tabLabel(tab: Tab, counts: ErrorCounts): string {
@@ -44,7 +79,7 @@ function tabLabel(tab: Tab, counts: ErrorCounts): string {
 function Sparkline({ buckets }: { buckets: SparkBucket[] }) {
   const max = Math.max(1, ...buckets.map((b) => b.count));
   return (
-    <svg viewBox="0 0 120 28" class="h-7 w-30 opacity-70" role="img" aria-label="Occurrences per hour, trailing day">
+    <svg viewBox="0 0 120 28" width={120} height={28} class={x(ui.opacity70)} role="img" aria-label="Occurrences per hour, trailing day">
       {buckets.map((b, i) => {
         const height = Math.round((b.count / max) * 26);
         return (
@@ -61,6 +96,34 @@ function Sparkline({ buckets }: { buckets: SparkBucket[] }) {
         );
       })}
     </svg>
+  );
+}
+
+function IssueCheck({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: () => void;
+}) {
+  return (
+    <Checkbox
+      aria-label={label}
+      checked={checked}
+      onCheckedChange={() => {
+        onChange();
+      }}
+      class={(state) => checkbox({ checked: state.checked })}
+    >
+      <CheckboxIndicator
+        keepMounted
+        class={(state) => checkboxIndicator({ checked: state.checked })}
+      >
+        ✓
+      </CheckboxIndicator>
+    </Checkbox>
   );
 }
 
@@ -217,68 +280,82 @@ export function ErrorsView({
   const checked = selected();
   const allChecked = shown.length > 0 && shown.every((i) => checked.includes(i.fingerprint));
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Errors">
-        <div class="card-body min-w-0">
-          <div class="mb-3 flex min-w-0 flex-wrap items-center gap-2">
-            <div class="join min-w-0 shrink-0" role="group" aria-label="Issue status">
+    <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Errors">
+        <div class={`${cardContent()} ${x(ui.minW0)}`}>
+          <div class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.minW0, ui.mb3)}>
+            <SegmentedControl
+              value={tab()}
+              onValueChange={(value) => {
+                if (value === "open" || value === "resolved" || value === "ignored") {
+                  void loadTab(value);
+                }
+              }}
+              disabled={busy()}
+              aria-label="Issue status"
+              class={`${segmentedControl()} ${x(ui.shrink0, ui.minW0)}`}
+            >
               {TABS.map((t) => (
-                <button
+                <SegmentedControlItem
                   key={t}
-                  type="button"
-                  aria-pressed={ariaState(tab() === t)}
-                  class={`btn btn-sm join-item ${tab() === t ? "btn-neutral" : "btn-ghost"}`}
-                  disabled={busy()}
-                  onclick={() => void loadTab(t)}
+                  value={t}
+                  class={(state) => segmentedControlItem({ checked: state.checked })}
                 >
                   {tabLabel(t, counts())}
-                </button>
+                </SegmentedControlItem>
               ))}
-            </div>
-            <div class="join min-w-0 shrink-0" role="group" aria-label="Issue source">
-              {SOURCES.map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  aria-pressed={ariaState(source() === s)}
-                  title={s === "all" ? "Every capture source" : s === "server" ? "Fleet log stream" : "Page beacon"}
-                  class={`btn btn-sm join-item ${source() === s ? "btn-neutral" : "btn-ghost"}`}
-                  disabled={busy()}
-                  onclick={() => void loadTab(tab(), s)}
+            </SegmentedControl>
+            <SegmentedControl
+              value={source()}
+              onValueChange={(value) => {
+                if (value === "all" || value === "server" || value === "browser") {
+                  void loadTab(tab(), value);
+                }
+              }}
+              disabled={busy()}
+              aria-label="Issue source"
+              class={`${segmentedControl()} ${x(ui.shrink0, ui.minW0)}`}
+            >
+              {SOURCES.map((s_) => (
+                <SegmentedControlItem
+                  key={s_}
+                  value={s_}
+                  title={s_ === "all" ? "Every capture source" : s_ === "server" ? "Fleet log stream" : "Page beacon"}
+                  class={(state) => segmentedControlItem({ checked: state.checked })}
                 >
-                  {s}
-                </button>
+                  {s_}
+                </SegmentedControlItem>
               ))}
-            </div>
+            </SegmentedControl>
             <span
-              class="min-w-0 flex-1 truncate text-right text-xs opacity-60"
+              class={x(ui.minW0, ui.flex1, ui.truncate, ui.textRight, ui.textXs, ui.opacity60)}
               title={`${s5xx().toLocaleString()} proxy 5xx in the last hour`}
             >
               {s5xx().toLocaleString()} proxy 5xx in the last hour
             </span>
           </div>
           {error() && (
-            <p class="m-0 mb-3 min-w-0 break-words text-sm text-error" role="alert">
+            <p class={x(ui.m0, ui.mb3, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
               {error()}
             </p>
           )}
           {checked.length > 0 && (
-            <div class="mb-3 flex min-w-0 flex-wrap items-center gap-2 rounded-field bg-base-200 p-2" role="toolbar" aria-label="Bulk triage">
-              <span class="min-w-0 truncate text-sm" title={`${checked.length} selected`}>
+            <div class={`${x(s.toolbar, ui.sunken, ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.minW0, ui.mb3)}`} role="toolbar" aria-label="Bulk triage">
+              <span class={x(ui.minW0, ui.truncate, ui.textSm)} title={`${checked.length} selected`}>
                 {checked.length} selected
               </span>
               {(["resolve", "ignore", "reopen"] as const).map((name) => (
                 <button
                   key={name}
                   type="button"
-                  class="btn btn-sm shrink-0"
+                  class={`${button({ size: "sm" })} ${x(ui.shrink0)}`}
                   disabled={mutating() !== null}
                   onclick={() => void triageBulk(name)}
                 >
                   {mutating() === "bulk" ? "Working…" : name === "resolve" ? "Resolve" : name === "ignore" ? "Ignore" : "Reopen"}
                 </button>
               ))}
-              <button type="button" class="btn btn-sm btn-ghost shrink-0" onclick={() => selected.set([])}>
+              <button type="button" class={`${button({ variant: "ghost", size: "sm" })} ${x(ui.shrink0)}`} onclick={() => selected.set([])}>
                 Clear
               </button>
             </div>
@@ -290,115 +367,111 @@ export function ErrorsView({
                 : `Nothing is ${tab()} right now.`}
             </EmptyState>
           ) : (
-            <div class="min-w-0 overflow-x-auto">
-              <table class="table table-fixed w-full">
+            <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+              <table class={`${table()} ${x(ui.wFull)}`}>
                 <colgroup>
-                  <col class="w-10" />
-                  <col class="w-24" />
+                  <col class={x(s.colCheck)} />
+                  <col class={x(s.colSeen)} />
                   <col />
-                  <col class="w-20" />
-                  <col class="w-24" />
-                  <col class="w-28" />
+                  <col class={x(s.colCount)} />
+                  <col class={x(s.colStatus)} />
+                  <col class={x(s.colActions)} />
                 </colgroup>
-                <thead>
-                  <tr>
-                    <th scope="col">
-                      <input
-                        type="checkbox"
-                        class="checkbox checkbox-sm"
-                        aria-label="Select all issues"
+                <thead class={tableHeader()}>
+                  <tr class={tableRow()}>
+                    <th class={tableHead()} scope="col">
+                      <IssueCheck
+                        label="Select all issues"
                         checked={allChecked}
-                        onchange={() => {
+                        onChange={() => {
                           selected.set(allChecked ? [] : shown.map((i) => i.fingerprint));
                         }}
                       />
                     </th>
-                    <th scope="col">Last seen</th>
-                    <th scope="col">Error</th>
-                    <th scope="col">Seen</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">
-                      <span class="sr-only">Actions</span>
+                    <th class={tableHead()} scope="col">Last seen</th>
+                    <th class={tableHead()} scope="col">Error</th>
+                    <th class={tableHead()} scope="col">Seen</th>
+                    <th class={tableHead()} scope="col">Status</th>
+                    <th class={tableHead()} scope="col">
+                      <span class={x(ui.srOnly)}>Actions</span>
                     </th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class={tableBody()}>
                   {shown.map((issue) => {
                     const isOpen = expanded() === issue.fingerprint;
                     return (
                       <>
-                        <tr key={issue.fingerprint}>
-                          <td>
-                            <input
-                              type="checkbox"
-                              class="checkbox checkbox-sm"
-                              aria-label={`Select ${issue.message}`}
+                        <tr key={issue.fingerprint} class={tableRow()}>
+                          <td class={tableCell()}>
+                            <IssueCheck
+                              label={`Select ${issue.message}`}
                               checked={checked.includes(issue.fingerprint)}
-                              onchange={() => toggleSelect(issue.fingerprint)}
+                              onChange={() => toggleSelect(issue.fingerprint)}
                             />
                           </td>
-                          <td class="whitespace-nowrap" title={when(issue.last_seen)}>
+                          <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`} title={when(issue.last_seen)}>
                             {timeAgo(issue.last_seen)}
                           </td>
-                          <td class="min-w-0">
+                          <td class={`${tableCell()} ${x(ui.minW0)}`}>
                             <button
                               type="button"
-                              class="block w-full min-w-0 text-left font-mono"
+                              class={`${button({ variant: "ghost" })} ${x(ui.wFull, ui.minW0, ui.textLeft, ui.fontMono)}`}
                               title={issue.frame ? `${issue.message}\n${issue.frame}` : issue.message}
-                              onclick={() => void toggleExpand(issue)}
                               aria-expanded={ariaState(isOpen)}
+                              onclick={() => void toggleExpand(issue)}
                             >
-                              <span class="block truncate">{issue.message}</span>
+                              <span class={x(ui.truncate)}> {issue.message} </span>
                               {(issue.mapped_frame ?? issue.frame) && (
-                                <span class="block truncate opacity-60" title={issue.frame ?? ""}>
+                                <span class={x(ui.truncate, ui.opacity60)} title={issue.frame ?? ""}>
                                   {issue.mapped_frame ?? issue.frame}
                                 </span>
                               )}
                             </button>
                           </td>
-                          <td class="whitespace-nowrap">{issue.count.toLocaleString()}×</td>
-                          <td class="min-w-0">
-                            <span class="flex min-w-0 flex-wrap items-center gap-1">
-                              <span class={`badge badge-soft ${issueBadge(issue.status)} shrink-0`} title={issue.status}>
+                          <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{issue.count.toLocaleString()}×</td>
+                          <td class={`${tableCell()} ${x(ui.minW0)}`}>
+                            <span class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap1, ui.minW0)}>
+                              <span class={`${badge({ variant: issueBadgeVariant(issue.status) })} ${x(ui.shrink0)}`} title={issue.status}>
                                 {issue.status}
                               </span>
                               {issue.source === "browser" && (
-                                <span class="badge badge-soft badge-info shrink-0" title="Captured by the page beacon, not the fleet log stream">
+                                <span class={`${badge({ variant: "outline" })} ${x(ui.shrink0)}`} title="Captured by the page beacon, not the fleet log stream">
                                   browser
                                 </span>
                               )}
                               {issue.regressed && (
-                                <span class="badge badge-soft badge-warning shrink-0" title="Resolved before, then recurred">
+                                <span class={`${badge({ variant: "outline" })} ${x(ui.shrink0)}`} title="Resolved before, then recurred">
                                   Regressed
                                 </span>
                               )}
                             </span>
                           </td>
-                          <td class="whitespace-nowrap">
+                          <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>
                             {mutating() === issue.fingerprint ? (
-                              <span class="text-xs opacity-60">Working…</span>
+                              <span class={x(ui.textXs, ui.opacity60)}>Working…</span>
                             ) : (
-                              <span class="flex items-center justify-end gap-1">
+                              <span class={x(ui.flex, ui.itemsCenter, ui.justifyEnd, ui.gap1)}>
                                 {issue.status === "open" ? (
                                   <>
-                                    <button type="button" class="btn btn-ghost btn-xs" title="Resolve" onclick={() => void triageOne(issue, "resolve_error")}>
+                                    <button type="button" class={button({ variant: "ghost", size: "xs" })} title="Resolve" onclick={() => void triageOne(issue, "resolve_error")}>
                                       Resolve
                                     </button>
-                                    <button type="button" class="btn btn-ghost btn-xs" title="Ignore" onclick={() => void triageOne(issue, "ignore_error")}>
+                                    <button type="button" class={button({ variant: "ghost", size: "xs" })} title="Ignore" onclick={() => void triageOne(issue, "ignore_error")}>
                                       Ignore
                                     </button>
                                   </>
                                 ) : (
                                   <>
-                                    <button type="button" class="btn btn-ghost btn-xs" title="Reopen" onclick={() => void triageOne(issue, "reopen_error")}>
+                                    <button type="button" class={button({ variant: "ghost", size: "xs" })} title="Reopen" onclick={() => void triageOne(issue, "reopen_error")}>
                                       Reopen
                                     </button>
                                     {issue.status === "resolved" ? (
-                                      <button type="button" class="btn btn-ghost btn-xs" title="Ignore" onclick={() => void triageOne(issue, "ignore_error")}>
+                                      <button type="button" class={button({ variant: "ghost", size: "xs" })} title="Ignore" onclick={() => void triageOne(issue, "ignore_error")}>
                                         Ignore
                                       </button>
                                     ) : (
-                                      <button type="button" class="btn btn-ghost btn-xs" title="Resolve" onclick={() => void triageOne(issue, "resolve_error")}>
+                                      <button type="button" class={button({ variant: "ghost", size: "xs" })} title="Resolve" onclick={() => void triageOne(issue, "resolve_error")}>
                                         Resolve
                                       </button>
                                     )}
@@ -409,29 +482,29 @@ export function ErrorsView({
                           </td>
                         </tr>
                         {isOpen && (
-                          <tr key={`${issue.fingerprint}-detail`}>
-                            <td colspan="6" class="min-w-0 bg-base-200">
+                          <tr key={`${issue.fingerprint}-detail`} class={tableRow()}>
+                            <td colspan="6" class={`${tableCell()} ${x(s.detailCell, ui.sunken)}`}>
                               {detailBusy() || !detail() || detail()?.issue.fingerprint !== issue.fingerprint ? (
-                                <span class="loading loading-spinner loading-sm" aria-label="Loading issue detail" />
+                                <span class={spinner({ size: "sm" })} aria-label="Loading issue detail" />
                               ) : (
-                                <div class="flex min-w-0 flex-col gap-2 py-1">
-                                  <p class="m-0 min-w-0 break-words text-sm" title={detail()?.issue.message}>
+                                <div class={x(ui.flexCol, ui.gap2, ui.minW0, ui.py1)}>
+                                  <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm)} title={detail()?.issue.message}>
                                     {detail()?.issue.message}
                                   </p>
                                   {(detail()?.issue.mapped_frame ?? detail()?.issue.frame) && (
-                                    <p class="m-0 min-w-0 truncate font-mono text-xs opacity-60" title={detail()?.issue.frame ?? ""}>
+                                    <p class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.opacity60)} title={detail()?.issue.frame ?? ""}>
                                       {detail()?.issue.mapped_frame ?? detail()?.issue.frame}
                                     </p>
                                   )}
-                                  <p class="m-0 min-w-0 text-xs opacity-60">
+                                  <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
                                     First seen <span title={when(detail()?.issue.first_seen ?? 0)}>{timeAgo(detail()?.issue.first_seen ?? 0)}</span>
                                     {" · "}last seen <span title={when(detail()?.issue.last_seen ?? 0)}>{timeAgo(detail()?.issue.last_seen ?? 0)}</span>
                                     {" · "}{detail()?.issue.count.toLocaleString()}×
                                     {" · "}{detail()?.issue.source === "browser" ? "page beacon" : "server log"}
                                   </p>
-                                  <div class="flex min-w-0 items-center gap-2">
+                                  <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
                                     <Sparkline buckets={detail()?.sparkline ?? []} />
-                                    <span class="min-w-0 truncate text-xs opacity-60">occurrences per hour, trailing day</span>
+                                    <span class={x(ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}>occurrences per hour, trailing day</span>
                                   </div>
                                   {(detail()?.recent.length ?? 0) > 0 && (
                                     <ol class="log-list">

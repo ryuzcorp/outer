@@ -5,8 +5,18 @@
 // Follow stops when the tab hides (the EventSource closes, so the server
 // ends the stream) and reconnects with backoff on drops; the stream is
 // same-origin, inside the console CSP's `connect-src 'self'`.
+import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
 
+import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
+import { button } from "coatx/button";
+import { card, cardContent } from "coatx/card";
+import { fieldLabel } from "coatx/field";
+import { input } from "coatx/input";
+import { label } from "coatx/label";
+import { nativeSelect, nativeSelectIcon, nativeSelectWrapper } from "coatx/native-select";
+import { switchRoot, switchThumb } from "coatx/switch";
+import { x, ui } from "../ui.stylex.ts";
 import {
   action,
   followLogs,
@@ -15,11 +25,67 @@ import {
 } from "../actions/observe.ts";
 import { CopyButton, type Panel } from "../common.tsx";
 import { when, type LogLine } from "../api.ts";
-import { LogsIcon } from "../icons.tsx";
+import { ChevronDownIcon, LogsIcon } from "../icons.tsx";
 import { EmptyState, Err, Loading } from "../views.tsx";
 
 const PAGE_SIZE = 100;
 const MAX_KEPT = 1000;
+
+const s = stylex.create({
+  filterRow: {
+    display: "flex",
+    minWidth: 0,
+    flexDirection: "column",
+    gap: "0.5rem",
+    "@media (min-width: 1024px)": { flexDirection: "row" },
+  },
+  filterGroup: {
+    display: "flex",
+    minWidth: 0,
+    flex: "1 1 auto",
+    flexDirection: "column",
+    gap: "0.5rem",
+    "@media (min-width: 640px)": { flexDirection: "row", alignItems: "flex-end" },
+  },
+  logCode: { minWidth: 0, flex: "1 1 auto" },
+});
+
+function FilterSelect({
+  id,
+  labelText,
+  title,
+  value,
+  onPick,
+  children,
+}: {
+  id: string;
+  labelText: string;
+  title?: string;
+  value: string;
+  onPick: (value: string) => void;
+  children: unknown;
+}) {
+  return (
+    <label class={`${fieldLabel()} ${x(ui.minW0, ui.flex1)}`} for={id} title={title}>
+      {labelText}
+      <span class={nativeSelectWrapper()}>
+        <select
+          id={id}
+          class={nativeSelect()}
+          value={value}
+          onchange={(e: Event) => {
+            onPick((e.target as HTMLSelectElement).value);
+          }}
+        >
+          {children}
+        </select>
+        <span class={nativeSelectIcon()} aria-hidden="true">
+          <ChevronDownIcon />
+        </span>
+      </span>
+    </label>
+  );
+}
 
 export function LogsView({
   slug,
@@ -187,20 +253,16 @@ export function LogsView({
   }
   const shown = lines() ?? [];
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Log filters">
-        <div class="card-body min-w-0 gap-3">
-          <div class="flex min-w-0 flex-col gap-2 lg:flex-row">
-            <label class="form-control min-w-0 flex-1" for="log-search">
-              <span class="label min-w-0">
-                <span class="label-text truncate" title="Substring match, case-insensitive">
-                  Search
-                </span>
-              </span>
+    <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Log filters">
+        <div class={`${cardContent()} ${x(ui.minW0, ui.gap3)}`}>
+          <div class={x(s.filterRow)}>
+            <label class={`${fieldLabel()} ${x(ui.minW0, ui.flex1)}`} for="log-search" title="Substring match, case-insensitive">
+              Search
               <input
                 type="search"
                 id="log-search"
-                class="input input-bordered w-full min-w-0"
+                class={`${input()} ${x(ui.minW0, ui.wFull)}`}
                 placeholder="e.g. disk full"
                 maxlength="200"
                 value={q()}
@@ -212,74 +274,59 @@ export function LogsView({
                 }}
               />
             </label>
-            <div class="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-end">
-              <label class="form-control min-w-0 flex-1" for="log-stream">
-                <span class="label min-w-0">
-                  <span class="label-text truncate">Stream</span>
-                </span>
-                <select
-                  id="log-stream"
-                  class="select select-bordered w-full min-w-0"
-                  value={stream()}
-                  onchange={(e: Event) => {
-                    stream.set((e.target as HTMLSelectElement).value);
-                    applyFilters();
-                  }}
-                >
-                  <option value="">stdout + stderr</option>
-                  <option value="stdout">stdout</option>
-                  <option value="stderr">stderr</option>
-                </select>
-              </label>
-              <label class="form-control min-w-0 flex-1" for="log-level">
-                <span class="label min-w-0">
-                  <span class="label-text truncate">Level</span>
-                </span>
-                <select
-                  id="log-level"
-                  class="select select-bordered w-full min-w-0"
-                  value={level()}
-                  onchange={(e: Event) => {
-                    level.set((e.target as HTMLSelectElement).value);
-                    applyFilters();
-                  }}
-                >
-                  <option value="">all levels</option>
-                  <option value="error">error</option>
-                  <option value="warn">warn</option>
-                  <option value="info">info</option>
-                </select>
-              </label>
-              <label class="form-control min-w-0 flex-1" for="log-range">
-                <span class="label min-w-0">
-                  <span class="label-text truncate">Time</span>
-                </span>
-                <select
-                  id="log-range"
-                  class="select select-bordered w-full min-w-0"
-                  value={range()}
-                  onchange={(e: Event) => {
-                    range.set((e.target as HTMLSelectElement).value);
-                    applyFilters();
-                  }}
-                >
-                  <option value="all">all retained</option>
-                  <option value="1h">last hour</option>
-                  <option value="24h">last 24 hours</option>
-                </select>
-              </label>
+            <div class={x(s.filterGroup)}>
+              <FilterSelect
+                id="log-stream"
+                labelText="Stream"
+                value={stream()}
+                onPick={(value) => {
+                  stream.set(value);
+                  applyFilters();
+                }}
+              >
+                <option value="">stdout + stderr</option>
+                <option value="stdout">stdout</option>
+                <option value="stderr">stderr</option>
+              </FilterSelect>
+              <FilterSelect
+                id="log-level"
+                labelText="Level"
+                value={level()}
+                onPick={(value) => {
+                  level.set(value);
+                  applyFilters();
+                }}
+              >
+                <option value="">all levels</option>
+                <option value="error">error</option>
+                <option value="warn">warn</option>
+                <option value="info">info</option>
+              </FilterSelect>
+              <FilterSelect
+                id="log-range"
+                labelText="Time"
+                value={range()}
+                onPick={(value) => {
+                  range.set(value);
+                  applyFilters();
+                }}
+              >
+                <option value="all">all retained</option>
+                <option value="1h">last hour</option>
+                <option value="24h">last 24 hours</option>
+              </FilterSelect>
             </div>
           </div>
-          <div class="flex min-w-0 flex-wrap items-center gap-2">
-            <button type="button" class="btn btn-sm btn-neutral shrink-0" disabled={busy()} onclick={applyFilters}>
+          <div class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.minW0)}>
+            <button type="button" class={button({ variant: "secondary", size: "sm" })} disabled={busy()} onclick={applyFilters}>
               Search
             </button>
-            <button type="button" class="btn btn-sm shrink-0" disabled={busy()} onclick={refresh}>
+            <button type="button" class={button({ size: "sm" })} disabled={busy()} onclick={refresh}>
               Refresh
             </button>
             <button
               type="button"
-              class={`btn btn-sm shrink-0 ${following() ? "btn-error" : "btn-primary"}`}
+              class={button({ variant: following() ? "destructive" : "secondary", size: "sm" })}
               onclick={() => {
                 dirty.set(true);
                 if (following()) {
@@ -291,35 +338,36 @@ export function LogsView({
             >
               {following() ? "Stop follow" : "Follow"}
             </button>
-            <label class="label shrink-0 cursor-pointer gap-2" for="log-wrap">
-              <input
-                type="checkbox"
-                id="log-wrap"
-                class="checkbox checkbox-sm"
+            <span class={`${label()} ${x(ui.shrink0)}`}>
+              <Switch
+                aria-label="Wrap long lines"
                 checked={wrap()}
-                onchange={(e: Event) => wrap.set((e.target as HTMLInputElement).checked)}
-              />
-              <span class="label-text">Wrap</span>
-            </label>
-            <span class="min-w-0 flex-1 truncate text-xs opacity-60" title={`${shown.length.toLocaleString()} lines shown`}>
+                onCheckedChange={(value) => wrap.set(value === true)}
+                class={(state) => switchRoot({ checked: state.checked })}
+              >
+                <SwitchThumb class={(state) => switchThumb({ checked: state.checked })} />
+              </Switch>
+              Wrap
+            </span>
+            <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.textXs, ui.opacity60)} title={`${shown.length.toLocaleString()} lines shown`}>
               {shown.length.toLocaleString()} lines shown
               {following() ? " · live" : ""}
             </span>
           </div>
           {error() && (
-            <p class="m-0 min-w-0 break-words text-sm text-error" role="alert">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
               {error()}
             </p>
           )}
           {followNote() && (
-            <p class="m-0 min-w-0 break-words text-xs opacity-60" role="status">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)} role="status">
               {followNote()}
             </p>
           )}
         </div>
       </section>
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Logs">
-        <div class="card-body min-w-0">
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Logs">
+        <div class={`${cardContent()} ${x(ui.minW0)}`}>
           {shown.length === 0 ? (
             <EmptyState plain icon={<LogsIcon />} title="No log lines match">
               Lines your app writes will show up here.
@@ -335,12 +383,12 @@ export function LogsView({
                   <span class="log-stream" aria-hidden="true">
                     {entry.stream === "stderr" ? "!" : ">"}
                   </span>
-                  <code class="min-w-0 flex-1" title={entry.mapped ? entry.line : undefined}>{entry.mapped ?? entry.line}</code>
-                  <span class="flex shrink-0 items-start gap-1">
+                  <code class={x(s.logCode)} title={entry.mapped ? entry.line : undefined}>{entry.mapped ?? entry.line}</code>
+                  <span class={x(ui.flex, ui.shrink0, ui.itemsStart, ui.gap1)}>
                     {entry.fingerprint && (
                       <button
                         type="button"
-                        class="btn btn-ghost btn-xs shrink-0"
+                        class={button({ variant: "ghost", size: "xs" })}
                         title={`View issue ${entry.fingerprint}`}
                         onclick={() => onJumpToIssue(entry.fingerprint as string)}
                       >
@@ -354,8 +402,8 @@ export function LogsView({
             </ol>
           )}
           {hasMore() && shown.length > 0 && (
-            <div class="mt-3 flex min-w-0 justify-center">
-              <button type="button" class="btn btn-sm shrink-0" disabled={busy()} onclick={loadOlder}>
+            <div class={x(ui.flex, ui.minW0, ui.justifyCenter, ui.mt3)}>
+              <button type="button" class={button({ size: "sm" })} disabled={busy()} onclick={loadOlder}>
                 {busy() ? "Loading…" : "Load older"}
               </button>
             </div>

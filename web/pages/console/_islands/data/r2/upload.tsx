@@ -1,14 +1,41 @@
 // R2 writes: the folder modal and the upload button.
 // Ported from Noite apps/noite/src/lib/storage/r2/upload.tsx @ 58a977a.
 // Outer differences: the upload streams through the console PUT route (same
-// guard as the reads), and New folder is a daisyUI modal like the delete
-// confirms — Noite's version is a details/popover closed through a live
-// ref, which has no equivalent in the console islands.
+// guard as the reads), and New folder is a modal like the delete confirms
+// — Noite's version is a details/popover closed through a live ref, which
+// has no equivalent in the console islands.
 
 import { atom } from "ilha";
 
+import * as stylex from "@stylexjs/stylex";
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@ilha/ui-sdk/dialog";
+import { button } from "coatx/button";
+import {
+  dialogBackdrop,
+  dialogContent,
+  dialogDescription,
+  dialogFooter,
+  dialogHeader,
+  dialogTitle,
+} from "coatx/dialog";
+import { fieldError, fieldLabel } from "coatx/field";
+import { input } from "coatx/input";
+import { x, ui } from "../../ui.stylex.ts";
 import { FolderIcon, UploadIcon } from "../../icons.tsx";
 
+const s = stylex.create({
+  newFolderLabel: {
+    display: "none",
+    "@media (min-width: 640px)": { display: "inline" },
+  },
+});
 /** Create-folder modal: one name, validated here and again by the server
  * (which stores a zero-byte marker object at `<prefix><name>/`). */
 export function NewFolderButton({
@@ -40,7 +67,7 @@ export function NewFolderButton({
     <>
       <button
         type="button"
-        class="btn btn-sm btn-ghost gap-1"
+        class={button({ variant: "ghost", size: "sm" })}
         aria-label="Create folder"
         title="Create folder"
         disabled={disabled}
@@ -49,52 +76,63 @@ export function NewFolderButton({
         }}
       >
         <FolderIcon />
-        <span class="hidden sm:inline">New folder</span>
+        <span class={x(s.newFolderLabel)}>New folder</span>
       </button>
-      {open() ? (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Create folder">
-          <div class="modal-box min-w-0">
-            <h3 class="m-0 text-base font-semibold">New folder</h3>
-            <label class="flex flex-col gap-1 py-3 text-sm" for="r2-new-folder">
-              Folder name
-              <input
-                id="r2-new-folder"
-                class="input input-sm"
-                type="text"
-                placeholder="photos"
-                value={name()}
-                oninput={(event) => {
-                  name.set(event.currentTarget.value);
-                }}
-              />
-            </label>
-            {invalid ? (
-              <p class="text-error m-0 text-xs">
-                A folder name cannot contain a slash.
-              </p>
-            ) : null}
-            <div class="modal-action">
-              <button type="button" class="btn btn-ghost" onclick={close}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                class="btn btn-neutral"
-                disabled={busy || disabled || !valid}
-                onclick={() => {
-                  if (!valid) {
-                    return;
-                  }
-                  onCreate(cleaned);
-                  close();
-                }}
-              >
-                Create
-              </button>
-            </div>
+      <Dialog
+        open={open()}
+        onOpenChange={(next) => {
+          if (!next) {
+            close();
+          }
+        }}
+      >
+        <DialogBackdrop class={dialogBackdrop()} />
+        <DialogContent class={dialogContent({ size: "sm" })}>
+          <div class={dialogHeader()}>
+            <DialogTitle class={dialogTitle()}>New folder</DialogTitle>
+            <DialogDescription class={dialogDescription()}>
+              A zero-byte marker object is stored for the new prefix.
+            </DialogDescription>
           </div>
-        </div>
-      ) : null}
+          <label class={fieldLabel()} for="r2-new-folder">
+            Folder name
+            <input
+              id="r2-new-folder"
+              class={input({ size: "sm", invalid })}
+              type="text"
+              placeholder="photos"
+              value={name()}
+              oninput={(event) => {
+                name.set(event.currentTarget.value);
+              }}
+            />
+          </label>
+          {invalid ? (
+            <p class={fieldError()}>
+              A folder name cannot contain a slash.
+            </p>
+          ) : null}
+          <div class={dialogFooter()}>
+            <DialogClose class={button({ variant: "ghost" })}>
+              Cancel
+            </DialogClose>
+            <button
+              type="button"
+              class={button({ variant: "secondary" })}
+              disabled={busy || disabled || !valid}
+              onclick={() => {
+                if (!valid) {
+                  return;
+                }
+                onCreate(cleaned);
+                close();
+              }}
+            >
+              Create
+            </button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }
@@ -117,7 +155,7 @@ export function UploadButton({
   if (disabled) {
     return (
       <span
-        class="btn btn-sm btn-neutral btn-disabled gap-1"
+        class={button({ variant: "secondary", size: "sm", disabled: true })}
         title="Uploads need the app owner's session"
         aria-disabled="true"
       >
@@ -129,13 +167,13 @@ export function UploadButton({
 
   return (
     <label
-      class={`btn btn-sm btn-neutral gap-1 ${busy ? "btn-disabled" : ""}`}
+      class={button({ variant: "secondary", size: "sm", disabled: busy })}
       title="Upload files"
       aria-disabled={busy}
     >
       <input
         key={pick()}
-        class="hidden"
+        class={x(ui.hidden)}
         type="file"
         multiple
         aria-label="Upload files"

@@ -7,8 +7,31 @@
 // best-effort), and the empty copy states that Cello has no generic DO
 // storage API: apps opt in to previews by implementing `?read=1`.
 
+import * as stylex from "@stylexjs/stylex";
 import { atom, watch } from "ilha";
 
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@ilha/ui-sdk/segmented-control";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { card, cardContent, cardTitle } from "coatx/card";
+import { input, inputAddon, inputGroup } from "coatx/input";
+import {
+  segmentedControl,
+  segmentedControlItem,
+} from "coatx/segmented-control";
+import { skeleton } from "coatx/skeleton";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { x, ui } from "../../ui.stylex.ts";
 import {
   doActions,
   type DoBinding,
@@ -23,6 +46,81 @@ import {
   errorMessage,
   prettyJson,
 } from "../shared.tsx";
+
+const s = stylex.create({
+  skeletonTall: { height: "2rem", width: "100%" },
+  skeletonRow: { height: "1.5rem", width: "100%" },
+  searchInput: { width: "16rem", maxWidth: "100%" },
+  tableName: { maxWidth: "13rem" },
+  previewPre: {
+    margin: 0,
+    maxHeight: "32rem",
+    overflow: "auto",
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    whiteSpace: "pre-wrap",
+  },
+  previewFrame: {
+    display: "flex",
+    justifyContent: "flex-end",
+  },
+  headerBar: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: "0.75rem",
+    rowGap: "0.25rem",
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    paddingInline: "0.75rem",
+    paddingBlock: "0.5rem",
+  },
+  toolBar: {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "0.5rem",
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    paddingInline: "0.75rem",
+    paddingBlock: "0.5rem",
+  },
+  footerBar: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    paddingInline: "0.75rem",
+    paddingBlock: "0.5rem",
+    fontSize: "0.875rem",
+    lineHeight: "1.25rem",
+    opacity: 0.6,
+  },
+  docsNote: {
+    margin: 0,
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    paddingInline: "0.75rem",
+    paddingBlock: "0.5rem",
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    opacity: 0.6,
+  },
+  splitRow: {
+    display: "flex",
+    minHeight: 0,
+    flex: "1 1 auto",
+    flexDirection: "column",
+    "@media (min-width: 1024px)": { flexDirection: "row" },
+  },
+  iconCircle: {
+    display: "flex",
+    height: "2.75rem",
+    width: "2.75rem",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: "9999px",
+    opacity: 0.7,
+  },
+});
 
 /** One preview row per top-level JSON-object key; `null` when the response
  * is not a JSON object (a string, an array, a scalar or not JSON at all). */
@@ -63,7 +161,6 @@ function summarizePreview(preview: string | null): string {
     .join(" · ")
     .slice(0, 80);
 }
-
 /** The selected instance's storage preview: a key/value table for a JSON
  * object, the pretty body for anything else, and an explanation when the
  * probe came back empty. */
@@ -80,7 +177,7 @@ function DoInstancePanel({
 
   if (preview === null) {
     body = (
-      <p class="m-0 text-sm opacity-60">
+      <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
         Preview unavailable — the instance is not running, or the object has
         no <code>?read=1</code> handler. Durable Object storage has no generic
         read API: the app opts in to previews by answering that route.
@@ -89,44 +186,44 @@ function DoInstancePanel({
   } else if (entries === null) {
     body = (
       <>
-        <div class="flex justify-end">
+        <div class={x(s.previewFrame)}>
           <CopyButton label="Copy the instance preview" value={preview} />
         </div>
-        <pre class="bg-base-200 dark:bg-base-300/50 m-0 max-h-[32rem] overflow-auto rounded-lg p-2 text-xs whitespace-pre-wrap">
+        <pre class={`${x(s.previewPre, ui.sunken, ui.fontMono)}`}>
           {prettyJson(preview)}
         </pre>
       </>
     );
   } else {
     body = (
-      <div class="min-w-0 overflow-x-auto">
-        <table class="table-xs table">
-          <thead>
-            <tr>
-              <th>Key</th>
-              <th>Value</th>
-              <th class="w-20" />
+      <div class={x(ui.minW0, ui.overflowXAuto)}>
+        <table class={`${table()} ${x(ui.textSm)}`}>
+          <thead class={tableHeader()}>
+            <tr class={tableRow()}>
+              <th class={tableHead()}>Key</th>
+              <th class={tableHead()}>Value</th>
+              <th class={`${tableHead()} ${x(ui.textRight)}`} />
             </tr>
           </thead>
-          <tbody>
+          <tbody class={tableBody()}>
             {entries.map((entry) => (
-              <tr key={entry.key}>
-                <td class="align-top font-mono text-xs whitespace-nowrap">
+              <tr key={entry.key} class={tableRow()}>
+                <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs, ui.whitespaceNowrap)}`}>
                   {entry.key}
                 </td>
-                <td class="align-top">
-                  <pre class="m-0 max-h-64 overflow-auto text-xs whitespace-pre-wrap">
+                <td class={tableCell()}>
+                  <pre class={`${x(s.previewPre, ui.fontMono)}`}>
                     {entry.value}
                   </pre>
                 </td>
-                <td class="text-right align-top">
+                <td class={`${tableCell()} ${x(ui.textRight)}`}>
                   <CopyButton label={`Copy ${entry.key}`} value={entry.value} />
                 </td>
               </tr>
             ))}
             {entries.length === 0 ? (
-              <tr>
-                <td class="opacity-60" colspan={3}>
+              <tr class={tableRow()}>
+                <td class={`${tableCell()} ${x(ui.opacity60)}`} colspan={3}>
                   The object reports an empty state.
                 </td>
               </tr>
@@ -139,14 +236,14 @@ function DoInstancePanel({
 
   return (
     <DetailPanel title={instance.id}>
-      <p class="m-0 flex min-w-0 items-center gap-2 text-xs opacity-60">
-        <span class="badge badge-ghost badge-sm shrink-0">Scope</span>
-        <span class="truncate font-mono" title={instance.scope}>
+      <p class={x(ui.m0, ui.minW0, ui.flex, ui.itemsCenter, ui.gap2, ui.textXs, ui.opacity60)}>
+        <span class={`${badge({ variant: "secondary" })} ${x(ui.shrink0)}`}>Scope</span>
+        <span class={x(ui.truncate, ui.fontMono)} title={instance.scope}>
           {instance.scope}
         </span>
       </p>
       {body}
-      <p class="m-0 mt-auto text-xs opacity-60">
+      <p class={x(ui.m0, ui.mtAuto, ui.textXs, ui.opacity60)}>
         Read-only. Cello keeps an instance's storage in its cell; this preview
         is the app's own <code>?read=1</code> response.
       </p>
@@ -215,15 +312,15 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
   };
 
   if (loadError() && instances() === null) {
-    return <p class="text-error m-0 p-4 text-sm">{loadError()}</p>;
+    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (instances() === null) {
     return (
-      <div class="flex flex-col gap-2 p-4">
-        <span class="skeleton h-8 w-full" />
-        <span class="skeleton h-6 w-full" />
-        <span class="skeleton h-6 w-full" />
+      <div class={x(ui.flexCol, ui.gap2)}>
+        <span class={`${skeleton()} ${x(s.skeletonTall)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
       </div>
     );
   }
@@ -259,31 +356,31 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
     );
   } else {
     body = (
-      <div class="min-h-0 flex-1 overflow-auto">
-        <table class="table-sm table-pin-rows table w-full">
-          <thead>
-            <tr>
-              <th class="whitespace-nowrap">Instance ID</th>
-              <th class="whitespace-nowrap">Scope</th>
-              <th class="whitespace-nowrap">State</th>
+      <div class={x(ui.minH0, ui.flex1, ui.overflowAuto)}>
+        <table class={`${table()} ${x(ui.wFull)}`}>
+          <thead class={`${tableHeader()} ${x(ui.whitespaceNowrap)}`}>
+            <tr class={tableRow()}>
+              <th class={tableHead()}>Instance ID</th>
+              <th class={tableHead()}>Scope</th>
+              <th class={tableHead()}>State</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody class={tableBody()}>
             {matches.map((instance) => (
               <tr
                 key={instance.id}
-                class={`hover cursor-pointer ${selected() === instance.id ? "bg-base-200 dark:bg-base-300/50" : ""}`}
+                class={tableRow({ selected: selected() === instance.id })}
                 onclick={() => {
                   select(instance.id);
                 }}
               >
-                <td class="max-w-52 truncate font-mono text-xs" title={instance.id}>
+                <td class={`${tableCell()} ${x(s.tableName, ui.truncate, ui.fontMono, ui.textXs)}`} title={instance.id}>
                   {instance.id}
                 </td>
-                <td class="max-w-52 truncate font-mono text-xs opacity-80" title={instance.scope}>
+                <td class={`${tableCell()} ${x(s.tableName, ui.truncate, ui.fontMono, ui.textXs, ui.opacity80)}`} title={instance.scope}>
                   {instance.scope}
                 </td>
-                <td class="max-w-52 truncate text-xs opacity-60">
+                <td class={`${tableCell()} ${x(s.tableName, ui.truncate, ui.textXs, ui.opacity60)}`}>
                   {selected() === instance.id && probing()
                     ? "probing…"
                     : summarizePreview(
@@ -299,23 +396,26 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
   }
 
   return (
-    <div class="flex h-full min-h-0 w-full flex-col overflow-hidden">
-      <div class="border-base-300 flex flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-2">
+    <div class={x(ui.flex, ui.flexCol, ui.hFull, ui.minH0, ui.wFull, ui.overflowHidden)}>
+      <div class={x(s.headerBar, ui.hairline)}>
         <DataBreadcrumb
           crumbs={[
             { label: "Durable Objects" },
             { label: binding.name },
           ]}
         />
-        <span class="badge badge-sm ml-auto shrink-0" title={`Class ${binding.class}`}>
+        <span class={`${badge()} ${x(ui.mlAuto, ui.shrink0)}`} title={`Class ${binding.class}`}>
           DO
         </span>
       </div>
-      <div class="border-base-300 flex flex-wrap items-center gap-2 border-b px-3 py-2">
-        <label class="input input-sm w-64 max-w-full">
-          <SearchIcon />
+      <div class={x(s.toolBar, ui.hairline)}>
+        <span class={`${inputGroup()} ${x(s.searchInput)}`}>
+          <span class={inputAddon()} aria-hidden="true">
+            <SearchIcon />
+          </span>
           <input
             type="search"
+            class={input({ size: "sm" })}
             aria-label="Search instances"
             placeholder="Search instances…"
             value={query()}
@@ -323,10 +423,10 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
               query.set(event.currentTarget.value);
             }}
           />
-        </label>
+        </span>
         <button
           type="button"
-          class="btn btn-square btn-ghost btn-sm"
+          class={button({ variant: "ghost", size: "iconSm" })}
           aria-label="Refresh instances"
           title="Refresh"
           onclick={() => {
@@ -335,12 +435,12 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
         >
           <RefreshIcon />
         </button>
-        <span class="badge badge-ghost badge-sm ml-auto">Read-only</span>
+        <span class={`${badge({ variant: "outline" })} ${x(ui.mlAuto)}`}>Read-only</span>
       </div>
-      <div class="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div class={x(s.splitRow)}>
+        <div class={x(ui.flex, ui.flexCol, ui.minH0, ui.minW0, ui.flex1)}>
           {body}
-          <div class="border-base-300 border-t px-3 py-2 text-sm opacity-60">
+          <div class={x(s.footerBar)}>
             {all.length} instance{all.length === 1 ? "" : "s"}
           </div>
         </div>
@@ -359,7 +459,7 @@ function DoBrowser({ slug, binding }: { slug: string; binding: DoBinding }) {
           />
         )}
       </div>
-      <p class="border-base-300 m-0 border-t px-3 py-2 text-xs opacity-60">
+      <p class={x(s.docsNote, ui.hairline)}>
         Durable Object storage has no generic read API in Cello. This viewer
         lists instances and shows each app's own <code>?read=1</code>{" "}
         response — implement that read-only branch to preview state.
@@ -395,34 +495,34 @@ export function DoView({ slug }: { slug: string }) {
   });
 
   if (loadError() && classes() === null) {
-    return <p class="text-error m-0 p-4 text-sm">{loadError()}</p>;
+    return <p class={x(ui.m0, ui.textSm, ui.dangerText)}>{loadError()}</p>;
   }
 
   if (classes() === null) {
     return (
-      <div class="flex flex-col gap-2 p-4">
-        <span class="skeleton h-8 w-full" />
-        <span class="skeleton h-6 w-full" />
-        <span class="skeleton h-6 w-full" />
+      <div class={x(ui.flexCol, ui.gap2)}>
+        <span class={`${skeleton()} ${x(s.skeletonTall)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
+        <span class={`${skeleton()} ${x(s.skeletonRow)}`} />
       </div>
     );
   }
 
   if (classes()!.length === 0) {
     return (
-      <section class="card card-border bg-base-100 m-4 min-w-0">
-        <div class="card-body items-center gap-2 py-8 text-center">
-          <span class="bg-base-200 flex h-11 w-11 items-center justify-center rounded-full opacity-70" aria-hidden="true">
+      <section class={`${card()} ${x(ui.minW0)}`}>
+        <div class={`${cardContent()} ${x(ui.minW0, ui.itemsCenter, ui.gap2, ui.textCenter, ui.py8)}`}>
+          <span class={x(s.iconCircle, ui.sunken)} aria-hidden="true">
             <DatabaseIcon />
           </span>
-          <h3 class="m-0 text-base font-semibold">No Durable Objects yet</h3>
-          <p class="m-0 max-w-md text-sm opacity-60">
+          <h3 class={x(ui.m0, ui.textBase, ui.fontSemibold)}>No Durable Objects yet</h3>
+          <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
             Declare a <code>durable_objects</code> binding in{" "}
             <code>void.config.ts</code> and deploy. This view lists each
             class's instances and previews whatever the app's{" "}
             <code>?read=1</code> handler returns.
           </p>
-          <a class="btn btn-sm btn-neutral" href="/agents/backend/files" target="_blank" rel="noopener noreferrer">
+          <a class={button({ variant: "secondary", size: "sm" })} href="/agents/backend/files" target="_blank" rel="noopener noreferrer">
             Read the storage guide
           </a>
         </div>
@@ -433,25 +533,31 @@ export function DoView({ slug }: { slug: string }) {
   const current = classes()!.find((b) => b.class === picked()) ?? classes()![0];
 
   return (
-    <div class="flex h-full min-h-0 flex-col">
+    <div class={x(ui.flex, ui.flexCol, ui.hFull, ui.minH0)}>
       {classes()!.length > 1 ? (
-        <div class="border-base-300 flex flex-wrap items-center gap-2 border-b px-3 py-2" role="group" aria-label="Class">
+        <SegmentedControl
+          value={current.class}
+          onValueChange={(value) => {
+            if (value !== null) {
+              picked.set(value);
+            }
+          }}
+          aria-label="Class"
+          class={`${segmentedControl()} ${x(ui.shrink0)}`}
+        >
           {classes()!.map((b) => (
-            <button
+            <SegmentedControlItem
               key={b.class}
-              type="button"
-              class={`btn btn-sm ${b.class === current.class ? "btn-active" : "btn-ghost"}`}
+              value={b.class}
               title={`Binding ${b.name}`}
-              onclick={() => {
-                picked.set(b.class);
-              }}
+              class={(state) => segmentedControlItem({ checked: state.checked })}
             >
               {b.class}
-            </button>
+            </SegmentedControlItem>
           ))}
-        </div>
+        </SegmentedControl>
       ) : null}
-      <div class="flex min-h-0 flex-1 flex-col" key={current.class}>
+      <div class={x(ui.flex, ui.flexCol, ui.minH0, ui.flex1)} key={current.class}>
         <DoBrowser slug={slug} binding={current} />
       </div>
     </div>
