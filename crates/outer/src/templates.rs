@@ -21,7 +21,7 @@ use crate::store::Store;
 pub const TEMPLATES_URL: &str = "https://github.com/ryuzcorp/vice";
 /// The pinned commit `outer templates sync` vendors. Repinning is a
 /// one-line change, then `outer templates sync`.
-pub const TEMPLATES_SHA: &str = "004537d93a5aa5aeeaa1fb12e52cce1bf458c7bb";
+pub const TEMPLATES_SHA: &str = "32cca330911b8189414ab7ed3473a5564b644f2f";
 /// Outer's MCP instructions, written first into every materialized
 /// `AGENTS.md` ahead of the template's own file: `open_app` only shows the
 /// agent the first 40 lines, so the platform rules (no shell, MCP tools) and
@@ -372,12 +372,16 @@ pub async fn materialize(
     };
     let agents_path = dest_dir.join("AGENTS.md");
     let template_agents = std::fs::read_to_string(&agents_path).unwrap_or_default();
-    let mut agents = String::with_capacity(overlay.len() + template_agents.len() + 1);
-    agents.push_str(overlay);
-    if !overlay.ends_with('\n') {
+    let mut agents = String::with_capacity(overlay.len() + template_agents.len() + 2);
+    agents.push_str(overlay.trim_end());
+    // A blank line between the overlay and the template's own guide: the
+    // template's `fmt:check` (oxfmt) requires it before the `#` heading.
+    if template_agents.trim().is_empty() {
         agents.push('\n');
+    } else {
+        agents.push_str("\n\n");
+        agents.push_str(template_agents.trim_start_matches('\n'));
     }
-    agents.push_str(&template_agents);
     std::fs::write(&agents_path, agents)?;
     Ok(reference)
 }
@@ -579,6 +583,10 @@ mod tests {
             .expect("app overlay leads");
         let template_at = agents.find("# App template rules").expect("template kept");
         assert!(overlay_at < template_at, "overlay first:\n{agents}");
+        assert!(
+            agents.contains("\n\n# App template rules"),
+            "blank line between overlay and template guide:\n{agents}"
+        );
         assert!(
             agents.contains("coatx"),
             "overlay names the styling stack:\n{agents}"

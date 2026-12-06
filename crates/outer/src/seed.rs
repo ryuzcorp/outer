@@ -867,9 +867,7 @@ export interface Props {
 
 export const loader = defineHandler(async (): Promise<Props> => {
   const db = await database();
-  const { results } = await db
-    .prepare(\"SELECT id, text, done FROM task ORDER BY id\")
-    .all<Row>();
+  const { results } = await db.prepare(\"SELECT id, text, done FROM task ORDER BY id\").all<Row>();
   return {
     tasks: (results ?? []).map((row) => ({
       id: row.id,
