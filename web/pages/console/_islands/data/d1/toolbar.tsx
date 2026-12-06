@@ -4,7 +4,19 @@
 // `lib/storage/d1/toolbar.tsx` (noite@58a977a); the insert capability gate
 // is gone (owner-only console).
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { input, inputAddon, inputGroup } from "coatx/input";
+import { nativeSelect } from "coatx/native-select";
+import { popoverContent } from "coatx/popover";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@ilha/ui-sdk/segmented-control";
+import { segmentedControl, segmentedControlItem } from "coatx/segmented-control";
+import { colors } from "coatx/tokens.stylex";
 
 import {
   CloseIcon,
@@ -15,6 +27,7 @@ import {
   SortIcon,
 } from "../../icons.tsx";
 import { onPopoverToggle, syncPopoverSummary } from "../../popover.ts";
+import { ui, x } from "../../ui.stylex.ts";
 import type { D1Column, D1Filter, D1FilterOp, D1RowsQuery } from "./types.ts";
 import {
   FILTER_OP_LABELS,
@@ -23,6 +36,76 @@ import {
   encodeFilters,
   encodeSort,
 } from "./state.ts";
+
+const s = stylex.create({
+  bar: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: colors.border,
+  },
+  search: {
+    width: "14rem",
+    maxWidth: "100%",
+  },
+  // The popovers stay native `<details data-popover>` (the stack's
+  // preferred pattern, see web/pages/console/STATE.md): only the panel is
+  // coatx. It anchors under the trigger on wide screens and pins to the
+  // viewport gutters on small ones.
+  popoverAnchor: {
+    position: "relative",
+  },
+  menu: {
+    position: "absolute",
+    top: "calc(100% + 0.25rem)",
+    left: 0,
+    zIndex: 50,
+    width: "30rem",
+    maxWidth: "92vw",
+    "@media (max-width: 47.99rem)": {
+      left: "0.5rem",
+      right: "0.5rem",
+      width: "auto",
+    },
+  },
+  menuNarrow: {
+    position: "absolute",
+    top: "calc(100% + 0.25rem)",
+    left: 0,
+    zIndex: 50,
+    width: "18rem",
+    maxWidth: "92vw",
+    "@media (max-width: 47.99rem)": {
+      left: "0.5rem",
+      right: "0.5rem",
+      width: "auto",
+    },
+  },
+  inlineFromSm: {
+    display: "none",
+    "@media (min-width: 40rem)": {
+      display: "inline",
+    },
+  },
+  rowField: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: "8rem",
+    minWidth: "8rem",
+  },
+  valueField: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: "6rem",
+    minWidth: "6rem",
+  },
+  footer: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+    marginTop: "0.75rem",
+    paddingTop: "0.75rem",
+  },
+});
 
 const closePopover = (id: string) => {
   const details = document.getElementById(id);
@@ -45,29 +128,37 @@ const FilterPopover = ({
   const rows = atom<D1Filter[]>(applied);
 
   return (
-    <details class="dropdown" id="d1-filter-popover" data-popover ontoggle={(e: Event) => onPopoverToggle(e)}>
+    <details
+      class={x(s.popoverAnchor)}
+      id="d1-filter-popover"
+      data-popover
+      ontoggle={(e: Event) => onPopoverToggle(e)}
+    >
       <summary
-        class="btn btn-sm btn-ghost gap-1"
+        class={button({ variant: "ghost", size: "sm" })}
         aria-label="Filter rows"
         aria-expanded="false"
         aria-controls="d1-filter-menu"
         title="Filter rows"
       >
         <FilterIcon />
-        <span class="hidden sm:inline">Filter</span>
+        <span class={x(s.inlineFromSm)}>Filter</span>
         {applied.length > 0 ? (
-          <span class="badge badge-sm">{applied.length}</span>
+          <span class={badge()}>{applied.length}</span>
         ) : null}
       </summary>
-      <div id="d1-filter-menu" class="dropdown-content bg-base-100 border-base-300 rounded-box z-50 mt-1 w-[30rem] max-w-[92vw] border p-3 shadow-lg">
-        <div class="flex flex-col gap-2">
+      <div
+        id="d1-filter-menu"
+        class={`${popoverContent()} ${x(s.menu)}`}
+      >
+        <div class={x(ui.flexCol, ui.gap2)}>
           {rows().map((row, index) => (
             <div
-              class="flex flex-wrap items-center gap-1"
+              class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap1)}
               key={`${index}:${row.column}`}
             >
               <select
-                class="select select-sm min-w-32 flex-1"
+                class={`${nativeSelect({ size: "sm" })} ${x(s.rowField)}`}
                 aria-label="Filter column"
                 value={row.column}
                 onchange={(event) => {
@@ -90,7 +181,7 @@ const FilterPopover = ({
                 ))}
               </select>
               <select
-                class="select select-sm"
+                class={nativeSelect({ size: "sm" })}
                 aria-label="Operator"
                 value={row.op ?? "eq"}
                 onchange={(event) => {
@@ -113,7 +204,7 @@ const FilterPopover = ({
                 ))}
               </select>
               <input
-                class="input input-sm min-w-24 flex-1"
+                class={`${input({ size: "sm" })} ${x(s.valueField)}`}
                 type="text"
                 aria-label="Filter value"
                 placeholder="value"
@@ -130,7 +221,7 @@ const FilterPopover = ({
               />
               <button
                 type="button"
-                class="btn btn-square btn-ghost btn-sm"
+                class={button({ variant: "ghost", size: "iconSm" })}
                 aria-label="Remove filter"
                 onclick={() => {
                   rows.set(rows().filter((_row, i) => i !== index));
@@ -141,13 +232,26 @@ const FilterPopover = ({
             </div>
           ))}
           {rows().length === 0 ? (
-            <p class="m-0 text-sm opacity-60">No filters — every row shows.</p>
+            <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
+              No filters — every row shows.
+            </p>
           ) : null}
         </div>
-        <div class="border-base-300 mt-3 flex items-center justify-between border-t pt-3">
+        <div
+          class={x(
+            ui.flexRow,
+            ui.itemsCenter,
+            ui.justifyBetween,
+            s.footer,
+          )}
+        >
           <button
             type="button"
-            class="btn btn-sm btn-ghost"
+            class={button({
+              variant: "ghost",
+              size: "sm",
+              disabled: applied.length === 0,
+            })}
             disabled={applied.length === 0}
             onclick={() => {
               rows.set([]);
@@ -157,10 +261,14 @@ const FilterPopover = ({
           >
             Clear
           </button>
-          <div class="flex items-center gap-2">
+          <div class={x(ui.flexRow, ui.itemsCenter, ui.gap2)}>
             <button
               type="button"
-              class="btn btn-sm btn-ghost"
+              class={button({
+                variant: "ghost",
+                size: "sm",
+                disabled: rows().length >= MAX_FILTERS || columns.length === 0,
+              })}
               disabled={rows().length >= MAX_FILTERS || columns.length === 0}
               onclick={() => {
                 rows.set([
@@ -174,7 +282,7 @@ const FilterPopover = ({
             </button>
             <button
               type="button"
-              class="btn btn-sm btn-neutral"
+              class={button({ size: "sm" })}
               onclick={() => {
                 onApply(rows());
                 closePopover("d1-filter-popover");
@@ -202,27 +310,32 @@ const SortPopover = ({
   const desc = atom(applied?.desc ?? false);
 
   return (
-    <details class="dropdown" id="d1-sort-popover" data-popover ontoggle={(e: Event) => onPopoverToggle(e)}>
+    <details
+      class={x(s.popoverAnchor)}
+      id="d1-sort-popover"
+      data-popover
+      ontoggle={(e: Event) => onPopoverToggle(e)}
+    >
       <summary
-        class="btn btn-sm btn-ghost gap-1"
+        class={button({ variant: "ghost", size: "sm" })}
         aria-label="Sort rows"
         aria-expanded="false"
         aria-controls="d1-sort-menu"
         title="Sort rows"
       >
         <SortIcon />
-        <span class="hidden sm:inline">Sort</span>
+        <span class={x(s.inlineFromSm)}>Sort</span>
         {applied ? (
-          <span class="hidden text-xs opacity-70 sm:inline">
+          <span class={x(s.inlineFromSm, ui.textXs, ui.mutedText)}>
             {applied.column} {applied.desc ? "↓" : "↑"}
           </span>
         ) : null}
       </summary>
-      <div id="d1-sort-menu" class="dropdown-content bg-base-100 border-base-300 rounded-box z-50 mt-1 flex w-72 flex-col gap-3 border p-3 shadow-lg">
-        <label class="flex flex-col gap-1 text-sm">
+      <div id="d1-sort-menu" class={`${popoverContent()} ${x(s.menuNarrow)}`}>
+        <label class={x(ui.flexCol, ui.gap1, ui.textSm)}>
           Column
           <select
-            class="select select-sm"
+            class={nativeSelect({ size: "sm" })}
             value={column()}
             onchange={(event) => {
               column.set(event.currentTarget.value);
@@ -239,32 +352,45 @@ const SortPopover = ({
             ))}
           </select>
         </label>
-        <div class="join w-full">
-          <button
-            type="button"
-            class={`btn btn-sm join-item flex-1 ${desc() ? "" : "btn-active"}`}
-            aria-pressed={desc() ? "false" : "true"}
-            onclick={() => {
+        <SegmentedControl
+          aria-label="Direction"
+          value={desc() ? "desc" : "asc"}
+          onValueChange={(next) => {
+            if (next === "desc") {
+              desc.set(true);
+            } else if (next === "asc") {
               desc.set(false);
-            }}
+            }
+          }}
+          class={`${segmentedControl({ fullWidth: true })} ${x(ui.wFull)}`}
+        >
+          <SegmentedControlItem
+            value="asc"
+            aria-pressed={desc() ? "false" : "true"}
+            class={(state) =>
+              segmentedControlItem({ checked: state.checked })
+            }
           >
             Ascending
-          </button>
-          <button
-            type="button"
-            class={`btn btn-sm join-item flex-1 ${desc() ? "btn-active" : ""}`}
+          </SegmentedControlItem>
+          <SegmentedControlItem
+            value="desc"
             aria-pressed={desc() ? "true" : "false"}
-            onclick={() => {
-              desc.set(true);
-            }}
+            class={(state) =>
+              segmentedControlItem({ checked: state.checked })
+            }
           >
             Descending
-          </button>
-        </div>
-        <div class="flex justify-between">
+          </SegmentedControlItem>
+        </SegmentedControl>
+        <div class={x(ui.flexRow, ui.justifyBetween)}>
           <button
             type="button"
-            class="btn btn-sm btn-ghost"
+            class={button({
+              variant: "ghost",
+              size: "sm",
+              disabled: applied === null,
+            })}
             disabled={applied === null}
             onclick={() => {
               onApply(null);
@@ -275,7 +401,10 @@ const SortPopover = ({
           </button>
           <button
             type="button"
-            class="btn btn-sm btn-neutral"
+            class={button({
+              size: "sm",
+              disabled: columns.length === 0,
+            })}
             disabled={columns.length === 0}
             onclick={() => {
               onApply({ column: column(), desc: desc() });
@@ -315,11 +444,24 @@ export const TableToolbar = ({
   const timer = atom(0);
 
   return (
-    <div class="border-base-300 flex flex-wrap items-center gap-2 border-b px-3 py-2">
-      <label class="input input-sm w-56 max-w-full">
-        <SearchIcon size={16} />
+    <div
+      class={x(
+        ui.flexRow,
+        ui.flexWrap,
+        ui.itemsCenter,
+        ui.gap2,
+        ui.px3,
+        ui.py2,
+        s.bar,
+      )}
+    >
+      <label class={`${inputGroup()} ${x(s.search)}`}>
+        <span class={inputAddon()}>
+          <SearchIcon size={16} />
+        </span>
         <input
           type="search"
+          class={input({ size: "sm" })}
           aria-label="Search rows"
           placeholder="Search rows…"
           value={typed()}
@@ -351,7 +493,7 @@ export const TableToolbar = ({
       />
       <button
         type="button"
-        class="btn btn-square btn-ghost btn-sm"
+        class={button({ variant: "ghost", size: "iconSm" })}
         aria-label="Refresh rows"
         title="Refresh"
         onclick={() => {
@@ -361,10 +503,10 @@ export const TableToolbar = ({
         <RefreshIcon />
       </button>
       {canWrite ? (
-        <div class="ml-auto flex items-center gap-2">
+        <div class={x(ui.flexRow, ui.itemsCenter, ui.gap2, ui.mlAuto)}>
           <button
             type="button"
-            class="btn btn-sm btn-neutral"
+            class={button({ size: "sm" })}
             title="Insert a row"
             onclick={() => {
               onInsert();

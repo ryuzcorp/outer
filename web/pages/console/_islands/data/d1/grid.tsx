@@ -6,16 +6,34 @@
 // bulk delete run through the registered `d1_rows` / `d1_delete_rows`
 // actions, and the Noite-only row actions and capability gates are gone.
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
 import type { View } from "ilha";
+import { Checkbox, CheckboxIndicator } from "@ilha/ui-sdk/checkbox";
+import { button } from "coatx/button";
+import { checkbox, checkboxIndicator } from "coatx/checkbox";
+import { input } from "coatx/input";
+import { nativeSelect } from "coatx/native-select";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { colors } from "coatx/tokens.stylex";
 
 import { d1run } from "../../actions/data-d1.ts";
 import type { D1DeleteRowsInput } from "../../actions/data-d1.ts";
 import {
+  CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   KeyIcon,
 } from "../../icons.tsx";
+import { ui, x } from "../../ui.stylex.ts";
 import { isTimestampColumn, keyFor } from "./d1-values.ts";
 import type {
   D1Cell,
@@ -25,6 +43,58 @@ import type {
 } from "./types.ts";
 import { CellValue } from "./cells.tsx";
 import { DEFAULT_PAGE_SIZE, PAGE_SIZES, pageCount } from "./state.ts";
+
+const s = stylex.create({
+  pagerInput: {
+    width: "4rem",
+    textAlign: "center",
+  },
+  bulkBar: {
+    backgroundColor: colors.muted,
+  },
+  // The header row pins while the grid scrolls (daisy's table-pin-rows).
+  stick: {
+    position: "sticky",
+    top: 0,
+    zIndex: 10,
+    backgroundColor: colors.card,
+  },
+  selectCol: {
+    width: "2.5rem",
+  },
+  // A header cell is a button reset: it sorts, so it reads as one control.
+  thButton: {
+    appearance: "none",
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    color: "inherit",
+    cursor: "pointer",
+    display: "inline-flex",
+    alignItems: "center",
+    font: "inherit",
+    fontWeight: 600,
+    gap: "0.25rem",
+    margin: 0,
+    padding: 0,
+  },
+  typeLabel: {
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    fontWeight: 400,
+    opacity: 0.5,
+  },
+  middle: {
+    verticalAlign: "middle",
+  },
+  clickable: {
+    cursor: "pointer",
+  },
+  footer: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+  },
+});
 
 const Pager = ({
   onPage,
@@ -42,11 +112,11 @@ const Pager = ({
   const pages = pageCount(total, pageSize);
 
   return (
-    <div class="flex flex-wrap items-center gap-2 text-sm">
-      <label class="flex items-center gap-1">
-        <span class="opacity-60">Page</span>
+    <div class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.textSm)}>
+      <label class={x(ui.flexRow, ui.itemsCenter, ui.gap1)}>
+        <span class={x(ui.mutedText)}>Page</span>
         <input
-          class="input input-sm w-16 text-center"
+          class={`${input({ size: "sm" })} ${x(s.pagerInput)}`}
           type="number"
           min="1"
           max={pages}
@@ -57,11 +127,11 @@ const Pager = ({
             onPage(Math.min(Math.max(next - 1, 0), pages - 1));
           }}
         />
-        <span class="opacity-60">of {pages}</span>
+        <span class={x(ui.mutedText)}>of {pages}</span>
       </label>
       <button
         type="button"
-        class="btn btn-square btn-ghost btn-sm"
+        class={button({ variant: "ghost", size: "iconSm" })}
         aria-label="Previous page"
         disabled={page === 0}
         onclick={() => {
@@ -72,7 +142,7 @@ const Pager = ({
       </button>
       <button
         type="button"
-        class="btn btn-square btn-ghost btn-sm"
+        class={button({ variant: "ghost", size: "iconSm" })}
         aria-label="Next page"
         disabled={page + 1 >= pages}
         onclick={() => {
@@ -81,10 +151,10 @@ const Pager = ({
       >
         <ChevronRightIcon />
       </button>
-      <label class="flex items-center gap-1">
-        <span class="sr-only">Rows per page</span>
+      <label class={x(ui.flexRow, ui.itemsCenter, ui.gap1)}>
+        <span class={x(ui.srOnly)}>Rows per page</span>
         <select
-          class="select select-sm"
+          class={nativeSelect({ size: "sm" })}
           aria-label="Rows per page"
           onchange={(event) => {
             onSize(Number(event.currentTarget.value) || DEFAULT_PAGE_SIZE);
@@ -97,7 +167,7 @@ const Pager = ({
           ))}
         </select>
       </label>
-      <span class="opacity-60">
+      <span class={x(ui.mutedText)}>
         {total} record{total === 1 ? "" : "s"}
       </span>
     </div>
@@ -184,18 +254,32 @@ export const RowsGrid = ({
   };
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col">
+    <div class={x(ui.flexCol, ui.minH0, ui.flex1)}>
       {selectedIndexes.length > 0 ? (
-        <div class="bg-base-200 flex flex-wrap items-center gap-2 px-3 py-1.5 text-sm">
-          <span class="font-medium">{selectedIndexes.length} selected</span>
+        <div
+          class={x(
+            ui.flexRow,
+            ui.itemsCenter,
+            ui.gap2,
+            ui.px3,
+            ui.py15,
+            ui.textSm,
+            s.bulkBar,
+          )}
+        >
+          <span class={x(ui.fontMedium)}>{selectedIndexes.length} selected</span>
           {confirming() ? (
             <>
-              <span class="text-error">
+              <span class={x(ui.dangerText)}>
                 Delete {selectedIndexes.length} row(s)? This cannot be undone.
               </span>
               <button
                 type="button"
-                class="btn btn-sm btn-error"
+                class={button({
+                  variant: "destructive",
+                  size: "sm",
+                  disabled: busy(),
+                })}
                 disabled={busy()}
                 onclick={() => {
                   void bulkDelete();
@@ -205,7 +289,11 @@ export const RowsGrid = ({
               </button>
               <button
                 type="button"
-                class="btn btn-sm btn-ghost"
+                class={button({
+                  variant: "ghost",
+                  size: "sm",
+                  disabled: busy(),
+                })}
                 disabled={busy()}
                 onclick={() => {
                   confirming.set(false);
@@ -217,7 +305,7 @@ export const RowsGrid = ({
           ) : (
             <button
               type="button"
-              class="btn btn-sm btn-ghost"
+              class={button({ variant: "ghost", size: "sm" })}
               onclick={() => {
                 confirming.set(true);
               }}
@@ -227,7 +315,7 @@ export const RowsGrid = ({
           )}
           <button
             type="button"
-            class="btn btn-sm btn-ghost ml-auto"
+            class={`${button({ variant: "ghost", size: "sm" })} ${x(ui.mlAuto)}`}
             onclick={() => {
               selected.set({});
             }}
@@ -237,147 +325,183 @@ export const RowsGrid = ({
         </div>
       ) : null}
       {failure() ? (
-        <p class="text-error m-0 px-3 py-1 text-sm">{failure()}</p>
+        <p class={x(ui.m0, ui.dangerText, ui.px3, ui.py1, ui.textSm)}>
+          {failure()}
+        </p>
       ) : null}
-      <div class="min-h-0 flex-1 overflow-auto">
+      <div class={x(ui.minH0, ui.flex1, ui.overflowAuto)}>
         {data.rows.length === 0 ? (
-          <p class="m-0 p-4 text-sm opacity-60">
+          <p class={x(ui.m0, ui.p4, ui.textSm, ui.mutedText)}>
             {data.total === 0
               ? "This table has no rows."
               : "No rows match the current filters."}
           </p>
         ) : (
-          <table class="table-sm table-pin-rows table w-full">
-            <thead>
-              <tr>
-                {canWrite ? (
-                  <th class="w-10">
-                    <input
-                      class="checkbox checkbox-sm"
-                      type="checkbox"
-                      aria-label="Select all rows on this page"
-                      checked={allSelected}
-                      onchange={() => {
-                        if (allSelected) {
-                          selected.set({});
-                          return;
-                        }
+          <div class={tableContainer()}>
+            <table class={table()}>
+              <thead class={`${tableHeader()} ${x(s.stick)}`}>
+                <tr class={tableRow()}>
+                  {canWrite ? (
+                    <th class={`${tableHead()} ${x(s.selectCol)}`}>
+                      <Checkbox
+                        aria-label="Select all rows on this page"
+                        checked={allSelected}
+                        onCheckedChange={() => {
+                          if (allSelected) {
+                            selected.set({});
+                            return;
+                          }
 
-                        const next: Record<string, true> = {};
-                        for (const [index] of data.rows.entries()) {
-                          next[String(index)] = true;
+                          const next: Record<string, true> = {};
+                          for (const [index] of data.rows.entries()) {
+                            next[String(index)] = true;
+                          }
+                          selected.set(next);
+                        }}
+                        class={(state) =>
+                          checkbox({ checked: state.checked })
                         }
-                        selected.set(next);
-                      }}
-                    />
-                  </th>
-                ) : null}
-                {data.columns.map((name) => {
-                  const column = schemaColumn(name);
-                  const sort = query.sort;
-                  const mark =
-                    sort === null || sort.column !== name
-                      ? null
-                      : sort.desc
-                        ? "▼"
-                        : "▲";
+                      >
+                        <CheckboxIndicator
+                          keepMounted
+                          class={(state) =>
+                            checkboxIndicator({ checked: state.checked })
+                          }
+                        >
+                          <CheckIcon size={12} />
+                        </CheckboxIndicator>
+                      </Checkbox>
+                    </th>
+                  ) : null}
+                  {data.columns.map((name) => {
+                    const column = schemaColumn(name);
+                    const sort = query.sort;
+                    const mark =
+                      sort === null || sort.column !== name
+                        ? null
+                        : sort.desc
+                          ? "▼"
+                          : "▲";
+
+                    return (
+                      <th key={name} class={tableHead()}>
+                        <button
+                          type="button"
+                          class={x(s.thButton, ui.whitespaceNowrap)}
+                          title={`Sort by ${name}`}
+                          onclick={() => {
+                            onSort(name);
+                          }}
+                        >
+                          {column !== undefined && column.pk > 0 ? (
+                            <KeyIcon />
+                          ) : null}
+                          {name}
+                          <span class={x(s.typeLabel)}>
+                            {column?.type ?? ""}
+                          </span>
+                          {mark === null ? null : (
+                            <span aria-hidden="true">{mark}</span>
+                          )}
+                        </button>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody class={tableBody()}>
+                {data.rows.map((cells, index) => {
+                  const record: Record<string, D1Cell> = {};
+                  for (const [position, name] of data.columns.entries()) {
+                    record[name] = cells[position] ?? null;
+                  }
 
                   return (
-                    <th key={name} class="whitespace-nowrap">
-                      <button
-                        type="button"
-                        class="inline-flex items-center gap-1 font-semibold"
-                        title={`Sort by ${name}`}
-                        onclick={() => {
-                          onSort(name);
-                        }}
-                      >
-                        {column !== undefined && column.pk > 0 ? (
-                          <KeyIcon />
-                        ) : null}
-                        {name}
-                        <span class="text-xs font-normal opacity-50">
-                          {column?.type ?? ""}
-                        </span>
-                        {mark === null ? null : (
-                          <span aria-hidden="true">{mark}</span>
-                        )}
-                      </button>
-                    </th>
+                    <tr
+                      key={String(index)}
+                      class={canWrite ? `${tableRow()} ${x(s.clickable)}` : tableRow()}
+                      onclick={
+                        canWrite
+                          ? () => {
+                              onOpenRow(record);
+                            }
+                          : undefined
+                      }
+                    >
+                      {canWrite ? (
+                        <td
+                          class={tableCell()}
+                          onclick={(event) => {
+                            event.stopPropagation();
+                          }}
+                        >
+                          <Checkbox
+                            aria-label={`Select row ${index + 1}`}
+                            checked={selected()[String(index)] === true}
+                            onCheckedChange={(next) => {
+                              const current: Record<string, true> = {};
+                              for (const [key] of Object.entries(selected())) {
+                                if (key !== String(index)) {
+                                  current[key] = true;
+                                }
+                              }
+                              if (next === true) {
+                                current[String(index)] = true;
+                              }
+                              selected.set(current);
+                            }}
+                            class={(state) =>
+                              checkbox({ checked: state.checked })
+                            }
+                          >
+                            <CheckboxIndicator
+                              keepMounted
+                              class={(state) =>
+                                checkboxIndicator({ checked: state.checked })
+                              }
+                            >
+                              <CheckIcon size={12} />
+                            </CheckboxIndicator>
+                          </Checkbox>
+                        </td>
+                      ) : null}
+                      {data.columns.map((name, columnIndex) => {
+                        const column = schemaColumn(name);
+
+                        return (
+                          <td key={name} class={`${tableCell()} ${x(s.middle)}`}>
+                            <CellValue
+                              cell={cells[columnIndex] ?? null}
+                              columnName={name}
+                              columnType={column?.type ?? ""}
+                              timestamp={isTimestampColumn(
+                                name,
+                                column?.type ?? "",
+                              )}
+                            />
+                          </td>
+                        );
+                      })}
+                    </tr>
                   );
                 })}
-              </tr>
-            </thead>
-            <tbody>
-              {data.rows.map((cells, index) => {
-                const record: Record<string, D1Cell> = {};
-                for (const [position, name] of data.columns.entries()) {
-                  record[name] = cells[position] ?? null;
-                }
-
-                return (
-                  <tr
-                    key={String(index)}
-                    class={canWrite ? "hover cursor-pointer" : undefined}
-                    onclick={
-                      canWrite
-                        ? () => {
-                            onOpenRow(record);
-                          }
-                        : undefined
-                    }
-                  >
-                    {canWrite ? (
-                      <td
-                        onclick={(event) => {
-                          event.stopPropagation();
-                        }}
-                      >
-                        <input
-                          class="checkbox checkbox-sm"
-                          type="checkbox"
-                          aria-label={`Select row ${index + 1}`}
-                          checked={selected()[String(index)] === true}
-                          onchange={(event) => {
-                            const next: Record<string, true> = {};
-                            for (const [key] of Object.entries(selected())) {
-                              if (key !== String(index)) {
-                                next[key] = true;
-                              }
-                            }
-                            if (event.currentTarget.checked) {
-                              next[String(index)] = true;
-                            }
-                            selected.set(next);
-                          }}
-                        />
-                      </td>
-                    ) : null}
-                    {data.columns.map((name, columnIndex) => {
-                      const column = schemaColumn(name);
-
-                      return (
-                        <td key={name} class="align-middle">
-                          <CellValue
-                            cell={cells[columnIndex] ?? null}
-                            columnName={name}
-                            columnType={column?.type ?? ""}
-                            timestamp={isTimestampColumn(
-                              name,
-                              column?.type ?? "",
-                            )}
-                          />
-                        </td>
-                      );
-                    })}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
-      <div class="border-base-300 flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2">
+      <div
+        class={x(
+          ui.flexRow,
+          ui.flexWrap,
+          ui.itemsCenter,
+          ui.justifyBetween,
+          ui.gap2,
+          ui.px3,
+          ui.py2,
+          s.footer,
+        )}
+      >
         <Pager
           onPage={onPage}
           onSize={onSize}

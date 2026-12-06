@@ -6,8 +6,22 @@
 // reads run through the registered actions, and the Noite-only resource
 // layer, redaction and capability gates are gone.
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
 import type { View } from "ilha";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@ilha/ui-sdk/segmented-control";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import {
+  segmentedControl,
+  segmentedControlItem,
+} from "coatx/segmented-control";
+import { skeleton } from "coatx/skeleton";
+import { tabsList, tabsTab } from "coatx/tabs";
+import { colors } from "coatx/tokens.stylex";
 
 import { d1run } from "../../actions/data-d1.ts";
 import type {
@@ -16,6 +30,7 @@ import type {
   D1TablesInput,
 } from "../../actions/data-d1.ts";
 import type { Route } from "../../common.tsx";
+import { ui, x } from "../../ui.stylex.ts";
 import { Toaster, useToasts } from "../shared.tsx";
 import { TableDefinition } from "./definition.tsx";
 import { RowsGrid } from "./grid.tsx";
@@ -46,6 +61,34 @@ import {
   VIEWS,
 } from "./state.ts";
 import type { D1View } from "./state.ts";
+
+const s = stylex.create({
+  skFull: {
+    width: "100%",
+  },
+  sk8: {
+    height: "2rem",
+  },
+  sk6: {
+    height: "1.5rem",
+  },
+  sk32: {
+    height: "8rem",
+  },
+  footer: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+  },
+  strip: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: colors.border,
+  },
+  stripList: {
+    width: "max-content",
+  },
+});
 
 /** The editor's URL-backed state, read once per render. */
 interface UrlState {
@@ -84,21 +127,28 @@ const ViewSwitch = ({
   onPick: (view: D1View) => void;
   view: D1View;
 }) => (
-  <div class="join" role="group" aria-label="View">
+  <SegmentedControl
+    role="group"
+    aria-label="View"
+    value={view}
+    onValueChange={(next) => {
+      if (next === "data" || next === "definition") {
+        onPick(next);
+      }
+    }}
+    class={segmentedControl({ size: "sm" })}
+  >
     {VIEWS.map((candidate) => (
-      <button
+      <SegmentedControlItem
         key={candidate}
-        type="button"
-        class={`btn btn-sm join-item ${view === candidate ? "btn-active" : ""}`}
+        value={candidate}
         aria-pressed={view === candidate ? "true" : "false"}
-        onclick={() => {
-          onPick(candidate);
-        }}
+        class={(state) => segmentedControlItem({ checked: state.checked })}
       >
         {VIEW_LABELS[candidate]}
-      </button>
+      </SegmentedControlItem>
     ))}
-  </div>
+  </SegmentedControl>
 );
 
 /** One table's workspace: schema, toolbar, grid/definition, pager, editor. */
@@ -206,11 +256,11 @@ const TableWorkspace = ({
 
   if (current.kind === "error") {
     return (
-      <div class="flex flex-col items-start gap-2 p-4">
-        <p class="text-error m-0 text-sm">{current.message}</p>
+      <div class={x(ui.flexCol, ui.itemsStart, ui.gap2, ui.p4)}>
+        <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{current.message}</p>
         <button
           type="button"
-          class="btn btn-sm"
+          class={button({ variant: "secondary", size: "sm" })}
           onclick={() => {
             schemaState.set({ kind: "loading" });
             startedSchema.set("");
@@ -224,10 +274,10 @@ const TableWorkspace = ({
 
   if (current.kind === "loading") {
     return (
-      <div class="flex min-h-0 flex-1 flex-col gap-2 p-4">
-        <span class="skeleton h-8 w-full" />
-        <span class="skeleton h-6 w-full" />
-        <span class="skeleton h-6 w-full" />
+      <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap2, ui.p4)}>
+        <span class={`${skeleton()} ${x(s.skFull, s.sk8)}`} />
+        <span class={`${skeleton()} ${x(s.skFull, s.sk6)}`} />
+        <span class={`${skeleton()} ${x(s.skFull, s.sk6)}`} />
       </div>
     );
   }
@@ -284,7 +334,7 @@ const TableWorkspace = ({
   const rows = rowsState();
 
   return (
-    <div class="flex min-h-0 flex-1 flex-col">
+    <div class={x(ui.flexCol, ui.minH0, ui.flex1)}>
       {urlState.view === "data" ? (
         <TableToolbar
           applied={query}
@@ -332,11 +382,11 @@ const TableWorkspace = ({
           viewSlot={viewSlot as View}
         />
       ) : rows.kind === "error" ? (
-        <div class="flex flex-col items-start gap-2 p-4">
-          <p class="text-error m-0 text-sm">{rows.message}</p>
+        <div class={x(ui.flexCol, ui.itemsStart, ui.gap2, ui.p4)}>
+          <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{rows.message}</p>
           <button
             type="button"
-            class="btn btn-sm"
+            class={button({ variant: "secondary", size: "sm" })}
             onclick={() => {
               rowsState.set({ kind: "loading" });
               startedRows.set("");
@@ -346,14 +396,23 @@ const TableWorkspace = ({
           </button>
         </div>
       ) : (
-        <div class="flex flex-col gap-2 p-4">
-          <span class="skeleton h-8 w-full" />
-          <span class="skeleton h-6 w-full" />
-          <span class="skeleton h-6 w-full" />
+        <div class={x(ui.flexCol, ui.gap2, ui.p4)}>
+          <span class={`${skeleton()} ${x(s.skFull, s.sk8)}`} />
+          <span class={`${skeleton()} ${x(s.skFull, s.sk6)}`} />
+          <span class={`${skeleton()} ${x(s.skFull, s.sk6)}`} />
         </div>
       )}
       {urlState.view === "definition" ? (
-        <div class="border-base-300 flex items-center justify-end border-t px-3 py-2">
+        <div
+          class={x(
+            ui.flexRow,
+            ui.itemsCenter,
+            ui.justifyEnd,
+            ui.px3,
+            ui.py2,
+            s.footer,
+          )}
+        >
           {viewSlot}
         </div>
       ) : null}
@@ -416,11 +475,11 @@ export const D1Editor = ({
 
   if (current.kind === "error") {
     return (
-      <div class="flex flex-col items-start gap-2 p-4">
-        <p class="text-error m-0 text-sm">{current.message}</p>
+      <div class={x(ui.flexCol, ui.itemsStart, ui.gap2, ui.p4)}>
+        <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{current.message}</p>
         <button
           type="button"
-          class="btn btn-sm"
+          class={button({ variant: "secondary", size: "sm" })}
           onclick={() => {
             state.set({ kind: "loading" });
             started.set("");
@@ -434,9 +493,9 @@ export const D1Editor = ({
 
   if (current.kind === "loading") {
     return (
-      <div class="flex min-h-0 flex-1 flex-col gap-2 p-4">
-        <span class="skeleton h-8 w-full" />
-        <span class="skeleton h-32 w-full" />
+      <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap2, ui.p4)}>
+        <span class={`${skeleton()} ${x(s.skFull, s.sk8)}`} />
+        <span class={`${skeleton()} ${x(s.skFull, s.sk32)}`} />
       </div>
     );
   }
@@ -447,7 +506,9 @@ export const D1Editor = ({
 
   if (selected === undefined) {
     return (
-      <p class="m-0 p-4 text-sm opacity-60">This database has no tables yet.</p>
+      <p class={x(ui.m0, ui.p4, ui.textSm, ui.mutedText)}>
+        This database has no tables yet.
+      </p>
     );
   }
 
@@ -479,30 +540,33 @@ export const D1Editor = ({
   };
 
   return (
-    <div class="flex h-full min-h-0 w-full overflow-hidden">
+    <div class={x(ui.flexRow, ui.hFull, ui.minH0, ui.minW0, ui.wFull, ui.overflowHidden)}>
       <TableSidebar
         binding={binding}
         current={selected.name}
         onSelect={switchTable}
         tables={tables}
       />
-      <div class="flex min-w-0 flex-1 flex-col">
+      <div class={x(ui.flexCol, ui.minW0, ui.flex1)}>
         <TableSelect
           binding={binding}
           current={selected.name}
           onSelect={switchTable}
           tables={tables}
         />
-        <div class="border-base-300 overflow-x-auto border-b">
-          <div role="tablist" class="tabs tabs-border w-max flex-nowrap">
+        <div class={x(ui.overflowXAuto, s.strip)}>
+          <div
+            role="tablist"
+            class={`${tabsList({ variant: "line" })} ${x(s.stripList)}`}
+          >
             <button
               type="button"
               role="tab"
               aria-selected="true"
-              class="tab tab-active gap-2 whitespace-nowrap"
+              class={`${tabsTab({ selected: true, variant: "line" })} ${x(ui.whitespaceNowrap)}`}
             >
-              <span class="truncate">{selected.name}</span>
-              <span class="badge badge-sm tabular-nums">
+              <span class={x(ui.truncate)}>{selected.name}</span>
+              <span class={`${badge()} ${x(ui.tabularNums)}`}>
                 {selected.row_count}
               </span>
             </button>
