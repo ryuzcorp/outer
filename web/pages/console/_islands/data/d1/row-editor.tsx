@@ -280,7 +280,6 @@ const FieldValue = ({
           <SegmentedControlItem
             key={digit}
             value={digit}
-            aria-pressed={!draft.isNull && value === digit ? "true" : "false"}
             class={(state) =>
               segmentedControlItem({ checked: state.checked })
             }

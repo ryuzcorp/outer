@@ -28,6 +28,7 @@ import {
 import { fieldError, fieldLabel } from "coatx/field";
 import { input } from "coatx/input";
 import { x, ui } from "../../ui.stylex.ts";
+import { ariaState } from "../../popover.ts";
 import { FolderIcon, UploadIcon } from "../../icons.tsx";
 
 const s = stylex.create({
@@ -169,7 +170,7 @@ export function UploadButton({
     <label
       class={button({ variant: "secondary", size: "sm", disabled: busy })}
       title="Upload files"
-      aria-disabled={busy}
+      aria-disabled={ariaState(busy)}
     >
       <input
         key={pick()}

@@ -990,7 +990,7 @@ function TrafficList({ title, entries }: { title: string; entries: TrafficEntry[
             <tbody class={tableBody()}>
               {entries.map((e) => (
                 <tr class={tableRow()} key={e.key}>
-                  <td class={x(ui.truncate, ui.fontMono)} title={e.key}>
+                  <td class={`${tableCell()} ${x(ui.truncate, ui.fontMono)}`} title={e.key}>
                     {e.key}
                   </td>
                   <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{e.pageviews.toLocaleString()}</td>
@@ -1102,7 +1102,7 @@ export function MetricsView({
                 <tbody class={tableBody()}>
                   {summary.top_paths.map((p) => (
                     <tr class={tableRow()} key={p.path}>
-                      <td class={x(ui.truncate, ui.fontMono)} title={p.path}>
+                      <td class={`${tableCell()} ${x(ui.truncate, ui.fontMono)}`} title={p.path}>
                         {p.path}
                       </td>
                       <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{p.requests.toLocaleString()}</td>
@@ -1199,7 +1199,7 @@ export function ActionsView({
             <tbody class={tableBody()}>
               {actions.map((a) => (
                 <tr class={tableRow()} key={a.id}>
-                  <td class={x(ui.whitespaceNowrap)} title={when(a.at)}>
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`} title={when(a.at)}>
                     {timeAgo(a.at)}
                   </td>
                   <td class={`${tableCell()} ${x(ui.truncate)}`} title={a.by}>{a.by}</td>
@@ -1855,7 +1855,7 @@ export function SecretsView({
                 <tbody class={tableBody()}>
                   {secrets.map((s) => (
                     <tr class={tableRow()} key={s.name}>
-                      <td class={x(ui.minW0)}>
+                      <td class={`${tableCell()} ${x(ui.minW0)}`}>
                         <span class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
                           <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={s.name}>{s.name}</span>
                           <CopyButton value={s.name} label={`Copy ${s.name}`} />
@@ -2390,14 +2390,14 @@ export function CollaboratorsCard({
                 <tr class={tableRow()}>
                   <th class={tableHead()} scope="col">Email</th>
                   <th class={tableHead()} scope="col">Status</th>
-                  <th scope="col" class={x(v.cellSm)}>Added</th>
-                  {isOwner && <th class={tableHead()} scope="col"><span class={`${tableHead()} ${x(ui.srOnly)}`}>Remove</span></th>}
+                  <th scope="col" class={`${tableHead()} ${x(v.cellSm)}`}>Added</th>
+                  {isOwner && <th class={tableHead()} scope="col"><span class={x(ui.srOnly)}>Remove</span></th>}
                 </tr>
               </thead>
               <tbody class={tableBody()}>
                 {entries.map((entry) => (
                   <tr class={tableRow()} key={entry.email}>
-                    <td class={x(ui.minW0)}>
+                    <td class={`${tableCell()} ${x(ui.minW0)}`}>
                       <span class={x(ui.block, ui.minW0, ui.truncate)} title={entry.email}>
                         {entry.email}
                       </span>
@@ -2410,7 +2410,7 @@ export function CollaboratorsCard({
                         {entry.status === "joined" ? "Joined" : "Pending"}
                       </span>
                     </td>
-                    <td class={x(ui.whitespaceNowrap, v.cellSm)} title={when(entry.added_at)}>
+                    <td class={`${tableCell()} ${x(ui.whitespaceNowrap, v.cellSm)}`} title={when(entry.added_at)}>
                       {timeAgo(entry.added_at)}
                     </td>
                     {isOwner && (
@@ -3870,7 +3870,7 @@ function ModerationQueueCard({
                           <tbody class={tableBody()}>
                             {rows.map((row, i) => (
                               <tr class={tableRow()} key={i}>
-                                <td class={x(ui.minW0, ui.truncate, ui.fontMono)} title={`${row.path}${row.line ? `, ${row.line}` : ""}`}>
+                                <td class={`${tableCell()} ${x(ui.minW0, ui.truncate, ui.fontMono)}`} title={`${row.path}${row.line ? `, ${row.line}` : ""}`}>
                                   {row.path}
                                   {row.line ? `, ${row.line}` : ""}
                                 </td>

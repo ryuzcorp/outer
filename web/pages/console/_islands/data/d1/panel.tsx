@@ -128,7 +128,6 @@ const ViewSwitch = ({
   view: D1View;
 }) => (
   <SegmentedControl
-    role="group"
     aria-label="View"
     value={view}
     onValueChange={(next) => {
@@ -142,7 +141,6 @@ const ViewSwitch = ({
       <SegmentedControlItem
         key={candidate}
         value={candidate}
-        aria-pressed={view === candidate ? "true" : "false"}
         class={(state) => segmentedControlItem({ checked: state.checked })}
       >
         {VIEW_LABELS[candidate]}

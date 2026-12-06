@@ -219,7 +219,7 @@ function ApiKeyRow({
           {entry.prefix}…
         </span>
       </td>
-      <td class={`${x(ui.whitespaceNowrap, s.hideSm)}`} title={when(entry.created_at)}>
+      <td class={`${tableCell()} ${x(ui.whitespaceNowrap, s.hideSm)}`} title={when(entry.created_at)}>
         {timeAgo(entry.created_at)}
       </td>
       <td class={`${tableCell()} ${x(s.hideSm)}`} title={when(entry.last_used_at)}>

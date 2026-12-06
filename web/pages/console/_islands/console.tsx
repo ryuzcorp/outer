@@ -1733,7 +1733,7 @@ export function Console() {
                 type="button"
                 class={button({ variant: "ghost", size: "iconSm" })}
                 aria-label="Close"
-                onclick={() => closeMenus(false)}
+                onclick={() => closeMenus(true)}
               >
                 <CloseIcon size={14} />
               </button>

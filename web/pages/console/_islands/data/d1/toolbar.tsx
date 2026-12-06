@@ -366,7 +366,6 @@ const SortPopover = ({
         >
           <SegmentedControlItem
             value="asc"
-            aria-pressed={desc() ? "false" : "true"}
             class={(state) =>
               segmentedControlItem({ checked: state.checked })
             }
@@ -375,7 +374,6 @@ const SortPopover = ({
           </SegmentedControlItem>
           <SegmentedControlItem
             value="desc"
-            aria-pressed={desc() ? "true" : "false"}
             class={(state) =>
               segmentedControlItem({ checked: state.checked })
             }
