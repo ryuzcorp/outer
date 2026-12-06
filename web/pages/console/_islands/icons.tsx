@@ -58,12 +58,15 @@ function Lucide({
   size = 18,
   label,
   cls,
+  opacity,
 }: {
   node: IconNode;
   size?: number;
   label?: string;
-  /** Extra classes (sizes, opacity) on the svg. */
+  /** Extra classes on the svg. */
   cls?: string;
+  /** Muted glyphs (file-type icons) render dimmed without any CSS. */
+  opacity?: number;
 }) {
   return (
     <svg
@@ -77,6 +80,7 @@ function Lucide({
       stroke-linejoin="round"
       role={label ? "img" : "presentation"}
       class={cls}
+      opacity={opacity}
       aria-hidden={label ? undefined : "true"}
     >
       {node.map(([tag, attrs], i) => h(tag, { ...attrs, key: i }))}
@@ -218,15 +222,15 @@ export function AccountIcon({ size = 18 }: { size?: number }) {
   return <Lucide node={UserRound} size={size} />;
 }
 export function FolderIcon({ cls }: { cls?: string }) {
-  return <Lucide node={Folder} size={16} cls={cls ?? "shrink-0 opacity-60"} />;
+  return <Lucide node={Folder} size={16} cls={cls} opacity={cls === undefined ? 0.6 : undefined} />;
 }
 
 export function FileIcon({ cls }: { cls?: string }) {
-  return <Lucide node={File} size={16} cls={cls ?? "shrink-0 opacity-60"} />;
+  return <Lucide node={File} size={16} cls={cls} opacity={cls === undefined ? 0.6 : undefined} />;
 }
 
 export function ImageIcon({ cls }: { cls?: string }) {
-  return <Lucide node={Image} size={16} cls={cls ?? "shrink-0 opacity-60"} />;
+  return <Lucide node={Image} size={16} cls={cls} opacity={cls === undefined ? 0.6 : undefined} />;
 }
 
 export function UploadIcon({ size = 18 }: { size?: number }) {

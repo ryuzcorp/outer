@@ -6,14 +6,31 @@
 // through the registered actions, and the Noite-only capability and lock
 // plumbing is gone (owner-only console).
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
 import type { View } from "ilha";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@ilha/ui-sdk/segmented-control";
+import { alert } from "coatx/alert";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { input } from "coatx/input";
+import {
+  segmentedControl,
+  segmentedControlItem,
+} from "coatx/segmented-control";
+import { sheetBackdrop, sheetContent } from "coatx/sheet";
+import { textarea } from "coatx/textarea";
+import { colors } from "coatx/tokens.stylex";
 
 import { d1run } from "../../actions/data-d1.ts";
 import type {
   D1WriteInput,
 } from "../../actions/data-d1.ts";
 import { timeAgo } from "../../common.tsx";
+import { ui, x } from "../../ui.stylex.ts";
 import { formatDateTime } from "../shared.tsx";
 import { CloseIcon } from "../../icons.tsx";
 import type {
@@ -78,8 +95,100 @@ const pkBadgeFor = (column: D1Column, pkCount: number): string | null => {
   return pkCount > 1 ? `PK ${column.pk}` : "PK";
 };
 
+const s = stylex.create({
+  // Field badges read as metadata next to the label.
+  badgeSub: {
+    fontWeight: 400,
+    opacity: 0.7,
+  },
+  // The native NULL checkbox: accent-colored, no coatx checkbox recipe
+  // applies (those target ui-sdk Checkbox roots).
+  check: {
+    accentColor: colors.primary,
+    height: "1rem",
+    width: "1rem",
+  },
+  nullLabel: {
+    alignItems: "center",
+    cursor: "pointer",
+    display: "inline-flex",
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    gap: "0.25rem",
+    marginLeft: "auto",
+    opacity: 0.7,
+    paddingBlock: 0,
+  },
+  legend: {
+    alignItems: "center",
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "0.25rem",
+    paddingBlock: 0,
+    width: "100%",
+  },
+  monoField: {
+    fontFamily: `"Geist Mono Variable", ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace`,
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    width: "100%",
+  },
+  helpers: {
+    paddingTop: "0.25rem",
+  },
+  fieldClean: {
+    paddingBlock: "0.5rem",
+  },
+  fieldDirty: {
+    backgroundColor: colors.muted,
+    borderInlineStartWidth: "4px",
+    borderInlineStartStyle: "solid",
+    borderInlineStartColor: colors.border,
+    borderRadius: "0.5rem",
+    paddingBlock: "0.5rem",
+    paddingInlineEnd: "0.5rem",
+    paddingInlineStart: "0.75rem",
+  },
+  // The native `<dialog>` becomes a right-anchored sheet (daisy's
+  // modal-end). coatx's sheet pairs with the ui-sdk Drawer, but the native
+  // element keeps the Escape/backdrop/focus contract for free.
+  editor: {
+    borderWidth: 0,
+    height: "100dvh",
+    margin: 0,
+    maxHeight: "100dvh",
+    maxWidth: "36rem",
+    padding: 0,
+  },
+  sheet: {
+    backgroundColor: colors.card,
+    color: colors.cardForeground,
+    display: "flex",
+    flexDirection: "column",
+    height: "100%",
+    overflow: "hidden",
+    width: "100%",
+  },
+  hairlineBottom: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: colors.border,
+  },
+  hairlineTop: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+  },
+  noOutline: {
+    outlineStyle: "none",
+  },
+  scrollY: {
+    overflowY: "auto",
+  },
+});
+
 const Badge = ({ children }: { children: View }) => (
-  <span class="badge badge-sm font-normal opacity-70">{children}</span>
+  <span class={`${badge()} ${x(s.badgeSub)}`}>{children}</span>
 );
 
 /** The field's name and its badges (type, PK, NOT NULL, default, FK, note)
@@ -104,8 +213,8 @@ const FieldLegend = ({
   /** `PK` for a single-column key, `PK n` when the key is composite. */
   pkBadge: string | null;
 }) => (
-  <legend class="label flex w-full flex-wrap items-center gap-1 py-0">
-    <label class="font-medium" for={inputId}>
+  <legend class={x(s.legend)}>
+    <label class={x(ui.fontMedium)} for={inputId}>
       {column.name}
     </label>
     {column.type === "" ? null : <Badge>{column.type}</Badge>}
@@ -117,9 +226,9 @@ const FieldLegend = ({
     {fk === undefined ? null : <Badge>{`FK → ${fk.table}.${fk.to}`}</Badge>}
     {note === null ? null : <Badge>{note}</Badge>}
     {column.not_null || disabled ? null : (
-      <label class="label ml-auto cursor-pointer gap-1 py-0 text-xs opacity-70">
+      <label class={x(s.nullLabel)}>
         <input
-          class="checkbox checkbox-sm"
+          class={x(s.check)}
           type="checkbox"
           checked={draft.isNull}
           onchange={(event) => {
@@ -155,22 +264,30 @@ const FieldValue = ({
   const fieldDisabled = disabled || draft.isNull;
 
   if (isBoolType(column.type) && !disabled) {
+    const selected = !draft.isNull && (value === "0" || value === "1") ? value : null;
     return (
-      <div class="join w-full">
+      <SegmentedControl
+        aria-label={`${column.name} value`}
+        value={selected}
+        onValueChange={(next) => {
+          if (next === "0" || next === "1") {
+            onChange({ isNull: false, text: next, touched: true });
+          }
+        }}
+        class={`${segmentedControl({ fullWidth: true })} ${x(ui.wFull)}`}
+      >
         {(["0", "1"] as const).map((digit) => (
-          <button
+          <SegmentedControlItem
             key={digit}
-            type="button"
-            class={`btn btn-sm join-item flex-1 ${!draft.isNull && value === digit ? "btn-active" : ""}`}
-            aria-pressed={!draft.isNull && value === digit ? "true" : "false"}
-            onclick={() => {
-              onChange({ isNull: false, text: digit, touched: true });
-            }}
+            value={digit}
+            class={(state) =>
+              segmentedControlItem({ checked: state.checked })
+            }
           >
             {digit}
-          </button>
+          </SegmentedControlItem>
         ))}
-      </div>
+      </SegmentedControl>
     );
   }
 
@@ -178,7 +295,7 @@ const FieldValue = ({
     return (
       <textarea
         id={inputId}
-        class="textarea textarea-sm w-full font-mono text-xs disabled:opacity-60"
+        class={`${textarea()} ${x(s.monoField)}`}
         rows={String(Math.min(Math.max(value.split("\n").length, 2), 12))}
         disabled={fieldDisabled}
         value={value}
@@ -192,7 +309,7 @@ const FieldValue = ({
   return (
     <input
       id={inputId}
-      class="input input-sm w-full font-mono text-xs disabled:opacity-60"
+      class={`${input()} ${x(s.monoField)}`}
       type="text"
       disabled={fieldDisabled}
       placeholder={draft.isNull ? "NULL" : undefined}
@@ -230,11 +347,11 @@ const FieldHelpers = ({
   const showNow = !disabled && isTimestampColumn(column.name, column.type);
 
   return (
-    <div class="flex flex-wrap items-center gap-2 pt-1 text-xs">
+    <div class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.textXs, s.helpers)}>
       {showNow ? (
         <button
           type="button"
-          class="btn btn-sm btn-ghost"
+          class={button({ variant: "ghost", size: "sm" })}
           title="Set to now, in this field's existing format"
           onclick={() => {
             onChange({
@@ -250,7 +367,7 @@ const FieldHelpers = ({
       {json === null ? null : (
         <button
           type="button"
-          class="btn btn-sm btn-ghost"
+          class={button({ variant: "ghost", size: "sm" })}
           onclick={() => {
             const pretty = formatJson(value);
 
@@ -262,14 +379,20 @@ const FieldHelpers = ({
           Format JSON
         </button>
       )}
-      {json === false ? <span class="text-error">invalid JSON</span> : null}
+      {json === false ? (
+        <span class={x(ui.dangerText)}>invalid JSON</span>
+      ) : null}
       {onOpenFk === null ? null : (
-        <button type="button" class="btn btn-sm btn-ghost" onclick={onOpenFk}>
+        <button
+          type="button"
+          class={button({ variant: "ghost", size: "sm" })}
+          onclick={onOpenFk}
+        >
           {`Open → ${fk?.table ?? ""}`}
         </button>
       )}
       {date === null ? null : (
-        <span class="opacity-60">
+        <span class={x(ui.mutedText)}>
           {formatDateTime(date)} · {timeAgo(date.getTime())}
         </span>
       )}
@@ -306,9 +429,7 @@ const FieldRow = ({
   original: D1Cell;
   pkBadge: string | null;
 }) => (
-  <fieldset
-    class={`fieldset w-full ${dirty ? "border-base-content/30 bg-base-200 rounded-box border-l-4 py-2 pr-2 pl-3" : "py-2"}`}
-  >
+  <fieldset class={x(ui.wFull, dirty ? s.fieldDirty : s.fieldClean)}>
     <FieldLegend
       column={column}
       disabled={disabled}
@@ -484,7 +605,7 @@ export const RowEditor = ({
 
   return (
     <dialog
-      class="modal modal-end"
+      class={`${sheetContent({ side: "right" })} ${x(s.editor)}`}
       aria-labelledby={titleId}
       ref={(el) => {
         const element = el as HTMLDialogElement | null;
@@ -514,28 +635,28 @@ export const RowEditor = ({
         }
       }}
     >
-      <div class="modal-box bg-base-100 flex max-h-[calc(100dvh-2rem)] w-full max-w-xl flex-col overflow-hidden p-0">
-        <header class="border-base-300 flex items-center gap-2 border-b px-4 py-3">
+      <div class={x(s.sheet)}>
+        <header class={x(ui.flexRow, ui.itemsCenter, ui.gap2, ui.px4, ui.py3, s.hairlineBottom)}>
           <h3
             id={titleId}
             tabindex="-1"
-            class="m-0 text-lg font-semibold outline-none"
+            class={x(ui.m0, ui.textLg, ui.fontSemibold, s.noOutline)}
           >
             {title}
-            <span class="font-normal opacity-60"> · {schema.table}</span>
+            <span class={x(ui.fontNormal, ui.mutedText)}> · {schema.table}</span>
           </h3>
           <button
             type="button"
-            class="btn btn-square btn-ghost btn-sm ml-auto"
+            class={`${button({ variant: "ghost", size: "iconSm" })} ${x(ui.mlAuto)}`}
             aria-label="Close editor"
             onclick={requestClose}
           >
             <CloseIcon />
           </button>
         </header>
-        <div class="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-4 py-3">
+        <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap2, ui.px4, ui.py3, s.scrollY)}>
           {activePending === null ? null : (
-            <div class="alert alert-warning alert-soft flex-wrap text-sm">
+            <div class={alert()} role="alert">
               <span>
                 {activePending.kind === "close"
                   ? `You have ${changeCount} unsaved change${changeCount === 1 ? "" : "s"}.`
@@ -543,7 +664,7 @@ export const RowEditor = ({
               </span>
               <button
                 type="button"
-                class="btn btn-sm btn-neutral"
+                class={button({ size: "sm" })}
                 onclick={() => {
                   pending.set(null);
                   if (activePending.kind === "close") {
@@ -558,7 +679,7 @@ export const RowEditor = ({
               </button>
               <button
                 type="button"
-                class="btn btn-sm btn-ghost"
+                class={button({ variant: "ghost", size: "sm" })}
                 onclick={() => {
                   pending.set(null);
                 }}
@@ -568,7 +689,7 @@ export const RowEditor = ({
             </div>
           )}
           {failure() === "" ? null : (
-            <p class="text-error m-0 text-sm">{failure()}</p>
+            <p class={x(ui.m0, ui.dangerText, ui.textSm)}>{failure()}</p>
           )}
           {schema.columns.map((column) => {
             const draft =
@@ -616,14 +737,18 @@ export const RowEditor = ({
             );
           })}
         </div>
-        <footer class="border-base-300 flex flex-wrap items-center gap-2 border-t px-4 py-3">
+        <footer class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.px4, ui.py3, s.hairlineTop)}>
           {isEdit ? (
             confirmingDelete() ? (
-              <span class="flex flex-wrap items-center gap-2 text-sm">
-                <span class="text-error">Delete row where {keyLabel()}?</span>
+              <span class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.textSm)}>
+                <span class={x(ui.dangerText)}>Delete row where {keyLabel()}?</span>
                 <button
                   type="button"
-                  class="btn btn-sm btn-error"
+                  class={button({
+                    variant: "destructive",
+                    size: "sm",
+                    disabled: busy(),
+                  })}
                   disabled={busy()}
                   onclick={() => {
                     void remove();
@@ -633,7 +758,11 @@ export const RowEditor = ({
                 </button>
                 <button
                   type="button"
-                  class="btn btn-sm btn-ghost"
+                  class={button({
+                    variant: "ghost",
+                    size: "sm",
+                    disabled: busy(),
+                  })}
                   disabled={busy()}
                   onclick={() => {
                     confirmingDelete.set(false);
@@ -645,7 +774,7 @@ export const RowEditor = ({
             ) : (
               <button
                 type="button"
-                class="btn btn-sm btn-ghost text-error"
+                class={`${button({ variant: "ghost", size: "sm" })} ${x(ui.dangerText)}`}
                 onclick={() => {
                   confirmingDelete.set(true);
                 }}
@@ -654,7 +783,7 @@ export const RowEditor = ({
               </button>
             )
           ) : null}
-          <span class="ml-auto text-xs opacity-60">
+          <span class={x(ui.mlAuto, ui.textXs, ui.mutedText)}>
             {dirty
               ? `${changeCount} change${changeCount === 1 ? "" : "s"}`
               : isEdit
@@ -663,7 +792,7 @@ export const RowEditor = ({
           </span>
           <button
             type="button"
-            class="btn btn-sm btn-ghost"
+            class={button({ variant: "ghost", size: "sm", disabled: busy() })}
             disabled={busy()}
             onclick={requestClose}
           >
@@ -671,7 +800,7 @@ export const RowEditor = ({
           </button>
           <button
             type="button"
-            class="btn btn-sm btn-neutral"
+            class={button({ size: "sm", disabled: busy() || !dirty })}
             disabled={busy() || !dirty}
             onclick={() => {
               void save();
@@ -681,8 +810,8 @@ export const RowEditor = ({
           </button>
         </footer>
       </div>
-      <form method="dialog" class="modal-backdrop">
-        <button aria-label="Close dialog">close</button>
+      <form method="dialog">
+        <button class={sheetBackdrop()} aria-label="Close dialog">close</button>
       </form>
     </dialog>
   );

@@ -4,9 +4,34 @@
 // `?app=<slug>` too (one static shell for every runtime slug), components
 // remount per app id, and every panel shows skeletons, empty states,
 // relative times with absolute titles, and copy buttons. Noite's SSE
-// stream-hub is NOT ported: the visible view polls every ~10 s instead.
+// stream-hub is NOT ported: the visible view polls every ~10 s.
+//
+// Chrome styling: coatx recipes for controls (button/badge/alert/
+// skeleton/kbd/avatar/menu/popover/dialog), the shared `ui` atoms plus
+// the file-local `shell` block below for layout, and `console.css` only
+// for fonts, layers, `[data-tip]` tooltips and document defaults.
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
 import { watch } from "ilha";
+import { Dialog, DialogBackdrop, DialogContent } from "@ilha/ui-sdk/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@ilha/ui-sdk/popover";
+import { alert } from "coatx/alert";
+import { avatar, avatarFallback } from "coatx/avatar";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import { dialogBackdrop, dialogContent, dialogFooter } from "coatx/dialog";
+import { kbd } from "coatx/kbd";
+import { menuItem, menuLabel } from "coatx/menu";
+import { popoverContent } from "coatx/popover";
+import {
+  segmentedControl,
+  segmentedControlItem,
+} from "coatx/segmented-control";
+import { skeleton } from "coatx/skeleton";
+import { tabsList, tabsTab } from "coatx/tabs";
+import { colors } from "coatx/tokens.stylex";
+import { applyMode, resolveMode, statusTokens, type ConsoleMode } from "./theme.stylex.ts";
+import { ui, x } from "./ui.stylex.ts";
 
 import {
   api,
@@ -66,14 +91,12 @@ import { AdminUsersCard } from "./views/admin-users.tsx";
 import type { ConsoleBridge } from "./actions/settings.ts";
 import { AdminSectionNav } from "./admin-nav.tsx";
 import { domainActions } from "./actions/domains.ts";
-import { Palette } from "./palette.tsx";
+import { Palette } from "./palette-view.tsx";
 import {
   ariaState,
   closeDetailsPopovers,
   installPopoverDismiss,
-  isOutside,
   POPOVER_OPENED_EVENT,
-  togglePopover,
 } from "./popover.ts";
 import {
   createConfirmHandler,
@@ -128,12 +151,12 @@ function monogram(slug: string): string {
   return (clean.slice(0, 1) || "?").toUpperCase();
 }
 
-// daisyUI mappings: status pills are `badge badge-soft`, rail dots are the
-// `status` component inside `indicator-item` (pinned inside the tile bounds
-// by `.rail-dot` in console.css, so the rail never overflows).
-function statusBadge(status: string): string {
+// Status tones: coatx `badge` carries the pill shape; the tone is a shared
+// `ui` text atom over the status tokens (coatx ships no per-status badge
+// variants). Rail dots are file-local circles below.
+function statusTone(status: string): string {
   if (status === "success" || status === "running" || status === "ok") {
-    return "badge-success";
+    return x(ui.successText);
   }
   if (
     status === "building" ||
@@ -141,37 +164,308 @@ function statusBadge(status: string): string {
     status === "reviewing" ||
     status === "queued"
   ) {
-    return "badge-info";
+    return x(ui.infoText);
   }
   if (status === "failed" || status === "error" || status === "blocked") {
-    return "badge-error";
+    return x(ui.dangerText);
   }
   if (status === "expired" || status === "stopped") {
-    return "badge-warning";
+    return x(ui.warningText);
   }
-  return "badge-ghost";
+  return x(ui.mutedText);
 }
 
-function statusDot(status: string): string {
+// Rail status dot tone (background twin of `statusTone` above).
+function dotTone(status: string): string {
   if (status === "success" || status === "running" || status === "ok") {
-    return "status-success";
+    return x(shell.dotOk);
   }
   if (
     status === "building" ||
     status === "deploying" ||
     status === "reviewing" ||
-    status === "queued"
+    status === "queued" ||
+    status === "expired" ||
+    status === "stopped"
   ) {
-    return "status-warning";
+    return x(shell.dotBusy);
   }
   if (status === "failed" || status === "error" || status === "blocked") {
-    return "status-error";
+    return x(shell.dotBad);
   }
-  if (status === "expired" || status === "stopped") {
-    return "status-warning";
-  }
-  return "status-neutral";
+  return x(shell.dotIdle);
 }
+
+// Shell chrome layout. Component styling is coatx recipes at the call
+// sites; this block owns only what recipes cannot: the app frame, the
+// rail, the responsive sidebar/drawer, and one-off menu/dialog widths.
+// The app layer sits above the nested `coatx` layer, so responsive
+// `display` rules here win over recipe displays (that is how the mobile
+// tab row and the desktop-only collapse buttons hide).
+const shell = stylex.create({
+  // App frame: rail + content side by side; phones stack the rail on top
+  // as a horizontal snap row (the scroller keeps the active tile in view).
+  app: {
+    display: "flex",
+    alignItems: "stretch",
+    minHeight: "100dvh",
+    backgroundColor: colors.background,
+    color: colors.foreground,
+    "@media (max-width: 767px)": { flexDirection: "column" },
+  },
+  rail: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: "0.5rem",
+    width: "4rem",
+    flexShrink: 0,
+    paddingBlock: "0.75rem",
+    position: "sticky",
+    top: 0,
+    height: "100dvh",
+    backgroundColor: colors.card,
+    borderInlineEndWidth: "1px",
+    borderInlineEndStyle: "solid",
+    borderInlineEndColor: colors.border,
+    "@media (max-width: 767px)": {
+      flexDirection: "row",
+      width: "100%",
+      height: "auto",
+      position: "static",
+      borderInlineEndWidth: 0,
+      borderBottomWidth: "1px",
+      borderBottomStyle: "solid",
+      borderBottomColor: colors.border,
+      paddingInline: "0.75rem",
+      paddingBlock: "0.5rem",
+    },
+  },
+  railApps: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: "0.5rem",
+    minHeight: 0,
+    overflowY: "auto",
+    "@media (max-width: 767px)": {
+      flexDirection: "row",
+      overflowX: "auto",
+      overflowY: "visible",
+      minWidth: 0,
+      flex: "1 1 auto",
+    },
+  },
+  railFoot: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: "0.5rem",
+    marginTop: "auto",
+    "@media (max-width: 767px)": {
+      flexDirection: "row",
+      marginTop: 0,
+    },
+  },
+  tile: {
+    position: "relative",
+    width: "2.75rem",
+    height: "2.75rem",
+    flexShrink: 0,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: "0.875rem",
+    color: colors.mutedForeground,
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    cursor: "pointer",
+    textDecoration: "none",
+    ":hover": {
+      backgroundColor: colors.accent,
+      color: colors.accentForeground,
+    },
+  },
+  tileActive: {
+    backgroundColor: colors.accent,
+    color: colors.accentForeground,
+  },
+  // Status dot pinned inside the tile bounds so the rail never overflows.
+  dot: {
+    position: "absolute",
+    top: "0.375rem",
+    insetInlineEnd: "0.375rem",
+    width: "0.625rem",
+    height: "0.625rem",
+    borderRadius: "9999px",
+    borderWidth: "2px",
+    borderStyle: "solid",
+    borderColor: colors.card,
+    backgroundColor: colors.mutedForeground,
+  },
+  dotOk: { backgroundColor: statusTokens.success },
+  dotBusy: { backgroundColor: statusTokens.warning },
+  dotBad: { backgroundColor: colors.destructive },
+  dotIdle: { backgroundColor: colors.mutedForeground },
+  // Rail account trigger: plain button reset, the avatar recipe inside
+  // carries the 44px frame.
+  accountBtn: {
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    padding: 0,
+    cursor: "pointer",
+    borderRadius: "0.875rem",
+  },
+  // Popover panels have no recipe width; the rail menus size themselves.
+  createPop: { width: "16rem" },
+  accountPop: { width: "15rem" },
+  navList: { listStyle: "none", margin: 0, padding: 0 },
+  // Sidebar + content: desktop side-by-side, mobile off-canvas. The
+  // closed mobile sidebar is `display: none` (no slide animation), which
+  // keeps the drawer RTL-safe.
+  drawer: { display: "flex", alignItems: "stretch", flex: "1 1 auto", minWidth: 0 },
+  content: {
+    display: "flex",
+    flexDirection: "column",
+    flex: "1 1 auto",
+    minWidth: 0,
+  },
+  main: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+    flex: "1 1 auto",
+    minWidth: 0,
+    width: "100%",
+    maxWidth: "72rem",
+    marginInline: "auto",
+    padding: "1rem",
+  },
+  mainHead: {
+    display: "flex",
+    alignItems: "center",
+    gap: "0.5rem",
+    minWidth: 0,
+  },
+  side: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.75rem",
+    width: "17rem",
+    flexShrink: 0,
+    minWidth: 0,
+    minHeight: 0,
+    backgroundColor: colors.card,
+    borderInlineEndWidth: "1px",
+    borderInlineEndStyle: "solid",
+    borderInlineEndColor: colors.border,
+    padding: "1rem",
+    "@media (max-width: 767px)": {
+      position: "fixed",
+      top: 0,
+      bottom: 0,
+      insetInlineStart: 0,
+      zIndex: 40,
+      display: "none",
+    },
+  },
+  sideDesktopHidden: {
+    "@media (min-width: 768px)": { display: "none" },
+  },
+  sideMobileOpen: {
+    "@media (max-width: 767px)": { display: "flex" },
+  },
+  scrim: {
+    position: "fixed",
+    top: 0,
+    bottom: 0,
+    insetInlineStart: 0,
+    insetInlineEnd: 0,
+    zIndex: 30,
+    display: "none",
+    backgroundColor: "rgba(0, 0, 0, 0.5)",
+    borderWidth: 0,
+    padding: 0,
+    cursor: "pointer",
+    "@media (max-width: 767px)": { display: "block" },
+  },
+  sideHead: {
+    display: "flex",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: "0.5rem",
+    minWidth: 0,
+  },
+  sideFoot: {
+    marginTop: "auto",
+    paddingTop: "0.75rem",
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+  },
+  // Desktop-only / mobile-only visibility (the app layer beats recipes).
+  onlyDesktop: {
+    display: "none",
+    "@media (min-width: 768px)": { display: "inline-flex" },
+  },
+  onlyMobile: {
+    display: "inline-flex",
+    "@media (min-width: 768px)": { display: "none" },
+  },
+  onlyMobileBlock: {
+    display: "block",
+    overflowX: "auto",
+    "@media (min-width: 768px)": { display: "none" },
+  },
+  code: {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    backgroundColor: colors.background,
+    color: colors.foreground,
+    borderRadius: "0.375rem",
+    paddingInline: "0.375rem",
+    paddingBlock: "0.125rem",
+  },
+  codeBlock: {
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    backgroundColor: colors.background,
+    color: colors.foreground,
+    borderRadius: "0.5rem",
+    padding: "0.5rem",
+    overflowX: "auto",
+  },
+  link: {
+    color: colors.primary,
+    textDecoration: "underline",
+    textUnderlineOffset: "2px",
+  },
+  // Boot / error / empty chrome (formerly `.console-*` classes).
+  boot: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "1rem",
+    padding: "1rem",
+    minHeight: "100dvh",
+  },
+  bootRail: { minHeight: "calc(100dvh - 2rem)" },
+  bootMain: { minHeight: "60dvh" },
+  center: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: "0.75rem",
+    textAlign: "center",
+    padding: "3rem 1rem",
+    minHeight: "60dvh",
+    maxWidth: "28rem",
+    marginInline: "auto",
+  },
+  menuBtn: { width: "100%" },
+});
 
 // Rail tooltip for the apps list: status, sharing, and the inactivity
 // deadline (spec §7.8) when one applies.
@@ -271,7 +565,7 @@ export function Console() {
   const accountSummary = atom<Panel<AccountSummary>>({ kind: "loading" });
   const collaborators = atom<Panel<CollaboratorsSummary>>({ kind: "loading" });
   const domains = atom<Panel<DomainsSummary>>({ kind: "loading" });
-  const ui = atom<Ui>({
+  const shellUi = atom<Ui>({
     collapsed: readCollapsed(),
     drawer: false,
     openMenu: null,
@@ -805,8 +1099,8 @@ export function Console() {
       window.history.pushState(null, "", url);
     }
     route.set(r);
-    const current = ui();
-    ui.set({ ...current, drawer: false, openMenu: null, paletteOpen: false });
+    const current = shellUi();
+    shellUi.set({ ...current, drawer: false, openMenu: null, paletteOpen: false });
     scrollRailActive();
     epoch += 1;
     if (r.app !== prev.app) {
@@ -900,19 +1194,19 @@ export function Console() {
     if (patch.collapsed !== undefined && typeof window !== "undefined") {
       window.localStorage.setItem(COLLAPSED_KEY, patch.collapsed ? "1" : "0");
     }
-    ui.set({ ...ui(), ...patch });
+    shellUi.set({ ...shellUi(), ...patch });
   };
   // Single-open menu helpers (component scope so the rail triggers can use
   // them; the document listeners that call them install in `watch.once`).
   const closeMenus = (returnFocus: boolean): void => {
-    const current = ui();
+    const current = shellUi();
     if (current.openMenu === null) {
       return;
     }
     const trigger = returnFocus && typeof document !== "undefined"
       ? document.getElementById(`console-${current.openMenu}-trigger`)
       : null;
-    ui.set({ ...current, openMenu: null });
+    shellUi.set({ ...current, openMenu: null });
     trigger?.focus();
   };
   const openPalette = (open: boolean): void => {
@@ -932,15 +1226,61 @@ export function Console() {
     }
     window.requestAnimationFrame(() => {
       document
-        .querySelector(".rail-apps .rail-tile.is-active")
+        .querySelector(`.${x(shell.railApps)} .${x(shell.tileActive)}`)
         ?.scrollIntoView({ block: "nearest", inline: "center" });
     });
+  }
+
+  // Theme: `<html data-theme>` ("outer" | "outer-dark") is the single
+  // source of truth. The shells render "outer" (light, no flash) and
+  // their pre-paint snippet syncs it to the OS/explicit mode before
+  // first paint. Here: follow later OS changes while the attribute is
+  // one this session synced itself; an externally set "outer-dark"
+  // (verification tooling forces it) is honored and never overwritten.
+  // The island mounts with the pre-paint classes already correct, so the
+  // first sync below is idempotent.
+  let ownedTheme = true;
+  let lastThemeSync: string | null = null;
+  function syncThemeFromAttr(): void {
+    const root = document.documentElement;
+    const attr = root.getAttribute("data-theme");
+    const mode: ConsoleMode = attr === "outer-dark"
+      ? "dark"
+      : attr === "outer"
+        ? "light"
+        : resolveMode();
+    lastThemeSync = attr;
+    applyMode(mode);
   }
 
   watch.once(() => {
     if (typeof window === "undefined") {
       return;
     }
+    syncThemeFromAttr();
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    mq.addEventListener("change", (e: MediaQueryListEvent) => {
+      if (!ownedTheme) {
+        return;
+      }
+      const next = e.matches ? "outer-dark" : "outer";
+      lastThemeSync = next;
+      document.documentElement.setAttribute("data-theme", next);
+    });
+    new MutationObserver(() => {
+      const attr = document.documentElement.getAttribute("data-theme");
+      if (attr === lastThemeSync) {
+        return;
+      }
+      // External write (verification tooling forcing "outer-dark"): take
+      // it and stop driving the attribute from the OS.
+      ownedTheme = false;
+      lastThemeSync = attr;
+      applyMode(attr === "outer-dark" ? "dark" : "light");
+    }).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
     // The island prerenders at build time (no window): re-sync the route
     // from the live URL on client boot, never trusting the restored atom.
     route.set(readRoute());
@@ -1005,7 +1345,7 @@ export function Console() {
         detail.set({ kind: "error", message: String(err) });
       });
     // ⌘K + WebMCP wiring: `webmcpCtx` already carries the bridge for the
-    // navigation actions and the daisyUI confirm gate; here only the
+    // navigation actions and the confirm gate; here only the
     // identity-keyed registration stays (re-register on identity change,
     // abort on unload).
     syncWebMcp(email() || null, webmcpCtx);
@@ -1015,41 +1355,30 @@ export function Console() {
     // One shared dismiss contract for every shell popover: outside pointer
     // down, Escape (focus returns to the trigger), item select, and route
     // change all close; only one is ever open (see closeMenus/openPalette
-    // above). Details-popovers (D1 filter/sort) dismiss themselves via
-    // installPopoverDismiss and announce openings so the shell menus close.
+    // above). The rail menus are controlled `Popover`s, so outside-press
+    // and Escape (with focus return) are the parts' job; details-popovers
+    // (D1 filter/sort) dismiss themselves via installPopoverDismiss and
+    // announce openings so the shell menus close.
     installPopoverDismiss();
-    document.addEventListener("pointerdown", (e: PointerEvent) => {
-      const current = ui().openMenu;
-      if (current === null) {
-        return;
-      }
-      // Inside the open menu (or its trigger): the click itself toggles or
-      // picks an item. Anywhere else dismisses.
-      const root = document.querySelector(`[data-shell-menu="${current}"]`);
-      if (!isOutside(e.target, root)) {
-        return;
-      }
-      closeMenus(false);
-    }, true);
     document.addEventListener(POPOVER_OPENED_EVENT, () => {
       closeMenus(false);
     });
     window.addEventListener("keydown", (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        openPalette(!ui().paletteOpen);
+        openPalette(!shellUi().paletteOpen);
         return;
       }
       if (e.key === "Escape") {
-        const current = ui();
+        const current = shellUi();
         const confirm = pendingConfirm();
         if (confirm) {
           confirm.reject(new Error(`"${confirm.action.name}" was cancelled — nothing ran.`));
         } else if (current.paletteOpen) {
-          ui.set({ ...current, paletteOpen: false });
+          shellUi.set({ ...current, paletteOpen: false });
         } else if (current.openMenu !== null || current.drawer) {
           closeMenus(current.openMenu !== null);
-          ui.set({ ...ui(), drawer: false });
+          shellUi.set({ ...shellUi(), drawer: false });
         }
       }
     });
@@ -1058,7 +1387,7 @@ export function Console() {
       route.set(r);
       // Back/forward is a route change: every popover closes with it.
       closeDetailsPopovers();
-      ui.set({ ...ui(), openMenu: null, paletteOpen: false });
+      shellUi.set({ ...shellUi(), openMenu: null, paletteOpen: false });
       if (isAccountView(r.view)) {
         // Like boot: the account view stands alone, whatever `?app=` says.
         epoch += 1;
@@ -1096,9 +1425,9 @@ export function Console() {
 
   if (appsPanel.kind === "loading") {
     return (
-      <div class="console-boot" role="status" aria-label="Loading console">
-        <div class="skeleton rounded-box min-h-[calc(100dvh-24px)]" />
-        <div class="skeleton rounded-box min-h-[60dvh]" />
+      <div class={x(shell.boot)} role="status" aria-label="Loading console">
+        <div class={`${skeleton()} ${x(shell.bootRail)}`} />
+        <div class={`${skeleton()} ${x(shell.bootMain)}`} />
       </div>
     );
   }
@@ -1108,11 +1437,11 @@ export function Console() {
   const accountView = isAccountView(r.view);
   if (appsPanel.kind === "error" && !accountView) {
     return (
-      <div class="console-error" role="alert">
-        <div class="alert alert-error alert-soft max-w-md">
-          <span class="min-w-0">Couldn't load your apps: {appsPanel.message}</span>
+      <div class={x(shell.center)} role="alert">
+        <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`}>
+          <span class={x(ui.minW0)}>Couldn't load your apps: {appsPanel.message}</span>
         </div>
-        <a class="btn btn-neutral" href="/console/sign-in">Sign in</a>
+        <a class={button({ variant: "secondary" })} href="/console/sign-in">Sign in</a>
       </div>
     );
   }
@@ -1122,15 +1451,15 @@ export function Console() {
   // rail) decides — otherwise every foreign app renders "No apps yet".
   if (list.length === 0 && !accountView && detailPanel.kind !== "ready") {
     return (
-      <div class="console-empty" role="status">
+      <div class={x(shell.center)} role="status">
         <img src="/logo.svg" alt="Outer home" width={28} height={28} />
-        <h1>No apps yet</h1>
-        <p>
+        <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0)}>No apps yet</h1>
+        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
           Apps are created by your agent. In Claude, add Outer from the{" "}
-          <a class="link" href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
+          <a class={x(shell.link)} href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
             Claude directory
           </a>
-          ; other agents connect over MCP at <code>https://outer.now/mcp</code>.
+          ; other agents connect over MCP at <code class={x(shell.code)}>https://outer.now/mcp</code>.
           There is nothing to click here yet.
         </p>
       </div>
@@ -1182,9 +1511,9 @@ export function Console() {
   const usersPanel = isAdmin() ? (
     <AdminUsersCard />
   ) : (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="alert alert-warning alert-soft min-w-0" role="alert">
-        <span class="min-w-0">Admins only — this page lists every account.</span>
+    <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
+      <div class={`${alert()} ${x(ui.minW0)}`} role="alert">
+        <span class={x(ui.minW0)}>Admins only — this page lists every account.</span>
       </div>
     </div>
   );
@@ -1194,9 +1523,9 @@ export function Console() {
   const adminAppsPanel = isAdmin() ? (
     <AdminAllAppsCard onOpenApp={(slug) => navigate({ app: slug, view: "overview" })} />
   ) : (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="alert alert-warning alert-soft min-w-0" role="alert">
-        <span class="min-w-0">Admins only — this page lists every app.</span>
+    <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
+      <div class={`${alert()} ${x(ui.minW0)}`} role="alert">
+        <span class={x(ui.minW0)}>Admins only — this page lists every app.</span>
       </div>
     </div>
   );
@@ -1303,13 +1632,13 @@ export function Console() {
   }
 
   return (
-    <div class="console">
+    <div class={x(shell.app)}>
       <a class="skip-link" href="#console-main">
         Skip to content
       </a>
-      <nav class="rail" aria-label="Applications">
+      <nav class={x(shell.rail)} aria-label="Applications">
         <a
-          class="rail-tile rail-logo tooltip tooltip-right"
+          class={x(shell.tile)}
           data-tip="Outer console"
           href={list.length > 0 ? hrefFor(r, { app: list[0].slug, view: "overview" }) : "/console"}
           aria-label="Outer console"
@@ -1321,13 +1650,13 @@ export function Console() {
         >
           <img src="/logo.svg" alt="" width={22} height={22} />
         </a>
-        <div class="rail-apps" role="list">
+        <div class={x(shell.railApps)} role="list">
           {list.map((a) => (
             <a
               key={a.slug}
               role="listitem"
               href={hrefFor(r, { app: a.slug, view: "overview" })}
-              class={`rail-tile tooltip tooltip-right${a.slug === r.app ? " is-active" : ""}`}
+              class={`${x(shell.tile)}${a.slug === r.app ? ` ${x(shell.tileActive)}` : ""}`}
               data-tip={appTip(a, " · ")}
               title={appTip(a, " · ")}
               aria-label={a.role === "collaborator" ? `${a.slug}, ${a.status}, shared with you${a.deletes_at != null ? `, deletes ${when(a.deletes_at)}` : ""}` : `${a.slug}, ${a.status}${a.deletes_at != null ? `, deletes ${when(a.deletes_at)}` : ""}`}
@@ -1340,15 +1669,10 @@ export function Console() {
                 }
               }}
             >
-              <span class="indicator">
-                <span
-                  class={`indicator-item status rail-dot ${statusDot(a.status)}`}
-                  aria-hidden="true"
-                />
-                <span class="avatar avatar-placeholder" aria-hidden="true">
-                  <span class="flex h-11 w-11 items-center justify-center text-lg font-semibold">
-                    {monogram(a.slug)}
-                  </span>
+              <span class={`${x(shell.dot)} ${dotTone(a.status)}`} aria-hidden="true" />
+              <span class={avatar()} aria-hidden="true">
+                <span class={avatarFallback()}>
+                  {monogram(a.slug)}
                 </span>
               </span>
             </a>
@@ -1358,80 +1682,86 @@ export function Console() {
               key={`admin-${active.slug}`}
               href={hrefFor(r, { app: active.slug, view: "overview" })}
               role="listitem"
-              class="rail-tile tooltip tooltip-right is-active"
+              class={`${x(shell.tile)} ${x(shell.tileActive)}`}
               data-tip={`${active.slug} · ${active.status} · Admin view`}
               title={`${active.slug} · ${active.status} · Admin view`}
               aria-label={`${active.slug}, ${active.status}, viewing as admin`}
               aria-current="page"
               onclick={(e: Event) => linkTo(e, () => navigate({ app: active.slug, view: "overview" }))}
             >
-              <span class="indicator">
-                <span
-                  class={`indicator-item status rail-dot ${statusDot(active.status)}`}
-                  aria-hidden="true"
-                />
-                <span class="avatar avatar-placeholder" aria-hidden="true">
-                  <span class="flex h-11 w-11 items-center justify-center text-lg font-semibold">
-                    {monogram(active.slug)}
-                  </span>
+              <span class={`${x(shell.dot)} ${dotTone(active.status)}`} aria-hidden="true" />
+              <span class={avatar()} aria-hidden="true">
+                <span class={avatarFallback()}>
+                  {monogram(active.slug)}
                 </span>
               </span>
             </a>
           )}
         </div>
-        <div data-shell-menu="create" class={`dropdown dropdown-right${ui().openMenu === "create" ? " dropdown-open" : ""}`}>
-          <button
-            type="button"
-            id="console-create-trigger"
-            class="rail-tile tooltip tooltip-right"
-            data-tip="How apps are created"
-            aria-label="How apps are created"
-            aria-expanded={ariaState(ui().openMenu === "create")}
-            aria-controls="console-create-menu"
-            onclick={() => {
+        <Popover
+          open={shellUi().openMenu === "create"}
+          onOpenChange={(open) => {
+            if (open) {
               closeDetailsPopovers();
-              patchUi({ openMenu: togglePopover(ui().openMenu, "create"), paletteOpen: false });
-            }}
+              patchUi({ openMenu: "create", paletteOpen: false });
+            } else if (shellUi().openMenu === "create") {
+              patchUi({ openMenu: null });
+            }
+          }}
+        >
+          <div data-shell-menu="create">
+          <PopoverTrigger
+            id="console-create-trigger"
+            class={x(shell.tile)}
+            data-tip="How apps are created"
+            title="How apps are created"
+            aria-label="How apps are created"
           >
             <PlusIcon />
-          </button>
-          {ui().openMenu === "create" && (
-            <div id="console-create-menu" class="dropdown-content card card-border bg-base-100 w-64 p-4 text-left" role="dialog" aria-label="Creating apps">
-              <div class="mb-1 flex min-w-0 items-center justify-between gap-2">
-                <strong class="min-w-0 flex-1 truncate">Apps are created by your agent</strong>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-square btn-xs shrink-0"
-                  aria-label="Close"
-                  onclick={() => closeMenus(false)}
-                >
-                  <CloseIcon size={14} />
-                </button>
-              </div>
-              <p class="my-1.5 min-w-0 text-sm opacity-70">
-                There is no click-to-create here. Ask your agent to create an
-                app. In Claude, add Outer from the{" "}
-                <a class="link" href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
-                  Claude directory
-                </a>
-                ; other agents connect over MCP:
-              </p>
-              <p class="mt-1.5 flex min-w-0 items-center gap-2">
-                <code class="min-w-0 flex-1 truncate font-mono text-xs" title="https://outer.now/mcp">https://outer.now/mcp</code>
-                <CopyButton
-                  value="https://outer.now/mcp"
-                  label="Copy MCP URL"
-                />
-              </p>
-              <p class="mt-2 min-w-0 text-xs opacity-60">
-                Press <kbd class="kbd kbd-xs">Esc</kbd> to close
-              </p>
+          </PopoverTrigger>
+          <PopoverContent
+            side="right"
+            align="start"
+            id="console-create-menu"
+            class={`${popoverContent()} ${x(shell.createPop)}`}
+            role="dialog"
+            aria-label="Creating apps"
+          >
+            <div class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.gap2, ui.minW0, ui.mb1)}>
+              <strong class={x(ui.minW0, ui.flex1, ui.truncate, ui.textSm, ui.fontSemibold)}>Apps are created by your agent</strong>
+              <button
+                type="button"
+                class={button({ variant: "ghost", size: "iconSm" })}
+                aria-label="Close"
+                onclick={() => closeMenus(true)}
+              >
+                <CloseIcon size={14} />
+              </button>
             </div>
-          )}
-        </div>
+            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.mutedText)}>
+              There is no click-to-create here. Ask your agent to create an
+              app. In Claude, add Outer from the{" "}
+              <a class={x(shell.link)} href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
+                Claude directory
+              </a>
+              ; other agents connect over MCP:
+            </p>
+            <p class={x(ui.m0, ui.mt2, ui.flex, ui.itemsCenter, ui.gap2, ui.minW0)}>
+              <code class={`${x(shell.code)} ${x(ui.minW0, ui.flex1, ui.truncate)}`} title="https://outer.now/mcp">https://outer.now/mcp</code>
+              <CopyButton
+                value="https://outer.now/mcp"
+                label="Copy MCP URL"
+              />
+            </p>
+            <p class={x(ui.m0, ui.mt2, ui.minW0, ui.textXs, ui.mutedText)}>
+              Press <kbd class={kbd()}>Esc</kbd> to close
+            </p>
+          </PopoverContent>
+          </div>
+        </Popover>
         <button
           type="button"
-          class="rail-tile tooltip tooltip-right"
+          class={x(shell.tile)}
           data-tip="Search ⌘K"
           aria-label="Search (⌘K)"
           title="Search (⌘K)"
@@ -1439,80 +1769,95 @@ export function Console() {
         >
           <SearchIcon />
         </button>
-        <div class="rail-foot">
-          <a class="rail-tile tooltip tooltip-right" data-tip="Docs" href="/docs" target="_blank" rel="noopener noreferrer" aria-label="Docs (opens in a new tab)">
+        <div class={x(shell.railFoot)}>
+          <a class={x(shell.tile)} data-tip="Docs" href="/docs" target="_blank" rel="noopener noreferrer" aria-label="Docs (opens in a new tab)">
             <DocsIcon />
           </a>
-          <div data-shell-menu="account" class={`dropdown dropdown-right dropdown-end${ui().openMenu === "account" ? " dropdown-open" : ""}`}>
-            <button
-              type="button"
-              id="console-account-trigger"
-              class="tooltip tooltip-right rounded-[14px]"
-              data-tip={email() ? `Account: ${email()}` : "Account"}
-              aria-label={email() ? `Account: ${email()}` : "Account"}
-              aria-expanded={ariaState(ui().openMenu === "account")}
-              aria-controls="console-account-menu"
-              onclick={() => {
+          <Popover
+            open={shellUi().openMenu === "account"}
+            onOpenChange={(open) => {
+              if (open) {
                 closeDetailsPopovers();
-                patchUi({ openMenu: togglePopover(ui().openMenu, "account"), paletteOpen: false });
-              }}
+                patchUi({ openMenu: "account", paletteOpen: false });
+              } else if (shellUi().openMenu === "account") {
+                patchUi({ openMenu: null });
+              }
+            }}
+          >
+          <div data-shell-menu="account">
+            <PopoverTrigger
+              id="console-account-trigger"
+              class={x(shell.accountBtn)}
+              data-tip={email() ? `Account: ${email()}` : "Account"}
+              title={email() ? `Account: ${email()}` : "Account"}
+              aria-label={email() ? `Account: ${email()}` : "Account"}
             >
-              <span class="avatar avatar-placeholder">
-                <span class="bg-base-300 flex h-11 w-11 items-center justify-center rounded-[14px] text-lg font-semibold">
-                  <span aria-hidden="true">
-                    {(email() || "?").slice(0, 1).toUpperCase()}
-                  </span>
+              <span class={avatar()} aria-hidden="true">
+                <span class={avatarFallback()}>
+                  {(email() || "?").slice(0, 1).toUpperCase()}
                 </span>
               </span>
-            </button>
-            {ui().openMenu === "account" && (
-              <ul id="console-account-menu" class="dropdown-content menu bg-base-100 rounded-box border border-base-300 w-60 min-w-0 p-2" role="menu" aria-label="Account">
-                <li class="menu-title min-w-0">
-                  <span class="block truncate" title={email()}>
+            </PopoverTrigger>
+            <PopoverContent
+              side="right"
+              align="end"
+              id="console-account-menu"
+              class={`${popoverContent()} ${x(shell.accountPop)}`}
+              role="menu"
+              aria-label="Account"
+            >
+              <ul class={`${x(shell.navList)} ${x(ui.minW0, ui.wFull)}`}>
+                <li class={`${menuLabel()} ${x(ui.minW0)}`}>
+                  <span class={x(ui.block, ui.truncate)} title={email()}>
                     {email() || "Account"}
                   </span>
                 </li>
-                <li>
+                <li class={x(ui.minW0)}>
                   <a
+                    class={menuItem()}
                     href={hrefFor(r, { view: "account", acctab: "account" })}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "account" }))}
                   >
                     <AccountIcon size={16} />
-                    Account
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Account</span>
                   </a>
                 </li>
-                <li>
+                <li class={x(ui.minW0)}>
                   <a
+                    class={menuItem()}
                     href={hrefFor(r, { view: "account", acctab: "connections" })}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "connections" }))}
                   >
                     <ViewIcon id="connections" />
-                    Connections & keys
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Connections & keys</span>
                   </a>
                 </li>
-                <li>
+                <li class={x(ui.minW0)}>
                   <a
+                    class={menuItem()}
                     href={hrefFor(r, { view: "account", acctab: "usage" })}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage" }))}
                   >
                     <ViewIcon id="usage" />
-                    Usage & plan
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Usage & plan</span>
                   </a>
                 </li>
                 {isAdmin() && (
-                  <li>
+                  <li class={x(ui.minW0)}>
                     <a
+                      class={menuItem()}
                       href={hrefFor(r, { view: "admin" })}
                       onclick={(e: Event) => linkTo(e, () => navigate({ view: "admin" }))}
                     >
                       <ShieldIcon size={16} />
-                      Admin
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Admin</span>
                     </a>
                   </li>
                 )}
-                <li>
+                <li class={x(ui.minW0)}>
                   <button
                     type="button"
+                    class={`${menuItem()} ${x(ui.wFull)}`}
                     onclick={() => {
                       // Never share cached reads with the next sign-in.
                       swr.clear();
@@ -1524,56 +1869,150 @@ export function Console() {
                     }}
                   >
                     <SignOutIcon size={16} />
-                    Sign out
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Sign out</span>
                   </button>
                 </li>
               </ul>
-            )}
+            </PopoverContent>
           </div>
+          </Popover>
         </div>
       </nav>
 
       {active && !accountView && (
-        <div class={`drawer min-w-0${ui().collapsed ? "" : " md:drawer-open"}`}>
-          <input
-            id="console-nav"
-            type="checkbox"
-            class="drawer-toggle"
-            checked={ui().drawer}
-            aria-label="App navigation toggle"
-            onchange={(e: Event) => patchUi({ drawer: (e.target as HTMLInputElement).checked })}
-          />
-          <div class="drawer-content min-w-0">
-            <main class="main" id="console-main" tabindex={-1}>
-              <div class="main-head">
-                {ui().collapsed && (
+        <div class={x(shell.drawer)}>
+          {shellUi().drawer && (
+            <button type="button" class={x(shell.scrim)} aria-label="Close navigation" onclick={() => patchUi({ drawer: false })} />
+          )}
+          <aside class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`} aria-label="App navigation">
+            <div class={x(shell.sideHead)}>
+              <div class={x(ui.minW0, ui.flex1)}>
+                <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textBase, ui.fontSemibold)} title={active.slug}>
+                  {active.slug}
+                </p>
+                <div class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap15, ui.minW0, ui.mt2)}>
+                  <span class={`${badge({ variant: "outline" })} ${statusTone(active.status)} ${x(ui.textXs)}`} title={active.status}>{active.status}</span>
+                  {active.role === "collaborator" && (
+                    <span class={`${badge({ variant: "outline" })} ${x(ui.infoText, ui.textXs)}`} title="Shared with you — you can change this app, but only the owner manages it">Shared</span>
+                  )}
+                  {active.admin === true && (
+                    <span class={`${badge({ variant: "outline" })} ${x(ui.warningText, ui.textXs)}`} title="Viewing as admin — every read and mutation is audited">Admin view</span>
+                  )}
+                </div>
+              </div>
+              <span class={x(shell.onlyDesktop)}>
+              <button
+                type="button"
+                class={button({ variant: "ghost", size: "iconSm" })}
+                title="Collapse sidebar"
+                aria-label="Collapse sidebar"
+                onclick={() => patchUi({ collapsed: true })}
+              >
+                <CollapseIcon />
+              </button>
+              </span>
+            </div>
+            <ul class={`${x(shell.navList)} ${x(ui.wFull, ui.minW0)}`}>
+              <li class={`${menuLabel()} ${x(ui.minW0)}`}>App</li>
+              {VIEWS.filter((v) => v.id !== "d1").map((v) => (
+                <li key={v.id} class={x(ui.minW0)}>
+                  <a
+                    href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
+                    class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0)}`}
+                    aria-current={r.view === v.id ? "page" : undefined}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))}
+                  >
+                    <ViewIcon id={v.id as ViewId} />
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>{v.label}</span>
+                    {v.id === "errors" && openErrors > 0 && (
+                      <span class={`${badge({ variant: "secondary" })} ${x(ui.textXs, ui.mlAuto, ui.shrink0)}`} title={`${openErrors} open errors`} aria-label={`${openErrors} open errors`}>
+                        {openErrors}
+                      </span>
+                    )}
+                  </a>
+                </li>
+              ))}
+              <li class={`${menuLabel()} ${x(ui.minW0)}`}>Data</li>
+              {/* R2, Durable Objects and D1 are owner-only in v1 (every endpoint 403s for collaborators). */}
+              {active.role === "owner" && (
+                <>
+                  <D1Nav
+                    active={r.view === "d1"}
+                    href={hrefFor(r, { view: "d1" })}
+                    setRoute={(next) => navigate(next)}
+                  />
+                  {DATA_VIEWS.map((v) => (
+                    <li key={v.id} class={x(ui.minW0)}>
+                      <a
+                        href={hrefFor(r, { view: v.id })}
+                        class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0)}`}
+                        aria-current={r.view === v.id ? "page" : undefined}
+                        onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id }))}
+                      >
+                        <DatabaseIcon />
+                        <span class={x(ui.minW0, ui.flex1, ui.truncate)}>{v.label}</span>
+                      </a>
+                    </li>
+                  ))}
+                </>
+              )}
+            </ul>
+            <div class={x(shell.sideFoot)}>
+              {showUpgrade && (
+                <a
+                  class={`${button({ size: "sm" })} ${x(ui.wFull, ui.mb1)}`}
+                  href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
+                  onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
+                >
+                  Upgrade to Pro
+                </a>
+              )}
+              <p class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.mutedText)} title={active.url}>
+                {active.url}
+              </p>
+              <div class={x(ui.flex, ui.itemsCenter, ui.gap2, ui.minW0, ui.mt2)}>
+                <CopyButton value={active.url} label="Copy app URL" />
+                <a class={`${x(shell.link)} ${x(ui.minW0, ui.flex1, ui.truncate)}`} href={active.url} title={active.url}>
+                  Open app
+                </a>
+              </div>
+            </div>
+          </aside>
+          <div class={x(shell.content)}>
+            <main class={x(shell.main)} id="console-main" tabindex={-1}>
+              <div class={x(shell.mainHead)}>
+                {shellUi().collapsed && (
+                  <span class={x(shell.onlyDesktop)}>
                   <button
                     type="button"
-                    class="btn btn-ghost btn-square btn-sm hidden shrink-0 md:inline-flex"
+                    class={button({ variant: "ghost", size: "iconSm" })}
                     title="Expand sidebar"
                     aria-label="Expand sidebar"
                     onclick={() => patchUi({ collapsed: false })}
                   >
                     <ExpandIcon />
                   </button>
+                  </span>
                 )}
+                <span class={x(shell.onlyMobile)}>
                 <button
                   type="button"
-                  class="btn btn-ghost btn-square btn-sm shrink-0 md:hidden"
+                  class={button({ variant: "ghost", size: "iconSm" })}
                   title="Open navigation"
                   aria-label="Open navigation"
                   onclick={() => patchUi({ drawer: true })}
                 >
                   <MenuIcon />
                 </button>
-                <h1 class="main-title" title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
+                </span>
+                <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
                 {(r.view === "overview" || r.view === "metrics") && (
-                  <div class="join border border-base-300 ml-auto shrink-0 rounded-full p-1" role="group" aria-label="Metrics range">
+                  <div class={`${segmentedControl()} ${x(ui.mlAuto, ui.shrink0)}`} role="group" aria-label="Metrics range">
                     {RANGES.map((opt) => (
                       <a
                         key={opt.hours}
                         href={hrefFor(r, { range: opt.hours })}
-                        class={`btn btn-sm join-item border-0 rounded-full${r.range === opt.hours ? " bg-base-200" : " btn-ghost"}`}
+                        class={segmentedControlItem({ checked: r.range === opt.hours })}
                         title={opt.title}
                         aria-pressed={ariaState(r.range === opt.hours)}
                         onclick={(e: Event) => linkTo(e, () => navigate({ range: opt.hours }))}
@@ -1585,38 +2024,40 @@ export function Console() {
                 )}
               </div>
               {staleMessage(fetchReg(), loadersFor(r.view)) !== null && (
-                <div class="alert alert-warning alert-soft" role="status">
-                  <span class="min-w-0">Couldn't refresh — retrying</span>
+                <div class={`${alert()} ${x(ui.minW0)}`} role="status">
+                  <span class={x(ui.minW0)}>Couldn't refresh — retrying</span>
                 </div>
               )}
-              <nav class="tabs tabs-box tabs-sm mb-3 w-full min-w-0 overflow-x-auto md:hidden" aria-label="Views">
+              <div class={x(shell.onlyMobileBlock)}>
+              <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0)}`} aria-label="Views">
                 {VIEWS.filter((v) => v.id !== "d1").map((v) => (
                   <a
                     key={v.id}
                     href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
                     aria-current={r.view === v.id ? "page" : undefined}
-                    class={`tab shrink-0${r.view === v.id ? " tab-active" : ""}`}
+                    class={tabsTab({ selected: r.view === v.id })}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))}
                   >
                     {v.label}
                   </a>
                 ))}
               </nav>
-              <div class="main-body">
+              </div>
+              <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
                 {!accountView && detailPanel.kind === "loading" && (
-                  <div class="flex min-w-0 flex-col gap-3" role="status" aria-label="Loading app">
-                    <div class="skeleton rounded-box h-30 w-full" />
-                    <div class="skeleton rounded-box h-70 w-full" />
-                    <div class="skeleton rounded-box h-30 w-full" />
-                  </div>
+                  <>
+                    <div class={`${skeleton()} ${x(shell.bootMain, ui.wFull)}`} role="status" aria-label="Loading app" />
+                    <div class={`${skeleton()} ${x(shell.bootMain, ui.wFull)}`} />
+                    <div class={`${skeleton()} ${x(shell.bootRail, ui.wFull)}`} />
+                  </>
                 )}
                 {!accountView && detailPanel.kind === "error" &&
                   (isAdmin() && r.view === "code" && r.app
                     ? (
-                      <div class="flex min-w-0 flex-col gap-3">
-                        <div class="alert alert-soft min-w-0" role="note">
-                          <span class="min-w-0">
-                            Inspecting <strong class="truncate" title={r.app}>{r.app}</strong> as admin (read-only — every read is audited).
+                      <>
+                        <div class={`${alert()} ${x(ui.minW0)}`} role="note">
+                          <span class={x(ui.minW0)}>
+                            Inspecting <strong class={x(ui.truncate)} title={r.app}>{r.app}</strong> as admin (read-only — every read is audited).
                           </span>
                         </div>
                         <CodeView
@@ -1629,28 +2070,28 @@ export function Console() {
                           onSwitchTab={(codeTab) => navigate({ codeTab }, true)}
                           admin
                         />
-                      </div>
+                      </>
                     )
                     : (
-                      <div class="alert alert-error alert-soft" role="alert">
-                        <span class="min-w-0">Couldn't load this app (unknown or not yours).</span>
+                      <div class={`${alert({ variant: "destructive" })} ${x(ui.flexCol, ui.gap3, ui.minW0)}`} role="alert">
+                        <span class={x(ui.minW0)}>Couldn't load this app (unknown or not yours).</span>
                         {list.length > 0 ? (
                           <a
-                            class="btn btn-sm min-w-0 max-w-full shrink-0"
+                            class={`${button({ size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
                             href={hrefFor(r, { app: list[0].slug, view: "overview" })}
                             onclick={(e: Event) => linkTo(e, () => navigate({ app: list[0].slug, view: "overview" }))}
                           >
-                            <span class="truncate" title={`Back to ${list[0].slug}`}>
+                            <span class={x(ui.truncate)} title={`Back to ${list[0].slug}`}>
                               Back to {list[0].slug}
                             </span>
                           </a>
                         ) : (
                           <a
-                            class="btn btn-sm min-w-0 max-w-full shrink-0"
+                            class={`${button({ size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
                             href={hrefFor(r, isAdmin() ? { app: null, view: "admin" } : { app: null, view: "account", acctab: "account" })}
                             onclick={(e: Event) => linkTo(e, () => navigate(isAdmin() ? { app: null, view: "admin" } : { app: null, view: "account", acctab: "account" }))}
                           >
-                            <span class="truncate" title={isAdmin() ? "Back to Admin" : "Back to Account"}>
+                            <span class={x(ui.truncate)} title={isAdmin() ? "Back to Admin" : "Back to Account"}>
                               {isAdmin() ? "Back to Admin" : "Back to Account"}
                             </span>
                           </a>
@@ -1660,9 +2101,9 @@ export function Console() {
                 {!accountView && detailPanel.kind === "ready" && (
                   <>
                     {detailPanel.value.admin === true && (
-                      <div class="alert alert-soft alert-warning min-w-0 mb-3" role="note">
-                        <span class="min-w-0">
-                          Admin view of <strong class="truncate" title={detailPanel.value.slug}>{detailPanel.value.slug}</strong> — every read and mutation is audited.
+                      <div class={`${alert()} ${x(ui.minW0, ui.mb3)}`} role="note">
+                        <span class={x(ui.minW0)}>
+                          Admin view of <strong class={x(ui.truncate)} title={detailPanel.value.slug}>{detailPanel.value.slug}</strong> — every read and mutation is audited.
                         </span>
                       </div>
                     )}
@@ -1680,9 +2121,9 @@ export function Console() {
                     secrets={secrets()}
                     collaborators={collaborators()}
                     domains={domains()}
-                    expanded={ui().expanded}
+                    expanded={shellUi().expanded}
                     onToggleExpand={(id) => {
-                      const cur = ui().expanded;
+                      const cur = shellUi().expanded;
                       patchUi({
                         expanded: cur.includes(id)
                           ? cur.filter((x) => x !== id)
@@ -1799,226 +2240,129 @@ export function Console() {
               </div>
             </main>
           </div>
-          <div class="drawer-side">
-            <label for="console-nav" class="drawer-overlay" aria-label="Close navigation" />
-            <aside class="side max-md:min-h-dvh min-w-0" aria-label="App navigation">
-              <div class="side-head">
-                <div class="side-id">
-                  <p class="m-0 min-w-0 break-words text-base font-semibold leading-snug line-clamp-2" title={active.slug}>
-                    {active.slug}
-                  </p>
-                  <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-1.5">
-                    <span class={`badge badge-soft badge-sm ${statusBadge(active.status)}`} title={active.status}>{active.status}</span>
-                    {active.role === "collaborator" && (
-                      <span class="badge badge-soft badge-sm badge-info" title="Shared with you — you can change this app, but only the owner manages it">Shared</span>
-                    )}
-                    {active.admin === true && (
-                      <span class="badge badge-soft badge-sm badge-warning" title="Viewing as admin — every read and mutation is audited">Admin view</span>
-                    )}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-square btn-sm hidden shrink-0 md:inline-flex"
-                  title="Collapse sidebar"
-                  aria-label="Collapse sidebar"
-                  onclick={() => patchUi({ collapsed: true })}
-                >
-                  <CollapseIcon />
-                </button>
-              </div>
-              <ul class="menu w-full min-w-0 gap-0.5 p-0">
-                <li class="menu-title text-xs font-medium">App</li>
-                {VIEWS.filter((v) => v.id !== "d1").map((v) => (
-                  <li key={v.id} class="min-w-0">
-                    <a
-                      href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
-                      class={r.view === v.id ? "menu-active min-w-0" : "min-w-0"}
-                      aria-current={r.view === v.id ? "page" : undefined}
-                      onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))}
-                    >
-                      <ViewIcon id={v.id as ViewId} />
-                      <span class="min-w-0 flex-1 truncate">{v.label}</span>
-                      {v.id === "errors" && openErrors > 0 && (
-                        <span class="badge badge-neutral badge-sm ml-auto shrink-0" title={`${openErrors} open errors`} aria-label={`${openErrors} open errors`}>
-                          {openErrors}
-                        </span>
-                      )}
-                    </a>
-                  </li>
-                ))}
-                <li class="menu-title text-xs font-medium">Data</li>
-                {/* R2, Durable Objects and D1 are owner-only in v1 (every endpoint 403s for collaborators). */}
-                {active.role === "owner" && (
-                  <>
-                    <D1Nav
-                      active={r.view === "d1"}
-                      href={hrefFor(r, { view: "d1" })}
-                      setRoute={(next) => navigate(next)}
-                    />
-                    {DATA_VIEWS.map((v) => (
-                      <li key={v.id} class="min-w-0">
-                        <a
-                          href={hrefFor(r, { view: v.id })}
-                          class={r.view === v.id ? "menu-active min-w-0" : "min-w-0"}
-                          aria-current={r.view === v.id ? "page" : undefined}
-                          onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id }))}
-                        >
-                          <DatabaseIcon />
-                          <span class="min-w-0 flex-1 truncate">{v.label}</span>
-                        </a>
-                      </li>
-                    ))}
-                  </>
-                )}
-              </ul>
-              <div class="side-foot">
-                {showUpgrade && (
-                  <a
-                    class="btn btn-sm mb-1 w-full"
-                    href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
-                  >
-                    Upgrade to Pro
-                  </a>
-                )}
-                <div class="divider my-2" aria-hidden="true" />
-                <p class="m-0 min-w-0 truncate font-mono text-xs opacity-60" title={active.url}>
-                  {active.url}
-                </p>
-                <div class="mt-2 flex min-w-0 items-center gap-2">
-                  <CopyButton value={active.url} label="Copy app URL" />
-                  <a class="link min-w-0 flex-1 truncate" href={active.url} title={active.url}>
-                    Open app
-                  </a>
-                </div>
-              </div>
-            </aside>
-          </div>
         </div>
       )}
       {r.view === "account" && (
-        <div class={`drawer min-w-0${ui().collapsed ? "" : " md:drawer-open"}`}>
-          <input
-            id="console-nav"
-            type="checkbox"
-            class="drawer-toggle"
-            checked={ui().drawer}
-            aria-label="Account navigation toggle"
-            onchange={(e: Event) => patchUi({ drawer: (e.target as HTMLInputElement).checked })}
-          />
-          <div class="drawer-content min-w-0">
-            <main class="main" id="console-main" tabindex={-1}>
-              <div class="main-head">
-                {ui().collapsed && (
+        <div class={x(shell.drawer)}>
+          {shellUi().drawer && (
+            <button type="button" class={x(shell.scrim)} aria-label="Close navigation" onclick={() => patchUi({ drawer: false })} />
+          )}
+          <aside class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`} aria-label="Account navigation">
+            <div class={x(shell.sideHead)}>
+              <div class={x(ui.minW0, ui.flex1)}>
+                <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title="Account">
+                  Account
+                </p>
+                <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
+                  {email() || "Signed in"}
+                </p>
+              </div>
+              <span class={x(shell.onlyDesktop)}>
+              <button
+                type="button"
+                class={button({ variant: "ghost", size: "iconSm" })}
+                title="Collapse sidebar"
+                aria-label="Collapse sidebar"
+                onclick={() => patchUi({ collapsed: true })}
+              >
+                <CollapseIcon />
+              </button>
+              </span>
+            </div>
+            <ul class={`${x(shell.navList)} ${x(ui.wFull, ui.minW0)}`}>
+              <li class={`${menuLabel()} ${x(ui.minW0)}`}>Account</li>
+              {ACCOUNT_TABS.map((t) => (
+                <li key={t.id} class={x(ui.minW0)}>
+                  <a
+                    href={hrefFor(r, { view: "account", acctab: t.id })}
+                    class={`${menuItem({ highlighted: r.acctab === t.id })} ${x(ui.minW0)}`}
+                    aria-current={r.acctab === t.id ? "page" : undefined}
+                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: t.id }))}
+                  >
+                    <ViewIcon id={t.id} />
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>{t.label}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+            <div class={x(shell.sideFoot)}>
+              {showUpgrade && (
+                <a
+                  class={`${button({ size: "sm" })} ${x(ui.wFull, ui.mb1)}`}
+                  href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
+                  onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
+                >
+                  Upgrade to Pro
+                </a>
+              )}
+              <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
+                {email()}
+              </p>
+            </div>
+          </aside>
+          <div class={x(shell.content)}>
+            <main class={x(shell.main)} id="console-main" tabindex={-1}>
+              <div class={x(shell.mainHead)}>
+                {shellUi().collapsed && (
+                  <span class={x(shell.onlyDesktop)}>
                   <button
                     type="button"
-                    class="btn btn-ghost btn-square btn-sm hidden shrink-0 md:inline-flex"
+                    class={button({ variant: "ghost", size: "iconSm" })}
                     title="Expand sidebar"
                     aria-label="Expand sidebar"
                     onclick={() => patchUi({ collapsed: false })}
                   >
                     <ExpandIcon />
                   </button>
+                  </span>
                 )}
+                <span class={x(shell.onlyMobile)}>
                 <button
                   type="button"
-                  class="btn btn-ghost btn-square btn-sm shrink-0 md:hidden"
+                  class={button({ variant: "ghost", size: "iconSm" })}
                   title="Open navigation"
                   aria-label="Open navigation"
                   onclick={() => patchUi({ drawer: true })}
                 >
                   <MenuIcon />
                 </button>
-                <h1 class="main-title" title={hubTitle(r)}>{hubTitle(r)}</h1>
+                </span>
+                <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={hubTitle(r)}>{hubTitle(r)}</h1>
               </div>
-              <nav class="tabs tabs-box tabs-sm mb-3 w-full min-w-0 overflow-x-auto md:hidden" aria-label="Account">
+              <div class={x(shell.onlyMobileBlock)}>
+              <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0)}`} aria-label="Account">
                 {ACCOUNT_TABS.map((t) => (
                   <a
                     key={t.id}
                     href={hrefFor(r, { view: "account", acctab: t.id })}
                     aria-current={r.acctab === t.id ? "page" : undefined}
-                    class={`tab shrink-0${r.acctab === t.id ? " tab-active" : ""}`}
+                    class={tabsTab({ selected: r.acctab === t.id })}
                     onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: t.id }))}
                   >
                     {t.label}
                   </a>
                 ))}
               </nav>
-              <div class="main-body">{hubPanel}</div>
+              </div>
+              <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>{hubPanel}</div>
             </main>
-          </div>
-          <div class="drawer-side">
-            <label for="console-nav" class="drawer-overlay" aria-label="Close navigation" />
-            <aside class="side max-md:min-h-dvh min-w-0" aria-label="Account navigation">
-              <div class="side-head">
-                <div class="side-id">
-                  <p class="m-0 min-w-0 truncate text-base font-semibold" title="Account">
-                    Account
-                  </p>
-                  <p class="m-0 min-w-0 truncate text-xs opacity-60" title={email()}>
-                    {email() || "Signed in"}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-square btn-sm hidden shrink-0 md:inline-flex"
-                  title="Collapse sidebar"
-                  aria-label="Collapse sidebar"
-                  onclick={() => patchUi({ collapsed: true })}
-                >
-                  <CollapseIcon />
-                </button>
-              </div>
-              <ul class="menu w-full min-w-0 gap-0.5 p-0">
-                <li class="menu-title text-xs font-medium">Account</li>
-                {ACCOUNT_TABS.map((t) => (
-                  <li key={t.id} class="min-w-0">
-                    <a
-                      href={hrefFor(r, { view: "account", acctab: t.id })}
-                      class={r.acctab === t.id ? "menu-active min-w-0" : "min-w-0"}
-                      aria-current={r.acctab === t.id ? "page" : undefined}
-                      onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: t.id }))}
-                    >
-                      <ViewIcon id={t.id} />
-                      <span class="min-w-0 flex-1 truncate">{t.label}</span>
-                    </a>
-                  </li>
-                ))}
-              </ul>
-              <div class="side-foot">
-                {showUpgrade && (
-                  <a
-                    class="btn btn-sm mb-1 w-full"
-                    href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
-                  >
-                    Upgrade to Pro
-                  </a>
-                )}
-                <div class="divider my-2" aria-hidden="true" />
-                <p class="m-0 min-w-0 truncate text-xs opacity-60" title={email()}>
-                  {email()}
-                </p>
-              </div>
-            </aside>
           </div>
         </div>
       )}
       {(r.view === "admin" || r.view === "admin-users" || r.view === "admin-apps") && (
-        <div class="drawer min-w-0">
-          <div class="drawer-content min-w-0">
-            <main class="main" id="console-main" tabindex={-1}>
-              <div class="main-head">
-                <h1 class="main-title" title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
+        <div class={x(shell.drawer)}>
+          <div class={x(shell.content)}>
+            <main class={x(shell.main)} id="console-main" tabindex={-1}>
+              <div class={x(shell.mainHead)}>
+                <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
               </div>
               <AdminSectionNav route={r} onNavigate={(next) => navigate(next)} />
-              <div class="main-body">{accountPanel}</div>
+              <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>{accountPanel}</div>
             </main>
           </div>
         </div>
       )}
-      {ui().paletteOpen && (
+      {shellUi().paletteOpen && (
         <Palette
           apps={list}
           slug={r.app}
@@ -2034,24 +2378,25 @@ export function Console() {
         />
       )}
       {pendingConfirm() && (
-        <div data-confirm-modal class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}>
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={pendingConfirm()?.action.title}>
+        <Dialog defaultOpen onOpenChange={(open) => { if (!open) pendingConfirm()?.reject(new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`)); }}>
+          <DialogBackdrop class={dialogBackdrop()} />
+          <DialogContent data-confirm-modal class={`${dialogContent({ size: "sm" })} ${x(ui.minW0)}`} aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}>
+            <h3 class={x(ui.m0, ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={pendingConfirm()?.action.title}>
               Run "{pendingConfirm()?.action.title}"?
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.mutedText)}>
               An in-browser agent asked to run this consequential action as
-              you. Target: <code class="font-mono">{confirmTargetOf(pendingConfirm()?.input ?? {})}</code>.
+              you. Target: <code class={x(shell.code)}>{confirmTargetOf(pendingConfirm()?.input ?? {})}</code>.
               Confirm only if you asked for this.
             </p>
-            <details class="mt-2 min-w-0 text-sm">
-              <summary class="cursor-pointer opacity-70">Input</summary>
-              <pre class="mockup-code mt-1 max-h-40 overflow-auto text-xs">{JSON.stringify(pendingConfirm()?.input, null, 2)}</pre>
+            <details class={x(ui.mt2, ui.minW0, ui.textSm)}>
+              <summary class={x(ui.cursorPointer, ui.mutedText)}>Input</summary>
+              <pre class={`${x(shell.codeBlock)} ${x(ui.mt1, ui.minW0)}`}>{JSON.stringify(pendingConfirm()?.input, null, 2)}</pre>
             </details>
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 onclick={() => pendingConfirm()?.reject(new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`))}
               >
                 Cancel
@@ -2059,17 +2404,14 @@ export function Console() {
               <button
                 type="button"
                 data-confirm-ok
-                class="btn btn-error"
+                class={button({ variant: "destructive" })}
                 onclick={() => pendingConfirm()?.resolve()}
               >
                 Confirm
               </button>
             </div>
-          </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => pendingConfirm()?.reject(new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`))}>
-            Close
-          </button>
-        </div>
+          </DialogContent>
+        </Dialog>
       )}
     </div>
   );

@@ -4,13 +4,37 @@
 // `lib/storage/d1/cells.tsx` (noite@58a977a); redaction is gone
 // (owner-only console).
 
+import * as stylex from "@stylexjs/stylex";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+
 import { CopyButton, timeAgo } from "../../common.tsx";
+import { ui, x } from "../../ui.stylex.ts";
 import { formatDateTime } from "../shared.tsx";
 import type { D1Cell } from "./types.ts";
 import { parseTimestamp } from "./d1-values.ts";
 
 const NUMERIC_TYPE_RE = /int|numeric|decimal|double|float|real/iu;
 const NUMERIC_VALUE_RE = /^-?\d+(?:\.\d+)?$/u;
+
+const s = stylex.create({
+  // Wide values truncate at 20rem instead of stretching the grid.
+  value: {
+    maxWidth: "20rem",
+  },
+  // The copy affordance rests at rest opacity and fills on hover/focus.
+  // (daisy hid it until row hover via group-hover, which has no StyleX
+  // spelling and leaves touch users with nothing to discover.)
+  copy: {
+    opacity: 0.55,
+    ":hover": {
+      opacity: 1,
+    },
+    ":focus-visible": {
+      opacity: 1,
+    },
+  },
+});
 
 /** Monospace for id-shaped columns and numeric values. */
 export const isMonoCell = (
@@ -36,15 +60,16 @@ export const CellValue = ({
 }) => {
   if (cell === null) {
     return (
-      <span class="badge badge-ghost badge-sm font-normal opacity-60">
-        NULL
-      </span>
+      <span class={badge({ variant: "secondary" })}>NULL</span>
     );
   }
 
   if (cell === "") {
     return (
-      <span class="text-xs italic opacity-40" title="empty string">
+      <span
+        class={x(ui.textXs, ui.italic, ui.opacity40)}
+        title="empty string"
+      >
         {`""`}
       </span>
     );
@@ -58,15 +83,15 @@ export const CellValue = ({
   const mono = isMonoCell(columnName, columnType, cell);
 
   return (
-    <span class="group/cell flex min-w-0 items-center gap-1">
+    <span class={x(ui.flexRow, ui.minW0, ui.itemsCenter, ui.gap1)}>
       <span
-        class={`block max-w-[20rem] truncate ${mono ? "font-mono text-xs" : ""}`}
+        class={`${x(ui.block, ui.truncate, s.value, mono ? ui.fontMono : ui.fontSans, mono ? ui.textXs : ui.textSm2)}`}
         title={title}
       >
         {cell}
       </span>
       <CopyButton
-        class="btn btn-square btn-ghost btn-sm pointer-events-none h-6 min-h-0 w-6 shrink-0 opacity-0 group-hover/cell:pointer-events-auto group-hover/cell:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"
+        class={`${button({ variant: "ghost", size: "iconSm" })} ${x(ui.shrink0, s.copy)}`}
         label={`Copy ${columnName}`}
         value={cell}
       />

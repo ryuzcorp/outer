@@ -4,7 +4,20 @@
 // actions; the download is a plain anchor (the session cookie
 // authenticates the GET, same-origin).
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+import { alert } from "coatx/alert";
+import { button } from "coatx/button";
+import { skeleton } from "coatx/skeleton";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
 
 import {
   d1run,
@@ -16,7 +29,52 @@ import {
   type D1BackupsInput,
   type D1BackupsOutput,
 } from "../../actions/data-d1.ts";
-import { ConfirmModal, DataEmptyState, formatBytes, formatDateTime, Toaster, useToasts } from "../shared.tsx";
+import {
+  ConfirmModal,
+  DataEmptyState,
+  formatBytes,
+  formatDateTime,
+  Toaster,
+  useToasts,
+} from "../shared.tsx";
+import { ui, x } from "../../ui.stylex.ts";
+
+const s = stylex.create({
+  skFull: {
+    width: "100%",
+  },
+  sk8: {
+    height: "2rem",
+  },
+  sk24: {
+    height: "6rem",
+  },
+  // The Size column hides on small screens (its value moves inline under
+  // the timestamp); the actions gap widens at the same breakpoint.
+  hideUnderSm: {
+    display: "none",
+    "@media (min-width: 40rem)": {
+      display: "table-cell",
+    },
+  },
+  showUnderSm: {
+    display: "block",
+    "@media (min-width: 40rem)": {
+      display: "none",
+    },
+  },
+  nowrapFromSm: {
+    "@media (min-width: 40rem)": {
+      whiteSpace: "nowrap",
+    },
+  },
+  actions: {
+    gap: "0.25rem",
+    "@media (min-width: 40rem)": {
+      gap: "0.5rem",
+    },
+  },
+});
 
 type BackupsState =
   | { kind: "loading" }
@@ -140,15 +198,15 @@ export const BackupsPanel = ({
   const current = state();
 
   return (
-    <div class="flex min-h-0 flex-col gap-3 p-4">
-      <div class="flex flex-wrap items-center gap-2">
-        <p class="m-0 text-sm opacity-60">
+    <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap3, ui.p4)}>
+      <div class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
           Daily dumps for active apps (a request or deploy in the last 24 h), newest 3 kept (Pro: 30, any day restorable). Downloads are full .sql restores.
         </p>
         {canWrite ? (
           <button
             type="button"
-            class="btn btn-sm btn-primary ml-auto"
+            class={`${button({ size: "sm", disabled: backingUp() })} ${x(ui.mlAuto)}`}
             disabled={backingUp()}
             onclick={backupNow}
           >
@@ -157,16 +215,20 @@ export const BackupsPanel = ({
         ) : null}
       </div>
       {current.kind === "error" ? (
-        <div class="alert alert-error alert-soft" role="alert">
-          <span class="min-w-0">{current.message}</span>
-          <button type="button" class="btn btn-sm ml-auto" onclick={refresh}>
+        <div class={alert({ variant: "destructive" })} role="alert">
+          <span class={x(ui.minW0)}>{current.message}</span>
+          <button
+            type="button"
+            class={`${button({ variant: "secondary", size: "sm" })} ${x(ui.mlAuto)}`}
+            onclick={refresh}
+          >
             Retry
           </button>
         </div>
       ) : current.kind === "loading" ? (
-        <div class="flex min-h-0 flex-1 flex-col gap-2">
-          <span class="skeleton h-8 w-full" />
-          <span class="skeleton h-24 w-full" />
+        <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap2)}>
+          <span class={`${skeleton()} ${x(s.skFull, s.sk8)}`} />
+          <span class={`${skeleton()} ${x(s.skFull, s.sk24)}`} />
         </div>
       ) : current.value.length === 0 ? (
         <DataEmptyState
@@ -176,7 +238,7 @@ export const BackupsPanel = ({
             canWrite ? (
               <button
                 type="button"
-                class="btn btn-sm"
+                class={button({ variant: "secondary", size: "sm", disabled: backingUp() })}
                 disabled={backingUp()}
                 onclick={backupNow}
               >
@@ -186,32 +248,38 @@ export const BackupsPanel = ({
           }
         />
       ) : (
-        <div class="overflow-x-auto">
-          <table class="table-sm table w-full">
-            <thead>
-              <tr>
-                <th scope="col">Taken</th>
-                <th scope="col" class="hidden sm:table-cell">Size</th>
-                <th scope="col">
-                  <span class="sr-only">Actions</span>
+        <div class={tableContainer()}>
+          <table class={table()}>
+            <thead class={tableHeader()}>
+              <tr class={tableRow()}>
+                <th class={tableHead()} scope="col">Taken</th>
+                <th class={`${tableHead()} ${x(s.hideUnderSm)}`} scope="col">
+                  Size
+                </th>
+                <th class={tableHead()} scope="col">
+                  <span class={x(ui.srOnly)}>Actions</span>
                 </th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={tableBody()}>
               {current.value.map((backup) => (
-                <tr key={backup.id}>
+                <tr key={backup.id} class={tableRow()}>
                   <td
-                    class="tabular-nums sm:whitespace-nowrap"
+                    class={`${tableCell()} ${x(ui.tabularNums, s.nowrapFromSm)}`}
                     title={new Date(backup.created_at).toISOString()}
                   >
                     {formatDateTime(new Date(backup.created_at))}
-                    <span class="block text-xs opacity-60 sm:hidden">{formatBytes(backup.size_bytes)}</span>
+                    <span class={`${x(ui.textXs, ui.mutedText, s.showUnderSm)}`}>
+                      {formatBytes(backup.size_bytes)}
+                    </span>
                   </td>
-                  <td class="hidden whitespace-nowrap tabular-nums sm:table-cell">{formatBytes(backup.size_bytes)}</td>
-                  <td class="whitespace-nowrap">
-                    <div class="flex justify-end gap-1 sm:gap-2">
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap, ui.tabularNums, s.hideUnderSm)}`}>
+                    {formatBytes(backup.size_bytes)}
+                  </td>
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>
+                    <div class={x(ui.flexRow, ui.justifyEnd, s.actions)}>
                       <a
-                        class="btn btn-sm btn-ghost"
+                        class={button({ variant: "ghost", size: "sm" })}
                         href={downloadUrl(slug, binding, backup.id)}
                         download
                       >
@@ -220,7 +288,7 @@ export const BackupsPanel = ({
                       {canWrite ? (
                         <button
                           type="button"
-                          class="btn btn-sm btn-ghost"
+                          class={button({ variant: "ghost", size: "sm" })}
                           onclick={() => restoring.set(backup)}
                         >
                           Restore

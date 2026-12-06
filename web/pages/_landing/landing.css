@@ -1,7 +1,7 @@
 /* Outer's marketing landing at `/` (pages/index.astro).
-   Standalone like the console, but Tailwind v4 only: no component library,
-   so the page ships just the CSS it uses. `@source` pins the class scan to
-   this folder and the page. No `style=` attributes.
+   Standalone like the console: hand-written semantic CSS only, no
+   component library and no Tailwind — the page ships just the CSS it
+   uses. No `style=` attributes.
 
    Type system: every size, weight and tracking value comes from the tokens
    below; nothing else is allowed in this file.
@@ -18,17 +18,46 @@
    cubic-bezier(0.23, 1, 0.32, 1), under 300ms, never from scale(0). */
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
-@import "tailwindcss";
 
-@source ".";
-@source "../index.astro";
+/* Small reset (this page ships no Tailwind): border-box everywhere, no
+   default margins on text blocks, fluid media. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
 
-@theme {
-  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Geist Mono Variable", ui-monospace, Menlo, monospace;
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+figure {
+  margin: 0;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Screen-reader-only (was a Tailwind utility): clipped to 1px. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border-width: 0;
+  white-space: nowrap;
 }
 
 :root {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, Menlo, monospace;
   --t-display: clamp(2.5rem, 4.6vw, 3.75rem);
   --t-h2: clamp(2.25rem, 4vw, 3.25rem);
   --t-h3: 24px;
@@ -371,6 +400,7 @@ input:focus-visible {
 .mcp-chip {
   display: inline-flex;
   align-items: stretch;
+  width: 100%;
   height: 52px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -1077,6 +1107,17 @@ input:focus-visible {
   height: 100%;
   border-radius: 999px;
   background: var(--app-strong);
+}
+.mock-meter-fill.is-70 {
+  width: 70%;
+}
+
+.mock-meter-fill.is-62 {
+  width: 62%;
+}
+
+.mock-meter-fill.is-full {
+  width: 100%;
 }
 
 .mock-foot {

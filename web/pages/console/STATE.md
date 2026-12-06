@@ -84,17 +84,19 @@ each: states, writer, known gap.
 ## Information architecture (user + agent friendly)
 
 - Admin destinations live in one list: `ADMIN_VIEWS` in
-  `_islands/admin-nav.tsx` (Admin, Users, Apps), rendered as the admin
+  `_islands/admin-views.ts` (Admin, Users, Apps; StyleX-free so the
+  palette can import it under `bun test`), rendered as the admin
   branch section nav (`AdminSectionNav`) and the command palette entries.
   The rail account menu shows only the single "Admin" entry; Users and
   Apps stay reachable via the section tabs and the palette.
 - The rail account menu deep-links Connections & keys and Usage & plan
   (one click from anywhere), not just the Account hub tab.
 - Mobile tab rows (app views, account tabs) are `<nav>` with
-  `aria-current`, not fake tablists; Errors status/source filters are
-  `role="group"` with `aria-pressed` (they filter one list, they are not
-  tabs); deploy rows keep one toggle button each with `aria-expanded`,
-  and the header Roll-back button is no longer nested inside it.
+  `aria-current`, not fake tablists; Errors status/source filters are a
+  ui-sdk SegmentedControl (radiogroup + arrow keys + core-managed
+  `aria-checked`, they filter one list, they are not tabs); deploy rows
+  keep one toggle button each with `aria-expanded`, and the header
+  Roll-back button is no longer nested inside it.
 - Audited, unchanged on purpose: one `<h1>` per view (shell `main-title`;
   views render `h2` card titles / `h3` subheads only), sidebar group
   order (App, Data), overview card order (deploy → actions → errors →

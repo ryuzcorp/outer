@@ -25,7 +25,12 @@ function Icon({ node, size = 13 }: { node: IconNode; size?: number }) {
       stroke-linejoin="round"
       aria-hidden="true"
     >
-      {node.map(([tag, attrs], i) => h(tag, { ...attrs, key: i }))}
+      {node.map(([tag, attrs], i) =>
+        h(tag as "path" | "circle" | "rect" | "line" | "polyline" | "polygon" | "ellipse", {
+          ...attrs,
+          key: i,
+        }),
+      )}
     </svg>
   );
 }

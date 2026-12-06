@@ -6,13 +6,54 @@
 // light-gray comparison series, dashed vertical gridlines, minimal axes,
 // muted tick labels. No `style=` attributes — the console CSP only hashes
 // inline scripts/styles, so all sizing rides on classes and SVG attrs.
+// Component styling is coatx recipes; layout is StyleX (`ui` atoms from
+// `./ui.stylex.ts` plus the file-local `v` block below for one-off sizes,
+// responsive grids and soft status tones).
 //
 // Overflow armor: every flex/grid child that holds text carries `min-w-0`,
 // every label, cell, slug, URL, sha, path, summary and message truncates
 // with an ellipsis (`truncate`) and exposes the full text via `title`.
 // Tables are `table-fixed` with column widths. `break-words` is reserved
 // for text that should wrap: log lines and the expanded deploy message.
+import * as stylex from "@stylexjs/stylex";
+import {
+  alert,
+  badge,
+  button,
+  buttonGroup,
+  card,
+  cardContent,
+  cardTitle,
+  collapsible,
+  dialogBackdrop,
+  dialogContent,
+  dialogFooter,
+  field,
+  input,
+  item,
+  itemGroup,
+  label,
+  nativeSelect,
+  radio,
+  radioIndicator,
+  skeleton,
+  spinner,
+  switchRoot,
+  switchThumb,
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx";
+import { colors } from "coatx/tokens.stylex";
+import { statusTokens } from "./theme.stylex.ts";
+import { ui, x } from "./ui.stylex.ts";
 import { atom } from "ilha";
+import { Radio, RadioGroup, RadioIndicator } from "@ilha/ui-sdk/radio";
+import { Switch, SwitchThumb } from "@ilha/ui-sdk/switch";
 import { ariaState } from "./popover.ts";
 
 import {
@@ -51,6 +92,7 @@ import {
 } from "./common.tsx";
 import {
   ActionsIcon,
+  ChevronDownIcon,
   DeploysIcon,
   ErrorsIcon,
   EyeIcon,
@@ -63,32 +105,220 @@ import {
 } from "./icons.tsx";
 import { actions as collaboratorActions } from "./actions/collaborators.ts";
 
+// that the shared `ui` atoms don't cover. Static values only (the console
+// CSP forbids inline `style=`), so breakpoints and tones are static variants.
+const v = stylex.create({
+  // --- modal overlay ------------------------------------------------------
+  overlay: {
+    alignItems: "center",
+    backgroundColor: "rgba(0, 0, 0, 0.5)",
+    display: "flex",
+    inset: 0,
+    justifyContent: "center",
+    padding: "1rem",
+    position: "fixed",
+    zIndex: 50,
+  },
+  // --- collapse panel -----------------------------------------------------
+  coll: {
+    backgroundColor: colors.card,
+    borderColor: colors.border,
+    borderRadius: "0.75rem",
+    borderStyle: "solid",
+    borderWidth: 1,
+    color: colors.cardForeground,
+  },
+  collTitle: {
+    minHeight: "3rem",
+    paddingBlock: "0.75rem",
+    paddingInline: "1rem",
+    width: "100%",
+  },
+  collContent: {
+    minWidth: 0,
+    paddingBlock: "0 1rem",
+    paddingInline: "1rem",
+  },
+  chev: {
+    flexShrink: 0,
+    transform: "rotate(0deg)",
+    transitionDuration: "160ms",
+    transitionProperty: "transform",
+  },
+  chevOpen: {
+    flexShrink: 0,
+    transform: "rotate(180deg)",
+    transitionDuration: "160ms",
+    transitionProperty: "transform",
+  },
+  // --- card body (coatx cardContent only pads inline) ----------------------
+  cardBody: { paddingBlock: "1.5rem" },
+  // --- soft status tones (coatx has no soft variants) ---------------------
+  toneSuccess: {
+    backgroundColor: `color-mix(in oklab, ${statusTokens.success} 12%, transparent)`,
+    borderColor: `color-mix(in oklab, ${statusTokens.success} 35%, transparent)`,
+    color: statusTokens.success,
+  },
+  toneInfo: {
+    backgroundColor: `color-mix(in oklab, ${statusTokens.info} 12%, transparent)`,
+    borderColor: `color-mix(in oklab, ${statusTokens.info} 35%, transparent)`,
+    color: statusTokens.info,
+  },
+  toneWarning: {
+    backgroundColor: `color-mix(in oklab, ${statusTokens.warning} 12%, transparent)`,
+    borderColor: `color-mix(in oklab, ${statusTokens.warning} 35%, transparent)`,
+    color: statusTokens.warning,
+  },
+  toneError: {
+    backgroundColor: `color-mix(in oklab, ${colors.destructive} 10%, transparent)`,
+    borderColor: `color-mix(in oklab, ${colors.destructive} 30%, transparent)`,
+    color: colors.destructive,
+  },
+  // --- charts ---------------------------------------------------------------
+  chart: {
+    alignItems: "stretch",
+    display: "flex",
+    flexDirection: "column",
+    margin: 0,
+    minWidth: 0,
+  },
+  chartSvg: { display: "block", height: "auto", width: "100%" },
+  // --- misc atoms -----------------------------------------------------------
+  link: {
+    color: colors.primary,
+    cursor: "pointer",
+    textDecoration: "underline",
+  },
+  dot: {
+    backgroundColor: "currentColor",
+    borderRadius: "9999px",
+    display: "inline-block",
+    flexShrink: 0,
+    height: "0.5rem",
+    width: "0.5rem",
+  },
+  dotPrimary: { backgroundColor: colors.primary },
+  stat: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.25rem",
+    minWidth: 0,
+    paddingBlock: "1rem",
+    paddingInline: "1.5rem",
+  },
+  bordered: { borderStyle: "solid", borderWidth: 1 },
+  borderError: {
+    borderColor: `color-mix(in oklab, ${colors.destructive} 30%, transparent)`,
+    borderStyle: "solid",
+    borderWidth: 1,
+  },
+  badgeSm: { fontSize: "0.6875rem", paddingBlock: 0, paddingInline: "0.375rem" },
+  roundedBox: { borderRadius: "1rem" },
+  gap25: { gap: "0.625rem" },
+  tableFixed: { tableLayout: "fixed", width: "100%" },
+  tableXs: { fontSize: "0.75rem" },
+  minW46: { minWidth: "46rem" },
+  w11: { height: "2.75rem", width: "2.75rem" },
+  w16: { width: "4rem" },
+  w20: { width: "5rem" },
+  w24: { width: "6rem" },
+  w28: { width: "7rem" },
+  w36: { width: "9rem" },
+  w52: { width: "52px" },
+  w90: { width: "90px" },
+  wFit: { width: "fit-content" },
+  h8: { height: "2rem" },
+  h11: { height: "2.75rem" },
+  h28: { height: "7rem" },
+  ml2: { marginLeft: "0.5rem" },
+  mt05: { marginTop: "0.125rem" },
+  pt1: { paddingTop: "0.25rem" },
+  pt3: { paddingTop: "0.75rem" },
+  py6: { paddingBlock: "1.5rem" },
+  minH11: { minHeight: "2.75rem" },
+  alignMiddle: { verticalAlign: "middle" },
+  // --- responsive grids -------------------------------------------------------
+  gridStats: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(1, minmax(0, 1fr))",
+    "@media (min-width: 768px)": { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" },
+    "@media (min-width: 1280px)": { gridTemplateColumns: "repeat(4, minmax(0, 1fr))" },
+  },
+  grid2col: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(1, minmax(0, 1fr))",
+    "@media (min-width: 1280px)": { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" },
+  },
+  gridMd2: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(1, minmax(0, 1fr))",
+    "@media (min-width: 768px)": { gridTemplateColumns: "repeat(2, minmax(0, 1fr))" },
+  },
+  gridAdmin: {
+    display: "grid",
+    gap: "0.75rem",
+    gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+    "@media (min-width: 640px)": { gridTemplateColumns: "repeat(3, minmax(0, 1fr))" },
+    "@media (min-width: 1024px)": { gridTemplateColumns: "repeat(4, minmax(0, 1fr))" },
+  },
+  rowSm: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+    "@media (min-width: 640px)": { flexDirection: "row" },
+  },
+  rowSmEnd: {
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+    "@media (min-width: 640px)": { alignItems: "flex-end", flexDirection: "row" },
+  },
+  cellSm: {
+    display: "none",
+    "@media (min-width: 640px)": { display: "table-cell" },
+  },
+  colSm: {
+    display: "none",
+    width: "6rem",
+    "@media (min-width: 640px)": { display: "table-column" },
+  },
+  skChart: {
+    height: "16rem",
+    width: "100%",
+    "@media (min-width: 768px)": { gridColumn: "span 2" },
+    "@media (min-width: 1280px)": { gridColumn: "span 4" },
+  },
+});
+
 // --- Small pieces ------------------------------------------------------------
 
 export function Loading({ label }: { label: string }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3" role="status" aria-label={label}>
-      <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4" aria-hidden="true">
-        <div class="skeleton rounded-box h-28 w-full" />
-        <div class="skeleton rounded-box h-28 w-full" />
-        <div class="skeleton rounded-box h-28 w-full" />
-        <div class="skeleton rounded-box h-28 w-full" />
-        <div class="skeleton rounded-box h-64 w-full md:col-span-2 xl:col-span-4" />
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)} role="status" aria-label={label}>
+      <div class={x(ui.minW0, v.gridStats)} aria-hidden="true">
+        <div class={`${skeleton()} ${x(v.roundedBox, v.h28, ui.wFull)}`} />
+        <div class={`${skeleton()} ${x(v.roundedBox, v.h28, ui.wFull)}`} />
+        <div class={`${skeleton()} ${x(v.roundedBox, v.h28, ui.wFull)}`} />
+        <div class={`${skeleton()} ${x(v.roundedBox, v.h28, ui.wFull)}`} />
+        <div class={`${skeleton()} ${x(v.skChart)}`} />
       </div>
-      <span class="sr-only">Loading…</span>
+      <span class={x(ui.srOnly)}>Loading…</span>
     </div>
   );
 }
 
 export function Err({ message, onRetry }: { message: string; onRetry?: () => void }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="alert alert-error alert-soft min-w-0" role="alert">
-        <span class="min-w-0 break-words">Couldn't load this view: {message}</span>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+        <span class={x(ui.minW0, ui.breakWords)}>Couldn't load this view: {message}</span>
       </div>
       {onRetry && (
-        <div class="min-w-0">
-          <button type="button" class="btn btn-sm" onclick={onRetry}>
+        <div class={x(ui.minW0)}>
+          <button type="button" class={button({ size: "sm" })} onclick={onRetry}>
             Retry
           </button>
         </div>
@@ -114,27 +344,27 @@ export function EmptyState({
   plain?: boolean;
 }) {
   const inner = (
-    <div class="contents">
+    <div class={x(ui.contents)}>
       {icon && (
-        <span class="bg-base-200 flex h-11 w-11 items-center justify-center rounded-full opacity-70" aria-hidden="true">
+        <span class={x(ui.sunken, ui.flex, v.h11, v.w11, ui.itemsCenter, ui.justifyCenter, ui.roundedFull, ui.opacity70)} aria-hidden="true">
           {icon}
         </span>
       )}
-      <h3 class="m-0 min-w-0 text-base font-semibold">{title}</h3>
-      {children && <p class="m-0 min-w-0 text-sm opacity-60">{children}</p>}
+      <h3 class={x(ui.m0, ui.minW0, ui.textBase, ui.fontSemibold)}>{title}</h3>
+      {children && <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>{children}</p>}
       {action}
     </div>
   );
   if (plain) {
     return (
-      <div class="flex min-w-0 flex-col items-center gap-2 py-6 text-center" role="status" aria-label={title}>
+      <div class={x(ui.minW0, ui.flexCol, ui.itemsCenter, ui.gap2, v.py6, ui.textCenter)} role="status" aria-label={title}>
         {inner}
       </div>
     );
   }
   return (
-    <section class="card card-border bg-base-100 min-w-0" role="status" aria-label={title}>
-      <div class="card-body items-center gap-2 py-8 text-center">
+    <section class={`${card()} ${x(ui.minW0)}`} role="status" aria-label={title}>
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.itemsCenter, ui.py8, ui.textCenter)}`}>
         {inner}
       </div>
     </section>
@@ -149,10 +379,12 @@ function compact(n: number): string {
   return `${n}`;
 }
 
-// daisyUI badge variants for app/deploy status and action outcomes.
+// Status pill for app/deploy status and action outcomes: a coatx outline
+// badge tinted by the file-local soft tones (coatx has no soft variants).
 function statusBadge(status: string): string {
+  const base = badge({ variant: "outline" });
   if (status === "success" || status === "running" || status === "ok") {
-    return "badge-success";
+    return `${base} ${x(v.toneSuccess)}`;
   }
   if (
     status === "building" ||
@@ -160,31 +392,29 @@ function statusBadge(status: string): string {
     status === "reviewing" ||
     status === "queued"
   ) {
-    return "badge-info";
+    return `${base} ${x(v.toneInfo)}`;
   }
   if (status === "failed" || status === "error" || status === "blocked") {
-    return "badge-error";
+    return `${base} ${x(v.toneError)}`;
   }
   if (status === "expired" || status === "stopped") {
-    return "badge-warning";
+    return `${base} ${x(v.toneWarning)}`;
   }
-  if (status === "sleeping") {
-    return "badge-ghost";
-  }
-  return "badge-ghost";
+  return `${base} ${x(ui.mutedText)}`;
 }
 
 function outcomeBadge(outcome: string): string {
+  const base = badge({ variant: "outline" });
   if (outcome === "success" || outcome === "ok") {
-    return "badge-success";
+    return `${base} ${x(v.toneSuccess)}`;
   }
   if (outcome === "failed" || outcome === "error") {
-    return "badge-error";
+    return `${base} ${x(v.toneError)}`;
   }
   if (outcome === "blocked") {
-    return "badge-warning";
+    return `${base} ${x(v.toneWarning)}`;
   }
-  return "badge-ghost";
+  return `${base} ${x(ui.mutedText)}`;
 }
 
 function axisLabel(ms: number, hours: number): string {
@@ -223,18 +453,18 @@ function StatCard({
   sub?: string;
 }) {
   return (
-    <div class="stat min-w-0">
-      <div class="stat-title flex min-w-0 items-center gap-2">
+    <div class={x(v.stat, ui.minW0)}>
+      <div class={x(ui.textSm, ui.mutedText, ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
         {icon}
-        <span class="min-w-0 flex-1 truncate" title={label}>{label}</span>
+        <span class={x(ui.minW0, ui.flex1, ui.truncate)} title={label}>{label}</span>
       </div>
-      <div class="stat-value min-w-0 truncate text-lg font-semibold" title={pill ? `${value} ${pill}` : value}>
+      <div class={x(ui.minW0, ui.truncate, ui.textLg, ui.fontSemibold)} title={pill ? `${value} ${pill}` : value}>
         {value}
         {pill != null && pill !== "" && (
-          <span class="badge badge-soft badge-sm ml-2 shrink-0 align-middle" title={pillTitle}>{pill}</span>
+          <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.ml2, ui.shrink0, v.alignMiddle)}`} title={pillTitle}>{pill}</span>
         )}
       </div>
-      {sub && <div class="stat-desc min-w-0 truncate" title={sub}>{sub}</div>}
+      {sub && <div class={x(ui.textXs, ui.opacity60, ui.minW0, ui.truncate)} title={sub}>{sub}</div>}
     </div>
   );
 }
@@ -262,21 +492,22 @@ function RequestsLine({
   const yTicks = niceTicks(max);
   const top = Math.max(1, yTicks[yTicks.length - 1]);
   const n = buckets.length;
-  const x = (i: number) =>
+  const xpos = (i: number) =>
     n === 1 ? padL + plotW / 2 : padL + (i * plotW) / (n - 1);
   const y = (v: number) => padT + plotH * (1 - v / top);
   const line = (pick: (b: MetricsBucket) => number) =>
-    buckets.map((b, i) => `${x(i).toFixed(1)},${y(pick(b)).toFixed(1)}`).join(" ");
+    buckets.map((b, i) => `${xpos(i).toFixed(1)},${y(pick(b)).toFixed(1)}`).join(" ");
   const area =
     `${padL},${(padT + plotH).toFixed(1)} ` +
     line((b) => b.requests) +
-    ` ${x(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+    ` ${xpos(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
   const guides = [0, 1, 2, 3, 4, 5];
   const first = buckets[0];
   const last = buckets[n - 1];
   return (
-    <figure class="chart-block">
+    <figure class={x(v.chart)}>
       <svg
+        class={x(v.chartSvg)}
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
         role="img"
@@ -322,7 +553,7 @@ function RequestsLine({
             />
           );
         })}
-        <polygon class="chart-data" points={area} fill="currentColor" opacity="0.08" />
+        <polygon class={x(ui.chartink)} points={area} fill="currentColor" opacity="0.08" />
         <polyline
           points={line((b) => b.s4xx + b.s5xx)}
           fill="none"
@@ -331,7 +562,7 @@ function RequestsLine({
           opacity="0.3"
         />
         <polyline
-          class="chart-data"
+          class={x(ui.chartink)}
           points={line((b) => b.requests)}
           fill="none"
           stroke="currentColor"
@@ -401,8 +632,9 @@ function Bars({
   const first = bars[0];
   const last = bars[bars.length - 1];
   return (
-    <figure class="chart-block">
+    <figure class={x(v.chart)}>
       <svg
+        class={x(v.chartSvg)}
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
         role="img"
@@ -437,7 +669,7 @@ function Bars({
           return (
             <g key={b.hour}>
               <rect
-                class="chart-data"
+                class={x(ui.chartink)}
                 x={barX(i)}
                 y={padT + plotH - h}
                 width={bar}
@@ -458,9 +690,9 @@ function Bars({
           );
         })}
       </svg>
-      <figcaption class="mt-1 flex min-w-0 justify-between gap-3 text-xs opacity-60" aria-hidden="true">
-        <span class="min-w-0 truncate">{first ? axisLabel(first.hour, grouped ? 168 : hours) : ""}</span>
-        <span class="min-w-0 truncate">{last ? axisLabel(last.hour, grouped ? 168 : hours) : ""}</span>
+      <figcaption class={x(ui.mt1, ui.flex, ui.minW0, ui.justifyBetween, ui.gap3, ui.textXs, ui.opacity60)} aria-hidden="true">
+        <span class={x(ui.minW0, ui.truncate)}>{first ? axisLabel(first.hour, grouped ? 168 : hours) : ""}</span>
+        <span class={x(ui.minW0, ui.truncate)}>{last ? axisLabel(last.hour, grouped ? 168 : hours) : ""}</span>
       </figcaption>
     </figure>
   );
@@ -540,7 +772,7 @@ export function OverviewView({
   onRetry: () => void;
 }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       {metrics.kind === "loading" && <Loading label="Loading overview" />}
       {metrics.kind === "error" && <Err message={metrics.message} onRetry={onRetry} />}
       {metrics.kind === "ready" && (
@@ -549,13 +781,13 @@ export function OverviewView({
           hours={metrics.value.hours}
         />
       )}
-      <div class="grid min-w-0 grid-cols-1 gap-3 xl:grid-cols-2">
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Latest deploy">
-          <div class="card-body min-w-0">
-            <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-              <h2 class="card-title min-w-0 truncate" title="Latest deploy">Latest deploy</h2>
+      <div class={x(ui.minW0, v.grid2col)}>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Latest deploy">
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+            <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+              <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Latest deploy">Latest deploy</h2>
               <a
-                class="link shrink-0 text-sm"
+                class={x(v.link, ui.shrink0, ui.textSm)}
                 href={viewHref("deploys")}
                 onclick={(e: Event) => linkTo(e, () => onView("deploys"))}
               >
@@ -567,18 +799,18 @@ export function OverviewView({
                 Deploys your agent ships will show up here.
               </EmptyState>
             ) : (
-              <ul class="list min-w-0">
+              <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
                 <DeployRow deploy={app.deploys[0]} />
               </ul>
             )}
           </div>
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Latest agent actions">
-          <div class="card-body min-w-0">
-            <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-              <h2 class="card-title min-w-0 truncate" title="Latest agent actions">Latest agent actions</h2>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Latest agent actions">
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+            <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+              <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Latest agent actions">Latest agent actions</h2>
               <a
-                class="link shrink-0 text-sm"
+                class={x(v.link, ui.shrink0, ui.textSm)}
                 href={viewHref("actions")}
                 onclick={(e: Event) => linkTo(e, () => onView("actions"))}
               >
@@ -586,14 +818,14 @@ export function OverviewView({
               </a>
             </div>
             {actions.kind === "loading" && (
-              <div class="flex min-w-0 flex-col gap-2" role="status" aria-label="Loading actions">
-                <div class="skeleton h-8 w-full" />
-                <div class="skeleton h-8 w-full" />
-                <div class="skeleton h-8 w-full" />
+              <div class={x(ui.minW0, ui.flexCol, ui.gap2)} role="status" aria-label="Loading actions">
+                <div class={`${skeleton()} ${x(v.h8, ui.wFull)}`} />
+                <div class={`${skeleton()} ${x(v.h8, ui.wFull)}`} />
+                <div class={`${skeleton()} ${x(v.h8, ui.wFull)}`} />
               </div>
             )}
             {actions.kind === "error" && (
-              <p class="m-0 min-w-0 break-words opacity-60" role="alert">
+              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)} role="alert">
                 Couldn't load actions: {actions.message}
               </p>
             )}
@@ -603,16 +835,16 @@ export function OverviewView({
                   Your agent's tool calls will show up here.
                 </EmptyState>
               ) : (
-                <ul class="list min-w-0">
+                <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
                   {actions.state.actions.slice(0, 5).map((a) => (
-                    <li key={a.id} class="list-row min-w-0 text-[13px]">
-                      <span class={`badge badge-soft ${outcomeBadge(a.outcome)} shrink-0`} title={a.outcome}>
+                    <li key={a.id} class={`${item()} ${x(ui.minW0, ui.textSm2)}`}>
+                      <span class={`${outcomeBadge(a.outcome)} ${x(ui.shrink0)}`} title={a.outcome}>
                         {a.outcome}
                       </span>
-                      <span class="min-w-0 flex-1 truncate text-xs" title={a.summary}>
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.textXs)} title={a.summary}>
                         {a.summary || a.tool}
                       </span>
-                      <span class="shrink-0 whitespace-nowrap text-xs opacity-60" title={when(a.at)}>
+                      <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)} title={when(a.at)}>
                         {timeAgo(a.at)}
                       </span>
                     </li>
@@ -623,28 +855,28 @@ export function OverviewView({
         </section>
       </div>
       {errors.kind === "ready" && errors.value.issues.length > 0 && (
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Open errors">
-          <div class="card-body min-w-0">
-            <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-              <h2 class="card-title min-w-0 truncate" title="Open errors">Open errors</h2>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Open errors">
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+            <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+              <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Open errors">Open errors</h2>
               <a
-                class="link shrink-0 text-sm"
+                class={x(v.link, ui.shrink0, ui.textSm)}
                 href={viewHref("errors")}
                 onclick={(e: Event) => linkTo(e, () => onView("errors"))}
               >
                 View all
               </a>
             </div>
-            <ul class="list min-w-0">
+            <ul class={`${itemGroup()} ${x(ui.minW0)}`}>
               {errors.value.issues
                 .filter((i) => i.status === "open")
                 .slice(0, 3)
                 .map((i) => (
-                  <li key={i.fingerprint} class="list-row min-w-0 text-[13px]">
-                    <span class="min-w-0 flex-1 truncate text-xs" title={i.message}>
+                  <li key={i.fingerprint} class={`${item()} ${x(ui.minW0, ui.textSm2)}`}>
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.textXs)} title={i.message}>
                       {i.message}
                     </span>
-                    <span class="shrink-0 whitespace-nowrap text-xs opacity-60">
+                    <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)}>
                       {i.count.toLocaleString()}× ·{" "}
                       <span title={when(i.last_seen)}>{timeAgo(i.last_seen)}</span>
                     </span>
@@ -667,9 +899,9 @@ function OverviewReady({
 }) {
   const errorRate = fmtRate(summary.s5xx, summary.requests);
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Requests">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={x(ui.minW0, v.gridStats)}>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Requests">
           <StatCard
             icon={<MetricsIcon size={16} />}
             label="Requests"
@@ -679,7 +911,7 @@ function OverviewReady({
             sub="in range"
           />
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Visitors">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Visitors">
           <StatCard
             icon={<OverviewIcon size={16} />}
             label="Visitors"
@@ -687,7 +919,7 @@ function OverviewReady({
             sub="daily uniques, summed"
           />
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Error rate">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Error rate">
           <StatCard
             icon={<ErrorsIcon size={16} />}
             label="Error rate"
@@ -696,7 +928,7 @@ function OverviewReady({
             sub="server errors share"
           />
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="p95 latency">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="p95 latency">
           <StatCard
             icon={<ActionsIcon size={16} />}
             label="p95 latency"
@@ -706,16 +938,16 @@ function OverviewReady({
           />
         </section>
       </div>
-      <section class="min-w-0" aria-label="Requests chart">
-        <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-          <h2 class="card-title min-w-0 truncate" title="Requests">Requests</h2>
-          <div class="flex shrink-0 items-center gap-4 text-xs opacity-60">
-            <span class="flex min-w-0 items-center gap-1.5">
-              <span class="status status-primary" aria-hidden="true" />
+      <section class={x(ui.minW0)} aria-label="Requests chart">
+        <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Requests">Requests</h2>
+          <div class={x(ui.flex, ui.shrink0, ui.itemsCenter, ui.gap4, ui.textXs, ui.opacity60)}>
+            <span class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap15)}>
+              <span class={x(v.dot, v.dotPrimary)} aria-hidden="true" />
               This period
             </span>
-            <span class="flex min-w-0 items-center gap-1.5">
-              <span class="status" aria-hidden="true" />
+            <span class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap15)}>
+              <span class={x(v.dot)} aria-hidden="true" />
               Errors (4xx + 5xx)
             </span>
           </div>
@@ -734,35 +966,35 @@ function OverviewReady({
 
 function TrafficList({ title, entries }: { title: string; entries: TrafficEntry[] }) {
   return (
-    <div class="min-w-0">
-      <h3 class="mb-1 min-w-0 truncate text-sm font-semibold" title={title}>
+    <div class={x(ui.minW0)}>
+      <h3 class={x(ui.mb1, ui.minW0, ui.truncate, ui.textSm, ui.fontSemibold)} title={title}>
         {title}
       </h3>
       {entries.length === 0 ? (
-        <p class="m-0 text-xs opacity-60">Nothing yet.</p>
+        <p class={x(ui.m0, ui.textXs, ui.opacity60)}>Nothing yet.</p>
       ) : (
-        <div class="min-w-0 overflow-x-auto">
-          <table class="table table-fixed w-full">
+        <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+          <table class={`${table()} ${x(v.tableFixed, ui.wFull)}`}>
             <colgroup>
               <col />
-              <col class="w-20" />
-              <col class="w-20" />
+              <col class={x(v.w20)} />
+              <col class={x(v.w20)} />
             </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">{title}</th>
-                <th scope="col">Views</th>
-                <th scope="col">Visitors</th>
+            <thead class={tableHeader()}>
+              <tr class={tableRow()}>
+                <th class={tableHead()} scope="col">{title}</th>
+                <th class={tableHead()} scope="col">Views</th>
+                <th class={tableHead()} scope="col">Visitors</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={tableBody()}>
               {entries.map((e) => (
-                <tr key={e.key}>
-                  <td class="truncate font-mono" title={e.key}>
+                <tr class={tableRow()} key={e.key}>
+                  <td class={`${tableCell()} ${x(ui.truncate, ui.fontMono)}`} title={e.key}>
                     {e.key}
                   </td>
-                  <td class="whitespace-nowrap">{e.pageviews.toLocaleString()}</td>
-                  <td class="whitespace-nowrap">{e.visitors.toLocaleString()}</td>
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{e.pageviews.toLocaleString()}</td>
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{e.visitors.toLocaleString()}</td>
                 </tr>
               ))}
             </tbody>
@@ -790,9 +1022,9 @@ export function MetricsView({
   const { summary, hours } = metrics.value;
   const errorRate = fmtRate(summary.s5xx, summary.requests);
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Requests">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <div class={x(ui.minW0, v.gridStats)}>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Requests">
           <StatCard
             icon={<MetricsIcon size={16} />}
             label="Requests"
@@ -802,7 +1034,7 @@ export function MetricsView({
             sub="in range"
           />
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Visitors">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Visitors">
           <StatCard
             icon={<OverviewIcon size={16} />}
             label="Visitors"
@@ -810,7 +1042,7 @@ export function MetricsView({
             sub="daily uniques, summed"
           />
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Error rate">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Error rate">
           <StatCard
             icon={<ErrorsIcon size={16} />}
             label="Error rate"
@@ -819,7 +1051,7 @@ export function MetricsView({
             sub={`${summary.s4xx.toLocaleString()} client errors (4xx)`}
           />
         </section>
-        <section class="card card-border bg-base-100 min-w-0" aria-label="p95 latency">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="p95 latency">
           <StatCard
             icon={<ActionsIcon size={16} />}
             label="p95 latency"
@@ -829,10 +1061,10 @@ export function MetricsView({
           />
         </section>
       </div>
-      <section class="card card-border bg-base-100 min-w-0" aria-label={summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}>
-        <div class="card-body min-w-0">
-          <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-            <h2 class="card-title min-w-0 truncate" title={summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}>{summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label={summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}>
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title={summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}>{summary.buckets.length > 200 ? "Daily requests" : "Hourly requests"}</h2>
           </div>
           {summary.buckets.length === 0 ? (
             <EmptyState plain title="No traffic in this range">
@@ -843,38 +1075,38 @@ export function MetricsView({
           )}
         </div>
       </section>
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Top paths">
-        <div class="card-body min-w-0">
-          <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-            <h2 class="card-title min-w-0 truncate" title="Top paths">Top paths</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Top paths">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Top paths">Top paths</h2>
           </div>
           {summary.top_paths.length === 0 ? (
             <EmptyState plain title="No paths recorded in this range">
               Paths your app serves will show up here.
             </EmptyState>
           ) : (
-            <div class="min-w-0 overflow-x-auto">
-              <table class="table table-fixed w-full">
+            <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+              <table class={`${table()} ${x(v.tableFixed, ui.wFull)}`}>
                 <colgroup>
                   <col />
-                  <col class="w-24" />
-                  <col class="w-20" />
+                  <col class={x(v.w24)} />
+                  <col class={x(v.w20)} />
                 </colgroup>
-                <thead>
-                  <tr>
-                    <th scope="col">Path</th>
-                    <th scope="col">Requests</th>
-                    <th scope="col">5xx</th>
+                <thead class={tableHeader()}>
+                  <tr class={tableRow()}>
+                    <th class={tableHead()} scope="col">Path</th>
+                    <th class={tableHead()} scope="col">Requests</th>
+                    <th class={tableHead()} scope="col">5xx</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class={tableBody()}>
                   {summary.top_paths.map((p) => (
-                    <tr key={p.path}>
-                      <td class="truncate font-mono" title={p.path}>
+                    <tr class={tableRow()} key={p.path}>
+                      <td class={`${tableCell()} ${x(ui.truncate, ui.fontMono)}`} title={p.path}>
                         {p.path}
                       </td>
-                      <td class="whitespace-nowrap">{p.requests.toLocaleString()}</td>
-                      <td class="whitespace-nowrap">{p.s5xx.toLocaleString()}</td>
+                      <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{p.requests.toLocaleString()}</td>
+                      <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{p.s5xx.toLocaleString()}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -883,23 +1115,23 @@ export function MetricsView({
           )}
         </div>
       </section>
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Traffic">
-        <div class="card-body min-w-0">
-          <div class="mb-3 flex min-w-0 items-center justify-between gap-3">
-            <h2 class="card-title min-w-0 truncate" title="Traffic">Traffic</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Traffic">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <div class={x(ui.mb3, ui.flex, ui.minW0, ui.itemsCenter, ui.justifyBetween, ui.gap3)}>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Traffic">Traffic</h2>
           </div>
           {summary.traffic.pageviews === 0 ? (
             <EmptyState plain title="No pageviews in this range">
               Document loads your app serves will show up here.
             </EmptyState>
           ) : (
-            <div class="flex min-w-0 flex-col gap-3">
-              <p class="m-0 text-sm opacity-60">
+            <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+              <p class={x(ui.m0, ui.textSm, ui.opacity60)}>
                 {summary.traffic.pageviews.toLocaleString()} pageviews ·{" "}
                 {summary.traffic.visitors.toLocaleString()} visitors. Script-free:
                 document loads only, no cookies, no script.
               </p>
-              <div class="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+              <div class={x(ui.minW0, v.gridMd2)}>
                 <TrafficList title="Pages" entries={summary.traffic.top.page} />
                 <TrafficList title="Referrers" entries={summary.traffic.top.referrer} />
                 <TrafficList title="UTM sources" entries={summary.traffic.top.utm_source} />
@@ -942,68 +1174,68 @@ export function ActionsView({
     );
   }
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Agent actions">
-      <div class="card-body min-w-0">
-        <div class="min-w-0 overflow-x-auto">
-          <table class="table table-fixed w-full min-w-[46rem]">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Agent actions">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+          <table class={`${table()} ${x(v.tableFixed, ui.wFull, v.minW46)}`}>
             <colgroup>
-              <col class="w-20" />
-              <col class="w-36" />
-              <col class="w-36" />
+              <col class={x(v.w20)} />
+              <col class={x(v.w36)} />
+              <col class={x(v.w36)} />
               <col />
-              <col class="w-24" />
-              <col class="w-20" />
+              <col class={x(v.w24)} />
+              <col class={x(v.w20)} />
             </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">Time</th>
-                <th scope="col">Client</th>
-                <th scope="col">Tool</th>
-                <th scope="col">Summary</th>
-                <th scope="col">Outcome</th>
-                <th scope="col">Duration</th>
+            <thead class={tableHeader()}>
+              <tr class={tableRow()}>
+                <th class={tableHead()} scope="col">Time</th>
+                <th class={tableHead()} scope="col">Client</th>
+                <th class={tableHead()} scope="col">Tool</th>
+                <th class={tableHead()} scope="col">Summary</th>
+                <th class={tableHead()} scope="col">Outcome</th>
+                <th class={tableHead()} scope="col">Duration</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={tableBody()}>
               {actions.map((a) => (
-                <tr key={a.id}>
-                  <td class="whitespace-nowrap" title={when(a.at)}>
+                <tr class={tableRow()} key={a.id}>
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`} title={when(a.at)}>
                     {timeAgo(a.at)}
                   </td>
-                  <td class="truncate" title={a.by}>{a.by}</td>
-                  <td class="truncate font-mono" title={a.tool}>{a.tool}</td>
-                  <td class="truncate" title={a.summary}>
+                  <td class={`${tableCell()} ${x(ui.truncate)}`} title={a.by}>{a.by}</td>
+                  <td class={`${tableCell()} ${x(ui.truncate, ui.fontMono)}`} title={a.tool}>{a.tool}</td>
+                  <td class={`${tableCell()} ${x(ui.truncate)}`} title={a.summary}>
                     {a.summary}
                   </td>
-                  <td class="min-w-0">
-                    <span class={`badge badge-soft ${outcomeBadge(a.outcome)}`} title={a.outcome}>
+                  <td class={`${tableCell()} ${x(ui.minW0)}`}>
+                    <span class={outcomeBadge(a.outcome)} title={a.outcome}>
                       {a.outcome}
                     </span>
                     {a.error_code && (
-                      <span class="block truncate font-mono opacity-60" title={a.error_code}>
+                      <span class={x(ui.block, ui.truncate, ui.fontMono, ui.opacity60)} title={a.error_code}>
                         {a.error_code}
                       </span>
                     )}
                   </td>
-                  <td class="whitespace-nowrap">{`${(a.duration_ms / 1000).toFixed(1)}s`}</td>
+                  <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{`${(a.duration_ms / 1000).toFixed(1)}s`}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
         {moreError && (
-          <p class="m-0 min-w-0 break-words opacity-60" role="alert">
+          <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)} role="alert">
             Couldn't load more actions: {moreError}
           </p>
         )}
         {next && (
           <button
             type="button"
-            class="btn mt-3"
+            class={`${button()} ${x(ui.mt3)}`}
             disabled={loadingMore}
             onclick={onMore}
           >
-            {loadingMore && <span class="loading loading-spinner loading-sm" aria-hidden="true" />}
+            {loadingMore && <span class={spinner({ size: "sm" })} aria-hidden="true" />}
             {loadingMore ? "Loading…" : "Load more"}
           </button>
         )}
@@ -1017,16 +1249,16 @@ export function ActionsView({
 
 function DeployRow({ deploy }: { deploy: ConsoleDeploy }) {
   return (
-    <li class="list-row min-w-0 text-[13px]">
-      <span class={`badge badge-soft ${statusBadge(deploy.status)} shrink-0`} title={deploy.status}>{deploy.status}</span>
-      <span class="shrink-0 truncate font-mono" title={deploy.sha}>
+    <li class={`${item()} ${x(ui.minW0, ui.textSm2)}`}>
+      <span class={`${statusBadge(deploy.status)} ${x(ui.shrink0)}`} title={deploy.status}>{deploy.status}</span>
+      <span class={x(ui.shrink0, ui.truncate, ui.fontMono)} title={deploy.sha}>
         {shortSha(deploy.sha)}
       </span>
       <CopyButton value={deploy.sha} label="Copy full SHA" />
-      <span class="shrink-0 whitespace-nowrap text-xs opacity-60" title={when(deploy.created_at)}>
+      <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)} title={when(deploy.created_at)}>
         {timeAgo(deploy.created_at)}
       </span>
-      <span class="shrink-0 whitespace-nowrap text-xs opacity-60">
+      <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)}>
         {deploy.duration_ms == null
           ? ""
           : `${(deploy.duration_ms / 1000).toFixed(1)}s`}
@@ -1124,36 +1356,36 @@ export function DeploysView({
   }
   const target = confirmTarget();
   return (
-    <div class="flex min-w-0 flex-col gap-3">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       {notice() && (
-        <div class="alert alert-success alert-soft min-w-0" role="status">
-          <span class="min-w-0 break-words">{notice()}</span>
+        <div class={`${alert()} ${x(v.toneSuccess, ui.minW0)}`} role="status">
+          <span class={x(ui.minW0, ui.breakWords)}>{notice()}</span>
         </div>
       )}
       {app.preview && (
-        <section class="border border-base-300 bg-base-100 min-w-0 rounded-box p-3" aria-label="Active preview">
-          <div class="flex min-w-0 flex-wrap items-center gap-2.5 text-sm">
-            <span class={`badge badge-soft ${statusBadge(app.preview.status)} shrink-0`} title={app.preview.status}>{app.preview.status}</span>
-            <span class="min-w-0 flex-1 truncate font-mono" title={app.preview.sha}>
+        <section class={x(v.bordered, ui.hairline, ui.surface, ui.minW0, v.roundedBox, ui.p3)} aria-label="Active preview">
+          <div class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, v.gap25, ui.textSm)}>
+            <span class={`${statusBadge(app.preview.status)} ${x(ui.shrink0)}`} title={app.preview.status}>{app.preview.status}</span>
+            <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={app.preview.sha}>
               Preview {shortSha(app.preview.sha)}
             </span>
-            <span class="shrink-0 whitespace-nowrap text-xs opacity-60" title={when(app.preview.updated_at)}>
+            <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)} title={when(app.preview.updated_at)}>
               {timeAgo(app.preview.updated_at)}
             </span>
           </div>
-          <div class="mt-2 flex min-w-0 items-center gap-2 text-[13px]">
-            <a class="link min-w-0 flex-1 truncate" href={app.preview.url} title={app.preview.url} target="_blank" rel="noreferrer">
+          <div class={x(ui.mt2, ui.flex, ui.minW0, ui.itemsCenter, ui.gap2, ui.textSm2)}>
+            <a class={x(v.link, ui.minW0, ui.flex1, ui.truncate)} href={app.preview.url} title={app.preview.url} target="_blank" rel="noreferrer">
               {app.preview.url}
             </a>
             <CopyButton value={app.preview.url} label="Copy preview URL" />
           </div>
-          <p class="m-0 mt-1 min-w-0 break-words text-xs opacity-60">
+          <p class={x(ui.m0, ui.mt1, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)}>
             Trial URL with a fresh, empty data namespace. Live is untouched until you promote.
           </p>
-          <div class="mt-2 flex min-w-0 flex-wrap gap-2">
+          <div class={x(ui.mt2, ui.flex, ui.minW0, ui.flexWrap, ui.gap2)}>
             <button
               type="button"
-              class="btn btn-sm btn-primary"
+              class={button({ size: "sm" })}
               disabled={busy()}
               onclick={() => confirmPreviewAction.set("promote")}
             >
@@ -1161,7 +1393,7 @@ export function DeploysView({
             </button>
             <button
               type="button"
-              class="btn btn-sm btn-outline"
+              class={button({ variant: "outline", size: "sm" })}
               disabled={busy()}
               onclick={() => confirmPreviewAction.set("discard")}
             >
@@ -1169,8 +1401,8 @@ export function DeploysView({
             </button>
           </div>
           {error() && confirmPreviewAction() && (
-            <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-              <span class="min-w-0 break-words">{error()}</span>
+            <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+              <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
             </div>
           )}
         </section>
@@ -1179,26 +1411,26 @@ export function DeploysView({
         const open = expanded.includes(d.deploy_id);
         const canRollback = d.status === "success" && d.sha !== liveSha;
         return (
-          <section class={`collapse collapse-arrow border border-base-300 bg-base-100 min-w-0 ${open ? "collapse-open" : "collapse-close"}`} key={d.deploy_id} aria-label={`Deploy ${shortSha(d.sha)}`}>
-            <div class="collapse-title flex min-w-0 items-center gap-2.5 text-sm">
+          <section class={`${collapsible()} ${x(ui.minW0, v.coll)}`} key={d.deploy_id} aria-label={`Deploy ${shortSha(d.sha)}`}>
+            <div class={x(v.collTitle, ui.flex, ui.minW0, ui.itemsCenter, v.gap25, ui.textSm)}>
               <button
                 type="button"
-                class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                class={x(ui.flex, ui.minW0, ui.flex1, ui.itemsCenter, v.gap25, ui.textLeft)}
                 aria-expanded={ariaState(open)}
                 onclick={() => onToggle(d.deploy_id)}
               >
-                <span class={`badge badge-soft ${statusBadge(d.status)} shrink-0`} title={d.status}>{d.status}</span>
-                <span class="min-w-0 flex-1 truncate font-mono" title={d.sha}>
+                <span class={`${statusBadge(d.status)} ${x(ui.shrink0)}`} title={d.status}>{d.status}</span>
+                <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={d.sha}>
                   {shortSha(d.sha)}
                 </span>
-                <span class="shrink-0 whitespace-nowrap text-xs opacity-60" title={when(d.created_at)}>
+                <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)} title={when(d.created_at)}>
                   {timeAgo(d.created_at)}
                 </span>
               </button>
               {canRollback && (
                 <button
                   type="button"
-                  class="btn btn-sm btn-ghost border-base-300 shrink-0"
+                  class={`${button({ variant: "ghost", size: "sm" })} ${x(ui.hairline, v.bordered, ui.shrink0)}`}
                   title={`Roll back to ${shortSha(d.sha)}`}
                   aria-label={`Roll back to ${shortSha(d.sha)}`}
                   onclick={() => confirmTarget.set(d)}
@@ -1206,45 +1438,48 @@ export function DeploysView({
                   Roll back
                 </button>
               )}
-              <span class="shrink-0 whitespace-nowrap text-xs opacity-60">
+              <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)}>
                 {d.duration_ms == null
                   ? ""
                   : `${(d.duration_ms / 1000).toFixed(1)}s`}
               </span>
+              <span class={x(open ? v.chevOpen : v.chev)} aria-hidden="true">
+                <ChevronDownIcon size={14} />
+              </span>
             </div>
             {open && (
-              <div class="collapse-content min-w-0">
-                <div class="flex min-w-0 flex-col gap-2 text-[13px]">
-                  <div class="flex min-w-0 gap-3">
-                    <span class="w-[90px] shrink-0 opacity-60">Commit</span>
-                    <span class="flex min-w-0 items-center gap-2">
-                      <span class="min-w-0 flex-1 truncate font-mono" title={d.sha}>{d.sha}</span>
+              <div class={x(v.collContent, ui.minW0)}>
+                <div class={x(ui.minW0, ui.flexCol, ui.gap2, ui.textSm2)}>
+                  <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                    <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Commit</span>
+                    <span class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={d.sha}>{d.sha}</span>
                       <CopyButton value={d.sha} label="Copy full SHA" />
                     </span>
                   </div>
-                  <div class="flex min-w-0 gap-3">
-                    <span class="w-[90px] shrink-0 opacity-60">Created</span>
-                    <span class="min-w-0 flex-1 truncate" title={when(d.created_at)}>{when(d.created_at)}</span>
+                  <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                    <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Created</span>
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)} title={when(d.created_at)}>{when(d.created_at)}</span>
                   </div>
-                  <div class="flex min-w-0 gap-3">
-                    <span class="w-[90px] shrink-0 opacity-60">Findings</span>
-                    <span class="min-w-0 flex-1 truncate">{d.findings_count}</span>
+                  <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                    <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Findings</span>
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>{d.findings_count}</span>
                   </div>
-                  <div class="flex min-w-0 gap-3">
-                    <span class="w-[90px] shrink-0 opacity-60">URL</span>
-                    <span class="flex min-w-0 items-center gap-2">
-                      <a class="link min-w-0 flex-1 break-all" href={app.url} title={app.url}>
+                  <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                    <span class={x(v.w90, ui.shrink0, ui.opacity60)}>URL</span>
+                    <span class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+                      <a class={x(v.link, ui.minW0, ui.flex1, ui.breakAll)} href={app.url} title={app.url}>
                         {app.url}
                       </a>
                       <CopyButton value={app.url} label="Copy app URL" />
                     </span>
                   </div>
-                  <div class="flex min-w-0 gap-3">
-                    <span class="w-[90px] shrink-0 opacity-60">Changes</span>
-                    <span class="min-w-0 flex-1">
+                  <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                    <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Changes</span>
+                    <span class={x(ui.minW0, ui.flex1)}>
                       <button
                         type="button"
-                        class="link"
+                        class={x(v.link)}
                         title={`Show what changed in ${d.sha}`}
                         onclick={() => onShowChanges(d.sha)}
                       >
@@ -1253,20 +1488,20 @@ export function DeploysView({
                     </span>
                   </div>
                   {d.message && (
-                    <p class="alert alert-error alert-soft m-0 min-w-0" role="alert">
-                      <span class="min-w-0 break-all" title={d.message}>{d.message}</span>
+                    <p class={`${alert({ variant: "destructive" })} ${x(ui.m0, ui.minW0)}`} role="alert">
+                      <span class={x(ui.minW0, ui.breakAll)} title={d.message}>{d.message}</span>
                     </p>
                   )}
                   {canRollback && (
-                    <div class="flex min-w-0 gap-3">
-                      <span class="w-[90px] shrink-0 opacity-60">Rollback</span>
-                      <span class="flex min-w-0 flex-1">
+                    <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                      <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Rollback</span>
+                      <span class={x(ui.flex, ui.minW0, ui.flex1)}>
                         <button
                           type="button"
-                          class="btn btn-sm btn-outline min-w-0 shrink-0"
+                          class={`${button({ variant: "outline", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
                           onclick={() => confirmTarget.set(d)}
                         >
-                          <span class="truncate">Roll back to this version</span>
+                          <span class={x(ui.truncate)}>Roll back to this version</span>
                         </button>
                       </span>
                     </div>
@@ -1278,29 +1513,30 @@ export function DeploysView({
         );
       })}
       {target && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Confirm rollback">
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={target.sha}>
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Confirm rollback">
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => confirmTarget.set(null)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={target.sha}>
               Roll back to {shortSha(target.sha)}?
             </h3>
             {target.message && (
-              <p class="mb-2 min-w-0 truncate text-sm opacity-70" title={target.message}>
+              <p class={x(ui.mb2, ui.minW0, ui.truncate, ui.textSm, ui.opacity70)} title={target.message}>
                 {target.message}
               </p>
             )}
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Makes a new commit restoring this version's files, then deploys
               it. Counts against today's rollback budget.
             </p>
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => confirmTarget.set(null)}
               >
@@ -1308,7 +1544,7 @@ export function DeploysView({
               </button>
               <button
                 type="button"
-                class="btn btn-error"
+                class={button({ variant: "destructive" })}
                 disabled={busy()}
                 onclick={() => void rollback(target)}
               >
@@ -1316,31 +1552,29 @@ export function DeploysView({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => confirmTarget.set(null)}>
-            Close
-          </button>
         </div>
       )}
       {confirmPreviewAction() === "promote" && app.preview && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Confirm promote">
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={app.preview.sha}>
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Confirm promote">
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => confirmPreviewAction.set(null)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={app.preview.sha}>
               Promote preview {shortSha(app.preview.sha)} to live?
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Fast-forwards main to the preview commit and deploys it
               normally. The preview goes away and the live URL serves the
               promoted version.
             </p>
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => confirmPreviewAction.set(null)}
               >
@@ -1348,7 +1582,7 @@ export function DeploysView({
               </button>
               <button
                 type="button"
-                class="btn btn-primary"
+                class={button()}
                 disabled={busy()}
                 onclick={() => void promote()}
               >
@@ -1356,30 +1590,28 @@ export function DeploysView({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => confirmPreviewAction.set(null)}>
-            Close
-          </button>
         </div>
       )}
       {confirmPreviewAction() === "discard" && app.preview && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Confirm discard">
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={app.preview.sha}>
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Confirm discard">
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => confirmPreviewAction.set(null)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={app.preview.sha}>
               Discard preview {shortSha(app.preview.sha)}?
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Stops the preview fleet and removes its trial state. Live is
               untouched.
             </p>
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => confirmPreviewAction.set(null)}
               >
@@ -1387,7 +1619,7 @@ export function DeploysView({
               </button>
               <button
                 type="button"
-                class="btn btn-error"
+                class={button({ variant: "destructive" })}
                 disabled={busy()}
                 onclick={() => void discard()}
               >
@@ -1395,9 +1627,6 @@ export function DeploysView({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => confirmPreviewAction.set(null)}>
-            Close
-          </button>
         </div>
       )}
     </div>
@@ -1505,10 +1734,10 @@ export function SecretsView({
   const replacing = replaceTarget();
   const removing = removeTarget();
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <section class="card card-border bg-base-100 min-w-0" aria-label="About secrets">
-        <div class="card-body min-w-0">
-          <p class="m-0 min-w-0 break-words opacity-60">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="About secrets">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.opacity60)}>
             Add them here or have your agent set them over MCP. Values are
             write-only: they're encrypted on the server, never shown again, and
             reach the app as Worker env vars when it redeploys.
@@ -1516,25 +1745,25 @@ export function SecretsView({
         </div>
       </section>
       {notice() && (
-        <div class="alert alert-success alert-soft min-w-0" role="status">
-          <span class="min-w-0 break-words">{notice()}</span>
+        <div class={`${alert()} ${x(v.toneSuccess, ui.minW0)}`} role="status">
+          <span class={x(ui.minW0, ui.breakWords)}>{notice()}</span>
         </div>
       )}
       {error() && !replacing && !removing && (
-        <div class="alert alert-error alert-soft min-w-0" role="alert">
-          <span class="min-w-0 break-words">{error()}</span>
+        <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
+          <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
         </div>
       )}
       {canWrite ? (
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Add secret">
-        <div class="card-body min-w-0">
-          <h2 class="card-title min-w-0 truncate" title="Add secret">Add secret</h2>
-          <div class="mt-1 flex min-w-0 flex-col gap-2 sm:flex-row">
-            <label class="form-control min-w-0 flex-1">
-              <span class="label"><span class="label-text">Name</span></span>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Add secret">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Add secret">Add secret</h2>
+          <div class={x(ui.mt1, ui.minW0, v.rowSm)}>
+            <label class={`${field()} ${x(ui.minW0, ui.flex1)}`}>
+              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}><span class={x(ui.textSm)}>Name</span></span>
               <input
                 type="text"
-                class="input input-bordered w-full min-w-0 font-mono"
+                class={`${input()} ${x(ui.wFull, ui.minW0, ui.fontMono)}`}
                 placeholder="API_KEY"
                 autocomplete="off"
                 spellcheck={false}
@@ -1543,12 +1772,12 @@ export function SecretsView({
                 oninput={(e: Event) => name.set((e.target as HTMLInputElement).value.toUpperCase())}
               />
             </label>
-            <label class="form-control min-w-0 flex-1">
-              <span class="label"><span class="label-text">Value</span></span>
-              <span class="join w-full min-w-0">
+            <label class={`${field()} ${x(ui.minW0, ui.flex1)}`}>
+              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}><span class={x(ui.textSm)}>Value</span></span>
+              <span class={`${buttonGroup()} ${x(ui.wFull, ui.minW0)}`}>
                 <input
                   type={showValue() ? "text" : "password"}
-                  class="input input-bordered join-item min-w-0 flex-1 font-mono"
+                  class={`${input()} ${x(ui.minW0, ui.flex1, ui.fontMono)}`}
                   placeholder="Write-only, never shown again"
                   autocomplete="new-password"
                   value={value()}
@@ -1557,7 +1786,7 @@ export function SecretsView({
                 />
                 <button
                   type="button"
-                  class="btn btn-square join-item shrink-0"
+                  class={`${button({ size: "icon" })} ${x(ui.shrink0)}`}
                   aria-label={showValue() ? "Hide value" : "Show value"}
                   aria-pressed={ariaState(showValue())}
                   disabled={busy()}
@@ -1568,13 +1797,13 @@ export function SecretsView({
               </span>
             </label>
           </div>
-          <p class="m-0 min-w-0 truncate text-xs opacity-60" title="Names match ^[A-Z_][A-Z0-9_]{0,63}$; values are at most 4 KiB.">
+          <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title="Names match ^[A-Z_][A-Z0-9_]{0,63}$; values are at most 4 KiB.">
             Names match ^[A-Z_][A-Z0-9_]&#123;0,63&#125;$, values at most 4 KiB.
           </p>
-          <div class="mt-2 min-w-0">
+          <div class={x(ui.mt2, ui.minW0)}>
             <button
               type="button"
-              class="btn btn-primary btn-sm shrink-0"
+              class={`${button({ size: "sm" })} ${x(ui.shrink0)}`}
               disabled={!name().trim() || !value() || busy()}
               onclick={() => void addSecret()}
             >
@@ -1584,8 +1813,8 @@ export function SecretsView({
         </div>
       </section>
       ) : (
-        <div class="alert alert-info alert-soft min-w-0" role="note">
-          <span class="min-w-0 break-words">
+        <div class={`${alert()} ${x(v.toneInfo, ui.minW0)}`} role="note">
+          <span class={x(ui.minW0, ui.breakWords)}>
             Secret values stay hidden and only the app owner can add or remove
             them. Ask the owner to add anything this app needs.
           </span>
@@ -1598,49 +1827,49 @@ export function SecretsView({
             : "Nothing here yet. Ask the app owner to add the secrets this app needs."}
         </EmptyState>
       ) : (
-        <section class="card card-border bg-base-100 min-w-0" aria-label="Secrets">
-          <div class="card-body min-w-0">
-            <div class="min-w-0 overflow-x-auto">
-              <table class="table table-fixed w-full">
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="Secrets">
+          <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+            <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+              <table class={`${table()} ${x(v.tableFixed, ui.wFull)}`}>
                 {canWrite ? (
                   <colgroup>
                     <col />
-                    <col class="w-28" />
-                    <col class="w-36" />
+                    <col class={x(v.w28)} />
+                    <col class={x(v.w36)} />
                   </colgroup>
                 ) : (
                   <colgroup>
                     <col />
-                    <col class="w-28" />
+                    <col class={x(v.w28)} />
                   </colgroup>
                 )}
-                <thead>
-                  <tr>
-                    <th scope="col">Name</th>
-                    <th scope="col">Updated</th>
+                <thead class={tableHeader()}>
+                  <tr class={tableRow()}>
+                    <th class={tableHead()} scope="col">Name</th>
+                    <th class={tableHead()} scope="col">Updated</th>
                     {canWrite ? (
-                      <th scope="col"><span class="sr-only">Actions</span></th>
+                      <th class={tableHead()} scope="col"><span class={`${tableHead()} ${x(ui.srOnly)}`}>Actions</span></th>
                     ) : null}
                   </tr>
                 </thead>
-                <tbody>
+                <tbody class={tableBody()}>
                   {secrets.map((s) => (
-                    <tr key={s.name}>
-                      <td class="min-w-0">
-                        <span class="flex min-w-0 items-center gap-2">
-                          <span class="min-w-0 flex-1 truncate font-mono" title={s.name}>{s.name}</span>
+                    <tr class={tableRow()} key={s.name}>
+                      <td class={`${tableCell()} ${x(ui.minW0)}`}>
+                        <span class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+                          <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={s.name}>{s.name}</span>
                           <CopyButton value={s.name} label={`Copy ${s.name}`} />
                         </span>
                       </td>
-                      <td class="whitespace-nowrap" title={when(s.updated_at)}>
+                      <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`} title={when(s.updated_at)}>
                         {timeAgo(s.updated_at)}
                       </td>
                       {canWrite ? (
-                        <td class="whitespace-nowrap">
-                          <span class="flex items-center justify-end gap-1">
+                        <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>
+                          <span class={x(ui.flex, ui.itemsCenter, ui.justifyEnd, ui.gap1)}>
                             <button
                               type="button"
-                              class="btn btn-ghost btn-xs shrink-0"
+                              class={`${button({ variant: "ghost", size: "xs" })} ${x(ui.shrink0)}`}
                               disabled={busy()}
                               onclick={() => {
                                 error.set(null);
@@ -1653,7 +1882,7 @@ export function SecretsView({
                             </button>
                             <button
                               type="button"
-                              class="btn btn-ghost btn-xs shrink-0 text-error"
+                              class={`${button({ variant: "ghost", size: "xs" })} ${x(ui.shrink0, ui.dangerText)}`}
                               disabled={busy()}
                               onclick={() => {
                                 error.set(null);
@@ -1674,21 +1903,22 @@ export function SecretsView({
         </section>
       )}
       {replacing && canWrite && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Replace ${replacing}`}>
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate font-mono text-base font-semibold" title={replacing}>
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label={`Replace ${replacing}`}>
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => replaceTarget.set(null)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.fontMono, ui.textBase, ui.fontSemibold)} title={replacing}>
               Replace {replacing}
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               The old value stops working on the next deploy. The new value is
               write-only and never shown again.
             </p>
-            <label class="form-control mt-3 min-w-0">
-              <span class="label"><span class="label-text">New value</span></span>
-              <span class="join w-full min-w-0">
+            <label class={`${field()} ${x(ui.mt3, ui.minW0)}`}>
+              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}><span class={x(ui.textSm)}>New value</span></span>
+              <span class={`${buttonGroup()} ${x(ui.wFull, ui.minW0)}`}>
                 <input
                   type={showReplace() ? "text" : "password"}
-                  class="input input-bordered join-item min-w-0 flex-1 font-mono"
+                  class={`${input()} ${x(ui.minW0, ui.flex1, ui.fontMono)}`}
                   placeholder="New value"
                   autocomplete="new-password"
                   value={replaceValue()}
@@ -1697,7 +1927,7 @@ export function SecretsView({
                 />
                 <button
                   type="button"
-                  class="btn btn-square join-item shrink-0"
+                  class={`${button({ size: "icon" })} ${x(ui.shrink0)}`}
                   aria-label={showReplace() ? "Hide value" : "Show value"}
                   aria-pressed={ariaState(showReplace())}
                   disabled={busy()}
@@ -1708,14 +1938,14 @@ export function SecretsView({
               </span>
             </label>
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => replaceTarget.set(null)}
               >
@@ -1723,7 +1953,7 @@ export function SecretsView({
               </button>
               <button
                 type="button"
-                class="btn btn-primary"
+                class={button()}
                 disabled={!replaceValue() || busy()}
                 onclick={() => void replaceSecret()}
               >
@@ -1731,29 +1961,27 @@ export function SecretsView({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => replaceTarget.set(null)}>
-            Close
-          </button>
         </div>
       )}
       {removing && canWrite && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={`Remove ${removing}`}>
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate font-mono text-base font-semibold" title={removing}>
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label={`Remove ${removing}`}>
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => removeTarget.set(null)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.fontMono, ui.textBase, ui.fontSemibold)} title={removing}>
               Remove {removing}?
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               The app loses this secret on the next deploy. This cannot be undone.
             </p>
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => removeTarget.set(null)}
               >
@@ -1761,7 +1989,7 @@ export function SecretsView({
               </button>
               <button
                 type="button"
-                class="btn btn-error"
+                class={button({ variant: "destructive" })}
                 disabled={busy()}
                 onclick={() => void removeSecret()}
               >
@@ -1769,9 +1997,6 @@ export function SecretsView({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => removeTarget.set(null)}>
-            Close
-          </button>
         </div>
       )}
     </div>
@@ -1786,19 +2011,20 @@ export function SecretsView({
 // card renders only for the app owner.
 
 function domainBadge(status: string): string {
+  const base = badge({ variant: "outline" });
   if (status === "active") {
-    return "badge-success";
+    return `${base} ${x(v.toneSuccess)}`;
   }
   if (status === "failed") {
-    return "badge-error";
+    return `${base} ${x(v.toneError)}`;
   }
-  return "badge-warning";
+  return `${base} ${x(v.toneWarning)}`;
 }
 
-// `tooltip-left` on the copy buttons: they sit flush against the card's
-// right edge, and a centered bubble would widen the scrollable overflow
-// area past the card and draw a page scrollbar.
-const copyLeftClass = "btn btn-ghost btn-square btn-xs tooltip tooltip-left shrink-0";
+// Copy buttons inside scrollable rows: ghost icon buttons. (The old
+// `tooltip-left` bubble came from daisyUI CSS, which is gone; the CopyButton
+// tooltip now depends on its own migration in `common.tsx`.)
+const copyLeftClass = `${button({ variant: "ghost", size: "iconSm" })} ${x(ui.shrink0)}`;
 
 export function DomainsCard({
   slug,
@@ -1844,22 +2070,22 @@ export function DomainsCard({
   const working = busy() !== null;
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Custom domain">
-      <div class="card-body min-w-0">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 class="card-title m-0 min-w-0 flex-1 truncate text-base">Custom domain</h2>
-          {!isPro && <span class="badge badge-soft badge-info shrink-0">Pro</span>}
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Custom domain">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>Custom domain</h2>
+          {!isPro && <span class={`${badge({ variant: "outline" })} ${x(v.toneInfo, ui.shrink0)}`}>Pro</span>}
         </div>
         {failure() && (
-          <div class="alert alert-error alert-soft mt-3" role="alert">
-            <span class="min-w-0 break-words">{failure()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{failure()}</span>
           </div>
         )}
         {!domain && (
-          <div class="mt-3 min-w-0">
+          <div class={x(ui.mt3, ui.minW0)}>
             {isPro ? (
               <form
-                class="flex min-w-0 flex-col gap-2"
+                class={x(ui.minW0, ui.flexCol, ui.gap2)}
                 onsubmit={(e: Event) => {
                   e.preventDefault();
                   const name = hostname().trim();
@@ -1869,14 +2095,14 @@ export function DomainsCard({
                   void run("add", () => onAdd(name));
                 }}
               >
-                <label class="form-control min-w-0">
-                  <span class="label-text mb-1 block text-[13px] opacity-60">
+                <label class={`${field()} ${x(ui.minW0)}`}>
+                  <span class={x(ui.textSm, ui.mb1, ui.block, ui.textSm2, ui.opacity60)}>
                     One per app, e.g. shop.example.com. Point a CNAME at the
                     target shown after adding, then wait for validation.
                   </span>
                   <input
                     type="text"
-                    class="input input-bordered w-full min-w-0"
+                    class={`${input()} ${x(ui.wFull, ui.minW0)}`}
                     placeholder="shop.example.com"
                     value={hostname()}
                     oninput={(e: Event) => hostname.set((e.target as HTMLInputElement).value)}
@@ -1885,14 +2111,14 @@ export function DomainsCard({
                 </label>
                 <button
                   type="submit"
-                  class="btn btn-primary btn-sm w-fit"
+                  class={`${button({ size: "sm" })} ${x(v.wFit)}`}
                   disabled={working || !hostname().trim()}
                 >
                   {busy() === "add" ? "Adding…" : "Add domain"}
                 </button>
               </form>
             ) : (
-              <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
                 Custom domains need Outer Pro — one per app. Upgrade in
                 billing, then add your hostname here (or ask your agent to
                 call `add_domain`).
@@ -1901,34 +2127,34 @@ export function DomainsCard({
           </div>
         )}
         {domain && (
-          <div class="mt-3 flex min-w-0 flex-col gap-3">
-            <div class="flex min-w-0 flex-wrap items-center gap-2">
-              <span class="min-w-0 flex-1 truncate font-mono text-base" title={domain.hostname}>
+          <div class={x(ui.mt3, ui.minW0, ui.flexCol, ui.gap3)}>
+            <div class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+              <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono, ui.textBase)} title={domain.hostname}>
                 {domain.hostname}
               </span>
-              <span class={`badge badge-soft shrink-0 ${domainBadge(domain.status)}`} title={domain.ssl_status ? `certificate: ${domain.ssl_status}` : domain.status}>
+              <span class={`${domainBadge(domain.status)} ${x(ui.shrink0)}`} title={domain.ssl_status ? `certificate: ${domain.ssl_status}` : domain.status}>
                 {domain.status}
               </span>
             </div>
             {domain.status === "failed" && domain.reason && (
-              <p class="m-0 min-w-0 break-words text-[13px] opacity-70">{domain.reason}</p>
+              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity70)}>{domain.reason}</p>
             )}
             {domain.status !== "active" && (
-              <dl class="m-0 flex min-w-0 flex-col gap-2 rounded-lg bg-base-200 p-3">
-                <div class="flex min-w-0 gap-3 text-[13px]">
-                  <dt class="w-[52px] shrink-0 font-mono opacity-60">CNAME</dt>
-                  <dd class="m-0 flex min-w-0 flex-1 items-center gap-2">
-                    <span class="min-w-0 flex-1 truncate font-mono" title={`${domain.hostname} → ${domain.cname_target}`}>
+              <dl class={x(ui.m0, ui.minW0, ui.flexCol, ui.gap2, ui.roundedLg, ui.sunken, ui.p3)}>
+                <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+                  <dt class={x(v.w52, ui.shrink0, ui.fontMono, ui.opacity60)}>CNAME</dt>
+                  <dd class={x(ui.m0, ui.flex, ui.minW0, ui.flex1, ui.itemsCenter, ui.gap2)}>
+                    <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={`${domain.hostname} → ${domain.cname_target}`}>
                       {domain.hostname} → {domain.cname_target}
                     </span>
                     <CopyButton value={domain.cname_target} label="Copy CNAME target" class={copyLeftClass} />
                   </dd>
                 </div>
                 {domain.txt_records.map((rec) => (
-                  <div class="flex min-w-0 gap-3 text-[13px]" key={rec.name}>
-                    <dt class="w-[52px] shrink-0 font-mono opacity-60">TXT</dt>
-                    <dd class="m-0 flex min-w-0 flex-1 items-center gap-2">
-                      <span class="min-w-0 flex-1 truncate font-mono" title={`${rec.name}: ${rec.value}`}>
+                  <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)} key={rec.name}>
+                    <dt class={x(v.w52, ui.shrink0, ui.fontMono, ui.opacity60)}>TXT</dt>
+                    <dd class={x(ui.m0, ui.flex, ui.minW0, ui.flex1, ui.itemsCenter, ui.gap2)}>
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={`${rec.name}: ${rec.value}`}>
                         {rec.name}: {rec.value}
                       </span>
                       <CopyButton value={rec.value} label={`Copy TXT value for ${rec.name}`} class={copyLeftClass} />
@@ -1937,10 +2163,10 @@ export function DomainsCard({
                 ))}
               </dl>
             )}
-            <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <div class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
               <button
                 type="button"
-                class="btn btn-sm"
+                class={button({ size: "sm" })}
                 disabled={working}
                 onclick={() => void run("refresh", onRefresh)}
               >
@@ -1948,7 +2174,7 @@ export function DomainsCard({
               </button>
               <button
                 type="button"
-                class="btn btn-sm btn-error btn-soft"
+                class={`${button({ variant: "outline", size: "sm" })} ${x(v.toneError)}`}
                 disabled={working}
                 onclick={() => confirmRemove.set(true)}
               >
@@ -1958,19 +2184,19 @@ export function DomainsCard({
           </div>
         )}
         {confirmRemove() && domain && (
-          <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Remove custom domain">
-            <div class="modal-box min-w-0">
-              <h3 class="m-0 min-w-0 truncate text-base font-semibold" title={domain.hostname}>
+          <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Remove custom domain">
+            <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+              <h3 class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={domain.hostname}>
                 Remove {domain.hostname}?
               </h3>
-              <p class="min-w-0 break-words text-[13px] opacity-70">
+              <p class={x(ui.minW0, ui.breakWords, ui.textSm2, ui.opacity70)}>
                 The hostname stops serving {slug} immediately, its Cloudflare
                 certificate is deleted, and cached pages are purged.
               </p>
-              <div class="modal-action">
+              <div class={dialogFooter()}>
                 <button
                   type="button"
-                  class="btn btn-sm"
+                  class={button({ size: "sm" })}
                   disabled={busy() === "remove"}
                   onclick={() => confirmRemove.set(false)}
                 >
@@ -1978,7 +2204,7 @@ export function DomainsCard({
                 </button>
                 <button
                   type="button"
-                  class="btn btn-sm btn-error"
+                  class={button({ variant: "destructive", size: "sm" })}
                   disabled={busy() === "remove"}
                   onclick={() => {
                     void run("remove", onRemove).then(() => {
@@ -2029,10 +2255,10 @@ export function CollaboratorsCard({
   }
   if (panel.kind === "error") {
     return (
-      <div class="flex min-w-0 flex-col gap-3">
+      <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
         <Err message={panel.message} />
-        <div class="min-w-0">
-          <button type="button" class="btn btn-sm" onclick={onRetry}>
+        <div class={x(ui.minW0)}>
+          <button type="button" class={button({ size: "sm" })} onclick={onRetry}>
             Retry
           </button>
         </div>
@@ -2081,43 +2307,43 @@ export function CollaboratorsCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Collaborators">
-      <div class="card-body min-w-0">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 class="card-title m-0 min-w-0 flex-1 text-base">Collaborators</h2>
-          <span class="badge badge-soft badge-sm shrink-0" title={`${entries.length} of 10 collaborator slots used`}>
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Collaborators">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.textBase)}`}>Collaborators</h2>
+          <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, ui.shrink0)}`} title={`${entries.length} of 10 collaborator slots used`}>
             {entries.length} / 10
           </span>
           {isOwner && !isPro && (
-            <span class="badge badge-soft badge-sm badge-primary shrink-0" title="Collaborators are a Pro feature">
+            <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, ui.shrink0)}`} title="Collaborators are a Pro feature">
               Pro
             </span>
           )}
         </div>
         {isOwner && !isPro && (
-          <p class="m-0 min-w-0 text-sm opacity-60">
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
             Collaborators are a Pro feature. Upgrade to Pro to invite people to
             your apps — up to 10 per app.
           </p>
         )}
         {!isOwner && (
-          <p class="m-0 min-w-0 text-sm opacity-60">
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
             Shared with you — you can change this app, but only the owner
             manages collaborators.
           </p>
         )}
         {isOwner && (
-          <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
-            <label class="form-control min-w-0 flex-1" for="collab-email">
-              <span class="label min-w-0">
-                <span class="label-text truncate" title="The collaborator's email: they get an invite email and the app shows in their list once they sign in">
+          <div class={x(ui.minW0, v.rowSmEnd)}>
+            <label class={`${field()} ${x(ui.minW0, ui.flex1)}`} for="collab-email">
+              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.minW0)}>
+                <span class={x(ui.textSm, ui.truncate)} title="The collaborator's email: they get an invite email and the app shows in their list once they sign in">
                   Email to invite
                 </span>
               </span>
               <input
                 type="email"
                 id="collab-email"
-                class="input input-bordered w-full min-w-0"
+                class={`${input()} ${x(ui.wFull, ui.minW0)}`}
                 maxlength="320"
                 placeholder="friend@example.com"
                 disabled={busy() || !isPro}
@@ -2125,7 +2351,7 @@ export function CollaboratorsCard({
             </label>
             <button
               type="button"
-              class="btn btn-neutral min-w-0 shrink-0"
+              class={`${button({ variant: "secondary" })} ${x(ui.minW0, ui.shrink0)}`}
               disabled={busy() || !isPro}
               title={isPro ? "Invite this address" : "Collaborators are a Pro feature"}
               onclick={() => void invite()}
@@ -2135,13 +2361,13 @@ export function CollaboratorsCard({
           </div>
         )}
         {isOwner && (
-          <p class="m-0 min-w-0 text-sm opacity-60">
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
             Collaborators can change and deploy the code, and every deploy makes the app's
             secrets available to that code as env vars — so they can read every secret.
           </p>
         )}
         {error() && (
-          <p class="m-0 min-w-0 break-words text-sm text-error" role="alert">
+          <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
             {error()}
           </p>
         )}
@@ -2152,46 +2378,46 @@ export function CollaboratorsCard({
               : "Nobody else has been invited to this app."}
           </EmptyState>
         ) : (
-          <div class="min-w-0 overflow-x-auto">
-            <table class="table table-fixed w-full">
+          <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+            <table class={`${table()} ${x(v.tableFixed, ui.wFull)}`}>
               <colgroup>
                 <col />
-                <col class="w-24" />
-                <col class="hidden w-24 sm:table-column" />
-                {isOwner && <col class="w-20" />}
+                <col class={x(v.w24)} />
+                <col class={x(v.colSm)} />
+                {isOwner && <col class={x(v.w20)} />}
               </colgroup>
-              <thead>
-                <tr>
-                  <th scope="col">Email</th>
-                  <th scope="col">Status</th>
-                  <th scope="col" class="hidden sm:table-cell">Added</th>
-                  {isOwner && <th scope="col"><span class="sr-only">Remove</span></th>}
+              <thead class={tableHeader()}>
+                <tr class={tableRow()}>
+                  <th class={tableHead()} scope="col">Email</th>
+                  <th class={tableHead()} scope="col">Status</th>
+                  <th scope="col" class={`${tableHead()} ${x(v.cellSm)}`}>Added</th>
+                  {isOwner && <th class={tableHead()} scope="col"><span class={x(ui.srOnly)}>Remove</span></th>}
                 </tr>
               </thead>
-              <tbody>
+              <tbody class={tableBody()}>
                 {entries.map((entry) => (
-                  <tr key={entry.email}>
-                    <td class="min-w-0">
-                      <span class="block min-w-0 truncate" title={entry.email}>
+                  <tr class={tableRow()} key={entry.email}>
+                    <td class={`${tableCell()} ${x(ui.minW0)}`}>
+                      <span class={x(ui.block, ui.minW0, ui.truncate)} title={entry.email}>
                         {entry.email}
                       </span>
                     </td>
-                    <td>
+                    <td class={tableCell()}>
                       <span
-                        class={`badge badge-soft badge-sm ${entry.status === "joined" ? "badge-success" : "badge-info"}`}
+                        class={`${badge({ variant: "outline" })} ${x(v.badgeSm, entry.status === "joined" ? v.toneSuccess : v.toneInfo)}`}
                         title={entry.status === "joined" ? "Signed in and linked" : "Invited, hasn't signed in yet"}
                       >
                         {entry.status === "joined" ? "Joined" : "Pending"}
                       </span>
                     </td>
-                    <td class="hidden whitespace-nowrap sm:table-cell" title={when(entry.added_at)}>
+                    <td class={`${tableCell()} ${x(ui.whitespaceNowrap, v.cellSm)}`} title={when(entry.added_at)}>
                       {timeAgo(entry.added_at)}
                     </td>
                     {isOwner && (
-                      <td class="text-right">
+                      <td class={`${tableCell()} ${x(ui.textRight)}`}>
                         <button
                           type="button"
-                          class="btn btn-ghost btn-xs shrink-0"
+                          class={`${button({ variant: "ghost", size: "xs" })} ${x(ui.shrink0)}`}
                           disabled={busy()}
                           title={`Remove ${entry.email}`}
                           aria-label={`Remove ${entry.email}`}
@@ -2208,19 +2434,19 @@ export function CollaboratorsCard({
           </div>
         )}
         {confirming() && (
-          <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Confirm removal">
-            <div class="modal-box min-w-0">
-              <h3 class="m-0 min-w-0 truncate text-base font-semibold" title={`Remove ${confirming()}`}>
+          <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Confirm removal">
+            <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+              <h3 class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={`Remove ${confirming()}`}>
                 Remove {confirming()}?
               </h3>
-              <p class="min-w-0 break-words py-3 text-sm opacity-70">
+              <p class={x(ui.minW0, ui.breakWords, ui.py3, ui.textSm, ui.opacity70)}>
                 They lose access to {app.slug} immediately. They keep their
                 Outer account and can be re-invited later.
               </p>
-              <div class="modal-action">
+              <div class={dialogFooter()}>
                 <button
                   type="button"
-                  class="btn btn-ghost"
+                  class={button({ variant: "ghost" })}
                   disabled={busy()}
                   onclick={() => confirming.set(null)}
                 >
@@ -2228,7 +2454,7 @@ export function CollaboratorsCard({
                 </button>
                 <button
                   type="button"
-                  class="btn btn-error"
+                  class={button({ variant: "destructive" })}
                   disabled={busy()}
                   onclick={() => void remove(confirming() ?? "")}
                 >
@@ -2273,48 +2499,48 @@ export function SettingsView({
   onRetryDomains: () => void;
 }) {
   return (
-    <div class="flex min-w-0 flex-col gap-3">
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Settings">
-        <div class="card-body min-w-0">
-          <dl class="m-0 flex min-w-0 flex-col gap-2">
-            <div class="flex min-w-0 gap-3 text-[13px]">
-              <dt class="w-[90px] shrink-0 opacity-60">App</dt>
-              <dd class="m-0 flex min-w-0 items-center gap-2">
-                <span class="min-w-0 flex-1 truncate font-mono" title={app.slug}>{app.slug}</span>
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Settings">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <dl class={x(ui.m0, ui.minW0, ui.flexCol, ui.gap2)}>
+            <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+              <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>App</dt>
+              <dd class={x(ui.m0, ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+                <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={app.slug}>{app.slug}</span>
                 <CopyButton value={app.slug} label="Copy app slug" />
               </dd>
             </div>
-            <div class="flex min-w-0 gap-3 text-[13px]">
-              <dt class="w-[90px] shrink-0 opacity-60">URL</dt>
-              <dd class="m-0 flex min-w-0 items-center gap-2">
-                <a class="link min-w-0 flex-1 truncate" href={app.url} title={app.url}>
+            <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+              <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>URL</dt>
+              <dd class={x(ui.m0, ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+                <a class={x(v.link, ui.minW0, ui.flex1, ui.truncate)} href={app.url} title={app.url}>
                   {app.url}
                 </a>
                 <CopyButton value={app.url} label="Copy app URL" />
               </dd>
             </div>
-            <div class="flex min-w-0 gap-3 text-[13px]">
-              <dt class="w-[90px] shrink-0 opacity-60">Status</dt>
-              <dd class="m-0 min-w-0 flex-1">
-                <span class={`badge badge-soft ${statusBadge(app.status)}`} title={app.status}>
+            <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+              <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>Status</dt>
+              <dd class={x(ui.m0, ui.minW0, ui.flex1)}>
+                <span class={statusBadge(app.status)} title={app.status}>
                   {app.status}
                 </span>
               </dd>
             </div>
-            <div class="flex min-w-0 gap-3 text-[13px]">
-              <dt class="w-[90px] shrink-0 opacity-60">Your role</dt>
-              <dd class="m-0 min-w-0 flex-1 truncate" title={app.role}>{app.role}</dd>
+            <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+              <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>Your role</dt>
+              <dd class={x(ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={app.role}>{app.role}</dd>
             </div>
-            <div class="flex min-w-0 gap-3 text-[13px]">
-              <dt class="w-[90px] shrink-0 opacity-60">Last request</dt>
-              <dd class="m-0 min-w-0 flex-1 truncate" title={app.last_request_at ? when(app.last_request_at) : ""}>
+            <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+              <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>Last request</dt>
+              <dd class={x(ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={app.last_request_at ? when(app.last_request_at) : ""}>
                 {app.last_request_at ? timeAgo(app.last_request_at) : "never"}
               </dd>
             </div>
             {app.deletes_at != null && (
-              <div class="flex min-w-0 gap-3 text-[13px]">
-                <dt class="w-[90px] shrink-0 opacity-60">Deletes</dt>
-                <dd class="m-0 min-w-0 flex-1 truncate" title={when(app.deletes_at)}>
+              <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
+                <dt class={x(v.w90, ui.shrink0, ui.opacity60)}>Deletes</dt>
+                <dd class={x(ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={when(app.deletes_at)}>
                   {timeAgo(app.deletes_at)}
                 </dd>
               </div>
@@ -2389,30 +2615,30 @@ function VisibilityCard({
     title: string,
     explainer: string,
     disabled: boolean,
-    badge: string | null,
+    badgeText: string | null,
   ) {
     return (
       <label
-        class={`flex min-w-0 cursor-pointer items-start gap-3 rounded-box border border-base-300 p-3${disabled ? " opacity-60" : ""}`}
+        class={`${x(ui.flex, ui.minW0, ui.cursorPointer, ui.itemsStart, ui.gap3, v.roundedBox, v.bordered, ui.hairline, ui.p3)}${disabled ? ` ${x(ui.opacity60)}` : ""}`}
       >
-        <input
-          type="radio"
-          name={`visibility-${app.slug}`}
-          class="radio mt-0.5 shrink-0"
-          checked={app.visibility === value}
+        <Radio
+          value={value}
           disabled={disabled || pending() !== null}
-          onchange={() => void change(value)}
-        />
-        <span class="min-w-0 flex-1">
-          <span class="flex min-w-0 flex-wrap items-center gap-2">
-            <strong class="min-w-0 truncate">{title}</strong>
-            {badge && (
-              <span class="badge badge-soft badge-info badge-sm shrink-0" title={badge}>
-                {badge}
+          aria-label={title}
+          class={(s) => `${radio({ checked: s.checked })} ${x(v.mt05, ui.shrink0)}`}
+        >
+          <RadioIndicator keepMounted class={(s) => radioIndicator({ checked: s.checked })} />
+        </Radio>
+        <span class={x(ui.minW0, ui.flex1)}>
+          <span class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+            <strong class={x(ui.minW0, ui.truncate)}>{title}</strong>
+            {badgeText && (
+              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title={badgeText}>
+                {badgeText}
               </span>
             )}
           </span>
-          <span class="mt-0.5 block min-w-0 break-words text-[13px] opacity-60">
+          <span class={x(v.mt05, ui.block, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
             {explainer}
           </span>
         </span>
@@ -2421,13 +2647,18 @@ function VisibilityCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Visibility">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate" title="Visibility">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Visibility">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Visibility">
           Visibility
-          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+          {pending() && <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />}
         </h2>
-        <div class="flex min-w-0 flex-col gap-2" role="radiogroup" aria-label="Visibility">
+        <RadioGroup
+          value={app.visibility}
+          onValueChange={(next) => void change(next)}
+          class={x(ui.minW0, ui.flexCol, ui.gap2)}
+          aria-label="Visibility"
+        >
           {option(
             "unlisted",
             "Unlisted",
@@ -2442,10 +2673,10 @@ function VisibilityCard({
             !isPro,
             isPro ? null : "Pro",
           )}
-        </div>
+        </RadioGroup>
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -2510,38 +2741,35 @@ function VisitorAccessCard({
     title: string,
     explainer: string,
     disabled: boolean,
-    badge: string | null,
+    badgeText: string | null,
   ) {
     return (
       <label
-        class={`flex min-w-0 cursor-pointer items-start gap-3 rounded-box border border-base-300 p-3${disabled ? " opacity-60" : ""}`}
+        class={`${x(ui.flex, ui.minW0, ui.cursorPointer, ui.itemsStart, ui.gap3, v.roundedBox, v.bordered, ui.hairline, ui.p3)}${disabled ? ` ${x(ui.opacity60)}` : ""}`}
       >
-        <input
-          type="radio"
-          name={`access-${app.slug}`}
-          class="radio mt-0.5 shrink-0"
-          checked={picked() === value}
+        <Radio
+          value={value}
           disabled={disabled || pending() !== null}
-          onchange={() => {
-            picked.set(value);
-            error.set(null);
-          }}
-        />
-        <span class="min-w-0 flex-1">
-          <span class="flex min-w-0 flex-wrap items-center gap-2">
-            <strong class="min-w-0 truncate">{title}</strong>
+          aria-label={title}
+          class={(s) => `${radio({ checked: s.checked })} ${x(v.mt05, ui.shrink0)}`}
+        >
+          <RadioIndicator keepMounted class={(s) => radioIndicator({ checked: s.checked })} />
+        </Radio>
+        <span class={x(ui.minW0, ui.flex1)}>
+          <span class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+            <strong class={x(ui.minW0, ui.truncate)}>{title}</strong>
             {app.access === value && (
-              <span class="badge badge-soft badge-success badge-sm shrink-0" title="The gate in force">
+              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneSuccess, ui.shrink0)}`} title="The gate in force">
                 Current
               </span>
             )}
-            {badge && (
-              <span class="badge badge-soft badge-info badge-sm shrink-0" title={badge}>
-                {badge}
+            {badgeText && (
+              <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title={badgeText}>
+                {badgeText}
               </span>
             )}
           </span>
-          <span class="mt-0.5 block min-w-0 break-words text-[13px] opacity-60">
+          <span class={x(v.mt05, ui.block, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
             {explainer}
           </span>
         </span>
@@ -2550,18 +2778,26 @@ function VisitorAccessCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Visitor access">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate" title="Visitor access">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Visitor access">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Visitor access">
           Visitor access
           {!isPro && (
-            <span class="badge badge-soft badge-info badge-sm shrink-0" title="A PIN or password gate is a Pro feature">
+            <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title="A PIN or password gate is a Pro feature">
               Pro
             </span>
           )}
-          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+          {pending() && <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />}
         </h2>
-        <div class="flex min-w-0 flex-col gap-2" role="radiogroup" aria-label="Visitor access">
+        <RadioGroup
+          value={picked()}
+          onValueChange={(next) => {
+            picked.set(next);
+            error.set(null);
+          }}
+          class={x(ui.minW0, ui.flexCol, ui.gap2)}
+          aria-label="Visitor access"
+        >
           {option(
             "open",
             "Open",
@@ -2583,17 +2819,17 @@ function VisitorAccessCard({
             !isPro,
             isPro ? null : "Pro",
           )}
-        </div>
+        </RadioGroup>
         {needsSecret &&
           (isPro ? (
-            <div class="mt-2 flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
-              <label class="form-control min-w-0 flex-1" for={`access-secret-${app.slug}`}>
-                <span class="label-text min-w-0 break-words">
+            <div class={x(ui.mt2, ui.minW0, v.rowSmEnd)}>
+              <label class={`${field()} ${x(ui.minW0, ui.flex1)}`} for={`access-secret-${app.slug}`}>
+                <span class={x(ui.textSm, ui.minW0, ui.breakWords)}>
                   {picked() === "pin" ? "New PIN (4-8 digits)" : "New password (8-128 characters)"}
                 </span>
                 <input
                   id={`access-secret-${app.slug}`}
-                  class="input input-bordered input-sm w-full min-w-0"
+                  class={`${input()} ${x(ui.wFull, ui.minW0)}`}
                   type={picked() === "pin" ? "text" : "password"}
                   inputmode={picked() === "pin" ? "numeric" : undefined}
                   autocomplete={picked() === "pin" ? "one-time-code" : "new-password"}
@@ -2606,7 +2842,7 @@ function VisitorAccessCard({
               </label>
               <button
                 type="button"
-                class="btn btn-neutral btn-sm min-w-0 shrink-0"
+                class={`${button({ variant: "secondary", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
                 disabled={pending() !== null || secret().length === 0}
                 title={picked() === app.access ? "Change the secret" : "Lock the app"}
                 onclick={() => void save()}
@@ -2615,16 +2851,16 @@ function VisitorAccessCard({
               </button>
             </div>
           ) : (
-            <p class="m-0 mt-2 min-w-0 break-words text-[13px] opacity-60">
+            <p class={x(ui.m0, ui.mt2, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
               A PIN or password gate needs Outer Pro. Upgrade in billing, then
               set it here (or ask your agent to call `set_access`).
             </p>
           ))}
         {!needsSecret && picked() !== app.access && (
-          <div class="mt-2 min-w-0">
+          <div class={x(ui.mt2, ui.minW0)}>
             <button
               type="button"
-              class="btn btn-neutral btn-sm min-w-0 shrink-0"
+              class={`${button({ variant: "secondary", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
               disabled={pending() !== null}
               title="Remove the gate"
               onclick={() => void save()}
@@ -2634,8 +2870,8 @@ function VisitorAccessCard({
           </div>
         )}
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -2674,38 +2910,39 @@ function AdultsOnlyCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Adults only">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate" title="Adults only">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Adults only">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Adults only">
           Adults only
           {app.adults_only && (
-            <span class="badge badge-soft badge-warning badge-sm shrink-0" title="Visitors confirm they are 18 or older">
+            <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneWarning, ui.shrink0)}`} title="Visitors confirm they are 18 or older">
               18+
             </span>
           )}
-          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+          {pending() && <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />}
         </h2>
-        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           When on, visitors confirm they are 18 or older before the app serves them — after the visitor gate, when one is set. The confirmation lasts 30 days per address.
         </p>
-        <div class="form-control min-w-0">
-          <label class="label min-w-0 cursor-pointer justify-start gap-3">
-            <input
-              type="checkbox"
-              class="toggle shrink-0"
+        <div class={`${field()} ${x(ui.minW0)}`}>
+          <label class={`${label()} ${x(ui.minW0, ui.cursorPointer, ui.justifyStart, ui.gap3)}`}>
+            <Switch
               checked={app.adults_only}
+              onCheckedChange={(next) => void change(next)}
               disabled={pending() !== null}
-              onchange={(e) => void change((e.target as HTMLInputElement).checked)}
               aria-label="Mark this app adults-only (18+)"
-            />
-            <span class="label-text min-w-0 break-words">
+              class={(s) => `${switchRoot({ checked: s.checked })} ${x(ui.shrink0)}`}
+            >
+              <SwitchThumb class={(s) => switchThumb({ checked: s.checked })} />
+            </Switch>
+            <span class={x(ui.textSm, ui.minW0, ui.breakWords)}>
               {app.adults_only ? "18+ — visitors confirm their age" : "Everyone — no age check"}
             </span>
           </label>
         </div>
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -2744,38 +2981,39 @@ function BrowserTelemetryCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Browser errors">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate" title="Browser errors">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Browser errors">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Browser errors">
           Browser errors
           {app.browser_telemetry && (
-            <span class="badge badge-soft badge-info badge-sm shrink-0" title="The page beacon reports crashes">
+            <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title="The page beacon reports crashes">
               On
             </span>
           )}
-          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+          {pending() && <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />}
         </h2>
-        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           When on, the app reports page crashes and failed page loads as browser-source issues in Errors. Turn it off to stop the capture.
         </p>
-        <div class="form-control min-w-0">
-          <label class="label min-w-0 cursor-pointer justify-start gap-3">
-            <input
-              type="checkbox"
-              class="toggle shrink-0"
+        <div class={`${field()} ${x(ui.minW0)}`}>
+          <label class={`${label()} ${x(ui.minW0, ui.cursorPointer, ui.justifyStart, ui.gap3)}`}>
+            <Switch
               checked={app.browser_telemetry}
+              onCheckedChange={(next) => void change(next)}
               disabled={pending() !== null}
-              onchange={(e) => void change((e.target as HTMLInputElement).checked)}
               aria-label="Capture browser errors from this app's pages"
-            />
-            <span class="label-text min-w-0 break-words">
+              class={(s) => `${switchRoot({ checked: s.checked })} ${x(ui.shrink0)}`}
+            >
+              <SwitchThumb class={(s) => switchThumb({ checked: s.checked })} />
+            </Switch>
+            <span class={x(ui.textSm, ui.minW0, ui.breakWords)}>
               {app.browser_telemetry ? "On — pages report crashes" : "Off — no browser capture"}
             </span>
           </label>
         </div>
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -2822,29 +3060,29 @@ function ExportCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Export code">
-      <div class="card-body min-w-0">
-        <div class="flex min-w-0 items-center gap-2">
-          <h2 class="card-title m-0 min-w-0 flex-1 truncate text-base">Export code</h2>
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Export code">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <div class={x(ui.flex, ui.minW0, ui.itemsCenter, ui.gap2)}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.flex1, ui.truncate, ui.textBase)}`}>Export code</h2>
           {!isPro && (
-            <span class="badge badge-soft badge-sm badge-primary shrink-0" title="Code export is a Pro feature">
+            <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, ui.shrink0)}`} title="Code export is a Pro feature">
               Pro
             </span>
           )}
         </div>
-        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           Download the whole app as a zip at the picked version. The link works for one hour.
         </p>
-        <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end">
-          <label class="form-control min-w-0 flex-1" for={`export-version-${app.slug}`}>
-            <span class="label min-w-0">
-              <span class="label-text truncate" title="The repo version to export (recent deploys with their status)">
+        <div class={x(ui.minW0, v.rowSmEnd)}>
+          <label class={`${field()} ${x(ui.minW0, ui.flex1)}`} for={`export-version-${app.slug}`}>
+            <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.minW0)}>
+              <span class={x(ui.textSm, ui.truncate)} title="The repo version to export (recent deploys with their status)">
                 Version{live && picked() !== "" && picked() === live ? " · live" : ""}
               </span>
             </span>
             <select
               id={`export-version-${app.slug}`}
-              class="select select-bordered select-sm w-full min-w-0"
+              class={`${nativeSelect({ size: "sm" })} ${x(ui.wFull, ui.minW0)}`}
               value={picked()}
               disabled={!isPro || busy() || deploys.length === 0}
               onchange={(e: Event) => {
@@ -2867,7 +3105,7 @@ function ExportCard({
           </label>
           <button
             type="button"
-            class="btn btn-neutral min-w-0 shrink-0"
+            class={`${button({ variant: "secondary" })} ${x(ui.minW0, ui.shrink0)}`}
             disabled={!isPro || busy() || deploys.length === 0}
             title={isPro ? "Download the picked version as a zip" : "Code export is a Pro feature"}
             onclick={() => void download()}
@@ -2876,8 +3114,8 @@ function ExportCard({
           </button>
         </div>
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -2917,38 +3155,39 @@ function KeepWarmCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Keep warm">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate" title="Keep warm">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Keep warm">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Keep warm">
           Keep warm
           {!isPro && (
-            <span class="badge badge-soft badge-info badge-sm shrink-0" title="Keeping apps warm is a Pro feature">
+            <span class={`${badge({ variant: "outline" })} ${x(v.badgeSm, v.toneInfo, ui.shrink0)}`} title="Keeping apps warm is a Pro feature">
               Pro
             </span>
           )}
-          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+          {pending() && <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />}
         </h2>
-        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           Warm apps skip the idle sleep, so owners never wait out the cold start. On Free the switch stays off.
         </p>
-        <div class="form-control min-w-0">
-          <label class="label min-w-0 cursor-pointer justify-start gap-3">
-            <input
-              type="checkbox"
-              class="toggle shrink-0"
+        <div class={`${field()} ${x(ui.minW0)}`}>
+          <label class={`${label()} ${x(ui.minW0, ui.cursorPointer, ui.justifyStart, ui.gap3)}`}>
+            <Switch
               checked={warm}
+              onCheckedChange={(next) => void change(next)}
               disabled={!isPro || pending() !== null}
-              onchange={(e) => void change((e.target as HTMLInputElement).checked)}
               aria-label="Keep this app warm"
-            />
-            <span class="label-text min-w-0 break-words">
+              class={(s) => `${switchRoot({ checked: s.checked })} ${x(ui.shrink0)}`}
+            >
+              <SwitchThumb class={(s) => switchThumb({ checked: s.checked })} />
+            </Switch>
+            <span class={x(ui.textSm, ui.minW0, ui.breakWords)}>
               {warm ? "Warm — stays awake" : "Cold — sleeps on idle"}
             </span>
           </label>
         </div>
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -3000,39 +3239,40 @@ function NotifyCard({
   }
 
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Notification emails">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate" title="Notification emails">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Notification emails">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="Notification emails">
           Notification emails
-          {pending() && <span class="loading loading-spinner loading-xs shrink-0" aria-label="Saving" />}
+          {pending() && <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-label="Saving" />}
         </h2>
-        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           {app.role === "owner"
             ? "The app can email you when something happens — contact forms, new signups, alerts."
             : "The app can email you when something happens — contact forms, new signups, alerts. Your toggle only affects your own address."}
         </p>
-        <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
           Everyone subscribed shares one daily budget: 20 emails on Free, 500
           on Pro.
         </p>
-        <div class="form-control min-w-0">
-          <label class="label min-w-0 cursor-pointer justify-start gap-3">
-            <input
-              type="checkbox"
-              class="toggle shrink-0"
+        <div class={`${field()} ${x(ui.minW0)}`}>
+          <label class={`${label()} ${x(ui.minW0, ui.cursorPointer, ui.justifyStart, ui.gap3)}`}>
+            <Switch
               checked={app.notify}
+              onCheckedChange={(next) => void change(next)}
               disabled={pending() !== null}
-              onchange={(e) => void change((e.target as HTMLInputElement).checked)}
               aria-label="Receive notification emails for this app"
-            />
-            <span class="label-text min-w-0 break-words">
+              class={(s) => `${switchRoot({ checked: s.checked })} ${x(ui.shrink0)}`}
+            >
+              <SwitchThumb class={(s) => switchThumb({ checked: s.checked })} />
+            </Switch>
+            <span class={x(ui.textSm, ui.minW0, ui.breakWords)}>
               {app.notify ? "On — you'll get these emails" : "Off — you won't get these emails"}
             </span>
           </label>
         </div>
         {app.role === "owner" && (
-          <div class="min-w-0 border-t border-base-300 pt-3">
-            <p class="m-0 min-w-0 break-words text-[13px] opacity-60">
+          <div class={x(ui.minW0, ui.borderT, ui.hairline, v.pt3)}>
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm2, ui.opacity60)}>
               If a token leaks, rotate it. Every issued token stops working
               at once; the app must redeploy to pick up the new one.
             </p>
@@ -3040,20 +3280,20 @@ function NotifyCard({
               type="button"
               disabled={rotating() !== null}
               onclick={() => void rotate()}
-              class="btn btn-outline btn-sm mt-2 min-h-11"
+              class={`${button({ variant: "outline", size: "sm" })} ${x(ui.mt2, v.minH11)}`}
             >
               {rotating() ? "Rotating…" : "Rotate notify token"}
             </button>
             {rotateError() && (
-              <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{rotateError()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{rotateError()}</span>
               </div>
             )}
           </div>
         )}
         {error() && (
-          <div class="alert alert-error alert-soft mt-2 min-w-0" role="alert">
-            <span class="min-w-0 break-words">{error()}</span>
+          <div class={`${alert({ variant: "destructive" })} ${x(ui.mt2, ui.minW0)}`} role="alert">
+            <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
           </div>
         )}
       </div>
@@ -3117,47 +3357,48 @@ function DangerZone({
   }
 
   return (
-    <section class="card card-border border-error/30 bg-base-100 min-w-0" aria-label="Danger zone">
-      <div class="card-body min-w-0">
-        <h2 class="card-title min-w-0 truncate text-error" title="Danger zone">Danger zone</h2>
-        <div class="flex min-w-0 flex-col gap-2 sm:flex-row">
+    <section class={`${card()} ${x(v.borderError, ui.minW0)}`} aria-label="Danger zone">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate, ui.dangerText)}`} title="Danger zone">Danger zone</h2>
+        <div class={x(ui.minW0, v.rowSm)}>
           <button
             type="button"
-            class="btn btn-outline btn-sm min-w-0 shrink-0"
+            class={`${button({ variant: "outline", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
             onclick={() => {
               error.set(null);
               newSlug.set("");
               renameOpen.set(true);
             }}
           >
-            <span class="truncate">Change name…</span>
+            <span class={x(ui.truncate)}>Change name…</span>
           </button>
           <button
             type="button"
-            class="btn btn-error btn-sm min-w-0 shrink-0"
+            class={`${button({ variant: "destructive", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
             onclick={() => {
               error.set(null);
               confirm.set("");
               deleteOpen.set(true);
             }}
           >
-            <span class="truncate">Delete app…</span>
+            <span class={x(ui.truncate)}>Delete app…</span>
           </button>
         </div>
       </div>
       {renameOpen() && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Change name">
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 text-base font-semibold">Change name</h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Change name">
+          <button type="button" class={dialogBackdrop()} aria-label="Close" disabled={busy()} onclick={() => { if (!busy()) renameOpen.set(false); }} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.textBase, ui.fontSemibold)}>Change name</h3>
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               The app moves to the new name; the old name becomes free for
               others once the rename lands.
             </p>
-            <label class="form-control mt-3 min-w-0">
-              <span class="label"><span class="label-text">New slug</span></span>
+            <label class={`${field()} ${x(ui.mt3, ui.minW0)}`}>
+              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}><span class={x(ui.textSm)}>New slug</span></span>
               <input
                 type="text"
-                class="input input-bordered w-full min-w-0 font-mono"
+                class={`${input()} ${x(ui.wFull, ui.minW0, ui.fontMono)}`}
                 placeholder={app.slug}
                 autocomplete="off"
                 spellcheck={false}
@@ -3167,28 +3408,28 @@ function DangerZone({
               />
             </label>
             {newSlug() && !slugValid && (
-              <p class="mt-2 min-w-0 break-words text-sm text-error" role="alert">
+              <p class={x(ui.mt2, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
                 Slugs are lowercase letters, digits and hyphens (not first or
                 last), at most 48 characters.
               </p>
             )}
             {busy() && (
-              <div class="alert alert-info alert-soft mt-3 min-w-0" role="status">
-                <span class="loading loading-spinner loading-sm shrink-0" aria-hidden="true" />
-                <span class="min-w-0 break-words">
+              <div class={`${alert()} ${x(v.toneInfo, ui.mt3, ui.minW0)}`} role="status">
+                <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-hidden="true" />
+                <span class={x(ui.minW0, ui.breakWords)}>
                   Renaming… this can take a minute (copying data and redeploying).
                 </span>
               </div>
             )}
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => renameOpen.set(false)}
               >
@@ -3196,7 +3437,7 @@ function DangerZone({
               </button>
               <button
                 type="button"
-                class="btn btn-primary"
+                class={button()}
                 disabled={!slugValid || newSlug().trim() === app.slug || busy()}
                 onclick={() => void rename()}
               >
@@ -3204,30 +3445,28 @@ function DangerZone({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" disabled={busy()} onclick={() => { if (!busy()) renameOpen.set(false); }}>
-            Close
-          </button>
         </div>
       )}
       {deleteOpen() && (
-        <div class="modal modal-open" role="dialog" aria-modal="true" aria-label="Delete app">
-          <div class="modal-box min-w-0">
-            <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={`Delete ${app.slug}?`}>
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Delete app">
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => deleteOpen.set(false)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={`Delete ${app.slug}?`}>
               Delete {app.slug}?
             </h3>
-            <p class="m-0 min-w-0 break-words text-sm opacity-70">
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
               Deletes the app, its code, data and files. The name is free
               to claim again immediately.
             </p>
-            <label class="form-control mt-3 min-w-0">
-              <span class="label">
-                <span class="label-text">
-                  Type <code class="font-mono">{app.slug}</code> to confirm
+            <label class={`${field()} ${x(ui.mt3, ui.minW0)}`}>
+              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}>
+                <span class={x(ui.textSm)}>
+                  Type <code class={x(ui.fontMono)}>{app.slug}</code> to confirm
                 </span>
               </span>
               <input
                 type="text"
-                class="input input-bordered w-full min-w-0 font-mono"
+                class={`${input()} ${x(ui.wFull, ui.minW0, ui.fontMono)}`}
                 placeholder={app.slug}
                 autocomplete="off"
                 spellcheck={false}
@@ -3237,14 +3476,14 @@ function DangerZone({
               />
             </label>
             {error() && (
-              <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                <span class="min-w-0 break-words">{error()}</span>
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
               </div>
             )}
-            <div class="modal-action">
+            <div class={dialogFooter()}>
               <button
                 type="button"
-                class="btn btn-ghost"
+                class={button({ variant: "ghost" })}
                 disabled={busy()}
                 onclick={() => deleteOpen.set(false)}
               >
@@ -3252,7 +3491,7 @@ function DangerZone({
               </button>
               <button
                 type="button"
-                class="btn btn-error"
+                class={button({ variant: "destructive" })}
                 disabled={confirm() !== app.slug || busy()}
                 onclick={() => void remove()}
               >
@@ -3260,9 +3499,6 @@ function DangerZone({
               </button>
             </div>
           </div>
-          <button type="button" class="modal-backdrop" aria-label="Close" onclick={() => deleteOpen.set(false)}>
-            Close
-          </button>
         </div>
       )}
     </section>
@@ -3290,15 +3526,15 @@ export function AdminView({
 }) {
   if (!isAdmin) {
     return (
-      <div class="flex min-w-0 flex-col gap-3">
-        <div class="alert alert-warning alert-soft min-w-0" role="alert">
-          <span class="min-w-0">Admins only — this page shows moderation and platform stats.</span>
+      <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
+        <div class={`${alert()} ${x(v.toneWarning, ui.minW0)}`} role="alert">
+          <span class={x(ui.minW0)}>Admins only — this page shows moderation and platform stats.</span>
         </div>
       </div>
     );
   }
   return (
-    <div class="flex min-w-0 flex-col gap-3">
+    <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       <ModerationStatsCard panel={stats} onRetry={onRetry} />
       <TelemetryCard panel={telemetry} onRetry={onRetry} />
       <ModerationQueueCard
@@ -3315,11 +3551,11 @@ export function AdminView({
 
 function StatCell({ label, value, title }: { label: string; value: string; title?: string }) {
   return (
-    <div class="min-w-0">
-      <div class="truncate text-xs opacity-60" title={label}>
+    <div class={x(ui.minW0)}>
+      <div class={x(ui.truncate, ui.textXs, ui.opacity60)} title={label}>
         {label}
       </div>
-      <div class="min-w-0 truncate text-lg font-semibold" title={title ?? value}>
+      <div class={x(ui.minW0, ui.truncate, ui.textLg, ui.fontSemibold)} title={title ?? value}>
         {value}
       </div>
     </div>
@@ -3338,9 +3574,9 @@ function ModerationStatsCard({
   }
   if (panel.kind === "error") {
     return (
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Overview">
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 min-w-0 text-base">Overview</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Overview">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Overview</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
       </section>
@@ -3352,10 +3588,10 @@ function ModerationStatsCard({
   const secs = (ms: number | null): string =>
     ms === null ? "—" : `${(ms / 1000).toFixed(1)}s`;
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Overview">
-      <div class="card-body min-w-0">
-        <h2 class="card-title m-0 min-w-0 text-base">Overview</h2>
-        <div class="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Overview">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Overview</h2>
+        <div class={x(ui.minW0, v.gridAdmin)}>
           <StatCell label="Accounts" value={String(s.accounts_total)} title={plans || "no accounts"} />
           <StatCell
             label="Apps awake / asleep"
@@ -3379,8 +3615,8 @@ function ModerationStatsCard({
         </div>
         {s.beta && (
           <>
-            <h3 class="m-0 min-w-0 truncate pt-1 text-sm font-semibold">Validation (spec §1.3)</h3>
-            <div class="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+            <h3 class={x(ui.m0, ui.minW0, ui.truncate, v.pt1, ui.textSm, ui.fontSemibold)}>Validation (spec §1.3)</h3>
+            <div class={x(ui.minW0, v.gridAdmin)}>
               {(
                 [
                   ["First session", s.beta.first_session],
@@ -3401,7 +3637,7 @@ function ModerationStatsCard({
               ))}
             </div>
             <p
-              class="m-0 min-w-0 text-xs opacity-60"
+              class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}
               title="Deploys in the last 7 days that failed at worktree, install or build; the median count of deploy attempts per app before its first success."
             >
               {`Build failures / 7d: ${s.beta.build_failures_7d} (${(s.beta.build_failure_rate_7d * 100).toFixed(1)}%) · median attempts before first success: ${s.beta.attempts_before_first_success ?? "—"}`}
@@ -3409,7 +3645,7 @@ function ModerationStatsCard({
           </>
         )}
         {plans && (
-          <p class="m-0 min-w-0 truncate text-xs opacity-60" title={plans}>
+          <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={plans}>
             {plans}
           </p>
         )}
@@ -3560,9 +3796,9 @@ function ModerationQueueCard({
   }
   if (panel.kind === "error") {
     return (
-      <section class="card card-border bg-base-100 min-w-0" aria-label="Moderation queue">
-        <div class="card-body min-w-0">
-          <h2 class="card-title m-0 min-w-0 text-base">Moderation queue</h2>
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Moderation queue">
+        <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+          <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Moderation queue</h2>
           <Err message={panel.message} onRetry={onRetry} />
         </div>
       </section>
@@ -3571,12 +3807,12 @@ function ModerationQueueCard({
   const items = panel.value.items;
   const target = pending();
   return (
-    <section class="card card-border bg-base-100 min-w-0" aria-label="Moderation queue">
-      <div class="card-body min-w-0">
-        <h2 class="card-title m-0 min-w-0 text-base">Moderation queue</h2>
+    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Moderation queue">
+      <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
+        <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0, ui.textBase)}`}>Moderation queue</h2>
         {notice() && (
-          <div class="alert alert-success alert-soft min-w-0" role="status">
-            <span class="min-w-0 break-words">{notice()}</span>
+          <div class={`${alert()} ${x(v.toneSuccess, ui.minW0)}`} role="status">
+            <span class={x(ui.minW0, ui.breakWords)}>{notice()}</span>
           </div>
         )}
         {items.length === 0 ? (
@@ -3584,64 +3820,64 @@ function ModerationQueueCard({
             Blocked deploys and held apps land here with the gate's findings.
           </EmptyState>
         ) : (
-          <div class="flex min-w-0 flex-col gap-3">
+          <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
             {items.map((item) => {
               const rows = findingRows(item.findings);
               const scores = scoreText(item.scores);
               return (
                 <section
-                  class="border border-base-300 rounded-box min-w-0"
+                  class={x(v.bordered, ui.hairline, v.roundedBox, ui.minW0)}
                   key={`${item.kind}:${item.id}`}
                   aria-label={`${KIND_LABEL[item.kind] ?? item.kind} ${item.app_slug}`}
                 >
-                  <div class="flex min-w-0 flex-col gap-2 p-3">
-                    <div class="flex min-w-0 flex-wrap items-center gap-2">
-                      <span class="badge badge-soft badge-warning shrink-0">
+                  <div class={x(ui.minW0, ui.flexCol, ui.gap2, ui.p3)}>
+                    <div class={x(ui.flex, ui.minW0, ui.flexWrap, ui.itemsCenter, ui.gap2)}>
+                      <span class={x(ui.shrink0)}>
                         {KIND_LABEL[item.kind] ?? item.kind}
                       </span>
-                      <span class="min-w-0 flex-1 truncate font-mono" title={item.app_slug}>
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={item.app_slug}>
                         {item.app_slug}
                       </span>
                       {item.sha && (
-                        <span class="shrink-0 font-mono text-xs opacity-60" title={item.sha}>
+                        <span class={x(ui.shrink0, ui.fontMono, ui.textXs, ui.opacity60)} title={item.sha}>
                           {shortSha(item.sha)}
                         </span>
                       )}
-                      <span class="shrink-0 text-xs opacity-60" title={when(item.created_at)}>
+                      <span class={x(ui.shrink0, ui.textXs, ui.opacity60)} title={when(item.created_at)}>
                         {timeAgo(item.created_at)}
                       </span>
                     </div>
                     {item.owner_email && (
-                      <p class="m-0 min-w-0 truncate text-xs opacity-60" title={item.owner_email}>
+                      <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={item.owner_email}>
                         {item.owner_email}
                       </p>
                     )}
                     {rows.length > 0 && (
-                      <div class="min-w-0 overflow-x-auto">
-                        <table class="table table-fixed table-xs w-full">
+                      <div class={`${tableContainer()} ${x(ui.minW0)}`}>
+                        <table class={`${table()} ${x(v.tableFixed, v.tableXs, ui.wFull)}`}>
                           <colgroup>
                             <col />
-                            <col class="w-24" />
-                            <col class="w-16" />
+                            <col class={x(v.w24)} />
+                            <col class={x(v.w16)} />
                           </colgroup>
-                          <thead>
-                            <tr>
-                              <th scope="col">Chunk</th>
-                              <th scope="col">Category</th>
-                              <th scope="col">Score</th>
+                          <thead class={tableHeader()}>
+                            <tr class={tableRow()}>
+                              <th class={tableHead()} scope="col">Chunk</th>
+                              <th class={tableHead()} scope="col">Category</th>
+                              <th class={tableHead()} scope="col">Score</th>
                             </tr>
                           </thead>
-                          <tbody>
+                          <tbody class={tableBody()}>
                             {rows.map((row, i) => (
-                              <tr key={i}>
-                                <td class="min-w-0 truncate font-mono" title={`${row.path}${row.line ? `, ${row.line}` : ""}`}>
+                              <tr class={tableRow()} key={i}>
+                                <td class={`${tableCell()} ${x(ui.minW0, ui.truncate, ui.fontMono)}`} title={`${row.path}${row.line ? `, ${row.line}` : ""}`}>
                                   {row.path}
                                   {row.line ? `, ${row.line}` : ""}
                                 </td>
-                                <td class="truncate" title={row.category}>
+                                <td class={`${tableCell()} ${x(ui.truncate)}`} title={row.category}>
                                   {row.category}
                                 </td>
-                                <td class="whitespace-nowrap">{row.score}</td>
+                                <td class={`${tableCell()} ${x(ui.whitespaceNowrap)}`}>{row.score}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -3649,35 +3885,35 @@ function ModerationQueueCard({
                       </div>
                     )}
                     {scores && (
-                      <p class="m-0 min-w-0 truncate font-mono text-xs opacity-60" title={scores}>
+                      <p class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.opacity60)} title={scores}>
                         {scores}
                       </p>
                     )}
                     {item.reviewed_by && (
-                      <p class="m-0 min-w-0 truncate text-xs opacity-60" title={item.reviewed_by}>
+                      <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={item.reviewed_by}>
                         Reviewed by {item.reviewed_by}
                       </p>
                     )}
-                    <div class="flex min-w-0 flex-wrap gap-2">
+                    <div class={x(ui.flex, ui.minW0, ui.flexWrap, ui.gap2)}>
                       <button
                         type="button"
-                        class="btn btn-xs btn-outline"
+                        class={button({ variant: "outline", size: "xs" })}
                         onclick={() => onOpenCode(item.app_slug, item.sha)}
                       >
                         Code view
                       </button>
                       {(item.kind === "blocked_deploy" || item.kind === "flagged_check") && (
-                        <span class="contents">
+                        <span class={x(ui.contents)}>
                           <button
                             type="button"
-                            class="btn btn-xs btn-success"
+                            class={`${button({ variant: "outline", size: "xs" })} ${x(v.toneSuccess)}`}
                             onclick={() => askReview(item, "allow")}
                           >
                             Approve
                           </button>
                           <button
                             type="button"
-                            class="btn btn-xs btn-error btn-soft"
+                            class={`${button({ variant: "outline", size: "xs" })} ${x(v.toneError)}`}
                             onclick={() => askReview(item, "deny")}
                           >
                             Reject
@@ -3687,7 +3923,7 @@ function ModerationQueueCard({
                       {item.kind === "held_app" && (
                         <button
                           type="button"
-                          class="btn btn-xs btn-warning btn-soft"
+                          class={`${button({ variant: "outline", size: "xs" })} ${x(v.toneWarning)}`}
                           title="Escalate to suspended"
                           onclick={() => askSuspend(item.app_slug)}
                         >
@@ -3697,7 +3933,7 @@ function ModerationQueueCard({
                       {item.kind !== "blocked_deploy" && item.kind !== "flagged_check" && (
                         <button
                           type="button"
-                          class="btn btn-xs btn-outline"
+                          class={button({ variant: "outline", size: "xs" })}
                           onclick={() => askRestore(item.app_slug)}
                         >
                           Restore
@@ -3706,7 +3942,7 @@ function ModerationQueueCard({
                       {item.owner_email && (
                         <button
                           type="button"
-                          class="btn btn-xs btn-error"
+                          class={button({ variant: "destructive", size: "xs" })}
                           onclick={() => askBan(item)}
                         >
                           Ban account
@@ -3720,23 +3956,32 @@ function ModerationQueueCard({
           </div>
         )}
         {target && (
-          <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={target.title}>
-            <div class="modal-box min-w-0">
-              <h3 class="mb-2 min-w-0 truncate text-base font-semibold" title={target.title}>
+          <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label={target.title}>
+            <button
+              type="button"
+              class={dialogBackdrop()}
+              aria-label="Close"
+              onclick={() => {
+                pending.set(null);
+                error.set(null);
+              }}
+             />
+            <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+              <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={target.title}>
                 {target.title}
               </h3>
-              <p class="m-0 min-w-0 break-words text-sm opacity-70">{target.detail}</p>
+              <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>{target.detail}</p>
               {target.needsReason && (
-                <label class="form-control mt-3 min-w-0" for="moderation-ban-reason">
-                  <span class="label min-w-0">
-                    <span class="label-text truncate" title="Why this account is banned">
+                <label class={`${field()} ${x(ui.mt3, ui.minW0)}`} for="moderation-ban-reason">
+                  <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.minW0)}>
+                    <span class={x(ui.textSm, ui.truncate)} title="Why this account is banned">
                       Reason (required)
                     </span>
                   </span>
                   <input
                     type="text"
                     id="moderation-ban-reason"
-                    class="input input-bordered w-full min-w-0"
+                    class={`${input()} ${x(ui.wFull, ui.minW0)}`}
                     maxlength="500"
                     placeholder="e.g. phishing kit"
                     value={reason()}
@@ -3746,14 +3991,14 @@ function ModerationQueueCard({
                 </label>
               )}
               {error() && (
-                <div class="alert alert-error alert-soft mt-3 min-w-0" role="alert">
-                  <span class="min-w-0 break-words">{error()}</span>
+                <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                  <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
                 </div>
               )}
-              <div class="modal-action">
+              <div class={dialogFooter()}>
                 <button
                   type="button"
-                  class="btn btn-ghost"
+                  class={button({ variant: "ghost" })}
                   disabled={busy()}
                   onclick={() => {
                     pending.set(null);
@@ -3764,7 +4009,7 @@ function ModerationQueueCard({
                 </button>
                 <button
                   type="button"
-                  class="btn btn-error"
+                  class={button({ variant: "destructive" })}
                   disabled={busy()}
                   onclick={() => void confirm()}
                 >
@@ -3772,17 +4017,6 @@ function ModerationQueueCard({
                 </button>
               </div>
             </div>
-            <button
-              type="button"
-              class="modal-backdrop"
-              aria-label="Close"
-              onclick={() => {
-                pending.set(null);
-                error.set(null);
-              }}
-            >
-              Close
-            </button>
           </div>
         )}
       </div>

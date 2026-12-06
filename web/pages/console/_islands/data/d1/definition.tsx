@@ -1,42 +1,78 @@
-// The Definition view: the table's columns, indexes, foreign keys and the
-// CREATE statement from sqlite_master. Ported from Noite's
-// `lib/storage/d1/definition.tsx` (noite@58a977a); the policy-lock badges
-// are gone (owner-only console).
+// The Definition view: the table's columns, indexes and foreign keys from
+// the CREATE statement. Ported from Noite's `lib/storage/d1/definition.tsx`
+// (noite@58a977a); the policy-lock badges are gone (owner-only console).
+
+import * as stylex from "@stylexjs/stylex";
+import { badge } from "coatx/badge";
+import { button } from "coatx/button";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableContainer,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+import { colors } from "coatx/tokens.stylex";
 
 import { CopyButton } from "../../common.tsx";
+import { ui, x } from "../../ui.stylex.ts";
 import type { D1TableSchema } from "./types.ts";
 
+const s = stylex.create({
+  pre: {
+    backgroundColor: colors.muted,
+    borderRadius: "0.5rem",
+    margin: 0,
+    overflowX: "auto",
+    padding: "0.75rem",
+  },
+  preWrap: {
+    position: "relative",
+  },
+  copyCorner: {
+    position: "absolute",
+    top: "0.5rem",
+    right: "0.5rem",
+  },
+});
+
 export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
-  <div class="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
-    <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold opacity-60">
+  <div class={x(ui.flexCol, ui.minH0, ui.flex1, ui.gap4, ui.overflowAuto, ui.p4)}>
+    <section class={x(ui.flexCol, ui.gap2)}>
+      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>
         Columns
       </h2>
-      <div class="overflow-x-auto">
-        <table class="table-sm table w-full">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Type</th>
-              <th>Nullable</th>
-              <th>Default</th>
-              <th>PK</th>
+      <div class={tableContainer()}>
+        <table class={table()}>
+          <thead class={tableHeader()}>
+            <tr class={tableRow()}>
+              <th class={tableHead()}>Name</th>
+              <th class={tableHead()}>Type</th>
+              <th class={tableHead()}>Nullable</th>
+              <th class={tableHead()}>Default</th>
+              <th class={tableHead()}>PK</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody class={tableBody()}>
             {schema.columns.map((column) => (
-              <tr key={column.name}>
-                <td class="font-medium">{column.name}</td>
-                <td class="font-mono text-xs opacity-70">
+              <tr key={column.name} class={tableRow()}>
+                <td class={`${tableCell()} ${x(ui.fontMedium)}`}>
+                  {column.name}
+                </td>
+                <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs, ui.mutedText)}`}>
                   {column.type === "" ? "—" : column.type}
                 </td>
-                <td class="opacity-70">{column.not_null ? "no" : "yes"}</td>
-                <td class="font-mono text-xs opacity-70">
+                <td class={`${tableCell()} ${x(ui.mutedText)}`}>
+                  {column.not_null ? "no" : "yes"}
+                </td>
+                <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs, ui.mutedText)}`}>
                   {column.default_value ?? "—"}
                 </td>
-                <td>
+                <td class={tableCell()}>
                   {column.pk > 0 ? (
-                    <span class="badge badge-sm">{column.pk}</span>
+                    <span class={badge()}>{column.pk}</span>
                   ) : null}
                 </td>
               </tr>
@@ -46,28 +82,32 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
       </div>
     </section>
 
-    <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold opacity-60">
+    <section class={x(ui.flexCol, ui.gap2)}>
+      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>
         Indexes
       </h2>
       {schema.indexes.length === 0 ? (
-        <p class="m-0 text-sm opacity-60">No indexes.</p>
+        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>No indexes.</p>
       ) : (
-        <div class="overflow-x-auto">
-          <table class="table-sm table w-full">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Unique</th>
-                <th>Columns</th>
+        <div class={tableContainer()}>
+          <table class={table()}>
+            <thead class={tableHeader()}>
+              <tr class={tableRow()}>
+                <th class={tableHead()}>Name</th>
+                <th class={tableHead()}>Unique</th>
+                <th class={tableHead()}>Columns</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={tableBody()}>
               {schema.indexes.map((index) => (
-                <tr key={index.name}>
-                  <td class="font-mono text-xs">{index.name}</td>
-                  <td>{index.unique ? "yes" : "no"}</td>
-                  <td class="font-mono text-xs">{index.columns.join(", ")}</td>
+                <tr key={index.name} class={tableRow()}>
+                  <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs)}`}>
+                    {index.name}
+                  </td>
+                  <td class={tableCell()}>{index.unique ? "yes" : "no"}</td>
+                  <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs)}`}>
+                    {index.columns.join(", ")}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -76,26 +116,28 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
       )}
     </section>
 
-    <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold opacity-60">
+    <section class={x(ui.flexCol, ui.gap2)}>
+      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>
         Foreign keys
       </h2>
       {schema.foreign_keys.length === 0 ? (
-        <p class="m-0 text-sm opacity-60">No foreign keys.</p>
+        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>No foreign keys.</p>
       ) : (
-        <div class="overflow-x-auto">
-          <table class="table-sm table w-full">
-            <thead>
-              <tr>
-                <th>From</th>
-                <th>References</th>
+        <div class={tableContainer()}>
+          <table class={table()}>
+            <thead class={tableHeader()}>
+              <tr class={tableRow()}>
+                <th class={tableHead()}>From</th>
+                <th class={tableHead()}>References</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody class={tableBody()}>
               {schema.foreign_keys.map((key) => (
-                <tr key={`${key.from}:${key.table}.${key.to}`}>
-                  <td class="font-mono text-xs">{key.from}</td>
-                  <td class="font-mono text-xs">
+                <tr key={`${key.from}:${key.table}.${key.to}`} class={tableRow()}>
+                  <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs)}`}>
+                    {key.from}
+                  </td>
+                  <td class={`${tableCell()} ${x(ui.fontMono, ui.textXs)}`}>
                     {key.table}.{key.to}
                   </td>
                 </tr>
@@ -106,22 +148,22 @@ export const TableDefinition = ({ schema }: { schema: D1TableSchema }) => (
       )}
     </section>
 
-    <section class="flex flex-col gap-2">
-      <h2 class="m-0 text-sm font-semibold opacity-60">
+    <section class={x(ui.flexCol, ui.gap2)}>
+      <h2 class={x(ui.m0, ui.textSm, ui.fontSemibold, ui.mutedText)}>
         CREATE statement
       </h2>
       {schema.sql === null ? (
-        <p class="m-0 text-sm opacity-60">
+        <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
           No CREATE statement found for this table.
         </p>
       ) : (
-        <div class="relative">
+        <div class={x(s.preWrap)}>
           <CopyButton
-            class="btn btn-square btn-ghost btn-sm absolute top-2 right-2"
+            class={`${button({ variant: "ghost", size: "iconSm" })} ${x(s.copyCorner)}`}
             label="Copy CREATE statement"
             value={schema.sql ?? ""}
           />
-          <pre class="bg-base-200 rounded-box m-0 overflow-x-auto p-3 font-mono text-xs">
+          <pre class={x(ui.fontMono, ui.textXs, s.pre)}>
             {schema.sql}
           </pre>
         </div>

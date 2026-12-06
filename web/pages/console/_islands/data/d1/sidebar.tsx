@@ -4,10 +4,55 @@
 // read-only lock and the app back-link are gone (owner-only console; the
 // console sidebar already names the app).
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+import { badge } from "coatx/badge";
+import { input, inputAddon, inputGroup } from "coatx/input";
+import { nativeSelect } from "coatx/native-select";
+import {
+  sidebar,
+  sidebarContent,
+  sidebarFooter,
+  sidebarHeader,
+  sidebarMenu,
+  sidebarMenuBadge,
+  sidebarMenuButton,
+  sidebarMenuItem,
+} from "coatx/sidebar";
+import { colors } from "coatx/tokens.stylex";
 
+import { SearchIcon } from "../../icons.tsx";
+import { ui, x } from "../../ui.stylex.ts";
 import type { D1TableInfo } from "./types.ts";
 
+const s = stylex.create({
+  // The rail only exists at tablet widths and up; the select below covers
+  // small screens.
+  rail: {
+    display: "none",
+    "@media (min-width: 48rem)": {
+      display: "flex",
+    },
+  },
+  mobile: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    borderBottomColor: colors.border,
+    "@media (min-width: 48rem)": {
+      display: "none",
+    },
+  },
+  footer: {
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+    color: colors.mutedForeground,
+    fontSize: "0.75rem",
+    lineHeight: "1rem",
+    paddingBlock: "0.5rem",
+    paddingInline: "0.75rem",
+  },
+});
 
 export const TableSidebar = ({
   binding,
@@ -29,19 +74,23 @@ export const TableSidebar = ({
       : tables.filter((table) => table.name.toLowerCase().includes(needle));
 
   return (
-    <aside class="d1-rail bg-base-100 border-base-300 hidden w-64 shrink-0 flex-col border-r md:flex">
-      <div class="border-base-300 flex flex-col gap-1 border-b p-3">
-        <div class="flex items-center gap-2">
-          <span class="truncate font-semibold" title={binding}>
+    <aside class={`${sidebar()} ${x(s.rail)}`} aria-label="Tables">
+      <div class={sidebarHeader()}>
+        <div class={x(ui.flexRow, ui.itemsCenter, ui.gap2)}>
+          <span class={x(ui.truncate, ui.fontSemibold)} title={binding}>
             {binding}
           </span>
-          <span class="badge badge-sm">D1</span>
+          <span class={badge()}>D1</span>
         </div>
       </div>
-      <div class="px-3 pt-3 pb-1">
-        <label class="input input-sm w-full">
+      <div class={sidebarContent()}>
+        <label class={inputGroup()}>
+          <span class={inputAddon()}>
+            <SearchIcon size={16} />
+          </span>
           <input
             type="search"
+            class={input({ size: "sm" })}
             aria-label="Search tables"
             placeholder="Search tables"
             value={query()}
@@ -50,34 +99,38 @@ export const TableSidebar = ({
             }}
           />
         </label>
+        <nav aria-label="Tables">
+          <ul class={sidebarMenu()}>
+            {visible.map((table) => (
+              <li key={table.name} class={sidebarMenuItem()}>
+                <button
+                  type="button"
+                  class={sidebarMenuButton({
+                    active: table.name === current,
+                  })}
+                  aria-current={table.name === current ? "true" : undefined}
+                  onclick={() => {
+                    onSelect(table.name);
+                  }}
+                >
+                  <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.textLeft)}>
+                    {table.name}
+                  </span>
+                  <span class={`${sidebarMenuBadge()} ${x(ui.tabularNums)}`}>
+                    {table.row_count}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {visible.length === 0 ? (
+            <p class={x(ui.textSm, ui.mutedText, ui.px3, ui.py1)}>
+              No tables match.
+            </p>
+          ) : null}
+        </nav>
       </div>
-      <nav class="flex-1 overflow-y-auto p-2" aria-label="Tables">
-        <ul class="menu w-full gap-0.5 p-0">
-          {visible.map((table) => (
-            <li key={table.name}>
-              <button
-                type="button"
-                class={table.name === current ? "menu-active gap-2" : "gap-2"}
-                aria-current={table.name === current ? "true" : undefined}
-                onclick={() => {
-                  onSelect(table.name);
-                }}
-              >
-                <span class="min-w-0 flex-1 truncate text-left">
-                  {table.name}
-                </span>
-                <span class="shrink-0 text-xs tabular-nums opacity-50">
-                  {table.row_count}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-        {visible.length === 0 ? (
-          <p class="px-2 text-sm opacity-60">No tables match.</p>
-        ) : null}
-      </nav>
-      <div class="border-base-300 border-t px-3 py-2 text-xs opacity-50">
+      <div class={`${sidebarFooter()} ${x(s.footer)}`}>
         {tables.length} table{tables.length === 1 ? "" : "s"}
       </div>
     </aside>
@@ -96,13 +149,13 @@ export const TableSelect = ({
   onSelect: (table: string) => void;
   tables: D1TableInfo[];
 }) => (
-  <div class="border-base-300 flex flex-wrap items-center gap-2 border-b px-3 py-2 md:hidden">
-    <span class="truncate text-sm font-semibold">{binding}</span>
-    <span class="badge badge-sm">D1</span>
-    <label class="ml-auto flex items-center gap-2 text-sm">
-      <span class="sr-only">Table</span>
+  <div class={x(ui.flexRow, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.px3, ui.py2, s.mobile)}>
+    <span class={x(ui.truncate, ui.textSm, ui.fontSemibold)}>{binding}</span>
+    <span class={badge()}>D1</span>
+    <label class={x(ui.flexRow, ui.itemsCenter, ui.gap2, ui.textSm, ui.mlAuto)}>
+      <span class={x(ui.srOnly)}>Table</span>
       <select
-        class="select select-sm"
+        class={nativeSelect({ size: "sm" })}
         aria-label="Table"
         onchange={(event) => {
           onSelect(event.currentTarget.value);

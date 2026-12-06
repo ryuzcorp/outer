@@ -1,13 +1,10 @@
-// Admin area entries: THE one place where admin destinations are listed.
-// The section nav and the command palette render from here; the account
-// menu shows only the single "Admin" entry (the other destinations stay
-// reachable via the admin section tabs and the palette).
+import { tabsList, tabsTab } from "coatx/tabs";
+
+import { ADMIN_VIEWS } from "./admin-views.ts";
 import { hrefFor, linkTo, type Route } from "./common.tsx";
+import { ui, x } from "./ui.stylex.ts";
 
-/** Admin destinations, in display order. `id` must be a valid ViewId. */
-export const ADMIN_VIEWS = [{ id: "admin", label: "Admin" }, { id: "admin-users", label: "Users" }, { id: "admin-apps", label: "Apps" }] as const;
-
-export type AdminEntryId = (typeof ADMIN_VIEWS)[number]["id"];
+export type { AdminEntryId } from "./admin-views.ts";
 
 /**
  * Section nav for the admin branch. Renders nothing while there is a
@@ -25,13 +22,13 @@ export function AdminSectionNav({
     return null;
   }
   return (
-    <nav class="tabs tabs-box tabs-sm mb-3 min-w-0" aria-label="Admin sections">
+    <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0, ui.mb3)}`} aria-label="Admin sections">
       {ADMIN_VIEWS.map((entry) => (
         <a
           key={entry.id}
           href={hrefFor(route, { view: entry.id })}
           aria-current={route.view === entry.id ? "page" : undefined}
-          class={`tab shrink-0${route.view === entry.id ? " tab-active" : ""}`}
+          class={tabsTab({ selected: route.view === entry.id })}
           onclick={(e: Event) => linkTo(e, () => onNavigate({ view: entry.id }))}
         >
           {entry.label}

@@ -4,9 +4,68 @@
 // should look like one product because they render these pieces, not three
 // near-copies of them.
 
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
+import { alert } from "coatx/alert";
+import {
+  breadcrumbItem,
+  breadcrumbLink,
+  breadcrumbList,
+  breadcrumbPage,
+  breadcrumbSeparator,
+} from "coatx/breadcrumb";
+import {
+  dialogBackdrop,
+  dialogContent,
+  dialogDescription,
+  dialogFooter,
+  dialogHeader,
+  dialogTitle,
+} from "coatx/dialog";
+import { empty, emptyDescription, emptyTitle } from "coatx/empty";
+import { toast, toastRegion } from "coatx/toast";
+import { colors } from "coatx/tokens.stylex";
 
 import { timeAgo } from "../common.tsx";
+import { ui, x } from "../ui.stylex.ts";
+
+const s = stylex.create({
+  // coatx's region anchors bottom-right; the data views toast top-right.
+  toastPos: {
+    position: "fixed",
+    top: "1rem",
+    right: "1rem",
+    bottom: "auto",
+    left: "auto",
+    zIndex: 100,
+    display: "flex",
+    flexDirection: "column",
+    gap: "0.5rem",
+  },
+  crumb: {
+    minWidth: 0,
+    maxWidth: "12rem",
+  },
+  detail: {
+    display: "flex",
+    width: "100%",
+    minWidth: 0,
+    flexDirection: "column",
+    gap: "0.75rem",
+    padding: "1rem",
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: colors.border,
+    "@media (min-width: 64rem)": {
+      width: "24rem",
+      flexShrink: 0,
+      borderTopWidth: 0,
+      borderInlineStartWidth: "1px",
+      borderInlineStartStyle: "solid",
+      borderInlineStartColor: colors.border,
+    },
+  },
+});
 
 /** One transient confirmation (top-right, auto-hides). */
 export interface Toast {
@@ -34,10 +93,10 @@ export const useToasts = () => {
 };
 
 export const Toaster = ({ toasts }: { toasts: Toast[] }) => (
-  <div class="toast toast-top toast-end z-[100]">
-    {toasts.map((toast) => (
-      <div key={String(toast.id)} class="alert alert-success alert-soft">
-        {toast.text}
+  <div class={`${toastRegion()} ${x(s.toastPos)}`}>
+    {toasts.map((toastItem) => (
+      <div key={String(toastItem.id)} class={toast({ variant: "success" })}>
+        {toastItem.text}
       </div>
     ))}
   </div>
@@ -52,19 +111,19 @@ export interface Crumb {
 
 export function DataBreadcrumb({ crumbs }: { crumbs: Crumb[] }) {
   return (
-    <nav aria-label="Breadcrumb" class="min-w-0">
-      <ol class="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 text-sm">
+    <nav aria-label="Breadcrumb" class={x(ui.minW0)}>
+      <ol class={breadcrumbList()}>
         {crumbs.map((crumb, index) => (
-          <li key={index} class="flex min-w-0 items-center gap-1">
+          <li key={index} class={breadcrumbItem()}>
             {index > 0 ? (
-              <span aria-hidden="true" class="opacity-40">
+              <span aria-hidden="true" class={breadcrumbSeparator()}>
                 /
               </span>
             ) : null}
             {crumb.onPick ? (
               <button
                 type="button"
-                class="link link-hover min-w-0 max-w-48 truncate opacity-70"
+                class={`${breadcrumbLink()} ${x(ui.truncate, s.crumb)}`}
                 title={crumb.label}
                 onclick={crumb.onPick}
               >
@@ -73,7 +132,7 @@ export function DataBreadcrumb({ crumbs }: { crumbs: Crumb[] }) {
             ) : (
               <span
                 aria-current="page"
-                class="min-w-0 max-w-48 truncate font-medium"
+                class={`${breadcrumbPage()} ${x(ui.truncate, s.crumb)}`}
                 title={crumb.label}
               >
                 {crumb.label}
@@ -97,11 +156,11 @@ export function DetailPanel({
   title: string;
 }) {
   return (
-    <aside
-      aria-label="Details"
-      class="border-base-300 flex w-full min-w-0 flex-col gap-3 border-t p-4 lg:w-96 lg:shrink-0 lg:border-t-0 lg:border-l"
-    >
-      <h2 class="m-0 min-w-0 truncate text-sm font-semibold" title={title}>
+    <aside aria-label="Details" class={x(s.detail)}>
+      <h2
+        class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.fontSemibold)}
+        title={title}
+      >
         {title}
       </h2>
       {children}
@@ -120,17 +179,17 @@ export function DataEmptyState({
   title: string;
 }) {
   return (
-    <div class="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-10 text-center">
-      <h3 class="m-0 text-base font-semibold">{title}</h3>
-      <p class="m-0 max-w-md text-sm opacity-60">{hint}</p>
+    <div class={empty()}>
+      <h3 class={emptyTitle()}>{title}</h3>
+      <p class={emptyDescription()}>{hint}</p>
       {action}
     </div>
   );
 }
 
-/** Destructive confirm in a daisyUI modal: one sentence of consequence,
- * Delete + Cancel. Rendered conditionally (no dialog API, no refs), so it
- * stays CSP-clean. */
+/** Destructive confirm in a conditionally rendered dialog: one sentence of
+ * consequence, Delete + Cancel. Rendered conditionally (no dialog API, no
+ * refs), so it stays CSP-clean. */
 export function ConfirmModal({
   busy,
   busyLabel,
@@ -154,19 +213,26 @@ export function ConfirmModal({
   title: string;
 }) {
   return (
-    <div class="modal modal-open" role="dialog" aria-modal="true" aria-label={title}>
-      <div class="modal-box min-w-0">
-        <h3 class="m-0 text-base font-semibold">{title}</h3>
-        <p class="m-0 py-3 text-sm opacity-80">{consequence}</p>
+    <div
+      class={dialogBackdrop()}
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <div class={dialogContent({ size: "sm" })}>
+        <div class={dialogHeader()}>
+          <h3 class={dialogTitle()}>{title}</h3>
+          <p class={dialogDescription()}>{consequence}</p>
+        </div>
         {error === undefined || error === "" ? null : (
-          <div class="alert alert-error alert-soft mb-3 text-sm" role="alert">
+          <div class={alert({ variant: "destructive" })} role="alert">
             <span>{error}</span>
           </div>
         )}
-        <div class="modal-action">
+        <div class={dialogFooter()}>
           <button
             type="button"
-            class="btn btn-ghost"
+            class={button({ variant: "ghost", disabled: busy })}
             disabled={busy}
             onclick={onCancel}
           >
@@ -174,7 +240,7 @@ export function ConfirmModal({
           </button>
           <button
             type="button"
-            class="btn btn-error"
+            class={button({ variant: "destructive", disabled: busy })}
             disabled={busy}
             onclick={onConfirm}
           >
@@ -265,3 +331,4 @@ export function prettyJson(text: string): string {
     return text;
   }
 }
+

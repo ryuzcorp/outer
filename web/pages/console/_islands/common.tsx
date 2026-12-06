@@ -1,3 +1,6 @@
+import { button } from "coatx/button";
+import { tooltipContent } from "coatx/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ilha/ui-sdk/tooltip";
 import { atom } from "ilha";
 
 import type { ActionEntry } from "./api.ts";
@@ -297,35 +300,39 @@ export type ActionsPanel =
   | { kind: "error"; message: string }
   | { kind: "ready"; state: ActionsState };
 
-// Copy button (Noite's $lib/ui/copy-button, per-instance feedback).
+// Copy button (Noite's $lib/ui/copy-button, per-instance feedback). The
+// hover hint is a ui-sdk tooltip; the trigger keeps the accessible label.
 export function CopyButton({ value, label, class: klass }: { value: string; label: string; class?: string }) {
   const copied = atom(false);
   return (
-    <button
-      type="button"
-      class={klass ?? "btn btn-ghost btn-square btn-sm max-md:min-h-11 max-md:min-w-11 tooltip shrink-0"}
-      data-tip={copied() ? "Copied" : label}
-      title={copied() ? "Copied" : label}
-      aria-label={label}
-      onclick={() => {
-        const done = () => {
-          copied.set(true);
-          window.setTimeout(() => copied.set(false), 1500);
-        };
-        if (navigator.clipboard?.writeText) {
-          navigator.clipboard.writeText(value).then(done, () => {});
-        } else {
-          const area = document.createElement("textarea");
-          area.value = value;
-          document.body.appendChild(area);
-          area.select();
-          document.execCommand("copy");
-          document.body.removeChild(area);
-          done();
-        }
-      }}
-    >
-      {copied() ? <CheckIcon /> : <CopyIcon />}
-    </button>
+    <Tooltip>
+      <TooltipTrigger
+        type="button"
+        class={klass ?? button({ variant: "ghost", size: "iconSm" })}
+        aria-label={label}
+        onclick={() => {
+          const done = () => {
+            copied.set(true);
+            window.setTimeout(() => copied.set(false), 1500);
+          };
+          if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(value).then(done, () => {});
+          } else {
+            const area = document.createElement("textarea");
+            area.value = value;
+            document.body.appendChild(area);
+            area.select();
+            document.execCommand("copy");
+            document.body.removeChild(area);
+            done();
+          }
+        }}
+      >
+        {copied() ? <CheckIcon /> : <CopyIcon />}
+      </TooltipTrigger>
+      <TooltipContent class={tooltipContent()}>
+        {copied() ? "Copied" : label}
+      </TooltipContent>
+    </Tooltip>
   );
 }

@@ -1,5 +1,14 @@
+import * as stylex from "@stylexjs/stylex";
 import { atom } from "ilha";
 
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ilha/ui-sdk/tabs";
+import { alert } from "coatx/alert";
+import { button } from "coatx/button";
+import { card, cardContent, cardTitle } from "coatx/card";
+import { menuItem } from "coatx/menu";
+import { skeleton } from "coatx/skeleton";
+import { tabs, tabsList, tabsPanel, tabsTab } from "coatx/tabs";
+import { x, ui } from "../ui.stylex.ts";
 import { d1run } from "../actions/data-d1.ts";
 import type {
   D1DatabasesInput,
@@ -11,6 +20,22 @@ import { DatabaseIcon } from "../icons.tsx";
 import { BackupsPanel } from "../data/d1/backups.tsx";
 import { D1Editor } from "../data/d1/panel.tsx";
 import { DataEmptyState } from "../data/shared.tsx";
+
+const s = stylex.create({
+  skeletonTitle: { height: "1.75rem", width: "10rem" },
+  skeletonRow: { height: "1.5rem", width: "100%" },
+  skeletonGrid: { height: "6rem", width: "100%" },
+  tabRow: {
+    borderBottomWidth: "1px",
+    borderBottomStyle: "solid",
+    overflowX: "auto",
+    paddingInline: "1rem",
+    paddingTop: "0.5rem",
+  },
+  mainHeight: {
+    "@media (min-width: 768px)": { height: "calc(100dvh - 124px)" },
+  },
+});
 
 type DatabasesState =
   | { kind: "loading" }
@@ -97,19 +122,19 @@ export function D1View({
 
   if (databases.kind === "error") {
     return (
-      <div class="flex min-w-0 flex-col gap-3">
-        <section class="card card-border bg-base-100 min-w-0" aria-label="D1">
-          <div class="card-body min-w-0">
-            <h2 class="card-title min-w-0 truncate" title="D1">
+      <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="D1">
+          <div class={`${cardContent()} ${x(ui.minW0)}`}>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="D1">
               D1
             </h2>
-            <div class="alert alert-error alert-soft" role="alert">
-              <span class="min-w-0">{databases.message}</span>
+            <div class={alert({ variant: "destructive" })} role="alert">
+              <span class={x(ui.minW0)}>{databases.message}</span>
             </div>
             <div>
               <button
                 type="button"
-                class="btn btn-sm"
+                class={button({ size: "sm" })}
                 onclick={databases.retry}
               >
                 Retry
@@ -123,12 +148,12 @@ export function D1View({
 
   if (databases.kind === "loading") {
     return (
-      <div class="flex min-w-0 flex-col gap-3" aria-label="Loading D1">
-        <div class="card card-border bg-base-100 min-w-0">
-          <div class="card-body min-w-0 gap-2">
-            <div class="skeleton h-7 w-40" />
-            <div class="skeleton h-6 w-full" />
-            <div class="skeleton h-24 w-full" />
+      <div class={x(ui.flexCol, ui.gap3, ui.minW0)} aria-label="Loading D1">
+        <div class={`${card()} ${x(ui.minW0)}`}>
+          <div class={`${cardContent()} ${x(ui.minW0, ui.gap2)}`}>
+            <div class={`${skeleton()} ${x(s.skeletonTitle)}`} />
+            <div class={`${skeleton()} ${x(s.skeletonRow)}`} />
+            <div class={`${skeleton()} ${x(s.skeletonGrid)}`} />
           </div>
         </div>
       </div>
@@ -141,17 +166,17 @@ export function D1View({
 
   if (binding === undefined) {
     return (
-      <div class="flex min-w-0 flex-col gap-3">
-        <section class="card card-border bg-base-100 min-w-0" aria-label="D1">
-          <div class="card-body min-w-0">
-            <h2 class="card-title min-w-0 truncate" title="D1">
+      <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
+        <section class={`${card()} ${x(ui.minW0)}`} aria-label="D1">
+          <div class={`${cardContent()} ${x(ui.minW0)}`}>
+            <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate)}`} title="D1">
               D1
             </h2>
             <DataEmptyState
               title="No D1 databases yet"
               hint="Add a d1_databases binding to the app config and deploy, then browse tables here. The D1 guide in Docs shows the config."
               action={
-                <a class="btn btn-sm" href="/agents/backend/database" target="_blank" rel="noopener noreferrer">
+                <a class={button({ size: "sm" })} href="/agents/backend/database" target="_blank" rel="noopener noreferrer">
                   D1 guide
                 </a>
               }
@@ -167,16 +192,16 @@ export function D1View({
   // takes the panel's full height (main is 100dvh minus its padding and
   // title) and the grid scrolls inside it.
   return (
-    <div class="flex min-w-0 flex-col gap-3 md:h-[calc(100dvh-124px)]">
+    <div class={`${x(ui.flexCol, ui.gap3, ui.minW0)} ${x(s.mainHeight)}`}>
       {canWrite ? null : (
-        <div class="alert alert-info alert-soft min-w-0" role="note">
-          <span class="min-w-0 break-words">
+        <div class={`${alert()} ${x(ui.minW0)}`} role="note">
+          <span class={x(ui.minW0, ui.breakWords)}>
             D1 editing is owner-only. You can browse tables and rows, but only
             the app owner can insert, edit, or delete rows.
           </span>
         </div>
       )}
-      <div class="flex min-h-0 min-w-0 flex-1">
+      <div class={x(ui.flex, ui.minH0, ui.minW0, ui.flex1)}>
         <D1DatabaseView
           key={editorKey}
           binding={binding}
@@ -209,75 +234,47 @@ function D1DatabaseView({
   const tab = atom<"tables" | "backups">("tables");
   // Backups are owner-only (the list and download routes 404 for
   // collaborators), so collaborators get no Backups tab at all.
-  const tabs: readonly ("tables" | "backups")[] = canWrite ? ["tables", "backups"] : ["tables"];
-  const selectTab = (next: "tables" | "backups") => {
-    tab.set(next);
-    document.getElementById(`d1-tab-${next}`)?.focus();
-  };
+  const tabs_: readonly ("tables" | "backups")[] = canWrite ? ["tables", "backups"] : ["tables"];
 
   return (
-    <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div class="border-base-300 overflow-x-auto border-b px-4 pt-2">
-        <div
-          role="tablist"
-          class="tabs tabs-border w-max flex-nowrap"
-          aria-label="D1 views"
-          onkeydown={(event) => {
-            const current = tabs.indexOf(tab());
-            if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
-              event.preventDefault();
-              const delta = event.key === "ArrowRight" ? 1 : -1;
-              selectTab(tabs[(current + delta + tabs.length) % tabs.length]);
-            } else if (event.key === "Home") {
-              event.preventDefault();
-              selectTab(tabs[0]);
-            } else if (event.key === "End") {
-              event.preventDefault();
-              selectTab(tabs[tabs.length - 1]);
-            }
-          }}
-        >
-          <button
-            type="button"
-            role="tab"
-            id="d1-tab-tables"
-            aria-controls="d1-panel-tables"
-            aria-selected={tab() === "tables" ? "true" : "false"}
-            class={`tab whitespace-nowrap ${tab() === "tables" ? "tab-active" : ""}`}
-            onclick={() => tab.set("tables")}
+    <Tabs
+      value={tab()}
+      onValueChange={(value) => {
+        if (value === "tables" || value === "backups") {
+          tab.set(value);
+        }
+      }}
+      class={`${tabs()} ${x(ui.minH0, ui.minW0, ui.flex1, ui.flexCol)}`}
+    >
+      <div class={`${x(s.tabRow, ui.hairline)}`}>
+        <TabsList class={tabsList({ variant: "line" })} aria-label="D1 views">
+          <TabsTab
+            value="tables"
+            class={(state) => tabsTab({ selected: state.selected, variant: "line" })}
           >
             Tables
-          </button>
+          </TabsTab>
           {canWrite ? (
-            <button
-              type="button"
-              role="tab"
-              id="d1-tab-backups"
-              aria-controls="d1-panel-backups"
-              aria-selected={tab() === "backups" ? "true" : "false"}
-              class={`tab whitespace-nowrap ${tab() === "backups" ? "tab-active" : ""}`}
-              onclick={() => tab.set("backups")}
+            <TabsTab
+              value="backups"
+              class={(state) => tabsTab({ selected: state.selected, variant: "line" })}
             >
               Backups
-            </button>
+            </TabsTab>
           ) : null}
-        </div>
+        </TabsList>
       </div>
       {tab() === "backups" && canWrite ? (
-        <div
-          role="tabpanel"
-          id="d1-panel-backups"
-          aria-labelledby="d1-tab-backups"
-          class="flex min-h-0 min-w-0 flex-1 flex-col"
+        <TabsPanel
+          value="backups"
+          class={`${tabsPanel()} ${x(ui.minH0, ui.minW0, ui.flex1, ui.flexCol)}`}
         >
           <BackupsPanel binding={binding} canWrite={canWrite} slug={slug} />
-        </div>
+        </TabsPanel>
       ) : (
-        <div
-          role="tabpanel"
-          id="d1-panel-tables"
-          aria-labelledby="d1-tab-tables"
-          class="flex min-h-0 min-w-0 flex-1 flex-col"
+        <TabsPanel
+          value="tables"
+          class={`${tabsPanel()} ${x(ui.minH0, ui.minW0, ui.flex1, ui.flexCol)}`}
         >
           <D1Editor
             binding={binding}
@@ -286,9 +283,9 @@ function D1DatabaseView({
             setRoute={setRoute}
             slug={slug}
           />
-        </div>
+        </TabsPanel>
       )}
-    </div>
+    </Tabs>
   );
 }
 
@@ -307,15 +304,15 @@ export function D1Nav({
   setRoute: (next: Partial<Route>) => void;
 }) {
   return (
-    <li class="min-w-0">
+    <li class={x(ui.minW0)}>
       <a
         href={href}
-        class={active ? "menu-active min-w-0" : "min-w-0"}
+        class={`${menuItem({ highlighted: active })} ${x(ui.minW0)}`}
         aria-current={active ? "page" : undefined}
         onclick={(e: Event) => linkTo(e, () => setRoute({ view: "d1" }))}
       >
         <DatabaseIcon />
-        <span class="min-w-0 flex-1 truncate">D1</span>
+        <span class={x(ui.minW0, ui.flex1, ui.truncate)}>D1</span>
       </a>
     </li>
   );

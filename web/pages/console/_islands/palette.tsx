@@ -1,24 +1,13 @@
-// ⌘K palette (spec §13.1): a daisyUI `modal` searching apps, views and
-// registered actions. It runs what it can from context and navigates (plus
-// focuses the right field) for the rest; consequential actions go through
-// the same confirm modal as WebMCP. New file, so the parallel polish
-// branch's console.tsx edits stay trivial to merge.
-import { atom } from "ilha";
-import { ariaState } from "./popover.ts";
-
-import {
-  ACCOUNT_TABS,
-  DATA_VIEWS,
-  VIEWS,
-  type AccountTabId,
-  type Route,
-  type ViewId,
-} from "./common.tsx";
-import { ADMIN_VIEWS } from "./admin-nav.tsx";
+// ⌘K palette behavior (spec §13.1): groups, recents, substring ranking
+// and runnable actions for the command palette. This module stays free
+// of StyleX and ui-sdk parts so `bun test` can import it without the
+// babel plugin; `./palette-view.tsx` owns the Dialog + command rendering.
+import { ACCOUNT_TABS, DATA_VIEWS, VIEWS, type AccountTabId, type Route, type ViewId } from "./common.tsx";
+import { ADMIN_VIEWS } from "./admin-views.ts";
 import type { ConsoleApp } from "./api.ts";
 import type { AnyAction } from "./actions/index.ts";
 import { allActions } from "./actions/index.ts";
-import { executeAction, type ExecuteContext } from "./webmcp.ts";
+import { type ExecuteContext } from "./webmcp.ts";
 
 export interface PaletteProps {
   apps: ConsoleApp[];
@@ -128,7 +117,7 @@ export function actionView(action: AnyAction): ViewId {
 }
 
 /** After navigating, focus the field the action needs. Polled: the view renders after its data loads. */
-function focusWhenReady(selectors: string[], clickText?: string): void {
+export function focusWhenReady(selectors: string[], clickText?: string): void {
   let tries = 0;
   const tick = (): void => {
     tries += 1;
@@ -151,7 +140,7 @@ function focusWhenReady(selectors: string[], clickText?: string): void {
   window.setTimeout(tick, 50);
 }
 
-const FOCUS: Record<string, { selectors: string[]; clickText?: string }> = {
+export const FOCUS: Record<string, { selectors: string[]; clickText?: string }> = {
   set_secret: {
     selectors: ['section[aria-label="Add secret"] input[placeholder="API_KEY"]'],
   },
@@ -280,7 +269,7 @@ export function saveRecent(entry: RecentEntry): void {
   }
 }
 
-function summarize(value: unknown): string {
+export function summarize(value: unknown): string {
   const text =
     typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? "";
   return text.length > 2000 ? `${text.slice(0, 2000)}\n…(truncated)` : text;
@@ -343,229 +332,4 @@ export function searchEntries(
         a.score - b.score,
     )
     .map((s) => s.entry);
-}
-
-export function Palette(props: PaletteProps) {
-  const query = atom("");
-  const active = atom(0);
-  const busy = atom(false);
-  const result = atom<string | null>(null);
-  const failure = atom<string | null>(null);
-
-  const flat = (): { group: string; item: PaletteItem }[] => {
-    const groups = buildGroups(props);
-    const q = query().trim();
-    if (q === "") {
-      return emptyQueryEntries(groups, loadRecents());
-    }
-    return searchEntries(groups, q);
-  };
-  const entries = (): { group: string; item: PaletteItem }[] => {
-    const list = flat();
-    const index = active();
-    if (index >= list.length) {
-      active.set(Math.max(0, list.length - 1));
-    }
-    return list;
-  };
-
-  function scrollActiveIntoView(): void {
-    window.requestAnimationFrame(() => {
-      document
-        .getElementById(`palette-item-${active()}`)
-        ?.scrollIntoView({ block: "nearest" });
-    });
-  }
-
-  async function run(item: PaletteItem): Promise<void> {
-    failure.set(null);
-    if (item.kind === "app") {
-      const slug = item.key.slice("app:".length);
-      saveRecent({ kind: "app", key: item.key });
-      props.onNavigate({ app: slug });
-      props.onClose();
-      return;
-    }
-    if (item.kind === "view") {
-      saveRecent({ kind: "view", key: item.key });
-      props.onNavigate(
-        item.acctab === undefined ? { view: item.view } : { view: item.view, acctab: item.acctab },
-      );
-      props.onClose();
-      return;
-    }
-    if (!item.runnable) {
-      const target = actionTarget(item.action);
-      props.onNavigate(
-        target.acctab === undefined ? { view: target.view } : { view: target.view, acctab: target.acctab },
-      );
-      props.onClose();
-      const focus = FOCUS[item.action.name];
-      if (focus) {
-        focusWhenReady(focus.selectors, focus.clickText);
-      }
-      return;
-    }
-    if (busy()) {
-      return;
-    }
-    busy.set(true);
-    try {
-      const out = await executeAction(item.action, {}, props.execCtx);
-      // Read-only runs change nothing, so no refresh: the result stays
-      // on screen. Anything else that isn't consequential (triage, key
-      // creation) also shows its result — the views reload on visit.
-      // Consequential runs refresh the console behind the palette, then
-      // close it so the change is what the user sees.
-      result.set(summarize(out));
-      if (item.action.consequential) {
-        props.onMutated();
-        props.onClose();
-      }
-    } catch (err: unknown) {
-      failure.set(err instanceof Error ? err.message : String(err));
-    } finally {
-      busy.set(false);
-    }
-  }
-
-  const list = entries();
-  const inputId = "palette-input";
-
-  // Autofocus the input when the modal mounts.
-  window.requestAnimationFrame(() => {
-    document.getElementById(inputId)?.focus();
-  });
-
-  let lastGroup = "";
-  return (
-    <div
-      class="modal modal-open"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Command palette"
-    >
-      <div class="modal-box max-h-[70dvh] flex min-w-0 flex-col p-0">
-        <div class="min-w-0 p-4 pb-2">
-          <input
-            id={inputId}
-            type="text"
-            class="input input-bordered w-full min-w-0"
-            placeholder="Search apps, views, actions…"
-            role="combobox"
-            aria-expanded="true"
-            aria-controls="palette-list"
-            aria-activedescendant={`palette-item-${active()}`}
-            aria-label="Search apps, views and actions"
-            value={query()}
-            disabled={busy()}
-            oninput={(e: Event) => {
-              query.set((e.target as HTMLInputElement).value);
-              active.set(0);
-              result.set(null);
-            }}
-            onkeydown={(e: KeyboardEvent) => {
-              const current = entries();
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                active.set(
-                  current.length === 0
-                    ? 0
-                    : (active() + 1) % current.length,
-                );
-                scrollActiveIntoView();
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                active.set(
-                  current.length === 0
-                    ? 0
-                    : (active() - 1 + current.length) % current.length,
-                );
-                scrollActiveIntoView();
-              } else if (e.key === "Enter") {
-                e.preventDefault();
-                const item = current[active()]?.item;
-                if (item) {
-                  void run(item);
-                }
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                props.onClose();
-              }
-            }}
-          />
-        </div>
-        <div class="min-w-0 flex-1 overflow-y-auto px-2 pb-2">
-          {list.length === 0 && (
-            <p class="min-w-0 px-2 py-4 text-sm opacity-60" role="status">
-              {query().trim() === ""
-                ? "Apps, views and runnable actions show up here."
-                : `No match for "${query().trim()}".`}
-            </p>
-          )}
-          <ul class="menu w-full min-w-0" id="palette-list" role="listbox" aria-label="Results">
-            {list.map((entry, i) => {
-              const header =
-                entry.group !== lastGroup ? entry.group : null;
-              lastGroup = entry.group;
-              const selected = i === active();
-              return (
-                <li
-                  key={entry.item.key}
-                  role="option"
-                  id={`palette-item-${i}`}
-                  aria-selected={ariaState(selected)}
-                  class="min-w-0"
-                >
-                  {header && (
-                    <h2 class="menu-title text-xs font-medium">
-                      {header}
-                    </h2>
-                  )}
-                  <button
-                    type="button"
-                    tabindex={-1}
-                    class={`min-w-0 text-left ${selected ? "menu-active" : ""}`}
-                    onclick={() => void run(entry.item)}
-                    onmousemove={() => {
-                      if (active() !== i) {
-                        active.set(i);
-                      }
-                    }}
-                  >
-                    <span class="min-w-0 flex-1 truncate" title={entry.item.title}>
-                      {entry.item.title}
-                    </span>
-                    <span class="min-w-0 max-w-[45%] truncate text-xs opacity-60" title={entry.item.sub}>
-                      {entry.item.kind === "action" && !entry.item.runnable
-                        ? `→ ${entry.item.sub}`
-                        : entry.item.sub}
-                    </span>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-          {failure() && (
-            <div class="alert alert-error alert-soft m-2 min-w-0" role="alert">
-              <span class="min-w-0 break-words">{failure()}</span>
-            </div>
-          )}
-          {result() && (
-            <pre class="mockup-code m-2 min-w-0 overflow-x-auto text-xs" role="status">
-              {result()}
-            </pre>
-          )}
-        </div>
-      </div>
-      <button
-        type="button"
-        class="modal-backdrop"
-        aria-label="Close"
-        onclick={props.onClose}
-      >
-        Close
-      </button>
-    </div>
-  );
 }

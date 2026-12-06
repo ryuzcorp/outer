@@ -4,6 +4,21 @@
 // view, not by storage URL, so Noite's Link/useLink have no target),
 // icons come from the console set, dates/sizes from data/shared.
 
+import * as stylex from "@stylexjs/stylex";
+import { Checkbox, CheckboxIndicator } from "@ilha/ui-sdk/checkbox";
+import { button } from "coatx/button";
+import { checkbox, checkboxIndicator } from "coatx/checkbox";
+import { item } from "coatx/item";
+import {
+  table,
+  tableBody,
+  tableCell,
+  tableHead,
+  tableHeader,
+  tableRow,
+} from "coatx/table";
+
+import { x, ui } from "../../ui.stylex.ts";
 import {
   FileIcon,
   FolderIcon,
@@ -18,12 +33,55 @@ import {
 } from "../shared.tsx";
 import type { R2Folder, R2Object } from "../../actions/data-r2.ts";
 
+const s = stylex.create({
+  checkCell: { width: "2.5rem" },
+  nameCell: { maxWidth: "13rem" },
+  typeCell: { maxWidth: "10rem" },
+  stickyHead: { position: "sticky", top: 0 },
+  checkStop: { display: "inline-flex" },
+});
+
 function FileTypeIcon({ kind }: { kind: PreviewKind }) {
   if (kind === "image") {
     return <ImageIcon />;
   }
 
   return <FileIcon />;
+}
+
+function RowCheck({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: (on: boolean) => void;
+}) {
+  return (
+    <span
+      class={x(s.checkStop)}
+      onclick={(event) => {
+        event.stopPropagation();
+      }}
+    >
+      <Checkbox
+        aria-label={label}
+        checked={checked}
+        onCheckedChange={(value) => {
+          onChange(value === true);
+        }}
+        class={(state) => checkbox({ checked: state.checked })}
+      >
+        <CheckboxIndicator
+          keepMounted
+          class={(state) => checkboxIndicator({ checked: state.checked })}
+        >
+          ✓
+        </CheckboxIndicator>
+      </Checkbox>
+    </span>
+  );
 }
 
 /** List view: a table of the current folder, folders first, with a checkbox
@@ -53,90 +111,87 @@ export function R2ListRows({
     files.length > 0 && files.every((object) => checked.has(object.key));
 
   return (
-    <div class="min-h-0 flex-1 overflow-auto">
-      <table class="table-sm table-pin-rows table w-full">
-        <thead>
-          <tr>
+    <div class={x(ui.minH0, ui.flex1, ui.overflowAuto)}>
+      <table class={`${table()} ${x(ui.wFull)}`}>
+        <thead class={`${tableHeader()} ${x(s.stickyHead)}`}>
+          <tr class={tableRow()}>
             {canWrite ? (
-              <th class="w-10">
-                <input
-                  class="checkbox checkbox-sm"
-                  type="checkbox"
-                  aria-label="Select all files on this page"
+              <th class={`${tableHead()} ${x(s.checkCell)}`}>
+                <RowCheck
+                  label="Select all files on this page"
                   checked={allChecked}
-                  onchange={(event) => {
-                    onToggleAll(event.currentTarget.checked);
-                  }}
+                  onChange={onToggleAll}
                 />
               </th>
             ) : null}
-            <th class="whitespace-nowrap">Name</th>
-            <th class="whitespace-nowrap">Type</th>
-            <th class="whitespace-nowrap">Size</th>
-            <th class="whitespace-nowrap">Last modified</th>
+            <th class={`${tableHead()} ${x(ui.whitespaceNowrap)}`}>Name</th>
+            <th class={`${tableHead()} ${x(ui.whitespaceNowrap)}`}>Type</th>
+            <th class={`${tableHead()} ${x(ui.whitespaceNowrap)}`}>Size</th>
+            <th class={`${tableHead()} ${x(ui.whitespaceNowrap)}`}>
+              Last modified
+            </th>
           </tr>
         </thead>
-        <tbody>
+        <tbody class={tableBody()}>
           {folders.map((folder) => (
-            <tr key={folder.prefix} class="hover">
-              {canWrite ? <td /> : null}
-              <td class="max-w-52">
+            <tr key={folder.prefix} class={tableRow()}>
+              {canWrite ? <td class={tableCell()} /> : null}
+              <td class={`${tableCell()} ${x(s.nameCell)}`}>
                 <button
                   type="button"
-                  class="link link-hover inline-flex min-w-0 items-center gap-2"
+                  class={`${button({ variant: "link", size: "sm" })} ${x(ui.minW0)}`}
                   title={folder.prefix}
                   onclick={() => {
                     onOpenFolder(folder.prefix);
                   }}
                 >
                   <FolderIcon />
-                  <span class="truncate">{folder.name}</span>
+                  <span class={x(ui.truncate)}>{folder.name}</span>
                 </button>
               </td>
-              <td class="text-xs opacity-60">Folder</td>
-              <td class="text-xs opacity-60">—</td>
-              <td class="text-xs opacity-60">—</td>
+              <td class={`${tableCell()} ${x(ui.textXs, ui.opacity60)}`}>Folder</td>
+              <td class={`${tableCell()} ${x(ui.textXs, ui.opacity60)}`}>—</td>
+              <td class={`${tableCell()} ${x(ui.textXs, ui.opacity60)}`}>—</td>
             </tr>
           ))}
           {files.map((object) => (
             <tr
               key={object.key}
-              class={`hover cursor-pointer ${selected === object.key ? "bg-base-200 dark:bg-base-300/50" : ""}`}
+              class={tableRow({ selected: selected === object.key })}
               onclick={() => {
                 onOpen(object.key);
               }}
             >
               {canWrite ? (
-                <td
-                  onclick={(event) => {
-                    event.stopPropagation();
-                  }}
-                >
-                  <input
-                    class="checkbox checkbox-sm"
-                    type="checkbox"
-                    aria-label={`Select ${object.name}`}
+                <td class={tableCell()}>
+                  <RowCheck
+                    label={`Select ${object.name}`}
                     checked={checked.has(object.key)}
-                    onchange={(event) => {
-                      onToggle(object.key, event.currentTarget.checked);
+                    onChange={(on) => {
+                      onToggle(object.key, on);
                     }}
                   />
                 </td>
               ) : null}
-              <td class="max-w-52">
-                <span class="flex min-w-0 items-center gap-2">
+              <td class={`${tableCell()} ${x(s.nameCell)}`}>
+                <span class={x(ui.flex, ui.itemsCenter, ui.gap2, ui.minW0)}>
                   <FileTypeIcon kind={previewKind(object.contentType)} />
-                  <span class="truncate" title={object.key}>
+                  <span class={x(ui.truncate)} title={object.key}>
                     {object.name}
                   </span>
                 </span>
               </td>
-              <td class="max-w-40 truncate text-xs opacity-70" title={object.contentType ?? undefined}>
+              <td
+                class={`${tableCell()} ${x(ui.textXs, ui.opacity70, ui.truncate)} ${x(s.typeCell)}`}
+                title={object.contentType ?? undefined}
+              >
                 {object.contentType ?? "—"}
               </td>
-              <td class="text-xs tabular-nums">{formatBytes(object.size)}</td>
+              <td class={`${tableCell()} ${x(ui.textXs, ui.tabularNums)}`}>
+                {formatBytes(object.size)}
+              </td>
               <td
-                class="text-xs whitespace-nowrap"
+                class={`${tableCell()} ${x(ui.textXs, ui.whitespaceNowrap)}`}
                 title={formatDateTime(object.lastModified)}
               >
                 {formatAgo(object.lastModified)}
@@ -171,49 +226,48 @@ export function R2ColumnRows({
   selected: string | null;
 }) {
   return (
-    <div class="min-h-0 flex-1 overflow-auto">
-      <ul class="menu m-0 w-full gap-0.5 p-2">
+    <div class={x(ui.minH0, ui.flex1, ui.overflowAuto)}>
+      <ul class={x(ui.m0, ui.p2, ui.flexCol, ui.gap05)}>
         {folders.map((folder) => (
-          <li key={folder.prefix}>
+          <li key={folder.prefix} class={x(ui.minW0)}>
             <button
               type="button"
-              class="gap-2"
+              class={`${item({ size: "sm" })} ${x(ui.wFull)}`}
               title={folder.prefix}
               onclick={() => {
                 onOpenFolder(folder.prefix);
               }}
             >
               <FolderIcon />
-              <span class="min-w-0 flex-1 truncate">{folder.name}</span>
+              <span class={x(ui.minW0, ui.flex1, ui.truncate)}>
+                {folder.name}
+              </span>
             </button>
           </li>
         ))}
         {files.map((object) => (
-          <li key={object.key}>
+          <li key={object.key} class={x(ui.minW0)}>
             <button
               type="button"
-              class={`gap-2 text-left ${selected === object.key ? "menu-active" : ""}`}
+              class={`${item({ size: "sm", selected: selected === object.key })} ${x(ui.wFull)}`}
               onclick={() => {
                 onOpen(object.key);
               }}
             >
               {canWrite ? (
-                <input
-                  class="checkbox checkbox-sm"
-                  type="checkbox"
-                  aria-label={`Select ${object.name}`}
+                <RowCheck
+                  label={`Select ${object.name}`}
                   checked={checked.has(object.key)}
-                  onclick={(event) => {
-                    event.stopPropagation();
-                    onToggle(object.key, event.currentTarget.checked);
+                  onChange={(on) => {
+                    onToggle(object.key, on);
                   }}
                 />
               ) : null}
               <FileTypeIcon kind={previewKind(object.contentType)} />
-              <span class="min-w-0 flex-1 truncate" title={object.key}>
+              <span class={x(ui.minW0, ui.flex1, ui.truncate)} title={object.key}>
                 {object.name}
               </span>
-              <span class="shrink-0 text-xs tabular-nums opacity-50">
+              <span class={x(ui.shrink0, ui.textXs, ui.tabularNums, ui.opacity50)}>
                 {formatBytes(object.size)}
               </span>
             </button>

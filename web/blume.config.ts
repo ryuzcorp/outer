@@ -1,6 +1,156 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { transformAsync } from "@babel/core";
+import syntaxTypescript from "@babel/plugin-syntax-typescript";
+import stylexBabelPlugin from "@stylexjs/babel-plugin";
+import type { AstroIntegration } from "astro";
 import { script } from "blume/analytics";
 import ilha from "@ilha/astro";
 import { defineConfig } from "blume";
+
+const HERE = import.meta.dirname;
+const VIRTUAL_STYLEX_ID = "virtual:outer-stylex.css";
+const RESOLVED_VIRTUAL_STYLEX_ID = `\0${VIRTUAL_STYLEX_ID}`;
+
+// Every island that may call `stylex.create()`: the console islands plus
+// the landing islands. Walked at config load (dev restarts pick up new
+// files, like the coatx sink list this mirrors). Files that never import
+// `@stylexjs/stylex` are skipped at transform time.
+function stylexFiles(): string[] {
+  const roots = [`${HERE}/pages/console/_islands`, `${HERE}/pages/_landing`];
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.[jt]sx?$/.test(entry.name)) {
+        out.push(full);
+      }
+    }
+  };
+  for (const root of roots) {
+    walk(root);
+  }
+  return out.sort();
+}
+
+interface StylexMetadata {
+  stylex?: unknown[];
+}
+
+const transformStylexFile = async (
+  code: string,
+  filename: string,
+): Promise<{ code: string; rules: unknown[] }> => {
+  const transformed = await transformAsync(code, {
+    babelrc: false,
+    configFile: false,
+    filename,
+    plugins: [
+        [syntaxTypescript, { isTSX: true }],
+      [
+        stylexBabelPlugin,
+        {
+          dev: false,
+          genConditionalClasses: true,
+          runtimeInjection: false,
+          treeshakeCompensation: true,
+          unstable_moduleResolution: {
+            rootDir: HERE,
+            type: "commonJS",
+          },
+        },
+      ],
+    ],
+  });
+
+  const meta = transformed?.metadata as StylexMetadata | undefined;
+
+  return {
+    code: transformed?.code ?? code,
+    rules: Array.isArray(meta?.stylex) ? meta.stylex : [],
+  };
+};
+
+// StyleX for the console + landing islands (mirrors
+// `coatx/website/blume.config.ts`: babel plugin + virtual CSS,
+// `useLayers: true`). Deterministic: every StyleX file is compiled before
+// `virtual:outer-stylex.css` is emitted, and the shells import that module
+// after their own CSS — so the app atoms land in top-level `priority1…n`
+// layers above the nested `coatx` layer declared in `console.css` /
+// `landing.css` (`@layer ui-sdk, coatx;` runs first there). Every app rule
+// therefore beats every coatx rule on the same element.
+const outerStylex = (): AstroIntegration => ({
+  name: "outer-console-stylex",
+  hooks: {
+    "astro:config:setup": ({ updateConfig }) => {
+      const rulesByFile = new Map<string, unknown[]>();
+
+      updateConfig({
+        vite: {
+          plugins: [
+            {
+              name: "outer-console-stylex-vite",
+              enforce: "pre",
+              resolveId(id) {
+                if (id === VIRTUAL_STYLEX_ID) {
+                  return RESOLVED_VIRTUAL_STYLEX_ID;
+                }
+                return undefined;
+              },
+              async load(id) {
+                if (id !== RESOLVED_VIRTUAL_STYLEX_ID) {
+                  return undefined;
+                }
+                for (const file of stylexFiles()) {
+                  if (!rulesByFile.has(file)) {
+                    const source = readFileSync(file, "utf8");
+                    if (!source.includes("@stylexjs/stylex")) {
+                      continue;
+                    }
+                    const { rules } = await transformStylexFile(source, file);
+                    rulesByFile.set(file, rules);
+                  }
+                }
+
+                const allRules = stylexFiles().flatMap(
+                  (file) => rulesByFile.get(file) ?? [],
+                );
+
+                return allRules.length > 0
+                  ? stylexBabelPlugin.processStylexRules(allRules, {
+                      useLayers: true,
+                    })
+                  : "/* outer stylex */";
+              },
+              async transform(code, id) {
+                const cleanId = id.split("?")[0] ?? id;
+
+                if (
+                  (!cleanId.includes("/pages/console/_islands/") &&
+                    !cleanId.includes("/pages/_landing/")) ||
+                  !/\.[jt]sx?$/.test(cleanId) ||
+                  !code.includes("@stylexjs/stylex")
+                ) {
+                  return undefined;
+                }
+
+                const { code: nextCode, rules } = await transformStylexFile(
+                  code,
+                  cleanId,
+                );
+
+                rulesByFile.set(cleanId, rules);
+
+                return { code: nextCode, map: null };
+              },
+            },
+          ],
+        },
+      });
+    },
+  },
+});
 
 export default defineConfig({
   // Brand wordmark in the header (the Logo slot falls back to this), the
@@ -34,7 +184,7 @@ export default defineConfig({
   // landing (`pages/_landing/`): Astro renders them server-side and hydrates
   // them in the browser (`client:load`). The islands use the automatic JSX
   // runtime (`jsxImportSource: ilha`, see web/tsconfig.json).
-  integrations: [ilha({ include: ["**/console/**", "**/_landing/**"] })],
+  integrations: [ilha({ include: ["**/console/**", "**/_landing/**"] }), outerStylex()],
   // The console islands are Ilha, not React: the project-wide React
   // Compiler pass (oxc-transform-react) would otherwise compile their JSX
   // against React's runtime and break hydration. Blume's own React islands
