@@ -20,9 +20,11 @@
 //! - Binding lines insert above the `// vice:bindings` marker at the
 //!   marker's own indentation, one key per line:
 //!   `r2_buckets: [{ binding: "PHOTOS", bucket_name: "photos" }],`.
-//!   Object keys sort byte-wise; entries join with `", "`. Keys insert in
-//!   byte-wise order per example. A key already in the file skips when its
-//!   normalised value is equal, refuses when it differs.
+//!   Object keys sort byte-wise; entries join with `", "`. A rendered line
+//!   past 100 columns (with the marker's indentation) wraps oxfmt-style: one
+//!   property per line with trailing commas. Keys insert in byte-wise order
+//!   per example. A key already in the file skips when its normalised value
+//!   is equal, refuses when it differs.
 //!   `dependencies` is not supported: an `example.json` carrying it is
 //!   rejected by the loader, and neither engine touches `package.json`
 //!   (merging it needs order-preserving edits neither engine does, and
@@ -1011,7 +1013,7 @@ fn apply_bindings(
         .collect();
     let mut fresh: Vec<(String, String)> = Vec::new();
     for (key, entries) in bindings {
-        let rendered = render_binding(key, entries);
+        let rendered = render_binding(key, entries, &indent);
         match find_key_value(&lines, key) {
             None => fresh.push((key.clone(), rendered)),
             Some(have) => {
@@ -1039,15 +1041,41 @@ fn apply_bindings(
     Ok(out)
 }
 
-fn render_binding(key: &str, entries: &[BTreeMap<String, String>]) -> String {
-    let parts: Vec<String> = entries
+/// oxfmt's print width: a binding line past this width is wrapped, so the
+/// engine emits the wrapped form directly and applied trees stay fmt-clean.
+/// Mirrors the TypeScript engine's `bindingValue` exactly: same width rule
+/// over the indented line, same single-line form, same expansion (one
+/// property per line, trailing commas throughout).
+const BINDING_PRINT_WIDTH: usize = 100;
+
+fn render_binding(key: &str, entries: &[BTreeMap<String, String>], indent: &str) -> String {
+    let one = |entry: &BTreeMap<String, String>| {
+        let fields: Vec<String> = entry.iter().map(|(k, v)| format!("{k}: \"{v}\"")).collect();
+        format!("{{ {} }}", fields.join(", "))
+    };
+    let single = format!(
+        "[{}]",
+        entries.iter().map(one).collect::<Vec<_>>().join(", ")
+    );
+    // `.length` on the TypeScript side counts UTF-16 code units, so the
+    // Rust side does too: identical for every BMP string, including all
+    // realistic binding keys and values.
+    if format!("{indent}{key}: {single},").encode_utf16().count() <= BINDING_PRINT_WIDTH {
+        return format!("{key}: {single},");
+    }
+    let entry_indent = format!("{indent}  ");
+    let prop_indent = format!("{entry_indent}  ");
+    let expanded: Vec<String> = entries
         .iter()
         .map(|entry| {
-            let fields: Vec<String> = entry.iter().map(|(k, v)| format!("{k}: \"{v}\"")).collect();
-            format!("{{ {} }}", fields.join(", "))
+            let props: Vec<String> = entry
+                .iter()
+                .map(|(k, v)| format!("{prop_indent}{k}: \"{v}\","))
+                .collect();
+            format!("{entry_indent}{{\n{}\n{entry_indent}}},", props.join("\n"))
         })
         .collect();
-    format!("{key}: [{}],", parts.join(", "))
+    format!("{key}: [\n{}\n{indent}],", expanded.join("\n"))
 }
 
 /// The value after `key:` in `lines`, from its `[` to the matching `]`,
