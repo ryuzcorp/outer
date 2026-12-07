@@ -985,6 +985,9 @@ async fn isolated_response(
                         prefix.extend_from_slice(tag);
                     }
                     prefix.extend_from_slice(&buf[pos..]);
+                    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                    parts.headers.remove(axum::http::header::ETAG);
+                    parts.headers.remove(axum::http::header::LAST_MODIFIED);
                     crate::cookies::append_shim_csp_hash(&mut parts.headers);
                     if telemetry.is_some() {
                         allow_self_for_telemetry(&mut parts.headers);
@@ -3105,6 +3108,34 @@ mod tests {
                     Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "text/html")
+                        .body(Body::from_stream(first.chain(rest)))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/sized-slow-html",
+                axum::routing::get(|| async {
+                    // `/slow-html` with a declared length and validators,
+                    // like a static-asset server: the injected prefix must
+                    // drop both, or clients stop reading at the old length.
+                    use futures::stream::StreamExt as _;
+                    let first = futures::stream::once(async {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"<html><head></head><body>slow-",
+                        ))
+                    });
+                    let rest = futures::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"-tail</body></html>",
+                        ))
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html")
+                        .header("content-length", "49")
+                        .header("etag", "\"v1\"")
+                        .header("last-modified", "Mon, 07 Dec 2026 00:00:00 GMT")
                         .body(Body::from_stream(first.chain(rest)))
                         .unwrap()
                 }),
@@ -6174,6 +6205,36 @@ mod tests {
         let (status, _, json) = outer_get(&state, "shop.outer.test", "/echo").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!json.contains("<script>"), "{json}");
+    }
+
+    /// A sized HTML page that arrives in several frames gets the shim in
+    /// its head prefix and streams the rest: the upstream length and
+    /// validators describe the unshimmed bytes, so none of them survive.
+    #[tokio::test]
+    async fn streamed_shim_drops_upstream_length_and_validators() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+
+        let (status, headers, html) =
+            outer_get(&state, "shop.outer.test", "/sized-slow-html").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("__Host-o."), "{html}");
+        assert!(html.ends_with("slow--tail</body></html>"), "{html}");
+        assert!(
+            content_len(&headers).is_none_or(|len| len == html.len()),
+            "declared length must match the shimmed body: {headers:?}"
+        );
+        assert!(headers.get("etag").is_none(), "{headers:?}");
+        assert!(headers.get("last-modified").is_none(), "{headers:?}");
     }
 
     /// A shared-domain CSP gains exactly the shim's hash on its effective
