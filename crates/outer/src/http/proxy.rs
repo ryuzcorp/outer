@@ -985,6 +985,9 @@ async fn isolated_response(
                         prefix.extend_from_slice(tag);
                     }
                     prefix.extend_from_slice(&buf[pos..]);
+                    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                    parts.headers.remove(axum::http::header::ETAG);
+                    parts.headers.remove(axum::http::header::LAST_MODIFIED);
                     crate::cookies::append_shim_csp_hash(&mut parts.headers);
                     if telemetry.is_some() {
                         allow_self_for_telemetry(&mut parts.headers);
@@ -2729,8 +2732,12 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
         // client reuse a page decorated for an earlier plan (a Pro page
         // cached before a downgrade), so always fetch the full page. A
         // telemetry-injected navigation is decorated too (the tag lands in
-        // the body), so conditionals go the same way.
-        if (badge_identity || telemetry_tag.is_some())
+        // the body), so conditionals go the same way. Shared-domain pages
+        // carry the cookie shim, whose responses never keep upstream
+        // validators; a validator the client still holds can only come from
+        // an older proxy that kept them on a shimmed (and possibly
+        // truncated) page, so a 304 must never revive that copy.
+        if (badge_identity || telemetry_tag.is_some() || (shared && wants_page))
             && (*name == axum::http::header::IF_NONE_MATCH
                 || *name == axum::http::header::IF_MODIFIED_SINCE)
         {
@@ -3105,6 +3112,34 @@ mod tests {
                     Response::builder()
                         .status(StatusCode::OK)
                         .header("content-type", "text/html")
+                        .body(Body::from_stream(first.chain(rest)))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/sized-slow-html",
+                axum::routing::get(|| async {
+                    // `/slow-html` with a declared length and validators,
+                    // like a static-asset server: the injected prefix must
+                    // drop both, or clients stop reading at the old length.
+                    use futures::stream::StreamExt as _;
+                    let first = futures::stream::once(async {
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"<html><head></head><body>slow-",
+                        ))
+                    });
+                    let rest = futures::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                            b"-tail</body></html>",
+                        ))
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/html")
+                        .header("content-length", "49")
+                        .header("etag", "\"v1\"")
+                        .header("last-modified", "Mon, 07 Dec 2026 00:00:00 GMT")
                         .body(Body::from_stream(first.chain(rest)))
                         .unwrap()
                 }),
@@ -5839,6 +5874,35 @@ mod tests {
         );
     }
 
+    /// A Pro shared-domain navigation never revalidates into a 304 either:
+    /// shimmed pages carry no validators, so a client validator can only
+    /// belong to a copy an older proxy served (possibly truncated).
+    #[tokio::test]
+    async fn shared_pages_never_revalidate_a_cached_body() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+
+        let mut req = shop_html("/etag-html");
+        req.headers_mut().insert(
+            "if-none-match",
+            axum::http::HeaderValue::from_static("\"v1\""),
+        );
+        let (status, headers, body) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "conditional dropped: full page");
+        assert!(body.contains("__Host-o."), "{body}");
+        assert!(body.ends_with("cached</body></html>"), "{body}");
+        assert!(headers.get("etag").is_none());
+    }
+
     /// A Free owner's HTML page gets exactly one badge at the end, with a
     /// corrected length, and upstream saw the identity request.
     #[tokio::test]
@@ -6174,6 +6238,36 @@ mod tests {
         let (status, _, json) = outer_get(&state, "shop.outer.test", "/echo").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!json.contains("<script>"), "{json}");
+    }
+
+    /// A sized HTML page that arrives in several frames gets the shim in
+    /// its head prefix and streams the rest: the upstream length and
+    /// validators describe the unshimmed bytes, so none of them survive.
+    #[tokio::test]
+    async fn streamed_shim_drops_upstream_length_and_validators() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+
+        let (status, headers, html) =
+            outer_get(&state, "shop.outer.test", "/sized-slow-html").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("__Host-o."), "{html}");
+        assert!(html.ends_with("slow--tail</body></html>"), "{html}");
+        assert!(
+            content_len(&headers).is_none_or(|len| len == html.len()),
+            "declared length must match the shimmed body: {headers:?}"
+        );
+        assert!(headers.get("etag").is_none(), "{headers:?}");
+        assert!(headers.get("last-modified").is_none(), "{headers:?}");
     }
 
     /// A shared-domain CSP gains exactly the shim's hash on its effective
