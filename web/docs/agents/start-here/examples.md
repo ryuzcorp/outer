@@ -57,8 +57,8 @@ versions in its `example.json` (`"packages": { "coatx": ">=0.1.0-beta.3" }`),
 checked against the resolved version in `bun.lock` (or the `package.json`
 range's lower bound when there is no lockfile) before anything is written.
 The refusal names the package, the required and installed versions, and
-the fix: bump the dependency in `package.json` with `commit` (or `stage`
-+ `ship`) — the deploy reinstalls and commits the refreshed `bun.lock` back
+the fix: bump the dependency in `package.json` with `commit` (or `stage` and
+`ship`) — the deploy reinstalls and commits the refreshed `bun.lock` back
 to the repo (or run `check` first: it refreshes a stale lockfile in the sandbox
 and reports `lockfile_refreshed: true`). Never hand-write `bun.lock`.
 
