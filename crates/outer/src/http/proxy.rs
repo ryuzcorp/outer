@@ -2732,8 +2732,12 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
         // client reuse a page decorated for an earlier plan (a Pro page
         // cached before a downgrade), so always fetch the full page. A
         // telemetry-injected navigation is decorated too (the tag lands in
-        // the body), so conditionals go the same way.
-        if (badge_identity || telemetry_tag.is_some())
+        // the body), so conditionals go the same way. Shared-domain pages
+        // carry the cookie shim, whose responses never keep upstream
+        // validators; a validator the client still holds can only come from
+        // an older proxy that kept them on a shimmed (and possibly
+        // truncated) page, so a 304 must never revive that copy.
+        if (badge_identity || telemetry_tag.is_some() || (shared && wants_page))
             && (*name == axum::http::header::IF_NONE_MATCH
                 || *name == axum::http::header::IF_MODIFIED_SINCE)
         {
@@ -5868,6 +5872,35 @@ mod tests {
             headers.get("cache-control").and_then(|v| v.to_str().ok()),
             Some("private, no-cache")
         );
+    }
+
+    /// A Pro shared-domain navigation never revalidates into a 304 either:
+    /// shimmed pages carry no validators, so a client validator can only
+    /// belong to a copy an older proxy served (possibly truncated).
+    #[tokio::test]
+    async fn shared_pages_never_revalidate_a_cached_body() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
+        set_plan(&fix.pool, "pro").await;
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+
+        let mut req = shop_html("/etag-html");
+        req.headers_mut().insert(
+            "if-none-match",
+            axum::http::HeaderValue::from_static("\"v1\""),
+        );
+        let (status, headers, body) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "conditional dropped: full page");
+        assert!(body.contains("__Host-o."), "{body}");
+        assert!(body.ends_with("cached</body></html>"), "{body}");
+        assert!(headers.get("etag").is_none());
     }
 
     /// A Free owner's HTML page gets exactly one badge at the end, with a
