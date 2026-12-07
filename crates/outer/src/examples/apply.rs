@@ -128,7 +128,7 @@ fn has_coatx_dependency(tree: &BTreeMap<String, String>) -> bool {
 /// Minimum versions (`example.json "packages"`): semver with prereleases,
 /// shared byte-for-byte with the TypeScript engine. Supported requirements
 /// are `>=`, `>`, `<=`, `<`, `=`, and a bare exact version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
@@ -138,17 +138,26 @@ pub struct SemVer {
 
 /// One dot-separated prerelease identifier: numeric compares numerically
 /// and below every alphanumeric identifier, like the TypeScript engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Numeric identifiers are `f64` because the canonical engine parses them
+/// with `Number`: huge runs are accepted (possibly imprecise), never
+/// rejected for overflowing `u64`.
+#[derive(Debug, Clone, PartialEq)]
 pub enum PrereleaseId {
-    Numeric(u64),
+    Numeric(f64),
     Alpha(String),
 }
 
-fn parse_number(part: &str) -> Option<u64> {
+/// Largest core part the canonical engine accepts: `Number.isSafeInteger`.
+const MAX_SAFE_INTEGER: u64 = 9007199254740991;
+
+fn parse_core_part(part: &str) -> Option<u64> {
     if part.len() > 1 && part.starts_with('0') {
         return None;
     }
-    part.parse::<u64>().ok()
+    // `u64` overflow implies a value above 2^53-1, which the canonical
+    // engine rejects; anything that parses still faces the bound below.
+    let n: u64 = part.parse().ok()?;
+    (n <= MAX_SAFE_INTEGER).then_some(n)
 }
 
 fn valid_ids(text: &str) -> bool {
@@ -158,12 +167,16 @@ fn valid_ids(text: &str) -> bool {
             .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-/// `v1.2.3-rc.1`, `1.2.3+build`: core parts reject leading zeros, build
-/// metadata parses but never affects precedence.
+/// `v1.2.3-rc.1`, `1.2.3+build`: the whole text must match, like the
+/// canonical engine's anchored regex. Core parts reject leading zeros and
+/// anything above 2^53-1; numeric prerelease identifiers accept any digit
+/// run (parsed as `f64`, like `Number`); build metadata only shapes the
+/// match and never affects precedence.
 pub fn parse_version(text: &str) -> Option<SemVer> {
     let text = text.trim();
     let text = text.strip_prefix('v').unwrap_or(text);
-    // Split off `+build`: valid iff non-empty dot-separated identifiers.
+    // Split off `+build` at the first `+`: valid iff non-empty
+    // dot-separated identifiers, exactly like the regex's tail.
     let text = match text.split_once('+') {
         Some((core, build)) => {
             if !valid_ids(build) {
@@ -193,7 +206,15 @@ pub fn parse_version(text: &str) -> Option<SemVer> {
             let mut ids = Vec::new();
             for id in pre.split('.') {
                 if id.bytes().all(|b| b.is_ascii_digit()) {
-                    ids.push(PrereleaseId::Numeric(parse_number(id)?));
+                    if id.len() > 1 && id.starts_with('0') {
+                        return None;
+                    }
+                    // Digit runs always parse as `f64` (astronomical ones
+                    // become `inf`, like `Number`); the all-digit check
+                    // above guarantees success short of pathological length.
+                    ids.push(PrereleaseId::Numeric(
+                        id.parse::<f64>().unwrap_or(f64::INFINITY),
+                    ));
                 } else {
                     ids.push(PrereleaseId::Alpha(id.to_string()));
                 }
@@ -202,9 +223,9 @@ pub fn parse_version(text: &str) -> Option<SemVer> {
         }
     };
     Some(SemVer {
-        major: parse_number(major)?,
-        minor: parse_number(minor)?,
-        patch: parse_number(patch)?,
+        major: parse_core_part(major)?,
+        minor: parse_core_part(minor)?,
+        patch: parse_core_part(patch)?,
         prerelease,
     })
 }
@@ -229,7 +250,9 @@ fn compare_versions(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
                     (Some(x), Some(y)) => match (x, y) {
                         (PrereleaseId::Numeric(x), PrereleaseId::Numeric(y)) => {
                             if x != y {
-                                return x.cmp(y);
+                                // `total_cmp`: no NaN can arise from digit
+                                // runs, so this matches `<`/`>` exactly.
+                                return x.total_cmp(y);
                             }
                         }
                         (PrereleaseId::Numeric(_), PrereleaseId::Alpha(_)) => {
@@ -253,7 +276,7 @@ fn compare_versions(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
 
 /// A `packages` requirement: one of `>=`, `>`, `<=`, `<`, `=` (a bare
 /// version means `=`), plus the version it guards.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Requirement {
     pub op: RequirementOp,
     pub version: SemVer,
@@ -302,8 +325,10 @@ fn requirement_satisfied(installed: &SemVer, req: &Requirement) -> bool {
 
 /// The range's lower bound: the first `X.Y.Z[-pre]` in the string, so
 /// `^0.1.0-beta.2` and `>=0.1.0-beta.2 <0.2.0` both yield `0.1.0-beta.2`.
-/// Exactly three dot-separated numeric runs count as the core, like the
-/// TypeScript engine's unanchored match.
+/// Exactly the canonical engine's unanchored match: the leftmost core wins,
+/// the prerelease extends greedily over complete identifiers only (a
+/// trailing dot is dropped), and the single candidate parses once — a
+/// failed parse returns `None` instead of scanning on.
 pub fn lower_bound(range: &str) -> Option<SemVer> {
     let bytes = range.as_bytes();
     let mut i = 0;
@@ -329,7 +354,7 @@ pub fn lower_bound(range: &str) -> Option<SemVer> {
                 }
             }
             if ok {
-                let end = j;
+                let mut end = j;
                 if bytes.get(j) == Some(&b'-') {
                     let mut k = j + 1;
                     loop {
@@ -342,26 +367,26 @@ pub fn lower_bound(range: &str) -> Option<SemVer> {
                         if k == start {
                             break;
                         }
-                        if bytes.get(k) == Some(&b'.') {
+                        // A dot only continues the prerelease when an
+                        // identifier follows it; `1.2.3-beta.` ends at
+                        // `beta`, like the canonical match.
+                        if bytes.get(k) == Some(&b'.')
+                            && k + 1 < bytes.len()
+                            && (bytes[k + 1].is_ascii_alphanumeric() || bytes[k + 1] == b'-')
+                        {
                             k += 1;
                             continue;
                         }
                         break;
                     }
                     if k > j + 1 {
-                        if let Some(version) = parse_version(&range[i..k]) {
-                            return Some(version);
-                        }
+                        end = k;
                     }
                 }
-                if let Some(version) = parse_version(&range[i..end]) {
-                    return Some(version);
-                }
+                return parse_version(&range[i..end]);
             }
-            i = j.max(i + 1);
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     None
 }
@@ -463,7 +488,14 @@ fn installed_version(
         }
     }
     if let Some(lock) = bun_lock {
-        if let Some(packages) = lock.get("packages") {
+        // Only an object `packages` map resolves versions; a missing or
+        // misshapen one falls back to the package.json range, like the
+        // canonical engine (a lock with `packages: []` does not mean the
+        // package is missing).
+        if let Some(packages) = lock
+            .get("packages")
+            .and_then(|packages| packages.as_object())
+        {
             if let Some(entry) = packages.get(pkg) {
                 if let Some(pinned) = entry.get(0).and_then(|first| first.as_str()) {
                     // A scoped key ("@ilha/ui-sdk") pins

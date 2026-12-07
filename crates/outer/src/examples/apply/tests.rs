@@ -602,3 +602,61 @@ fn packages_bun_lock_tolerates_trailing_commas() {
     let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
     assert_eq!(plan.added, vec!["need".to_string()]);
 }
+
+/// The reviewer's parity table against the canonical TypeScript engine
+/// (vice bba7075): every row must agree exactly.
+#[test]
+fn packages_lower_bound_matches_typescript_edges() {
+    let text = |range: &str| lower_bound(range).map(|v| version_text(&v));
+    // A trailing dot is dropped before the parse, like the regex.
+    assert_eq!(text("^1.2.3-beta."), Some("1.2.3-beta".to_string()));
+    assert_eq!(text("1.2.3-beta..1"), Some("1.2.3-beta".to_string()));
+    // A leading-zero prerelease identifier fails the whole bound.
+    assert_eq!(text("^1.2.3-01"), None);
+    // The first match decides, even when it fails to parse: no scanning on.
+    assert_eq!(text("^01.2.3 || 1.4.0"), None);
+    // Ordinary bounds are unaffected.
+    assert_eq!(
+        text(">=0.1.0-beta.2 <0.2.0"),
+        Some("0.1.0-beta.2".to_string())
+    );
+    assert_eq!(text("workspace:*"), None);
+}
+
+#[test]
+fn packages_parse_version_matches_typescript_bounds() {
+    // Numeric prerelease runs accept any length, like `Number`.
+    assert!(parse_version("1.2.3-99999999999999999999").is_some());
+    // Core parts reject leading zeros and anything above 2^53-1.
+    assert!(parse_version("1.2.3-01").is_none());
+    assert!(parse_version("01.2.3").is_none());
+    assert!(parse_version("9007199254740993.0.0").is_none());
+    assert!(parse_version("9007199254740991.0.0").is_some());
+}
+
+#[test]
+fn packages_misshapen_lock_falls_back_to_the_range() {
+    // A lock whose `packages` is not an object does not resolve: the
+    // package.json range decides, like the canonical engine.
+    let tree = pkg_tree(
+        PKG_JSON_BETA3,
+        Some("{\"lockfileVersion\": 1, \"packages\": []}"),
+    );
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
+    assert_eq!(plan.added, vec!["need".to_string()]);
+    // ... and a shortfall refuses through the range path, not the lock.
+    let tree = pkg_tree(
+        PKG_JSON_BETA2,
+        Some("{\"lockfileVersion\": 1, \"packages\": []}"),
+    );
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let err = plan_apply(&tree, "app", &[need], &["need"]).unwrap_err();
+    assert!(
+        err.0.contains(
+            "(from package.json: there is no bun.lock, so this is the range's lower bound)"
+        ),
+        "unexpected: {}",
+        err.0
+    );
+}
