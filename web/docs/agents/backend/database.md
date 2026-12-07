@@ -10,10 +10,12 @@ The template ships with D1 on by default. For the working loader/action shape, r
 `void.config.ts` ships the database; Outer provisions it on first deploy. Edits need `bun run build`. Bindings are read from the built config:
 
 ```ts
-d1_databases: [{ binding: "DB", database_name: "app-db" }],
+d1_databases: [
+  { binding: "DB", database_name: "app-db", database_id: "local", migrations_dir: "db/migrations" },
+],
 ```
 
-One D1 database and one R2 bucket per app: a second `d1_databases` entry fails the deploy at validation ("Outer apps can have one D1 database and one R2 bucket for now; merge the extra ones"). The built `dist/wrangler.json` carries the binding to Cello, which creates the database on first use. Cello keys the database by name, so a typo opens a silent empty database. Double-check the name.
+One D1 database and one R2 bucket per app: a second `d1_databases` entry fails the deploy at validation ("Outer apps can have one D1 database and one R2 bucket for now; merge the extra ones"). The built `dist/wrangler.json` carries the binding to Cello, which creates the database on first use. Cello keys the database by `database_id` when it is set (new apps ship `"local"`) and by `database_name` otherwise. Never add, remove, or change either on an app that already has data: the key changes and the app silently opens an empty database.
 
 ## Ship schema as migrations
 

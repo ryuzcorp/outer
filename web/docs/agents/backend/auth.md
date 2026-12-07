@@ -13,7 +13,14 @@ In `void.config.ts`, pick providers and keep the D1 binding the template ships (
 export default defineConfig({
   auth: { providers: ["email", "google", "github"] },
   cloudflare: {
-    d1_databases: [{ binding: "DB", database_name: "app-db", migrations_dir: "db/migrations" }],
+    d1_databases: [
+      {
+        binding: "DB",
+        database_name: "app-db",
+        database_id: "local",
+        migrations_dir: "db/migrations",
+      },
+    ],
   },
 });
 ```
