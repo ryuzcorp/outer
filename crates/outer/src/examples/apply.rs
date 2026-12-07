@@ -29,6 +29,14 @@
 //!   re-serialising would reorder the user's file). `package.json` is still
 //!   read: the tree must carry a `coatx` dependency (see
 //!   [`LEGACY_APP_REFUSAL`]), or the apply refuses up front.
+//! - `packages` declares minimum template-package versions
+//!   (`{ coatx: ">=0.1.0-beta.3" }`): before writing anything, each
+//!   resolved example's minimums are checked against the app's installed
+//!   versions — authoritatively the resolved version from `bun.lock`
+//!   (bun writes trailing commas, so the lock parses as JSONC), falling
+//!   back to the `package.json` range's lower bound only when there is no
+//!   usable lockfile (and saying so). A shortfall refuses with the
+//!   package, the required and found versions, and how to upgrade.
 //! - Migrations (`db/migrations/NNNN_*.sql`) renumber to the next free
 //!   numbers after the app's highest existing migration number, keeping
 //!   their relative (byte-wise path) order. Numbers pad to at least 4
@@ -57,6 +65,8 @@ pub struct ExampleInput {
     pub nav: Vec<NavItem>,
     /// `d1_databases` / `r2_buckets`: key → entries of string pairs.
     pub bindings: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    /// Minimum template-package versions, e.g. `{ coatx: ">=0.1.0-beta.3" }`.
+    pub packages: BTreeMap<String, String>,
     /// App-relative path → full text, byte-wise sorted.
     pub files: Vec<(String, String)>,
 }
@@ -115,6 +125,481 @@ fn has_coatx_dependency(tree: &BTreeMap<String, String>) -> bool {
     })
 }
 
+/// Minimum versions (`example.json "packages"`): semver with prereleases,
+/// shared byte-for-byte with the TypeScript engine. Supported requirements
+/// are `>=`, `>`, `<=`, `<`, `=`, and a bare exact version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Vec<PrereleaseId>,
+}
+
+/// One dot-separated prerelease identifier: numeric compares numerically
+/// and below every alphanumeric identifier, like the TypeScript engine.
+/// Numeric identifiers are `f64` because the canonical engine parses them
+/// with `Number`: huge runs are accepted (possibly imprecise), never
+/// rejected for overflowing `u64`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrereleaseId {
+    Numeric(f64),
+    Alpha(String),
+}
+
+/// Largest core part the canonical engine accepts: `Number.isSafeInteger`.
+const MAX_SAFE_INTEGER: u64 = 9007199254740991;
+
+fn parse_core_part(part: &str) -> Option<u64> {
+    if part.len() > 1 && part.starts_with('0') {
+        return None;
+    }
+    // `u64` overflow implies a value above 2^53-1, which the canonical
+    // engine rejects; anything that parses still faces the bound below.
+    let n: u64 = part.parse().ok()?;
+    (n <= MAX_SAFE_INTEGER).then_some(n)
+}
+
+fn valid_ids(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// `v1.2.3-rc.1`, `1.2.3+build`: the whole text must match, like the
+/// canonical engine's anchored regex. Core parts reject leading zeros and
+/// anything above 2^53-1; numeric prerelease identifiers accept any digit
+/// run (parsed as `f64`, like `Number`); build metadata only shapes the
+/// match and never affects precedence.
+pub fn parse_version(text: &str) -> Option<SemVer> {
+    let text = text.trim();
+    let text = text.strip_prefix('v').unwrap_or(text);
+    // Split off `+build` at the first `+`: valid iff non-empty
+    // dot-separated identifiers, exactly like the regex's tail.
+    let text = match text.split_once('+') {
+        Some((core, build)) => {
+            if !valid_ids(build) {
+                return None;
+            }
+            core
+        }
+        None => text,
+    };
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (text, None),
+    };
+    let mut core = core.split('.');
+    let (major, minor, patch) = match (core.next(), core.next(), core.next(), core.next()) {
+        (Some(major), Some(minor), Some(patch), None) => (major, minor, patch),
+        _ => return None,
+    };
+    // A `+` inside the prerelease was already split off as build above, so
+    // any remaining `+` (after a `-`) is invalid, like the TypeScript engine.
+    let prerelease = match pre {
+        None => Vec::new(),
+        Some(pre) => {
+            if !valid_ids(pre) {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for id in pre.split('.') {
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    if id.len() > 1 && id.starts_with('0') {
+                        return None;
+                    }
+                    // Digit runs always parse as `f64` (astronomical ones
+                    // become `inf`, like `Number`); the all-digit check
+                    // above guarantees success short of pathological length.
+                    ids.push(PrereleaseId::Numeric(
+                        id.parse::<f64>().unwrap_or(f64::INFINITY),
+                    ));
+                } else {
+                    ids.push(PrereleaseId::Alpha(id.to_string()));
+                }
+            }
+            ids
+        }
+    };
+    Some(SemVer {
+        major: parse_core_part(major)?,
+        minor: parse_core_part(minor)?,
+        patch: parse_core_part(patch)?,
+        prerelease,
+    })
+}
+
+fn compare_versions(a: &SemVer, b: &SemVer) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (x, y) in [(a.major, b.major), (a.minor, b.minor), (a.patch, b.patch)] {
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    match (a.prerelease.is_empty(), b.prerelease.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let len = a.prerelease.len().max(b.prerelease.len());
+            for i in 0..len {
+                match (a.prerelease.get(i), b.prerelease.get(i)) {
+                    (None, _) => return Ordering::Less,
+                    (_, None) => return Ordering::Greater,
+                    (Some(x), Some(y)) => match (x, y) {
+                        (PrereleaseId::Numeric(x), PrereleaseId::Numeric(y)) => {
+                            if x != y {
+                                // `total_cmp`: no NaN can arise from digit
+                                // runs, so this matches `<`/`>` exactly.
+                                return x.total_cmp(y);
+                            }
+                        }
+                        (PrereleaseId::Numeric(_), PrereleaseId::Alpha(_)) => {
+                            return Ordering::Less;
+                        }
+                        (PrereleaseId::Alpha(_), PrereleaseId::Numeric(_)) => {
+                            return Ordering::Greater;
+                        }
+                        (PrereleaseId::Alpha(x), PrereleaseId::Alpha(y)) => {
+                            if x != y {
+                                return x.cmp(y);
+                            }
+                        }
+                    },
+                }
+            }
+            Ordering::Equal
+        }
+    }
+}
+
+/// A `packages` requirement: one of `>=`, `>`, `<=`, `<`, `=` (a bare
+/// version means `=`), plus the version it guards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Requirement {
+    pub op: RequirementOp,
+    pub version: SemVer,
+}
+
+/// The requirement operators `example.json "packages"` values may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequirementOp {
+    AtLeast,
+    Above,
+    AtMost,
+    Below,
+    Exact,
+}
+
+pub fn parse_requirement(text: &str) -> Option<Requirement> {
+    let trimmed = text.trim();
+    let (op, rest) = if let Some(rest) = trimmed.strip_prefix(">=") {
+        (RequirementOp::AtLeast, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("<=") {
+        (RequirementOp::AtMost, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('>') {
+        (RequirementOp::Above, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('<') {
+        (RequirementOp::Below, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('=') {
+        (RequirementOp::Exact, rest)
+    } else {
+        (RequirementOp::Exact, trimmed)
+    };
+    let version = parse_version(rest.trim())?;
+    Some(Requirement { op, version })
+}
+
+fn requirement_satisfied(installed: &SemVer, req: &Requirement) -> bool {
+    use std::cmp::Ordering;
+    let ord = compare_versions(installed, &req.version);
+    match req.op {
+        RequirementOp::AtLeast => ord != Ordering::Less,
+        RequirementOp::Above => ord == Ordering::Greater,
+        RequirementOp::AtMost => ord != Ordering::Greater,
+        RequirementOp::Below => ord == Ordering::Less,
+        RequirementOp::Exact => ord == Ordering::Equal,
+    }
+}
+
+/// The range's lower bound: the first `X.Y.Z[-pre]` in the string, so
+/// `^0.1.0-beta.2` and `>=0.1.0-beta.2 <0.2.0` both yield `0.1.0-beta.2`.
+/// Exactly the canonical engine's unanchored match: the leftmost core wins,
+/// the prerelease extends greedily over complete identifiers only (a
+/// trailing dot is dropped), and the single candidate parses once — a
+/// failed parse returns `None` instead of scanning on.
+pub fn lower_bound(range: &str) -> Option<SemVer> {
+    let bytes = range.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            let mut ok = true;
+            for part in 0..3 {
+                if part > 0 {
+                    if bytes.get(j) != Some(&b'.') {
+                        ok = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == start {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut end = j;
+                if bytes.get(j) == Some(&b'-') {
+                    let mut k = j + 1;
+                    loop {
+                        let start = k;
+                        while k < bytes.len()
+                            && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'-')
+                        {
+                            k += 1;
+                        }
+                        if k == start {
+                            break;
+                        }
+                        // A dot only continues the prerelease when an
+                        // identifier follows it; `1.2.3-beta.` ends at
+                        // `beta`, like the canonical match.
+                        if bytes.get(k) == Some(&b'.')
+                            && k + 1 < bytes.len()
+                            && (bytes[k + 1].is_ascii_alphanumeric() || bytes[k + 1] == b'-')
+                        {
+                            k += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if k > j + 1 {
+                        end = k;
+                    }
+                }
+                return parse_version(&range[i..end]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn version_text(version: &SemVer) -> String {
+    let mut text = format!("{}.{}.{}", version.major, version.minor, version.patch);
+    if !version.prerelease.is_empty() {
+        text.push('-');
+        let ids: Vec<String> = version
+            .prerelease
+            .iter()
+            .map(|id| match id {
+                PrereleaseId::Numeric(n) => n.to_string(),
+                PrereleaseId::Alpha(s) => s.clone(),
+            })
+            .collect();
+        text.push_str(&ids.join("."));
+    }
+    text
+}
+
+/// `bun.lock` with bun's trailing commas removed, so it parses as strict
+/// JSON. String-aware: a comma inside a string value is kept.
+pub fn strip_trailing_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+const REINSTALL_ADVICE: &str = "reinstall: \"bun install\" on the CLI, or commit the package.json change and ship on Outer (the deploy refreshes bun.lock)";
+
+/// The app's installed version of `pkg`: authoritatively the resolved
+/// version from `bun.lock`'s `packages` map (`"<name>": ["<name>@<version>",
+/// ...]`), falling back to the `package.json` range's lower bound only
+/// when there is no usable lockfile.
+enum Installed {
+    Found {
+        version: SemVer,
+        raw: String,
+        from_lock: bool,
+    },
+    Missing,
+    Bad {
+        raw: String,
+    },
+}
+
+fn installed_version(
+    package_json: Option<&serde_json::Value>,
+    bun_lock: Option<&serde_json::Value>,
+    pkg: &str,
+) -> Installed {
+    let mut range: Option<&str> = None;
+    if let Some(package) = package_json {
+        for section in ["dependencies", "devDependencies"] {
+            if let Some(text) = package
+                .get(section)
+                .and_then(|deps| deps.get(pkg))
+                .and_then(|value| value.as_str())
+            {
+                range = Some(text);
+            }
+        }
+    }
+    if let Some(lock) = bun_lock {
+        // Only an object `packages` map resolves versions; a missing or
+        // misshapen one falls back to the package.json range, like the
+        // canonical engine (a lock with `packages: []` does not mean the
+        // package is missing).
+        if let Some(packages) = lock
+            .get("packages")
+            .and_then(|packages| packages.as_object())
+        {
+            if let Some(entry) = packages.get(pkg) {
+                if let Some(pinned) = entry.get(0).and_then(|first| first.as_str()) {
+                    // A scoped key ("@ilha/ui-sdk") pins
+                    // "@ilha/ui-sdk@<version>": the version follows the
+                    // last "@", like the lookup key itself.
+                    let raw = pinned.rsplit('@').next().unwrap_or(pinned);
+                    return match parse_version(raw) {
+                        Some(version) => Installed::Found {
+                            raw: version_text(&version),
+                            version,
+                            from_lock: true,
+                        },
+                        None => Installed::Bad {
+                            raw: raw.to_string(),
+                        },
+                    };
+                }
+            }
+            // The lockfile exists but resolves nothing for this package:
+            // the package.json range (if any) is not installed.
+            return Installed::Missing;
+        }
+    }
+    match range.and_then(lower_bound) {
+        Some(bound) => Installed::Found {
+            raw: version_text(&bound),
+            version: bound,
+            from_lock: false,
+        },
+        None => Installed::Missing,
+    }
+}
+
+/// Refuse when any resolved example's `packages` minimums exceed the app's
+/// installed versions. Checked for every resolved example (not just the
+/// fresh ones), in resolution order with package names in byte-wise order
+/// (`BTreeMap` iteration), so both engines refuse the same example and
+/// package first.
+fn check_packages(tree: &BTreeMap<String, String>, order: &[&ExampleInput]) -> Result<(), Refusal> {
+    let package_json: Option<serde_json::Value> = tree
+        .get("package.json")
+        .and_then(|text| serde_json::from_str(text).ok());
+    // bun.lock parses as JSONC: bun writes trailing commas throughout.
+    let bun_lock: Option<serde_json::Value> = tree
+        .get("bun.lock")
+        .and_then(|text| serde_json::from_str(&strip_trailing_commas(text)).ok());
+    for example in order {
+        for (pkg, req_text) in &example.packages {
+            let Some(req) = parse_requirement(req_text) else {
+                return Err(refuse(format!(
+                    "example {:?}: example.json \"packages.{pkg}\" must be a \">=\" range or exact version, got {req_text:?}",
+                    example.name
+                )));
+            };
+            match installed_version(package_json.as_ref(), bun_lock.as_ref(), pkg) {
+                Installed::Missing => {
+                    let in_package_json = package_json.as_ref().is_some_and(|package| {
+                        ["dependencies", "devDependencies"].iter().any(|section| {
+                            package
+                                .get(section)
+                                .and_then(|deps| deps.get(pkg))
+                                .is_some_and(|value| value.is_string())
+                        })
+                    });
+                    if in_package_json {
+                        return Err(refuse(format!(
+                            "example {:?} needs {pkg} {req_text} but bun.lock has no resolved version for {pkg} (package.json lists it, so the lockfile is stale). Regenerate the lockfile — \"bun install\" on the CLI, or ship on Outer (the deploy refreshes bun.lock) — then retry.",
+                            example.name
+                        )));
+                    }
+                    return Err(refuse(format!(
+                        "example {:?} needs {pkg} {req_text} but this app does not list {pkg} in package.json dependencies. Add \"{pkg}\": \"{req_text}\" to package.json dependencies, then {REINSTALL_ADVICE}.",
+                        example.name
+                    )));
+                }
+                Installed::Bad { raw } => {
+                    return Err(refuse(format!(
+                        "example {:?} needs {pkg} {req_text} but this app's installed {pkg} version {raw:?} (from bun.lock) is not valid semver. Bump \"{pkg}\" in package.json, then {REINSTALL_ADVICE}.",
+                        example.name
+                    )));
+                }
+                Installed::Found {
+                    version,
+                    raw,
+                    from_lock,
+                } => {
+                    if !requirement_satisfied(&version, &req) {
+                        let source = if from_lock {
+                            "(from bun.lock)"
+                        } else {
+                            "(from package.json: there is no bun.lock, so this is the range's lower bound)"
+                        };
+                        return Err(refuse(format!(
+                            "example {:?} needs {pkg} {req_text} but this app has {pkg} {raw} {source}. Bump \"{pkg}\" in package.json, then {REINSTALL_ADVICE}.",
+                            example.name
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn plan_apply(
     tree: &BTreeMap<String, String>,
     app_template: &str,
@@ -162,6 +647,10 @@ pub fn plan_apply(
             )));
         }
     }
+    // Minimum versions next: every resolved example's `packages` minimums
+    // against the lockfile (or the range's lower bound without one), before
+    // anything is staged — the same position as the TypeScript engine.
+    check_packages(tree, &order)?;
     if fresh.is_empty() {
         let names: Vec<&str> = order.iter().map(|example| example.name.as_str()).collect();
         return Err(refuse(format!(

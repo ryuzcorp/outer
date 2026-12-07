@@ -20,6 +20,7 @@ fn example(name: &str, template: &str, files: &[(&str, &str)]) -> ExampleInput {
         requires: Vec::new(),
         nav: Vec::new(),
         bindings: BTreeMap::new(),
+        packages: BTreeMap::new(),
         files: files
             .iter()
             .map(|(path, text)| (path.to_string(), text.to_string()))
@@ -461,4 +462,201 @@ fn shared_golden_cases_match_the_typescript_engine() {
             assert_eq!(got, read_tree(&case.join("expected")), "{}", case.display());
         }
     }
+}
+
+/// Minimum-version (`packages`) gates, mirroring the TypeScript engine's
+/// `packages` and `bun.lock tolerance` suites. The shared golden cases
+/// above prove the refusal strings byte for byte; these pin the semver
+/// edges directly: numeric prerelease ordering, release-beats-prerelease,
+/// stale locks, bad versions, bad metadata, and bun's trailing commas.
+fn packaged(name: &str, packages: &[(&str, &str)]) -> ExampleInput {
+    let mut example = example(
+        name,
+        "app",
+        &[("pages/need.ts", "export const need = 1;\n")],
+    );
+    for (pkg, req) in packages {
+        example
+            .packages
+            .insert((*pkg).to_string(), (*req).to_string());
+    }
+    example
+}
+
+fn pkg_tree(package_json: &str, bun_lock: Option<&str>) -> BTreeMap<String, String> {
+    let mut out = tree(&[("package.json", package_json)]);
+    if let Some(lock) = bun_lock {
+        out.insert("bun.lock".to_string(), lock.to_string());
+    }
+    out
+}
+
+fn pinned_lock(pinned: &str) -> String {
+    format!(
+        "{{\"lockfileVersion\": 1, \"packages\": {{\"coatx\": [\"coatx@{pinned}\", \"\", {{}}, \"x\"]}}}}"
+    )
+}
+
+const PKG_JSON_BETA2: &str =
+    "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.2\"}}\n";
+const PKG_JSON_BETA3: &str =
+    "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.3\"}}\n";
+
+#[test]
+fn packages_prerelease_ordering_is_numeric() {
+    // beta.11 > beta.3 numerically (not lexicographically): satisfied.
+    let tree = pkg_tree(PKG_JSON_BETA2, Some(&pinned_lock("0.1.0-beta.11")));
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
+    assert_eq!(plan.added, vec!["need".to_string()]);
+}
+
+#[test]
+fn packages_release_satisfies_prerelease_minimum() {
+    let tree = pkg_tree(PKG_JSON_BETA2, Some(&pinned_lock("0.1.0")));
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
+    assert_eq!(plan.added, vec!["need".to_string()]);
+}
+
+#[test]
+fn packages_unsatisfied_refuses_with_upgrade_path() {
+    let tree = pkg_tree(PKG_JSON_BETA2, Some(&pinned_lock("0.1.0-beta.2")));
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let err = plan_apply(&tree, "app", &[need], &["need"]).unwrap_err();
+    assert_eq!(
+        err.0,
+        "example \"need\" needs coatx >=0.1.0-beta.3 but this app has coatx 0.1.0-beta.2 (from bun.lock). Bump \"coatx\" in package.json, then reinstall: \"bun install\" on the CLI, or commit the package.json change and ship on Outer (the deploy refreshes bun.lock)."
+    );
+}
+
+#[test]
+fn packages_stale_lockfile_refuses_with_regeneration_fix() {
+    // package.json lists the package but bun.lock resolves nothing for it.
+    let tree = pkg_tree(
+        PKG_JSON_BETA3,
+        Some("{\"lockfileVersion\": 1, \"packages\": {}}"),
+    );
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let err = plan_apply(&tree, "app", &[need], &["need"]).unwrap_err();
+    assert!(
+        err.0.contains(
+            "but bun.lock has no resolved version for coatx (package.json lists it, so the lockfile is stale)"
+        ),
+        "unexpected: {}",
+        err.0
+    );
+}
+
+#[test]
+fn packages_bad_installed_version_refuses() {
+    let tree = pkg_tree(PKG_JSON_BETA3, Some(&pinned_lock("yesterday")));
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let err = plan_apply(&tree, "app", &[need], &["need"]).unwrap_err();
+    assert!(
+        err.0
+            .contains("installed coatx version \"yesterday\" (from bun.lock) is not valid semver"),
+        "unexpected: {}",
+        err.0
+    );
+}
+
+#[test]
+fn packages_missing_lockfile_falls_back_to_range_lower_bound() {
+    // No lockfile: the range's lower bound decides, and the message says so.
+    let tree = pkg_tree(PKG_JSON_BETA2, None);
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let err = plan_apply(&tree, "app", &[need], &["need"]).unwrap_err();
+    assert!(
+        err.0.contains(
+            "(from package.json: there is no bun.lock, so this is the range's lower bound)"
+        ),
+        "unexpected: {}",
+        err.0
+    );
+    // A satisfying range applies without any lockfile.
+    let tree = pkg_tree(PKG_JSON_BETA3, None);
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
+    assert_eq!(plan.added, vec!["need".to_string()]);
+}
+
+#[test]
+fn packages_bad_metadata_is_rejected() {
+    // Only ">=" ranges and exact versions are requirements.
+    assert!(parse_requirement("^0.1.0").is_none());
+    assert!(parse_requirement(">=0.1.0-beta.3").is_some());
+    assert!(parse_requirement("0.1.0-beta.3").is_some());
+    // Package names follow npm rules, like the TypeScript engine.
+    assert!(!crate::examples::is_valid_package("not a package"));
+    assert!(crate::examples::is_valid_package("@ilha/ui-sdk"));
+}
+
+#[test]
+fn packages_bun_lock_tolerates_trailing_commas() {
+    // bun writes trailing commas (JSONC-ish) into bun.lock; commas inside
+    // strings must survive the strip.
+    let lock = "{\n  \"lockfileVersion\": 2,\n  \"packages\": {\n    \"coatx\": [\"coatx@0.1.0-beta.2\", \"\", {}, \"sha,},x\",],\n  },\n}\n";
+    let tree = pkg_tree(PKG_JSON_BETA2, Some(lock));
+    let need = packaged("need", &[("coatx", "<=0.1.0-beta.2")]);
+    let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
+    assert_eq!(plan.added, vec!["need".to_string()]);
+}
+
+/// The reviewer's parity table against the canonical TypeScript engine
+/// (vice bba7075): every row must agree exactly.
+#[test]
+fn packages_lower_bound_matches_typescript_edges() {
+    let text = |range: &str| lower_bound(range).map(|v| version_text(&v));
+    // A trailing dot is dropped before the parse, like the regex.
+    assert_eq!(text("^1.2.3-beta."), Some("1.2.3-beta".to_string()));
+    assert_eq!(text("1.2.3-beta..1"), Some("1.2.3-beta".to_string()));
+    // A leading-zero prerelease identifier fails the whole bound.
+    assert_eq!(text("^1.2.3-01"), None);
+    // The first match decides, even when it fails to parse: no scanning on.
+    assert_eq!(text("^01.2.3 || 1.4.0"), None);
+    // Ordinary bounds are unaffected.
+    assert_eq!(
+        text(">=0.1.0-beta.2 <0.2.0"),
+        Some("0.1.0-beta.2".to_string())
+    );
+    assert_eq!(text("workspace:*"), None);
+}
+
+#[test]
+fn packages_parse_version_matches_typescript_bounds() {
+    // Numeric prerelease runs accept any length, like `Number`.
+    assert!(parse_version("1.2.3-99999999999999999999").is_some());
+    // Core parts reject leading zeros and anything above 2^53-1.
+    assert!(parse_version("1.2.3-01").is_none());
+    assert!(parse_version("01.2.3").is_none());
+    assert!(parse_version("9007199254740993.0.0").is_none());
+    assert!(parse_version("9007199254740991.0.0").is_some());
+}
+
+#[test]
+fn packages_misshapen_lock_falls_back_to_the_range() {
+    // A lock whose `packages` is not an object does not resolve: the
+    // package.json range decides, like the canonical engine.
+    let tree = pkg_tree(
+        PKG_JSON_BETA3,
+        Some("{\"lockfileVersion\": 1, \"packages\": []}"),
+    );
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let plan = plan_apply(&tree, "app", &[need], &["need"]).unwrap();
+    assert_eq!(plan.added, vec!["need".to_string()]);
+    // ... and a shortfall refuses through the range path, not the lock.
+    let tree = pkg_tree(
+        PKG_JSON_BETA2,
+        Some("{\"lockfileVersion\": 1, \"packages\": []}"),
+    );
+    let need = packaged("need", &[("coatx", ">=0.1.0-beta.3")]);
+    let err = plan_apply(&tree, "app", &[need], &["need"]).unwrap_err();
+    assert!(
+        err.0.contains(
+            "(from package.json: there is no bun.lock, so this is the range's lower bound)"
+        ),
+        "unexpected: {}",
+        err.0
+    );
 }

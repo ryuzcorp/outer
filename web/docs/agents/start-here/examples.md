@@ -48,6 +48,20 @@ Apps created before the VICE stack refuse every example: their
 markers, so even a file-only example would break their Tailwind/daisyUI
 build. Copy the example's files by hand instead.
 
+## Minimum versions
+
+Examples ship files only: `add_example` never touches `package.json`, and
+deploys install with the committed `bun.lock`. So an example whose code
+uses a newer library API than the app has locked declares minimum
+versions in its `example.json` (`"packages": { "coatx": ">=0.1.0-beta.3" }`),
+checked against the resolved version in `bun.lock` (or the `package.json`
+range's lower bound when there is no lockfile) before anything is written.
+The refusal names the package, the required and installed versions, and
+the fix: bump the dependency in `package.json` with `commit` (or `stage` and
+`ship`) — the deploy reinstalls and commits the refreshed `bun.lock` back
+to the repo (or run `check` first: it refreshes a stale lockfile in the sandbox
+and reports `lockfile_refreshed: true`). Never hand-write `bun.lock`.
+
 ## Without add_example
 
 Prefer `add_example`. If you must hand-copy (the app's files diverged and

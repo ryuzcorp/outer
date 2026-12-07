@@ -1,0 +1,1 @@
+example "greet" needs coatx >=0.1.0-beta.3 but this app has coatx 0.1.0-beta.2 (from bun.lock). Bump "coatx" in package.json, then reinstall: "bun install" on the CLI, or commit the package.json change and ship on Outer (the deploy refreshes bun.lock).

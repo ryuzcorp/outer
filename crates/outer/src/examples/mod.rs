@@ -61,6 +61,7 @@ pub struct Example {
     pub requires: Vec<String>,
     pub nav: Vec<NavEntry>,
     pub bindings: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    pub packages: BTreeMap<String, String>,
     pub readme: String,
     pub files: Vec<ExampleFile>,
 }
@@ -80,9 +81,28 @@ pub fn is_valid_name(name: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// An `example.json "packages"` key: an npm package name, optionally scoped.
+pub fn is_valid_package(name: &str) -> bool {
+    fn part(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        !bytes.is_empty()
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit() || bytes[0] == b'~')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"~-._".contains(b))
+    }
+    match name.strip_prefix('@') {
+        Some(rest) => match rest.split_once('/') {
+            Some((scope, name)) => part(scope) && part(name),
+            None => false,
+        },
+        None => part(name),
+    }
+}
+
 /// The `example.json` contract: title, summary, template, plus optional
-/// `requires`, `nav` and `bindings`. `dependencies` is not supported and
-/// rejects the example; unknown fields are ignored.
+/// `requires`, `nav`, `bindings` and `packages`. `dependencies` is not
+/// supported and rejects the example; unknown fields are ignored.
 #[derive(Debug, Deserialize)]
 struct NavJson {
     href: String,
@@ -101,6 +121,8 @@ struct ExampleJson {
     nav: Vec<NavJson>,
     #[serde(default)]
     bindings: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    #[serde(default)]
+    packages: serde_json::Value,
     #[serde(default)]
     dependencies: Option<serde_json::Value>,
 }
@@ -187,6 +209,7 @@ impl Example {
                 })
                 .collect(),
             bindings: self.bindings.clone(),
+            packages: self.packages.clone(),
             files: self
                 .files
                 .iter()
@@ -390,6 +413,44 @@ fn load_examples(dir: &Path) -> Vec<Example> {
     out
 }
 
+/// The validated `example.json "packages"` map: an object of package name
+/// to minimum version, with the canonical engine's rejections word for
+/// word. Absent (`null`) means no minimums.
+fn check_packages_meta(
+    name: &str,
+    value: &serde_json::Value,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut packages = BTreeMap::new();
+    if value.is_null() {
+        return Ok(packages);
+    }
+    let Some(entries) = value.as_object() else {
+        return Err(format!(
+            "example {name:?}: example.json \"packages\" must be an object of package name to minimum version"
+        ));
+    };
+    for (pkg, req) in entries {
+        if !is_valid_package(pkg) {
+            return Err(format!(
+                "example {name:?}: example.json \"packages\" has a bad package name {pkg:?}"
+            ));
+        }
+        let rendered = serde_json::to_string(req).unwrap_or_else(|_| "\"?\"".to_string());
+        let Some(req_text) = req.as_str() else {
+            return Err(format!(
+                "example {name:?}: example.json \"packages.{pkg}\" must be a \">=\" range or exact version, got {rendered}"
+            ));
+        };
+        if apply::parse_requirement(req_text).is_none() {
+            return Err(format!(
+                "example {name:?}: example.json \"packages.{pkg}\" must be a \">=\" range or exact version, got {rendered}"
+            ));
+        }
+        packages.insert(pkg.clone(), req_text.to_string());
+    }
+    Ok(packages)
+}
+
 /// One valid example, or `None` (with a warn) when it breaks the contract.
 fn load_example(dir: &Path, name: &str) -> Option<Example> {
     let reject = |why: &str| {
@@ -436,6 +497,10 @@ fn load_example(dir: &Path, name: &str) -> Option<Example> {
             ));
         }
     }
+    let packages = match check_packages_meta(name, &meta.packages) {
+        Ok(packages) => packages,
+        Err(message) => return reject(&message),
+    };
     let readme = match std::fs::read_to_string(dir.join("README.md")) {
         Ok(readme) => readme,
         Err(_) => return reject("missing README.md"),
@@ -470,6 +535,7 @@ fn load_example(dir: &Path, name: &str) -> Option<Example> {
         requires: meta.requires,
         nav,
         bindings: meta.bindings,
+        packages,
         readme,
         files: out,
     })
@@ -958,5 +1024,45 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name().to_string_lossy(), sha.as_str());
         assert!(entries[0].path().join("READY").is_file());
+    }
+
+    /// `packages` rejections use the canonical engine's messages word for
+    /// word (vice bba7075 `loadExampleMeta`).
+    #[test]
+    fn packages_metadata_rejections_match_typescript() {
+        let value = |json: serde_json::Value| check_packages_meta("need", &json);
+        // Not an object.
+        assert_eq!(
+            value(serde_json::json!(["coatx"])),
+            Err("example \"need\": example.json \"packages\" must be an object of package name to minimum version".to_string())
+        );
+        assert_eq!(
+            value(serde_json::json!(">=1.0.0")),
+            Err("example \"need\": example.json \"packages\" must be an object of package name to minimum version".to_string())
+        );
+        // Bad package name.
+        assert_eq!(
+            value(serde_json::json!({ "not a package": ">=1.0.0" })),
+            Err("example \"need\": example.json \"packages\" has a bad package name \"not a package\"".to_string())
+        );
+        // Bad requirement: a caret range, and a non-string.
+        assert_eq!(
+            value(serde_json::json!({ "coatx": "^0.1.0" })),
+            Err("example \"need\": example.json \"packages.coatx\" must be a \">=\" range or exact version, got \"^0.1.0\"".to_string())
+        );
+        assert_eq!(
+            value(serde_json::json!({ "coatx": 5 })),
+            Err("example \"need\": example.json \"packages.coatx\" must be a \">=\" range or exact version, got 5".to_string())
+        );
+        // Valid maps pass through untouched, including scoped names.
+        assert_eq!(
+            value(serde_json::json!({ "coatx": ">=0.1.0-beta.3", "@ilha/ui-sdk": "0.1.0-beta.1" })),
+            Ok(BTreeMap::from([
+                ("@ilha/ui-sdk".to_string(), "0.1.0-beta.1".to_string()),
+                ("coatx".to_string(), ">=0.1.0-beta.3".to_string()),
+            ]))
+        );
+        // Absent means no minimums.
+        assert_eq!(value(serde_json::Value::Null), Ok(BTreeMap::new()));
     }
 }

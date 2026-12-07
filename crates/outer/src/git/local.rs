@@ -266,6 +266,30 @@ pub async fn read_blob(
     Ok((sha, bytes))
 }
 
+/// The blob at `rev:path` without the [`MAX_READ_BYTES`] ceiling: `cat-file
+/// blob` streams straight into memory. Only for blobs the caller must read
+/// whole however large they grow — an app's own `bun.lock`, whose size the
+/// package manager, not the platform, decides.
+pub async fn read_blob_uncapped(
+    bare: &Path,
+    rev: Option<&str>,
+    path: &str,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    validate_read_path(path)?;
+    let Some(sha) = resolve_rev(bare, rev).await? else {
+        anyhow::bail!("app has no commits yet");
+    };
+    let gd = git_dir(bare);
+    let spec = format!("{sha}:{path}");
+    // Probe first so a missing path reports "not found" (callers skip
+    // absent files) instead of a raw git failure.
+    run_git(&[&gd, "cat-file", "-e", &spec], &[], GIT_TIMEOUT)
+        .await
+        .map_err(|_| anyhow::anyhow!("{path} not found"))?;
+    let bytes = run_git_raw(&[&gd, "cat-file", "blob", &spec], GIT_TIMEOUT).await?;
+    Ok((sha, bytes))
+}
+
 /// Raw-stdout variant of [`run_git`]: `git cat-file blob` output is bytes,
 /// not text.
 async fn run_git_raw(args: &[&str], timeout: Duration) -> anyhow::Result<Vec<u8>> {

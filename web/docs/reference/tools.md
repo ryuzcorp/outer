@@ -618,7 +618,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `add_example`
 
 - **Access:** signed in
-- **Description:** Add a ready feature to your app: {app, name} (+ optional wait). Commits the example's pages, nav, bindings and migrations in one change and deploys.
+- **Description:** Add a ready feature to your app: {app, name} (+ optional wait). Commits the example's pages, nav, bindings and migrations in one change and deploys. Examples may need minimum dependency versions; a refusal names the package, the required and installed versions, and the package.json bump that fixes it.
 
 **Input:**
 

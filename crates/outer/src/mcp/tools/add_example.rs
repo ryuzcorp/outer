@@ -171,9 +171,11 @@ fn add_summary(
 
 /// The head sha and the tree as the apply engine sees it at that sha: every
 /// non-migration file the closure touches (with text), plus the
-/// `db/migrations/` names (numbers only), the two edited files, and
-/// `package.json` for the VICE gate. Every read pins the sha the listing
-/// resolved, so the plan and the commit's CAS base are the same commit.
+/// `db/migrations/` names (numbers only), the two edited files,
+/// `package.json` for the VICE gate, and `bun.lock` — but only when some
+/// input declares minimum versions, read uncapped. Every read pins the sha
+/// the listing resolved, so the plan and the commit's CAS base are the same
+/// commit.
 async fn head_tree(
     bare: &std::path::Path,
     inputs: &[crate::examples::apply::ExampleInput],
@@ -195,14 +197,32 @@ async fn head_tree(
             need.insert(path.as_str());
         }
     }
+    // The VICE gate in `plan_apply` reads it: a tree without a `coatx`
+    // dependency refuses as a pre-VICE app. `bun.lock` feeds the minimum
+    // version check, so it is only read when some input declares
+    // `packages` — and uncapped (`cat-file blob` directly): the package
+    // manager decides its size, and past the read cap a capped read would
+    // break even examples that declare nothing. A tree without one falls
+    // back to the package.json range's lower bound.
     need.insert("pages/_nav.ts");
     need.insert("void.config.ts");
-    // The VICE gate in `plan_apply` reads it: a tree without a `coatx`
-    // dependency refuses as a pre-VICE app.
     need.insert("package.json");
+    let want_lock = inputs.iter().any(|input| !input.packages.is_empty());
+    if want_lock {
+        need.insert("bun.lock");
+    }
     let mut tree = BTreeMap::new();
     for path in need {
-        match crate::git::local::read_blob(bare, Some(&head), path).await {
+        // `bun.lock` reads uncapped: past the blob cap a capped read would
+        // fail every apply, while a missing lockfile simply skips (the
+        // engine falls back to the package.json range). Any other read
+        // error is never treated as "no lockfile": it fails loudly.
+        let read = if path == "bun.lock" {
+            crate::git::local::read_blob_uncapped(bare, Some(&head), path).await
+        } else {
+            crate::git::local::read_blob(bare, Some(&head), path).await
+        };
+        match read {
             Ok((_, bytes)) => match String::from_utf8(bytes) {
                 Ok(text) => {
                     tree.insert(path.to_string(), text);
@@ -224,4 +244,138 @@ async fn head_tree(
         tree.entry(entry.path).or_insert_with(String::new);
     }
     Ok((head, tree))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn git(workdir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(workdir)
+            // No user config, no signing: the seed commit must just work.
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "git {args:?} failed in {}",
+            workdir.display()
+        );
+    }
+
+    /// A bare repo with a `bun.lock` padded past the 256 KiB blob cap.
+    /// Returns the tempdir guard and the bare path.
+    fn big_lock_repo(lock_packages: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        git(
+            tmp.path(),
+            &["init", "--bare", "--initial-branch=main", "repo.git"],
+        );
+        git(tmp.path(), &["clone", "repo.git", "work"]);
+        let work = tmp.path().join("work");
+        // Past `MAX_READ_BYTES` (256 KiB): a capped read refuses this blob.
+        let pad = "x".repeat(270 * 1024);
+        let lock = format!(
+            "{{\"lockfileVersion\": 1, \"packages\": {{{lock_packages}}}, \"pad\": \"{pad}\"}}"
+        );
+        assert!(lock.len() > crate::git::local::MAX_READ_BYTES);
+        std::fs::write(
+            work.join("package.json"),
+            "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.2\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(work.join("bun.lock"), lock).unwrap();
+        std::fs::write(work.join("pages_placeholder"), "x\n").unwrap();
+        // `commit` needs staged files first.
+        git(&work, &["add", "-A"]);
+        git(
+            &work,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "seed",
+            ],
+        );
+        git(&work, &["push", "origin", "main"]);
+        let bare = tmp.path().join("repo.git");
+        (tmp, bare)
+    }
+
+    fn input(packages: &[(&str, &str)]) -> crate::examples::apply::ExampleInput {
+        crate::examples::apply::ExampleInput {
+            name: "need".to_string(),
+            template: "app".to_string(),
+            requires: Vec::new(),
+            nav: Vec::new(),
+            bindings: BTreeMap::new(),
+            packages: packages
+                .iter()
+                .map(|(pkg, req)| ((*pkg).to_string(), (*req).to_string()))
+                .collect(),
+            files: vec![(
+                "pages/need.ts".to_string(),
+                "export const need = 1;\n".to_string(),
+            )],
+        }
+    }
+
+    /// No `packages` declared: the lock is never read, so even a lock past
+    /// the blob cap cannot break the apply.
+    #[tokio::test]
+    async fn head_tree_ignores_a_huge_lockfile_without_packages() {
+        let (_tmp, bare) = big_lock_repo("\"coatx\": [\"coatx@0.1.0-beta.2\", \"\", {}, \"x\"]");
+        let (_head, tree) = head_tree(&bare, &[input(&[])]).await.unwrap();
+        assert!(!tree.contains_key("bun.lock"));
+        let plan =
+            crate::examples::apply::plan_apply(&tree, "app", &[input(&[])], &["need"]).unwrap();
+        assert_eq!(plan.added, vec!["need".to_string()]);
+    }
+
+    /// `packages` declared: the lock resolves uncapped, past the cap.
+    #[tokio::test]
+    async fn head_tree_reads_a_huge_lockfile_for_packages() {
+        let (_tmp, bare) = big_lock_repo("\"coatx\": [\"coatx@0.1.0-beta.3\", \"\", {}, \"x\"]");
+        let want = input(&[("coatx", ">=0.1.0-beta.3")]);
+        let (_head, tree) = head_tree(&bare, std::slice::from_ref(&want)).await.unwrap();
+        assert!(tree.contains_key("bun.lock"));
+        let plan = crate::examples::apply::plan_apply(
+            &tree,
+            "app",
+            std::slice::from_ref(&want),
+            &["need"],
+        )
+        .unwrap();
+        assert_eq!(plan.added, vec!["need".to_string()]);
+    }
+
+    /// ... and a shortfall against the huge lock refuses with the message,
+    /// never with a cap error or a "no lockfile" fallback.
+    #[tokio::test]
+    async fn head_tree_huge_lock_shortfall_refuses_with_the_message() {
+        let (_tmp, bare) = big_lock_repo("\"coatx\": [\"coatx@0.1.0-beta.2\", \"\", {}, \"x\"]");
+        let want = input(&[("coatx", ">=0.1.0-beta.3")]);
+        let (_head, tree) = head_tree(&bare, std::slice::from_ref(&want)).await.unwrap();
+        let err = crate::examples::apply::plan_apply(
+            &tree,
+            "app",
+            std::slice::from_ref(&want),
+            &["need"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.0,
+            "example \"need\" needs coatx >=0.1.0-beta.3 but this app has coatx 0.1.0-beta.2 (from bun.lock). Bump \"coatx\" in package.json, then reinstall: \"bun install\" on the CLI, or commit the package.json change and ship on Outer (the deploy refreshes bun.lock)."
+        );
+    }
 }
