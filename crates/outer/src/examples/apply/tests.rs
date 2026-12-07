@@ -311,6 +311,46 @@ fn bindings_insert_skip_and_refuse() {
 }
 
 #[test]
+fn bindings_wrap_long_lines_and_skip_wrapped() {
+    let tree = app_tree();
+    let mut example = example("db", "app", &[("pages/db.ts", "p\n")]);
+    example.bindings = BTreeMap::from([(
+        "d1_databases".to_string(),
+        vec![BTreeMap::from([
+            ("binding".to_string(), "DB".to_string()),
+            ("database_id".to_string(), "local".to_string()),
+            ("database_name".to_string(), "app-db".to_string()),
+            ("migrations_dir".to_string(), "db/migrations".to_string()),
+        ])],
+    )]);
+    let plan = plan_apply(&tree, "app", &[example.clone()], &["db"]).unwrap();
+    let config = plan
+        .writes
+        .iter()
+        .find(|(path, _)| path == "void.config.ts")
+        .expect("bindings write")
+        .1
+        .clone();
+    assert!(
+        config.contains("    d1_databases: [\n      {\n        binding: \"DB\",\n        database_id: \"local\",\n        database_name: \"app-db\",\n        migrations_dir: \"db/migrations\",\n      },\n    ],\n    // vice:bindings"),
+        "wrapped bindings: {config}"
+    );
+    // Re-applying onto the wrapped output is a no-op, not a refusal: the
+    // equal key compares whitespace-insensitively across the wrapped lines.
+    let mut tree2 = tree.clone();
+    tree2.insert("void.config.ts".to_string(), config.clone());
+    let plan2 = plan_apply(&tree2, "app", &[example], &["db"]).unwrap();
+    assert_eq!(
+        plan2
+            .writes
+            .iter()
+            .find(|(path, _)| path == "void.config.ts")
+            .map(|(_, text)| text),
+        Some(&config),
+    );
+}
+
+#[test]
 fn bindings_missing_marker_refuses() {
     let mut tree = app_tree();
     tree.insert(

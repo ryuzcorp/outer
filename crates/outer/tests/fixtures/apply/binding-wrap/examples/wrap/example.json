@@ -1,0 +1,12 @@
+{
+  "name": "wrap",
+  "title": "Wrap",
+  "summary": "Fixture long-and-short bindings example.",
+  "template": "app",
+  "bindings": {
+    "d1_databases": [
+      { "binding": "DB", "database_name": "app-db", "database_id": "local", "migrations_dir": "db/migrations" }
+    ],
+    "r2_buckets": [{ "binding": "PICS", "bucket_name": "pics" }]
+  }
+}
