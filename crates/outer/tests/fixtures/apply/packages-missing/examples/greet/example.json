@@ -1,0 +1,7 @@
+{
+  "name": "greet",
+  "title": "Greet",
+  "summary": "A greeting page needing a widget.",
+  "template": "app",
+  "packages": { "left-pad": ">=1.0.0" }
+}

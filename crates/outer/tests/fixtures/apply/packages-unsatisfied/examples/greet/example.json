@@ -1,0 +1,7 @@
+{
+  "name": "greet",
+  "title": "Greet",
+  "summary": "A greeting page needing the newest coatx.",
+  "template": "app",
+  "packages": { "coatx": ">=0.1.0-beta.3" }
+}

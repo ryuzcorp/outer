@@ -61,6 +61,7 @@ pub struct Example {
     pub requires: Vec<String>,
     pub nav: Vec<NavEntry>,
     pub bindings: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    pub packages: BTreeMap<String, String>,
     pub readme: String,
     pub files: Vec<ExampleFile>,
 }
@@ -80,9 +81,28 @@ pub fn is_valid_name(name: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+/// An `example.json "packages"` key: an npm package name, optionally scoped.
+pub fn is_valid_package(name: &str) -> bool {
+    fn part(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        !bytes.is_empty()
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit() || bytes[0] == b'~')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"~-._".contains(b))
+    }
+    match name.strip_prefix('@') {
+        Some(rest) => match rest.split_once('/') {
+            Some((scope, name)) => part(scope) && part(name),
+            None => false,
+        },
+        None => part(name),
+    }
+}
+
 /// The `example.json` contract: title, summary, template, plus optional
-/// `requires`, `nav` and `bindings`. `dependencies` is not supported and
-/// rejects the example; unknown fields are ignored.
+/// `requires`, `nav`, `bindings` and `packages`. `dependencies` is not
+/// supported and rejects the example; unknown fields are ignored.
 #[derive(Debug, Deserialize)]
 struct NavJson {
     href: String,
@@ -101,6 +121,8 @@ struct ExampleJson {
     nav: Vec<NavJson>,
     #[serde(default)]
     bindings: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    #[serde(default)]
+    packages: BTreeMap<String, String>,
     #[serde(default)]
     dependencies: Option<serde_json::Value>,
 }
@@ -187,6 +209,7 @@ impl Example {
                 })
                 .collect(),
             bindings: self.bindings.clone(),
+            packages: self.packages.clone(),
             files: self
                 .files
                 .iter()
@@ -436,6 +459,16 @@ fn load_example(dir: &Path, name: &str) -> Option<Example> {
             ));
         }
     }
+    for (pkg, req) in &meta.packages {
+        if !is_valid_package(pkg) {
+            return reject(&format!("bad packages name {pkg:?}"));
+        }
+        if apply::parse_requirement(req).is_none() {
+            return reject(&format!(
+                "bad packages requirement for {pkg:?}: want a \">=\" range or exact version, got {req:?}"
+            ));
+        }
+    }
     let readme = match std::fs::read_to_string(dir.join("README.md")) {
         Ok(readme) => readme,
         Err(_) => return reject("missing README.md"),
@@ -470,6 +503,7 @@ fn load_example(dir: &Path, name: &str) -> Option<Example> {
         requires: meta.requires,
         nav,
         bindings: meta.bindings,
+        packages: meta.packages,
         readme,
         files: out,
     })

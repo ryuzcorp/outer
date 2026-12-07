@@ -1,0 +1,1 @@
+example "greet" needs left-pad >=1.0.0 but this app does not list left-pad in package.json dependencies. Add "left-pad": ">=1.0.0" to package.json dependencies, then reinstall: "bun install" on the CLI, or commit the package.json change and ship on Outer (the deploy refreshes bun.lock).
