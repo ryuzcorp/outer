@@ -12,8 +12,8 @@
 # semver with SLSA provenance attestations. The two ARG lines below are the
 # single source of the pin: a bump changes these values (the tag, then the
 # digest from the release's publish summary).
-ARG CELLO_VERSION=0.3.3
-ARG CELLO_DIGEST=sha256:d9110ef715b122f7c9950e8ba159942dcf4418208df248b5b72657e062d48bcb
+ARG CELLO_VERSION=0.3.6
+ARG CELLO_DIGEST=sha256:31bd944d0a612f7d7ff75eb45cde98a0275dbcf71518a642e156ea1821d08fa2
 ARG CELLO_IMAGE=ghcr.io/ryuzcorp/cello:${CELLO_VERSION}@${CELLO_DIGEST}
 ARG ESBUILD_VERSION=0.28.2
 # Pinned formatter for agent commits. Keep in step with the template's
