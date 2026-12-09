@@ -182,7 +182,7 @@ jobs:
           OUTER_NOITE_DATA_REQUIRED: "1"
         run: |
           OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
-            cargo test --locked --test noite_contract -- --ignored
+            cargo test --locked --test noite_contract -- --ignored --nocapture
       - name: Tear down Noite
         if: always()
         run: |
