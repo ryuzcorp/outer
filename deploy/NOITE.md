@@ -18,6 +18,9 @@ behaviour change.
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, default empty: no dogfood). Until the phase-3 gate passes this is the owner's account(s) only. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
+| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8081`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
+| `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
+| `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |
 
 Setting `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD`,
 `OUTER_NOITE_OBJECT_ENDPOINT` or `OUTER_NOITE_CNAME_TARGET` without the
@@ -26,6 +29,90 @@ loudly, never silently run unscoped. A non-loopback `OUTER_NOITE_API`
 refuses too, even with the file set. The API client and the
 presigned-download client both disable redirects, so no service grant or
 download request follows a 3xx to another origin.
+
+## Edge authorization socket (protected mount)
+
+Noite's edge asks Outer, before any app bytes or wake, whether one request
+may proceed. The wire is Noite's pinned v2 hook: `POST /v1/edge-auth` on a
+Unix socket, a signed JSON body (`X-Noite-Edge-Auth: 2`, timestamp ±60 s,
+`sha256=HMAC(timestamp + "." + body)`), and a signed answer
+(`X-Noite-Edge-Auth-Response-Signature` over status, Location, every
+Set-Cookie and the raw body). There is no TCP form, no redirect following
+and no proxy: a missing socket, bad signature or timeout fails closed.
+
+Outer resolves the app by `app.noite_project_id`, checks the host/surface
+(tenant base or a verified custom domain for live; the flat
+`<slug-prefix>-p-<hash8>` host for preview), enforces the same serving
+state, PIN/password and adults-only policy as its native proxy, and answers
+`204` (allow), a bounded challenge page/redirect with only the reserved
+`__Host-outer-access`/`__Host-outer-age` cookies, or a short plain refusal.
+It never returns app bytes, an app secret or a tenant header.
+
+Create the shared directory on the host and mount it read-write into both
+containers (Outer binds the socket; Noite's runner dials it):
+
+```sh
+install -d -m 0700 -o outer -g outer /run/edge-auth
+```
+
+```yaml
+# outer compose.yaml
+volumes:
+  - /run/edge-auth:/run/edge-auth
+```
+
+```yaml
+# Noite compose (runner)
+volumes:
+  - /run/edge-auth:/run/edge-auth
+environment:
+  NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
+  NOITE_EDGE_AUTH_SECRET: ${OUTER_EDGE_AUTH_SECRET}
+  NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
+  NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
+  # Only when the runner and Outer run as different non-root uids; root or
+  # the runner's own uid need nothing.
+  NOITE_EDGE_AUTH_OWNER: <outer uid>
+```
+
+The parent must be a real directory with no group/other bits, owned by root
+or the connecting process; both containers must share the same uid (or set
+`NOITE_EDGE_AUTH_OWNER` to Outer's uid). Outer re-checks the parent before
+binding and creates the socket `0600`. Do not put the secret in a URL, a
+`command:` line or an image layer: both services read it from their env
+file.
+
+**Never expose this socket through the tunnel, a port publish or a
+network filesystem.** It is a local authority endpoint.
+
+## Cache and exposure gate (blocks deployment)
+
+Do not enable this hook or the phase-3 forward until every item below is
+verified on the affected hosts:
+
+1. Cloudflare does not cache app responses for a gated project before the
+   hook is live. Purge every host (tenant bases plus verified custom
+   claims) when a gate or the hook is enabled, and add an explicit zone
+   bypass rule keyed to the project hosts if a cache rule can override
+   origin headers. Verify `cf-cache-status` is `BYPASS`/`MISS` on a gated
+   path on each host kind, including a custom hostname that was already
+   active.
+2. Gated and hook-authorized responses carry `private, no-store` and
+   `Vary: Cookie`; challenges are never cached. The challenge path
+   (`/.outer/access`) and every reserved `/.outer/*` path bypass cache.
+3. The gate cookie pair reaches only the decision server: Noite strips the
+   reserved names before the fleet, and the app's own cookies never reach
+   the hook. Test an app cookie plus the gate cookie together.
+4. Outer's serving state is authoritative: a held/suspended/stopped app is
+   denied by the hook and never forwarded, and changing the gate purges
+   the project's hosts before the next request.
+5. The forward preserves `Host`, overwrites both `CF-Connecting-IP` and
+   `X-Forwarded-For` with the attested address (never passes inbound
+   values through), and fails closed when the edge is unreachable or
+   times out.
+
+Until the gate passes, keep `OUTER_NOITE_EDGE` unset (noite apps then fail
+closed rather than being served by mistake) and do not arm the Noite hook.
 
 **Hosted storage caps are not live yet.** The hourly storage sweep still
 sizes the local `fleets/<slug>/` paths, so it cannot see hosted D1/R2 bytes
@@ -182,10 +269,13 @@ Everything in this section exists in slice 1:
 
 ## Later slices
 
-- Planned, not yet implemented: deploy/commit/data/observe through the
-adapter, proxy forwarding (Outer-side gates such as visitor-gate/password,
-adults-only, private/locked and storage freeze stay enforced in Outer until
-then), console rewiring, and Noite usage-feed quota inputs.
+- Implemented in this slice: the edge decision server
+  (`crates/outer/src/platform/edge.rs`) and the phase-3 forward of live
+  noite-flagged app hosts (HTTP streaming, WebSocket upgrades, Host
+  preserved, attested client IP). Both stay behind the cache/exposure gate
+  above.
+- Still planned: deploy/commit/data/observe through the adapter, console
+  rewiring, Noite usage-feed quota inputs, and moving the ingress rule.
 
 ## Read deltas (slice 2)
 

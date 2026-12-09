@@ -1248,6 +1248,7 @@ mod tests {
             dogfood_accounts: Vec::new(),
             object_endpoint: None,
             cname_target: None,
+            edge_base: None,
         };
         let err = NoitePlatform::new(&cfg).unwrap_err();
         assert!(

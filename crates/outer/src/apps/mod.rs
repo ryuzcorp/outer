@@ -789,6 +789,22 @@ pub async fn get_by_slug(pool: &SqlitePool, slug: &str) -> anyhow::Result<Option
     row.map(AppRow::into_app).transpose()
 }
 
+/// The app whose hosted Noite project is `project_id`, if any. The edge
+/// decision server resolves every hook request through this lookup: the
+/// id comes from Noite's validated route, never from a client header.
+pub async fn get_by_noite_project_id(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> anyhow::Result<Option<App>> {
+    let row: Option<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {APP_COLS} FROM app WHERE noite_project_id = ?1"
+    )))
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(AppRow::into_app).transpose()
+}
+
 /// The app with `id`, if any.
 pub async fn get_by_id(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option<App>> {
     let row: Option<AppRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(

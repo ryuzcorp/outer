@@ -32,6 +32,7 @@ fn contract_client() -> Option<NoitePlatform> {
         dogfood_accounts: Vec::new(),
         object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
         cname_target: std::env::var("OUTER_NOITE_CNAME_TARGET").ok(),
+        edge_base: std::env::var("OUTER_NOITE_EDGE").ok(),
     };
     Some(
         NoitePlatform::new(&cfg)

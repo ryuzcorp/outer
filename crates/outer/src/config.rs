@@ -402,6 +402,26 @@ pub struct Config {
     pub ops: crate::ops_alerts::OpsAlertConfig,
     /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only.
     pub noite: Option<NoiteConfig>,
+    /// Edge decision-server socket (`OUTER_EDGE_AUTH_*`); `None` leaves the
+    /// hook off, and noite-flagged apps that reach the proxy fail closed.
+    pub edge_auth: Option<EdgeAuthConfig>,
+}
+
+/// The protected Unix socket Noite's edge calls for an allow/deny answer
+/// (stack spec §4.5; Noite's pinned v2 wire). Outer is the policy decision
+/// server: it holds the per-app visitor gates, never answers with app bytes.
+///
+/// `OUTER_EDGE_AUTH_SOCKET` and `OUTER_EDGE_AUTH_SECRET` are a pair: setting
+/// one alone refuses to boot. The socket parent must be a real directory
+/// with no group/other permission bits, owned by root or this process, so a
+/// tenant uid can neither traverse it nor replace the socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeAuthConfig {
+    /// Absolute Unix-socket path Outer binds (`OUTER_EDGE_AUTH_SOCKET`).
+    pub socket: PathBuf,
+    /// HMAC-SHA256 secret shared with Noite's edge
+    /// (`OUTER_EDGE_AUTH_SECRET`): never logged, never in a URL.
+    pub secret: String,
 }
 
 /// Hosted Noite backend (stack spec §7 phase 3, slice 1): how Outer reaches
@@ -434,6 +454,11 @@ pub struct NoiteConfig {
     /// G-domain-dns), so the console shows this value while a claim is
     /// pending. Empty means the card tells the user to ask the operator.
     pub cname_target: Option<String>,
+    /// Noite edge origin for phase-3 forwarding (`OUTER_NOITE_EDGE`, no
+    /// default): `http://127.0.0.1:<port>`, loopback only. `None` forwards
+    /// nothing: a noite-flagged app that reaches the proxy fails closed
+    /// with 503 instead of ever falling back to a native fleet.
+    pub edge_base: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,6 +910,12 @@ impl Config {
                             .to_string(),
                     );
                 }
+                if get("OUTER_NOITE_EDGE").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_EDGE is set but OUTER_NOITE_GRANT_FILE is not: phase-3 forwarding is part of the hosted Noite setup"
+                            .to_string(),
+                    );
+                }
                 None
             }
             Some(path) => {
@@ -940,6 +971,33 @@ impl Config {
                         )),
                     }
                 }
+                let edge_base = get("OUTER_NOITE_EDGE").map(str::trim).map(str::to_string);
+                if let Some(edge) = &edge_base {
+                    let valid = url::Url::parse(edge).ok().is_some_and(|url| {
+                        let host = url.host_str().map(|h| {
+                            h.trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .to_lowercase()
+                        });
+                        url.scheme() == "http"
+                            && url.port().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                            && matches!(url.path(), "" | "/")
+                            && matches!(host.as_deref(), Some("127.0.0.1" | "::1" | "localhost"))
+                    });
+                    if !valid {
+                        problems.push(format!(
+                            "OUTER_NOITE_EDGE={edge:?} must be an http:// origin with an explicit port on loopback (127.0.0.1, ::1 or localhost), e.g. http://127.0.0.1:8081"
+                        ));
+                    }
+                }
+                let edge_base = edge_base.map(|edge| {
+                    // Normalize once so the proxy can concatenate a path.
+                    edge.trim_end_matches('/').to_string()
+                });
                 Some(NoiteConfig {
                     api_base,
                     grant_file: PathBuf::from(path),
@@ -964,6 +1022,45 @@ impl Config {
                             }
                         },
                     },
+                    edge_base,
+                })
+            }
+        };
+        // The edge decision server is opt-in by the socket+secret pair: one
+        // without the other is a half-armed hook, never a silent fallback.
+        let edge_auth = match (get("OUTER_EDGE_AUTH_SOCKET"), get("OUTER_EDGE_AUTH_SECRET")) {
+            (None, None) => None,
+            (Some(_), None) => {
+                problems.push(
+                    "OUTER_EDGE_AUTH_SOCKET is set but OUTER_EDGE_AUTH_SECRET is not: unsigned hook requests are refused"
+                        .to_string(),
+                );
+                None
+            }
+            (None, Some(_)) => {
+                problems.push(
+                    "OUTER_EDGE_AUTH_SECRET is set but OUTER_EDGE_AUTH_SOCKET is not: the secret has no endpoint"
+                        .to_string(),
+                );
+                None
+            }
+            (Some(socket), Some(secret)) => {
+                let socket = PathBuf::from(socket);
+                if let Err(err) = crate::platform::edge::validate_socket_parent(&socket) {
+                    problems.push(format!("OUTER_EDGE_AUTH_SOCKET={socket:?}: {err}"));
+                }
+                if secret.len() < 32
+                    || secret.len() > 512
+                    || secret.chars().any(char::is_whitespace)
+                {
+                    problems.push(
+                        "OUTER_EDGE_AUTH_SECRET must be 32-512 non-whitespace bytes (a random HMAC key shared with Noite's edge)"
+                            .to_string(),
+                    );
+                }
+                Some(EdgeAuthConfig {
+                    socket,
+                    secret: secret.to_string(),
                 })
             }
         };
@@ -1001,6 +1098,7 @@ impl Config {
             crawl,
             ops,
             noite,
+            edge_auth,
         };
         problems.extend(config.validate());
         if problems.is_empty() {
@@ -1532,6 +1630,104 @@ mod tests {
         assert!(
             missing.is_empty(),
             "deploy/outer.env.example lacks: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn edge_auth_socket_and_secret_are_a_protected_pair() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("edge.sock");
+        let socket = socket.to_str().unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_EDGE_AUTH_SOCKET", socket),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_EDGE_AUTH_SECRET")),
+            "{err:?}"
+        );
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_EDGE_AUTH_SECRET", secret),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_EDGE_AUTH_SOCKET")),
+            "{err:?}"
+        );
+
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_EDGE_AUTH_SOCKET", socket),
+            ("OUTER_EDGE_AUTH_SECRET", secret),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.edge_auth.unwrap().socket, dir.path().join("edge.sock"));
+
+        // A group/other-accessible parent can be traversed and replaced by a
+        // tenant uid: refuse it.
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad = open.join("edge.sock");
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_EDGE_AUTH_SOCKET", bad.to_str().unwrap()),
+            ("OUTER_EDGE_AUTH_SECRET", secret),
+        ]))
+        .unwrap_err();
+        assert!(err.iter().any(|p| p.contains("group/other")), "{err:?}");
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_EDGE_AUTH_SOCKET", socket),
+            ("OUTER_EDGE_AUTH_SECRET", "short"),
+        ]))
+        .unwrap_err();
+        assert!(err.iter().any(|p| p.contains("32-512")), "{err:?}");
+    }
+
+    #[test]
+    fn noite_edge_forward_origin_must_be_loopback_with_a_port() {
+        let base = |edge: &str| {
+            vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_GRANT_FILE", "/tmp/noite-grant"),
+                ("OUTER_NOITE_EDGE", edge),
+            ])
+        };
+        for edge in [
+            "http://example.com:8081",
+            "http://127.0.0.1",
+            "https://127.0.0.1:8081",
+            "http://127.0.0.1:8081/other",
+        ] {
+            let err = Config::from_vars(&base(edge)).unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("OUTER_NOITE_EDGE")),
+                "{edge}: {err:?}"
+            );
+        }
+        let cfg = Config::from_vars(&base("http://127.0.0.1:8081/")).unwrap();
+        assert_eq!(
+            cfg.noite.unwrap().edge_base.as_deref(),
+            Some("http://127.0.0.1:8081")
+        );
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_EDGE", "http://127.0.0.1:8081"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_NOITE_GRANT_FILE")),
+            "{err:?}"
         );
     }
 

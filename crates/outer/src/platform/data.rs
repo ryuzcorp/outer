@@ -1512,6 +1512,7 @@ mod tests {
             dogfood_accounts: Vec::new(),
             object_endpoint: None,
             cname_target: None,
+            edge_base: None,
         };
         let platform = NoitePlatform::new(&cfg).expect("build production client");
         let res = platform

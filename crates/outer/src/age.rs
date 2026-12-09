@@ -221,17 +221,28 @@ pub async fn set_adults_only(
 /// holds. Leave points at `about:blank`: no script, no platform host to
 /// know, just away from the app.
 pub fn render_age_page(app_name: &str, next: &str) -> String {
+    render_age_page_at("/.outer/age", None, app_name, next)
+}
+
+/// [`render_age_page`] with the form target and an optional hidden `kind`
+/// field, for the edge decision server's single canonical challenge path.
+pub fn render_age_page_at(action: &str, kind: Option<&str>, app_name: &str, next: &str) -> String {
+    let kind_html = kind
+        .map(|kind| format!("<input type=\"hidden\" name=\"kind\" value=\"{kind}\">"))
+        .unwrap_or_default();
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title></head>\
          <body><main><h1>{title}</h1><p>This app is for adults (18+).</p>\
-         <form method=\"post\" action=\"/.outer/age\">\
-         <input type=\"hidden\" name=\"next\" value=\"{next}\">\
+         <form method=\"post\" action=\"{action}\">\
+         <input type=\"hidden\" name=\"next\" value=\"{next}\">{kind_html}\
          <p><button type=\"submit\">I am 18 or older</button></p></form>\
          <p><a href=\"about:blank\">Leave</a></p></main></body></html>",
         title = html_escape(app_name),
+        action = html_escape(action),
         next = html_escape(next),
+        kind_html = kind_html,
     )
 }
 
