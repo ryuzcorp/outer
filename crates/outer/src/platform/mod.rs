@@ -299,6 +299,25 @@ pub async fn provision_dogfood_project(
     Ok(())
 }
 
+/// Recheck deploy history after a `noite` switch provisioned the hosted
+/// project: a first deploy may have queued while Noite provisioned, after
+/// the pre-switch check passed. On a hit the switch is compensated — the
+/// just-provisioned project is deleted again via [`switch_to_native`],
+/// which also flips the row and the copy back — and refused, so the app
+/// keeps its deploy history on native. A switch with no deploy history
+/// succeeds untouched.
+pub async fn recheck_switch_admission(
+    pool: &SqlitePool,
+    noite: &NoitePlatform,
+    app: &mut crate::apps::App,
+) -> anyhow::Result<()> {
+    if has_deploys(pool, &app.id).await? {
+        switch_to_native(pool, Some(noite), app).await?;
+        return Err(refuse_switch(&app.slug));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +408,143 @@ mod tests {
             .unwrap();
         assert_eq!(row.platform, PlatformKind::Noite);
         assert_eq!(row.noite_project_id.as_deref(), Some("h-1"));
+    }
+
+    /// Route-aware stub for the three switch endpoints: create answers the
+    /// hosted id, the label patch is a no-op, deletes are recorded.
+    async fn stub_noite(deleted: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let deleted = deleted.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    let body_len = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&head[..end]);
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .or_else(|| line.strip_prefix("Content-Length:"))
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            break (end + 4) + len;
+                        }
+                    };
+                    let mut taken = head.len();
+                    while taken < body_len {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        taken += n;
+                    }
+                    let request_line = String::from_utf8_lossy(&head);
+                    let mut request_line = request_line.lines();
+                    let first = request_line.next().unwrap_or("");
+                    let (status, body) = if first.starts_with("POST /v2/projects") {
+                        (
+                            201u16,
+                            "{\"id\":\"h-1\",\"slug\":\"groceries\",\"labels\":{}}",
+                        )
+                    } else if first.starts_with("PATCH /v2/projects/") {
+                        (200u16, "{}")
+                    } else if first.starts_with("DELETE /v2/projects/") {
+                        let id = first
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|path| path.rsplit('/').next())
+                            .unwrap_or("")
+                            .to_string();
+                        deleted.lock().await.push(id);
+                        (204u16, "")
+                    } else {
+                        (
+                            404u16,
+                            "{\"code\":\"not_found\",\"message\":\"stub: no such route\"}",
+                        )
+                    };
+                    let reason = if status == 204 {
+                        "No Content"
+                    } else {
+                        "Created"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A deploy queued between the pre-switch check and the post-provision
+    /// recheck is compensated: the hosted project is deleted again, the row
+    /// and the copy flip back to native, and the switch is refused. With no
+    /// deploy the recheck is a no-op and the app stays on Noite.
+    #[tokio::test]
+    async fn switch_recheck_compensates_a_deploy_queued_mid_switch() {
+        let (_dir, pool) = setup().await;
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(deleted.clone()).await;
+        let noche = NoitePlatform::for_tests(&api_base);
+        let owner = crate::apps::ensure_account(&pool, "ana@example.com")
+            .await
+            .unwrap();
+
+        // Happy path first: provision, no deploy, recheck passes.
+        let mut app = make_app(&pool, "groceries").await;
+        provision_dogfood_project(&pool, &noche, &owner, &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.platform, PlatformKind::Noite);
+        recheck_switch_admission(&pool, &noche, &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.platform, PlatformKind::Noite);
+        assert!(deleted.lock().await.is_empty());
+
+        // The race: a first deploy queues after provisioning, before the
+        // recheck. The switch is compensated and refused.
+        sqlx::query(
+            "INSERT INTO deploy (id, app_id, sha, status, created_at) VALUES (?1, ?2, ?3, 'queued', ?4)",
+        )
+        .bind("deploy-1")
+        .bind(&app.id)
+        .bind("abc123")
+        .bind(1i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = recheck_switch_admission(&pool, &noche, &mut app)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has deploys"),
+            "must refuse the raced switch: {err:#}"
+        );
+        assert_eq!(app.platform, PlatformKind::Native);
+        assert_eq!(app.noite_project_id, None);
+        assert_eq!(*deleted.lock().await, vec!["h-1".to_string()]);
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.platform, PlatformKind::Native);
+        assert_eq!(row.noite_project_id, None);
     }
 }

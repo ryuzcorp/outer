@@ -768,6 +768,10 @@ async fn admin_platform(config: Config, slug: String, direction: String) -> anyh
             let owner_id = app.owner_id.clone();
             outer::platform::provision_dogfood_project(&pool, &platform, &owner_id, &mut app)
                 .await?;
+            // Recheck after provisioning: a first deploy may have queued
+            // while Noite provisioned. On a hit the switch is compensated
+            // (the hosted project is deleted again) and refused.
+            outer::platform::recheck_switch_admission(&pool, &platform, &mut app).await?;
         }
         outer::platform::PlatformKind::Native => {
             let cfg_noite = build_noite(&config)?;

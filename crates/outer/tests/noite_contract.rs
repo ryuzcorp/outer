@@ -20,6 +20,9 @@ use std::path::PathBuf;
 
 /// The client when the contract environment is present, else `None` (the
 /// caller returns `Ok(())` early: unconfigured means skip, not failure).
+/// A set `OUTER_NOITE_GRANT_FILE` that does not build a client panics: the
+/// contract job configured Noite and must fail, never pass without a
+/// single Noite request.
 fn contract_client() -> Option<NoitePlatform> {
     let grant_file = std::env::var("OUTER_NOITE_GRANT_FILE").ok()?;
     let cfg = NoiteConfig {
@@ -28,13 +31,10 @@ fn contract_client() -> Option<NoitePlatform> {
         grant_file: PathBuf::from(grant_file),
         dogfood_accounts: Vec::new(),
     };
-    match NoitePlatform::new(&cfg) {
-        Ok(client) => Some(client),
-        Err(err) => {
-            println!("noite-contract: cannot build client ({err:#}); skipping");
-            None
-        }
-    }
+    Some(
+        NoitePlatform::new(&cfg)
+            .expect("OUTER_NOITE_GRANT_FILE is set but the Noite client failed to build"),
+    )
 }
 
 /// Unique slug per test run: restarts never collide with earlier projects.
