@@ -30,7 +30,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::console::{guard, nostore_json, ok_json};
@@ -98,7 +98,6 @@ async fn mirror(mcp: &McpState, slug: &str) -> Result<PathBuf, Box<Response>> {
             .into()
         })
 }
-
 /// `sha` is hex before it reaches git; anything else is a 400 naming only
 /// the caller-supplied value, never a server path.
 fn check_sha(raw: &str) -> Result<(), Box<Response>> {
@@ -111,6 +110,77 @@ fn check_sha(raw: &str) -> Result<(), Box<Response>> {
         .into()
     })
 }
+/// The backend a console read runs on: native for unflagged apps, the
+/// hosted project for `noite` apps. A `noite` row without a configured
+/// client (or hosted id) is a 500, never a silent native read.
+fn backend_of(
+    mcp: &McpState,
+    app: &crate::apps::App,
+) -> Result<crate::platform::Backend, Box<Response>> {
+    crate::platform::backend_for(mcp, app).map_err(|_| {
+        nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not load the repo right now",
+        )
+        .into()
+    })
+}
+
+/// A backend failure as a console response: 404s stay 404 (`not_found`),
+/// 400s stay 400 (`invalid_argument`), everything else is a 500
+/// (`unavailable`). `missing` names the absent thing for unknown-rev and
+/// empty-repo failures, matching the native messages below.
+fn plat_err(err: crate::platform::PlatformError, missing: &str) -> Box<Response> {
+    match err {
+        crate::platform::PlatformError::Api { status: 404, .. } => {
+            nostore_json(StatusCode::NOT_FOUND, "not_found", missing).into()
+        }
+        crate::platform::PlatformError::Api {
+            status: 400,
+            message,
+        } => nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &message).into(),
+        crate::platform::PlatformError::Api { status: 429, .. } => nostore_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "rate limited; retry in a minute",
+        )
+        .into(),
+        crate::platform::PlatformError::Internal(err) => {
+            if crate::git::local::is_unknown_rev(&err) {
+                return nostore_json(StatusCode::NOT_FOUND, "not_found", missing).into();
+            }
+            let msg = err.to_string();
+            // `diff_range`/`show` report unknown revs as a message, not
+            // the `UnknownRev` type.
+            if msg.contains("unknown commit")
+                || msg.contains("not found")
+                || msg.contains("no commits yet")
+            {
+                return nostore_json(StatusCode::NOT_FOUND, "not_found", missing).into();
+            }
+            if msg.contains("over the")
+                || msg.contains("must")
+                || msg.contains("exceeds")
+                || msg.contains("is not a commit sha")
+            {
+                return nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &msg).into();
+            }
+            nostore_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                "could not load the repo right now",
+            )
+            .into()
+        }
+        _ => nostore_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unavailable",
+            "could not load the repo right now",
+        )
+        .into(),
+    }
+}
 
 fn stat_json(s: &local::FileStat) -> serde_json::Value {
     json!({
@@ -119,6 +189,16 @@ fn stat_json(s: &local::FileStat) -> serde_json::Value {
         "added": s.added,
         "removed": s.removed,
         "binary": s.binary,
+    })
+}
+/// A backend diff file in the same shape as [`stat_json`].
+fn changed_json(f: &crate::platform::ChangedFile) -> serde_json::Value {
+    json!({
+        "path": f.path,
+        "status": f.status.to_string(),
+        "added": f.added,
+        "removed": f.removed,
+        "binary": f.binary,
     })
 }
 
@@ -165,6 +245,29 @@ pub(crate) async fn tree_for(
         }
     }
     let live = live_sha(&mcp.pool, &app.id).await;
+    let backend = match backend_of(mcp, app) {
+        Ok(backend) => backend,
+        Err(res) => return *res,
+    };
+    if let crate::platform::Backend::Noite(..) = backend {
+        let rev = sha.clone().or(live.clone());
+        return match backend
+            .read_tree(
+                rev.as_deref(),
+                prefix.as_deref(),
+                crate::mcp::tools::CONSOLE_READ_LABEL,
+            )
+            .await
+        {
+            Ok(listing) => ok_json(json!({
+                "sha": listing.sha,
+                "live_sha": live,
+                "files": listing.files.iter().map(|f| json!({"path": f.path, "size": f.size})).collect::<Vec<_>>(),
+                "truncated": listing.truncated,
+            })),
+            Err(e) => *plat_err(e, "no such version"),
+        };
+    }
     let bare = match mirror(mcp, &app.slug).await {
         Ok(bare) => bare,
         Err(res) => return *res,
@@ -236,6 +339,52 @@ pub(crate) async fn file_for(
         }
     }
     let live = live_sha(&mcp.pool, &app.id).await;
+    let backend = match backend_of(mcp, app) {
+        Ok(backend) => backend,
+        Err(res) => return *res,
+    };
+    if let crate::platform::Backend::Noite(..) = backend {
+        let rev = sha.clone().or(live.clone());
+        return match backend
+            .read_file(rev.as_deref(), &path, crate::mcp::tools::CONSOLE_READ_LABEL)
+            .await
+        {
+            Ok(content) => {
+                if content.truncated {
+                    // Over the 256 KiB blob cap: name the size so the
+                    // viewer can say what it refused, without loading it.
+                    return ok_json(json!({
+                        "path": path,
+                        "sha": rev.unwrap_or_default(),
+                        "kind": "too_large",
+                        "size": content.size,
+                        "live_sha": live,
+                    }));
+                }
+                if content.binary || content.bytes.contains(&0) {
+                    // Binary: type and size only, never the bytes.
+                    return ok_json(json!({
+                        "path": path, "sha": content.sha, "kind": "binary", "size": content.size,
+                        "live_sha": live,
+                    }));
+                }
+                let text = String::from_utf8_lossy(&content.bytes).into_owned();
+                let total_lines = text.lines().count() as u64;
+                let (text, truncated) = cut_text(&text);
+                ok_json(json!({
+                    "path": path,
+                    "sha": content.sha,
+                    "kind": "text",
+                    "text": text,
+                    "truncated": truncated,
+                    "total_lines": total_lines,
+                    "size": content.size,
+                    "live_sha": live,
+                }))
+            }
+            Err(e) => *plat_err(e, "no such file"),
+        };
+    }
     let bare = match mirror(mcp, &app.slug).await {
         Ok(bare) => bare,
         Err(res) => return *res,
@@ -357,6 +506,52 @@ pub(crate) async fn history_for(
             }
         },
     };
+    let backend = match backend_of(mcp, app) {
+        Ok(backend) => backend,
+        Err(res) => return *res,
+    };
+    if let crate::platform::Backend::Noite(..) = backend {
+        let page = match backend
+            .history(
+                None,
+                path.as_deref(),
+                skip,
+                50,
+                crate::mcp::tools::CONSOLE_READ_LABEL,
+            )
+            .await
+        {
+            Ok(page) => page,
+            // An empty hosted repo 404s ("no commits yet"); the list
+            // answers an empty page, like native.
+            Err(crate::platform::PlatformError::Api {
+                status: 404,
+                message,
+            }) if message.contains("no commits yet") => {
+                let live = live_sha(&mcp.pool, &app.id).await;
+                return ok_json(json!({
+                    "head": Value::Null,
+                    "live_sha": live,
+                    "commits": [],
+                    "next_skip": 0,
+                }));
+            }
+            Err(e) => return *plat_err(e, "no such version"),
+        };
+        let live = live_sha(&mcp.pool, &app.id).await;
+        return ok_json(json!({
+            "head": page.head,
+            "live_sha": live,
+            "commits": page.commits.iter().map(|e| json!({
+                "sha": e.sha,
+                "author": e.author_name,
+                "email": e.author_email,
+                "at": e.at,
+                "message": e.message,
+            })).collect::<Vec<_>>(),
+            "next_skip": page.next_skip,
+        }));
+    }
     let bare = match mirror(mcp, &app.slug).await {
         Ok(bare) => bare,
         Err(res) => return *res,
@@ -420,6 +615,32 @@ pub(crate) async fn diff_for(
     };
     if let Err(res) = check_sha(&raw) {
         return *res;
+    }
+    let backend = match backend_of(mcp, app) {
+        Ok(backend) => backend,
+        Err(res) => return *res,
+    };
+    if let crate::platform::Backend::Noite(..) = backend {
+        // Noite does not report the parent: callers only use it as a hint.
+        return match backend
+            .commit_detail(&raw, crate::mcp::tools::CONSOLE_READ_LABEL)
+            .await
+        {
+            Ok(detail) => ok_json(json!({
+                "commit": {
+                    "sha": detail.commit.sha,
+                    "author": detail.commit.author_name,
+                    "email": detail.commit.author_email,
+                    "at": detail.commit.at,
+                    "message": detail.commit.message,
+                },
+                "parent": Value::Null,
+                "files": detail.files.iter().map(changed_json).collect::<Vec<_>>(),
+                "patch": detail.patch,
+                "truncated": detail.truncated,
+            })),
+            Err(e) => *plat_err(e, "no such version"),
+        };
     }
     let bare = match mirror(mcp, &app.slug).await {
         Ok(bare) => bare,
@@ -493,6 +714,25 @@ pub(crate) async fn compare_for(
     };
     if let Err(res) = check_sha(&from).and(check_sha(&to)) {
         return *res;
+    }
+    let backend = match backend_of(mcp, app) {
+        Ok(backend) => backend,
+        Err(res) => return *res,
+    };
+    if let crate::platform::Backend::Noite(..) = backend {
+        return match backend
+            .diff(&from, &to, crate::mcp::tools::CONSOLE_READ_LABEL)
+            .await
+        {
+            Ok(compared) => ok_json(json!({
+                "from": compared.base_sha,
+                "to": compared.head_sha,
+                "files": compared.files.iter().map(changed_json).collect::<Vec<_>>(),
+                "patch": compared.patch,
+                "truncated": compared.truncated,
+            })),
+            Err(e) => *plat_err(e, "no such version"),
+        };
     }
     let bare = match mirror(mcp, &app.slug).await {
         Ok(bare) => bare,

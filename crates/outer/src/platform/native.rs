@@ -1,24 +1,53 @@
 //! The native platform: today's implementation against the local
-//! database. Zero behaviour change for unflagged apps — these are the same
-//! primitives the existing call sites already use, behind the
-//! [`Platform`](super::Platform) trait so later slices can switch on
-//! [`PlatformKind`](super::PlatformKind).
+//! database and bare git mirrors. Zero behaviour change for unflagged
+//! apps — these are the same primitives the existing call sites already
+//! use, moved behind the [`Platform`](super::Platform) trait so later
+//! slices can switch on [`PlatformKind`](super::PlatformKind).
 
 use sqlx::SqlitePool;
 
-use super::{CreateProject, Platform, PlatformError, ProjectGrant, ProjectRef};
+use super::{
+    ArchiveInfo, ChangedFile, CommitDetail, CommitSummary, CreateProject, DiffResult, FileContent,
+    HistoryPage, Platform, PlatformError, ProjectGrant, ProjectRef, SearchHit, SearchOptions,
+    SearchResults, TreeEntry, TreeListing,
+};
 
-/// Native backend state: the pool plus the uid/port allocation ranges.
+/// Native backend state: the pool, the uid/port allocation ranges, and the
+/// git mirror handles the read methods resolve through — the same
+/// `ensure_synced` + `local::` path the MCP tools and console use today.
 /// The plan cap is read per owner at create time, exactly like
 /// [`crate::apps::create`] callers do today.
 pub struct NativePlatform {
     pool: SqlitePool,
     alloc: crate::apps::Allocation,
+    store: crate::store::Store,
+    git: crate::git::manifest::GitConfig,
+    sync: crate::git::manifest::GitSync,
 }
 
 impl NativePlatform {
-    pub fn new(pool: SqlitePool, alloc: crate::apps::Allocation) -> Self {
-        Self { pool, alloc }
+    pub fn new(
+        pool: SqlitePool,
+        alloc: crate::apps::Allocation,
+        store: crate::store::Store,
+        git: crate::git::manifest::GitConfig,
+        sync: crate::git::manifest::GitSync,
+    ) -> Self {
+        Self {
+            pool,
+            alloc,
+            store,
+            git,
+            sync,
+        }
+    }
+
+    /// The synced bare mirror for `slug`, the same call the MCP tools and
+    /// console used before the backend split. Callers map the failure with
+    pub(crate) async fn mirror_for(&self, slug: &str) -> Result<std::path::PathBuf, PlatformError> {
+        crate::git::manifest::ensure_synced(&self.store, &self.git, &self.sync, slug)
+            .await
+            .map_err(PlatformError::Internal)
     }
 }
 
@@ -83,13 +112,257 @@ impl Platform for NativePlatform {
     ) -> Result<ProjectGrant, PlatformError> {
         Ok(ProjectGrant::local())
     }
+    async fn read_tree(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        prefix: Option<&str>,
+        _label: &str,
+    ) -> Result<TreeListing, PlatformError> {
+        use crate::git::local;
+        let bare = self.mirror_for(&project.slug).await?;
+        let (sha, files, truncated) = local::list_files(&bare, rev, prefix, 5000)
+            .await
+            .map_err(PlatformError::Internal)?;
+        Ok(TreeListing {
+            sha,
+            files: files
+                .into_iter()
+                .map(|f| TreeEntry {
+                    path: f.path,
+                    size: f.size,
+                })
+                .collect(),
+            truncated,
+        })
+    }
+
+    async fn read_file(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        path: &str,
+        _label: &str,
+    ) -> Result<FileContent, PlatformError> {
+        use crate::git::local;
+        let bare = self.mirror_for(&project.slug).await?;
+        let (sha, bytes) = local::read_blob(&bare, rev, path)
+            .await
+            .map_err(PlatformError::Internal)?;
+        let (_, blob) = local::blob_sha(&bare, Some(&sha), path)
+            .await
+            .map_err(PlatformError::Internal)?;
+        Ok(FileContent {
+            sha,
+            blob,
+            size: bytes.len() as u64,
+            truncated: false,
+            // Native leaves binary detection to the callers' NUL scan, as
+            // today; Noite sets it from the server side.
+            binary: false,
+            bytes,
+        })
+    }
+
+    async fn search(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        query: &str,
+        opts: &SearchOptions,
+        _label: &str,
+    ) -> Result<SearchResults, PlatformError> {
+        use crate::git::local;
+        let bare = self.mirror_for(&project.slug).await?;
+        let grep = local::GrepOptions {
+            regex: opts.regex,
+            case_insensitive: opts.case_insensitive,
+            word: opts.word,
+            paths: opts.paths.clone(),
+            include_generated: opts.include_generated,
+            context: opts.context,
+        };
+        let (sha, files, truncated) = local::grep_search(&bare, rev, query, &grep)
+            .await
+            .map_err(PlatformError::Internal)?;
+        let mut hits = Vec::new();
+        for file in &files {
+            for hit in &file.matches {
+                hits.push(SearchHit {
+                    path: file.path.clone(),
+                    line: hit.line,
+                    text: hit.text.clone(),
+                    before: hit.before.clone(),
+                    after: hit.after.clone(),
+                });
+                if hits.len() >= opts.limit {
+                    break;
+                }
+            }
+            if hits.len() >= opts.limit {
+                break;
+            }
+        }
+        let truncated = truncated || hits.len() >= opts.limit;
+        let git_ref = rev.unwrap_or(&sha).to_string();
+        Ok(SearchResults {
+            sha,
+            git_ref,
+            hits,
+            truncated,
+        })
+    }
+
+    async fn history(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        path: Option<&str>,
+        skip: usize,
+        limit: usize,
+        _label: &str,
+    ) -> Result<HistoryPage, PlatformError> {
+        use crate::git::local;
+        let bare = self.mirror_for(&project.slug).await?;
+        // `local::log` always reads `main`; resolve `rev` first so an
+        // explicit sha still fails loudly instead of paging the wrong tip.
+        if let Some(rev) = rev {
+            local::resolve_rev(&bare, Some(rev))
+                .await
+                .map_err(PlatformError::Internal)?;
+        }
+        let (head, entries, next_skip) = local::log(&bare, path, skip, limit)
+            .await
+            .map_err(PlatformError::Internal)?;
+        Ok(HistoryPage {
+            head,
+            commits: entries
+                .into_iter()
+                .map(|e| CommitSummary {
+                    sha: e.sha,
+                    author_name: e.author_name,
+                    author_email: e.author_email,
+                    at: e.at,
+                    message: e.message,
+                })
+                .collect(),
+            next_skip,
+        })
+    }
+
+    async fn commit_detail(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        _label: &str,
+    ) -> Result<CommitDetail, PlatformError> {
+        use crate::git::local;
+        let bare = self.mirror_for(&project.slug).await?;
+        let shown = local::show(&bare, sha, &[])
+            .await
+            .map_err(PlatformError::Internal)?;
+        Ok(CommitDetail {
+            commit: CommitSummary {
+                sha: shown.commit.sha,
+                author_name: shown.commit.author_name,
+                author_email: shown.commit.author_email,
+                at: shown.commit.at,
+                message: shown.commit.message,
+            },
+            files: shown
+                .stats
+                .into_iter()
+                .map(|s| ChangedFile {
+                    path: s.path,
+                    status: s.status,
+                    added: s.added,
+                    removed: s.removed,
+                    binary: s.binary,
+                })
+                .collect(),
+            patch: shown.patch,
+            truncated: shown.truncated,
+            root: shown.root,
+        })
+    }
+
+    async fn diff(
+        &self,
+        project: &ProjectRef,
+        base: &str,
+        head: &str,
+        _label: &str,
+    ) -> Result<DiffResult, PlatformError> {
+        use crate::git::local;
+        let bare = self.mirror_for(&project.slug).await?;
+        let (base_sha, head_sha, stats, patch, truncated) = local::diff_range(&bare, base, head)
+            .await
+            .map_err(PlatformError::Internal)?;
+        Ok(DiffResult {
+            base_sha,
+            head_sha,
+            files: stats
+                .into_iter()
+                .map(|s| ChangedFile {
+                    path: s.path,
+                    status: s.status,
+                    added: s.added,
+                    removed: s.removed,
+                    binary: s.binary,
+                })
+                .collect(),
+            patch,
+            truncated,
+        })
+    }
+
+    async fn archive(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        _label: &str,
+    ) -> Result<ArchiveInfo, PlatformError> {
+        // Today's export path zips locally and uploads to the store; the
+        // presigned-URL shape below is what both the MCP tool and the
+        // console endpoint already return, so native adapts through it.
+        let outcome = crate::git::export::export_app(
+            &crate::git::export::ExportDeps {
+                pool: &self.pool,
+                store: &self.store,
+                git: &self.git,
+                sync: &self.sync,
+            },
+            crate::git::export::ExportParams {
+                slug: &project.slug,
+                app_id: &project.app_id,
+                rev,
+                caps: &crate::git::export::ExportCaps::default(),
+                now: chrono::Utc::now(),
+            },
+        )
+        .await
+        .map_err(|err| PlatformError::Internal(err.into()))?;
+        Ok(ArchiveInfo {
+            sha: outcome.sha,
+            url: outcome.url,
+            size_bytes: outcome.bytes,
+            expires_at: outcome.expires_at,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    async fn setup() -> (tempfile::TempDir, SqlitePool, crate::apps::Allocation) {
+    async fn setup() -> (
+        tempfile::TempDir,
+        SqlitePool,
+        crate::apps::Allocation,
+        crate::store::Store,
+        crate::git::manifest::GitConfig,
+        crate::git::manifest::GitSync,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::open(&dir.path().join("outer.sqlite"))
             .await
@@ -98,16 +371,29 @@ mod tests {
             uid_range: (210_000, 210_009),
             port_range: (18_000, 18_099),
         };
-        (dir, pool, alloc)
+        let store = crate::store::Store::memory();
+        let git = crate::git::manifest::GitConfig::new(dir.path().join("git"), None);
+        let sync = crate::git::manifest::GitSync::default();
+        (dir, pool, alloc, store, git, sync)
+    }
+
+    fn backend(
+        pool: SqlitePool,
+        alloc: crate::apps::Allocation,
+        store: crate::store::Store,
+        git: crate::git::manifest::GitConfig,
+        sync: crate::git::manifest::GitSync,
+    ) -> NativePlatform {
+        NativePlatform::new(pool, alloc, store, git, sync)
     }
 
     #[tokio::test]
     async fn native_round_trips_create_list_delete() {
-        let (_dir, pool, alloc) = setup().await;
+        let (_dir, pool, alloc, store, git, sync) = setup().await;
         let owner = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
             .unwrap();
-        let backend = NativePlatform::new(pool.clone(), alloc);
+        let backend = backend(pool.clone(), alloc, store, git, sync);
         let created = backend
             .create_project(CreateProject {
                 owner_id: &owner,
@@ -135,14 +421,14 @@ mod tests {
 
     #[tokio::test]
     async fn native_create_is_scoped_to_owner() {
-        let (_dir, pool, alloc) = setup().await;
+        let (_dir, pool, alloc, store, git, sync) = setup().await;
         let ana = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
             .unwrap();
         let bob = crate::apps::ensure_account(&pool, "bob@example.com")
             .await
             .unwrap();
-        let backend = NativePlatform::new(pool.clone(), alloc);
+        let backend = backend(pool.clone(), alloc, store, git, sync);
         backend
             .create_project(CreateProject {
                 owner_id: &ana,
@@ -157,8 +443,8 @@ mod tests {
 
     #[tokio::test]
     async fn native_mint_grant_is_local() {
-        let (_dir, pool, alloc) = setup().await;
-        let backend = NativePlatform::new(pool, alloc);
+        let (_dir, pool, alloc, store, git, sync) = setup().await;
+        let backend = backend(pool, alloc, store, git, sync);
         let project = ProjectRef {
             app_id: "x".to_string(),
             slug: "x".to_string(),

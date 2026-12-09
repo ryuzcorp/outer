@@ -640,25 +640,41 @@ fn brand_value(text: Option<String>) -> Value {
 }
 
 /// Read a small committed text file (`brand.json`, `AGENTS.md`, configs):
-/// `None` when absent, an error only when git itself fails.
+/// `None` when absent, an error only when the backend itself fails.
 async fn read_small(
-    bare: &std::path::Path,
+    backend: &crate::platform::Backend,
     sha: &str,
     path: &str,
 ) -> Result<Option<String>, ToolError> {
-    match local::read_blob(bare, Some(sha), path).await {
-        Ok((_, bytes)) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-        Err(e) => {
-            let msg = e.to_string();
+    match backend
+        .read_file(Some(sha), path, super::MCP_READ_LABEL)
+        .await
+    {
+        Ok(content) if content.truncated => {
+            Err(internal(anyhow::anyhow!("{path} is over the read cap")))
+        }
+        Ok(content) => Ok(Some(String::from_utf8_lossy(&content.bytes).into_owned())),
+        Err(crate::platform::PlatformError::Api { status: 404, .. }) => Ok(None),
+        Err(crate::platform::PlatformError::Internal(err)) => {
+            let msg = err.to_string();
             if msg.contains("not found") {
                 Ok(None)
             } else {
-                Err(internal(e))
+                Err(internal(err))
             }
         }
+        Err(e) => Err(super::platform_err(e)),
     }
 }
 
+/// The `changed_since` status word for one backend diff status letter.
+fn change_status(status: char) -> &'static str {
+    match status {
+        'A' | 'C' => "added",
+        'D' => "deleted",
+        _ => "modified",
+    }
+}
 pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, role) = visible_app(ctx, &input.app).await?;
     // The old `get_app` view merges in: `app_summary` already returns the
@@ -672,48 +688,50 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
     if let Some(rev) = input.changed_since.as_deref() {
         check_rev("changed_since", rev)?;
     }
-    let bare = crate::git::manifest::ensure_synced(
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        &app.slug,
-    )
-    .await
-    .map_err(internal)?;
-    let (head, mut files, list_truncated) =
-        local::list_files(&bare, input.sha.as_deref(), None, 5000)
-            .await
-            .map_err(super::rev_err)?;
-    files.retain(|f| !hidden(&f.path));
-    let (_, counts) = local::line_counts(&bare, Some(&head))
+    let backend = super::backend_for(ctx, &app)?;
+    let listing = backend
+        .read_tree(input.sha.as_deref(), None, super::MCP_READ_LABEL)
         .await
-        .map_err(internal)?;
+        .map_err(|e| match &e {
+            crate::platform::PlatformError::Internal(err)
+                if crate::git::local::is_unknown_rev(err) =>
+            {
+                ToolError::not_found("unknown commit")
+            }
+            _ => super::platform_err(e),
+        })?;
+    let head = listing.sha;
+    let mut files: Vec<crate::platform::TreeEntry> = listing
+        .files
+        .into_iter()
+        .filter(|f| !hidden(&f.path))
+        .collect();
+    let list_truncated = listing.truncated;
+    // Line counts stay local: Noite has no per-file line-count endpoint,
+    // so hosted apps report `lines: null` (same shape, no counts).
+    let counts: std::collections::HashMap<String, u64> = match &backend {
+        crate::platform::Backend::Native(n, _) => {
+            let bare = n.mirror_for(&app.slug).await.map_err(super::platform_err)?;
+            local::line_counts(&bare, Some(&head))
+                .await
+                .map(|(_, counts)| counts)
+                .map_err(internal)?
+        }
+        crate::platform::Backend::Noite(_, _) => std::collections::HashMap::new(),
+    };
 
     // `changed_since`: keep only files changed since that sha, with status.
     let mut statuses: Option<std::collections::HashMap<String, String>> = None;
     if let Some(since) = input.changed_since.as_deref() {
-        // `resolve_rev` returns `Some` for explicit revs (or `UnknownRev`);
-        // only a missing `main` yields `None`, which cannot happen here —
-        // `head` above already resolved.
-        let from = match local::resolve_rev(&bare, Some(since)).await {
-            Ok(Some(sha)) => sha,
-            Ok(None) => return Err(ToolError::not_found("unknown commit")),
-            Err(e) => return Err(super::rev_err(e)),
-        };
-        let changed = local::changed_paths(&bare, &from, &head)
+        let compared = backend
+            .diff(since, &head, super::MCP_READ_LABEL)
             .await
-            .map_err(internal)?;
-        let map: std::collections::HashMap<String, String> = changed
+            .map_err(super::platform_err)?;
+        let map: std::collections::HashMap<String, String> = compared
+            .files
             .into_iter()
-            .filter(|(p, _)| !hidden(p))
-            .map(|(p, s)| {
-                let status = match s {
-                    'A' | 'C' => "added",
-                    'D' => "deleted",
-                    _ => "modified",
-                };
-                (p, status.to_string())
-            })
+            .filter(|f| !hidden(&f.path))
+            .map(|f| (f.path, change_status(f.status).to_string()))
             .collect();
         files.retain(|f| map.contains_key(&f.path));
         // Deleted files are gone from the head tree: re-add them by status.
@@ -724,7 +742,7 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
             .collect();
         deleted.sort();
         for p in deleted {
-            files.push(local::FileEntry { path: p, size: 0 });
+            files.push(crate::platform::TreeEntry { path: p, size: 0 });
         }
         statuses = Some(map);
     }
@@ -780,17 +798,19 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
 
     // D1 tables from the committed migrations, never the live DB.
     let mut tables: Vec<(String, Vec<String>)> = Vec::new();
-    let (_, mig_files, _) = local::list_files(&bare, Some(&head), Some("db/migrations"), 5000)
+    let mig_listing = backend
+        .read_tree(Some(&head), Some("db/migrations"), super::MCP_READ_LABEL)
         .await
         .map_err(internal)?;
-    let mut mig_files: Vec<String> = mig_files
+    let mut mig_files: Vec<String> = mig_listing
+        .files
         .into_iter()
         .map(|f| f.path)
         .filter(|p| p.ends_with(".sql"))
         .collect();
     mig_files.sort();
     for path in mig_files.into_iter().take(MAX_MIGRATION_FILES) {
-        if let Some(sql) = read_small(&bare, &head, &path).await? {
+        if let Some(sql) = read_small(&backend, &head, &path).await? {
             parse_migrations(&sql, &mut tables);
         }
     }
@@ -806,15 +826,15 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
         "wrangler.jsonc",
         "wrangler.json",
     ] {
-        if let Some(text) = read_small(&bare, &head, config_path).await? {
+        if let Some(text) = read_small(&backend, &head, config_path).await? {
             bindings = parse_bindings(&text);
             break;
         }
     }
 
-    let brand = brand_value(read_small(&bare, &head, "brand.json").await?);
+    let brand = brand_value(read_small(&backend, &head, "brand.json").await?);
 
-    let rules = match read_small(&bare, &head, "AGENTS.md").await? {
+    let rules = match read_small(&backend, &head, "AGENTS.md").await? {
         Some(text) => {
             let lines: Vec<&str> = text.lines().take(MAX_RULE_LINES).collect();
             let mut digest = lines.join("\n");

@@ -91,14 +91,11 @@ async fn api_export(
         return super::console_actions::tool_response(&ToolError::invalid_argument("sha too long"));
     }
     let outcome = crate::mcp::tools::export::export_for_owner(
-        &state.mcp.pool,
-        &state.mcp.store,
-        &state.mcp.git,
-        &state.mcp.sync,
-        &app.slug,
-        &app.id,
+        &state.mcp,
+        &app,
         raw.sha.as_deref(),
         chrono::Utc::now(),
+        crate::mcp::tools::CONSOLE_EXPORT_LABEL,
     )
     .await;
     // Audited like the MCP tool (client "Console": both ids NULL). A
