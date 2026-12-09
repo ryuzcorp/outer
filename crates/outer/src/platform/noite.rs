@@ -264,12 +264,13 @@ fn changed_file(stat: NoiteFileStat) -> ChangedFile {
 }
 /// Fold Noite's per-match `context` flags into the shared shape's
 /// `before`/`after` lines. `radius` is the `context=` radius sent with the
-/// search: a context line within `radius` lines of a match belongs to that
-/// side of it (`before` when above the match, `after` when below), and a
-/// line within range of two matches lands on both — the same overlap the
-/// native reader's `attach_context` produces. Context with no match in
-/// range is dropped. Emission is per-file in line order, so pushing in
-/// order keeps every window ascending.
+/// search: every emitted line on the same path within `radius` lines of a
+/// match belongs to that side of it (`before` when above the match,
+/// `after` when below) — match lines included, excluding only the hit
+/// line itself — and a line within range of two matches lands on both,
+/// the same overlap the native reader's `attach_context` produces.
+/// Context with no match in range is dropped. Emission is per-file in
+/// line order, so pushing in order keeps every window ascending.
 fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = Vec::new();
     for m in &matches {
@@ -284,11 +285,8 @@ fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
         }
     }
     for m in &matches {
-        if !m.context {
-            continue;
-        }
         for hit in hits.iter_mut() {
-            if hit.path != m.path {
+            if hit.path != m.path || m.line == hit.line {
                 continue;
             }
             if m.line < hit.line && hit.line - m.line <= radius {
@@ -1451,5 +1449,31 @@ mod tests {
         assert_eq!(hits[0].after, vec!["eleven".to_string()]);
         assert_eq!(hits[1].before, vec!["eleven".to_string()]);
         assert_eq!(hits[1].after, vec!["thirteen".to_string()]);
+    }
+
+    #[test]
+    fn adjacent_matches_borrow_each_other() {
+        // `needle one\nneedle two\n` with radius 1: each match line is the
+        // other's context, exactly as the native blob read attaches it.
+        let hit = |line: u64, text: &str, context: bool| NoiteMatch {
+            path: "a.ts".to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit(9, "nine", true),
+                hit(10, "needle one", false),
+                hit(11, "needle two", false),
+                hit(12, "twelve", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["nine".to_string()]);
+        assert_eq!(hits[0].after, vec!["needle two".to_string()]);
+        assert_eq!(hits[1].before, vec!["needle one".to_string()]);
+        assert_eq!(hits[1].after, vec!["twelve".to_string()]);
     }
 }

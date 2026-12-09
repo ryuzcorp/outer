@@ -104,6 +104,13 @@ Same output shapes, thinner data — all verified against Noite main
 - History `head` is the page tip (first commit of the page) rather than the
   branch tip: with `skip > 0` it names the commit the page starts at, while
   native always names the branch tip.
+- Diff/compare is three-dot: Noite's `GitCompare` diffs
+  `merge-base(base, head)..head` (commits only on `head`), while native
+  diffs the two-dot range `base..head`. With a divergent base the file list
+  and patch can differ: comparing `from=B, to=A` where A precedes B answers
+  no files on Noite (nothing is only on the older side) where native shows
+  the reverse diff. This also shapes `open_app(sha=A, changed_since=B)`
+  and console "compare with live" when live is older.
 - Console `code/diff` `parent` is the detail summary's first parent (null
   for a root commit) — real Noite data, not a placeholder.
 - `open_app` tree `lines` are null: `TreeEntry` has no per-file line
@@ -124,6 +131,10 @@ Same output shapes, thinner data — all verified against Noite main
    lives under the `project:deploy` scope, so every export mints a deploy
    grant. Honoring `project:read` for archive mints would let read-only
    exports stop borrowing a write scope.
+4. Two-dot compare (`GET /v2/projects/{id}/diff`): the endpoint always
+   diffs `merge-base(base, head)..head`. A two-tip mode (an explicit flag
+   or a `..` spelling alongside `...`) would let the shared diff/compare
+   match native verbatim for divergent bases.
 
 
 ## Troubleshoot
