@@ -459,19 +459,72 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
         "search must hit the seeded line"
     );
 
-    // History: two commits, newest first; skip pages past the first.
+    // Context mapping: matches at lines 10 and 20 with radius 1. The
+    // line before a distant match belongs to it (`hit2.before=[19]`),
+    // and lines between the windows belong to neither.
+    let probe_text = (1..=21)
+        .map(|n| match n {
+            10 => "needle ten".to_string(),
+            20 => "needle twenty".to_string(),
+            _ => format!("filler {n}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    seed_commit(
+        &client,
+        &project,
+        &format!("{slug}-3"),
+        &[("context.txt", probe_text.as_str())],
+        "seed context probe",
+    )
+    .await;
+    let ctx = client
+        .search(
+            &project,
+            None,
+            "needle",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 1,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("context search failed");
+    let hit10 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 10)
+        .expect("search must hit line 10");
+    assert_eq!(hit10.before, vec!["filler 9".to_string()]);
+    assert_eq!(hit10.after, vec!["filler 11".to_string()]);
+    let hit20 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 20)
+        .expect("search must hit line 20");
+    assert_eq!(hit20.before, vec!["filler 19".to_string()]);
+    assert_eq!(hit20.after, vec!["filler 21".to_string()]);
+
+    // History: three commits, newest first; skip pages past the first.
     let page = client
         .history(&project, None, None, 0, 50, "contract:read")
         .await
         .expect("history failed");
-    assert_eq!(page.commits.len(), 2);
-    assert_eq!(page.commits[0].message, "seed second commit");
-    assert_eq!(page.next_skip, 2);
+    assert_eq!(page.commits.len(), 3);
+    assert_eq!(page.commits[0].message, "seed context probe");
+    assert_eq!(page.next_skip, 3);
     let page2 = client
         .history(&project, None, None, 1, 50, "contract:read")
         .await
         .expect("paged history failed");
-    assert_eq!(page2.commits.len(), 1, "skip must page past the tip");
+    assert_eq!(page2.commits.len(), 2, "skip must page past the tip");
     let touched = client
         .history(&project, None, Some("AGENTS.md"), 0, 50, "contract:read")
         .await
@@ -484,7 +537,7 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
 
     // Detail: the tip names its file with +/- counts and a patch.
     let detail = client
-        .commit_detail(&project, &sha2, "contract:read")
+        .commit_detail(&project, &sha2, &[], "contract:read")
         .await
         .expect("commit_detail failed");
     assert_eq!(detail.commit.sha, sha2);

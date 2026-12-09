@@ -263,34 +263,40 @@ fn changed_file(stat: NoiteFileStat) -> ChangedFile {
     }
 }
 /// Fold Noite's per-match `context` flags into the shared shape's
-/// `before`/`after` lines: pending context drains into the next real
-/// match's `before` (a context line right after a match with nothing
-/// pending attaches to that match's `after` instead); trailing lines
-/// attach to the last match's `after`; context with no real match at all
-/// is dropped.
-fn fold_context(matches: Vec<NoiteMatch>) -> Vec<SearchHit> {
+/// `before`/`after` lines. `radius` is the `context=` radius sent with the
+/// search: a context line within `radius` lines of a match belongs to that
+/// side of it (`before` when above the match, `after` when below), and a
+/// line within range of two matches lands on both — the same overlap the
+/// native reader's `attach_context` produces. Context with no match in
+/// range is dropped. Emission is per-file in line order, so pushing in
+/// order keeps every window ascending.
+fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
-    let mut last: Option<usize> = None;
-    for m in matches {
-        if m.context {
-            match last {
-                Some(i) if pending.is_empty() => hits[i].after.push(m.text),
-                _ => pending.push(m.text),
-            }
-        } else {
+    for m in &matches {
+        if !m.context {
             hits.push(SearchHit {
-                path: m.path,
+                path: m.path.clone(),
                 line: m.line,
-                text: m.text,
-                before: std::mem::take(&mut pending),
+                text: m.text.clone(),
+                before: Vec::new(),
                 after: Vec::new(),
             });
-            last = Some(hits.len() - 1);
         }
     }
-    if let Some(i) = last {
-        hits[i].after.extend(pending);
+    for m in &matches {
+        if !m.context {
+            continue;
+        }
+        for hit in hits.iter_mut() {
+            if hit.path != m.path {
+                continue;
+            }
+            if m.line < hit.line && hit.line - m.line <= radius {
+                hit.before.push(m.text.clone());
+            } else if m.line > hit.line && m.line - hit.line <= radius {
+                hit.after.push(m.text.clone());
+            }
+        }
     }
     hits
 }
@@ -767,8 +773,9 @@ impl Platform for NoitePlatform {
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
         // Noite flags context lines per match; the shared shape carries
-        // `before`/`after` instead: see `fold_context`.
-        let hits = fold_context(found.matches);
+        // `before`/`after` instead: fold with the radius the search was
+        // asked for (Noite clamps `context` to 5 server-side, same as here).
+        let hits = fold_context(found.matches, opts.context.min(5) as u64);
         Ok(SearchResults {
             sha: found.sha,
             git_ref: found.git_ref,
@@ -830,8 +837,12 @@ impl Platform for NoitePlatform {
         &self,
         project: &ProjectRef,
         sha: &str,
+        paths: &[String],
         label: &str,
     ) -> Result<CommitDetail, PlatformError> {
+        // The commit endpoint has no path filter: callers narrow the patch
+        // client-side with `filter_patch`.
+        let _ = paths;
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
         let route = format!("/v2/projects/{id}/commits/{}", Self::encode(sha));
@@ -1368,19 +1379,77 @@ mod tests {
             text: text.to_string(),
             context,
         };
-        let hits = fold_context(vec![
-            hit("a.ts", 1, "use x", true),
-            hit("a.ts", 2, "x()", false),
-            hit("a.ts", 3, "done", true),
-            hit("b.ts", 9, "x = 1", false),
-            hit("b.ts", 10, "tail", true),
-        ]);
+        let hits = fold_context(
+            vec![
+                hit("a.ts", 1, "use x", true),
+                hit("a.ts", 2, "x()", false),
+                hit("a.ts", 3, "done", true),
+                hit("b.ts", 9, "x = 1", false),
+                hit("b.ts", 10, "tail", true),
+            ],
+            1,
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].before, vec!["use x".to_string()]);
         assert_eq!(hits[0].after, vec!["done".to_string()]);
         assert!(hits[1].before.is_empty());
         assert_eq!(hits[1].after, vec!["tail".to_string()]);
         // Context with no real match is dropped, never a phantom hit.
-        assert!(fold_context(vec![hit("a.ts", 1, "x", true)]).is_empty());
+        assert!(fold_context(vec![hit("a.ts", 1, "x", true)], 1).is_empty());
+    }
+
+    #[test]
+    fn distant_matches_keep_only_their_own_window() {
+        // Matches at lines 10 and 20 with radius 1: the lines between them
+        // belong to neither window, and neither match steals the other's.
+        let hit = |line: u64, text: &str, context: bool| NoiteMatch {
+            path: "context.txt".to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit(9, "filler 9", true),
+                hit(10, "needle ten", false),
+                hit(11, "filler 11", true),
+                hit(19, "filler 19", true),
+                hit(20, "needle twenty", false),
+                hit(21, "filler 21", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["filler 9".to_string()]);
+        assert_eq!(hits[0].after, vec!["filler 11".to_string()]);
+        assert_eq!(hits[1].before, vec!["filler 19".to_string()]);
+        assert_eq!(hits[1].after, vec!["filler 21".to_string()]);
+    }
+
+    #[test]
+    fn overlap_lines_land_on_both_sides() {
+        // Matches at lines 10 and 12 with radius 1: line 11 is after the
+        // first and before the second, like the native reader attaches it.
+        let hit = |line: u64, text: &str, context: bool| NoiteMatch {
+            path: "a.ts".to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit(9, "nine", true),
+                hit(10, "ten", false),
+                hit(11, "eleven", true),
+                hit(12, "twelve", false),
+                hit(13, "thirteen", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["nine".to_string()]);
+        assert_eq!(hits[0].after, vec!["eleven".to_string()]);
+        assert_eq!(hits[1].before, vec!["eleven".to_string()]);
+        assert_eq!(hits[1].after, vec!["thirteen".to_string()]);
     }
 }

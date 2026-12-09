@@ -1380,7 +1380,7 @@ async fn show_commit_data(
     }
     let backend = super::backend_for(ctx, &app)?;
     let detail = backend
-        .commit_detail(sha, super::MCP_READ_LABEL)
+        .commit_detail(sha, &paths, super::MCP_READ_LABEL)
         .await
         .map_err(|e| match &e {
             crate::platform::PlatformError::Internal(err)
@@ -1390,11 +1390,15 @@ async fn show_commit_data(
             }
             _ => super::platform_err(e),
         })?;
-    // The local reader narrows the patch to `paths` in git; the Noite
-    // commit endpoint has no such filter, so narrow client-side by keeping
-    // the `diff --git` sections that touch a filtered path. Anything
+    // Native narrows the patch to `paths` in git; the Noite commit endpoint
+    // has no such filter, so narrow client-side there only, keeping the
+    // `diff --git` sections that touch a filtered path. Anything
     // unparseable falls back to the full patch — never hide data.
-    let filtered = filter_patch(&detail.patch, &paths);
+    let filtered = if matches!(backend, crate::platform::Backend::Noite(..)) {
+        filter_patch(&detail.patch, &paths)
+    } else {
+        detail.patch.clone()
+    };
     let path_cut = filtered.len() < detail.patch.len();
     // The read_files budget helper, on the patch only: stats are never cut.
     let patch = truncate_utf8(&filtered, MAX_SHOW_PATCH_BYTES);

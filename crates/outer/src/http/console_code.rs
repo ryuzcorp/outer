@@ -355,7 +355,7 @@ pub(crate) async fn file_for(
                     // viewer can say what it refused, without loading it.
                     return ok_json(json!({
                         "path": path,
-                        "sha": rev.unwrap_or_default(),
+                        "sha": content.sha,
                         "kind": "too_large",
                         "size": content.size,
                         "live_sha": live,
@@ -556,7 +556,7 @@ pub(crate) async fn history_for(
         Ok(bare) => bare,
         Err(res) => return *res,
     };
-    match local::log(&bare, path.as_deref(), skip, 50).await {
+    match local::log(&bare, None, path.as_deref(), skip, 50).await {
         Ok((head, entries, next_skip)) => {
             let live = live_sha(&mcp.pool, &app.id).await;
             ok_json(json!({
@@ -624,7 +624,7 @@ pub(crate) async fn diff_for(
         // Noite reports the parents on the detail summary; the first is the
         // hint the caller diffs against (null for a root commit).
         return match backend
-            .commit_detail(&raw, crate::mcp::tools::CONSOLE_READ_LABEL)
+            .commit_detail(&raw, &[], crate::mcp::tools::CONSOLE_READ_LABEL)
             .await
         {
             Ok(detail) => ok_json(json!({

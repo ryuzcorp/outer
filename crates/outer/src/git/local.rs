@@ -719,10 +719,12 @@ async fn run_capped(args: &[&str], cap: usize) -> anyhow::Result<CappedOutput> {
     })
 }
 
-/// `skip` commits past the tip of `main`, then `limit` commits, optionally
-/// touching `path`. Returns the entries and the `next_skip` cursor.
+/// `skip` commits past the tip of `rev` (default: `main`), then `limit`
+/// commits, optionally touching `path`. Returns the entries and the
+/// `next_skip` cursor.
 pub async fn log(
     bare: &Path,
+    rev: Option<&str>,
     path: Option<&str>,
     skip: usize,
     limit: usize,
@@ -730,7 +732,7 @@ pub async fn log(
     if let Some(path) = path {
         validate_read_path(path)?;
     }
-    let Some(head) = super::manifest::head_of(bare).await? else {
+    let Some(start) = resolve_rev(bare, rev).await? else {
         return Ok((None, Vec::new(), 0));
     };
     let gd = git_dir(bare);
@@ -743,7 +745,7 @@ pub async fn log(
         &limit_s,
         "--skip",
         &skip_s,
-        "main",
+        start.as_str(),
     ];
     if let Some(path) = path {
         args.push("--");
@@ -775,7 +777,7 @@ pub async fn log(
         });
     }
     let next_skip = skip + entries.len();
-    Ok((Some(head), entries, next_skip))
+    Ok((Some(start), entries, next_skip))
 }
 
 /// `sha`'s metadata, changed files and unified patch (capped at
@@ -1258,7 +1260,7 @@ mod tests {
             .await
             .unwrap();
         assert!(none.is_empty());
-        let (head, entries, next) = log(&bare, None, 0, 10).await.unwrap();
+        let (head, entries, next) = log(&bare, None, None, 0, 10).await.unwrap();
         assert_eq!(head.as_deref(), Some(sha.as_str()));
         assert_eq!(entries.len(), 1);
         assert_eq!(next, 1);
@@ -1389,7 +1391,7 @@ mod tests {
         let c2 = commit::commit(&store, &cfg, &sync, "grocery", second)
             .await
             .unwrap();
-        let (_, entries, _) = log(&manifest::mirror_path(&cfg, "grocery"), None, 1, 1)
+        let (_, entries, _) = log(&manifest::mirror_path(&cfg, "grocery"), None, None, 1, 1)
             .await
             .unwrap();
         (dir, cfg, store, sync, entries[0].sha.clone(), c2)

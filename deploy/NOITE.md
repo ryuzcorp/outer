@@ -101,13 +101,15 @@ Same output shapes, thinner data — all verified against Noite main
 - History `message` is the subject only: `GitCommitSummary` carries `subject`
   but no body (`%s` in `log_format`). `commit_detail.message` is rejoined
   as `subject + "\n\n" + body` (≈ `%B`), matching the native reader.
+- History `head` is the page tip (first commit of the page) rather than the
+  branch tip: with `skip > 0` it names the commit the page starts at, while
+  native always names the branch tip.
 - Console `code/diff` `parent` is the detail summary's first parent (null
   for a root commit) — real Noite data, not a placeholder.
 - `open_app` tree `lines` are null: `TreeEntry` has no per-file line
   counts, so there is nothing to sum.
 - Empty hosted repo: MCP history answers `(no commits)`; tree/file reads
   404 `not_found` with Noite's message.
-
 ### Noite follow-ups (needs a Noite change, not Outer)
 
 1. `body` on `GitCommitSummary` (`GET /v2/projects/{id}/history` and
@@ -118,6 +120,10 @@ Same output shapes, thinner data — all verified against Noite main
    e.g. `lines: Option<u64>` for text files): would let `open_app` report
    tree line counts for hosted apps. Heavier to serve — acceptable to keep
    the null delta if Noite declines.
+3. Read-scoped archives (`POST /v2/projects/{id}/archives`): the endpoint
+   lives under the `project:deploy` scope, so every export mints a deploy
+   grant. Honoring `project:read` for archive mints would let read-only
+   exports stop borrowing a write scope.
 
 
 ## Troubleshoot

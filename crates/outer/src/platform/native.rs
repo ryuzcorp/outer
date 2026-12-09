@@ -51,6 +51,30 @@ impl NativePlatform {
     }
 }
 
+/// Flatten per-file grep hits to the caller's limit: the hits in order,
+/// plus whether matches remain past the limit. A count landing exactly on
+/// the limit is not truncated — nothing was cut.
+fn flatten_search(files: &[crate::git::local::FileHits], limit: usize) -> (Vec<SearchHit>, bool) {
+    let mut hits = Vec::new();
+    let mut cut = false;
+    'files: for file in files {
+        for hit in &file.matches {
+            if hits.len() >= limit {
+                cut = true;
+                break 'files;
+            }
+            hits.push(SearchHit {
+                path: file.path.clone(),
+                line: hit.line,
+                text: hit.text.clone(),
+                before: hit.before.clone(),
+                after: hit.after.clone(),
+            });
+        }
+    }
+    (hits, cut)
+}
+
 impl Platform for NativePlatform {
     async fn create_project(&self, req: CreateProject<'_>) -> Result<ProjectRef, PlatformError> {
         let plan: Option<String> = sqlx::query_scalar("SELECT plan FROM user WHERE id = ?1")
@@ -149,9 +173,13 @@ impl Platform for NativePlatform {
         let (sha, bytes) = local::read_blob(&bare, rev, path)
             .await
             .map_err(PlatformError::Internal)?;
-        let (_, blob) = local::blob_sha(&bare, Some(&sha), path)
+        // `blob_sha` failing after a successful read is unexpected (a race
+        // with a concurrent rewrite at most): keep the file, pin or no pin,
+        // like the pre-Platform reader did.
+        let blob = local::blob_sha(&bare, Some(&sha), path)
             .await
-            .map_err(PlatformError::Internal)?;
+            .map(|(_, blob)| blob)
+            .unwrap_or_default();
         Ok(FileContent {
             sha,
             blob,
@@ -185,25 +213,8 @@ impl Platform for NativePlatform {
         let (sha, files, truncated) = local::grep_search(&bare, rev, query, &grep)
             .await
             .map_err(PlatformError::Internal)?;
-        let mut hits = Vec::new();
-        for file in &files {
-            for hit in &file.matches {
-                hits.push(SearchHit {
-                    path: file.path.clone(),
-                    line: hit.line,
-                    text: hit.text.clone(),
-                    before: hit.before.clone(),
-                    after: hit.after.clone(),
-                });
-                if hits.len() >= opts.limit {
-                    break;
-                }
-            }
-            if hits.len() >= opts.limit {
-                break;
-            }
-        }
-        let truncated = truncated || hits.len() >= opts.limit;
+        let (hits, cut) = flatten_search(&files, opts.limit);
+        let truncated = truncated || cut;
         let git_ref = rev.unwrap_or(&sha).to_string();
         Ok(SearchResults {
             sha,
@@ -224,14 +235,10 @@ impl Platform for NativePlatform {
     ) -> Result<HistoryPage, PlatformError> {
         use crate::git::local;
         let bare = self.mirror_for(&project.slug).await?;
-        // `local::log` always reads `main`; resolve `rev` first so an
-        // explicit sha still fails loudly instead of paging the wrong tip.
-        if let Some(rev) = rev {
-            local::resolve_rev(&bare, Some(rev))
-                .await
-                .map_err(PlatformError::Internal)?;
-        }
-        let (head, entries, next_skip) = local::log(&bare, path, skip, limit)
+        // `local::log` resolves `rev` (default: `main`): an explicit sha
+        // fails loudly instead of paging the wrong tip, and pages its own
+        // history rather than `main`'s.
+        let (head, entries, next_skip) = local::log(&bare, rev, path, skip, limit)
             .await
             .map_err(PlatformError::Internal)?;
         Ok(HistoryPage {
@@ -254,11 +261,14 @@ impl Platform for NativePlatform {
         &self,
         project: &ProjectRef,
         sha: &str,
+        paths: &[String],
         _label: &str,
     ) -> Result<CommitDetail, PlatformError> {
         use crate::git::local;
         let bare = self.mirror_for(&project.slug).await?;
-        let shown = local::show(&bare, sha, &[])
+        // `paths` rides the git pathspec, the exact pre-Platform call:
+        // stats still name every file, only the patch narrows.
+        let shown = local::show(&bare, sha, paths)
             .await
             .map_err(PlatformError::Internal)?;
         // The local reader reports root-ness but not the parent sha; read
@@ -467,5 +477,115 @@ mod tests {
             .await
             .unwrap();
         assert!(grant.bearer.is_empty());
+    }
+
+    #[test]
+    fn flatten_search_exact_cap_is_not_truncated() {
+        use crate::git::local::{FileHits, GrepHit};
+        fn hit(n: u64) -> GrepHit {
+            GrepHit {
+                line: n,
+                text: format!("m{n}"),
+                before: Vec::new(),
+                after: Vec::new(),
+            }
+        }
+        // Exactly at the limit: a full page, never a cut.
+        let files = vec![FileHits {
+            path: "a.ts".to_string(),
+            matches: (1..=200).map(hit).collect(),
+        }];
+        let (hits, cut) = flatten_search(&files, 200);
+        assert_eq!(hits.len(), 200);
+        assert!(!cut, "200 hits at limit 200 is exact, not truncated");
+        // One past the limit: capped with the cut marked.
+        let files = vec![FileHits {
+            path: "a.ts".to_string(),
+            matches: (1..=201).map(hit).collect(),
+        }];
+        let (hits, cut) = flatten_search(&files, 200);
+        assert_eq!(hits.len(), 200);
+        assert!(cut, "a 201st hit past the limit marks truncated");
+        // Under the limit never cuts, across files in order.
+        let files = vec![
+            FileHits {
+                path: "a.ts".to_string(),
+                matches: vec![hit(1)],
+            },
+            FileHits {
+                path: "b.ts".to_string(),
+                matches: vec![hit(2)],
+            },
+        ];
+        let (hits, cut) = flatten_search(&files, 200);
+        assert_eq!(hits.len(), 2);
+        assert!(!cut);
+        assert_eq!(hits[1].path, "b.ts");
+    }
+
+    async fn seed_repo(
+        store: &crate::store::Store,
+        git: &crate::git::manifest::GitConfig,
+        sync: &crate::git::manifest::GitSync,
+    ) -> String {
+        use crate::git::commit::{Author, CommitChanges, CommitRequest, FileWrite, WriteBody};
+        use crate::git::{commit, manifest};
+        manifest::init_repo(store, git, sync, "groceries")
+            .await
+            .unwrap();
+        let write = |path: &str, body: &str| FileWrite {
+            path: path.to_string(),
+            body: WriteBody::Text(body.to_string()),
+            expect_blob: None,
+        };
+        commit::commit(
+            store,
+            git,
+            sync,
+            "groceries",
+            CommitRequest {
+                message: "seed two dirs".to_string(),
+                base: None,
+                changes: CommitChanges {
+                    writes: vec![
+                        write("src/a.ts", "const a = 1;\n"),
+                        write("other/b.ts", "const b = 2;\n"),
+                    ],
+                    ..Default::default()
+                },
+                author: Author {
+                    name: "ana".to_string(),
+                    email: "id@example.com".to_string(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_show_narrows_patch_to_paths() {
+        use crate::platform::Platform as _;
+        let (_dir, pool, alloc, store, git, sync) = setup().await;
+        let sha = seed_repo(&store, &git, &sync).await;
+        let backend = backend(pool, alloc, store, git, sync);
+        let project = ProjectRef {
+            app_id: "x".to_string(),
+            slug: "groceries".to_string(),
+            noite_project_id: None,
+        };
+        let detail = backend
+            .commit_detail(&project, &sha, &["src".to_string()], "test")
+            .await
+            .unwrap();
+        assert!(
+            detail.patch.contains("src/a.ts"),
+            "paths must keep the src section"
+        );
+        assert!(
+            !detail.patch.contains("other/b.ts"),
+            "paths must drop the unfiltered section"
+        );
+        assert_eq!(detail.files.len(), 2, "stats still name every changed file");
     }
 }

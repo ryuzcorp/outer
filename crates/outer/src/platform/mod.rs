@@ -328,11 +328,15 @@ pub trait Platform: Send + Sync {
         limit: usize,
         label: &str,
     ) -> impl Future<Output = Result<HistoryPage, PlatformError>> + Send;
-    /// One commit's metadata, changed files and unified patch.
+    /// One commit's metadata, changed files and unified patch. `paths`
+    /// narrows the patch to those files (the stats still name every
+    /// changed file); backends without server-side filtering narrow
+    /// client-side instead.
     fn commit_detail(
         &self,
         project: &ProjectRef,
         sha: &str,
+        paths: &[String],
         label: &str,
     ) -> impl Future<Output = Result<CommitDetail, PlatformError>> + Send;
     /// The changed files and unified patch between `base` and `head`.
@@ -479,11 +483,12 @@ impl Backend {
     pub async fn commit_detail(
         &self,
         sha: &str,
+        paths: &[String],
         label: &str,
     ) -> Result<CommitDetail, PlatformError> {
         match self {
-            Backend::Native(n, p) => n.commit_detail(p, sha, label).await,
-            Backend::Noite(n, p) => n.commit_detail(p, sha, label).await,
+            Backend::Native(n, p) => n.commit_detail(p, sha, paths, label).await,
+            Backend::Noite(n, p) => n.commit_detail(p, sha, paths, label).await,
         }
     }
 
