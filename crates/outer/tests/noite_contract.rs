@@ -229,3 +229,84 @@ async fn scope_refusals_sandbox_and_grant_mint() {
 
     client.delete_project(&project).await.ok();
 }
+
+/// Delete then re-create the same slug: the second create must hand back a
+/// fresh live project (listed exactly once), never a replay of the deleted
+/// one. If Noite replays the deleted project or 409s here, that is a Noite
+/// bug — report it to Main, do not work around it in the adapter.
+#[tokio::test]
+#[ignore]
+async fn recreate_after_delete_mints_a_fresh_project() {
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let owner = "outer-ci-owner-recreate";
+    let slug = unique_slug("recreate");
+
+    let first = create(&client, owner, &slug).await;
+    let first_id = project_id(&first).to_string();
+    client
+        .delete_project(&first)
+        .await
+        .expect("delete_project failed");
+    let listed = client
+        .list_projects(owner)
+        .await
+        .expect("list_projects after delete failed");
+    assert!(
+        listed.iter().all(|p| p.slug != slug),
+        "deleted project {slug} still listed"
+    );
+
+    let second = match client
+        .create_project(CreateProject {
+            owner_id: owner,
+            slug: &slug,
+            name: None,
+        })
+        .await
+    {
+        Ok(project) => project,
+        Err(PlatformError::Api { status: 409, .. }) => {
+            panic!("REPORT TO MAIN: Noite 409s the re-create after delete for slug {slug}")
+        }
+        Err(err) => panic!("re-create of {slug} failed: {err}"),
+    };
+    let second_id = project_id(&second).to_string();
+    assert_ne!(
+        first_id, second_id,
+        "REPORT TO MAIN: Noite replayed the deleted project {first_id} for slug {slug}"
+    );
+    // The fresh project is live and listed exactly once.
+    let api =
+        std::env::var("OUTER_NOITE_API").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+    let res = reqwest::Client::new()
+        .get(format!("{api}/v2/projects/{second_id}"))
+        .bearer_auth(
+            std::fs::read_to_string(
+                std::env::var("OUTER_NOITE_GRANT_FILE").expect("grant file env"),
+            )
+            .expect("grant file")
+            .trim()
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("project read failed to send");
+    assert!(
+        res.status().is_success(),
+        "re-created project {second_id} is not live: {}",
+        res.status()
+    );
+    let listed = client
+        .list_projects(owner)
+        .await
+        .expect("list_projects after re-create failed");
+    assert_eq!(
+        listed.iter().filter(|p| p.slug == slug).count(),
+        1,
+        "re-created slug {slug} must list exactly once"
+    );
+
+    client.delete_project(&second).await.ok();
+}

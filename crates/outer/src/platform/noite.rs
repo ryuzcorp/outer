@@ -13,10 +13,9 @@ use serde::{Deserialize, Serialize};
 use super::{CreateProject, Platform, PlatformError, ProjectGrant, ProjectRef};
 
 /// Grant TTL requested on every mint (seconds): the Noite ceiling
-/// (`MAX_GRANT_TTL_SECS`). Entries stay cached for 80% of it.
+/// (`MAX_GRANT_TTL_SECS`). Entries stay cached until that expiry and hand
+/// out the real remaining lifetime.
 const GRANT_TTL_SECS: i64 = 900;
-/// Cached entries are reused while at least this share of the TTL remains.
-const GRANT_FRESH_SHARE: f64 = 0.8;
 /// One user action, one label: the audit trail names what the grant was for.
 const LABEL_MAX_BYTES: usize = 64;
 
@@ -31,7 +30,8 @@ struct GrantKey {
 
 struct CachedGrant {
     bearer: String,
-    fresh_until: Instant,
+    minted_at: Instant,
+    expires_at: Instant,
 }
 
 #[derive(Default)]
@@ -40,19 +40,31 @@ struct GrantCache {
 }
 
 impl GrantCache {
-    fn get(&self, key: &GrantKey) -> Option<&str> {
-        self.entries
-            .get(key)
-            .and_then(|entry| (Instant::now() < entry.fresh_until).then_some(entry.bearer.as_str()))
+    /// A live entry's bearer with its remaining lifetime, or `None` when
+    /// the key is unknown or the entry already reached its expiry.
+    fn get(&self, key: &GrantKey) -> Option<(&str, Duration)> {
+        let entry = self.entries.get(key)?;
+        let now = Instant::now();
+        // Never serve past the requested TTL, even if a future server-set
+        // expiry runs longer.
+        let remaining = entry
+            .expires_at
+            .min(entry.minted_at + Duration::from_secs(GRANT_TTL_SECS as u64))
+            .saturating_duration_since(now);
+        if remaining.is_zero() {
+            return None;
+        }
+        Some((entry.bearer.as_str(), remaining))
     }
 
     fn put(&mut self, key: GrantKey, bearer: String) {
-        let fresh_for = Duration::from_secs_f64(GRANT_TTL_SECS as f64 * GRANT_FRESH_SHARE);
+        let minted_at = Instant::now();
         self.entries.insert(
             key,
             CachedGrant {
                 bearer,
-                fresh_until: Instant::now() + fresh_for,
+                minted_at,
+                expires_at: minted_at + Duration::from_secs(GRANT_TTL_SECS as u64),
             },
         );
     }
@@ -323,12 +335,16 @@ impl Platform for NoitePlatform {
             scopes: sorted.clone(),
             label: label.to_string(),
         };
-        if let Some(hit) = self.grants.lock().await.get(&key) {
+        let mut cache = self.grants.lock().await;
+        if let Some((bearer, remaining)) = cache.get(&key) {
             return Ok(ProjectGrant {
-                bearer: hit.to_string(),
-                expires_at: Instant::now() + Duration::from_secs(GRANT_TTL_SECS as u64),
+                bearer: bearer.to_string(),
+                expires_at: Instant::now() + remaining,
             });
         }
+        // The lock stays held across the mint: concurrent actions on one
+        // key singleflight onto this mint instead of minting twice (mints
+        // are rare; the uncached path stays lock-free for probes).
         let grant = self
             .mint_grant_uncached(
                 id,
@@ -336,7 +352,7 @@ impl Platform for NoitePlatform {
                 label,
             )
             .await?;
-        self.grants.lock().await.put(key, grant.bearer.clone());
+        cache.put(key, grant.bearer.clone());
         Ok(grant)
     }
 }
@@ -401,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_reuses_a_fresh_grant() {
+    fn cache_reuses_a_fresh_grant_with_its_remaining_lifetime() {
         let mut cache = GrantCache::default();
         let key = GrantKey {
             project_id: "p1".to_string(),
@@ -410,7 +426,12 @@ mod tests {
         };
         assert!(cache.get(&key).is_none());
         cache.put(key.clone(), "bearer-1".to_string());
-        assert_eq!(cache.get(&key), Some("bearer-1"));
+        let (bearer, remaining) = cache.get(&key).expect("fresh entry must hit");
+        assert_eq!(bearer, "bearer-1");
+        assert!(
+            remaining <= Duration::from_secs(GRANT_TTL_SECS as u64) && !remaining.is_zero(),
+            "remaining lifetime must be positive and within the TTL: {remaining:?}"
+        );
         // A different label is a different budget line: no cross-talk.
         let other = GrantKey {
             label: "mcp:db".to_string(),
@@ -418,5 +439,118 @@ mod tests {
         };
         assert!(other != key);
         assert!(cache.get(&other).is_none());
+    }
+
+    #[test]
+    fn cache_misses_an_expired_grant() {
+        let mut cache = GrantCache::default();
+        let key = GrantKey {
+            project_id: "p1".to_string(),
+            scopes: vec!["project:read".to_string()],
+            label: "mcp:commit".to_string(),
+        };
+        let past = Instant::now() - Duration::from_secs(GRANT_TTL_SECS as u64 + 1);
+        cache.entries.insert(
+            key.clone(),
+            CachedGrant {
+                bearer: "bearer-old".to_string(),
+                minted_at: past,
+                expires_at: past + Duration::from_secs(GRANT_TTL_SECS as u64),
+            },
+        );
+        assert!(cache.get(&key).is_none(), "an expired entry must miss");
+    }
+
+    /// Ten concurrent actions on one key mint exactly once: the stub counts
+    /// the wire mints, and every action gets the one bearer.
+    #[tokio::test]
+    async fn concurrent_mints_singleflight_onto_one_wire_mint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let wire_mints = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_mints = wire_mints.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let serve_mints = serve_mints.clone();
+                tokio::spawn(async move {
+                    // One request per connection (`connection: close` below):
+                    // headers, then the body they name.
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    let body_len = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&head[..end]);
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .or_else(|| line.strip_prefix("Content-Length:"))
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            break (end + 4) + len;
+                        }
+                    };
+                    // Drain any body bytes past what the head read took.
+                    let mut taken = head.len();
+                    while taken < body_len {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        taken += n;
+                    }
+                    serve_mints.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"bearer":"stub-bearer","grantId":"g-1","expiresAt":"2030-01-01T00:00:00Z"}"#;
+                    let response = format!(
+                        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let platform = NoitePlatform {
+            client: reqwest::Client::new(),
+            api_base: format!("http://{addr}"),
+            service_bearer: "outer-test-bearer".to_string(),
+            dogfood_accounts: HashSet::new(),
+            grants: std::sync::Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
+        };
+        let project = ProjectRef {
+            app_id: String::new(),
+            slug: "groceries".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        };
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let backend = platform.clone();
+            let owned = project.clone();
+            tasks.push(tokio::spawn(async move {
+                backend
+                    .mint_grant(&owned, &["project:read"], "mcp:commit")
+                    .await
+            }));
+        }
+        for task in tasks {
+            let grant = task.await.unwrap().expect("mint must succeed");
+            assert_eq!(grant.bearer, "stub-bearer");
+        }
+        assert_eq!(
+            wire_mints.load(Ordering::SeqCst),
+            1,
+            "ten concurrent actions must share one wire mint"
+        );
+        server.abort();
     }
 }

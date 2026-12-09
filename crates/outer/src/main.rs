@@ -737,7 +737,6 @@ async fn account_pro(config: Config, email: String) -> anyhow::Result<()> {
 /// so nothing billable lingers. Idempotent (a rerun on the target backend
 /// is a no-op) and prints the outcome as JSON.
 async fn admin_platform(config: Config, slug: String, direction: String) -> anyhow::Result<()> {
-    use outer::platform::Platform as _;
     let target = match direction.as_str() {
         "native" => outer::platform::PlatformKind::Native,
         "noite" => outer::platform::PlatformKind::Noite,
@@ -771,27 +770,8 @@ async fn admin_platform(config: Config, slug: String, direction: String) -> anyh
                 .await?;
         }
         outer::platform::PlatformKind::Native => {
-            if let Some(hosted_id) = app.noite_project_id.clone() {
-                let Some(cfg) = config.noite.as_ref() else {
-                    anyhow::bail!(
-                        "{slug:?} has hosted project {hosted_id:?}: configure the Noite client (OUTER_NOITE_GRANT_FILE) so the switch can delete it, not orphan it"
-                    );
-                };
-                let noite = outer::platform::NoitePlatform::new(cfg)?;
-                noite
-                    .delete_project(&outer::platform::ProjectRef {
-                        app_id: app.id.clone(),
-                        slug: app.slug.clone(),
-                        noite_project_id: Some(hosted_id),
-                    })
-                    .await
-                    .map_err(|err| anyhow::anyhow!("deleting the hosted project: {err:#}"))?;
-            }
-            sqlx::query("UPDATE app SET platform = 'native' WHERE id = ?1")
-                .bind(&app.id)
-                .execute(&pool)
-                .await?;
-            app.platform = outer::platform::PlatformKind::Native;
+            let cfg_noite = build_noite(&config)?;
+            outer::platform::switch_to_native(&pool, cfg_noite.as_ref(), &mut app).await?;
         }
     }
     println!(
@@ -1201,6 +1181,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         let sweep_deploys = mcp.deploys.clone();
         let sweep_locks = mcp.rollback_locks.clone();
         let sweep_delete = mcp.delete_cfg.clone();
+        let sweep_noite = mcp.noite.clone();
         let sweep_jev = mcp.jev.clone();
         let sweep_crawl = config.crawl.clone();
         let sweep_effects = crawl_effects.clone();
@@ -1272,6 +1253,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 deploys: sweep_deploys.clone(),
                 rollback_locks: sweep_locks.clone(),
                 delete_cfg: sweep_delete.clone(),
+                noite: sweep_noite.clone(),
             };
             outer::billing::spawn_grace_sweep(
                 sweep_billing.clone(),

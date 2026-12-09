@@ -524,6 +524,7 @@ async fn api_delete(
         git: &mcp.git,
         sync: &mcp.sync,
         fleets: Some(&mcp.fleets),
+        noite: mcp.noite.as_ref(),
     };
     match crate::apps::delete::delete_app(&deps, &mcp.delete_cfg, &app.slug, &body.confirm, locks)
         .await

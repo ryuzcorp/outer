@@ -572,6 +572,7 @@ mod tests {
                     apps_domain: "outer.now".to_string(),
                     cache_purge: None,
                 },
+                noite: None,
             },
             windows: Windows::new(90, 7),
         }

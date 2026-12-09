@@ -52,6 +52,14 @@ pub struct CreateProject<'a> {
 
 /// One project on either backend: the Outer app id and slug plus, on
 /// Noite, the hosted project id every later call addresses.
+///
+/// On Noite the `app_id` starts empty: the create carries only
+/// `outer.owner`, and [`provision_dogfood_project`] patches
+/// `outer.app=<app id>` afterwards, which also names the row for
+/// label-filtered lookups. `list_projects` fills `app_id` from the
+/// `outer.app` label when present and falls back to the hosted project id
+/// when the label is missing (older or foreign projects), so callers must
+/// not assume it is always the Outer id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRef {
     pub app_id: String,
@@ -102,13 +110,17 @@ pub enum PlatformError {
 pub trait Platform: Send + Sync {
     /// Create the project (Noite: `POST /v2/projects` with the labels
     /// `outer.owner`/`outer.app` and an idempotency key, so a retry after
-    /// a crash returns the same project instead of a second one).
+    /// a crash returns the same project instead of a second one). The
+    /// returned `app_id` starts empty: [`provision_dogfood_project`] patches
+    /// `outer.app` afterwards (see [`ProjectRef`]).
     fn create_project(
         &self,
         req: CreateProject<'_>,
     ) -> impl Future<Output = Result<ProjectRef, PlatformError>> + Send;
     /// Projects visible to `owner_id` (Noite: `GET /v2/projects` filtered
-    /// by the `outer.owner` label).
+    /// by the `outer.owner` label). Each entry's `app_id` is the hosted
+    /// `outer.app` label, falling back to the hosted project id when the
+    /// label is missing (see [`ProjectRef`]).
     fn list_projects(
         &self,
         owner_id: &str,
@@ -121,8 +133,9 @@ pub trait Platform: Send + Sync {
     ) -> impl Future<Output = Result<(), PlatformError>> + Send;
     /// A short-lived project-scoped bearer for one user action
     /// (`label` names it in Noite's audit trail, e.g. `mcp:commit`).
-    /// Noite caches the mint to ~80% of the grant TTL per
-    /// project/scope-set/label, so one action mints at most once.
+    /// Noite caches the mint until its expiry per project/scope-set/label
+    /// and hands out the real remaining lifetime, so one action mints at
+    /// most once (concurrent actions singleflight onto the same mint).
     fn mint_grant(
         &self,
         project: &ProjectRef,
@@ -172,6 +185,72 @@ pub fn refuse_switch(slug: &str) -> anyhow::Error {
         "refusing to switch {slug:?}: it has deploys; move it with the phase-4 mover (`outer admin migrate-app`), not by flipping the flag"
     )
 }
+/// Switch a Noite app back to native: delete the hosted project first so
+/// nothing billable lingers, then clear the row (`platform = 'native'`,
+/// `noite_project_id = NULL`) and the in-memory copy together. A row that
+/// names no hosted id skips the delete and just clears. Refuses to invent
+/// a client: without the configured Noite backend the switch would orphan
+/// the hosted project.
+pub async fn switch_to_native(
+    pool: &SqlitePool,
+    noite: Option<&NoitePlatform>,
+    app: &mut crate::apps::App,
+) -> anyhow::Result<()> {
+    if let Some(hosted_id) = app.noite_project_id.clone() {
+        let Some(n) = noite else {
+            anyhow::bail!(
+                "{:?} has hosted project {hosted_id:?}: configure the Noite client (OUTER_NOITE_GRANT_FILE) so the switch can delete it, not orphan it",
+                app.slug
+            );
+        };
+        n.delete_project(&ProjectRef {
+            app_id: app.id.clone(),
+            slug: app.slug.clone(),
+            noite_project_id: Some(hosted_id),
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("deleting the hosted project: {err:#}"))?;
+    }
+    sqlx::query("UPDATE app SET platform = 'native', noite_project_id = NULL WHERE id = ?1")
+        .bind(&app.id)
+        .execute(pool)
+        .await?;
+    app.platform = PlatformKind::Native;
+    app.noite_project_id = None;
+    Ok(())
+}
+
+/// Best-effort hosted cleanup after a failed create or seed: the local row
+/// is going away, so delete the hosted project it named (if any) without
+/// ever failing the cleanup itself. A missing backend or a failed delete
+/// warns loudly instead: the orphan keeps only its `outer.owner` label and
+/// an operator can find it by listing that label.
+pub async fn cleanup_hosted_project(noite: Option<&NoitePlatform>, app: &crate::apps::App) {
+    let Some(hosted_id) = app.noite_project_id.as_deref() else {
+        return;
+    };
+    let Some(n) = noite else {
+        tracing::warn!(
+            slug = %app.slug,
+            "seed failed after provisioning hosted project {hosted_id:?} with no Noite client; the project lingers under its outer.owner label"
+        );
+        return;
+    };
+    if let Err(err) = n
+        .delete_project(&ProjectRef {
+            app_id: app.id.clone(),
+            slug: app.slug.clone(),
+            noite_project_id: Some(hosted_id.to_string()),
+        })
+        .await
+    {
+        tracing::warn!(
+            slug = %app.slug,
+            error = %format!("{err:#}"),
+            "seed failed and the hosted project {hosted_id:?} would not delete; it lingers under its outer.owner label"
+        );
+    }
+}
 
 /// Provision the Noite project for a dogfood app created natively first.
 ///
@@ -199,6 +278,10 @@ pub async fn provision_dogfood_project(
     let Some(hosted_id) = project.noite_project_id.clone() else {
         anyhow::bail!("provisioning the hosted project: the backend returned no project id");
     };
+    // Record the id on the in-memory app before the calls that can still
+    // fail: the seed-failure cleanup deletes the hosted project by this id
+    // even when the label patch or the row update below never ran.
+    app.noite_project_id = Some(hosted_id.clone());
     noite
         .set_labels(
             &hosted_id,
@@ -214,4 +297,97 @@ pub async fn provision_dogfood_project(
     app.platform = PlatformKind::Noite;
     app.noite_project_id = project.noite_project_id;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn setup() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        (dir, pool)
+    }
+
+    async fn make_app(pool: &SqlitePool, slug: &str) -> crate::apps::App {
+        let owner = crate::apps::ensure_account(pool, "ana@example.com")
+            .await
+            .unwrap();
+        let alloc = crate::apps::Allocation {
+            uid_range: (210_000, 210_009),
+            port_range: (18_000, 18_099),
+        };
+        crate::apps::create(
+            pool,
+            &owner,
+            slug,
+            None,
+            &alloc,
+            crate::limits::app_limit(""),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn switch_to_native_clears_the_row_and_the_copy() {
+        let (_dir, pool) = setup().await;
+        // A native app with no hosted id clears trivially, no client needed.
+        let mut app = make_app(&pool, "groceries").await;
+        switch_to_native(&pool, None, &mut app).await.unwrap();
+        assert_eq!(app.platform, PlatformKind::Native);
+        assert_eq!(app.noite_project_id, None);
+        // A row that already reads `noite` but names no hosted id also
+        // clears without dialing anywhere.
+        sqlx::query("UPDATE app SET platform = 'noite' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(app.platform, PlatformKind::Noite);
+        switch_to_native(&pool, None, &mut app).await.unwrap();
+        assert_eq!(app.platform, PlatformKind::Native);
+        assert_eq!(app.noite_project_id, None);
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.platform, PlatformKind::Native);
+        assert_eq!(row.noite_project_id, None);
+    }
+
+    #[tokio::test]
+    async fn switch_to_native_refuses_to_orphan_without_a_client() {
+        let (_dir, pool) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = switch_to_native(&pool, None, &mut app).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("OUTER_NOITE_GRANT_FILE"),
+            "{err:#}"
+        );
+        // Refused means untouched: the row and the copy keep the id.
+        assert_eq!(app.platform, PlatformKind::Noite);
+        assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.platform, PlatformKind::Noite);
+        assert_eq!(row.noite_project_id.as_deref(), Some("h-1"));
+    }
 }

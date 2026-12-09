@@ -3480,6 +3480,7 @@ mod tests {
             deploys: crate::mcp::Deploys::fake(crate::mcp::FakeOutcome::success()),
             rollback_locks: crate::mcp::RollbackLocks::default(),
             delete_cfg: test_delete_cfg(data_dir),
+            noite: None,
         };
         (deps, sender, mailed)
     }

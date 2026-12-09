@@ -298,6 +298,7 @@ impl std::fmt::Debug for Config {
             .field("oxfmt_bin", &self.oxfmt_bin)
             .field("log_filter", &self.log_filter)
             .field("runtime", &self.runtime)
+            .field("crawl", &self.crawl)
             .field("ops", &self.ops)
             .field("noite", &self.noite)
             .finish()
@@ -869,6 +870,31 @@ impl Config {
                     problems.push(format!(
                         "OUTER_NOITE_API={api_base:?} must be an http(s) URL (the loopback Noite /v2 base)"
                     ));
+                } else {
+                    // Fail closed: the service grant is a powerful instance
+                    // credential, so the client only ever dials the loopback
+                    // Noite on this host — never a remote URL, even with the
+                    // file set. `Url` normalises case and default ports; the
+                    // host allowlist is exactly the loopback set.
+                    let loopback = match url::Url::parse(&api_base)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_string))
+                    {
+                        Some(host) => {
+                            // `host_str` keeps the IPv6 brackets (`[::1]`).
+                            let bare = host.trim_start_matches('[').trim_end_matches(']');
+                            matches!(
+                                bare.to_lowercase().as_str(),
+                                "127.0.0.1" | "::1" | "localhost"
+                            )
+                        }
+                        None => false,
+                    };
+                    if !loopback {
+                        problems.push(format!(
+                            "OUTER_NOITE_API={api_base:?} must stay on loopback (127.0.0.1, ::1 or localhost): the service grant never travels to a remote host"
+                        ));
+                    }
                 }
                 Some(NoiteConfig {
                     api_base,
@@ -2624,7 +2650,39 @@ mod tests {
         .unwrap();
         let noite = cfg.noite.expect("grant file configures the client");
         assert_eq!(noite.api_base, "http://127.0.0.1:8080");
-        assert!(noite.dogfood_accounts.is_empty());
+        // A remote API base refuses even with the file: the service grant
+        // only ever travels to loopback. Each loopback spelling passes.
+        for base in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+                ("OUTER_NOITE_API", base),
+            ]))
+            .unwrap();
+            assert_eq!(cfg.noite.expect("client").api_base, base);
+        }
+        for base in [
+            "https://noite.example.com",
+            "http://10.0.0.5:8080",
+            "http://0.0.0.0:8080",
+            "http://example.com.",
+        ] {
+            let err = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+                ("OUTER_NOITE_API", base),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("loopback")),
+                "{base}: {err:?}"
+            );
+            assert_no_secrets(&err);
+        }
         // Dogfood parses comma-separated, trims, drops empties.
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),

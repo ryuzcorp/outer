@@ -149,6 +149,8 @@ jobs:
             echo "error: principal create printed no id"
             exit 1
           fi
+          # The grant output carries the bearer: never print it, even on
+          # failure. Only the principal id (not a secret) may hit the log.
           grant_json=$($compose exec -T noite noite-runner admin grant create \
             --principal "$principal_id" \
             --scope instance:projects --scope instance:limits --scope instance:state \
@@ -157,8 +159,7 @@ jobs:
             --instance --ttl-secs 3600 --label outer-ci)
           bearer=$(printf '%s\n' "$grant_json" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')
           if [ -z "$bearer" ]; then
-            printf '%s\n' "$grant_json"
-            echo "error: grant create printed no bearer"
+            echo "error: grant create printed no bearer (output suppressed: it carries the bearer)"
             exit 1
           fi
           umask 077

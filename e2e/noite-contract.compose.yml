@@ -76,6 +76,8 @@ services:
       RUSTFS_SECRET_KEY: outercisecretoutercisecretouterci12
       RUSTFS_ADDRESS: ":9000"
       RUSTFS_CONSOLE_ENABLE: "false"
+    # No named volume: the store is scratch for the probe run (torn down
+    # with `down -v`), so the container layer is enough.
     ports:
       - "127.0.0.1:9000:9000"
     healthcheck:
@@ -89,4 +91,3 @@ services:
 
 volumes:
   noite-contract-data:
-  rustfs-contract-data:

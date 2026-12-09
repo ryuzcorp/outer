@@ -130,6 +130,7 @@ pub async fn create_app(
     let sha = match seeded {
         Ok(sha) => sha,
         Err(err) => {
+            crate::platform::cleanup_hosted_project(p.noite.as_ref(), &app).await;
             let _ = manifest::purge(&p.store, &p.git, &p.sync, slug).await;
             let _ = sqlx::query("DELETE FROM app WHERE id = ?1")
                 .bind(&app.id)
@@ -180,6 +181,7 @@ pub async fn delete_app(
         git: &p.git,
         sync: &p.sync,
         fleets: None,
+        noite: p.noite.as_ref(),
     };
     let out = crate::apps::delete::delete_app(&deps, cfg, slug, confirm, locks)
         .await

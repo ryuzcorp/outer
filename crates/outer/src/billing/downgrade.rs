@@ -111,6 +111,9 @@ pub struct RetentionDeps {
     pub deploys: Deploys,
     pub rollback_locks: RollbackLocks,
     pub delete_cfg: DeleteConfig,
+    /// Hosted backend for `platform = 'noite'` rows (see
+    /// [`crate::apps::delete::DeleteDeps`]); cloned, so the sweep owns it.
+    pub noite: Option<crate::platform::NoitePlatform>,
 }
 
 /// One retention pass over downgrade-stopped apps: warn once at day 23,
@@ -342,6 +345,7 @@ pub(crate) async fn delete_retained(
         git: &deps.git,
         sync: &deps.sync,
         fleets: Some(&deps.fleets),
+        noite: deps.noite.as_ref(),
     };
     match crate::apps::delete::delete_app(&delete_deps, &deps.delete_cfg, slug, slug, locks).await {
         Ok(_) => Ok(true),

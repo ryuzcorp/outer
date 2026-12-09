@@ -215,6 +215,7 @@ async fn seed_app(
     }
     .await;
     if let Err(err) = seeded {
+        crate::platform::cleanup_hosted_project(ctx.state.noite.as_ref(), &app).await;
         let _ =
             crate::git::manifest::purge(&ctx.state.store, &ctx.state.git, &ctx.state.sync, slug)
                 .await;
@@ -852,6 +853,7 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
         git: &ctx.state.git,
         sync: &ctx.state.sync,
         fleets: Some(&ctx.state.fleets),
+        noite: ctx.state.noite.as_ref(),
     };
     let out = crate::apps::delete::delete_app(
         &deps,

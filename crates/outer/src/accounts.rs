@@ -326,6 +326,9 @@ pub struct DeleteAccountDeps<'a> {
     pub billing: &'a crate::billing::BillingState,
     pub sender: &'a crate::auth::EmailSender,
     pub mcp_url: &'a str,
+    /// Hosted backend for `platform = 'noite'` apps (see
+    /// [`crate::apps::delete::DeleteDeps`]).
+    pub noite: Option<&'a crate::platform::NoitePlatform>,
 }
 
 /// What a finished account deletion hands back.
@@ -743,6 +746,7 @@ pub async fn delete_account(
             git: deps.git,
             sync: deps.sync,
             fleets: Some(deps.fleets),
+            noite: deps.noite,
         };
         let locks = crate::apps::delete::DeleteLocks {
             deploy: &deploy,
