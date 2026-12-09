@@ -461,11 +461,15 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
 
     // Context mapping: matches at lines 10 and 20 with radius 1. The
     // line before a distant match belongs to it (`hit2.before=[19]`),
-    // and lines between the windows belong to neither.
-    let probe_text = (1..=21)
+    // and lines between the windows belong to neither. Lines 30 and 31
+    // are adjacent matches: each carries the other on its facing side,
+    // mirroring the adjacent_matches_borrow_each_other unit case.
+    let probe_text = (1..=33)
         .map(|n| match n {
             10 => "needle ten".to_string(),
             20 => "needle twenty".to_string(),
+            30 => "needle thirty".to_string(),
+            31 => "needle thirty-one".to_string(),
             _ => format!("filler {n}"),
         })
         .collect::<Vec<_>>()
@@ -511,6 +515,20 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
         .expect("search must hit line 20");
     assert_eq!(hit20.before, vec!["filler 19".to_string()]);
     assert_eq!(hit20.after, vec!["filler 21".to_string()]);
+    let hit30 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 30)
+        .expect("search must hit line 30");
+    assert_eq!(hit30.before, vec!["filler 29".to_string()]);
+    assert_eq!(hit30.after, vec!["needle thirty-one".to_string()]);
+    let hit31 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 31)
+        .expect("search must hit line 31");
+    assert_eq!(hit31.before, vec!["needle thirty".to_string()]);
+    assert_eq!(hit31.after, vec!["filler 32".to_string()]);
 
     // History: three commits, newest first; skip pages past the first.
     let page = client
