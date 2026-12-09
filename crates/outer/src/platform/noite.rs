@@ -1818,8 +1818,9 @@ impl NoitePlatform {
         })
     }
 
-    /// Land one commit on `main` whose tree is `tree_from`'s tree: the
-    /// ship-message commit. The parent is the CAS'd `parent` (the promoted
+    /// Land one commit on `main` whose tree is `tree_ref`'s tree (a draft
+    /// ref: a draft-only sha is not caller-visible): the ship-message
+    /// commit. The parent is the CAS'd `parent` (the promoted
     /// tip), so the final commit never rewrites another writer's history,
     /// and the tree is identical to the promoted draft, so it deploys the
     /// same content. Noite's `copyTreeFrom` carries no writes or pins.
@@ -1827,7 +1828,7 @@ impl NoitePlatform {
     pub async fn commit_tree_copy(
         &self,
         project: &ProjectRef,
-        tree_from: &str,
+        tree_ref: &str,
         parent: Option<&str>,
         message: &str,
         author_name: &str,
@@ -1847,7 +1848,7 @@ impl NoitePlatform {
             deletes: Vec::new(),
             renames: Vec::new(),
             parent: parent.map(str::to_string),
-            copy_tree_from: Some(tree_from.to_string()),
+            copy_tree_from: Some(tree_ref.to_string()),
             mode: None,
             draft: None,
             idempotency_key: Some(key.to_string()),
@@ -3047,6 +3048,25 @@ mod tests {
             "a sha with no attempt must trigger one: {seen_log}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn build_dtos_match_the_approved_contract() {
+        let build: NoiteBuild = serde_json::from_str(
+            r#"{"id":"b1","projectId":"p1","ref":"refs/drafts/d-1","sha":"aa","status":"failed","error":"boom","logTruncated":true,"createdAt":"t0","updatedAt":"t1"}"#,
+        )
+        .expect("build shape");
+        assert_eq!(build.id, "b1");
+        assert_eq!(build.status, "failed");
+        assert_eq!(build.error.as_deref(), Some("boom"));
+        assert!(build.log_truncated);
+        let page: NoiteBuildLog = serde_json::from_str(
+            r#"{"buildId":"b1","status":"running","log":"one\n","truncated":false,"offset":0,"nextOffset":4,"eof":false}"#,
+        )
+        .expect("log page shape");
+        assert_eq!(page.next_offset, 4);
+        assert!(!page.eof && !page.truncated);
+        assert_eq!(page.log, "one\n");
     }
 
     #[test]

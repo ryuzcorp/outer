@@ -904,7 +904,7 @@ async fn noite_ship(
                 match noite
                     .commit_tree_copy(
                         project,
-                        &source,
+                        &draft_ref,
                         tip.as_deref(),
                         &message,
                         &author.name,
@@ -1002,10 +1002,11 @@ async fn noite_ship(
                     tip.as_deref().unwrap_or(""),
                 ],
             );
+            let rebuild_ref = format!("refs/drafts/{rebuild_id}");
             match noite
                 .commit_tree_copy(
                     project,
-                    &rebuild_tip,
+                    &rebuild_ref,
                     tip.as_deref(),
                     &message,
                     &author.name,
@@ -1411,4 +1412,25 @@ async fn noite_stage(
             "next": "check {app, diff: true} shows the staged diff; check {app} verifies it; ship {app, message} deploys it as one commit",
         }),
     ))
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::build_status_is_terminal;
+
+    #[test]
+    fn only_success_failed_and_stale_are_terminal_builds() {
+        for status in ["success", "failed", "stale"] {
+            assert!(
+                build_status_is_terminal(status),
+                "{status} must be terminal"
+            );
+        }
+        for status in ["queued", "running"] {
+            assert!(
+                !build_status_is_terminal(status),
+                "{status} must keep polling"
+            );
+        }
+    }
 }
