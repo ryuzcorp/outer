@@ -1543,6 +1543,72 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         "an identical request under the same key must replay the first sha"
     );
 
+    // Patch commits fetch the old-side blobs the shared parser names: add,
+    // rename-with-hunks and delete all land through the commits API.
+    let patch_commit = |message: &str, base: String, patch: &str, key: &str| PendingCommit {
+        message: message.to_string(),
+        base: Some(base),
+        author_name: "contract".to_string(),
+        author_email: "contract@outer.now".to_string(),
+        changes: CommitChanges {
+            patch: Some(patch.to_string()),
+            ..Default::default()
+        },
+        idempotency_key: key.to_string(),
+    };
+    let mut patch_base = advanced.clone();
+    for (message, patch, key) in [
+        (
+            "patch add",
+            "--- /dev/null\n+++ b/dist/new.txt\n@@ -0,0 +1 @@\n+hello\n",
+            "patch-add",
+        ),
+        (
+            "patch rename with hunks",
+            "diff --git a/dist/new.txt b/dist/moved.txt\nrename from dist/new.txt\nrename to dist/moved.txt\n--- a/dist/new.txt\n+++ b/dist/moved.txt\n@@ -1 +1 @@\n-hello\n+hello world\n",
+            "patch-move",
+        ),
+        (
+            "patch delete",
+            "--- a/dist/moved.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-hello world\n",
+            "patch-del",
+        ),
+    ] {
+        patch_base = client
+            .commit_direct(
+                &project,
+                patch_commit(message, patch_base, patch, &format!("outer-ci-{key}-{slug}")),
+                "contract:patch",
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{message} failed: {err}"))
+            .sha;
+    }
+    // The rename moved content and the delete removed it; the original
+    // page is untouched.
+    assert!(client
+        .read_file(
+            &project,
+            Some(&patch_base),
+            "dist/moved.txt",
+            "contract:patch"
+        )
+        .await
+        .is_err_and(|err| err.is_not_found()));
+    assert_eq!(
+        client
+            .read_file(
+                &project,
+                Some(&patch_base),
+                "dist/index.html",
+                "contract:patch"
+            )
+            .await
+            .expect("index.html read failed")
+            .bytes,
+        b"<h1>hi again</h1>\n"
+    );
+
     // Fresh server draft per stage; each stage replays the full local op
     // list onto the draft tip.
     let draft = format!("d-{slug}");
@@ -1557,22 +1623,23 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         })
         .take(64)
         .collect::<String>();
-    client
+    let draft_sha = client
         .commit_draft(
             &project,
             &draft,
             &commit_req(
                 "draft page",
-                Some(advanced.clone()),
+                Some(patch_base.clone()),
                 "<h1>draft</h1>\n",
                 &format!("outer-ci-draft-{slug}"),
             ),
-            Some(&advanced),
-            Some(&advanced),
+            Some(&patch_base),
+            Some(&patch_base),
             "contract:draft",
         )
         .await
-        .expect("draft commit failed");
+        .expect("draft commit failed")
+        .sha;
     // Preview the draft tip, poll it to terminal, delete the target (twice:
     // a repeat delete reads as done).
     let launch = client
@@ -1588,6 +1655,33 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         outer::platform::is_terminal_deploy_status(&preview.status),
         "preview deploy never settled: {}",
         preview.status
+    );
+    // Production and preview are separate surfaces: the draft sha appears
+    // only in the preview list, and the live latest is never that build.
+    let preview_attempts = client
+        .deployments_for(&project, true, 100, "contract:surface")
+        .await
+        .expect("preview deployments failed");
+    assert!(
+        preview_attempts.iter().any(|info| info.sha == draft_sha),
+        "the preview attempt for {draft_sha} must list on the preview surface"
+    );
+    let live_attempts = client
+        .deployments_for(&project, false, 100, "contract:surface")
+        .await
+        .expect("live deployments failed");
+    assert!(
+        live_attempts.iter().all(|info| info.sha != draft_sha),
+        "a preview sha must never list as a live deploy"
+    );
+    assert_ne!(
+        client
+            .latest_deployment_for(&project, false, "contract:surface")
+            .await
+            .expect("live latest failed")
+            .map(|info| info.sha),
+        Some(draft_sha),
+        "a preview build must not become the app's live latest"
     );
     client
         .preview_delete(&project, &launch.target_id, "contract:preview")
@@ -1607,7 +1701,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         .promote(
             &project,
             &draft,
-            Some(&advanced),
+            Some(&patch_base),
             &format!("outer-ci-promote-{slug}"),
             "contract:ship",
         )
