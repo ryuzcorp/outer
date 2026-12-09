@@ -1942,6 +1942,12 @@ async fn api_write(
             format!("refused d1 {op} on {table}"),
             Err(D1Error::UnknownDatabase(binding.clone())),
         ),
+        // Keep a platform/infrastructure failure's own message (hosted
+        // mutations report an uncertain result here), not a cello wrapper.
+        Err(D1Error::Unavailable(detail)) => (
+            format!("failed d1 {op} on {table}"),
+            Err(D1Error::Unavailable(anyhow::anyhow!("{detail:#}"))),
+        ),
         Err(err) => (
             format!("failed d1 {op} on {table}"),
             Err(D1Error::Cello(format!("{err:#}"))),
@@ -2040,6 +2046,10 @@ async fn api_delete_rows(
         Err(D1Error::UnknownDatabase(_)) => (
             format!("refused d1 bulk delete on {table}"),
             Err(D1Error::UnknownDatabase(binding.clone())),
+        ),
+        Err(D1Error::Unavailable(detail)) => (
+            format!("failed d1 bulk delete on {table}"),
+            Err(D1Error::Unavailable(anyhow::anyhow!("{detail:#}"))),
         ),
         Err(err) => (
             format!("failed d1 bulk delete on {table}"),
