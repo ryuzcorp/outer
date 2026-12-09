@@ -14,6 +14,8 @@
 //! (Cello has no per-statement deadline, so there is no read-only raw path).
 //! Labels name the action in Noite's audit trail (`console:data`, …).
 
+use std::time::Duration;
+
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
@@ -177,6 +179,9 @@ async fn put_bytes(
         .http()
         .put(&url)
         .bearer_auth(&grant.bearer)
+        // Uploads stream up to Noite's 100 MiB cap on a 160 s budget; the
+        // shared client's 30 s would cut a legitimate transfer.
+        .timeout(Duration::from_secs(180))
         .body(bytes);
     if scopes.contains(&"project:data:write") {
         req = req.header("idempotency-key", idempotency_key(label));
@@ -199,7 +204,18 @@ async fn get_bytes(
     scopes: &[&str],
     label: &str,
 ) -> Result<(Option<String>, Vec<u8>), PlatformError> {
-    let res = get(noite, project, path, query, scopes, label).await?;
+    let grant = noite.mint_grant(project, scopes, label).await?;
+    let url = build_url(noite.api_base(), path, query);
+    let res = noite
+        .http()
+        .get(&url)
+        .bearer_auth(&grant.bearer)
+        // Downloads stream up to Noite's 64 MiB+ budget; see put_bytes.
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+    let res = super::noite::check_ok(res).await?;
     let content_type = res
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -880,6 +896,7 @@ pub async fn snapshot_bytes(
     let res = noite
         .http()
         .get(&download.download_url)
+        .timeout(Duration::from_secs(180))
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
