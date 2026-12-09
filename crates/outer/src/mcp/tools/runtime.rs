@@ -47,6 +47,7 @@ async fn noite_deploy_status(
 ) -> Result<Value, ToolError> {
     use super::MCP_READ_LABEL;
     let wait = input.wait.unwrap_or(false);
+    let preview = input.preview.unwrap_or(false);
     if let Some(deploy_id) = input.deploy_id.as_deref() {
         let info = match noite.deployment(project, deploy_id, MCP_READ_LABEL).await {
             Ok(info) => info,
@@ -55,6 +56,22 @@ async fn noite_deploy_status(
             }
             Err(err) => return Err(super::platform_err(err)),
         };
+        // A deploy id resolves on its own; the surface flag still decides
+        // which history the caller asked for, exactly like the native
+        // `deploy_by(..., kind)` check.
+        match noite
+            .deployment_source_ref(project, deploy_id, MCP_READ_LABEL)
+            .await
+        {
+            Ok(Some(source_ref)) if (source_ref != "production") != preview => {
+                return Err(ToolError::not_found(format!(
+                    "no {} deploy {deploy_id:?}",
+                    if preview { "preview" } else { "live" }
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => return Err(super::platform_err(err)),
+        }
         return noite_deploy_answer(
             ctx,
             app,
@@ -67,12 +84,13 @@ async fn noite_deploy_status(
         )
         .await;
     }
-    // No id: the latest deployment, waiting for the first one to appear
-    // when `wait` holds — the same shape `await_row` answers natively.
+    // No id: the latest deployment on the requested surface, waiting for
+    // the first one to appear when `wait` holds — the same shape
+    // `await_row` answers natively.
     let deadline = tokio::time::Instant::now() + ctx.state.tool_wait;
     let latest = loop {
         let latest = noite
-            .latest_deployment(project, MCP_READ_LABEL)
+            .latest_deployment_for(project, preview, MCP_READ_LABEL)
             .await
             .map_err(super::platform_err)?;
         match latest {
@@ -109,12 +127,13 @@ async fn noite_deploy_status(
         input.log.unwrap_or(false),
     )
     .await?;
-    // The recent five ride with the no-id answer, like the native branch.
+    // The recent five ride with the no-id answer, like the native branch,
+    // and they come from the same surface the question named.
     let recent = noite
-        .list_deployments(project, 5, MCP_READ_LABEL)
+        .deployments_for(project, input.preview.unwrap_or(false), 5, MCP_READ_LABEL)
         .await
         .map_err(super::platform_err)?;
-    deploy["recent"] = json!(recent
+    let recent_json = json!(recent
         .iter()
         .map(|info| json!({
             "deploy_id": info.deploy_id,
@@ -122,6 +141,11 @@ async fn noite_deploy_status(
             "status": info.status,
         }))
         .collect::<Vec<_>>());
+    if let Some(structured) = deploy.get_mut("structuredContent") {
+        structured["recent"] = recent_json;
+    } else {
+        deploy["recent"] = recent_json;
+    }
     Ok(deploy)
 }
 

@@ -1181,13 +1181,23 @@ async fn noite_commit(
         )
         .await;
     }
+    let fingerprint = format!("{:?}", request.changes);
+    let key = super::write_key_for(
+        "commit",
+        &[
+            &app.id,
+            &request.author.email,
+            request.base.as_deref().unwrap_or(""),
+            &fingerprint,
+        ],
+    );
     let req = crate::platform::PendingCommit {
         message: request.message,
         base: request.base,
         author_name: request.author.name,
         author_email: request.author.email,
         changes: request.changes,
-        idempotency_key: super::write_key("commit"),
+        idempotency_key: key,
     };
     let outcome = match backend.commit_direct(req, MCP_COMMIT_LABEL).await {
         Ok(outcome) => outcome,
@@ -1205,7 +1215,7 @@ async fn noite_commit(
         }
     };
     let sha = outcome.sha.clone();
-    let deploy_key = super::write_key("deploy");
+    let deploy_key = super::write_key_for("deploy", &[&app.id, &sha]);
     // Publishing `main` already deploys the moved tip on Noite; joining
     // that attempt is what keeps one production deployment per commit.
     let info = match noite
@@ -1301,17 +1311,43 @@ async fn noite_commit_preview(
 ) -> Result<Value, ToolError> {
     use super::{MovedHint, MCP_COMMIT_LABEL};
     let wait = wait.unwrap_or(true);
-    let draft = super::write_key("preview");
+    let caller = super::authed(ctx)?;
+    // One stable preview ref per (app, account): Noite mints one preview
+    // environment per `source_ref`, so reusing the ref keeps the cap at one
+    // instead of leaking a new environment per call. The commit advances
+    // that ref with a CAS on its exact tip.
+    let draft = crate::platform::NoitePlatform::preview_draft_id_for(&app.id, &caller.account_id);
+    let tip = noite
+        .draft_tip(project, &draft, MCP_COMMIT_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    let fingerprint = format!("{:?}", request.changes);
     let req = crate::platform::PendingCommit {
         message: request.message,
         base: request.base.clone(),
         author_name: request.author.name,
         author_email: request.author.email,
         changes: request.changes,
-        idempotency_key: super::write_key("commit"),
+        idempotency_key: super::write_key_for(
+            "preview",
+            &[
+                &app.id,
+                &caller.account_id,
+                request.base.as_deref().unwrap_or(""),
+                tip.as_deref().unwrap_or(""),
+                &fingerprint,
+            ],
+        ),
     };
     let outcome = match noite
-        .commit_draft(project, &draft, &req, req.base.as_deref(), MCP_COMMIT_LABEL)
+        .commit_draft(
+            project,
+            &draft,
+            &req,
+            req.base.as_deref(),
+            tip.as_deref(),
+            MCP_COMMIT_LABEL,
+        )
         .await
     {
         Ok(outcome) => outcome,
@@ -1941,7 +1977,7 @@ async fn noite_rollback_to(
     // Coalesce: a deploy already queued or running for this app wins over
     // a new rollback. Report it (awaited or not) instead of building.
     if let Some(info) = noite
-        .latest_deployment(project, MCP_ROLLBACK_LABEL)
+        .latest_deployment_for(project, false, MCP_ROLLBACK_LABEL)
         .await
         .map_err(super::platform_err)?
     {
@@ -1995,7 +2031,7 @@ async fn noite_rollback_to(
     // target when it matches exactly one successful deploy in the recent
     // hundred attempts.
     let attempts = noite
-        .list_deployments(project, 100, MCP_ROLLBACK_LABEL)
+        .deployments_for(project, false, 100, MCP_ROLLBACK_LABEL)
         .await
         .map_err(super::platform_err)?;
     let prefix = sha.to_ascii_lowercase();
@@ -2007,7 +2043,7 @@ async fn noite_rollback_to(
         (Some(one), None) => one,
         (None, _) => {
             return Err(ToolError::invalid_argument(format!(
-                "{sha:?} is not a successfully deployed commit of {:?}; pick a sha from history whose deploy succeeded",
+                "{sha:?} is not a successfully deployed commit of {:?}; preview builds never serve, so pick a sha from history whose production deploy succeeded",
                 app.slug
             )))
         }
@@ -2018,6 +2054,16 @@ async fn noite_rollback_to(
             )))
         }
     };
+    // "Nothing serving" and "already serves" are decided from the
+    // production attempts themselves: Noite's plain-text 4xx bodies are
+    // genericized by its response policy, so message matching never fires.
+    if let Some(current) = attempts.iter().find(|info| info.status == "success") {
+        if current.sha == target {
+            return Err(ToolError::invalid_argument(format!(
+                "cannot roll back to {target}: that commit already serves production"
+            )));
+        }
+    }
     // The daily budget is claimed after the cheap checks and before the
     // rollback: a refused rollback costs nothing, and one whose commit
     // never happens gives the claim back.
@@ -2046,14 +2092,14 @@ async fn noite_rollback_to(
         Err(err) => {
             refund().await;
             return Err(match err {
-                // The server-side equivalents of a bad rollback target:
-                // nothing serves yet, or the target already serves.
-                crate::platform::PlatformError::Api {
-                    status: 409,
-                    message,
-                } if message.contains("already serves") || message.contains("nothing serving") => {
-                    ToolError::invalid_argument(format!("cannot roll back to {target}: {message}"))
-                }
+                // Noite's response policy genericizes plain-text conflicts,
+                // so the code is all that survives: report it as a typed
+                // conflict naming the target instead of a bare internal.
+                crate::platform::PlatformError::Api { status: 409, .. }
+                | crate::platform::PlatformError::Conflict { .. } => ToolError::new(
+                    "conflict",
+                    format!("cannot roll back to {target}: the server refused the rollback"),
+                ),
                 crate::platform::PlatformError::Commit(commit) => match *commit {
                     CommitError::BadRollback { target, reason } => ToolError::invalid_argument(
                         format!("cannot roll back to {target}: {reason}"),

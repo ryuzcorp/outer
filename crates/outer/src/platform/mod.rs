@@ -879,6 +879,111 @@ pub async fn cleanup_hosted_project(noite: Option<&NoitePlatform>, app: &crate::
     }
 }
 
+/// Materialize the template seed into a freshly provisioned (empty) hosted
+/// project: one root commit carrying the same files the local mirror
+/// imported, batched to Noite's 100-write / 25 MiB commit cap.
+///
+/// Deterministic idempotency keys (per app, message part and batch) make a
+/// retry after a crash converge: batch 1 replays its root commit, later
+/// batches parent on the replayed sha. The seed is committed exactly once
+/// per creation, before the row is deployed or flagged live; a failure is
+/// the caller's seed-failure path, which removes the row and the hosted
+/// project so the slug stays claimable.
+pub async fn seed_hosted_project(
+    noite: &NoitePlatform,
+    project: &ProjectRef,
+    seed_dir: &std::path::Path,
+    message: &str,
+) -> anyhow::Result<()> {
+    use crate::git::commit::{FileWrite, WriteBody};
+    let files = crate::git::commit::collect_dir(seed_dir)?;
+    anyhow::ensure!(!files.is_empty(), "the template seed has no files");
+    // Batch conservatively under the 25 MiB decoded cap: base64 inflates a
+    // put by ~4/3, so 18 MiB of decoded bytes stays under Noite's 40 MiB
+    // commit body even when every file is binary.
+    const BATCH_BYTES: usize = 18 * 1024 * 1024;
+    let mut batches: Vec<Vec<crate::git::commit::RawFile>> = Vec::new();
+    let mut batch: Vec<crate::git::commit::RawFile> = Vec::new();
+    let mut batch_bytes = 0usize;
+    for file in files {
+        if !batch.is_empty() && (batch.len() >= 100 || batch_bytes + file.bytes.len() > BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes += file.bytes.len();
+        batch.push(file);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    let total = batches.len();
+    let mut parent: Option<String> = None;
+    for (index, batch) in batches.into_iter().enumerate() {
+        let writes = batch
+            .into_iter()
+            .map(|file| {
+                let body = match String::from_utf8(file.bytes) {
+                    Ok(text) if !text.as_bytes().contains(&0) => WriteBody::Text(text),
+                    Ok(text) => WriteBody::Base64(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        text.as_bytes(),
+                    )),
+                    Err(err) => WriteBody::Base64(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        err.as_bytes(),
+                    )),
+                };
+                FileWrite {
+                    path: file.path,
+                    body,
+                    expect_blob: None,
+                }
+            })
+            .collect();
+        let part_message = if total == 1 {
+            message.to_string()
+        } else {
+            format!("{message} [{}/{total}]", index + 1)
+        };
+        let req = PendingCommit {
+            message: part_message.clone(),
+            base: parent.clone(),
+            author_name: "Outer".to_string(),
+            author_email: "seed@outer.invalid".to_string(),
+            changes: crate::git::commit::CommitChanges {
+                writes,
+                ..Default::default()
+            },
+            idempotency_key: seed_key(&project.app_id, message, index),
+        };
+        let outcome = noite.commit_direct(project, req, "platform:seed").await?;
+        parent = Some(outcome.sha);
+    }
+    Ok(())
+}
+
+/// The retry-stable key for one seed batch: app, seed message and batch
+/// index. Derived (never random) so a crashed create replays instead of
+/// duplicating a root commit or a later batch.
+fn seed_key(app_id: &str, message: &str, batch: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"outer-seed");
+    hasher.update([0]);
+    hasher.update(app_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(message.as_bytes());
+    hasher.update([0]);
+    hasher.update(batch.to_string().as_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("outer-seed-{}", &hex[..40])
+}
+
 /// Provision the Noite project for a dogfood app created natively first.
 ///
 /// The row already exists (platform `native`); on success the row flips to

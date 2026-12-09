@@ -448,60 +448,82 @@ output keys. Verified against Noite main (`api/farol_commits.rs`,
 `api/farol_projects.rs`, `api/farol_ops.rs`, `host/forge.rs`,
 `host/loop.rs`, `deployment_target/store.rs`):
 
-- Promote deploys on its own: `POST …/promote` moves main through
-  `publish_refname`, which sends the tip notify that `drain_tip` turns
-  into a production deploy (unless stopped, busy, or auto-paused).
-  `ship` then asks for the production attempt already driving the sha
-  (`GET …/deployments`, filtered to `sourceRef: production`) and polls
-  it; it triggers explicitly only when no attempt exists. That join — not
-  the trigger — is what keeps one deploy per ship: `advance_desired`
-  coalesces a repeated trigger only while an attempt is in flight, so a
-  trigger sent after the automatic deploy finished would queue a second
-  build of the same sha. A concurrent automatic deploy either coalesces
-  onto the trigger or skips once the sha serves, so there is never none.
-- `ship` preserves per-stage draft commits in history; native squashes to
-  one commit. A main that moved under the draft rebuilds the server draft
-  from the full local op list onto the fresh tip and retries the promote
-  once (the native rebase); ops that no longer apply answer `conflict`
-  with the current sha.
+- `ship` lands ONE `main` commit whose tree is the draft's tree and whose
+  message is the ship message (`copyTreeFrom`, CAS'd on the main tip the
+  call read). No draft ref is force-moved, so the landed message is the
+  agent's, not `stage: N file(s)`, and a retry after a lost response
+  cannot rewrite the tip. The commit deploys on its own through the
+  notify path; `ship` then joins the production attempt for that sha and
+  triggers only when none exists, so there is exactly one deploy. An
+  empty diff between main and the draft means a previous ship already
+  landed: `ship` finishes without a second commit.
+- A main that moved under the draft rebuilds the full local op list on
+  the fresh tip under a NEW draft id and ships that tree; the stale
+  draft is deleted only after the ship commit succeeds. Ops that no
+  longer apply answer `conflict` with the current sha and keep the local
+  draft. The local draft is cleared before the deploy wait, so a deploy
+  error never strands a draft that a retry would rebuild.
+- `stage` stores cumulative ops locally from the recorded main base and
+  commits content computed from that base while parenting (and CASing)
+  on the exact draft tip it read. The local draft is saved only after
+  the server accepts the commit. This needs Noite's atomic draft advance
+  (assigned separately); on a pin without it, a second stage is refused
+  `tip_moved` instead of silently rebasing. A brand-new local draft
+  first deletes a leftover server ref so it can never parent on ops the
+  local draft no longer tracks.
+- Idempotency keys are derived from the request (app, caller, base,
+  parent, changes; stage/ship/rebuild/deploy), not random: a client retry
+  after a dropped response replays the same commit/attempt instead of
+  reporting a false `tip_moved` or creating a second deploy.
 - `commit`, `add_example` and a rollback's restore commit use the same
   join (publishing main notifies the tip), so every write path answers
   with the one production deployment of its sha.
-- A server draft holds one commit per stage for now: Noite's commit CAS
-  reads `git show-ref --heads --tags`, which never lists a draft, so a
-  second commit to an existing draft ref is refused as `tip moved`
-  (reported upstream; advancing a draft atomically lands in Noite).
-  A draft-only sha is also invisible to sha-based tree/file reads
+- A draft-only sha is invisible to sha-based tree/file reads
   (`resolve_user_ref` allows only commits a branch or tag reaches), so
   `check {diff: true}` names `refs/drafts/<id>` for the head.
-- `check` builds the draft tip as an ephemeral preview target and deletes
-  the target once the build settles or the tool wait lapses. No system
-  prompt change: `build_ms_charged` is 0 (the build runs server-side and
-  nothing is charged locally) and `lockfile_refreshed` is false.
-  `check {diff: true}` diffs base head to server draft tip; a fresh-repo
-  draft (no base) shows the tip commit itself.
-- `deploy_status` without an id serves the latest deployment plus the
-  recent five (same keys as the native branch). Attempt ids resolve on
-  their own, so `preview: true` only scopes native rows. No success URL
-  is stored for preview attempts: the live app URL is served.
+- `patch` commits fetch the old-side blobs the patch reads (modify,
+  delete, rename source) through the shared commit parser; adds fetch
+  none. Unified and Codex `*** Begin Patch` blocks both work. The
+  materializer refuses a tree cut by the server's 5,000-file listing cap
+  instead of silently materializing a partial tree.
+- `check` is NOT available on hosted apps: Noite has no non-serving
+  build operation yet, and a preview target would publish unshipped
+  draft code as a live host. It answers a typed `unsupported` error
+  (WIP until the Noite build-only endpoint lands). `check {diff: true}`
+  still returns the staged diff with `check.status = "unsupported"`.
+- `deploy_status` scopes both the no-id latest and the recent five to the
+  requested surface (`preview: false` = `sourceRef: production`, `true` =
+  everything else) and writes `recent` into `structuredContent`, like
+  the native branch. An attempt id is refused when its `sourceRef` is on
+  the other surface.
 - `rollback_to` matches the target by sha prefix over the recent hundred
-  attempts (native matches over all deploy rows); a prefix matching
-  outside that window reads as not-deployed. The server pins the rejected
-  tip and drives the restore through the deploy path, so the answer
-  carries the deployment to poll — decoded from the attempt `id` (the
-  wire has no `deployId`).
+  *production* attempts only: a preview build can neither block the
+  rollback ("a deploy is already running") nor supply an undeployable
+  preview-only sha. "Already serves"/"nothing serving" is decided from
+  those attempts, because Noite's response policy genericizes plain-text
+  4xx reasons. The server pins the rejected tip and drives the restore
+  through the deploy path, so the answer carries the deployment to poll —
+  decoded from the attempt `id` (the wire has no `deployId`).
 - `add_example` plans from backend reads (one listing plus one read per
   touched file). `bun.lock` over the hosted read cap reads as missing
   (falls back to the package.json range); any other truncated file fails
-  loudly. Migration numbers come from the listing prefix.
+  loudly. A truncated listing refuses the apply: migration numbers
+  cannot be proven free past the server's 5,000-file cap.
+- `create_app` for a dogfood (hosted) app pushes the template seed to the
+  hosted `main` as part of creation (batched under Noite's 100-write /
+  25 MiB cap, deterministic idempotency keys so a retry replays). The
+  hosted repo is therefore never empty: `stage` has a base and the first
+  commit cannot become a template-less root. The existing seed-failure
+  path removes the row and hosted project.
 - CAS mapping: a stale parent is the coded `tip_moved` 409; a stale blob
-  pin is the coded `blob_conflict` 409. The fast-forward refusal from the
-  promote path is an *uncoded* 409 and is mapped adapter-side. A gone
-  server draft (never created, promoted, or discarded out of band) reads
-  as `not_found`.
-- `commit {preview: true}` keeps its Pro gate on both backends. `check`'s
-  ephemeral preview target is not plan-gated, matching the native check,
-  and is deleted after polling either way.
+  pin is the coded `blob_conflict` 409. Plain 4xx refusals are
+  genericized by Noite's response policy, so callers decide from the
+  status plus the attempts they already read, never from message text.
+- `commit {preview: true}` keeps its Pro gate on both backends and uses
+  ONE stable preview draft ref per (app, account), so Noite reuses one
+  preview environment instead of leaking one per call (the 5-per-app
+  cap). Each commit replaces the tree (content from main base, parented
+  on the preview tip), so a refresh shows the new change only.
 
 ## Troubleshoot
 

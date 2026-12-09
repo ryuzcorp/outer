@@ -186,6 +186,13 @@ async fn noite_head_tree(
             other => super::platform_err(other),
         })?;
     let head = listing.sha;
+    // Migration numbers come from this listing only; past the server's cap
+    // a renumbered migration can silently collide with an unlisted one.
+    if listing.truncated {
+        return Err(ToolError::invalid_argument(
+            "this app has more than the server's 5,000-file listing cap, so add_example cannot prove a migration number is free; remove files or apply the example by hand",
+        ));
+    }
     let mut need: BTreeSet<&str> = BTreeSet::new();
     for input in inputs {
         for (path, _) in &input.files {

@@ -174,6 +174,24 @@ pub fn write_key(prefix: &str) -> String {
     format!("outer-{prefix}-{}", uuid::Uuid::new_v4().as_simple())
 }
 
+/// A retry-stable idempotency key derived from the request itself. A
+/// client retrying the same request (same app, caller, base, parent and
+/// changes) sends the same key and Noite replays the commit it already
+/// made; a different request gets a different key, so a replay can never
+/// return an unrelated sha. `parts` must already be a canonical encoding.
+pub fn write_key_for(prefix: &str, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    for part in parts {
+        hasher.update([0]);
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("outer-{prefix}-{}", &hex[..40])
+}
+
 /// Which retry hint a moved tip carries: a direct commit re-reads and
 /// retries with the fresh base; a ship restages the draft on the new head.
 pub enum MovedHint {

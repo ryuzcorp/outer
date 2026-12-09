@@ -1568,6 +1568,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
                 &format!("outer-ci-draft-{slug}"),
             ),
             Some(&advanced),
+            Some(&advanced),
             "contract:draft",
         )
         .await

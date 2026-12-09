@@ -292,6 +292,8 @@ struct NoiteCommitsBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    copy_tree_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     draft: Option<String>,
@@ -530,21 +532,6 @@ struct Materialized {
     puts: Vec<NoitePut>,
     deletes: Vec<String>,
     renames: Vec<NoiteRename>,
-}
-
-/// Every path a unified patch touches: the `+++` side names the post-image
-/// (`/dev/null` marks a deletion, which needs no content). Enough for the
-/// materializer to fetch the right base blobs; the patch itself still
-/// applies through the local git machinery.
-fn patch_paths(patch: &str) -> Vec<String> {
-    patch
-        .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix("+++ ")?;
-            let path = rest.strip_prefix("b/").unwrap_or(rest);
-            (path != "/dev/null").then(|| path.to_string())
-        })
-        .collect()
 }
 
 impl NoitePlatform {
@@ -886,19 +873,34 @@ impl NoitePlatform {
     /// The stable draft id for one account's draft on one app: the pair
     /// hashed to the charset Noite accepts (`[A-Za-z0-9._-]{1,64}`), so
     /// every stage lands on the same `refs/drafts/<id>` the ship promotes.
+    /// Both ids are hashed rather than embedded: the concatenation could
+    /// exceed 64 chars and truncation kept only part of the account id.
     pub fn draft_id_for(app_id: &str, account_id: &str) -> String {
-        let mut sanitized: String = format!("d-{app_id}-{account_id}")
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        sanitized.truncate(64);
-        sanitized
+        Self::stable_id("d", app_id, account_id)
+    }
+
+    /// The stable preview draft id for one account's preview on one app.
+    /// A separate namespace from stage drafts so a preview never promotes
+    /// a staged draft (or vice versa); reusing the id keeps Noite's
+    /// per-`source_ref` preview environment bounded to one per account.
+    pub fn preview_draft_id_for(app_id: &str, account_id: &str) -> String {
+        Self::stable_id("p", app_id, account_id)
+    }
+
+    fn stable_id(prefix: &str, app_id: &str, account_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update([0]);
+        hasher.update(app_id.as_bytes());
+        hasher.update([0]);
+        hasher.update(account_id.as_bytes());
+        let hex = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("{prefix}-{}", &hex[..40])
     }
 
     async fn fetch_tree(
@@ -906,7 +908,7 @@ impl NoitePlatform {
         project: &ProjectRef,
         rev: Option<&str>,
         label: &str,
-    ) -> Result<Option<(String, Vec<NoiteTreeEntry>)>, PlatformError> {
+    ) -> Result<Option<(String, Vec<NoiteTreeEntry>, bool)>, PlatformError> {
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
         let reference = rev.map(Self::encode);
@@ -919,7 +921,7 @@ impl NoitePlatform {
             .get_json::<NoiteTree>(&path, &query, &grant.bearer)
             .await
         {
-            Ok(tree) => Ok(Some((tree.sha, tree.files))),
+            Ok(tree) => Ok(Some((tree.sha, tree.files, tree.truncated))),
             Err(err) if err.is_not_found() => Ok(None),
             Err(err) => Err(err),
         }
@@ -982,16 +984,28 @@ impl NoitePlatform {
             content_paths.push(insert.path.clone());
         }
         if let Some(patch) = req.changes.patch.as_deref() {
-            content_paths.extend(patch_paths(patch));
+            content_paths.extend(
+                crate::git::commit::patch_base_paths(patch)
+                    .map_err(|err| PlatformError::Commit(Box::new(err)))?,
+            );
         }
         content_paths.sort();
         content_paths.dedup();
         let (base_sha, entries) = match self.fetch_tree(project, base_rev, label).await? {
-            Some(found) => (Some(found.0), found.1),
+            Some((sha, entries, truncated)) => {
+                if truncated {
+                    return Err(PlatformError::Commit(Box::new(CommitError::Internal(
+                        anyhow::anyhow!(
+                            "the repository tree exceeds Noite's 5,000-file listing cap, so this change cannot be materialized safely; split the app or remove files"
+                        ),
+                    ))));
+                }
+                (Some(sha), entries)
+            }
             None if new_ref || base_rev.is_none() => (None, Vec::new()),
             None => {
                 let current = match self.fetch_tree(project, None, label).await? {
-                    Some((sha, _)) => sha,
+                    Some((sha, _, _)) => sha,
                     None => "<unborn>".to_string(),
                 };
                 return Err(PlatformError::Commit(Box::new(CommitError::UnknownBase {
@@ -1644,6 +1658,7 @@ impl Platform for NoitePlatform {
             deletes: material.deletes,
             renames: material.renames,
             parent: base_sha,
+            copy_tree_from: None,
             mode: None,
             draft: None,
             idempotency_key: Some(req.idempotency_key),
@@ -1722,22 +1737,21 @@ impl Platform for NoitePlatform {
 /// their tools stay on the existing table/fleet paths.
 impl NoitePlatform {
     /// Commit `req`'s ops onto `refs/drafts/<draft>`, materialized exactly
-    /// like [`Platform::commit_direct`]. The first commit parents on
-    /// Commit the op list onto the server draft, CAS'd on its current tip
-    /// (or on the caller's base for a first draft commit).
+    /// like [`Platform::commit_direct`]. Content is always computed from
+    /// `content_base` (the recorded main base), never from the draft tip:
+    /// ops are cumulative from that base, so stage 2 must not replay stage
+    /// 1 on a tree that already contains it. The draft commit is parented
+    /// on (and CAS'd against) `parent`, the exact tip the caller read.
     ///
-    /// Noite's commits API cannot yet advance an existing draft ref: the
-    /// CAS reads `git show-ref --heads --tags`, which never lists a draft,
-    /// so a second draft commit is treated as a create and refused as
-    /// `tip moved` (reported upstream). Drafts are one commit per stage
-    /// until that lands; reads go through `refs/drafts/<id>` because a
-    /// draft-only sha is not readable (`resolve_user_ref` allows only
-    /// commits a branch or tag reaches).
+    /// Noite's commits API cannot move an existing draft ref to a parent
+    /// other than its tip; callers that need a fresh base commit to a new
+    /// draft id instead of forcing the ref.
     pub async fn commit_draft(
         &self,
         project: &ProjectRef,
         draft: &str,
         req: &PendingCommit,
+        content_base: Option<&str>,
         parent: Option<&str>,
         label: &str,
     ) -> Result<CommitResult, PlatformError> {
@@ -1746,17 +1760,9 @@ impl NoitePlatform {
         let tip = self
             .fetch_tree(project, Some(&draft_ref), label)
             .await?
-            .map(|(sha, _)| sha);
-        // Base reads go through the draft ref, not the tip sha: Noite only
-        // serves a raw sha that a branch or tag reaches, and a draft-only
-        // commit is reachable from `refs/drafts/<id>` alone.
-        let base_rev = if tip.is_some() {
-            Some(draft_ref.as_str())
-        } else {
-            req.base.as_deref()
-        };
+            .map(|(sha, _, _)| sha);
         let (material, _) = self
-            .materialize(project, req, base_rev, tip.is_none(), label)
+            .materialize(project, req, content_base, tip.is_none(), label)
             .await?;
         let grant = self.deploy_grant(project, label).await?;
         let body = NoiteCommitsBody {
@@ -1768,10 +1774,55 @@ impl NoitePlatform {
             puts: material.puts,
             deletes: material.deletes,
             renames: material.renames,
-            parent: tip.or_else(|| parent.map(str::to_string)),
+            parent: parent.map(str::to_string),
+            copy_tree_from: None,
             mode: Some("draft".to_string()),
             draft: Some(draft.to_string()),
             idempotency_key: Some(req.idempotency_key.clone()),
+        };
+        let created: NoiteCommitCreated = self
+            .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
+            .await?;
+        Ok(CommitResult {
+            sha: created.sha,
+            formatted: Vec::new(),
+            format_skipped: Vec::new(),
+        })
+    }
+
+    /// Land one commit on `main` whose tree is `tree_from`'s tree: the
+    /// ship-message commit. The parent is the CAS'd `parent` (the promoted
+    /// tip), so the final commit never rewrites another writer's history,
+    /// and the tree is identical to the promoted draft, so it deploys the
+    /// same content. Noite's `copyTreeFrom` carries no writes or pins.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_tree_copy(
+        &self,
+        project: &ProjectRef,
+        tree_from: &str,
+        parent: Option<&str>,
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+        key: &str,
+        label: &str,
+    ) -> Result<CommitResult, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let grant = self.deploy_grant(project, label).await?;
+        let body = NoiteCommitsBody {
+            message: message.to_string(),
+            author: NoiteAuthor {
+                name: author_name.to_string(),
+                email: author_email.to_string(),
+            },
+            puts: Vec::new(),
+            deletes: Vec::new(),
+            renames: Vec::new(),
+            parent: parent.map(str::to_string),
+            copy_tree_from: Some(tree_from.to_string()),
+            mode: None,
+            draft: None,
+            idempotency_key: Some(key.to_string()),
         };
         let created: NoiteCommitCreated = self
             .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
@@ -1893,6 +1944,68 @@ impl NoitePlatform {
         Ok(page.deployments)
     }
 
+    /// The newest deployments for one surface: `production` is the
+    /// `sourceRef == "production"` target only, preview is every other
+    /// target (preview and branch). Live status must never report a preview
+    /// build as the app's current deploy, and rollback must never accept a
+    /// preview-only sha.
+    pub async fn deployments_for(
+        &self,
+        project: &ProjectRef,
+        preview: bool,
+        limit: u16,
+        label: &str,
+    ) -> Result<Vec<DeploymentInfo>, PlatformError> {
+        Ok(self
+            .attempt_page(project, limit, label)
+            .await?
+            .iter()
+            .filter(|attempt| Self::attempt_is_preview(attempt) == preview)
+            .map(DeploymentInfo::from_attempt)
+            .collect())
+    }
+
+    /// The newest attempt on one surface, or `None` before its first
+    /// deploy.
+    pub async fn latest_deployment_for(
+        &self,
+        project: &ProjectRef,
+        preview: bool,
+        label: &str,
+    ) -> Result<Option<DeploymentInfo>, PlatformError> {
+        Ok(self
+            .deployments_for(project, preview, 100, label)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// Whether one attempt belongs to the preview surface: production is
+    /// the row whose `sourceRef` is exactly `production`.
+    fn attempt_is_preview(attempt: &NoiteAttempt) -> bool {
+        attempt.source_ref.as_deref() != Some("production")
+    }
+
+    /// The source ref of one attempt (a deploy id resolves on its own; the
+    /// caller checks the surface). `None` when the shape omits it.
+    pub async fn deployment_source_ref(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        label: &str,
+    ) -> Result<Option<String>, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let attempt: NoiteAttempt = self
+            .get_json(
+                &format!("/v2/projects/{id}/deployments/{}", Self::encode(deploy_id)),
+                &[],
+                &grant.bearer,
+            )
+            .await?;
+        Ok(attempt.source_ref)
+    }
+
     /// The production attempt driving `sha`, if the project already has
     /// one. Publishing `main` (a commit, a promote, a rollback's restore
     /// commit) makes Noite deploy the moved tip by itself, so the attempt
@@ -1963,7 +2076,7 @@ impl NoitePlatform {
         Ok(self
             .fetch_tree(project, Some(&draft_ref), label)
             .await?
-            .map(|(sha, _)| sha))
+            .map(|(sha, _, _)| sha))
     }
 
     /// Create (idempotently) the preview target for `source_ref` — a
@@ -2858,5 +2971,44 @@ mod tests {
             serde_json::from_str(r#"{"sha":"abc"}"#).expect("legacy rollback shape");
         assert_eq!(parsed.sha, "abc");
         assert_eq!(parsed.deploy_id, None);
+    }
+
+    #[test]
+    fn draft_and_preview_ids_are_stable_distinct_and_within_cap() {
+        let draft = NoitePlatform::draft_id_for("app-123", "account-456");
+        assert_eq!(
+            draft,
+            NoitePlatform::draft_id_for("app-123", "account-456"),
+            "the same pair must address the same draft ref"
+        );
+        let preview = NoitePlatform::preview_draft_id_for("app-123", "account-456");
+        assert_ne!(draft, preview, "a preview must not promote a stage draft");
+        for id in [&draft, &preview] {
+            assert!(id.len() <= 64, "{id} exceeds Noite's 64-char draft id");
+            assert!(id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'));
+        }
+        assert!(draft.starts_with("d-") && preview.starts_with("p-"));
+    }
+
+    #[test]
+    fn only_production_source_ref_is_the_live_surface() {
+        let attempt = |source_ref: Option<&str>| NoiteAttempt {
+            id: "id".to_string(),
+            sha: "a".repeat(40),
+            status: "success".to_string(),
+            source_ref: source_ref.map(str::to_string),
+            error: None,
+        };
+        assert!(!NoitePlatform::attempt_is_preview(&attempt(Some(
+            "production"
+        ))));
+        assert!(NoitePlatform::attempt_is_preview(&attempt(Some(
+            "refs/drafts/p-1"
+        ))));
+        assert!(NoitePlatform::attempt_is_preview(&attempt(Some(
+            "refs/heads/feature"
+        ))));
     }
 }

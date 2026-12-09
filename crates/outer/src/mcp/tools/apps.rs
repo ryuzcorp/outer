@@ -212,6 +212,21 @@ async fn seed_app(
             &author,
         )
         .await?;
+        // The hosted project starts empty: push the same seed to its `main`
+        // now, before the first deploy and before the row can serve. A
+        // failure lands in the seed-failure cleanup below, so no app is
+        // left with an empty hosted repo (which would make the first
+        // `stage` fail and the first commit a root without the template).
+        if let Some(noite) = crate::platform::dogfood_client(ctx.state.noite.as_ref(), owner_id) {
+            if let Some(hosted_id) = app.noite_project_id.as_deref() {
+                let project = crate::platform::ProjectRef {
+                    app_id: app.id.clone(),
+                    slug: app.slug.clone(),
+                    noite_project_id: Some(hosted_id.to_string()),
+                };
+                crate::platform::seed_hosted_project(noite, &project, &tree, &message).await?;
+            }
+        }
         anyhow::Ok(())
     }
     .await;
