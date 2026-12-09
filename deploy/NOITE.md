@@ -529,7 +529,11 @@ output keys. Verified against Noite main (`api/farol_commits.rs`,
   ONE stable preview draft ref per (app, account), so Noite reuses one
   preview environment instead of leaking one per call (the 5-per-app
   cap). Each commit replaces the tree (content from main base, parented
-  on the preview tip), so a refresh shows the new change only.
+  on the preview tip), so a refresh shows the new change only. The ref is
+  account-owned and is never deleted to free a slot; the current Noite
+  contract exposes no preview expiry/cancel endpoint, so Outer does not
+  destroy a live draft or preview out of band. `check` no longer creates
+  or deletes preview targets at all.
 
 ## Troubleshoot
 

@@ -160,22 +160,6 @@ async fn seed_app(
     )
     .await
     .map_err(|err| ToolError::from_create(err, &plan, &ctx.state.plans_url()))?;
-    // New Pro apps default to keep-warm (feature #6); Free apps start
-    // cold. The flag is stored per app, so a later downgrade keeps the
-    // value but the sweep ignores it until the owner upgrades again. Best
-    // effort: the row already exists here, so a flag write that fails must
-    // not abort creation and orphan it (the app stays usable; the flag can
-    // be set later). Seeding failures below still remove the row.
-    if plan == "pro" {
-        match apps::always_on::set_always_on(&ctx.state.pool, &app.id, true, &plan).await {
-            Ok(()) => app.always_on = true,
-            Err(err) => tracing::warn!(
-                slug = %slug,
-                error = %format!("{err:#}"),
-                "pro default keep-warm flag not set; set it later"
-            ),
-        }
-    }
     let author = crate::ops::noreply_author(owner_id, owner_email, &ctx.state.domain);
     let seeded = async {
         // Dogfood accounts provision the hosted project first: on failure
@@ -258,6 +242,41 @@ async fn seed_app(
     Ok((app, sha, added, nav))
 }
 
+/// The deploy behind `create_app`: hosted apps use Noite's production
+/// attempt only (the seed push already queued it), native apps keep the
+/// existing pipeline. The hosted branch joins the attempt driving the seed
+/// sha instead of triggering independently, so creation never deploys twice
+/// and never touches the local process/Cloudflare/store deploy path.
+async fn seed_deploy(ctx: &Ctx<'_>, app: &App, sha: &str, wait: bool) -> Result<Value, ToolError> {
+    use crate::platform::Backend;
+    let backend = super::backend_for(ctx, app)?;
+    if let Backend::Noite(noite, project) = &backend {
+        super::check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+        super::check_no_drain(ctx.state)?;
+        super::check_storage_writable(&ctx.state.pool, &ctx.state.plans_url(), app).await?;
+        let started = std::time::Instant::now();
+        let key = super::write_key_for("seed-deploy", &[&app.id, sha]);
+        let info = noite
+            .ensure_production_deploy(project, sha, &key, "mcp:create")
+            .await
+            .map_err(super::platform_err)?;
+        return super::await_noite_deploy(
+            ctx.state,
+            &backend,
+            noite,
+            project,
+            Some(ctx.state.app_url(&app.slug)),
+            sha,
+            &info.deploy_id,
+            wait,
+            "mcp:create",
+            started,
+        )
+        .await;
+    }
+    run_deploy(ctx.state, app, sha, wait).await
+}
+
 pub async fn create_app(input: CreateAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let caller = authed(ctx)?;
     apps::validate_slug(&input.slug).map_err(|e| ToolError::invalid_argument(e.to_string()))?;
@@ -309,7 +328,26 @@ pub async fn create_app(input: CreateAppInput, ctx: &Ctx<'_>) -> Result<Value, T
     // The seed deploy carries the shared admission gate: a capped or frozen
     // app refuses here with the quota shape, and the `?` leaves the seeded
     // app row in place — the agent retries the deploy after the reset.
-    let deploy = run_deploy(ctx.state, &app, &sha, input.wait.unwrap_or(true)).await?;
+    // Hosted apps deploy on Noite only: the seed push already moved `main`
+    // and Noite queued the production attempt, so this joins that attempt
+    // (never triggering a second one) and never runs the native
+    // process/Cloudflare/store pipeline.
+    let deploy = seed_deploy(ctx, &app, &sha, input.wait.unwrap_or(true)).await?;
+    // New Pro apps default to keep-warm (feature #6) only once the seed is
+    // in place and its deploy has been admitted; a failed seed removes the
+    // row, so there is nothing to flag early. Free apps start cold.
+    let plan = super::plan_of(&ctx.state.pool, &caller.account_id).await?;
+    if plan == "pro" {
+        if let Err(err) =
+            apps::always_on::set_always_on(&ctx.state.pool, &app.id, true, &plan).await
+        {
+            tracing::warn!(
+                slug = %app.slug,
+                error = %format!("{err:#}"),
+                "pro default keep-warm flag not set; set it later"
+            );
+        }
+    }
     // Name this template's ready features from the live examples list; a
     // missing or empty list falls back to a plain pointer. Never fails the
     // creation: examples are a hint, not the app.

@@ -10487,19 +10487,66 @@ async fn noite_mcp_stage_ship_round_trip() {
             .unwrap()
             .as_millis()
     );
-    let created = create_app(&state, &token, &slug).await;
-    assert_eq!(created["deploy"]["status"], "success");
+    // `wait: false` keeps the hosted create fast: creation must join
+    // Noite's production attempt, never block on the real template build.
+    let (_, created_body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": slug, "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&created_body)["isError"].as_bool().unwrap_or(false),
+        "hosted create failed: {created_body}"
+    );
+    let created = result(&created_body)["structuredContent"].clone();
+    let seed_sha = created["deploy"]["sha"]
+        .as_str()
+        .expect("hosted create must report the deploy sha")
+        .to_string();
     let app = crate::apps::get_by_slug(&state.pool, &slug)
         .await
         .unwrap()
         .expect("created app row");
     assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
+    // The native deploy pipeline (process/Cloudflare/store) must never run
+    // for a hosted create: no local deploy row, and exactly one production
+    // attempt drives the seed sha (the auto deploy is joined, not doubled).
+    let local_deploys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = ?1")
+        .bind(&app.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        local_deploys, 0,
+        "hosted create_app must not invoke the native deploy pipeline"
+    );
     let project = ProjectRef {
         app_id: app.id.clone(),
         slug: slug.clone(),
         noite_project_id: app.noite_project_id.clone(),
     };
     let noite = state.noite.as_ref().expect("noite client").clone();
+    let mut seed_attempts = Vec::new();
+    for _ in 0..20 {
+        seed_attempts = noite
+            .deployments_for(&project, false, 100, "mcp:test")
+            .await
+            .unwrap();
+        if seed_attempts.iter().any(|info| info.sha == seed_sha) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        seed_attempts
+            .iter()
+            .filter(|info| info.sha == seed_sha)
+            .count(),
+        1,
+        "hosted create must drive exactly one production attempt for the seed"
+    );
     let draft_id = NoitePlatform::draft_id_for(&app.id, &account_id);
 
     for (path, content) in [("note.txt", "one\n"), ("second.txt", "two\n")] {
