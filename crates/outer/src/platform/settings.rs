@@ -238,6 +238,49 @@ async fn project_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// Serializes one project's read-modify-write settings across threads *and*
+/// processes (release handoff runs two listeners): an in-process tokio lock
+/// plus an advisory file lock whose name is a hash of the project id.
+struct ProjectGuard {
+    _process: tokio::sync::OwnedMutexGuard<()>,
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+fn lock_file(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // `flock` is released when the descriptor closes (the `File` drop).
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_file(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+async fn project_guard(id: &str) -> Result<ProjectGuard, PlatformError> {
+    let process = project_lock(id).await.lock_owned().await;
+    let digest = hex::encode(&Sha256::digest(id.as_bytes())[..8]);
+    let path = std::env::temp_dir().join(format!("outer-noite-{digest}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| PlatformError::Internal(anyhow::anyhow!("opening {path:?}: {err}")))?;
+    lock_file(&file)
+        .map_err(|err| PlatformError::Internal(anyhow::anyhow!("locking {path:?}: {err}")))?;
+    Ok(ProjectGuard {
+        _process: process,
+        _file: file,
+    })
+}
+
 impl NoiteSettings {
     /// Bind the adapter to a known hosted project (provisioning runs before
     /// the app row flips, so it has no `McpState` to resolve through).
@@ -380,8 +423,7 @@ impl NoiteSettings {
         label: &str,
     ) -> Result<Option<EnvVar>, PlatformError> {
         let id = self.id()?;
-        let lock = project_lock(id).await;
-        let _held = lock.lock().await;
+        let _guard = project_guard(id).await?;
         let existing = self.list_env(label).await?;
         if !existing.iter().any(|row| row.name == name) && existing.len() as u64 >= max_names {
             return Ok(None);
@@ -507,8 +549,7 @@ impl NoiteSettings {
     /// per project so a concurrent patch cannot interleave its GET/PUT.
     pub async fn put_limits(&self, limits: &Limits) -> Result<Limits, PlatformError> {
         let id = self.id()?;
-        let lock = project_lock(id).await;
-        let _held = lock.lock().await;
+        let _guard = project_guard(id).await?;
         self.put_limits_unlocked(limits).await
     }
 
@@ -534,8 +575,7 @@ impl NoiteSettings {
         label: &str,
     ) -> Result<Limits, PlatformError> {
         let id = self.id()?;
-        let lock = project_lock(id).await;
-        let _held = lock.lock().await;
+        let _guard = project_guard(id).await?;
         let mut next = self.get_limits(label).await?;
         if let Some(policy) = patch.index_policy {
             next.index_policy = Some(policy);
@@ -557,8 +597,7 @@ impl NoiteSettings {
         always_on: bool,
     ) -> Result<Limits, PlatformError> {
         let id = self.id()?;
-        let lock = project_lock(id).await;
-        let _held = lock.lock().await;
+        let _guard = project_guard(id).await?;
         let desired = plan_limits(plan, visibility, always_on);
         let current = self.get_limits("admin:provision").await?;
         if plan_owned_fields_match(&current, &desired) {
@@ -640,10 +679,19 @@ impl NoiteSettings {
     }
 }
 
+/// A settings transition refusal: the product gate/local store refused, or
+/// Noite did. Provider errors keep their kind so callers can map 429/409/403
+/// instead of flattening everything to `internal`.
+pub enum ApplyError<E> {
+    Refused(E),
+    Platform(PlatformError),
+}
+
 /// Apply a visibility change with Noite first (finding 3): a Noite refusal
-/// leaves the Outer row untouched, so the caller's error is true. The Pro
-/// gate runs before either write. Native apps pass `None` and keep the
-/// local-only path.
+/// leaves the Outer row untouched, so the caller's error is true. If Noite
+/// accepts but the row write fails, the platform policy is restored before
+/// returning the refusal. The Pro gate runs before either write. Native
+/// apps pass `None` and keep the local-only path.
 pub async fn apply_visibility(
     pool: &sqlx::SqlitePool,
     hosted: Option<&NoiteSettings>,
@@ -651,17 +699,34 @@ pub async fn apply_visibility(
     visibility: Visibility,
     plan: &str,
     label: &str,
-) -> Result<(), crate::apps::VisibilityError> {
+) -> Result<(), ApplyError<crate::apps::VisibilityError>> {
+    use crate::apps::VisibilityError;
     if visibility == Visibility::Public && plan != "pro" {
-        return Err(crate::apps::VisibilityError::ProOnly);
+        return Err(ApplyError::Refused(VisibilityError::ProOnly));
     }
     if let Some(hosted) = hosted {
         hosted
             .set_visibility(visibility, label)
             .await
-            .map_err(|err| crate::apps::VisibilityError::Internal(anyhow::anyhow!("{err:#}")))?;
+            .map_err(ApplyError::Platform)?;
+        if let Err(err) = crate::apps::set_visibility(pool, &app.id, visibility, plan).await {
+            if let Err(restore) = hosted
+                .set_visibility(app.visibility, "reconcile:visibility")
+                .await
+            {
+                tracing::warn!(
+                    slug = %app.slug,
+                    error = %format!("{restore:#}"),
+                    "could not restore Noite indexing after a local visibility write failed"
+                );
+            }
+            return Err(ApplyError::Refused(err));
+        }
+        return Ok(());
     }
-    crate::apps::set_visibility(pool, &app.id, visibility, plan).await
+    crate::apps::set_visibility(pool, &app.id, visibility, plan)
+        .await
+        .map_err(ApplyError::Refused)
 }
 
 /// Apply a keep-warm change with Noite first (finding 3), same contract as
@@ -673,21 +738,39 @@ pub async fn apply_always_on(
     on: bool,
     plan: &str,
     label: &str,
-) -> Result<(), crate::apps::always_on::AlwaysOnError> {
+) -> Result<(), ApplyError<crate::apps::always_on::AlwaysOnError>> {
+    use crate::apps::always_on::AlwaysOnError;
     if on && plan != "pro" {
-        return Err(crate::apps::always_on::AlwaysOnError::ProOnly {
+        return Err(ApplyError::Refused(AlwaysOnError::ProOnly {
             slug: app.slug.clone(),
-        });
+        }));
     }
     if let Some(hosted) = hosted {
-        hosted.set_always_on(plan, on, label).await.map_err(|err| {
-            crate::apps::always_on::AlwaysOnError::Internal(anyhow::anyhow!("{err:#}"))
-        })?;
+        hosted
+            .set_always_on(plan, on, label)
+            .await
+            .map_err(ApplyError::Platform)?;
+        if let Err(err) = crate::apps::always_on::set_always_on(pool, &app.id, on, plan).await {
+            if let Err(restore) = hosted
+                .set_always_on(plan, app.always_on, "reconcile:keep-warm")
+                .await
+            {
+                tracing::warn!(
+                    slug = %app.slug,
+                    error = %format!("{restore:#}"),
+                    "could not restore Noite keep-warm after a local write failed"
+                );
+            }
+            return Err(ApplyError::Refused(err));
+        }
+        return Ok(());
     }
-    crate::apps::always_on::set_always_on(pool, &app.id, on, plan).await
+    crate::apps::always_on::set_always_on(pool, &app.id, on, plan)
+        .await
+        .map_err(ApplyError::Refused)
 }
 
-/// The Noite wire row: `value` is intentionally absent/// The Noite wire row: `value` is intentionally absent, so the masked (or
+/// The Noite wire row: `value` is intentionally absent, so the masked (or
 /// FLAG_*) value never leaves this function.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -888,6 +971,7 @@ mod tests {
                         if n == 0 {
                             return;
                         }
+                        head.extend_from_slice(&buf[..n]);
                         taken += n;
                     }
                     let text = String::from_utf8_lossy(&head).to_string();
@@ -1338,6 +1422,7 @@ mod tests {
                         if n == 0 {
                             return;
                         }
+                        head.extend_from_slice(&buf[..n]);
                         taken += n;
                     }
                     let text = String::from_utf8_lossy(&head).to_string();
@@ -1422,7 +1507,13 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, crate::apps::VisibilityError::Internal(_)));
+        assert!(
+            matches!(
+                err,
+                ApplyError::Platform(PlatformError::Api { status: 500, .. })
+            ),
+            "a provider refusal keeps its kind"
+        );
         let row = crate::apps::get_by_slug(&pool, "groceries")
             .await
             .unwrap()
@@ -1438,7 +1529,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             err,
-            crate::apps::always_on::AlwaysOnError::Internal(_)
+            ApplyError::Platform(PlatformError::Api { status: 500, .. })
         ));
         let row = crate::apps::get_by_slug(&pool, "groceries")
             .await

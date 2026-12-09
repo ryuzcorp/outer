@@ -952,9 +952,18 @@ impl Config {
                         })
                         .unwrap_or_default(),
                     object_endpoint,
-                    cname_target: get("OUTER_NOITE_CNAME_TARGET")
-                        .map(|raw| raw.trim().trim_end_matches('.').to_lowercase())
-                        .filter(|raw| !raw.is_empty()),
+                    cname_target: match get("OUTER_NOITE_CNAME_TARGET") {
+                        None => None,
+                        Some(raw) => match crate::apps::domains::normalize_hostname(raw) {
+                            Ok(host) => Some(host),
+                            Err(err) => {
+                                problems.push(format!(
+                                    "OUTER_NOITE_CNAME_TARGET={raw:?} must be a DNS hostname (e.g. domains.noite.now): {err}"
+                                ));
+                                None
+                            }
+                        },
+                    },
                 })
             }
         };
@@ -2703,6 +2712,27 @@ mod tests {
         let noite = cfg.noite.expect("grant file configures the client");
         assert_eq!(noite.api_base, "http://127.0.0.1:8080");
         assert_eq!(noite.cname_target, None, "optional domain target");
+        // A configured target is normalized; a URL is refused by name.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+            ("OUTER_NOITE_CNAME_TARGET", "Domains.Example.com."),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.noite.expect("client").cname_target.as_deref(),
+            Some("domains.example.com")
+        );
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+            ("OUTER_NOITE_CNAME_TARGET", "https://domains.example.com"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_NOITE_CNAME_TARGET")),
+            "{err:?}"
+        );
         // A remote API base refuses even with the file: the service grant
         // only ever travels to loopback. Each loopback spelling passes.
         for base in [

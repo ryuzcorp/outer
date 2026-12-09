@@ -732,15 +732,18 @@ pub(crate) async fn apply_visibility(
         "mcp:configure_app",
     )
     .await
-    .map_err(|err| visibility_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
-    if hosted.is_none() {
-        // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the
-        // edge caches (robots.txt for hours): purge the host so the new
-        // answer is what crawlers see. Best-effort, like the deploy and
-        // delete purges.
-        let host = format!("{}.{}", app.slug, ctx.state.delete_cfg.apps_domain);
-        crate::cloudflare::purge_host_cache(ctx.state.delete_cfg.cache_purge.as_ref(), &host).await;
-    }
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
+            visibility_tool_error(&app.slug, err, &ctx.state.plans_url())
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
+    })?;
+    // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the edge
+    // caches (robots.txt for hours): purge the host so the new answer is
+    // what crawlers see. Outer's proxy still fronts hosted app hosts until
+    // the ingress slice moves, so this stays for both backends.
+    let host = format!("{}.{}", app.slug, ctx.state.delete_cfg.apps_domain);
+    crate::cloudflare::purge_host_cache(ctx.state.delete_cfg.cache_purge.as_ref(), &host).await;
     Ok(ok(
         format!("{} is now {}.", app.slug, visibility.as_str()),
         json!({"visibility": visibility.as_str()}),
@@ -793,7 +796,12 @@ pub(crate) async fn apply_always_on(
         "mcp:configure_app",
     )
     .await
-    .map_err(|err| always_on_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
+            always_on_tool_error(&app.slug, err, &ctx.state.plans_url())
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
+    })?;
     Ok(ok(
         if input.on {
             format!("{} stays awake from now on.", app.slug)

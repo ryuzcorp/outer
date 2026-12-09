@@ -240,15 +240,17 @@ async fn set_app_visibility(
         "console:configure_app",
     )
     .await
-    .map_err(|err| {
-        crate::mcp::tools::apps::visibility_tool_error(&app.slug, err, &mcp.plans_url())
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
+            crate::mcp::tools::apps::visibility_tool_error(&app.slug, err, &mcp.plans_url())
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
     })?;
-    if hosted.is_none() {
-        // Same purge as the MCP tool: visibility changes `X-Robots-Tag` and
-        // `/robots.txt`, which the edge caches for hours.
-        let host = format!("{}.{}", app.slug, mcp.delete_cfg.apps_domain);
-        crate::cloudflare::purge_host_cache(mcp.delete_cfg.cache_purge.as_ref(), &host).await;
-    }
+    // Same purge as the MCP tool: visibility changes `X-Robots-Tag` and
+    // `/robots.txt`, which the edge caches for hours. Outer's proxy still
+    // fronts hosted app hosts until the ingress slice moves.
+    let host = format!("{}.{}", app.slug, mcp.delete_cfg.apps_domain);
+    crate::cloudflare::purge_host_cache(mcp.delete_cfg.cache_purge.as_ref(), &host).await;
     Ok(json!({"visibility": visibility.as_str()}))
 }
 
@@ -447,8 +449,11 @@ async fn set_app_always_on(
         "console:configure_app",
     )
     .await
-    .map_err(|err| {
-        crate::mcp::tools::apps::always_on_tool_error(&app.slug, err, &mcp.plans_url())
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
+            crate::mcp::tools::apps::always_on_tool_error(&app.slug, err, &mcp.plans_url())
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
     })?;
     Ok(json!({"always_on": on}))
 }

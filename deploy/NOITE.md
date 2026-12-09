@@ -40,10 +40,11 @@ A hosted app's settings go through the same MCP tools and console cards as
 native; only the backend changes:
 
 - **Secrets/env** (`set_secret`, console secrets, `open_app` include):
-  `POST/DELETE .../env` with `secret: true` (sealed by Noite, write-only on
-  read) or `GET .../env` for names only. These mint the per-action
-  `project:deploy`/`project:read` grant. Outer still enforces its name
-  policy, reserved names, 4 KiB cap and 50-secret cap before calling;
+  `GET .../env` lists names with values masked; `POST .../env` with
+  `secret: true` sets one (sealed by Noite, write-only on read);
+  `DELETE .../env/{name}` removes one and carries no body. Reads mint
+  `project:read`; writes mint `project:deploy`. Outer still enforces its
+  name policy, reserved names, 4 KiB cap and 50-secret cap before calling;
   Noite never receives a value it would echo back.
 - **Custom domains** (`set_domain`, console Custom domain card): claim,
   verify and remove via `.../domains` with the instance grant
@@ -107,6 +108,13 @@ enable hosted apps for non-owner/free accounts before then:
   Noite's edge bypasses them (and the visitor/adults-only gate). Synchronize
   those decisions into project state, or keep Outer's proxy as the only
   ingress.
+
+`OUTER_NOITE_DOGFOOD` gates automatic creation only. The admin command
+`outer admin platform <slug> noite` can move a never-deployed app outside
+that list, so operators must apply the same activation restrictions. A
+switch now refuses while the app has local secrets or a native domain claim
+(their values cannot be copied), and a switch back to native refuses while
+the hosted project has env/secrets (their values cannot be read back).
 
 ## Bootstrap the service grant (on the Noite host)
 

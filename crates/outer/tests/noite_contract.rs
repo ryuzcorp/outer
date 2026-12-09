@@ -1073,6 +1073,7 @@ async fn probe_notes(client: &NoitePlatform, project: &ProjectRef, label: &str) 
 #[tokio::test]
 #[ignore]
 async fn config_surface_limits_env_state_and_domains_round_trip() {
+    use futures::FutureExt;
     use outer::apps::Visibility;
     use outer::platform::settings::NoiteSettings;
 
@@ -1083,202 +1084,209 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
     let project = create(&client, "outer-ci-owner-config", &slug).await;
     let hosted = NoiteSettings::for_project(&client, project.clone());
 
-    // Initial policy: a full reconcile that renders the plan's values. A
-    // second call is a read-only no-op (idempotent retry path).
-    hosted
-        .apply_plan_limits("free", Visibility::Unlisted, false)
-        .await
-        .expect("apply_plan_limits failed");
-    hosted
-        .apply_plan_limits("free", Visibility::Unlisted, false)
-        .await
-        .expect("the reconcile retry failed");
-    let limits = hosted
-        .get_limits("mcp:open_app")
-        .await
-        .expect("get_limits failed");
-    assert_eq!(limits.monthly_cap, Some(100_000));
-    assert_eq!(limits.log_retention_days, Some(1));
-    assert_eq!(limits.backups_keep, Some(3));
-    assert_eq!(limits.sleep_after_s, Some(900));
-    assert_eq!(limits.index_policy.as_deref(), Some("noindex"));
-
-    // configure_app's two Noite-mapped fields patch the same full body.
-    hosted
-        .set_visibility(Visibility::Public, "mcp:configure_app")
-        .await
-        .expect("index policy update failed");
-    hosted
-        .set_always_on("pro", true, "mcp:configure_app")
-        .await
-        .expect("keep-warm update failed");
-    let limits = hosted
-        .get_limits("mcp:open_app")
-        .await
-        .expect("get_limits after patch failed");
-    assert_eq!(limits.index_policy.as_deref(), Some("index"));
-    assert_eq!(limits.sleep_after_s, Some(0));
-
-    // Sealed env: capped write, read back masked, replay the same write,
-    // cap refusal, delete.
-    let value = "s3cr3t-live-value";
-    let row = hosted
-        .set_secret_capped("OUTER_CI_KEY", value, 1, "mcp:set_secret")
-        .await
-        .expect("set_secret_capped failed")
-        .expect("the first secret fits the cap");
-    assert_eq!(row.name, "OUTER_CI_KEY");
-    assert!(row.secret, "the stored row is sealed");
-    let rows = hosted
-        .list_env("mcp:open_app")
-        .await
-        .expect("list_env failed");
-    let listed = rows
-        .iter()
-        .find(|row| row.name == "OUTER_CI_KEY")
-        .expect("the secret is listed by name");
-    assert!(listed.secret);
-    let json = serde_json::to_string(&rows).expect("serialize env rows");
-    assert!(!json.contains(value), "the value never comes back: {json}");
-    hosted
-        .set_secret("OUTER_CI_KEY", value, "mcp:set_secret")
-        .await
-        .expect("the idempotent secret rewrite failed");
-    assert_eq!(
+    // Run the body under catch_unwind so a failed assertion still deletes
+    // the project from a persistent manual instance; CI volumes are
+    // destroyed anyway.
+    let probe = std::panic::AssertUnwindSafe(async {
+        // Initial policy: a full reconcile that renders the plan's values. A
+        // second call is a read-only no-op (idempotent retry path).
         hosted
+            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .await
+            .expect("apply_plan_limits failed");
+        hosted
+            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .await
+            .expect("the reconcile retry failed");
+        let limits = hosted
+            .get_limits("mcp:open_app")
+            .await
+            .expect("get_limits failed");
+        assert_eq!(limits.monthly_cap, Some(100_000));
+        assert_eq!(limits.log_retention_days, Some(1));
+        assert_eq!(limits.backups_keep, Some(3));
+        assert_eq!(limits.sleep_after_s, Some(900));
+        assert_eq!(limits.index_policy.as_deref(), Some("noindex"));
+
+        // configure_app's two Noite-mapped fields patch the same full body.
+        hosted
+            .set_visibility(Visibility::Public, "mcp:configure_app")
+            .await
+            .expect("index policy update failed");
+        hosted
+            .set_always_on("pro", true, "mcp:configure_app")
+            .await
+            .expect("keep-warm update failed");
+        let limits = hosted
+            .get_limits("mcp:open_app")
+            .await
+            .expect("get_limits after patch failed");
+        assert_eq!(limits.index_policy.as_deref(), Some("index"));
+        assert_eq!(limits.sleep_after_s, Some(0));
+
+        // Sealed env: capped write, read back masked, replay the same write,
+        // cap refusal, delete.
+        let value = "s3cr3t-live-value";
+        let row = hosted
+            .set_secret_capped("OUTER_CI_KEY", value, 1, "mcp:set_secret")
+            .await
+            .expect("set_secret_capped failed")
+            .expect("the first secret fits the cap");
+        assert_eq!(row.name, "OUTER_CI_KEY");
+        assert!(row.secret, "the stored row is sealed");
+        let rows = hosted
             .list_env("mcp:open_app")
             .await
-            .expect("list after rewrite failed")
-            .len(),
-        rows.len(),
-        "an upsert by name does not duplicate the row"
-    );
-    assert!(
-        hosted
-            .set_secret_capped("OUTER_CI_KEY_2", "another", 1, "mcp:set_secret")
-            .await
-            .expect("capped second write failed")
-            .is_none(),
-        "the project cap refuses a second name"
-    );
-    hosted
-        .delete_secret("OUTER_CI_KEY", "mcp:set_secret")
-        .await
-        .expect("delete_secret failed");
-    assert!(
-        !hosted
-            .list_env("mcp:open_app")
-            .await
-            .expect("list after delete failed")
+            .expect("list_env failed");
+        let listed = rows
             .iter()
-            .any(|row| row.name == "OUTER_CI_KEY"),
-        "the deleted secret is gone"
-    );
-    assert!(
+            .find(|row| row.name == "OUTER_CI_KEY")
+            .expect("the secret is listed by name");
+        assert!(listed.secret);
+        let json = serde_json::to_string(&rows).expect("serialize env rows");
+        assert!(!json.contains(value), "the value never comes back: {json}");
         hosted
-            .set_secret_capped("OUTER_CI_KEY_2", "another", 1, "mcp:set_secret")
+            .set_secret("OUTER_CI_KEY", value, "mcp:set_secret")
             .await
-            .expect("capped write after delete failed")
-            .is_some(),
-        "the freed slot accepts the second name"
-    );
-    hosted
-        .delete_secret("OUTER_CI_KEY_2", "mcp:set_secret")
-        .await
-        .expect("second delete failed");
-
-    // Project state via instance:state, both directions.
-    let held = hosted
-        .set_state("held")
-        .await
-        .expect("set_state held failed");
-    assert_eq!(held.state, "held");
-    assert_eq!(
+            .expect("the idempotent secret rewrite failed");
+        assert_eq!(
+            hosted
+                .list_env("mcp:open_app")
+                .await
+                .expect("list after rewrite failed")
+                .len(),
+            rows.len(),
+            "an upsert by name does not duplicate the row"
+        );
+        assert!(
+            hosted
+                .set_secret_capped("OUTER_CI_KEY_2", "another", 1, "mcp:set_secret")
+                .await
+                .expect("capped second write failed")
+                .is_none(),
+            "the project cap refuses a second name"
+        );
         hosted
-            .get_state("mcp:open_app")
+            .delete_secret("OUTER_CI_KEY", "mcp:set_secret")
             .await
-            .expect("get_state failed")
-            .state,
-        "held"
-    );
-    hosted
-        .set_state("active")
-        .await
-        .expect("set_state active failed");
-
-    // Custom domain: hosted tenancy starts pending with a TXT token; a
-    // verify without the record fails with Noite's actionable hint.
-    let host = format!("{slug}.example.com");
-    let claims = hosted.add_domain(&host).await.expect("add_domain failed");
-    let claim = claims
-        .iter()
-        .find(|claim| claim.hostname == host)
-        .expect("the claimed hostname is returned");
-    assert_eq!(claim.status, "pending", "hosted tenancy demands proof");
-    assert!(
-        claim
-            .verification_token
-            .as_deref()
-            .is_some_and(|token| !token.is_empty()),
-        "a pending claim carries its TXT token"
-    );
-    let view = claim.view(hosted.cname_target());
-    assert_eq!(view.status, "pending");
-    assert_eq!(view.txt_records.len(), 1);
-    assert_eq!(view.txt_records[0].name, format!("_noite-challenge.{host}"));
-
-    // A plain read (project grant) cannot see the token; the idempotent
-    // re-claim reveals it without duplicating the claim (gap G-domain-token).
-    let listed = hosted
-        .list_domains("mcp:open_app")
-        .await
-        .expect("list_domains failed");
-    let listed_claim = listed
-        .iter()
-        .find(|claim| claim.hostname == host)
-        .expect("the pending claim is listed");
-    assert_eq!(listed.len(), 1);
-    assert!(
-        listed_claim.verification_token.is_none(),
-        "a project read does not carry the token"
-    );
-    let revealed = hosted.add_domain(&host).await.expect("re-claim failed");
-    assert_eq!(revealed.len(), 1, "a re-claim never duplicates the domain");
-    assert!(
-        revealed[0]
-            .verification_token
-            .as_deref()
-            .is_some_and(|token| !token.is_empty()),
-        "the idempotent re-claim reveals the token"
-    );
-
-    match hosted.verify_domain(&host).await {
-        Err(PlatformError::Api {
-            status: 400,
-            message,
-        }) => {
-            assert!(
-                message.contains("TXT") || message.contains("DNS"),
-                "Noite explains the missing proof: {message}"
-            );
-        }
-        other => panic!("verify without the TXT record must answer a 400, got {other:?}"),
-    }
-    hosted
-        .remove_domain(&host)
-        .await
-        .expect("remove_domain failed");
-    assert!(
+            .expect("delete_secret failed");
+        assert!(
+            !hosted
+                .list_env("mcp:open_app")
+                .await
+                .expect("list after delete failed")
+                .iter()
+                .any(|row| row.name == "OUTER_CI_KEY"),
+            "the deleted secret is gone"
+        );
+        assert!(
+            hosted
+                .set_secret_capped("OUTER_CI_KEY_2", "another", 1, "mcp:set_secret")
+                .await
+                .expect("capped write after delete failed")
+                .is_some(),
+            "the freed slot accepts the second name"
+        );
         hosted
+            .delete_secret("OUTER_CI_KEY_2", "mcp:set_secret")
+            .await
+            .expect("second delete failed");
+
+        // Project state via instance:state, both directions.
+        let held = hosted
+            .set_state("held")
+            .await
+            .expect("set_state held failed");
+        assert_eq!(held.state, "held");
+        assert_eq!(
+            hosted
+                .get_state("mcp:open_app")
+                .await
+                .expect("get_state failed")
+                .state,
+            "held"
+        );
+        hosted
+            .set_state("active")
+            .await
+            .expect("set_state active failed");
+
+        // Custom domain: hosted tenancy starts pending with a TXT token; a
+        // verify without the record fails with Noite's actionable hint.
+        let host = format!("{slug}.example.com");
+        let claims = hosted.add_domain(&host).await.expect("add_domain failed");
+        let claim = claims
+            .iter()
+            .find(|claim| claim.hostname == host)
+            .expect("the claimed hostname is returned");
+        assert_eq!(claim.status, "pending", "hosted tenancy demands proof");
+        assert!(
+            claim
+                .verification_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty()),
+            "a pending claim carries its TXT token"
+        );
+        let view = claim.view(hosted.cname_target());
+        assert_eq!(view.status, "pending");
+        assert_eq!(view.txt_records.len(), 1);
+        assert_eq!(view.txt_records[0].name, format!("_noite-challenge.{host}"));
+
+        // A plain read (project grant) cannot see the token; the idempotent
+        // re-claim reveals it without duplicating the claim (gap G-domain-token).
+        let listed = hosted
             .list_domains("mcp:open_app")
             .await
-            .expect("list_domains failed")
-            .is_empty(),
-        "the removed claim is gone"
-    );
+            .expect("list_domains failed");
+        let listed_claim = listed
+            .iter()
+            .find(|claim| claim.hostname == host)
+            .expect("the pending claim is listed");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed_claim.verification_token.is_none(),
+            "a project read does not carry the token"
+        );
+        let revealed = hosted.add_domain(&host).await.expect("re-claim failed");
+        assert_eq!(revealed.len(), 1, "a re-claim never duplicates the domain");
+        assert!(
+            revealed[0]
+                .verification_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty()),
+            "the idempotent re-claim reveals the token"
+        );
 
-    client
-        .delete_project(&project)
-        .await
-        .expect("delete_project failed");
+        match hosted.verify_domain(&host).await {
+            Err(PlatformError::Api {
+                status: 400,
+                message,
+            }) => {
+                assert!(
+                    message.contains("TXT") || message.contains("DNS"),
+                    "Noite explains the missing proof: {message}"
+                );
+            }
+            other => panic!("verify without the TXT record must answer a 400, got {other:?}"),
+        }
+        hosted
+            .remove_domain(&host)
+            .await
+            .expect("remove_domain failed");
+        assert!(
+            hosted
+                .list_domains("mcp:open_app")
+                .await
+                .expect("list_domains failed")
+                .is_empty(),
+            "the removed claim is gone"
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = client.delete_project(&project).await;
+    if let Err(panic) = probe {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.expect("delete_project failed");
 }

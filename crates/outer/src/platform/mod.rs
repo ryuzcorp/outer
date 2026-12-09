@@ -577,14 +577,30 @@ pub async fn switch_to_native(
                 app.slug
             );
         };
-        match n
-            .delete_project(&ProjectRef {
-                app_id: app.id.clone(),
-                slug: app.slug.clone(),
-                noite_project_id: Some(hosted_id),
-            })
+        let project = ProjectRef {
+            app_id: app.id.clone(),
+            slug: app.slug.clone(),
+            noite_project_id: Some(hosted_id.clone()),
+        };
+        // Sealed hosted values cannot be read back, so deleting the project
+        // would discard them without a copy. Refuse until they are removed.
+        match settings::NoiteSettings::for_project(n, project.clone())
+            .list_env("admin:switch")
             .await
         {
+            Ok(rows) if !rows.is_empty() => anyhow::bail!(
+                "{:?} has {} hosted env/secrets; delete them in the console first (their values are write-only and cannot be copied back), then switch",
+                app.slug,
+                rows.len()
+            ),
+            Ok(_) => {}
+            Err(err) if err.is_not_found() => {}
+            Err(err) => anyhow::bail!(
+                "cannot verify {:?}'s hosted env before switching: {err:#}",
+                app.slug
+            ),
+        }
+        match n.delete_project(&project).await {
             Ok(()) => {}
             // Already gone (an out-of-band delete, or a retry after the row
             // update below failed): done, not an error — same as
@@ -653,6 +669,29 @@ pub async fn provision_dogfood_project(
     owner_id: &str,
     app: &mut crate::apps::App,
 ) -> anyhow::Result<()> {
+    // A switch must never hide data the product still owns: native secrets
+    // and native domain claims do not move to Noite here, and their values
+    // cannot be read back. New dogfood apps have neither.
+    let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_secret WHERE app_id = ?1")
+        .bind(&app.id)
+        .fetch_one(pool)
+        .await?;
+    if secrets > 0 {
+        anyhow::bail!(
+            "refusing to move {:?} to Noite: it has {secrets} local secret(s), and their write-only values cannot be copied; delete them or move after re-entering them",
+            app.slug
+        );
+    }
+    let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_domain WHERE app_id = ?1")
+        .bind(&app.id)
+        .fetch_one(pool)
+        .await?;
+    if claims > 0 {
+        anyhow::bail!(
+            "refusing to move {:?} to Noite: its native custom-domain claim would become unmanageable; remove it first",
+            app.slug
+        );
+    }
     let project = noite
         .create_project(CreateProject {
             owner_id,
@@ -681,6 +720,12 @@ pub async fn provision_dogfood_project(
     // a retry re-creates the same project (idempotency key), re-labels it,
     // then re-applies the same limits.
     let plan = crate::apps::always_on::owner_plan(pool, owner_id).await?;
+    // Use the current row, not the caller's snapshot: an owner may have
+    // changed visibility/keep-warm while the switch was provisioning.
+    let (visibility, always_on) = match crate::apps::get_by_id(pool, &app.id).await? {
+        Some(current) => (current.visibility, current.always_on),
+        None => (app.visibility, app.always_on),
+    };
     settings::NoiteSettings::for_project(
         noite,
         ProjectRef {
@@ -689,7 +734,7 @@ pub async fn provision_dogfood_project(
             noite_project_id: Some(hosted_id.clone()),
         },
     )
-    .apply_plan_limits(&plan, app.visibility, app.always_on)
+    .apply_plan_limits(&plan, visibility, always_on)
     .await
     .map_err(|err| anyhow::anyhow!("applying the hosted project's initial limits: {err:#}"))?;
     let updated =
@@ -864,7 +909,10 @@ mod tests {
 
     /// Route-aware stub for the three switch endpoints: create answers the
     /// hosted id, the label patch is a no-op, deletes are recorded.
-    async fn stub_noite(deleted: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>) -> String {
+    async fn stub_noite(
+        deleted: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+        hosted_env: &'static str,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -923,6 +971,8 @@ mod tests {
                             201u16,
                             "{\"id\":\"h-1\",\"slug\":\"groceries\",\"labels\":{}}",
                         )
+                    } else if first.starts_with("GET /v2/projects/") && first.contains("/env ") {
+                        (200u16, hosted_env)
                     } else if first.starts_with("PATCH /v2/projects/") {
                         (200u16, "{}")
                     } else if first.starts_with("DELETE /v2/projects/") {
@@ -976,7 +1026,7 @@ mod tests {
     async fn switch_recheck_compensates_a_deploy_queued_mid_switch() {
         let (_dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let api_base = stub_noite(deleted.clone()).await;
+        let api_base = stub_noite(deleted.clone(), "[]").await;
         let noite = NoitePlatform::for_tests(&api_base);
         let owner = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
@@ -1030,7 +1080,7 @@ mod tests {
     async fn switch_to_native_treats_a_missing_hosted_project_as_done() {
         let (_dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let api_base = stub_noite(deleted.clone()).await;
+        let api_base = stub_noite(deleted.clone(), "[]").await;
         let noite = NoitePlatform::for_tests(&api_base);
         let app = make_app(&pool, "groceries").await;
         sqlx::query(
@@ -1065,7 +1115,7 @@ mod tests {
     async fn provision_cleans_up_when_the_row_is_gone() {
         let (_dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let api_base = stub_noite(deleted.clone()).await;
+        let api_base = stub_noite(deleted.clone(), "[]").await;
         let noite = NoitePlatform::for_tests(&api_base);
         let owner = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
@@ -1092,6 +1142,98 @@ mod tests {
         assert_eq!(app.platform, PlatformKind::Native);
     }
 
+    /// A switch must not hide data the product still owns: local secrets
+    /// cannot be copied (write-only) and native domain claims would become
+    /// unmanageable. Both refuse before any hosted project is created.
+    #[tokio::test]
+    async fn provision_refuses_local_secrets_and_domain_claims() {
+        let (_dir, pool) = setup().await;
+        let noite = NoitePlatform::for_tests("http://127.0.0.1:1");
+
+        let mut secret_app = make_app(&pool, "secretapp").await;
+        sqlx::query(
+            "INSERT INTO app_secret (app_id, name, value_enc, updated_at) VALUES (?1, 'API_KEY', x'00', 0)",
+        )
+        .bind(&secret_app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner = secret_app.owner_id.clone();
+        let err = provision_dogfood_project(&pool, &noite, &owner, &mut secret_app)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("local secret"), "{err:#}");
+        assert_eq!(secret_app.noite_project_id, None, "no project was created");
+
+        let mut domain_app = make_app(&pool, "domainapp").await;
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('shop.example.com', ?1, 'cf-1', 'pending', 0)",
+        )
+        .bind(&domain_app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner = domain_app.owner_id.clone();
+        let err = provision_dogfood_project(&pool, &noite, &owner, &mut domain_app)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("custom-domain claim"),
+            "{err:#}"
+        );
+        assert_eq!(domain_app.noite_project_id, None);
+    }
+
+    /// Provisioning reconciles the current row, not the caller's snapshot:
+    /// if an owner changed visibility while the switch was in flight, the
+    /// hosted policy follows the row. The stub has no PUT route, so using
+    /// the stale Public snapshot would fail the provision.
+    #[tokio::test]
+    async fn provision_uses_the_current_visibility_snapshot() {
+        let (_dir, pool) = setup().await;
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(deleted, "[]").await;
+        let noite = NoitePlatform::for_tests(&api_base);
+        let mut app = make_app(&pool, "stalevis").await;
+        app.visibility = crate::apps::Visibility::Public;
+        let owner = app.owner_id.clone();
+        provision_dogfood_project(&pool, &noite, &owner, &mut app)
+            .await
+            .expect("the current row is unlisted, already reconciled");
+        assert_eq!(app.platform, PlatformKind::Noite);
+    }
+
+    /// Deleting the hosted project discards sealed values that no read can
+    /// return, so a switch back is refused while env/secrets exist.
+    #[tokio::test]
+    async fn switch_to_native_refuses_when_hosted_env_exists() {
+        let (_dir, pool) = setup().await;
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(
+            deleted.clone(),
+            "[{\"name\":\"API_KEY\",\"secret\":true,\"updatedAt\":\"2026-12-09T10:00:00Z\"}]",
+        )
+        .await;
+        let noite = NoitePlatform::for_tests(&api_base);
+        let app = make_app(&pool, "hasenv").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut app = crate::apps::get_by_slug(&pool, "hasenv")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = switch_to_native(&pool, Some(&noite), &mut app)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("hosted env/secrets"), "{err:#}");
+        assert!(deleted.lock().await.is_empty(), "nothing was deleted");
+        assert_eq!(app.platform, PlatformKind::Noite);
+    }
+
     /// Compensation is best-effort: even when the hosted delete fails (500
     /// here), the row still flips back to native and the switch is refused,
     /// with the project id left to the operator's warning for manual
@@ -1101,7 +1243,7 @@ mod tests {
     async fn switch_recheck_flips_to_native_when_compensation_fails() {
         let (_dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let api_base = stub_noite(deleted.clone()).await;
+        let api_base = stub_noite(deleted.clone(), "[]").await;
         let noite = NoitePlatform::for_tests(&api_base);
         let app = make_app(&pool, "groceries").await;
         sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-500' WHERE id = ?1")
