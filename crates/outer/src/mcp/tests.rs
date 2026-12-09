@@ -10477,6 +10477,7 @@ async fn noite_mcp_stage_ship_round_trip() {
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
         grant_file: std::path::PathBuf::from(grant_file),
         dogfood_accounts: vec![account_id.clone()],
+        object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
     };
     state.noite = Some(NoitePlatform::new(&cfg).expect("contract grant must build a client"));
     let slug = format!(
