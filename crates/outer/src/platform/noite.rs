@@ -387,6 +387,34 @@ struct NoitePreviewTarget {
     id: String,
 }
 
+/// One non-serving build (stack spec §4.6 build-only contract): status is
+/// `queued | running | success | failed | stale`, and the log is paged.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoiteBuild {
+    pub id: String,
+    pub sha: String,
+    pub status: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// True when the server capped the build log overall.
+    #[serde(default)]
+    pub log_truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteBuildLog {
+    #[serde(default)]
+    log: String,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    next_offset: u64,
+    #[serde(default)]
+    eof: bool,
+}
+
 /// A `git diff --name-status` letter for a Noite lowercase status word.
 /// Unknown words are not an error: they surface as `modified`, the same
 /// bucket the local `changed_paths` mapping falls back to.
@@ -2129,6 +2157,62 @@ impl NoitePlatform {
             Err(err) if err.is_not_found() => Ok(()),
             Err(err) => Err(err),
         }
+    }
+
+    /// Queue (or replay) one non-serving build of `source_ref` (a draft ref
+    /// or sha). Never creates a preview target, host or port, and never
+    /// moves `main`/the serving tip: this is the `check` build.
+    pub async fn build_create(
+        &self,
+        project: &ProjectRef,
+        source_ref: &str,
+        key: &str,
+        label: &str,
+    ) -> Result<NoiteBuild, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let grant = self.deploy_grant(project, label).await?;
+        let body = serde_json::json!({ "ref": source_ref, "idempotencyKey": key });
+        self.post_json(&format!("/v2/projects/{id}/builds"), &grant.bearer, &body)
+            .await
+    }
+
+    /// One build's status. `project:deploy` per the approved contract.
+    pub async fn build(
+        &self,
+        project: &ProjectRef,
+        build_id: &str,
+        label: &str,
+    ) -> Result<NoiteBuild, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.deploy_grant(project, label).await?;
+        self.get_json(
+            &format!("/v2/projects/{id}/builds/{}", Self::encode(build_id)),
+            &[],
+            &grant.bearer,
+        )
+        .await
+    }
+
+    /// One page of a build log from `offset` (the contract pages by byte
+    /// offset and marks `eof`; `truncated` means the server capped it).
+    pub async fn build_log(
+        &self,
+        project: &ProjectRef,
+        build_id: &str,
+        offset: u64,
+        label: &str,
+    ) -> Result<(String, bool, u64, bool), PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.deploy_grant(project, label).await?;
+        let offset_s = offset.to_string();
+        let page: NoiteBuildLog = self
+            .get_json(
+                &format!("/v2/projects/{id}/builds/{}/log", Self::encode(build_id)),
+                &[("offset", offset_s.as_str())],
+                &grant.bearer,
+            )
+            .await?;
+        Ok((page.log, page.truncated, page.next_offset, page.eof))
     }
 
     /// Discard a draft ref without promoting it. A missing draft reads as

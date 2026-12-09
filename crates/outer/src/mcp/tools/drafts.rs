@@ -396,6 +396,141 @@ pub async fn stage(input: StageInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     ))
 }
 
+/// The `check` build for Noite apps: queue one non-serving build of the
+/// server draft ref (`POST …/builds`), poll it, then page its log. This
+/// never publishes draft code, never creates a preview target and never
+/// moves the serving tip. A pinned image without the route answers 404/405
+/// and maps to a typed `unsupported`; an expired receipt is a `conflict`.
+async fn noite_check_inner(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    account_id: &str,
+) -> Result<(String, Value, String), ToolError> {
+    use super::{MCP_CHECK_LABEL, MCP_READ_LABEL};
+    let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, account_id);
+    let source_ref = format!("refs/drafts/{draft_id}");
+    let tip = noite
+        .draft_tip(project, &draft_id, MCP_CHECK_LABEL)
+        .await
+        .map_err(super::platform_err)?
+        .ok_or_else(|| {
+            ToolError::not_found(format!(
+                "no draft for {:?} on the server; stage again",
+                app.slug
+            ))
+        })?;
+    let key = super::write_key_for("check", &[&app.id, account_id, &draft_id, &tip]);
+    let mut build = match noite
+        .build_create(project, &source_ref, &key, MCP_CHECK_LABEL)
+        .await
+    {
+        Ok(build) => build,
+        Err(crate::platform::PlatformError::Api { status: 404 | 405, .. }) => {
+            return Err(ToolError::new(
+                "unsupported",
+                "the pinned Noite has no non-serving build endpoint yet; Outer refuses to publish draft code as a preview. Re-pin Noite to run check.",
+            ))
+        }
+        Err(crate::platform::PlatformError::Api { status: 410, .. }) => {
+            return Err(ToolError::new(
+                "conflict",
+                "the previous check receipt expired; run check again",
+            ))
+        }
+        Err(err) => return Err(super::platform_err(err)),
+    };
+    let deadline = tokio::time::Instant::now() + ctx.state.tool_wait;
+    while !build_status_is_terminal(&build.status) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        build = noite
+            .build(project, &build.id, MCP_CHECK_LABEL)
+            .await
+            .map_err(super::platform_err)?;
+    }
+    // The contract pages the log by byte offset; stop on eof, a non-moving
+    // cursor, or a bounded total so a hostile log cannot exhaust the tool.
+    let mut log = String::new();
+    let mut truncated = build.log_truncated;
+    let mut offset = 0u64;
+    loop {
+        let (chunk, capped, next, eof) = noite
+            .build_log(project, &build.id, offset, MCP_READ_LABEL)
+            .await
+            .map_err(super::platform_err)?;
+        log.push_str(&chunk);
+        truncated |= capped;
+        if eof || next <= offset || log.len() >= 512 * 1024 {
+            break;
+        }
+        offset = next;
+    }
+    if truncated {
+        log.push_str("\n(check log truncated by the server)");
+    }
+    let terminal = build_status_is_terminal(&build.status);
+    let diagnostics = super::diagnostics::parse_diagnostics(&log);
+    let status = match build.status.as_str() {
+        "success" => "pass",
+        "stale" => "stale",
+        _ if terminal => "fail",
+        other => other,
+    };
+    let summary = match status {
+        "pass" => format!(
+            "Check passed for {} ({} diagnostic(s)).",
+            app.slug,
+            diagnostics.len()
+        ),
+        "stale" => format!(
+            "Check for {} was superseded before it finished; re-run check.",
+            app.slug
+        ),
+        "fail" => format!(
+            "Check failed for {} ({} diagnostic(s)): fix them, stage again, re-check.",
+            app.slug,
+            diagnostics.len()
+        ),
+        _ => format!(
+            "Check for {} did not finish in time ({}); re-run check to verify.",
+            app.slug, build.status
+        ),
+    };
+    let mut check_json = json!({
+        "app": app.slug,
+        "status": status,
+        "steps": [],
+        "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
+        "log_tail": super::tail_8k(&log),
+        "build_ms_charged": 0,
+        "lockfile_refreshed": false,
+        "build_id": build.id,
+        "build_status": build.status,
+    });
+    if let Some(error) = build.error.as_deref() {
+        check_json["error"] = json!(error);
+    }
+    let next = if status == "pass" {
+        "ship {app, message} deploys the draft as one commit".to_string()
+    } else if status == "stale" || !terminal {
+        "re-run check {app} to verify".to_string()
+    } else {
+        "read the diagnostics, stage corrections, check again; ship {app, discard: true} drops it"
+            .to_string()
+    };
+    Ok((summary, check_json, next))
+}
+
+/// The build contract's terminal states. `stale` means a newer build or
+/// commit superseded this one; it is never a pass.
+fn build_status_is_terminal(status: &str) -> bool {
+    matches!(status, "success" | "failed" | "stale")
+}
+
 /// The staged unified diff, base head to draft tree: the `check`
 /// `{diff: true}` branch. Returns the draft summary, the structured
 /// draft object and the patch text (untrusted: it may hold visitor text).
@@ -549,40 +684,49 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     // this, so an unsupported check never reports a quota error first.
     let backend = super::backend_for(ctx, &app)?;
     if let crate::platform::Backend::Noite(noite, project) = &backend {
-        // No hosted build endpoint exists (Noite has no non-serving build
-        // operation), and a preview target would publish unshipped draft
-        // code as a live host. Refuse instead; the diff branch stays a
-        // read-only review of the staged draft.
-        let unsupported = || {
-            ToolError::new(
-                "unsupported",
-                "hosted apps cannot run `check` yet: Noite has no non-serving build operation, so Outer will not publish draft code as a preview. Use check {diff: true} to review the staged diff, then ship (which builds and deploys) or discard.",
-            )
+        let diff_requested = input.diff.unwrap_or(false);
+        let diff = if diff_requested {
+            Some(noite_diff_data(&backend, noite, project, &app, &draft.base_sha, caller).await?)
+        } else {
+            None
         };
-        if input.diff.unwrap_or(false) {
-            let (diff_summary, draft_json, patch) =
-                noite_diff_data(&backend, noite, project, &app, &draft.base_sha, caller).await?;
-            return Ok(ok_untrusted(
-                format!(
-                    "{diff_summary} The hosted build was not run: Noite has no non-serving build operation yet."
-                ),
-                patch,
-                json!({
-                    "check": {
-                        "app": app.slug,
-                        "status": "unsupported",
-                        "steps": [],
-                        "diagnostics": [],
-                        "log_tail": "",
-                        "build_ms_charged": 0,
-                        "lockfile_refreshed": false,
-                    },
-                    "draft": draft_json,
-                    "next": "review the diff; ship builds and deploys it, but no hosted check ran",
-                }),
-            ));
+        // The approved build-only endpoint (`POST …/builds`): a real
+        // install/build/typecheck/test run that never creates a preview
+        // target and never moves the serving tip. A pinned Noite without
+        // the route answers 404/405 and is reported as unsupported.
+        match noite_check_inner(ctx, &app, noite, project, &caller.account_id).await {
+            Ok((summary, check_json, next)) => {
+                if let Some((diff_summary, draft_json, patch)) = diff {
+                    return Ok(ok_untrusted(
+                        format!("{summary} {diff_summary}"),
+                        patch,
+                        json!({"check": check_json, "draft": draft_json, "next": next}),
+                    ));
+                }
+                return Ok(ok(summary, json!({"check": check_json, "next": next})));
+            }
+            Err(err) if err.code == "unsupported" && diff.is_some() => {
+                let (diff_summary, draft_json, patch) = diff.expect("checked is_some");
+                return Ok(ok_untrusted(
+                    format!("{diff_summary} {}", err.message),
+                    patch,
+                    json!({
+                        "check": {
+                            "app": app.slug,
+                            "status": "unsupported",
+                            "steps": [],
+                            "diagnostics": [],
+                            "log_tail": "",
+                            "build_ms_charged": 0,
+                            "lockfile_refreshed": false,
+                        },
+                        "draft": draft_json,
+                        "next": "review the diff; re-pin Noite to a build-only-capable image to run check",
+                    }),
+                ));
+            }
+            Err(err) => return Err(err),
         }
-        return Err(unsupported());
     }
     check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let bare = crate::git::manifest::ensure_synced(
@@ -752,6 +896,7 @@ async fn noite_ship(
                     &[
                         &app.id,
                         &caller.account_id,
+                        &message,
                         &source,
                         tip.as_deref().unwrap_or(""),
                     ],
@@ -788,6 +933,7 @@ async fn noite_ship(
                     &app.id,
                     &caller.account_id,
                     &draft_id,
+                    &message,
                     tip.as_deref().unwrap_or(""),
                     &fingerprint,
                 ],
@@ -851,6 +997,7 @@ async fn noite_ship(
                 &[
                     &app.id,
                     &caller.account_id,
+                    &message,
                     &rebuild_tip,
                     tip.as_deref().unwrap_or(""),
                 ],
@@ -1207,8 +1354,9 @@ async fn noite_stage(
         .map_err(super::platform_err)?;
     let changes = draft_to_changes(ops.clone());
     let fingerprint = format!("{changes:?}");
+    let stage_message = format!("stage: {count} file(s)");
     let req = crate::platform::PendingCommit {
-        message: format!("stage: {count} file(s)"),
+        message: stage_message.clone(),
         base: base.clone(),
         author_name: author.name,
         author_email: author.email,
@@ -1219,6 +1367,7 @@ async fn noite_stage(
                 &app.id,
                 &caller.account_id,
                 &draft_id,
+                &stage_message,
                 base.as_deref().unwrap_or(""),
                 tip.as_deref().unwrap_or(""),
                 &fingerprint,

@@ -486,11 +486,17 @@ output keys. Verified against Noite main (`api/farol_commits.rs`,
   none. Unified and Codex `*** Begin Patch` blocks both work. The
   materializer refuses a tree cut by the server's 5,000-file listing cap
   instead of silently materializing a partial tree.
-- `check` is NOT available on hosted apps: Noite has no non-serving
-  build operation yet, and a preview target would publish unshipped
-  draft code as a live host. It answers a typed `unsupported` error
-  (WIP until the Noite build-only endpoint lands). `check {diff: true}`
-  still returns the staged diff with `check.status = "unsupported"`.
+- `check` uses the approved non-serving build operation
+  (`POST …/builds`, `GET …/builds/{id}`, `GET …/builds/{id}/log?offset=N`):
+  a real install/build/typecheck/test run that never creates a preview
+  target and never moves the serving tip. Status is
+  `queued|running|success|failed|stale`; `stale` re-runs, an expired
+  receipt (410 `build_receipt_expired`) is a typed conflict. On a pinned
+  image without the route (404/405), `check` answers a typed
+  `unsupported` and never falls back to publishing a preview;
+  `check {diff: true}` still returns the staged diff with
+  `check.status = "unsupported"`. `build_ms_charged` is 0 (Noite meters
+  the build) and `lockfile_refreshed` is false.
 - `deploy_status` scopes both the no-id latest and the recent five to the
   requested surface (`preview: false` = `sourceRef: production`, `true` =
   everything else) and writes `recent` into `structuredContent`, like

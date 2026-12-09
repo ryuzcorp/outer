@@ -1187,6 +1187,7 @@ async fn noite_commit(
         &[
             &app.id,
             &request.author.email,
+            &request.message,
             request.base.as_deref().unwrap_or(""),
             &fingerprint,
         ],
@@ -1322,22 +1323,24 @@ async fn noite_commit_preview(
         .await
         .map_err(super::platform_err)?;
     let fingerprint = format!("{:?}", request.changes);
+    let key = super::write_key_for(
+        "preview",
+        &[
+            &app.id,
+            &caller.account_id,
+            &request.message,
+            request.base.as_deref().unwrap_or(""),
+            tip.as_deref().unwrap_or(""),
+            &fingerprint,
+        ],
+    );
     let req = crate::platform::PendingCommit {
         message: request.message,
         base: request.base.clone(),
         author_name: request.author.name,
         author_email: request.author.email,
         changes: request.changes,
-        idempotency_key: super::write_key_for(
-            "preview",
-            &[
-                &app.id,
-                &caller.account_id,
-                request.base.as_deref().unwrap_or(""),
-                tip.as_deref().unwrap_or(""),
-                &fingerprint,
-            ],
-        ),
+        idempotency_key: key,
     };
     let outcome = match noite
         .commit_draft(

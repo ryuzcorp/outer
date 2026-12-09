@@ -8,13 +8,13 @@
 # The image is pinned by tag *and* digest: the tag alone lets a re-push
 # change what CI probes without a commit here. Both come from the latest
 # green `images.yml` main push in ryuzcorp/noite (2026-12-09: main
-# 57885a4). Bump them together; never float the tag.
+# 5769b0e, the atomic-draft advance). Bump them together; never float the tag.
 
 name: outer-noite-contract
 
 services:
   noite:
-    image: ghcr.io/ryuzcorp/noite:57885a4@sha256:38d88c82108efcbfb6f6fab12bf9d4c15ca365836e25513f939ed8129725bd72
+    image: ghcr.io/ryuzcorp/noite:5769b0e@sha256:bc40f2bf41c001b63f0634d8d46d11b9030b4e6f3c3d0b8c8185cdcaeae8a2e7
     environment:
       RUST_LOG: noite_runner=info,tower_http=info
       BASE_DOMAIN: noite.localhost

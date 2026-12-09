@@ -10454,3 +10454,108 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         "an ok app keeps today's behavior"
     );
 }
+
+/// Hosted MCP workflow against a live Noite (`OUTER_NOITE_*`, ignored by
+/// default): create_app (hosted seed) → stage ×2 (named draft, atomic
+/// advance) → ship → history carries the ship message. Runs in the
+/// `noite-contract` CI job with the pinned image.
+#[tokio::test]
+#[ignore]
+async fn noite_mcp_stage_ship_round_trip() {
+    use crate::platform::{NoitePlatform, Platform as _, ProjectRef};
+    let Ok(grant_file) = std::env::var("OUTER_NOITE_GRANT_FILE") else {
+        return;
+    };
+    let (mut state, _) = setup().await;
+    let email = "noite-mcp@example.com";
+    let token = api_key_for(&state, email).await;
+    let account_id = crate::apps::ensure_account(&state.pool, email)
+        .await
+        .unwrap();
+    let cfg = crate::config::NoiteConfig {
+        api_base: std::env::var("OUTER_NOITE_API")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
+        grant_file: std::path::PathBuf::from(grant_file),
+        dogfood_accounts: vec![account_id.clone()],
+    };
+    state.noite = Some(NoitePlatform::new(&cfg).expect("contract grant must build a client"));
+    let slug = format!(
+        "noite-mcp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    let created = create_app(&state, &token, &slug).await;
+    assert_eq!(created["deploy"]["status"], "success");
+    let app = crate::apps::get_by_slug(&state.pool, &slug)
+        .await
+        .unwrap()
+        .expect("created app row");
+    assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
+    let project = ProjectRef {
+        app_id: app.id.clone(),
+        slug: slug.clone(),
+        noite_project_id: app.noite_project_id.clone(),
+    };
+    let noite = state.noite.as_ref().expect("noite client").clone();
+    let draft_id = NoitePlatform::draft_id_for(&app.id, &account_id);
+
+    for (path, content) in [("note.txt", "one\n"), ("second.txt", "two\n")] {
+        let (_, body) = call(
+            &state,
+            Some(&token),
+            "stage",
+            json!({"app": slug, "writes": [{"path": path, "content": content}]}),
+        )
+        .await;
+        assert!(
+            !result(&body)["isError"].as_bool().unwrap_or(false),
+            "stage {path} failed: {body}"
+        );
+        assert!(
+            noite
+                .draft_tip(&project, &draft_id, "mcp:test")
+                .await
+                .unwrap()
+                .is_some(),
+            "the named draft ref must exist after each stage"
+        );
+    }
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "ship",
+        json!({"app": slug, "message": "ship it", "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "ship failed: {body}"
+    );
+    let sha = result(&body)["structuredContent"]["commit"]["sha"]
+        .as_str()
+        .expect("ship sha")
+        .to_string();
+    let page = noite
+        .history(&project, None, None, 0, 1, "mcp:test")
+        .await
+        .expect("history failed");
+    assert_eq!(page.head.as_deref(), Some(sha.as_str()));
+    assert_eq!(
+        page.commits.first().map(|c| c.message.as_str()),
+        Some("ship it"),
+        "the landed commit must carry the ship message, not a stage message"
+    );
+    let drafts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM draft WHERE app_id = ?1")
+        .bind(&app.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(drafts, 0, "ship must clear the local draft");
+    noite
+        .delete_project(&project)
+        .await
+        .expect("hosted project cleanup failed");
+}
