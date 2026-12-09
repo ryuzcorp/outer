@@ -22,8 +22,9 @@ use super::console::{authorized_app, guard, ok_json};
 use super::AppState;
 use crate::auth::AccountRow;
 use crate::mcp::error::ToolError;
-use crate::mcp::tools::{claim_change, plan_of, refund_change, run_deploy};
+use crate::mcp::tools::{claim_change, plan_of, platform_err, refund_change, run_deploy};
 use crate::mcp::McpState;
+use crate::platform::settings;
 
 /// The mutating console routes, merged by [`super::console::router`].
 pub fn routes() -> Router<AppState> {
@@ -229,13 +230,25 @@ async fn set_app_visibility(
     visibility: crate::apps::Visibility,
 ) -> Result<serde_json::Value, ToolError> {
     let plan = plan_of(&mcp.pool, &app.owner_id).await?;
-    crate::apps::set_visibility(&mcp.pool, &app.id, visibility, &plan)
-        .await
-        .map_err(|err| {
+    let hosted = settings::for_app(mcp, app).map_err(platform_err)?;
+    settings::apply_visibility(
+        &mcp.pool,
+        hosted.as_ref(),
+        app,
+        visibility,
+        &plan,
+        "console:configure_app",
+    )
+    .await
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
             crate::mcp::tools::apps::visibility_tool_error(&app.slug, err, &mcp.plans_url())
-        })?;
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
+    })?;
     // Same purge as the MCP tool: visibility changes `X-Robots-Tag` and
-    // `/robots.txt`, which the edge caches for hours.
+    // `/robots.txt`, which the edge caches for hours. Outer's proxy still
+    // fronts hosted app hosts until the ingress slice moves.
     let host = format!("{}.{}", app.slug, mcp.delete_cfg.apps_domain);
     crate::cloudflare::purge_host_cache(mcp.delete_cfg.cache_purge.as_ref(), &host).await;
     Ok(json!({"visibility": visibility.as_str()}))
@@ -426,11 +439,22 @@ async fn set_app_always_on(
     on: bool,
 ) -> Result<serde_json::Value, ToolError> {
     let plan = plan_of(&mcp.pool, &app.owner_id).await?;
-    crate::apps::always_on::set_always_on(&mcp.pool, &app.id, on, &plan)
-        .await
-        .map_err(|err| {
+    let hosted = settings::for_app(mcp, app).map_err(platform_err)?;
+    settings::apply_always_on(
+        &mcp.pool,
+        hosted.as_ref(),
+        app,
+        on,
+        &plan,
+        "console:configure_app",
+    )
+    .await
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
             crate::mcp::tools::apps::always_on_tool_error(&app.slug, err, &mcp.plans_url())
-        })?;
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
+    })?;
     Ok(json!({"always_on": on}))
 }
 
@@ -633,6 +657,29 @@ async fn set_app_secret(
             crate::secrets::MAX_VALUE_BYTES
         )));
     }
+    if let Some(hosted) = settings::for_app(mcp, app).map_err(platform_err)? {
+        let written = hosted
+            .set_secret_capped(
+                name,
+                value,
+                crate::secrets::MAX_SECRETS_PER_APP,
+                "console:set_secret",
+            )
+            .await
+            .map_err(platform_err)?;
+        let Some(row) = written else {
+            return Err(ToolError::invalid_argument(format!(
+                "{} already has the maximum {} secrets; unset one first",
+                app.slug,
+                crate::secrets::MAX_SECRETS_PER_APP
+            )));
+        };
+        return Ok(json!({
+            "name": row.name,
+            "updated_at": row.updated_at,
+            "applies": "next deploy",
+        }));
+    }
     let blob = crate::secrets::encrypt(&mcp.secrets_key, &app.id, name, value.as_bytes());
     let now = crate::apps::now_ms();
     let capped = crate::secrets::set(&mcp.pool, &app.id, name, &blob, now)
@@ -663,6 +710,23 @@ async fn api_secret_delete(
     let summary = format!("unset_secret {name}");
     let result = async {
         crate::secrets::check_name(&name).map_err(ToolError::invalid_argument)?;
+        if let Some(hosted) = settings::for_app(mcp, &app).map_err(platform_err)? {
+            let existing = hosted
+                .list_env("console:set_secret")
+                .await
+                .map_err(platform_err)?;
+            if !existing.iter().any(|row| row.name == name) {
+                return Err(ToolError::not_found(format!(
+                    "no secret {name:?} on {}",
+                    app.slug
+                )));
+            }
+            hosted
+                .delete_secret(&name, "console:set_secret")
+                .await
+                .map_err(platform_err)?;
+            return Ok(json!({"name": name, "applies": "next deploy"}));
+        }
         let removed = crate::secrets::unset(&mcp.pool, &app.id, &name)
             .await
             .map_err(crate::mcp::tools::internal)?;

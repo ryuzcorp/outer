@@ -11,12 +11,13 @@ use serde_json::{json, Value};
 
 use super::{
     authed, check_app_quota, internal, latest_deploy, latest_preview_deploy, ok, owner_app,
-    run_deploy, Ctx, NoArgs,
+    platform_err, run_deploy, Ctx, NoArgs,
 };
 use crate::apps::{self, App, ModerationState, Visibility};
 use crate::collaborators::Role;
 use crate::mcp::error::ToolError;
 use crate::moderation::crawl::{self, EffectDeps, LoopbackFetch};
+use crate::platform::settings;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAppInput {
@@ -719,12 +720,28 @@ pub(crate) async fn apply_visibility(
     // The Pro gate lives in the shared domain function, so the console
     // endpoint gating on the same function refuses identically.
     let plan = super::plan_of(&ctx.state.pool, &app.owner_id).await?;
-    apps::set_visibility(&ctx.state.pool, &app.id, visibility, &plan)
-        .await
-        .map_err(|err| visibility_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
+    let hosted = settings::for_app(ctx.state, &app).map_err(platform_err)?;
+    // Noite first: a refusal leaves the Outer row alone, so the reported
+    // outcome is true (finding 3).
+    settings::apply_visibility(
+        &ctx.state.pool,
+        hosted.as_ref(),
+        &app,
+        visibility,
+        &plan,
+        "mcp:configure_app",
+    )
+    .await
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
+            visibility_tool_error(&app.slug, err, &ctx.state.plans_url())
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
+    })?;
     // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the edge
     // caches (robots.txt for hours): purge the host so the new answer is
-    // what crawlers see. Best-effort, like the deploy and delete purges.
+    // what crawlers see. Outer's proxy still fronts hosted app hosts until
+    // the ingress slice moves, so this stays for both backends.
     let host = format!("{}.{}", app.slug, ctx.state.delete_cfg.apps_domain);
     crate::cloudflare::purge_host_cache(ctx.state.delete_cfg.cache_purge.as_ref(), &host).await;
     Ok(ok(
@@ -769,9 +786,22 @@ pub(crate) async fn apply_always_on(
     // The Pro gate lives in the shared domain function, so the console
     // endpoint gating on the same function refuses identically.
     let plan = super::plan_of(&ctx.state.pool, &app.owner_id).await?;
-    apps::always_on::set_always_on(&ctx.state.pool, &app.id, input.on, &plan)
-        .await
-        .map_err(|err| always_on_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
+    let hosted = settings::for_app(ctx.state, &app).map_err(platform_err)?;
+    settings::apply_always_on(
+        &ctx.state.pool,
+        hosted.as_ref(),
+        &app,
+        input.on,
+        &plan,
+        "mcp:configure_app",
+    )
+    .await
+    .map_err(|err| match err {
+        settings::ApplyError::Refused(err) => {
+            always_on_tool_error(&app.slug, err, &ctx.state.plans_url())
+        }
+        settings::ApplyError::Platform(err) => platform_err(err),
+    })?;
     Ok(ok(
         if input.on {
             format!("{} stays awake from now on.", app.slug)

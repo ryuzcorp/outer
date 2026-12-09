@@ -756,6 +756,36 @@ export function Console() {
     return hits;
   }
 
+  // A plain domain read carries no pending TXT token. Keep the instructions
+  // the add/refresh response supplied for the same hostname until the claim
+  // becomes active or disappears.
+  function preserveDomainInstructions(
+    previous: Panel<DomainsSummary>,
+    fresh: DomainsSummary,
+  ): DomainsSummary {
+    if (previous.kind !== "ready" || previous.value.domains.length === 0 || fresh.domains.length === 0) {
+      return fresh;
+    }
+    const before = previous.value.domains[0];
+    const now = fresh.domains[0];
+    if (before.hostname !== now.hostname || now.status === "active" || now.txt_records.length > 0) {
+      return fresh;
+    }
+    if (before.txt_records.length === 0) {
+      return fresh;
+    }
+    return {
+      ...fresh,
+      domains: [
+        {
+          ...now,
+          txt_records: before.txt_records,
+          cname_target: now.cname_target || before.cname_target,
+        },
+      ],
+    };
+  }
+
   async function loadViewData(
     slug: string,
     view: ViewId,
@@ -940,8 +970,9 @@ export function Console() {
           .run({ app: slug })
           .then((summary) => {
             land("domains", true, () => {
-              swr.set(urls.domains, summary);
-              domains.set({ kind: "ready", value: summary });
+              const merged = preserveDomainInstructions(domains(), summary);
+              swr.set(urls.domains, merged);
+              domains.set({ kind: "ready", value: merged });
             });
           })
           .catch((err: unknown) => {
@@ -2202,10 +2233,14 @@ export function Console() {
                       if (!slug) {
                         return;
                       }
-                      await domainActions.addDomain.run({ app: slug, hostname });
+                      const added = await domainActions.addDomain.run({ app: slug, hostname });
                       const summary = await domainActions.listDomains.run({ app: slug });
-                      domains.set({ kind: "ready", value: summary });
-                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
+                      // Keep the claim's DNS instructions from the add
+                      // response: a plain read cannot carry the pending TXT
+                      // token, and refetching alone would drop them.
+                      const merged = { ...summary, domains: [added.domain] };
+                      domains.set({ kind: "ready", value: merged });
+                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, merged);
                     }}
                     onRefreshDomains={async () => {
                       const slug = route().app;

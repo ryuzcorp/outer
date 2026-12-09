@@ -30,7 +30,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::apps::domains;
-use crate::mcp::tools::plan_of;
+use crate::mcp::tools::{plan_of, platform_err};
+use crate::platform::settings;
 
 pub fn routes() -> Router<super::AppState> {
     Router::new()
@@ -151,6 +152,24 @@ async fn api_list(
     )
     .await
     .unwrap_or_else(|_| "free".to_string());
+    // Hosted apps read the claim list from Noite (with the TXT token the
+    // instance bearer may see); native apps keep the Cloudflare refresh.
+    let hosted = match settings::for_app(&state.mcp, &app) {
+        Ok(hosted) => hosted,
+        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+    };
+    if let Some(hosted) = hosted {
+        return match hosted.list_domains("console:domains").await {
+            Ok(claims) => {
+                let out: Vec<serde_json::Value> = claims
+                    .iter()
+                    .map(|claim| domain_json(&claim.view(hosted.cname_target())))
+                    .collect();
+                super::console::ok_json(json!({"plan": plan, "role": "owner", "domains": out}))
+            }
+            Err(err) => super::console_actions::tool_response(&platform_err(err)),
+        };
+    }
     // Live state when Cloudflare answers; the stored row when it doesn't.
     // A missing domain is `{domains: []}`, never a 404: the card shows the
     // empty state with the add form.
@@ -226,6 +245,86 @@ async fn api_add(
     )
     .await
     .unwrap_or_else(|_| "free".to_string());
+    let hosted = match settings::for_app(&state.mcp, &app) {
+        Ok(hosted) => hosted,
+        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+    };
+    if let Some(hosted) = hosted {
+        let outcome = async {
+            if plan != "pro" {
+                return Err(domains::DomainError::ProRequired);
+            }
+            let normalized = domains::normalize_hostname(&hostname)?;
+            domains::check_platform(
+                &normalized,
+                &state.mcp.domain,
+                &state.mcp.apps_domain,
+                hosted.cname_target(),
+            )?;
+            // One domain per app stays Outer's product rule.
+            let current = hosted
+                .list_domains("console:set_domain")
+                .await
+                .map_err(|err| domains::DomainError::Unavailable(err.to_string()))?;
+            if let Some(existing) = current.first() {
+                if existing.hostname != normalized {
+                    return Err(domains::DomainError::AlreadyHas(
+                        app.slug.clone(),
+                        existing.hostname.clone(),
+                    ));
+                }
+            }
+            let claims = hosted
+                .add_domain(&normalized)
+                .await
+                .map_err(|err| match err {
+                    crate::platform::PlatformError::Api {
+                        status: 400,
+                        message,
+                    } => domains::DomainError::InvalidArgument(message),
+                    crate::platform::PlatformError::Api {
+                        status: 409,
+                        message,
+                    } => domains::DomainError::Conflict(message),
+                    other => domains::DomainError::Unavailable(other.to_string()),
+                })?;
+            claims
+                .into_iter()
+                .find(|claim| claim.hostname == normalized)
+                .ok_or_else(|| {
+                    domains::DomainError::Unavailable(
+                        "claim missing from Noite's answer".to_string(),
+                    )
+                })
+        }
+        .await;
+        let (outcome_str, error_code) = match &outcome {
+            Ok(_) => ("ok", None),
+            Err(err) => ("error", Some(err.code())),
+        };
+        if let Err(res) = audit(
+            &state.mcp.pool,
+            &account,
+            &app,
+            "set_domain",
+            &super::console::audit_summary(&account, &format!("add_domain {hostname}"), admin),
+            (outcome_str, error_code),
+            started,
+            admin,
+        )
+        .await
+        {
+            return *res;
+        }
+        return match outcome {
+            Ok(claim) => super::console::ok_json(
+                json!({"domain": domain_json(&claim.view(hosted.cname_target()))}),
+            ),
+            Err(err) => super::console_actions::tool_response(
+                &crate::mcp::tools::domains::tool_error(err, &state.mcp.plans_url()),
+            ),
+        };
+    }
     let outcome = domains::add_domain(
         &state.mcp.pool,
         cf(&state).as_ref(),
@@ -273,6 +372,49 @@ async fn api_refresh(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
+    let hosted = match settings::for_app(&state.mcp, &app) {
+        Ok(hosted) => hosted,
+        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+    };
+    if let Some(hosted) = hosted {
+        let claims = match hosted.list_domains("console:domains").await {
+            Ok(claims) => claims,
+            Err(err) => {
+                return super::console_actions::tool_response(&platform_err(err));
+            }
+        };
+        let Some(existing) = claims.first() else {
+            return super::console::ok_json(json!({"domain": serde_json::Value::Null}));
+        };
+        return match hosted.verify_domain(&existing.hostname).await {
+            Ok(claims) => {
+                let out = claims
+                    .iter()
+                    .find(|claim| claim.hostname == existing.hostname)
+                    .map(|claim| domain_json(&claim.view(hosted.cname_target())))
+                    .unwrap_or(serde_json::Value::Null);
+                super::console::ok_json(json!({"domain": out}))
+            }
+            // No TXT yet: a plain read cannot see the token (gap
+            // G-domain-token), so re-claim our own pending hostname (an
+            // idempotent no-op server-side) and show the instructions
+            // instead of an error.
+            Err(crate::platform::PlatformError::Api { status: 400, .. }) => {
+                match hosted.add_domain(&existing.hostname).await {
+                    Ok(claims) => {
+                        let out = claims
+                            .iter()
+                            .find(|claim| claim.hostname == existing.hostname)
+                            .map(|claim| domain_json(&claim.view(hosted.cname_target())))
+                            .unwrap_or(serde_json::Value::Null);
+                        super::console::ok_json(json!({"domain": out}))
+                    }
+                    Err(err) => super::console_actions::tool_response(&platform_err(err)),
+                }
+            }
+            Err(err) => super::console_actions::tool_response(&platform_err(err)),
+        };
+    }
     match domains::refresh_domain(
         &state.mcp.pool,
         cf(&state).as_ref(),
@@ -302,6 +444,60 @@ async fn api_remove(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
+    let hosted = match settings::for_app(&state.mcp, &app) {
+        Ok(hosted) => hosted,
+        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+    };
+    if let Some(hosted) = hosted {
+        let outcome = async {
+            let claims = hosted
+                .list_domains("console:set_domain")
+                .await
+                .map_err(|err| domains::DomainError::Unavailable(err.to_string()))?;
+            let Some(existing) = claims.first() else {
+                return Err(domains::DomainError::NotFound(
+                    String::new(),
+                    app.slug.clone(),
+                ));
+            };
+            let hostname = existing.hostname.clone();
+            hosted
+                .remove_domain(&hostname)
+                .await
+                .map_err(|err| match err {
+                    crate::platform::PlatformError::Api { status: 404, .. } => {
+                        domains::DomainError::NotFound(hostname.clone(), app.slug.clone())
+                    }
+                    other => domains::DomainError::Unavailable(other.to_string()),
+                })?;
+            Ok(hostname)
+        }
+        .await;
+        let (outcome_str, error_code) = match &outcome {
+            Ok(_) => ("ok", None),
+            Err(err) => ("error", Some(err.code())),
+        };
+        if let Err(res) = audit(
+            &state.mcp.pool,
+            &account,
+            &app,
+            "set_domain",
+            &super::console::audit_summary(&account, "set_domain", admin),
+            (outcome_str, error_code),
+            started,
+            admin,
+        )
+        .await
+        {
+            return *res;
+        }
+        return match outcome {
+            Ok(hostname) => super::console::ok_json(json!({"removed": hostname})),
+            Err(err) => super::console_actions::tool_response(
+                &crate::mcp::tools::domains::tool_error(err, &state.mcp.plans_url()),
+            ),
+        };
+    }
     let outcome = domains::remove_domain(
         &state.mcp.pool,
         cf(&state).as_ref(),

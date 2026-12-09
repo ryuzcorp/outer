@@ -2144,10 +2144,18 @@ export function DomainsCard({
                 <div class={x(ui.flex, ui.minW0, ui.gap3, ui.textSm2)}>
                   <dt class={x(v.w52, ui.shrink0, ui.fontMono, ui.opacity60)}>CNAME</dt>
                   <dd class={x(ui.m0, ui.flex, ui.minW0, ui.flex1, ui.itemsCenter, ui.gap2)}>
-                    <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={`${domain.hostname} → ${domain.cname_target}`}>
-                      {domain.hostname} → {domain.cname_target}
-                    </span>
-                    <CopyButton value={domain.cname_target} label="Copy CNAME target" class={copyLeftClass} />
+                    {domain.cname_target ? (
+                      <>
+                        <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.fontMono)} title={`${domain.hostname} → ${domain.cname_target}`}>
+                          {domain.hostname} → {domain.cname_target}
+                        </span>
+                        <CopyButton value={domain.cname_target} label="Copy CNAME target" class={copyLeftClass} />
+                      </>
+                    ) : (
+                      <span class={x(ui.minW0, ui.flex1, ui.breakWords)}>
+                        Ask your platform operator for the CNAME target.
+                      </span>
+                    )}
                   </dd>
                 </div>
                 {domain.txt_records.map((rec) => (

@@ -428,6 +428,12 @@ pub struct NoiteConfig {
     /// Outer fetch an arbitrary host. Unset refuses snapshot downloads
     /// (listing/creating/restoring still work).
     pub object_endpoint: Option<String>,
+    /// Where custom domains point their CNAME (`OUTER_NOITE_CNAME_TARGET`,
+    /// optional): the Noite ingress/fallback target the operator sets up.
+    /// Noite's `/v2` domain projection does not carry it yet (gap
+    /// G-domain-dns), so the console shows this value while a claim is
+    /// pending. Empty means the card tells the user to ask the operator.
+    pub cname_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -873,6 +879,12 @@ impl Config {
                             .to_string(),
                     );
                 }
+                if get("OUTER_NOITE_CNAME_TARGET").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_CNAME_TARGET is set but OUTER_NOITE_GRANT_FILE is not: custom-domain instructions need the hosted Noite client"
+                            .to_string(),
+                    );
+                }
                 None
             }
             Some(path) => {
@@ -940,6 +952,18 @@ impl Config {
                         })
                         .unwrap_or_default(),
                     object_endpoint,
+                    cname_target: match get("OUTER_NOITE_CNAME_TARGET") {
+                        None => None,
+                        Some(raw) => match crate::apps::domains::normalize_hostname(raw) {
+                            Ok(host) => Some(host),
+                            Err(err) => {
+                                problems.push(format!(
+                                    "OUTER_NOITE_CNAME_TARGET={raw:?} must be a DNS hostname (e.g. domains.noite.now): {err}"
+                                ));
+                                None
+                            }
+                        },
+                    },
                 })
             }
         };
@@ -2659,6 +2683,10 @@ mod tests {
                 ("OUTER_STORE", "memory"),
                 ("OUTER_NOITE_API", "http://127.0.0.1:8080"),
             ],
+            vec![
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_CNAME_TARGET", "domains.noite.now"),
+            ],
         ] {
             let err = Config::from_vars(&vars(&pairs)).unwrap_err();
             assert!(
@@ -2683,6 +2711,28 @@ mod tests {
         .unwrap();
         let noite = cfg.noite.expect("grant file configures the client");
         assert_eq!(noite.api_base, "http://127.0.0.1:8080");
+        assert_eq!(noite.cname_target, None, "optional domain target");
+        // A configured target is normalized; a URL is refused by name.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+            ("OUTER_NOITE_CNAME_TARGET", "Domains.Example.com."),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.noite.expect("client").cname_target.as_deref(),
+            Some("domains.example.com")
+        );
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+            ("OUTER_NOITE_CNAME_TARGET", "https://domains.example.com"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_NOITE_CNAME_TARGET")),
+            "{err:?}"
+        );
         // A remote API base refuses even with the file: the service grant
         // only ever travels to loopback. Each loopback spelling passes.
         for base in [

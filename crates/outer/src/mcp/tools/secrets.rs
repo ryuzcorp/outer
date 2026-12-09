@@ -12,8 +12,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{internal, ok, opt_opt_string, owner_app, Ctx};
+use super::{internal, ok, opt_opt_string, owner_app, platform_err, Ctx};
 use crate::mcp::error::ToolError;
+use crate::platform::settings;
 use crate::secrets;
 
 #[derive(Deserialize)]
@@ -79,13 +80,21 @@ impl std::fmt::Debug for SetSecretInput {
 /// The secrets list output for the `open_app` secrets include: names and
 /// set times, never values.
 pub(crate) async fn list_data(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
-    let metas = secrets::list(&ctx.state.pool, &app.id)
-        .await
-        .map_err(internal)?;
-    let out: Vec<Value> = metas
-        .iter()
-        .map(|m| json!({"name": m.name, "updated_at": m.updated_at}))
-        .collect();
+    let out: Vec<Value> = match settings::for_app(ctx.state, app).map_err(platform_err)? {
+        Some(hosted) => hosted
+            .list_env("mcp:open_app")
+            .await
+            .map_err(platform_err)?
+            .iter()
+            .map(|v| json!({"name": v.name, "updated_at": v.updated_at}))
+            .collect(),
+        None => secrets::list(&ctx.state.pool, &app.id)
+            .await
+            .map_err(internal)?
+            .iter()
+            .map(|m| json!({"name": m.name, "updated_at": m.updated_at}))
+            .collect(),
+    };
     Ok(ok(
         format!("{} secret(s) on {}.", out.len(), app.slug),
         json!({"secrets": out}),
@@ -107,6 +116,29 @@ async fn set_one(
             value.len(),
             secrets::MAX_VALUE_BYTES
         )));
+    }
+    if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        // Noite caps nothing per app, so the product cap is enforced here;
+        // the adapter serializes check-and-set per project (native's insert
+        // is atomic the same way).
+        let written = hosted
+            .set_secret_capped(key, value, secrets::MAX_SECRETS_PER_APP, "mcp:set_secret")
+            .await
+            .map_err(platform_err)?;
+        if written.is_none() {
+            return Err(ToolError::invalid_argument(format!(
+                "{} already has the maximum {} secrets; unset one first",
+                app.slug,
+                secrets::MAX_SECRETS_PER_APP
+            )));
+        }
+        return Ok(ok(
+            format!(
+                "Secret {key:?} set on {}. Applies on next deploy.",
+                app.slug
+            ),
+            json!({"ok": true, "applies": "next deploy"}),
+        ));
     }
     let blob = secrets::encrypt(&ctx.state.secrets_key, &app.id, key, value.as_bytes());
     let capped = secrets::set(&ctx.state.pool, &app.id, key, &blob, crate::apps::now_ms())
@@ -130,6 +162,29 @@ async fn set_one(
 
 async fn unset_one(ctx: &Ctx<'_>, app: &crate::apps::App, key: &str) -> Result<Value, ToolError> {
     secrets::check_name(key).map_err(ToolError::invalid_argument)?;
+    if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        let existing = hosted
+            .list_env("mcp:set_secret")
+            .await
+            .map_err(platform_err)?;
+        if !existing.iter().any(|row| row.name == key) {
+            return Err(ToolError::not_found(format!(
+                "no secret {key:?} on {}",
+                app.slug
+            )));
+        }
+        hosted
+            .delete_secret(key, "mcp:set_secret")
+            .await
+            .map_err(platform_err)?;
+        return Ok(ok(
+            format!(
+                "Secret {key:?} removed from {}. Applies on next deploy.",
+                app.slug
+            ),
+            json!({"ok": true, "applies": "next deploy"}),
+        ));
+    }
     let removed = secrets::unset(&ctx.state.pool, &app.id, key)
         .await
         .map_err(internal)?;

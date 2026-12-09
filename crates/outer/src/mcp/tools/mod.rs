@@ -87,8 +87,9 @@ pub fn rev_err(err: anyhow::Error) -> ToolError {
     }
 }
 /// A [`PlatformError`](crate::platform::PlatformError) as a tool error:
-/// Noite's 404/400 become `not_found`/`invalid_argument` with Noite's own
-/// message, 429 becomes `rate_limited`, and anything else is `internal`.
+/// Noite's 404/400/409/403 become `not_found`/`invalid_argument`/
+/// `conflict`/`forbidden` with Noite's own message, 429 becomes
+/// `rate_limited`, and anything else is `internal`.
 /// Local failures keep the old call-site rules: an unknown rev is the
 /// caller's bug (`not_found`, "unknown commit"), a missing repo or file is
 /// `not_found`, and a path/shape refusal is `invalid_argument`.
@@ -98,6 +99,8 @@ pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
         E::Api { status, message } => match status {
             404 => ToolError::not_found(message),
             400 => ToolError::invalid_argument(message),
+            409 => ToolError::new("conflict", message),
+            403 => ToolError::forbidden(message),
             429 => ToolError::rate_limited(message, 60),
             _ => internal(anyhow::anyhow!("{message}")),
         },
