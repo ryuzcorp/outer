@@ -501,18 +501,18 @@ mod tests {
         let (_dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let api_base = stub_noite(deleted.clone()).await;
-        let noche = NoitePlatform::for_tests(&api_base);
+        let noite = NoitePlatform::for_tests(&api_base);
         let owner = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
             .unwrap();
 
         // Happy path first: provision, no deploy, recheck passes.
         let mut app = make_app(&pool, "groceries").await;
-        provision_dogfood_project(&pool, &noche, &owner, &mut app)
+        provision_dogfood_project(&pool, &noite, &owner, &mut app)
             .await
             .unwrap();
         assert_eq!(app.platform, PlatformKind::Noite);
-        recheck_switch_admission(&pool, &noche, &mut app)
+        recheck_switch_admission(&pool, &noite, &mut app)
             .await
             .unwrap();
         assert_eq!(app.platform, PlatformKind::Noite);
@@ -530,7 +530,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let err = recheck_switch_admission(&pool, &noche, &mut app)
+        let err = recheck_switch_admission(&pool, &noite, &mut app)
             .await
             .unwrap_err();
         assert!(
