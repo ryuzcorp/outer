@@ -305,12 +305,16 @@ fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
 /// per client).
 #[derive(Clone)]
 pub struct NoitePlatform {
-    client: reqwest::Client,
-    api_base: String,
-    service_bearer: String,
+    pub(crate) client: reqwest::Client,
+    pub(crate) api_base: String,
+    pub(crate) service_bearer: String,
     /// Expected origin for presigned snapshot downloads (Noite's
     /// `S3_PUBLIC_ENDPOINT`), or `None`: unset refuses downloads.
     object_endpoint: Option<reqwest::Url>,
+    /// The CNAME target custom domains point at (`OUTER_NOITE_CNAME_TARGET`).
+    /// Noite's `/v2` domain projection does not carry it yet (gap G-domain-dns,
+    /// see `platform::settings`), so the operator configures it once.
+    pub(crate) cname_target: String,
     dogfood_accounts: HashSet<String>,
     grants: Arc<tokio::sync::Mutex<GrantCache>>,
     /// One mutex per key with a mint on the wire: concurrent actions on
@@ -362,6 +366,7 @@ impl NoitePlatform {
             api_base: cfg.api_base.trim_end_matches('/').to_string(),
             service_bearer: bearer,
             object_endpoint,
+            cname_target: cfg.cname_target.clone().unwrap_or_default(),
             dogfood_accounts: cfg.dogfood_accounts.iter().cloned().collect(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
             key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -380,6 +385,7 @@ impl NoitePlatform {
             api_base: api_base.trim_end_matches('/').to_string(),
             service_bearer: "outer-test-bearer".to_string(),
             object_endpoint: None,
+            cname_target: "domains.noite.test".to_string(),
             dogfood_accounts: HashSet::new(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
             key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -524,7 +530,7 @@ impl NoitePlatform {
     }
     /// The hosted id every read/write addresses. A native-shaped ref here
     /// is a caller bug: fail loudly instead of addressing the wrong scope.
-    fn hosted_id(project: &ProjectRef) -> Result<&str, PlatformError> {
+    pub(crate) fn hosted_id(project: &ProjectRef) -> Result<&str, PlatformError> {
         project.noite_project_id.as_deref().ok_or_else(|| {
             PlatformError::Internal(anyhow::anyhow!(
                 "native project {} has no hosted id",
@@ -1040,7 +1046,7 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
 }
 
 /// Transport errors render long (URLs, timeouts); keep the first line.
-fn trim_transport(err: &reqwest::Error) -> String {
+pub(crate) fn trim_transport(err: &reqwest::Error) -> String {
     err.to_string()
         .lines()
         .next()
@@ -1241,6 +1247,7 @@ mod tests {
             grant_file: path,
             dogfood_accounts: Vec::new(),
             object_endpoint: None,
+            cname_target: None,
         };
         let err = NoitePlatform::new(&cfg).unwrap_err();
         assert!(

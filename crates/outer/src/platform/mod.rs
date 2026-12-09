@@ -11,6 +11,7 @@
 pub mod data;
 pub mod native;
 pub mod noite;
+pub mod settings;
 use sqlx::SqlitePool;
 use std::future::Future;
 
@@ -674,6 +675,23 @@ pub async fn provision_dogfood_project(
         )
         .await
         .map_err(|err| anyhow::anyhow!("recording the outer.app label: {err:#}"))?;
+    // Initial plan limits (stack spec §4.9). The create body cannot carry
+    // them yet (gap G-create-config), so this is a replay-safe full
+    // replacement after create and before the row flips. Ordering matters:
+    // a retry re-creates the same project (idempotency key), re-labels it,
+    // then re-applies the same limits.
+    let plan = crate::apps::always_on::owner_plan(pool, owner_id).await?;
+    settings::NoiteSettings::for_project(
+        noite,
+        ProjectRef {
+            app_id: app.id.clone(),
+            slug: app.slug.clone(),
+            noite_project_id: Some(hosted_id.clone()),
+        },
+    )
+    .apply_plan_limits(&plan, app.visibility, app.always_on)
+    .await
+    .map_err(|err| anyhow::anyhow!("applying the hosted project's initial limits: {err:#}"))?;
     let updated =
         sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ?1 WHERE id = ?2")
             .bind(project.noite_project_id.as_deref())
@@ -888,7 +906,19 @@ mod tests {
                     let request_line = String::from_utf8_lossy(&head);
                     let mut request_line = request_line.lines();
                     let first = request_line.next().unwrap_or("");
-                    let (status, body) = if first.starts_with("POST /v2/projects") {
+                    let (status, body) = if first.starts_with("POST /v2/grants") {
+                        (
+                            201u16,
+                            "{\"bearer\":\"stub-bearer\",\"grantId\":\"g-1\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}",
+                        )
+                    } else if first.starts_with("GET /v2/projects/h-1/limits") {
+                        // Already reconciled with the Free/unlisted plan, so
+                        // provisioning does not write twice (slice 4).
+                        (
+                            200u16,
+                            "{\"monthlyCap\":100000,\"logRetentionDays\":1,\"backupsKeep\":3,\"sleepAfterS\":900,\"indexPolicy\":\"noindex\"}",
+                        )
+                    } else if first.starts_with("POST /v2/projects") {
                         (
                             201u16,
                             "{\"id\":\"h-1\",\"slug\":\"groceries\",\"labels\":{}}",

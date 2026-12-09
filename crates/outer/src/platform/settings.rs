@@ -1,0 +1,1169 @@
+//! Config surface on the hosted Noite backend (stack spec §4.5, §4.8, §4.9,
+//! phase-3 slice 4): env/secrets, custom domains, limits/settings and project
+//! state.
+//!
+//! Every call here is for an app whose `app.platform` is `noite`; native
+//! apps keep their existing local paths untouched. Credentials follow the
+//! stack spec exactly:
+//!
+//! - **project grants** for action endpoints: env reads/writes and limit
+//!   reads mint a short-lived project grant (`project:read` /
+//!   `project:deploy`) with the action label, so a bug on one path cannot
+//!   reach another app;
+//! - **the long-lived instance bearer** only for the approved service
+//!   operations whose scope is not mintable: domain add/verify/remove
+//!   (`instance:domains`), limit writes (`instance:limits`) and project
+//!   state (`instance:state`).
+//!
+//! That split is Noite's (`api/farol_ops.rs` gates limit writes and domain
+//! ingress on instance scopes, env writes on `project:deploy`), not a
+//! fallback: nothing here ever calls Cloudflare, the local secret store or a
+//! native fleet.
+//!
+//! ## Known Noite `/v2` gaps (route evidence, narrow fix)
+//!
+//! - **G-domain-dns:** `SettingsDomain` (`api/farol_ops.rs:167-174`, same in
+//!   `openapi/v2.json`) carries `hostname`, `status`, `verifiedAt` and
+//!   `verificationToken`, but no CNAME target and no DNS instructions. The
+//!   direct-Caddy challenge name is `_noite-challenge.<hostname>`
+//!   (`service/domains.rs`), which Outer derives while the fix is pending;
+//!   the CNAME target comes from `OUTER_NOITE_CNAME_TARGET`.
+//!   Narrow fix: add `cnameTarget` plus `txtRecord {name, value}` (or a
+//!   `GET .../domains/{hostname}/instructions` route) to the projection.
+//! - **G-domain-token:** `GET .../domains` requires `project:read`, while
+//!   `SettingsDomain.verificationToken` is projected only to a caller that
+//!   holds `instance:domains` (`api/farol_ops.rs:1533-1549`). A minted
+//!   project grant cannot carry an instance scope and the service grant
+//!   cannot carry `project:read`, so a plain read never sees the token; it
+//!   survives only on the `add`/`verify` responses. Narrow fix: let
+//!   `instance:domains` satisfy the domains read gate.
+//! - **G-idempotency:** §4.2 promises an idempotency key on every mutation,
+//!   but `AddDomainBody`, `SetEnvBody`, `PutLimitsBody` and `PutStateBody`
+//!   have no such field. The operations themselves are naturally idempotent
+//!   (env upserts by name, a re-claimed domain returns the same pending
+//!   claim, limits/state are full replacements), which is what this adapter
+//!   relies on. Narrow fix: accept an optional `idempotencyKey` on those
+//!   four bodies once the wire can carry it.
+//! - **G-create-config:** §4.9 says create takes initial limits and state,
+//!   but the pinned `CreateProjectBody` carries only `slug`, `name`, `labels`
+//!   and `idempotencyKey` (Noite's `NoiteInitPolicy` adds the initial policy
+//!   on a later pin). Until that pin lands, [`crate::platform::provision_dogfood_project`]
+//!   orders create → labels → reconcile limits (GET then `PUT .../limits`
+//!   only when the plan-owned fields differ), so a retried provision
+//!   converges with no extra write. Narrow fix: carry optional
+//!   `limits`/`state` on the create body and apply them in the same
+//!   transaction.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::apps::domains::{DomainView, TxtRecord};
+use crate::apps::{App, Visibility};
+use crate::mcp::McpState;
+
+use super::noite::{check_ok, trim_transport, NoitePlatform};
+use super::{Platform, PlatformError, ProjectRef};
+
+/// The TXT label Noite's direct-Caddy verifier reads
+/// (`service/domains.rs`: `_noite-challenge.<hostname>`). Part of the
+/// current proof flow but not yet projected by `/v2` (gap G-domain-dns).
+pub const CHALLENGE_LABEL: &str = "_noite-challenge";
+
+/// One env/secrets row as Outer reports it: names and set times only. The
+/// value is deliberately not part of this struct, so no caller can echo it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvVar {
+    pub name: String,
+    pub secret: bool,
+    /// Unix milliseconds (Noite's `updatedAt` is ISO-8601 UTC).
+    pub updated_at: i64,
+}
+
+/// One custom-domain claim as Noite serves it (`SettingsDomain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainClaim {
+    pub hostname: String,
+    /// `pending` or `verified` (Noite's vocab).
+    pub status: String,
+    pub verified_at: Option<String>,
+    /// Only pending claims carry it, and only to a grant that can manage
+    /// domains (the instance bearer here).
+    pub verification_token: Option<String>,
+}
+
+impl DomainClaim {
+    pub fn is_verified(&self) -> bool {
+        self.status == "verified"
+    }
+
+    /// The shared [`DomainView`] the MCP tool and console already format:
+    /// Noite's `verified` becomes Outer's `active`; a pending claim carries
+    /// the ownership TXT record and the configured CNAME target.
+    pub fn view(&self, cname_target: &str) -> DomainView {
+        let mut txt_records = Vec::new();
+        if !self.is_verified() {
+            if let Some(token) = self
+                .verification_token
+                .as_deref()
+                .filter(|token| !token.is_empty())
+            {
+                txt_records.push(TxtRecord {
+                    name: format!("{CHALLENGE_LABEL}.{}", self.hostname),
+                    value: token.to_string(),
+                });
+            }
+        }
+        DomainView {
+            hostname: self.hostname.clone(),
+            status: if self.is_verified() {
+                "active".to_string()
+            } else {
+                self.status.clone()
+            },
+            // Noite does not project a certificate state yet; leave the
+            // badge tooltip empty instead of inventing one.
+            ssl_status: String::new(),
+            cname_target: cname_target.to_string(),
+            txt_records,
+            reason: None,
+        }
+    }
+}
+
+/// One app's limit overrides (`None` = Noite platform default). The same
+/// shape is the `PUT .../limits` body (a full replacement): absent fields
+/// do not exist on that route, so every field is sent, null included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    #[serde(default)]
+    pub app_rpm: Option<i64>,
+    #[serde(default)]
+    pub client_rpm: Option<i64>,
+    #[serde(default)]
+    pub monthly_cap: Option<i64>,
+    #[serde(default)]
+    pub memory_mb: Option<i64>,
+    #[serde(default)]
+    pub sleep_after_s: Option<i64>,
+    #[serde(default)]
+    pub log_retention_days: Option<i64>,
+    #[serde(default)]
+    pub backups_keep: Option<i64>,
+    #[serde(default)]
+    pub index_policy: Option<String>,
+}
+
+/// The fields `configure_app` pushes to Noite. Everything else in
+/// [`Limits`] is preserved by read-merge-write; `sleep_after_s` is a nested
+/// option because the outer `None` means "leave alone" and the inner `None`
+/// means "reset to the platform default".
+#[derive(Debug, Clone, Default)]
+pub struct LimitsPatch {
+    pub index_policy: Option<String>,
+    pub sleep_after_s: Option<Option<i64>>,
+}
+
+/// A project's edge state (`ProjectStateView`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectState {
+    pub project_id: String,
+    pub state: String,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+/// The hosted client bound to one app's project. `Clone` (the client shares
+/// its grant cache); cheap enough to build per call.
+#[derive(Clone)]
+pub struct NoiteSettings {
+    client: NoitePlatform,
+    project: ProjectRef,
+    cname_target: String,
+}
+
+/// The settings adapter for `app`, or `None` for a native app. A `noite`
+/// row without a configured client or hosted id is an internal error, never
+/// a silent native fallback.
+pub fn for_app(state: &McpState, app: &App) -> Result<Option<NoiteSettings>, PlatformError> {
+    let Some(project) = super::project_ref(app)? else {
+        return Ok(None);
+    };
+    let Some(noite) = state.noite.as_ref() else {
+        return Err(PlatformError::Internal(anyhow::anyhow!(
+            "app {} is flagged noite without a configured Noite client",
+            app.slug
+        )));
+    };
+    Ok(Some(NoiteSettings::for_project(noite, project)))
+}
+
+impl NoiteSettings {
+    /// Bind the adapter to a known hosted project (provisioning runs before
+    /// the app row flips, so it has no `McpState` to resolve through).
+    pub fn for_project(noite: &NoitePlatform, project: ProjectRef) -> Self {
+        Self {
+            cname_target: noite.cname_target.clone(),
+            client: noite.clone(),
+            project,
+        }
+    }
+
+    pub fn project(&self) -> &ProjectRef {
+        &self.project
+    }
+
+    /// The visible CNAME target for a pending claim; empty when the
+    /// operator has not configured one (gap G-domain-dns).
+    pub fn cname_target(&self) -> &str {
+        &self.cname_target
+    }
+
+    fn id(&self) -> Result<&str, PlatformError> {
+        NoitePlatform::hosted_id(&self.project)
+    }
+
+    fn base(&self) -> &str {
+        &self.client.api_base
+    }
+
+    fn service(&self) -> &str {
+        &self.client.service_bearer
+    }
+
+    async fn minted_bearer(&self, scopes: &[&str], label: &str) -> Result<String, PlatformError> {
+        Ok(self
+            .client
+            .mint_grant(&self.project, scopes, label)
+            .await?
+            .bearer)
+    }
+
+    /// Send one request and decode its JSON body.
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T, PlatformError> {
+        let res = req
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        res.json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))
+    }
+
+    /// A stable `Idempotency-Key` for one mutation: the action, the project
+    /// and the exact JSON body, so a retry of the same write carries the same
+    /// key while a later value change does not. The server does not dedupe
+    /// these four bodies yet (gap G-idempotency); the header is the §4.2
+    /// contract, and callers never auto-retry lost responses.
+    fn idempotency_key(&self, action: &str, body: &impl Serialize) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(action.as_bytes());
+        hasher.update([0]);
+        hasher.update(
+            self.project
+                .noite_project_id
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        hasher.update([0]);
+        hasher.update(serde_json::to_vec(body).unwrap_or_default());
+        format!("outer-{action}-{}", hex::encode(&hasher.finalize()[..16]))
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: &str,
+    ) -> Result<T, PlatformError> {
+        self.send_json(
+            self.client
+                .client
+                .get(format!("{}{path}", self.base()))
+                .bearer_auth(bearer),
+        )
+        .await
+    }
+
+    /// `GET .../env`: names, secret flags and update times; values are
+    /// masked server-side and the wire `value` is not even decoded here.
+    pub async fn list_env(&self, label: &str) -> Result<Vec<EnvVar>, PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        let rows: Vec<EnvVarWire> = self
+            .get_json(&format!("/v2/projects/{id}/env"), &bearer)
+            .await?;
+        Ok(rows.into_iter().map(EnvVarWire::into_env).collect())
+    }
+
+    /// `POST .../env` with `secret: true`: Noite seals the value under the
+    /// instance master key. The answer is the masked row, never the value.
+    pub async fn set_secret(
+        &self,
+        name: &str,
+        value: &str,
+        label: &str,
+    ) -> Result<EnvVar, PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:deploy"], label).await?;
+        let body = SetEnvBody {
+            name,
+            value,
+            secret: true,
+        };
+        let key = self.idempotency_key("env-set", &body);
+        let wire: EnvVarWire = self
+            .send_json(
+                self.client
+                    .client
+                    .post(format!("{}/v2/projects/{id}/env", self.base()))
+                    .bearer_auth(&bearer)
+                    .header("idempotency-key", key)
+                    .json(&body),
+            )
+            .await?;
+        Ok(wire.into_env())
+    }
+
+    /// `DELETE .../env/{name}`: idempotent server-side (a missing name is
+    /// still 200). Callers that need native's `not_found` read the list
+    /// first.
+    pub async fn delete_secret(&self, name: &str, label: &str) -> Result<(), PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:deploy"], label).await?;
+        let key = self.idempotency_key("env-delete", &serde_json::json!({"name": name}));
+        let res = self
+            .client
+            .client
+            .delete(format!(
+                "{}/v2/projects/{id}/env/{}",
+                self.base(),
+                encode(name)
+            ))
+            .bearer_auth(bearer)
+            .header("idempotency-key", key)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        check_ok(res).await?;
+        Ok(())
+    }
+
+    /// `GET .../domains` is a project read (`project:read`). The pending
+    /// token is projected only to a credential that can also manage
+    /// domains (`instance:domains`), which a read-only project grant never
+    /// carries, so a plain read shows the claim without its TXT value; the
+    /// `add`/`verify` responses do carry it (gap G-domain-token).
+    pub async fn list_domains(&self, label: &str) -> Result<Vec<DomainClaim>, PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        let rows: Vec<DomainWire> = self
+            .get_json(&format!("/v2/projects/{id}/domains"), &bearer)
+            .await?;
+        Ok(rows.into_iter().map(DomainWire::into_claim).collect())
+    }
+
+    /// `POST .../domains`: claim a hostname. Re-claiming the app's own
+    /// pending hostname is idempotent server-side (same token).
+    pub async fn add_domain(&self, hostname: &str) -> Result<Vec<DomainClaim>, PlatformError> {
+        let id = self.id()?;
+        let body = AddDomainBody { hostname };
+        let key = self.idempotency_key("domain-add", &body);
+        let rows: Vec<DomainWire> = self
+            .send_json(
+                self.client
+                    .client
+                    .post(format!("{}/v2/projects/{id}/domains", self.base()))
+                    .bearer_auth(self.service())
+                    .header("idempotency-key", key)
+                    .json(&body),
+            )
+            .await?;
+        Ok(rows.into_iter().map(DomainWire::into_claim).collect())
+    }
+
+    /// `POST .../domains/verify`: prove the pending TXT record. Noite keeps
+    /// the claim pending until Cloudflare's own verification completes, so
+    /// callers may need to retry; failures carry the exact DNS hint.
+    pub async fn verify_domain(&self, hostname: &str) -> Result<Vec<DomainClaim>, PlatformError> {
+        let id = self.id()?;
+        let body = AddDomainBody { hostname };
+        let key = self.idempotency_key("domain-verify", &body);
+        let rows: Vec<DomainWire> = self
+            .send_json(
+                self.client
+                    .client
+                    .post(format!("{}/v2/projects/{id}/domains/verify", self.base()))
+                    .bearer_auth(self.service())
+                    .header("idempotency-key", key)
+                    .json(&body),
+            )
+            .await?;
+        Ok(rows.into_iter().map(DomainWire::into_claim).collect())
+    }
+
+    /// `DELETE .../domains/{hostname}`: removes the claim (and the CF
+    /// custom hostname Noite owns).
+    pub async fn remove_domain(&self, hostname: &str) -> Result<Vec<DomainClaim>, PlatformError> {
+        let id = self.id()?;
+        let key = self.idempotency_key("domain-remove", &serde_json::json!({"hostname": hostname}));
+        let res = self
+            .client
+            .client
+            .delete(format!(
+                "{}/v2/projects/{id}/domains/{}",
+                self.base(),
+                encode(hostname)
+            ))
+            .bearer_auth(self.service())
+            .header("idempotency-key", key)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let rows: Vec<DomainWire> = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(rows.into_iter().map(DomainWire::into_claim).collect())
+    }
+
+    /// `GET .../limits` needs `project:read`, which the service instance
+    /// grant does not carry (gap noted in §4.2 scopes), so this mints the
+    /// read grant; the write below uses `instance:limits`.
+    pub async fn get_limits(&self, label: &str) -> Result<Limits, PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        self.get_json(&format!("/v2/projects/{id}/limits"), &bearer)
+            .await
+    }
+
+    /// `PUT .../limits`: a full replacement (null clears to the platform
+    /// default). Idempotent: replaying the same body converges.
+    pub async fn put_limits(&self, limits: &Limits) -> Result<Limits, PlatformError> {
+        let id = self.id()?;
+        let key = self.idempotency_key("limits-put", limits);
+        self.send_json(
+            self.client
+                .client
+                .put(format!("{}/v2/projects/{id}/limits", self.base()))
+                .bearer_auth(self.service())
+                .header("idempotency-key", key)
+                .json(limits),
+        )
+        .await
+    }
+
+    /// Read-merge-write one limits change: the write route replaces every
+    /// field, so untouched overrides are read back first.
+    pub async fn patch_limits(
+        &self,
+        patch: LimitsPatch,
+        label: &str,
+    ) -> Result<Limits, PlatformError> {
+        let mut next = self.get_limits(label).await?;
+        if let Some(policy) = patch.index_policy {
+            next.index_policy = Some(policy);
+        }
+        if let Some(sleep) = patch.sleep_after_s {
+            next.sleep_after_s = sleep;
+        }
+        self.put_limits(&next).await
+    }
+
+    /// Reconcile the product's plan/visibility/keep-warm decision as the
+    /// initial limits after create. Reads first and writes only when a
+    /// plan-owned field differs, so a retried provision (and a create that
+    /// already carried the policy on a newer Noite pin) leaves Noite alone.
+    pub async fn apply_plan_limits(
+        &self,
+        plan: &str,
+        visibility: Visibility,
+        always_on: bool,
+    ) -> Result<Limits, PlatformError> {
+        let desired = plan_limits(plan, visibility, always_on);
+        let current = self.get_limits("admin:provision").await?;
+        if plan_owned_fields_match(&current, &desired) {
+            return Ok(current);
+        }
+        // Write only the fields the plan owns; operator overrides the plan
+        // has no input for stay exactly as they are.
+        let next = Limits {
+            monthly_cap: desired.monthly_cap,
+            sleep_after_s: desired.sleep_after_s,
+            log_retention_days: desired.log_retention_days,
+            backups_keep: desired.backups_keep,
+            index_policy: desired.index_policy,
+            ..current
+        };
+        self.put_limits(&next).await
+    }
+
+    /// `configure_app` visibility: `unlisted` → `noindex`, `public` →
+    /// `index` (spec §4.5), preserving every other override.
+    pub async fn set_visibility(
+        &self,
+        visibility: Visibility,
+        label: &str,
+    ) -> Result<Limits, PlatformError> {
+        self.patch_limits(
+            LimitsPatch {
+                index_policy: Some(index_policy(visibility).to_string()),
+                sleep_after_s: None,
+            },
+            label,
+        )
+        .await
+    }
+
+    /// `configure_app` keep-warm: on = never sleep (`sleepAfterS: 0`); off =
+    /// the plan's idle timeout (Free 15 min, Pro the Noite platform default).
+    pub async fn set_always_on(
+        &self,
+        plan: &str,
+        on: bool,
+        label: &str,
+    ) -> Result<Limits, PlatformError> {
+        self.patch_limits(
+            LimitsPatch {
+                index_policy: None,
+                sleep_after_s: Some(plan_sleep_after_s(plan, on)),
+            },
+            label,
+        )
+        .await
+    }
+
+    /// `GET .../state` is a project read (`project:read`), unlike the
+    /// `instance:state` write: the service instance grant cannot read it,
+    /// so this mints the action grant.
+    pub async fn get_state(&self, label: &str) -> Result<ProjectState, PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        self.get_json(&format!("/v2/projects/{id}/state"), &bearer)
+            .await
+    }
+
+    /// `PUT .../state` with `instance:state`: `active | sleeping | held |
+    /// suspended | expired`. Idempotent (the same state is a no-op write).
+    pub async fn set_state(&self, state: &str) -> Result<ProjectState, PlatformError> {
+        let id = self.id()?;
+        let body = PutStateBody { state };
+        let key = self.idempotency_key("state-put", &body);
+        self.send_json(
+            self.client
+                .client
+                .put(format!("{}/v2/projects/{id}/state", self.base()))
+                .bearer_auth(self.service())
+                .header("idempotency-key", key)
+                .json(&body),
+        )
+        .await
+    }
+}
+
+/// The Noite wire row: `value` is intentionally absent, so the masked (or
+/// FLAG_*) value never leaves this function.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvVarWire {
+    name: String,
+    secret: bool,
+    updated_at: String,
+}
+
+impl EnvVarWire {
+    fn into_env(self) -> EnvVar {
+        EnvVar {
+            name: self.name,
+            secret: self.secret,
+            updated_at: epoch_ms(&self.updated_at),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SetEnvBody<'a> {
+    name: &'a str,
+    value: &'a str,
+    secret: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DomainWire {
+    hostname: String,
+    status: String,
+    #[serde(default)]
+    verified_at: Option<String>,
+    #[serde(default)]
+    verification_token: Option<String>,
+}
+
+impl DomainWire {
+    fn into_claim(self) -> DomainClaim {
+        DomainClaim {
+            hostname: self.hostname,
+            status: self.status,
+            verified_at: self.verified_at,
+            verification_token: self.verification_token,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AddDomainBody<'a> {
+    hostname: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct PutStateBody<'a> {
+    state: &'a str,
+}
+
+/// Plan-derived limits, product ownership: request cap, log retention,
+/// backups and idle timeout come from `outer-guards`; visibility decides
+/// indexing. Values Noite has no plan input for (`appRpm`, `clientRpm`,
+/// `memoryMb`) stay at the platform default.
+pub fn plan_limits(plan: &str, visibility: Visibility, always_on: bool) -> Limits {
+    Limits {
+        app_rpm: None,
+        client_rpm: None,
+        memory_mb: None,
+        monthly_cap: Some(i64::try_from(crate::limits::requests_cap(plan)).unwrap_or(i64::MAX)),
+        sleep_after_s: plan_sleep_after_s(plan, always_on),
+        log_retention_days: Some(crate::limits::log_retention_ms(plan) / 86_400_000),
+        backups_keep: Some(crate::limits::backups_keep(plan)),
+        index_policy: Some(index_policy(visibility).to_string()),
+    }
+}
+
+/// Whether the fields the plan owns already match, so provisioning can
+/// skip the write. Operator overrides (`appRpm`, `clientRpm`, `memoryMb`)
+/// are never reset by a reconcile.
+fn plan_owned_fields_match(current: &Limits, desired: &Limits) -> bool {
+    current.monthly_cap == desired.monthly_cap
+        && current.sleep_after_s == desired.sleep_after_s
+        && current.log_retention_days == desired.log_retention_days
+        && current.backups_keep == desired.backups_keep
+        && current.index_policy == desired.index_policy
+}
+
+/// The indexing policy Noite enforces for one visibility (spec §4.5).
+pub fn index_policy(visibility: Visibility) -> &'static str {
+    match visibility {
+        Visibility::Unlisted => "noindex",
+        Visibility::Public => "index",
+    }
+}
+
+/// Keep-warm off keeps the plan's idle timeout: Free pins 15 minutes (the
+/// same number the native sweep uses); Pro falls back to the Noite platform
+/// default (`None`). On is `0` = never sleep.
+fn plan_sleep_after_s(plan: &str, always_on: bool) -> Option<i64> {
+    if always_on {
+        Some(0)
+    } else if crate::limits::is_pro(plan) {
+        None
+    } else {
+        Some(900)
+    }
+}
+
+fn epoch_ms(iso: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .map(|stamp| stamp.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// Percent-encode one path segment (names and hostnames are caller text).
+fn encode(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Clone)]
+    struct Recorded {
+        method: String,
+        path: String,
+        auth: String,
+        idempotency: String,
+        body: String,
+    }
+
+    struct Route {
+        method: &'static str,
+        path: &'static str,
+        status: u16,
+        body: String,
+    }
+
+    fn route(method: &'static str, path: &'static str, body: &str) -> Route {
+        Route {
+            method,
+            path,
+            status: 200,
+            body: body.to_string(),
+        }
+    }
+
+    /// A tiny HTTP/1.1 stub: it records each request (method, path without
+    /// query, bearer, body) and answers the first matching route. One
+    /// request per connection, like the other platform stubs.
+    async fn spawn_stub(
+        routes: Vec<Route>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<Vec<Recorded>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = recorded.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes = Arc::new(routes);
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let sink = sink.clone();
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    let body_len = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let text = String::from_utf8_lossy(&head[..end]);
+                            let len = text
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            break (end + 4) + len;
+                        }
+                    };
+                    let mut taken = head.len();
+                    while taken < body_len {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        taken += n;
+                    }
+                    let text = String::from_utf8_lossy(&head).to_string();
+                    let mut lines = text.lines();
+                    let request = lines.next().unwrap_or_default();
+                    let mut parts = request.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts
+                        .next()
+                        .unwrap_or_default()
+                        .split('?')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let auth = text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("authorization")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let idempotency = text
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("idempotency-key")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = text
+                        .find("\r\n\r\n")
+                        .map(|at| text[at + 4..].to_string())
+                        .unwrap_or_default();
+                    sink.lock().unwrap().push(Recorded {
+                        method: method.clone(),
+                        path: path.clone(),
+                        auth,
+                        idempotency,
+                        body,
+                    });
+                    let found = routes
+                        .iter()
+                        .find(|r| r.method == method && path.starts_with(r.path));
+                    let (status, body) = match found {
+                        Some(r) => (r.status, r.body.clone()),
+                        None => (
+                            404,
+                            r#"{"code":"not_found","message":"no route"}"#.to_string(),
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    fn project() -> ProjectRef {
+        ProjectRef {
+            app_id: "app-1".to_string(),
+            slug: "groceries".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        }
+    }
+
+    fn settings_at(addr: std::net::SocketAddr) -> NoiteSettings {
+        NoiteSettings::for_project(
+            &NoitePlatform::for_tests(&format!("http://{addr}")),
+            project(),
+        )
+    }
+
+    const MINT: &str =
+        r#"{"bearer":"minted-bearer","grantId":"g-1","expiresAt":"2030-01-01T00:00:00Z"}"#;
+
+    #[tokio::test]
+    async fn env_set_uses_a_project_grant_and_never_surfaces_the_value() {
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route(
+                "GET",
+                "/v2/projects/p-1/env",
+                r#"[{"name":"API_KEY","value":"","secret":true,"updatedAt":"2026-12-09T10:00:00Z"}]"#,
+            ),
+            route(
+                "POST",
+                "/v2/projects/p-1/env",
+                r#"{"name":"API_KEY","value":"","secret":true,"updatedAt":"2026-12-09T10:00:00Z"}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        let listed = hosted.list_env("mcp:set_secret").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "API_KEY");
+        assert!(listed[0].secret);
+        assert_eq!(
+            listed[0].updated_at,
+            chrono::DateTime::parse_from_rfc3339("2026-12-09T10:00:00Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+        // The shared shape has no value field, so nothing can echo one.
+        assert!(!format!("{listed:?}").contains("value"));
+
+        let set = hosted
+            .set_secret("API_KEY", "super-secret", "mcp:set_secret")
+            .await
+            .unwrap();
+        assert_eq!(set.name, "API_KEY");
+        assert!(!format!("{set:?}").contains("super-secret"));
+        // Replaying the same write and a rotated value: the first two carry
+        // the same key, the rotation does not.
+        hosted
+            .set_secret("API_KEY", "super-secret", "mcp:set_secret")
+            .await
+            .unwrap();
+        hosted
+            .set_secret("API_KEY", "rotated", "mcp:set_secret")
+            .await
+            .unwrap();
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        let mint = recorded
+            .iter()
+            .filter(|r| r.path == "/v2/grants")
+            .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).unwrap())
+            .find(|body| body["scopes"] == serde_json::json!(["project:deploy"]))
+            .expect("the env write minted a project:deploy grant");
+        assert_eq!(mint["label"], "mcp:set_secret");
+        let env_post = recorded
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v2/projects/p-1/env")
+            .expect("env write reached Noite");
+        assert_eq!(env_post.auth, "Bearer minted-bearer");
+        assert_ne!(
+            env_post.auth, "Bearer outer-test-bearer",
+            "the instance bearer never writes env"
+        );
+        let sent: serde_json::Value = serde_json::from_str(&env_post.body).unwrap();
+        assert_eq!(sent["secret"], true);
+        assert_eq!(sent["value"], "super-secret");
+        assert_eq!(sent["name"], "API_KEY");
+    }
+
+    #[tokio::test]
+    async fn domain_calls_use_the_instance_bearer_and_surface_the_txt_proof() {
+        let (addr, seen, server) = spawn_stub(vec![
+            route(
+                "POST",
+                "/v2/projects/p-1/domains/verify",
+                r#"[{"hostname":"shop.example.com","status":"verified","verifiedAt":"2026-12-09T10:05:00Z"}]"#,
+            ),
+            route(
+                "POST",
+                "/v2/projects/p-1/domains",
+                r#"[{"hostname":"shop.example.com","status":"pending","verificationToken":"tok-1"}]"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        let pending = hosted.add_domain("shop.example.com").await.unwrap();
+        let view = pending[0].view(hosted.cname_target());
+        assert_eq!(view.status, "pending");
+        assert_eq!(view.txt_records.len(), 1);
+        assert_eq!(
+            view.txt_records[0].name,
+            "_noite-challenge.shop.example.com"
+        );
+        assert_eq!(view.txt_records[0].value, "tok-1");
+        assert_eq!(view.cname_target, "domains.noite.test");
+        let verified = hosted.verify_domain("shop.example.com").await.unwrap();
+        let view = verified[0].view(hosted.cname_target());
+        assert_eq!(view.status, "active");
+        assert!(view.txt_records.is_empty(), "verified claims carry no TXT");
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            "domain ingress is an instance service operation: {:?}",
+            recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+        );
+        for req in recorded.iter() {
+            assert_eq!(req.auth, "Bearer outer-test-bearer");
+        }
+        let add = recorded
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v2/projects/p-1/domains")
+            .unwrap();
+        assert!(!add.idempotency.is_empty(), "every mutation carries a key");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&add.body).unwrap(),
+            serde_json::json!({"hostname":"shop.example.com"})
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_failure_keeps_noites_actionable_hint() {
+        let (addr, _seen, server) = spawn_stub(vec![Route {
+            method: "POST",
+            path: "/v2/projects/p-1/domains/verify",
+            status: 400,
+            body: r#"{"code":"bad_request","message":"no TXT record at _noite-challenge.shop.example.com yet — create it, then verify again"}"#.to_string(),
+        }])
+        .await;
+        let hosted = settings_at(addr);
+        let err = hosted.verify_domain("shop.example.com").await.unwrap_err();
+        server.abort();
+        match err {
+            PlatformError::Api { status, message } => {
+                assert_eq!(status, 400);
+                assert!(message.contains("no TXT record"), "{message}");
+            }
+            other => panic!("expected a typed 400, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_patch_reads_with_a_project_grant_and_writes_the_full_body() {
+        let limits = r#"{"appRpm":100,"clientRpm":50,"monthlyCap":1000,"memoryMb":512,"sleepAfterS":1800,"logRetentionDays":3,"backupsKeep":7,"indexPolicy":"index"}"#;
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route("GET", "/v2/projects/p-1/limits", limits),
+            route("PUT", "/v2/projects/p-1/limits", limits),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        for _ in 0..2 {
+            hosted
+                .patch_limits(
+                    LimitsPatch {
+                        index_policy: Some("noindex".to_string()),
+                        sleep_after_s: Some(Some(0)),
+                    },
+                    "mcp:configure_app",
+                )
+                .await
+                .unwrap();
+        }
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        let get = recorded
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/v2/projects/p-1/limits")
+            .unwrap();
+        assert_eq!(get.auth, "Bearer minted-bearer");
+        let puts: Vec<&Recorded> = recorded
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path == "/v2/projects/p-1/limits")
+            .collect();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(puts[0].auth, "Bearer outer-test-bearer");
+        assert!(!puts[0].idempotency.is_empty());
+        assert_eq!(
+            puts[0].idempotency, puts[1].idempotency,
+            "the same replacement replays the same key"
+        );
+        let sent: serde_json::Value = serde_json::from_str(&puts[0].body).unwrap();
+        assert_eq!(sent["indexPolicy"], "noindex");
+        assert_eq!(sent["sleepAfterS"], 0);
+        // Read-merge-write preserves the untouched overrides.
+        assert_eq!(sent["appRpm"], 100);
+        assert_eq!(sent["clientRpm"], 50);
+        assert_eq!(sent["memoryMb"], 512);
+        assert_eq!(sent["logRetentionDays"], 3);
+        assert_eq!(sent["backupsKeep"], 7);
+        assert_eq!(sent["monthlyCap"], 1000);
+    }
+
+    #[tokio::test]
+    async fn plan_limits_reconcile_and_write_only_when_needed() {
+        let desired = r#"{"indexPolicy":"noindex","monthlyCap":100000,"logRetentionDays":1,"backupsKeep":3,"sleepAfterS":900}"#;
+        // Already reconciled (a retry after a successful PUT, or a newer
+        // Noite create that carried the policy): no write at all.
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route("GET", "/v2/projects/p-1/limits", desired),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        hosted
+            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .await
+            .unwrap();
+        server.abort();
+        {
+            let recorded = seen.lock().unwrap();
+            assert!(
+                !recorded.iter().any(|r| r.method == "PUT"),
+                "a converged project is not rewritten"
+            );
+        }
+
+        // Drifted: one full PUT with the plan values, preserving operator
+        // overrides the plan does not own.
+        let current = r#"{"appRpm":100,"indexPolicy":"index","monthlyCap":1000,"logRetentionDays":3,"backupsKeep":7,"sleepAfterS":1800}"#;
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route("GET", "/v2/projects/p-1/limits", current),
+            route("PUT", "/v2/projects/p-1/limits", desired),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        hosted
+            .apply_plan_limits("free", Visibility::Unlisted, false)
+            .await
+            .unwrap();
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        let puts: Vec<&Recorded> = recorded
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path == "/v2/projects/p-1/limits")
+            .collect();
+        assert_eq!(puts.len(), 1, "only a drifted project is written");
+        assert_eq!(
+            puts[0].auth, "Bearer outer-test-bearer",
+            "the PUT is an instance operation"
+        );
+        let sent: serde_json::Value = serde_json::from_str(&puts[0].body).unwrap();
+        assert_eq!(sent["monthlyCap"], 100_000);
+        assert_eq!(sent["logRetentionDays"], 1);
+        assert_eq!(sent["backupsKeep"], 3);
+        assert_eq!(sent["sleepAfterS"], 900);
+        assert_eq!(sent["indexPolicy"], "noindex");
+        assert_eq!(sent["appRpm"], 100, "operator overrides survive");
+    }
+
+    #[tokio::test]
+    async fn keep_warm_pushes_never_sleep_and_free_falls_back_to_fifteen_minutes() {
+        let limits = r#"{"indexPolicy":"index","sleepAfterS":null}"#;
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route("GET", "/v2/projects/p-1/limits", limits),
+            route("PUT", "/v2/projects/p-1/limits", limits),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        hosted
+            .set_always_on("pro", true, "mcp:configure_app")
+            .await
+            .unwrap();
+        hosted
+            .set_always_on("free", false, "mcp:configure_app")
+            .await
+            .unwrap();
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        let puts: Vec<serde_json::Value> = recorded
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect();
+        assert_eq!(puts[0]["sleepAfterS"], 0, "on means never sleep");
+        assert_eq!(puts[1]["sleepAfterS"], 900, "Free idles out at 15 min");
+    }
+
+    #[tokio::test]
+    async fn project_state_uses_the_instance_scope() {
+        let state = r#"{"projectId":"p-1","state":"held","updatedAt":"2026-12-09T10:00:00Z","updatedBy":"outer"}"#;
+        let (addr, seen, server) =
+            spawn_stub(vec![route("PUT", "/v2/projects/p-1/state", state)]).await;
+        let hosted = settings_at(addr);
+        let out = hosted.set_state("held").await.unwrap();
+        assert_eq!(out.state, "held");
+        server.abort();
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded[0].auth, "Bearer outer-test-bearer");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&recorded[0].body).unwrap(),
+            serde_json::json!({"state":"held"})
+        );
+    }
+
+    #[test]
+    fn plan_limits_follow_the_product_table() {
+        let free = plan_limits("free", Visibility::Unlisted, false);
+        assert_eq!(free.monthly_cap, Some(100_000));
+        assert_eq!(free.log_retention_days, Some(1));
+        assert_eq!(free.backups_keep, Some(3));
+        assert_eq!(free.sleep_after_s, Some(900));
+        assert_eq!(free.index_policy.as_deref(), Some("noindex"));
+        let pro = plan_limits("pro", Visibility::Public, true);
+        assert_eq!(pro.monthly_cap, Some(5_000_000));
+        assert_eq!(pro.log_retention_days, Some(30));
+        assert_eq!(pro.backups_keep, Some(30));
+        assert_eq!(pro.sleep_after_s, Some(0));
+        assert_eq!(pro.index_policy.as_deref(), Some("index"));
+    }
+}

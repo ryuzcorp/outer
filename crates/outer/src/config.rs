@@ -428,6 +428,12 @@ pub struct NoiteConfig {
     /// Outer fetch an arbitrary host. Unset refuses snapshot downloads
     /// (listing/creating/restoring still work).
     pub object_endpoint: Option<String>,
+    /// Where custom domains point their CNAME (`OUTER_NOITE_CNAME_TARGET`,
+    /// optional): the Noite ingress/fallback target the operator sets up.
+    /// Noite's `/v2` domain projection does not carry it yet (gap
+    /// G-domain-dns), so the console shows this value while a claim is
+    /// pending. Empty means the card tells the user to ask the operator.
+    pub cname_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -873,6 +879,12 @@ impl Config {
                             .to_string(),
                     );
                 }
+                if get("OUTER_NOITE_CNAME_TARGET").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_CNAME_TARGET is set but OUTER_NOITE_GRANT_FILE is not: custom-domain instructions need the hosted Noite client"
+                            .to_string(),
+                    );
+                }
                 None
             }
             Some(path) => {
@@ -940,6 +952,9 @@ impl Config {
                         })
                         .unwrap_or_default(),
                     object_endpoint,
+                    cname_target: get("OUTER_NOITE_CNAME_TARGET")
+                        .map(|raw| raw.trim().trim_end_matches('.').to_lowercase())
+                        .filter(|raw| !raw.is_empty()),
                 })
             }
         };
@@ -2659,6 +2674,10 @@ mod tests {
                 ("OUTER_STORE", "memory"),
                 ("OUTER_NOITE_API", "http://127.0.0.1:8080"),
             ],
+            vec![
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_CNAME_TARGET", "domains.noite.now"),
+            ],
         ] {
             let err = Config::from_vars(&vars(&pairs)).unwrap_err();
             assert!(
@@ -2683,6 +2702,7 @@ mod tests {
         .unwrap();
         let noite = cfg.noite.expect("grant file configures the client");
         assert_eq!(noite.api_base, "http://127.0.0.1:8080");
+        assert_eq!(noite.cname_target, None, "optional domain target");
         // A remote API base refuses even with the file: the service grant
         // only ever travels to loopback. Each loopback spelling passes.
         for base in [
