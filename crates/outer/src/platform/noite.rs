@@ -308,6 +308,9 @@ pub struct NoitePlatform {
     client: reqwest::Client,
     api_base: String,
     service_bearer: String,
+    /// Expected origin for presigned snapshot downloads (Noite's
+    /// `S3_PUBLIC_ENDPOINT`), or `None`: unset refuses downloads.
+    object_endpoint: Option<reqwest::Url>,
     dogfood_accounts: HashSet<String>,
     grants: Arc<tokio::sync::Mutex<GrantCache>>,
     /// One mutex per key with a mint on the wire: concurrent actions on
@@ -339,13 +342,26 @@ impl NoitePlatform {
             "grant file {} holds JSON, not the bearer: write only the `bearer` field from `grant create` (see deploy/NOITE.md)",
             cfg.grant_file.display()
         );
+        // Fail closed on redirects: the service grant is a loopback-only
+        // credential, and a 3xx from the API must never forward it to a
+        // different origin. Every caller checks the final status itself.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| anyhow::anyhow!("building the noite client: {err:#}"))?;
+        let object_endpoint = match &cfg.object_endpoint {
+            Some(raw) => Some(
+                reqwest::Url::parse(raw)
+                    .map_err(|err| anyhow::anyhow!("parsing OUTER_NOITE_OBJECT_ENDPOINT: {err}"))?,
+            ),
+            None => None,
+        };
         Ok(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|err| anyhow::anyhow!("building the noite client: {err:#}"))?,
+            client,
             api_base: cfg.api_base.trim_end_matches('/').to_string(),
             service_bearer: bearer,
+            object_endpoint,
             dogfood_accounts: cfg.dogfood_accounts.iter().cloned().collect(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
             key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -356,9 +372,14 @@ impl NoitePlatform {
     #[cfg(test)]
     pub fn for_tests(api_base: &str) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // Same no-redirect posture as production.
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("test noite client"),
             api_base: api_base.trim_end_matches('/').to_string(),
             service_bearer: "outer-test-bearer".to_string(),
+            object_endpoint: None,
             dogfood_accounts: HashSet::new(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
             key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -371,9 +392,53 @@ impl NoitePlatform {
         &self.api_base
     }
 
-    /// The shared reqwest client (30 s timeout, no redirects off-loopback).
+    /// The shared reqwest client (30 s timeout, redirects disabled: the
+    /// loopback service grant must never follow a 3xx off-host).
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    /// A presigned download URL validated against the configured object
+    /// endpoint. Unset config, a non-http(s) scheme, embedded credentials or
+    /// a foreign origin are refused before any fetch.
+    pub(crate) fn presigned_url(&self, raw: &str) -> Result<reqwest::Url, PlatformError> {
+        let url = reqwest::Url::parse(raw).map_err(|err| {
+            PlatformError::Internal(anyhow::anyhow!("snapshot download URL is not a URL: {err}"))
+        })?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(PlatformError::Internal(anyhow::anyhow!(
+                "snapshot download URL must be http(s), got {:?}",
+                url.scheme()
+            )));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(PlatformError::Internal(anyhow::anyhow!(
+                "snapshot download URL must not carry credentials"
+            )));
+        }
+        let Some(expected) = &self.object_endpoint else {
+            return Err(PlatformError::Internal(anyhow::anyhow!(
+                "OUTER_NOITE_OBJECT_ENDPOINT is not set: refusing to fetch a hosted snapshot from an unverified origin"
+            )));
+        };
+        let same_origin = url.scheme() == expected.scheme()
+            && url.host_str() == expected.host_str()
+            && url.port_or_known_default() == expected.port_or_known_default();
+        if !same_origin {
+            return Err(PlatformError::Internal(anyhow::anyhow!(
+                "snapshot download URL origin {:?} is not OUTER_NOITE_OBJECT_ENDPOINT {:?}",
+                url.origin().ascii_serialization(),
+                expected.origin().ascii_serialization()
+            )));
+        }
+        Ok(url)
+    }
+
+    /// Test-only: point the presigned-download validator at an endpoint.
+    #[cfg(test)]
+    pub fn with_object_endpoint(mut self, endpoint: &str) -> Self {
+        self.object_endpoint = Some(reqwest::Url::parse(endpoint).expect("test endpoint"));
+        self
     }
 
     /// True when `owner_id` is in the dogfood set.
@@ -1175,6 +1240,7 @@ mod tests {
             api_base: "http://127.0.0.1:8080".to_string(),
             grant_file: path,
             dogfood_accounts: Vec::new(),
+            object_endpoint: None,
         };
         let err = NoitePlatform::new(&cfg).unwrap_err();
         assert!(

@@ -30,6 +30,7 @@ fn contract_client() -> Option<NoitePlatform> {
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
         grant_file: PathBuf::from(grant_file),
         dogfood_accounts: Vec::new(),
+        object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
     };
     Some(
         NoitePlatform::new(&cfg)
@@ -751,27 +752,50 @@ async fn data_scopes_gate_reads_writes_and_cross_project() {
     client.delete_project(&b).await.ok();
 }
 
-/// Full data round trip through the adapter against a deployed project:
-/// `OUTER_NOITE_DATA_PROJECT=<project id>` and (optionally)
-/// `OUTER_NOITE_DATA_SLUG=<slug>`. Point it at a disposable CI fixture whose
-/// sample app binds D1 `demo`, R2 `uploads` and a Durable Object class; the
-/// probe creates and drops its own `outer_contract_probe` table and prefix.
+/// Full data round trip through the adapter against a project the live job
+/// provisioned and deployed from `e2e/noite-data-fixture`:
+/// `OUTER_NOITE_DATA_PROJECT=<project id>` (+ optional slug) and
+/// `OUTER_NOITE_OBJECT_ENDPOINT` for the snapshot download. With
+/// `OUTER_NOITE_DATA_REQUIRED` set, missing setup fails instead of skipping.
 #[tokio::test]
 #[ignore]
 async fn data_round_trip_on_a_deployed_project() {
     use outer::platform::data;
+    let required = std::env::var("OUTER_NOITE_DATA_REQUIRED").is_ok();
     let Some(client) = contract_client() else {
+        assert!(
+            !required,
+            "OUTER_NOITE_DATA_REQUIRED is set but the Noite client is not configured"
+        );
         return;
     };
-    let Ok(project_id) = std::env::var("OUTER_NOITE_DATA_PROJECT") else {
-        return;
+    let project_id = match std::env::var("OUTER_NOITE_DATA_PROJECT") {
+        Ok(id) => id,
+        Err(_) => {
+            assert!(
+                !required,
+                "OUTER_NOITE_DATA_REQUIRED is set but OUTER_NOITE_DATA_PROJECT is missing"
+            );
+            return;
+        }
     };
+    if required {
+        assert!(
+            std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").is_ok(),
+            "OUTER_NOITE_DATA_REQUIRED needs OUTER_NOITE_OBJECT_ENDPOINT for the snapshot download"
+        );
+    }
     let project = ProjectRef {
         app_id: "contract".to_string(),
         slug: std::env::var("OUTER_NOITE_DATA_SLUG").unwrap_or_else(|_| "contract".to_string()),
-        noite_project_id: Some(project_id.clone()),
+        noite_project_id: Some(project_id),
     };
     let label = "contract:data";
+    eprintln!(
+        "contract: project {} ({})",
+        project.noite_project_id.as_deref().unwrap_or("?"),
+        project.slug
+    );
 
     let dbs = data::d1_databases(&client, &project, label)
         .await
@@ -781,43 +805,71 @@ async fn data_round_trip_on_a_deployed_project() {
         "deployed fixture must bind D1 demo, got {dbs:?}"
     );
 
+    // Fail before the destructive part when the deploy did not apply the
+    // fixture migration (a build that dropped D1 must not look like a skip).
+    let tables = data::d1_tables(&client, &project, "demo", label)
+        .await
+        .expect("d1_tables failed");
+    assert!(
+        tables.1.iter().any(|t| t.name == "data_probe"),
+        "deploy did not apply the fixture D1 migration: {:?}",
+        tables.1
+    );
+
+    // A clean table makes the restore assertion deterministic across reruns
+    // against the same fixture project.
     data::d1_query(
         &client,
         &project,
         "demo",
-        "CREATE TABLE IF NOT EXISTS outer_contract_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+        "DROP TABLE IF EXISTS outer_contract_probe",
+        10,
+        label,
+    )
+    .await
+    .expect("drop stale probe table failed");
+    data::d1_query(
+        &client,
+        &project,
+        "demo",
+        "CREATE TABLE outer_contract_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
         10,
         label,
     )
     .await
     .expect("create probe table failed");
-
-    let tables = data::d1_tables(&client, &project, "demo", label)
-        .await
-        .expect("d1_tables failed");
-    assert!(
-        tables.1.iter().any(|t| t.name == "outer_contract_probe"),
-        "probe table missing from listing: {:?}",
-        tables.1
-    );
     let schema = data::d1_schema(&client, &project, "demo", "outer_contract_probe", label)
         .await
         .expect("d1_schema failed");
     assert!(schema.columns.iter().any(|c| c.name == "note"));
 
-    let write = data::D1WriteBody {
+    // Curated insert: the row the snapshot must later restore.
+    let insert = |note: &str| data::D1WriteBody {
         op: "insert".to_string(),
         table: "outer_contract_probe".to_string(),
         key: serde_json::Map::new(),
         values: serde_json::Map::from_iter([(
             "note".to_string(),
-            serde_json::Value::String("probe".to_string()),
+            serde_json::Value::String(note.to_string()),
         )]),
     };
-    data::d1_write(&client, &project, "demo", &write, label)
+    data::d1_write(&client, &project, "demo", &insert("before-snapshot"), label)
         .await
-        .expect("d1_write failed");
+        .expect("d1_write before-snapshot failed");
 
+    let snap = data::snapshot_create(&client, &project, "demo", Some("contract probe"), label)
+        .await
+        .expect("snapshot_create failed");
+    let listed = data::snapshot_list(&client, &project, "demo", label)
+        .await
+        .expect("snapshot_list failed");
+    assert!(listed.iter().any(|s| s.id == snap.id));
+
+    // Destructive change after the snapshot: insert an extra row and delete
+    // the snapshot's row through the curated path.
+    data::d1_write(&client, &project, "demo", &insert("after-snapshot"), label)
+        .await
+        .expect("d1_write after-snapshot failed");
     let page = data::d1_rows(
         &client,
         &project,
@@ -830,14 +882,14 @@ async fn data_round_trip_on_a_deployed_project() {
             filters: vec![data::D1FilterQuery {
                 column: "note".to_string(),
                 op: "eq".to_string(),
-                value: "probe".to_string(),
+                value: "before-snapshot".to_string(),
             }],
             search: String::new(),
         },
         label,
     )
     .await
-    .expect("d1_rows failed");
+    .expect("d1_rows before delete failed");
     let id_column = page
         .columns
         .iter()
@@ -853,6 +905,7 @@ async fn data_round_trip_on_a_deployed_project() {
             )])
         })
         .collect();
+    assert_eq!(keys.len(), 1, "expected exactly the snapshot row");
     let deleted = data::d1_delete_rows(
         &client,
         &project,
@@ -866,7 +919,60 @@ async fn data_round_trip_on_a_deployed_project() {
     .await
     .expect("d1_delete_rows failed");
     assert_eq!(deleted, 1, "expected one deleted probe row");
+    let before_restore = probe_notes(&client, &project, label).await;
+    eprintln!("contract: notes after destructive change = {before_restore:?}");
+    assert_eq!(
+        before_restore,
+        vec!["after-snapshot".to_string()],
+        "the destructive delete/insert must be visible before the restore"
+    );
 
+    // Restore, then re-query: the snapshot's row is back and the later insert
+    // is gone (the whole table is rewound, not just the deleted row).
+    let restored = data::snapshot_restore(&client, &project, "demo", &snap.id, label)
+        .await
+        .expect("snapshot_restore failed");
+    assert_eq!(restored.restored.id, snap.id);
+    assert_ne!(restored.pre_restore.id, snap.id);
+    let after_restore = probe_notes(&client, &project, label).await;
+    eprintln!(
+        "contract: restore of {} (safety net {}) -> notes {after_restore:?}",
+        restored.restored.id, restored.pre_restore.id
+    );
+    assert_eq!(
+        after_restore,
+        vec!["before-snapshot".to_string()],
+        "restore did not put the pre-snapshot rows back"
+    );
+
+    // Download the dump through Outer's validated, unauthenticated client:
+    // bytes arrive and match the stored size.
+    let download = data::snapshot_download(&client, &project, "demo", &snap.id, label)
+        .await
+        .expect("snapshot_download failed");
+    assert!(!download.download_url.is_empty());
+    let bytes = data::snapshot_bytes(&client, &download)
+        .await
+        .expect("snapshot_bytes failed");
+    assert!(!bytes.is_empty(), "snapshot dump came back empty");
+    assert_eq!(
+        bytes.len() as i64,
+        download.snapshot.size_bytes,
+        "snapshot size disagrees with the downloaded bytes"
+    );
+    assert!(
+        bytes
+            .windows(b"before-snapshot".len())
+            .any(|window| window == b"before-snapshot"),
+        "downloaded dump does not contain the snapshot's row"
+    );
+    eprintln!(
+        "contract: dump {} bytes (advertised {}), contains the snapshot row",
+        bytes.len(),
+        download.snapshot.size_bytes
+    );
+
+    // Raw query still works after the restore and rewinds the table.
     let raw = data::d1_query(
         &client,
         &project,
@@ -878,26 +984,9 @@ async fn data_round_trip_on_a_deployed_project() {
     .await
     .expect("raw query failed");
     assert_eq!(raw.columns, vec!["n"]);
+    assert_eq!(raw.rows, vec![vec![Some("1".to_string())]]);
 
-    // Snapshots: create, list, download URL, restore (the safety net lands
-    // in `pre_restore`).
-    let snap = data::snapshot_create(&client, &project, "demo", Some("contract probe"), label)
-        .await
-        .expect("snapshot_create failed");
-    let listed = data::snapshot_list(&client, &project, "demo", label)
-        .await
-        .expect("snapshot_list failed");
-    assert!(listed.iter().any(|s| s.id == snap.id));
-    let download = data::snapshot_download(&client, &project, "demo", &snap.id, label)
-        .await
-        .expect("snapshot_download failed");
-    assert!(!download.download_url.is_empty());
-    let restored = data::snapshot_restore(&client, &project, "demo", &snap.id, label)
-        .await
-        .expect("snapshot_restore failed");
-    assert_eq!(restored.restored.id, snap.id);
-
-    // R2: upload, list with a prefix, preview, delete.
+    // R2: upload, list with a prefix, preview, raw bytes, delete.
     let key = "outer-contract/probe.txt";
     let uploaded = data::r2_upload(
         &client,
@@ -955,4 +1044,22 @@ async fn data_round_trip_on_a_deployed_project() {
     )
     .await
     .ok();
+}
+
+/// The probe table's `note` column in insertion order.
+async fn probe_notes(client: &NoitePlatform, project: &ProjectRef, label: &str) -> Vec<String> {
+    let page = outer::platform::data::d1_query(
+        client,
+        project,
+        "demo",
+        "SELECT note FROM outer_contract_probe ORDER BY id",
+        10,
+        label,
+    )
+    .await
+    .expect("re-query probe notes failed");
+    page.rows
+        .iter()
+        .map(|row| row.first().cloned().flatten().unwrap_or_default())
+        .collect()
 }

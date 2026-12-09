@@ -26,6 +26,63 @@ const READ: &[&str] = &["project:data:read"];
 /// The scope every mutation takes (including raw queries; see module docs).
 const WRITE: &[&str] = &["project:data:write"];
 
+/// Backstop for `/v2` JSON bodies: Noite caps these itself (raw query 256 KiB,
+/// rows 100 rows, preview text 256 KiB); a larger body means a broken or
+/// hostile peer, so the adapter stops before buffering it.
+const JSON_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest R2 object body the console will buffer for a raw download. Matches
+/// the native console's `R2_RAW_CAP` and Noite's default download cap (64 MiB).
+pub const R2_RAW_MAX_BYTES: u64 = 67_108_864;
+/// Largest D1 snapshot body Outer will buffer. Noite stores only dumps at or
+/// under `NOITE_SNAPSHOT_MAX_BYTES` (default 32 MiB), so a bigger body is a
+/// protocol violation and is refused instead of buffered.
+pub const SNAPSHOT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The presigned-download client: unauthenticated, no redirects (a presigned
+/// URL must not bounce the request elsewhere), no ambient headers, and a
+/// transfer-sized timeout.
+fn presign_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(180))
+            .build()
+            .expect("building the presigned-download client")
+    })
+}
+
+/// Read a response body in bounded chunks: refuse before growing the buffer
+/// past `cap`, including when `Content-Length` already exceeds it.
+async fn read_bounded(
+    mut res: reqwest::Response,
+    cap: u64,
+    what: &str,
+) -> Result<Vec<u8>, PlatformError> {
+    if let Some(len) = res.content_length() {
+        if len > cap {
+            return Err(PlatformError::Internal(anyhow!(
+                "{what} is too large: {len} bytes exceeds the {cap}-byte cap"
+            )));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|err| PlatformError::Transport(trim_transport(&err)))?
+    {
+        let next = body.len() as u64 + chunk.len() as u64;
+        if next > cap {
+            return Err(PlatformError::Internal(anyhow!(
+                "{what} is too large: body exceeds the {cap}-byte cap"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Audit labels (Noite's trace names the Outer surface that acted).
 pub const LBL_CONSOLE_READ: &str = "console:data";
 pub const LBL_CONSOLE_WRITE: &str = "console:data:write";
@@ -203,6 +260,7 @@ async fn get_bytes(
     query: &[(&str, String)],
     scopes: &[&str],
     label: &str,
+    cap: u64,
 ) -> Result<(Option<String>, Vec<u8>), PlatformError> {
     let grant = noite.mint_grant(project, scopes, label).await?;
     let url = build_url(noite.api_base(), path, query);
@@ -221,21 +279,14 @@ async fn get_bytes(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|err| PlatformError::Transport(trim_transport(&err)))?
-        .to_vec();
+    let bytes = read_bounded(res, cap, "object download").await?;
     Ok((content_type, bytes))
 }
 
 async fn decode<T: serde::de::DeserializeOwned>(
     res: reqwest::Response,
 ) -> Result<T, PlatformError> {
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+    let bytes = read_bounded(res, JSON_MAX_BYTES, "noite response").await?;
     serde_json::from_slice(&bytes)
         .map_err(|err| PlatformError::Transport(format!("decoding noite response: {err}")))
 }
@@ -893,19 +944,17 @@ pub async fn snapshot_bytes(
     noite: &NoitePlatform,
     download: &SnapshotDownload,
 ) -> Result<Vec<u8>, PlatformError> {
-    let res = noite
-        .http()
-        .get(&download.download_url)
-        .timeout(Duration::from_secs(180))
+    // The URL comes from Noite, but Outer verifies its origin against
+    // OUTER_NOITE_OBJECT_ENDPOINT before any request. The presign client is
+    // unauthenticated, sends no ambient headers and does not follow 3xx.
+    let url = noite.presigned_url(&download.download_url)?;
+    let res = presign_client()
+        .get(url)
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
     let res = super::noite::check_ok(res).await?;
-    Ok(res
-        .bytes()
-        .await
-        .map_err(|err| PlatformError::Transport(trim_transport(&err)))?
-        .to_vec())
+    read_bounded(res, SNAPSHOT_MAX_BYTES, "snapshot dump").await
 }
 
 pub async fn snapshot_restore(
@@ -1061,7 +1110,16 @@ pub async fn r2_raw(
     label: &str,
 ) -> Result<(Option<String>, Vec<u8>), PlatformError> {
     let path = format!("{}/raw", object_path(project, bucket)?);
-    get_bytes(noite, project, &path, &[("key", encode(key))], READ, label).await
+    get_bytes(
+        noite,
+        project,
+        &path,
+        &[("key", encode(key))],
+        READ,
+        label,
+        R2_RAW_MAX_BYTES,
+    )
+    .await
 }
 
 pub async fn r2_upload(
@@ -1331,6 +1389,207 @@ mod tests {
         .unwrap();
         assert_eq!(wire.snapshot.id, "s1");
         assert_eq!(wire.download_url, "http://example/dump.sql");
+    }
+
+    async fn spawn_stub(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn bounded_read_accepts_under_the_cap() {
+        use axum::body::Body;
+        use axum::routing::get;
+        let app = axum::Router::new().route("/small", get(|| async { Body::from(vec![b'y'; 10]) }));
+        let base = spawn_stub(app).await;
+        let res = reqwest::get(format!("{base}/small")).await.expect("get");
+        let body = read_bounded(res, 64, "probe").await.expect("under cap");
+        assert_eq!(body.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn bounded_read_refuses_a_chunked_oversized_body() {
+        use axum::body::Body;
+        use axum::routing::get;
+        let app = axum::Router::new().route(
+            "/big",
+            get(|| async {
+                let chunks = futures::stream::iter(
+                    (0..3).map(|_| Ok::<Vec<u8>, std::io::Error>(vec![b'x'; 40])),
+                );
+                Body::from_stream(chunks)
+            }),
+        );
+        let base = spawn_stub(app).await;
+        let res = reqwest::get(format!("{base}/big")).await.expect("get");
+        let err = read_bounded(res, 64, "probe")
+            .await
+            .expect_err("oversized chunked body must be refused");
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn both_clients_refuse_to_follow_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/redirect",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::FOUND, [("location", "/target")])
+                }),
+            )
+            .route(
+                "/target",
+                axum::routing::get(move || {
+                    let seen = seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        "followed"
+                    }
+                }),
+            );
+        let base = spawn_stub(app).await;
+        let platform = NoitePlatform::for_tests(&base);
+        let api = platform
+            .http()
+            .get(format!("{base}/redirect"))
+            .send()
+            .await
+            .expect("api redirect probe");
+        assert_eq!(api.status().as_u16(), 302);
+        let presigned = presign_client()
+            .get(format!("{base}/redirect"))
+            .send()
+            .await
+            .expect("presign redirect probe");
+        assert_eq!(presigned.status().as_u16(), 302);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "a client followed a redirect"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_client_refuses_to_follow_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/redirect",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::FOUND, [("location", "/target")])
+                }),
+            )
+            .route(
+                "/target",
+                axum::routing::get(move || {
+                    let seen = seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        "followed"
+                    }
+                }),
+            );
+        let base = spawn_stub(app).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let grant_file = dir.path().join("grant");
+        std::fs::write(&grant_file, "service-bearer").expect("write grant");
+        let cfg = crate::config::NoiteConfig {
+            api_base: base.clone(),
+            grant_file,
+            dogfood_accounts: Vec::new(),
+            object_endpoint: None,
+        };
+        let platform = NoitePlatform::new(&cfg).expect("build production client");
+        let res = platform
+            .http()
+            .get(format!("{base}/redirect"))
+            .send()
+            .await
+            .expect("redirect probe");
+        assert_eq!(res.status().as_u16(), 302);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "client followed a redirect");
+    }
+
+    #[test]
+    fn presigned_urls_must_match_the_configured_origin() {
+        let platform = NoitePlatform::for_tests("http://127.0.0.1:8080")
+            .with_object_endpoint("http://127.0.0.1:9000");
+        platform
+            .presigned_url("http://127.0.0.1:9000/bucket/key.sql?X-Amz-Signature=abc")
+            .expect("same origin must pass");
+        for bad in [
+            "http://127.0.0.1:9001/bucket/key.sql",
+            "http://evil.example:9000/bucket/key.sql",
+            "https://127.0.0.1:9000/bucket/key.sql",
+            "ftp://127.0.0.1:9000/bucket/key.sql",
+            "http://user:pass@127.0.0.1:9000/bucket/key.sql",
+            "not a url",
+        ] {
+            assert!(
+                platform.presigned_url(bad).is_err(),
+                "accepted invalid presigned URL {bad}"
+            );
+        }
+        // Unset config fails closed, even for an otherwise plausible URL.
+        assert!(NoitePlatform::for_tests("http://127.0.0.1:8080")
+            .presigned_url("http://127.0.0.1:9000/bucket/key.sql")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_bytes_does_not_follow_a_presigned_redirect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/dump",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::FOUND, [("location", "/target")])
+                }),
+            )
+            .route(
+                "/target",
+                axum::routing::get(move || {
+                    let seen = seen.clone();
+                    async move {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        "dump"
+                    }
+                }),
+            );
+        let base = spawn_stub(app).await;
+        let platform = NoitePlatform::for_tests(&base).with_object_endpoint(&base);
+        let download = SnapshotDownload {
+            snapshot: Snapshot {
+                id: "s1".into(),
+                database: "demo".into(),
+                note: String::new(),
+                created_at: "2026-12-09T00:00:00Z".into(),
+                size_bytes: 1,
+            },
+            download_url: format!("{base}/dump"),
+            expires_at: "2026-12-09T01:00:00Z".into(),
+        };
+        let err = snapshot_bytes(&platform, &download)
+            .await
+            .expect_err("a redirect must be an error, not followed");
+        assert!(err.to_string().contains("302"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]

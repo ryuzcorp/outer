@@ -165,9 +165,21 @@ jobs:
           umask 077
           printf '%s' "$bearer" > /tmp/outer-ci-noite-grant
           chmod 600 /tmp/outer-ci-noite-grant
+      # Provision and deploy a real hosted project, then hand its id to the
+      # probes. This step failing (or the project lacking D1 `demo`) fails the
+      # job: the data round trip must never pass by skipping.
+      - name: Seed and deploy the data fixture
+        run: |
+          e2e/noite-data-seed.sh \
+            http://127.0.0.1:8080 /tmp/outer-ci-noite-grant e2e/noite-data-fixture \
+            >> "$GITHUB_ENV"
       - name: Run contract probes
         env:
           CARGO_TERM_COLOR: always
+          # The compose advertises Noite's S3_PUBLIC_ENDPOINT at this origin;
+          # Outer refuses snapshot downloads from anywhere else.
+          OUTER_NOITE_OBJECT_ENDPOINT: http://127.0.0.1:9000
+          OUTER_NOITE_DATA_REQUIRED: "1"
         run: |
           OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
             cargo test --locked --test noite_contract -- --ignored

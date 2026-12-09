@@ -421,6 +421,13 @@ pub struct NoiteConfig {
     /// comma-separated account ids, default empty): the dogfood set. Until
     /// the phase-3 gate passes this is the owner's account(s) only.
     pub dogfood_accounts: Vec<String>,
+    /// Expected origin of hosted snapshot download URLs
+    /// (`OUTER_NOITE_OBJECT_ENDPOINT`, no default): Noite's configured
+    /// `S3_PUBLIC_ENDPOINT`. A presigned download for a different origin is
+    /// refused, so a misdirected or compromised `downloadUrl` cannot make
+    /// Outer fetch an arbitrary host. Unset refuses snapshot downloads
+    /// (listing/creating/restoring still work).
+    pub object_endpoint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -860,6 +867,12 @@ impl Config {
                             .to_string(),
                     );
                 }
+                if get("OUTER_NOITE_OBJECT_ENDPOINT").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_OBJECT_ENDPOINT is set but OUTER_NOITE_GRANT_FILE is not: the object endpoint is part of the hosted Noite setup"
+                            .to_string(),
+                    );
+                }
                 None
             }
             Some(path) => {
@@ -896,6 +909,25 @@ impl Config {
                         ));
                     }
                 }
+                // The presigned snapshot download origin Outer will fetch
+                // from. Parsed here like Noite's own `S3_PUBLIC_ENDPOINT`
+                // check, so a typo fails the boot instead of every download.
+                let object_endpoint = get("OUTER_NOITE_OBJECT_ENDPOINT")
+                    .map(str::trim)
+                    .filter(|endpoint| !endpoint.is_empty())
+                    .map(str::to_string);
+                if let Some(endpoint) = &object_endpoint {
+                    match url::Url::parse(endpoint) {
+                        Ok(url)
+                            if matches!(url.scheme(), "http" | "https")
+                                && url.host_str().is_some()
+                                && url.username().is_empty()
+                                && url.password().is_none() => {}
+                        _ => problems.push(format!(
+                            "OUTER_NOITE_OBJECT_ENDPOINT={endpoint:?} must be an http(s) URL with a host and no credentials (Noite's S3_PUBLIC_ENDPOINT)"
+                        )),
+                    }
+                }
                 Some(NoiteConfig {
                     api_base,
                     grant_file: PathBuf::from(path),
@@ -907,6 +939,7 @@ impl Config {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default(),
+                    object_endpoint,
                 })
             }
         };

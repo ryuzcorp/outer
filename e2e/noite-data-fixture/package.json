@@ -1,0 +1,8 @@
+{
+  "name": "outer-noite-data-fixture",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "cf": "1.0.0-beta.30"
+  }
+}
