@@ -1072,6 +1072,8 @@ mod tests {
             notify_owner: true,
             notify_token_gen: 0,
             browser_telemetry: false,
+            platform: crate::platform::PlatformKind::Native,
+            noite_project_id: None,
             created_at: 0,
             always_on: false,
             preview_sha: None,

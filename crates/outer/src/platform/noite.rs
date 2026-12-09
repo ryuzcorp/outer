@@ -1,0 +1,422 @@
+//! The hosted Noite backend (stack spec §4): `POST /v2/projects`,
+//! label-filtered `GET /v2/projects`, `DELETE /v2/projects/{id}` and
+//! `POST /v2/grants`, all against the loopback API with the long-lived
+//! service grant. The bearer travels in the `Authorization` header only:
+//! it is never logged, never appears in errors, and [`NoitePlatform`]
+//! redacts it from `Debug`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use super::{CreateProject, Platform, PlatformError, ProjectGrant, ProjectRef};
+
+/// Grant TTL requested on every mint (seconds): the Noite ceiling
+/// (`MAX_GRANT_TTL_SECS`). Entries stay cached for 80% of it.
+const GRANT_TTL_SECS: i64 = 900;
+/// Cached entries are reused while at least this share of the TTL remains.
+const GRANT_FRESH_SHARE: f64 = 0.8;
+/// One user action, one label: the audit trail names what the grant was for.
+const LABEL_MAX_BYTES: usize = 64;
+
+/// What scopes a minted grant may carry is Noite's call (`/v2` refuses the
+/// rest); the client only forwards the caller's list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GrantKey {
+    project_id: String,
+    scopes: Vec<String>,
+    label: String,
+}
+
+struct CachedGrant {
+    bearer: String,
+    fresh_until: Instant,
+}
+
+#[derive(Default)]
+struct GrantCache {
+    entries: HashMap<GrantKey, CachedGrant>,
+}
+
+impl GrantCache {
+    fn get(&self, key: &GrantKey) -> Option<&str> {
+        self.entries
+            .get(key)
+            .and_then(|entry| (Instant::now() < entry.fresh_until).then_some(entry.bearer.as_str()))
+    }
+
+    fn put(&mut self, key: GrantKey, bearer: String) {
+        let fresh_for = Duration::from_secs_f64(GRANT_TTL_SECS as f64 * GRANT_FRESH_SHARE);
+        self.entries.insert(
+            key,
+            CachedGrant {
+                bearer,
+                fresh_until: Instant::now() + fresh_for,
+            },
+        );
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteProject {
+    id: String,
+    slug: String,
+    #[serde(default)]
+    labels: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectPage {
+    #[serde(default)]
+    projects: Vec<NoiteProject>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateProjectBody {
+    slug: String,
+    name: String,
+    labels: HashMap<String, String>,
+    idempotency_key: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchLabelsBody {
+    #[serde(default)]
+    set: HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MintGrantBody {
+    project_id: String,
+    scopes: Vec<String>,
+    ttl_secs: i64,
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MintedGrant {
+    bearer: String,
+}
+
+/// The hosted Noite client: loopback `/v2` with the service grant.
+/// Build once from [`crate::config::NoiteConfig`]; share by reference.
+/// Clone shares the grant cache (one mint budget per client).
+#[derive(Clone)]
+pub struct NoitePlatform {
+    client: reqwest::Client,
+    api_base: String,
+    service_bearer: String,
+    dogfood_accounts: HashSet<String>,
+    grants: std::sync::Arc<tokio::sync::Mutex<GrantCache>>,
+}
+
+impl NoitePlatform {
+    /// Read the service bearer from `cfg.grant_file` and build the client.
+    /// Refuses an empty file: a missing bearer must fail the boot, never
+    /// silently run unscoped. The path may appear in errors; the bearer
+    /// never does.
+    pub fn new(cfg: &crate::config::NoiteConfig) -> anyhow::Result<Self> {
+        let bearer = std::fs::read_to_string(&cfg.grant_file)
+            .map_err(|err| anyhow::anyhow!("reading {}: {err:#}", cfg.grant_file.display()))?
+            .trim()
+            .to_string();
+        anyhow::ensure!(
+            !bearer.is_empty(),
+            "empty bearer in {}",
+            cfg.grant_file.display()
+        );
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|err| anyhow::anyhow!("building the noite client: {err:#}"))?,
+            api_base: cfg.api_base.trim_end_matches('/').to_string(),
+            service_bearer: bearer,
+            dogfood_accounts: cfg.dogfood_accounts.iter().cloned().collect(),
+            grants: std::sync::Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
+        })
+    }
+
+    /// True when `owner_id` is in the dogfood set.
+    pub fn dogfood_for(&self, owner_id: &str) -> bool {
+        self.dogfood_accounts.contains(owner_id)
+    }
+
+    /// Upsert `set` on the project's labels (service principal). Used to
+    /// record `outer.app=<app id>` after create.
+    pub async fn set_labels(
+        &self,
+        project_id: &str,
+        set: HashMap<String, String>,
+    ) -> Result<(), PlatformError> {
+        let url = format!("{}/v2/projects/{project_id}/labels", self.api_base);
+        let res = self
+            .client
+            .patch(&url)
+            .bearer_auth(&self.service_bearer)
+            .json(&PatchLabelsBody { set })
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        check_ok(res).await?;
+        Ok(())
+    }
+
+    async fn get_projects(&self, label: &str) -> Result<Vec<NoiteProject>, PlatformError> {
+        // `label` is `key=value` with caller ids; encode it into the URL
+        // directly (reqwest is built without the query serializer here).
+        let encoded: String =
+            percent_encoding::utf8_percent_encode(label, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
+        let url = format!("{}/v2/projects?label={encoded}", self.api_base);
+        let res = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.service_bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let page: ProjectPage = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(page.projects)
+    }
+
+    /// The raw mint: `POST /v2/grants` with no cache. The cached path is
+    /// the [`Platform::mint_grant`] impl below; tests and probes that must
+    /// observe the server use this one.
+    pub async fn mint_grant_uncached(
+        &self,
+        project_id: &str,
+        scopes: &[&str],
+        label: &str,
+    ) -> Result<ProjectGrant, PlatformError> {
+        let url = format!("{}/v2/grants", self.api_base);
+        let body = MintGrantBody {
+            project_id: project_id.to_string(),
+            scopes: scopes.iter().map(ToString::to_string).collect(),
+            ttl_secs: GRANT_TTL_SECS,
+            label: label.chars().take(LABEL_MAX_BYTES).collect(),
+        };
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.service_bearer)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let minted: MintedGrant = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(ProjectGrant {
+            bearer: minted.bearer,
+            expires_at: Instant::now() + Duration::from_secs(GRANT_TTL_SECS as u64),
+        })
+    }
+}
+
+/// Never log the bearer — not even inside a `Debug`.
+impl std::fmt::Debug for NoitePlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoitePlatform")
+            .field("api_base", &self.api_base)
+            .field("dogfood_accounts", &self.dogfood_accounts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Platform for NoitePlatform {
+    async fn create_project(&self, req: CreateProject<'_>) -> Result<ProjectRef, PlatformError> {
+        let url = format!("{}/v2/projects", self.api_base);
+        let body = CreateProjectBody {
+            slug: req.slug.to_string(),
+            name: req.name.unwrap_or(req.slug).to_string(),
+            labels: HashMap::from([("outer.owner".to_string(), req.owner_id.to_string())]),
+            // One owner holds one live slug, so the key is stable across
+            // retries of the same create and distinct across apps.
+            idempotency_key: format!("outer-create-{}-{}", req.owner_id, req.slug),
+        };
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.service_bearer)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let project: NoiteProject = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(ProjectRef {
+            app_id: project.labels.get("outer.app").cloned().unwrap_or_default(),
+            slug: project.slug,
+            noite_project_id: Some(project.id),
+        })
+    }
+
+    async fn list_projects(&self, owner_id: &str) -> Result<Vec<ProjectRef>, PlatformError> {
+        let projects = self
+            .get_projects(&format!("outer.owner={owner_id}"))
+            .await?;
+        Ok(projects
+            .into_iter()
+            .map(|project| ProjectRef {
+                app_id: project
+                    .labels
+                    .get("outer.app")
+                    .cloned()
+                    .unwrap_or_else(|| project.id.clone()),
+                slug: project.slug,
+                noite_project_id: Some(project.id),
+            })
+            .collect())
+    }
+
+    async fn delete_project(&self, project: &ProjectRef) -> Result<(), PlatformError> {
+        let Some(id) = project.noite_project_id.as_deref() else {
+            return Err(PlatformError::Internal(anyhow::anyhow!(
+                "native project {} has no hosted id",
+                project.slug
+            )));
+        };
+        let url = format!("{}/v2/projects/{id}", self.api_base);
+        let res = self
+            .client
+            .delete(&url)
+            .bearer_auth(&self.service_bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        check_ok(res).await?;
+        Ok(())
+    }
+
+    async fn mint_grant(
+        &self,
+        project: &ProjectRef,
+        scopes: &[&str],
+        label: &str,
+    ) -> Result<ProjectGrant, PlatformError> {
+        let Some(id) = project.noite_project_id.as_deref() else {
+            return Err(PlatformError::Internal(anyhow::anyhow!(
+                "cannot mint a grant for a native project"
+            )));
+        };
+        let mut sorted: Vec<String> = scopes.iter().map(ToString::to_string).collect();
+        sorted.sort();
+        let key = GrantKey {
+            project_id: id.to_string(),
+            scopes: sorted.clone(),
+            label: label.to_string(),
+        };
+        if let Some(hit) = self.grants.lock().await.get(&key) {
+            return Ok(ProjectGrant {
+                bearer: hit.to_string(),
+                expires_at: Instant::now() + Duration::from_secs(GRANT_TTL_SECS as u64),
+            });
+        }
+        let grant = self
+            .mint_grant_uncached(
+                id,
+                &sorted.iter().map(String::as_str).collect::<Vec<_>>(),
+                label,
+            )
+            .await?;
+        self.grants.lock().await.put(key, grant.bearer.clone());
+        Ok(grant)
+    }
+}
+
+/// Accept any 2xx (create answers 201, replayed idempotent creates and
+/// deletes their own codes); anything else becomes `Api` with Noite's
+/// `{code, message}` body, truncated. The bearer is never in the URL or
+/// the body, so it cannot leak here.
+async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response, PlatformError> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    let message = res
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| {
+            body.get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("request failed with {status}"));
+    let mut message = message.chars().take(300).collect::<String>();
+    if message.is_empty() {
+        message = format!("request failed with {status}");
+    }
+    Err(PlatformError::Api {
+        status: status.as_u16(),
+        message,
+    })
+}
+
+/// Transport errors render long (URLs, timeouts); keep the first line.
+fn trim_transport(err: &reqwest::Error) -> String {
+    err.to_string()
+        .lines()
+        .next()
+        .unwrap_or("request failed")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_the_bearer() {
+        let platform = NoitePlatform {
+            client: reqwest::Client::new(),
+            api_base: "http://127.0.0.1:8080".to_string(),
+            service_bearer: "outer-test-bearer-abcdef".to_string(),
+            dogfood_accounts: HashSet::new(),
+            grants: std::sync::Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
+        };
+        let rendered = format!("{platform:?}");
+        assert!(
+            !rendered.contains("outer-test-bearer-abcdef"),
+            "bearer leaked: {rendered}"
+        );
+        assert!(rendered.contains("127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn cache_reuses_a_fresh_grant() {
+        let mut cache = GrantCache::default();
+        let key = GrantKey {
+            project_id: "p1".to_string(),
+            scopes: vec!["project:read".to_string()],
+            label: "mcp:commit".to_string(),
+        };
+        assert!(cache.get(&key).is_none());
+        cache.put(key.clone(), "bearer-1".to_string());
+        assert_eq!(cache.get(&key), Some("bearer-1"));
+        // A different label is a different budget line: no cross-talk.
+        let other = GrantKey {
+            label: "mcp:db".to_string(),
+            ..key.clone()
+        };
+        assert!(other != key);
+        assert!(cache.get(&other).is_none());
+    }
+}

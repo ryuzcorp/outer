@@ -34,6 +34,7 @@ pub mod notify;
 pub mod observe;
 pub mod ops;
 pub mod ops_alerts;
+pub mod platform;
 pub mod preview;
 pub mod secrets;
 pub mod seed;

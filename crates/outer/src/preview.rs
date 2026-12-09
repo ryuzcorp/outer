@@ -112,6 +112,8 @@ pub fn preview_app(app: &App) -> Option<App> {
         preview_port: None,
         preview_internal_port: None,
         browser_telemetry: app.browser_telemetry,
+        platform: app.platform,
+        noite_project_id: app.noite_project_id.clone(),
     })
 }
 
@@ -353,6 +355,8 @@ mod tests {
             notify_owner: true,
             notify_token_gen: 0,
             browser_telemetry: false,
+            platform: crate::platform::PlatformKind::Native,
+            noite_project_id: None,
             created_at: 500,
             always_on: false,
             preview_sha: Some("b".repeat(40)),

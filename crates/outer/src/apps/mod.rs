@@ -260,6 +260,13 @@ pub struct App {
     /// HTML pages and answers the `/_outer/b` beacon. `false` skips the
     /// injection and the beacon 204s without recording.
     pub browser_telemetry: bool,
+    /// Where the app's platform effects run (stack spec §7 phase 3):
+    /// `native` is today's local fleet/git/store; `noite` is the hosted
+    /// Noite project named by `noite_project_id`. Migration 0010 defaults
+    /// every existing row to `native`.
+    pub platform: crate::platform::PlatformKind,
+    /// The hosted Noite project id (`None` on native).
+    pub noite_project_id: Option<String>,
 }
 
 /// The free uid/port ranges one app takes its [`App::uid`], [`App::port`]
@@ -320,7 +327,7 @@ const APP_COLS: &str = "id, slug, owner_id, name, uid, port, internal_port, visi
     asleep_since, last_request_at, last_deploy_sha, last_activity_at, expired_at, \
     downgraded_stopped_at, created_at, always_on, access_mode, access_hash, access_version, \
     adults_only, notify_owner, notify_token_gen, preview_sha, preview_updated_at, \
-    preview_port, preview_internal_port, browser_telemetry";
+    preview_port, preview_internal_port, browser_telemetry, platform, noite_project_id";
 
 #[derive(Debug, sqlx::FromRow)]
 struct AppRow {
@@ -354,6 +361,8 @@ struct AppRow {
     preview_port: Option<i64>,
     preview_internal_port: Option<i64>,
     browser_telemetry: i64,
+    platform: String,
+    noite_project_id: Option<String>,
 }
 
 impl AppRow {
@@ -402,6 +411,8 @@ impl AppRow {
                 .transpose()
                 .context("preview port out of range")?,
             browser_telemetry: self.browser_telemetry != 0,
+            platform: crate::platform::PlatformKind::parse(&self.platform)?,
+            noite_project_id: self.noite_project_id,
         })
     }
 }
@@ -671,6 +682,10 @@ async fn create_inner(
         preview_internal_port: None,
         // Telemetry defaults on; the owner opts out per app.
         browser_telemetry: true,
+        // New rows are native; the dogfood provision flips its account's
+        // rows to `noite` right after (the flag lives with the caller).
+        platform: crate::platform::PlatformKind::Native,
+        noite_project_id: None,
     })
 }
 
