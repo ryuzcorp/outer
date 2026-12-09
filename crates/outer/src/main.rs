@@ -1382,7 +1382,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_look_tokens(look_tokens)
         .with_crawl_hooks(crawl_hooks)
         .with_access_key(access_key)
-        .with_age_key(age_key),
+        .with_age_key(age_key)
+        .with_platform_domain(config.domain.clone())
+        .with_edge_policy(config.edge_auth.is_some())
+        .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone())),
         config.domain.clone(),
     );
     tracing::info!(
