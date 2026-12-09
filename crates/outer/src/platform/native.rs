@@ -261,6 +261,17 @@ impl Platform for NativePlatform {
         let shown = local::show(&bare, sha, &[])
             .await
             .map_err(PlatformError::Internal)?;
+        // The local reader reports root-ness but not the parent sha; read
+        // it the same way the console diff route does.
+        let parents = if shown.root {
+            Vec::new()
+        } else {
+            local::parent_of(&bare, &shown.commit.sha)
+                .await
+                .map_err(PlatformError::Internal)?
+                .into_iter()
+                .collect()
+        };
         Ok(CommitDetail {
             commit: CommitSummary {
                 sha: shown.commit.sha,
@@ -283,6 +294,7 @@ impl Platform for NativePlatform {
             patch: shown.patch,
             truncated: shown.truncated,
             root: shown.root,
+            parents,
         })
     }
 

@@ -621,7 +621,8 @@ pub(crate) async fn diff_for(
         Err(res) => return *res,
     };
     if let crate::platform::Backend::Noite(..) = backend {
-        // Noite does not report the parent: callers only use it as a hint.
+        // Noite reports the parents on the detail summary; the first is the
+        // hint the caller diffs against (null for a root commit).
         return match backend
             .commit_detail(&raw, crate::mcp::tools::CONSOLE_READ_LABEL)
             .await
@@ -634,7 +635,7 @@ pub(crate) async fn diff_for(
                     "at": detail.commit.at,
                     "message": detail.commit.message,
                 },
-                "parent": Value::Null,
+                "parent": detail.parents.first().cloned().map(Value::from).unwrap_or(Value::Null),
                 "files": detail.files.iter().map(changed_json).collect::<Vec<_>>(),
                 "patch": detail.patch,
                 "truncated": detail.truncated,

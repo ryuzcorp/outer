@@ -180,6 +180,7 @@ struct NoiteSearch {
 #[serde(rename_all = "camelCase")]
 struct NoiteCommitSummary {
     sha: String,
+    parents: Vec<String>,
     author_name: String,
     author_email: String,
     authored_at: i64,
@@ -837,15 +838,15 @@ impl Platform for NoitePlatform {
         let detail: NoiteCommitDetail = self.get_json(&route, &[], &grant.bearer).await?;
         // Noite splits `%B` into `subject` + `body`; the local reader keeps
         // the whole trimmed body as the message, so rejoin them the way git
-        // lays them out (`subject`, blank, `body`). A root commit has no
-        // parent: Noite answers the patch against the empty tree without
-        // saying so, so `root` stays false here — callers only use it for a
-        // hint line.
+        // lays them out (`subject`, blank, `body`). `parents` rides on the
+        // detail summary, so a root commit (empty parents) reports `root`
+        // like the local reader does.
         let message = if detail.body.is_empty() {
             detail.commit.subject.clone()
         } else {
             format!("{}\n\n{}", detail.commit.subject, detail.body)
         };
+        let root = detail.commit.parents.is_empty();
         Ok(CommitDetail {
             commit: CommitSummary {
                 sha: detail.commit.sha,
@@ -857,7 +858,8 @@ impl Platform for NoitePlatform {
             files: detail.files.into_iter().map(changed_file).collect(),
             patch: detail.patch,
             truncated: detail.truncated,
-            root: false,
+            root,
+            parents: detail.commit.parents,
         })
     }
 

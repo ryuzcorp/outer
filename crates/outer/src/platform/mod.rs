@@ -191,7 +191,8 @@ pub struct ChangedFile {
 
 /// One commit with its files and unified patch: the metadata, every changed
 /// file (never cut), the patch (cut at the byte cap with `truncated` set),
-/// and whether this is a root commit (the patch shows the whole tree).
+/// whether this is a root commit (the patch shows the whole tree), and the
+/// commit's parents (empty for a root commit; callers use the first).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitDetail {
     pub commit: CommitSummary,
@@ -199,6 +200,7 @@ pub struct CommitDetail {
     pub patch: String,
     pub truncated: bool,
     pub root: bool,
+    pub parents: Vec<String>,
 }
 
 /// The changed files and unified patch between two commits: the resolved
