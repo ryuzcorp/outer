@@ -1210,13 +1210,24 @@ async fn api_secrets(
         Err(res) => return *res,
     };
     let app = authz.app;
-    match crate::secrets::list(&mcp.pool, &app.id).await {
-        Ok(secrets) => ok_json(json!({
-            "secrets": secrets.iter().map(|s| json!({
-                "name": s.name,
-                "updated_at": s.updated_at,
-            })).collect::<Vec<_>>(),
-        })),
+    let rows = match crate::platform::settings::for_app(mcp, &app) {
+        Ok(Some(hosted)) => hosted.list_env("console:secrets").await.map(|rows| {
+            rows.into_iter()
+                .map(|s| json!({"name": s.name, "updated_at": s.updated_at}))
+                .collect::<Vec<_>>()
+        }),
+        Ok(None) => crate::secrets::list(&mcp.pool, &app.id)
+            .await
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|s| json!({"name": s.name, "updated_at": s.updated_at}))
+                    .collect::<Vec<_>>()
+            })
+            .map_err(crate::platform::PlatformError::Internal),
+        Err(err) => Err(err),
+    };
+    match rows {
+        Ok(secrets) => ok_json(json!({"secrets": secrets})),
         Err(_) => nostore_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unavailable",

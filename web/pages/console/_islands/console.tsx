@@ -2202,10 +2202,14 @@ export function Console() {
                       if (!slug) {
                         return;
                       }
-                      await domainActions.addDomain.run({ app: slug, hostname });
+                      const added = await domainActions.addDomain.run({ app: slug, hostname });
                       const summary = await domainActions.listDomains.run({ app: slug });
-                      domains.set({ kind: "ready", value: summary });
-                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
+                      // Keep the claim's DNS instructions from the add
+                      // response: a plain read cannot carry the pending TXT
+                      // token, and refetching alone would drop them.
+                      const merged = { ...summary, domains: [added.domain] };
+                      domains.set({ kind: "ready", value: merged });
+                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, merged);
                     }}
                     onRefreshDomains={async () => {
                       const slug = route().app;

@@ -9,9 +9,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{ok, owner_app, plan_of, Ctx};
+use super::{ok, owner_app, plan_of, platform_err, Ctx};
 use crate::apps::domains;
 use crate::mcp::error::ToolError;
+use crate::platform::{settings, PlatformError};
 
 #[derive(Debug, Deserialize)]
 pub struct SetDomainInput {
@@ -93,11 +94,142 @@ fn dns_help(view: &domains::DomainView) -> String {
     out
 }
 
+/// One hosted claim as the tool's answer (same `domains` shape as native).
+fn hosted_output(
+    app: &crate::apps::App,
+    view: Option<domains::DomainView>,
+    note: Option<&str>,
+) -> Value {
+    let out: Vec<Value> = view.iter().map(domain_json).collect();
+    let mut summary = match view.as_ref() {
+        None => format!("{} has no custom domain.", app.slug),
+        Some(v) => format!(
+            "{}: {} ({}). {}",
+            app.slug,
+            v.hostname,
+            v.status,
+            dns_help(v)
+        ),
+    };
+    if let Some(note) = note {
+        summary.push(' ');
+        summary.push_str(note);
+    }
+    let mut structured = json!({"domains": out});
+    if let Some(note) = note {
+        structured["verification_pending"] = json!(true);
+        structured["message"] = json!(note);
+    }
+    ok(summary, structured)
+}
+
+/// `set_domain` on a hosted app: add a new claim, or re-check the app's
+/// existing one. Noite's proof flow is TXT-based (`_noite-challenge.<host>`),
+/// so a re-check that still lacks the record answers the pending claim plus
+/// Noite's actionable hint instead of failing the tool.
+async fn set_hosted_domain(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    hosted: &settings::NoiteSettings,
+    hostname: &str,
+) -> Result<Value, ToolError> {
+    let claims = hosted
+        .list_domains("mcp:set_domain")
+        .await
+        .map_err(platform_err)?;
+    if let Some(existing) = claims.first() {
+        if existing.hostname != hostname {
+            return Err(ToolError::invalid_argument(format!(
+                "{} already serves {:?}: set hostname to null first to remove it, then add {:?}",
+                app.slug, existing.hostname, hostname
+            )));
+        }
+        return match hosted.verify_domain(&existing.hostname).await {
+            Ok(claims) => Ok(hosted_output(
+                app,
+                claims.first().map(|c| c.view(hosted.cname_target())),
+                None,
+            )),
+            // The TXT record is not visible yet: that is the expected
+            // pending state, not a failed tool call. Re-claiming our own
+            // pending hostname is idempotent and brings its token back
+            // (gap G-domain-token: a plain read cannot see it).
+            Err(PlatformError::Api {
+                status: 400,
+                message,
+            }) => {
+                let claims = hosted
+                    .add_domain(&existing.hostname)
+                    .await
+                    .map_err(platform_err)?;
+                Ok(hosted_output(
+                    app,
+                    claims.first().map(|c| c.view(hosted.cname_target())),
+                    Some(&message),
+                ))
+            }
+            Err(err) => Err(platform_err(err)),
+        };
+    }
+    let plan = plan_of(&ctx.state.pool, &app.owner_id).await?;
+    if plan != "pro" {
+        return Err(tool_error(
+            domains::DomainError::ProRequired,
+            &ctx.state.plans_url(),
+        ));
+    }
+    let normalized = domains::normalize_hostname(hostname)
+        .map_err(|err| tool_error(err, &ctx.state.plans_url()))?;
+    domains::check_platform(
+        &normalized,
+        &ctx.state.domain,
+        &ctx.state.apps_domain,
+        &domains::cname_target(&ctx.state.domain),
+    )
+    .map_err(|err| tool_error(err, &ctx.state.plans_url()))?;
+    let claims = hosted.add_domain(&normalized).await.map_err(platform_err)?;
+    let view = claims.first().map(|c| c.view(hosted.cname_target()));
+    let summary = match view.as_ref() {
+        Some(v) => format!(
+            "{} now points at {} ({}). {}",
+            v.hostname,
+            app.slug,
+            v.status,
+            dns_help(v)
+        ),
+        None => format!("{} has no custom domain yet.", app.slug),
+    };
+    let out: Vec<Value> = view.iter().map(domain_json).collect();
+    Ok(ok(
+        summary.clone(),
+        json!({"domains": out, "user_message": summary}),
+    ))
+}
+
 /// The live domain row, shared by `set_domain` and the `open_app` include:
 /// the GET endpoint is the source of truth, so the agent sees `active` as
 /// soon as Cloudflare finishes (or the failure reason). A Cloudflare
 /// outage falls back to the stored status.
 pub(crate) async fn domain_data(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
+    if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        let claims = hosted
+            .list_domains("mcp:open_app")
+            .await
+            .map_err(platform_err)?;
+        let view = claims.first().map(|c| c.view(hosted.cname_target()));
+        let out: Vec<Value> = view.iter().map(domain_json).collect();
+        let summary = match view.as_ref() {
+            None => format!("{} has no custom domain.", app.slug),
+            Some(v) => format!(
+                "{}: {} ({}). {}",
+                app.slug,
+                v.hostname,
+                v.status,
+                dns_help(v)
+            ),
+        };
+        return Ok(ok(summary, json!({"domains": out})));
+    }
     let view =
         match domains::refresh_domain(&ctx.state.pool, cf(ctx).as_ref(), &ctx.state.domain, app)
             .await
@@ -131,6 +263,9 @@ async fn add_one(
     app: &crate::apps::App,
     hostname: &str,
 ) -> Result<Value, ToolError> {
+    if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        return set_hosted_domain(ctx, app, &hosted, hostname).await;
+    }
     let plan = plan_of(&ctx.state.pool, &app.owner_id).await?;
     let view = match domains::add_domain(
         &ctx.state.pool,
@@ -162,6 +297,28 @@ async fn add_one(
 }
 
 async fn remove_one(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
+    if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        let claims = hosted
+            .list_domains("mcp:set_domain")
+            .await
+            .map_err(platform_err)?;
+        let Some(existing) = claims.first() else {
+            return Err(tool_error(
+                domains::DomainError::NotFound(String::new(), app.slug.clone()),
+                &ctx.state.plans_url(),
+            ));
+        };
+        let hostname = existing.hostname.clone();
+        hosted
+            .remove_domain(&hostname)
+            .await
+            .map_err(platform_err)?;
+        let message = format!("{hostname} no longer serves {}.", app.slug);
+        return Ok(ok(
+            message.clone(),
+            json!({"removed": hostname, "user_message": message}),
+        ));
+    }
     let hostname = match domains::remove_domain(
         &ctx.state.pool,
         cf(ctx).as_ref(),
@@ -191,6 +348,9 @@ pub async fn set_domain(input: SetDomainInput, ctx: &Ctx<'_>) -> Result<Value, T
     let Some(hostname) = hostname else {
         return remove_one(ctx, &app).await;
     };
+    if let Some(hosted) = settings::for_app(ctx.state, &app).map_err(platform_err)? {
+        return set_hosted_domain(ctx, &app, &hosted, &hostname).await;
+    }
     // One domain per app: a string while a different hostname is set is
     // refused before anything is applied — set null first.
     let current =

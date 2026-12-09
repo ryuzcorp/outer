@@ -8,7 +8,7 @@ behaviour change.
  
 ## Configure
 
-`deploy/outer.env.example` documents the four knobs; all live in
+`deploy/outer.env.example` documents the knobs; they live in
 `/srv/outer/outer.env` on prod when the hosted backend is enabled:
 
 | Variable | Meaning |
@@ -17,13 +17,15 @@ behaviour change.
 | `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (default unset: native-only). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, default empty: no dogfood). Until the phase-3 gate passes this is the owner's account(s) only. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
+| `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
 
-Setting `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD` or
-`OUTER_NOITE_OBJECT_ENDPOINT` without the grant file refuses to boot: a
-half-configured Noite backend must fail loudly, never silently run unscoped.
-A non-loopback `OUTER_NOITE_API` refuses too, even with the file set. The
-API client and the presigned-download client both disable redirects, so no
-service grant or download request follows a 3xx to another origin.
+Setting `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD`,
+`OUTER_NOITE_OBJECT_ENDPOINT` or `OUTER_NOITE_CNAME_TARGET` without the
+grant file refuses to boot: a half-configured Noite backend must fail
+loudly, never silently run unscoped. A non-loopback `OUTER_NOITE_API`
+refuses too, even with the file set. The API client and the
+presigned-download client both disable redirects, so no service grant or
+download request follows a 3xx to another origin.
 
 **Hosted storage caps are not live yet.** The hourly storage sweep still
 sizes the local `fleets/<slug>/` paths, so it cannot see hosted D1/R2 bytes
@@ -31,6 +33,62 @@ and would unfreeze a frozen hosted app; it must learn Noite's usage feed
 before hosted plan caps or billing are trusted. Treat hosted storage limits
 as informational until that cutover lands. Do not substitute the usage
 feed's `durable_bytes` for D1 bytes: that kind is not D1-only.
+
+## Config surface (hosted apps)
+
+A hosted app's settings go through the same MCP tools and console cards as
+native; only the backend changes:
+
+- **Secrets/env** (`set_secret`, console secrets, `open_app` include):
+  `POST/DELETE .../env` with `secret: true` (sealed by Noite, write-only on
+  read) or `GET .../env` for names only. These mint the per-action
+  `project:deploy`/`project:read` grant. Outer still enforces its name
+  policy, reserved names, 4 KiB cap and 50-secret cap before calling;
+  Noite never receives a value it would echo back.
+- **Custom domains** (`set_domain`, console Custom domain card): claim,
+  verify and remove via `.../domains` with the instance grant
+  (`instance:domains` is not mintable). Pro and one-per-app stay Outer
+  rules. A hosted claim is `pending` with `_noite-challenge.<host>` TXT
+  ownership; `verified` maps to the card's `active`. Console Refresh and a
+  repeated `set_domain` re-run verification, surfacing Noite's DNS hint. A
+  plain domain read cannot see the TXT token yet (see gaps), so the console
+  keeps the add response's instructions and Refresh re-fetches them with
+  the idempotent re-claim; the extra call goes away when the API carries
+  the token to the read.
+- **Visibility / keep-warm** (`configure_app`): `unlisted` maps to
+  `indexPolicy: noindex`, `public` to `index`; keep-warm on is
+  `sleepAfterS: 0`, off is Free 15 min / the Noite platform default on Pro.
+  The visitor gate and adults-only flag stay Outer product state (they are
+  enforced by the forwarding gate, not by Noite).
+- **Initial setup**: provisioning creates the project, labels it, then
+  reconciles the plan-owned limits (request cap, log retention, backups,
+  idle timeout, indexing) with a read-then-write, so retries and a newer
+  Noite create that already carries the policy do not write twice.
+- **State**: `PUT .../state` (`active|sleeping|held|suspended|expired`) uses
+  the instance grant; `GET .../state` is a project read and mints
+  `project:read`. The pair is available to lifecycle work; config tools do
+  not flip state on their own.
+
+Every mutation sends a stable `Idempotency-Key` header (action + project +
+body) because the pinned `/v2` bodies cannot carry one yet. Do not
+auto-retry a timed-out write: these routes are replay-safe by construction
+(env upsert by name, re-claimed domain, full-replacement limits), but a lost
+response is reported, not retried blindly.
+
+Current Noite `/v2` gaps, with the narrow fix requested upstream:
+
+- `SettingsDomain` has no CNAME target or DNS instructions
+  (`_noite-challenge.<host>` is derived from `service/domains.rs`). Add
+  `cnameTarget` and `txtRecord {name, value}` (or a per-host instructions
+  route). `GET .../domains` also requires `project:read` while the token is
+  projected only to `instance:domains`, so the service principal cannot see
+  a pending token on a plain read; let `instance:domains` satisfy that read
+  gate.
+- `AddDomainBody`, `SetEnvBody`, `PutLimitsBody`, `PutStateBody` have no
+  `idempotencyKey` field. Accept one on each body.
+- `CreateProjectBody` has no initial limits/state (Noite's `NoiteInitPolicy`
+  adds it on a later pin). Until that pin lands, Outer reconciles with a
+  separate read-then-`PUT`.
 
 ## Bootstrap the service grant (on the Noite host)
 

@@ -11,12 +11,13 @@ use serde_json::{json, Value};
 
 use super::{
     authed, check_app_quota, internal, latest_deploy, latest_preview_deploy, ok, owner_app,
-    run_deploy, Ctx, NoArgs,
+    platform_err, run_deploy, Ctx, NoArgs,
 };
 use crate::apps::{self, App, ModerationState, Visibility};
 use crate::collaborators::Role;
 use crate::mcp::error::ToolError;
 use crate::moderation::crawl::{self, EffectDeps, LoopbackFetch};
+use crate::platform::settings;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateAppInput {
@@ -722,11 +723,21 @@ pub(crate) async fn apply_visibility(
     apps::set_visibility(&ctx.state.pool, &app.id, visibility, &plan)
         .await
         .map_err(|err| visibility_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
-    // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the edge
-    // caches (robots.txt for hours): purge the host so the new answer is
-    // what crawlers see. Best-effort, like the deploy and delete purges.
-    let host = format!("{}.{}", app.slug, ctx.state.delete_cfg.apps_domain);
-    crate::cloudflare::purge_host_cache(ctx.state.delete_cfg.cache_purge.as_ref(), &host).await;
+    if let Some(hosted) = settings::for_app(ctx.state, &app).map_err(platform_err)? {
+        // Noite owns the edge for a hosted app: push the indexing policy,
+        // never the native Cloudflare purge below.
+        hosted
+            .set_visibility(visibility, "mcp:configure_app")
+            .await
+            .map_err(platform_err)?;
+    } else {
+        // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the
+        // edge caches (robots.txt for hours): purge the host so the new
+        // answer is what crawlers see. Best-effort, like the deploy and
+        // delete purges.
+        let host = format!("{}.{}", app.slug, ctx.state.delete_cfg.apps_domain);
+        crate::cloudflare::purge_host_cache(ctx.state.delete_cfg.cache_purge.as_ref(), &host).await;
+    }
     Ok(ok(
         format!("{} is now {}.", app.slug, visibility.as_str()),
         json!({"visibility": visibility.as_str()}),
@@ -772,6 +783,14 @@ pub(crate) async fn apply_always_on(
     apps::always_on::set_always_on(&ctx.state.pool, &app.id, input.on, &plan)
         .await
         .map_err(|err| always_on_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
+    if let Some(hosted) = settings::for_app(ctx.state, &app).map_err(platform_err)? {
+        // Keep-warm is the per-project idle timeout at Noite: never sleep
+        // when on, the plan's threshold when off.
+        hosted
+            .set_always_on(&plan, input.on, "mcp:configure_app")
+            .await
+            .map_err(platform_err)?;
+    }
     Ok(ok(
         if input.on {
             format!("{} stays awake from now on.", app.slug)
