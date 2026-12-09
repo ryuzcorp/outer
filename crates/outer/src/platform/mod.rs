@@ -8,6 +8,7 @@
 //! switch on [`PlatformKind`]; unflagged apps never touch
 //! the Noite client.
 
+pub mod data;
 pub mod native;
 pub mod noite;
 use sqlx::SqlitePool;

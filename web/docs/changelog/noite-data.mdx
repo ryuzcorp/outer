@@ -1,0 +1,9 @@
+---
+title: Hosted data panels and D1 tools (dogfood only)
+type: changelog
+date: 2026-12-09
+changelog:
+  category: Features
+---
+
+For apps created on the hosted Noite backend (dogfood accounts only), Outer's Console data panels and the `db_query`, `list_backups`, `backup_database` and `restore_backup` tools now run against Noite: D1 browsing/editing and snapshots, R2 browsing/upload/delete, and read-only Durable Object inspection. Reads mint a project `data:read` grant, every write mints `data:write`, and Outer's own plan guards (including the frozen-storage write refusal) still run first. Native apps are unchanged.

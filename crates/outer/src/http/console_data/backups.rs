@@ -17,6 +17,7 @@ use serde_json::json;
 use crate::http::console::guard;
 use crate::http::console_data::d1::{d1_response, D1Ctx, D1Error};
 use crate::http::console_data::owner_app;
+use crate::platform::data as pdata;
 
 /// POST `…/backups/{id}/restore` body: the backup id again, proving the
 /// click-through was deliberate (the console modal makes the user confirm).
@@ -29,6 +30,15 @@ fn backup_json(row: &crate::d1_backup::BackupRow) -> serde_json::Value {
     json!({
         "id": row.id,
         "binding": row.binding,
+        "created_at": row.created_at,
+        "size_bytes": row.size_bytes,
+    })
+}
+
+fn snapshot_json(row: &pdata::Snapshot) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "binding": row.database,
         "created_at": row.created_at,
         "size_bytes": row.size_bytes,
     })
@@ -94,10 +104,21 @@ async fn api_list(
         return d1_response(Err(D1Error::UnknownDatabase(binding)));
     }
     let result = async {
+        if let Some((noite, project)) =
+            pdata::backend(mcp, &app).map_err(|e| pdata::d1_err(e, Some(&binding), None))?
+        {
+            let rows = pdata::snapshot_list(&noite, &project, &binding, pdata::LBL_CONSOLE_READ)
+                .await
+                .map_err(|e| pdata::d1_err(e, Some(&binding), None))?;
+            return Ok(json!({
+                "binding": binding,
+                "backups": rows.iter().map(snapshot_json).collect::<Vec<_>>(),
+            }));
+        }
         let rows = crate::d1_backup::backups_for(&state.mcp.pool, &app.id)
             .await
             .map_err(D1Error::Unavailable)?;
-        Ok::<_, D1Error>(json!({
+        Ok(json!({
             "binding": binding,
             "backups": rows
                 .iter()
@@ -133,37 +154,59 @@ async fn api_backup_now(
         return d1_response(Err(D1Error::UnknownDatabase(binding)));
     }
     let started = std::time::Instant::now();
-    let ctx = D1Ctx::from_state(&state);
-    let outcome = crate::d1_backup::backup_binding(
-        &ctx.pool,
-        &ctx.store,
-        &ctx,
-        &app,
-        &binding,
-        crate::apps::now_ms(),
-    )
-    .await;
-    let (summary, result) = match outcome {
-        Ok(row) => (
-            format!("d1 backup now {binding} ({} bytes)", row.size_bytes),
-            Ok(json!({"backup": backup_json(&row)})),
+    let (summary, result) = match pdata::backend(mcp, &app) {
+        Err(err) => (
+            format!("failed d1 backup on {binding}"),
+            Err(pdata::d1_err(err, Some(&binding), None)),
         ),
-        Err(D1Error::UnknownDatabase(_)) => (
-            format!("refused d1 backup on unknown database {binding:?}"),
-            Err(D1Error::UnknownDatabase(binding.clone())),
-        ),
-        Err(D1Error::NoConfig) => (
-            format!("refused d1 backup on {binding}: never deployed"),
-            Err(D1Error::NoConfig),
-        ),
-        Err(err) => (format!("failed d1 backup on {binding}"), Err(err)),
+        Ok(Some((noite, project))) => {
+            match pdata::snapshot_create(&noite, &project, &binding, None, pdata::LBL_CONSOLE_WRITE)
+                .await
+            {
+                Ok(snap) => (
+                    format!("d1 backup now {binding} ({} bytes)", snap.size_bytes),
+                    Ok(json!({"backup": snapshot_json(&snap)})),
+                ),
+                Err(err) => (
+                    format!("failed d1 backup on {binding}"),
+                    Err(pdata::d1_err_mutation(err, Some(&binding), None)),
+                ),
+            }
+        }
+        Ok(None) => {
+            let ctx = D1Ctx::from_state(&state);
+            let outcome = crate::d1_backup::backup_binding(
+                &ctx.pool,
+                &ctx.store,
+                &ctx,
+                &app,
+                &binding,
+                crate::apps::now_ms(),
+            )
+            .await;
+            match outcome {
+                Ok(row) => (
+                    format!("d1 backup now {binding} ({} bytes)", row.size_bytes),
+                    Ok(json!({"backup": backup_json(&row)})),
+                ),
+                Err(D1Error::UnknownDatabase(_)) => (
+                    format!("refused d1 backup on unknown database {binding:?}"),
+                    Err(D1Error::UnknownDatabase(binding.clone())),
+                ),
+                Err(D1Error::NoConfig) => (
+                    format!("refused d1 backup on {binding}: never deployed"),
+                    Err(D1Error::NoConfig),
+                ),
+                Err(err) => (format!("failed d1 backup on {binding}"), Err(err)),
+            }
+        }
     };
     let (o, code) = audit_outcome(&result);
     let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     let summary = crate::http::console::audit_summary(&account, &summary, admin);
     if result.is_ok() {
         if let Err(res) = crate::http::console::audit_mutation(
-            &ctx.pool,
+            &state.mcp.pool,
             &app.id,
             &account,
             "d1_backup",
@@ -179,7 +222,7 @@ async fn api_backup_now(
         }
     } else {
         crate::http::console::audit_console_refusal(
-            &ctx.pool,
+            &state.mcp.pool,
             &app.id,
             &account,
             "d1_backup",
@@ -216,6 +259,51 @@ async fn api_download(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
+    let hosted = match pdata::backend(mcp, &app) {
+        Ok(pair) => pair,
+        Err(err) => return d1_response(Err(pdata::d1_err(err, Some(&binding), None))),
+    };
+    if let Some((noite, project)) = hosted {
+        // The dump is a one-hour presigned URL on Noite's side: fetch it and
+        // re-serve the bytes through the console's own attachment headers.
+        let download = match pdata::snapshot_download(
+            &noite,
+            &project,
+            &binding,
+            &id,
+            pdata::LBL_CONSOLE_READ,
+        )
+        .await
+        {
+            Ok(download) => download,
+            Err(err) => return d1_response(Err(pdata::d1_err(err, Some(&binding), None))),
+        };
+        let bytes = match pdata::snapshot_bytes(&noite, &download).await {
+            Ok(bytes) => bytes,
+            Err(err) => return d1_response(Err(pdata::d1_err(err, Some(&binding), None))),
+        };
+        let created = download.snapshot.created_at.replace(':', "_");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/sql")
+            .header(
+                "content-disposition",
+                format!(
+                    "attachment; filename=\"outer-{}-{}-{}.sql\"",
+                    slug.replace('"', "_"),
+                    binding.replace('"', "_"),
+                    created,
+                ),
+            )
+            .header("x-content-type-options", "nosniff")
+            .header("cache-control", "no-store")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| {
+                d1_response(Err(D1Error::Unavailable(anyhow::anyhow!(
+                    "download failed"
+                ))))
+            });
+    }
     let outcome = async {
         let row = crate::d1_backup::backup_by_id(&state.mcp.pool, &app.id, &id)
             .await
@@ -285,44 +373,78 @@ async fn api_restore(
         )));
     }
     let started = std::time::Instant::now();
-    let ctx = D1Ctx::from_state(&state);
-    let outcome = crate::d1_backup::restore_binding(
-        &ctx.pool,
-        &ctx.store,
-        &ctx,
-        &app,
-        &binding,
-        &id,
-        crate::apps::now_ms(),
-    )
-    .await;
-    let (summary, result) = match outcome {
-        Ok((fresh, report)) => (
-            format!(
-                "d1 restore {binding} from backup {} (fresh backup {}, {} tables, {} statements)",
-                id, fresh.id, report.tables_dropped, report.statements_applied,
-            ),
-            Ok(json!({
-                "backup": backup_json(&fresh),
-                "restore": {
-                    "tables_dropped": report.tables_dropped,
-                    "statements_applied": report.statements_applied,
-                    "bytes_applied": report.bytes_applied,
-                },
-            })),
+    let (summary, result) = match pdata::backend(mcp, &app) {
+        Err(err) => (
+            format!("failed d1 restore on {binding}"),
+            Err(pdata::d1_err(err, Some(&binding), None)),
         ),
-        Err(D1Error::UnknownBackup(_)) => (
-            format!("refused d1 restore on {binding}: unknown backup"),
-            Err(D1Error::UnknownBackup(id.clone())),
-        ),
-        Err(err) => (format!("failed d1 restore on {binding}"), Err(err)),
+        Ok(Some((noite, project))) => {
+            match pdata::snapshot_restore(&noite, &project, &binding, &id, pdata::LBL_CONSOLE_WRITE)
+                .await
+            {
+                Ok(out) => (
+                    format!(
+                        "d1 restore {binding} from backup {id} (fresh backup {})",
+                        out.pre_restore.id,
+                    ),
+                    Ok(json!({
+                        "backup": snapshot_json(&out.pre_restore),
+                        "restore": {
+                            // Noite restores server-side and reports no
+                            // counts; the restored dump carries its size.
+                            "tables_dropped": 0,
+                            "statements_applied": 0,
+                            "bytes_applied": out.restored.size_bytes,
+                        },
+                    })),
+                ),
+                Err(err) => (
+                    format!("failed d1 restore on {binding}"),
+                    Err(pdata::d1_err_mutation(err, Some(&binding), Some(&id))),
+                ),
+            }
+        }
+        Ok(None) => {
+            let ctx = D1Ctx::from_state(&state);
+            let outcome = crate::d1_backup::restore_binding(
+                &ctx.pool,
+                &ctx.store,
+                &ctx,
+                &app,
+                &binding,
+                &id,
+                crate::apps::now_ms(),
+            )
+            .await;
+            match outcome {
+                Ok((fresh, report)) => (
+                    format!(
+                        "d1 restore {binding} from backup {} (fresh backup {}, {} tables, {} statements)",
+                        id, fresh.id, report.tables_dropped, report.statements_applied,
+                    ),
+                    Ok(json!({
+                        "backup": backup_json(&fresh),
+                        "restore": {
+                            "tables_dropped": report.tables_dropped,
+                            "statements_applied": report.statements_applied,
+                            "bytes_applied": report.bytes_applied,
+                        },
+                    })),
+                ),
+                Err(D1Error::UnknownBackup(_)) => (
+                    format!("refused d1 restore on {binding}: unknown backup"),
+                    Err(D1Error::UnknownBackup(id.clone())),
+                ),
+                Err(err) => (format!("failed d1 restore on {binding}"), Err(err)),
+            }
+        }
     };
     let (o, code) = audit_outcome(&result);
     let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
     let summary = crate::http::console::audit_summary(&account, &summary, admin);
     if result.is_ok() {
         if let Err(res) = crate::http::console::audit_mutation(
-            &ctx.pool,
+            &state.mcp.pool,
             &app.id,
             &account,
             "d1_restore",
@@ -338,7 +460,7 @@ async fn api_restore(
         }
     } else {
         crate::http::console::audit_console_refusal(
-            &ctx.pool,
+            &state.mcp.pool,
             &app.id,
             &account,
             "d1_restore",

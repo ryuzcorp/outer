@@ -365,6 +365,17 @@ impl NoitePlatform {
         }
     }
 
+    /// The loopback base URL: the data adapter (sibling module) builds its
+    /// own `/v2` requests against the same client and base.
+    pub(crate) fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    /// The shared reqwest client (30 s timeout, no redirects off-loopback).
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     /// True when `owner_id` is in the dogfood set.
     pub fn dogfood_for(&self, owner_id: &str) -> bool {
         self.dogfood_accounts.contains(owner_id)
@@ -938,7 +949,7 @@ impl Platform for NoitePlatform {
 /// deletes their own codes); anything else becomes `Api` with Noite's
 /// `{code, message}` body, truncated. The bearer is never in the URL or
 /// the body, so it cannot leak here.
-async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response, PlatformError> {
+pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response, PlatformError> {
     let status = res.status();
     if status.is_success() {
         return Ok(res);
