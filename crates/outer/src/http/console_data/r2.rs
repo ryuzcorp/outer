@@ -24,6 +24,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use super::{cello_env, console_app, run_cello, scoped_creds, scoped_s3};
+use crate::platform::data as pdata;
 
 /// R2's own key bound (1..=1024 bytes).
 const R2_MAX_KEY_BYTES: usize = 1024;
@@ -94,22 +95,22 @@ pub struct R2Object {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct R2Preview {
-    bucket: String,
-    prefix: String,
-    folders: Vec<R2Folder>,
-    objects: Vec<R2Object>,
-    next_cursor: Option<String>,
+pub(crate) struct R2Preview {
+    pub(crate) bucket: String,
+    pub(crate) prefix: String,
+    pub(crate) folders: Vec<R2Folder>,
+    pub(crate) objects: Vec<R2Object>,
+    pub(crate) next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct R2File {
-    key: String,
-    size: i64,
-    truncated: bool,
-    content_type: Option<String>,
-    text: Option<String>,
+pub(crate) struct R2File {
+    pub(crate) key: String,
+    pub(crate) size: i64,
+    pub(crate) truncated: bool,
+    pub(crate) content_type: Option<String>,
+    pub(crate) text: Option<String>,
 }
 
 fn hex_digit(value: u8) -> char {
@@ -477,7 +478,7 @@ fn split_page(
 /// The raw-download response: the stored media type, an inline filename, no
 /// sniffing, and a `sandbox` CSP on the types a browser renders as a
 /// document.
-fn raw_response(content_type: Option<&str>, filename: &str, bytes: Vec<u8>) -> Response {
+pub(crate) fn raw_response(content_type: Option<&str>, filename: &str, bytes: Vec<u8>) -> Response {
     let media = content_type.unwrap_or("application/octet-stream");
     let media = if r2_header_ok(media) {
         media.to_string()
@@ -586,6 +587,29 @@ async fn api_buckets(
         Ok(pair) => pair,
         Err(res) => return res,
     };
+    match pdata::backend(&state.mcp, &app) {
+        Err(err) => {
+            return super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't load the buckets right now. Try again.",
+            );
+        }
+        Ok(Some((noite, project))) => {
+            return match pdata::r2_buckets(&noite, &project, pdata::LBL_CONSOLE_READ).await {
+                Ok(buckets) => super::ok(serde_json::json!({
+                    "buckets": buckets.iter().map(|b| serde_json::json!({
+                        "binding": b.binding,
+                        "bucket": b.bucket,
+                    })).collect::<Vec<_>>(),
+                })),
+                Err(err) => super::unavailable_friendly(
+                    format!("{err:#}"),
+                    "Couldn't load the buckets right now. Try again.",
+                ),
+            };
+        }
+        Ok(None) => {}
+    }
     match declared_buckets(&state, &app.slug).await {
         Ok(buckets) => super::ok(serde_json::json!({"buckets": buckets})),
         Err(err) => super::unavailable_friendly(
@@ -627,6 +651,50 @@ async fn api_list(
         Err(res) => return res,
     };
     let _ = account;
+    match pdata::backend(&state.mcp, &app) {
+        Err(err) => {
+            return super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't list this bucket right now. Try again.",
+            );
+        }
+        Ok(Some((noite, project))) => {
+            let prefix = (!query.prefix.is_empty()).then_some(query.prefix.as_str());
+            return match pdata::r2_list(
+                &noite,
+                &project,
+                &query.bucket,
+                prefix,
+                query.cursor.as_deref(),
+                pdata::LBL_CONSOLE_READ,
+            )
+            .await
+            {
+                Ok(listing) => super::ok(serde_json::json!({
+                    "bucket": listing.bucket,
+                    "prefix": listing.prefix,
+                    "folders": listing.folders.iter().map(|f| serde_json::json!({
+                        "name": f.name,
+                        "prefix": f.prefix,
+                    })).collect::<Vec<_>>(),
+                    "objects": listing.objects.iter().map(|o| serde_json::json!({
+                        "key": o.key,
+                        "name": o.name,
+                        "size": o.size,
+                        "lastModified": o.last_modified,
+                        "contentType": o.content_type,
+                        "etag": o.etag,
+                    })).collect::<Vec<_>>(),
+                    "nextCursor": listing.next_cursor,
+                })),
+                Err(err) => status_for(
+                    &format!("{err:#}"),
+                    "Couldn't list this bucket right now. Try again.",
+                ),
+            };
+        }
+        Ok(None) => {}
+    }
     match list_inner(&state, &app.slug, &query).await {
         Ok(preview) => super::ok(serde_json::to_value(&preview).unwrap_or_default()),
         Err(err) => status_for(
@@ -697,6 +765,38 @@ async fn api_file(
         Ok(pair) => pair,
         Err(res) => return res,
     };
+    match pdata::backend(&state.mcp, &app) {
+        Err(err) => {
+            return super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't open this object right now. Try again.",
+            );
+        }
+        Ok(Some((noite, project))) => {
+            return match pdata::r2_file(
+                &noite,
+                &project,
+                &query.bucket,
+                &query.key,
+                pdata::LBL_CONSOLE_READ,
+            )
+            .await
+            {
+                Ok(file) => super::ok(serde_json::json!({
+                    "key": file.key,
+                    "size": file.size,
+                    "truncated": file.truncated,
+                    "contentType": file.content_type,
+                    "text": file.text,
+                })),
+                Err(err) => status_for(
+                    &format!("{err:#}"),
+                    "Couldn't open this object right now. Try again.",
+                ),
+            };
+        }
+        Ok(None) => {}
+    }
     match file_inner(&state, &app.slug, &query).await {
         Ok(file) => super::ok(serde_json::to_value(&file).unwrap_or_default()),
         Err(err) => status_for(
@@ -749,6 +849,35 @@ async fn api_raw(
         Ok(pair) => pair,
         Err(res) => return res,
     };
+    match pdata::backend(&state.mcp, &app) {
+        Err(err) => {
+            return super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't download this object right now. Try again.",
+            );
+        }
+        Ok(Some((noite, project))) => {
+            return match pdata::r2_raw(
+                &noite,
+                &project,
+                &query.bucket,
+                &query.key,
+                pdata::LBL_CONSOLE_READ,
+            )
+            .await
+            {
+                Ok((content_type, bytes)) => {
+                    let filename = query.key.rsplit('/').next().unwrap_or(&query.key);
+                    raw_response(content_type.as_deref(), filename, bytes)
+                }
+                Err(err) => status_for(
+                    &format!("{err:#}"),
+                    "Couldn't download this object right now. Try again.",
+                ),
+            };
+        }
+        Ok(None) => {}
+    }
     match raw_inner(&state, &app.slug, &query).await {
         Ok(res) => res,
         Err(err) => status_for(
@@ -930,19 +1059,52 @@ async fn api_put(
             "Couldn't upload right now. Try again.",
         );
     }
-    if let Some(res) = refuse_r2_over_cap(&state.mcp, &app, bytes.len() as u64).await {
-        return res;
+    let hosted = match pdata::backend(&state.mcp, &app) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't upload right now. Try again.",
+            );
+        }
+    };
+    // The prospective cap reads Outer's own `fleets/{slug}/r2/` measurement,
+    // which hosted apps do not have; skip it there (their bytes are Noite's,
+    // and the usage-feed cutover owns hosted metering). The freeze refusal
+    // above still applies to both.
+    if hosted.is_none() {
+        if let Some(res) = refuse_r2_over_cap(&state.mcp, &app, bytes.len() as u64).await {
+            return res;
+        }
     }
     let content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    match put_inner(&state, &app.slug, &query, content_type.as_deref(), &bytes).await {
+    let outcome = match &hosted {
+        Some((noite, project)) => pdata::r2_upload(
+            noite,
+            project,
+            &query.bucket,
+            &query.key,
+            content_type.as_deref(),
+            bytes.to_vec(),
+            pdata::LBL_CONSOLE_WRITE,
+        )
+        .await
+        .map(|uploaded| uploaded as usize)
+        .map_err(pdata::anyhow_mutation),
+        None => put_inner(&state, &app.slug, &query, content_type.as_deref(), &bytes).await,
+    };
+    match outcome {
         Ok(size) => {
             // Keep the stored sweep measurement current: the prospective gate
             // above read it, so the upload's bytes join it now. Best effort —
             // a write failure here must not fail an upload that succeeded.
-            adjust_r2_measured(&state.mcp.pool, &app.id, size as i64).await;
+            // Hosted bytes live on Noite, so the native counter is untouched.
+            if hosted.is_none() {
+                adjust_r2_measured(&state.mcp.pool, &app.id, size as i64).await;
+            }
             let summary = super::super::console::audit_summary(
                 &account,
                 &format!("r2_put {} {} ({} bytes)", query.bucket, query.key, size),
@@ -1036,13 +1198,38 @@ async fn api_delete(
         Ok(pair) => pair,
         Err(res) => return res,
     };
-    match delete_inner(&state, &app.slug, &body).await {
+    let hosted = match pdata::backend(&state.mcp, &app) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't delete right now. Try again.",
+            );
+        }
+    };
+    let outcome = match &hosted {
+        Some((noite, project)) => pdata::r2_delete(
+            noite,
+            project,
+            &body.bucket,
+            &body.keys,
+            pdata::LBL_CONSOLE_WRITE,
+        )
+        .await
+        .map(|deleted| deleted as usize)
+        .map_err(pdata::anyhow_mutation),
+        None => delete_inner(&state, &app.slug, &body).await,
+    };
+    match outcome {
         Ok(count) => {
             // The stored measurement no longer reflects reality (cello does
             // not report freed bytes): clear it so the next upload re-sizes
             // live instead of refusing against a stale-high number. Best
-            // effort, like the put-side adjustment.
-            clear_r2_measured(&state.mcp.pool, &app.id).await;
+            // effort, like the put-side adjustment. Hosted deletes leave the
+            // native counter alone (their bytes are Noite's).
+            if hosted.is_none() {
+                clear_r2_measured(&state.mcp.pool, &app.id).await;
+            }
             let summary = super::super::console::audit_summary(
                 &account,
                 &format!("r2_delete {} ({} keys)", body.bucket, count),

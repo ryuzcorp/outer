@@ -30,6 +30,7 @@ fn contract_client() -> Option<NoitePlatform> {
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
         grant_file: PathBuf::from(grant_file),
         dogfood_accounts: Vec::new(),
+        object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
     };
     Some(
         NoitePlatform::new(&cfg)
@@ -632,4 +633,433 @@ async fn archive_mints_deploy_and_answers_presigned_url() {
     );
 
     client.delete_project(&project).await.ok();
+}
+
+// ---------------------------------------------------------------------------
+// Data cluster (stack spec §4.7): scope separation and a live round trip
+// ---------------------------------------------------------------------------
+
+async fn raw_get(path: &str, bearer: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{}{path}", api_base()))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .expect("raw GET failed to send")
+}
+
+async fn raw_post(path: &str, bearer: &str, body: serde_json::Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{}{path}", api_base()))
+        .bearer_auth(bearer)
+        .header("idempotency-key", "contract:data")
+        .json(&body)
+        .send()
+        .await
+        .expect("raw POST failed to send")
+}
+
+/// Fail-before probes for the data plane's scope split and project scoping:
+/// reads need `project:data:read`, every mutation (and the raw query, which
+/// Noite gates as a write) needs `project:data:write`, and a grant for one
+/// project cannot address another. Runs without a deploy.
+#[tokio::test]
+#[ignore]
+async fn data_scopes_gate_reads_writes_and_cross_project() {
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let a = create(&client, "outer-ci-owner-data-a", &unique_slug("data-a")).await;
+    let b = create(&client, "outer-ci-owner-data-b", &unique_slug("data-b")).await;
+    let id_a = project_id(&a).to_string();
+    let id_b = project_id(&b).to_string();
+
+    let read_a = client
+        .mint_grant_uncached(&id_a, &["project:data:read"], "contract:data")
+        .await
+        .expect("read grant mint failed");
+    let write_a = client
+        .mint_grant_uncached(&id_a, &["project:data:write"], "contract:data")
+        .await
+        .expect("write grant mint failed");
+    let read_b = client
+        .mint_grant_uncached(&id_b, &["project:data:read"], "contract:data")
+        .await
+        .expect("second read grant mint failed");
+
+    // Read route: the read grant passes and an undeployed project answers an
+    // empty list (never a 404 oracle).
+    let res = raw_get(&format!("/v2/projects/{id_a}/data/d1"), &read_a.bearer).await;
+    assert_eq!(res.status().as_u16(), 200, "data/d1 read refused");
+    let body: serde_json::Value = res.json().await.expect("data/d1 body");
+    assert_eq!(
+        body.get("databases"),
+        Some(&serde_json::json!([])),
+        "undeployed project should list zero databases"
+    );
+
+    // A write-only grant cannot read.
+    let res = raw_get(&format!("/v2/projects/{id_a}/data/d1"), &write_a.bearer).await;
+    assert_eq!(res.status().as_u16(), 403, "write grant read was not 403");
+
+    // A read-only grant cannot mutate: snapshot create is the cheapest write.
+    let res = raw_post(
+        &format!("/v2/projects/{id_a}/data/d1/demo/snapshots"),
+        &read_a.bearer,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        res.status().as_u16(),
+        403,
+        "read grant snapshot create was not 403"
+    );
+
+    // The raw query is a write in Noite's table: 403 for a read grant...
+    let res = raw_post(
+        &format!("/v2/projects/{id_a}/data/d1/demo/query"),
+        &read_a.bearer,
+        serde_json::json!({"sql": "SELECT 1 AS n", "maxRows": 5}),
+    )
+    .await;
+    assert_eq!(
+        res.status().as_u16(),
+        403,
+        "read grant raw query was not 403"
+    );
+    // ...and a write grant reaches the route (404: the project has no deploy).
+    let res = raw_post(
+        &format!("/v2/projects/{id_a}/data/d1/demo/query"),
+        &write_a.bearer,
+        serde_json::json!({"sql": "SELECT 1 AS n", "maxRows": 5}),
+    )
+    .await;
+    assert_eq!(
+        res.status().as_u16(),
+        404,
+        "write grant raw query did not reach the data plane"
+    );
+
+    // Project scoping: a grant for B cannot address A's data.
+    let res = raw_get(&format!("/v2/projects/{id_a}/data/d1"), &read_b.bearer).await;
+    assert_eq!(
+        res.status().as_u16(),
+        403,
+        "cross-project read grant was not 403"
+    );
+
+    client.delete_project(&a).await.ok();
+    client.delete_project(&b).await.ok();
+}
+
+/// Full data round trip through the adapter against a project the live job
+/// provisioned and deployed from `e2e/noite-data-fixture`:
+/// `OUTER_NOITE_DATA_PROJECT=<project id>` (+ optional slug) and
+/// `OUTER_NOITE_OBJECT_ENDPOINT` for the snapshot download. With
+/// `OUTER_NOITE_DATA_REQUIRED` set, missing setup fails instead of skipping.
+#[tokio::test]
+#[ignore]
+async fn data_round_trip_on_a_deployed_project() {
+    use outer::platform::data;
+    let required = std::env::var("OUTER_NOITE_DATA_REQUIRED").is_ok();
+    let Some(client) = contract_client() else {
+        assert!(
+            !required,
+            "OUTER_NOITE_DATA_REQUIRED is set but the Noite client is not configured"
+        );
+        return;
+    };
+    let project_id = match std::env::var("OUTER_NOITE_DATA_PROJECT") {
+        Ok(id) => id,
+        Err(_) => {
+            assert!(
+                !required,
+                "OUTER_NOITE_DATA_REQUIRED is set but OUTER_NOITE_DATA_PROJECT is missing"
+            );
+            return;
+        }
+    };
+    if required {
+        assert!(
+            std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").is_ok(),
+            "OUTER_NOITE_DATA_REQUIRED needs OUTER_NOITE_OBJECT_ENDPOINT for the snapshot download"
+        );
+    }
+    let project = ProjectRef {
+        app_id: "contract".to_string(),
+        slug: std::env::var("OUTER_NOITE_DATA_SLUG").unwrap_or_else(|_| "contract".to_string()),
+        noite_project_id: Some(project_id),
+    };
+    let label = "contract:data";
+    eprintln!(
+        "contract: project {} ({})",
+        project.noite_project_id.as_deref().unwrap_or("?"),
+        project.slug
+    );
+
+    let dbs = data::d1_databases(&client, &project, label)
+        .await
+        .expect("d1_databases failed");
+    assert!(
+        dbs.iter().any(|db| db == "demo"),
+        "deployed fixture must bind D1 demo, got {dbs:?}"
+    );
+
+    // Fail before the destructive part when the deploy did not apply the
+    // fixture migration (a build that dropped D1 must not look like a skip).
+    let tables = data::d1_tables(&client, &project, "demo", label)
+        .await
+        .expect("d1_tables failed");
+    assert!(
+        tables.1.iter().any(|t| t.name == "data_probe"),
+        "deploy did not apply the fixture D1 migration: {:?}",
+        tables.1
+    );
+
+    // A clean table makes the restore assertion deterministic across reruns
+    // against the same fixture project.
+    data::d1_query(
+        &client,
+        &project,
+        "demo",
+        "DROP TABLE IF EXISTS outer_contract_probe",
+        10,
+        label,
+    )
+    .await
+    .expect("drop stale probe table failed");
+    data::d1_query(
+        &client,
+        &project,
+        "demo",
+        "CREATE TABLE outer_contract_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+        10,
+        label,
+    )
+    .await
+    .expect("create probe table failed");
+    let schema = data::d1_schema(&client, &project, "demo", "outer_contract_probe", label)
+        .await
+        .expect("d1_schema failed");
+    assert!(schema.columns.iter().any(|c| c.name == "note"));
+
+    // Curated insert: the row the snapshot must later restore.
+    let insert = |note: &str| data::D1WriteBody {
+        op: "insert".to_string(),
+        table: "outer_contract_probe".to_string(),
+        key: serde_json::Map::new(),
+        values: serde_json::Map::from_iter([(
+            "note".to_string(),
+            serde_json::Value::String(note.to_string()),
+        )]),
+    };
+    data::d1_write(&client, &project, "demo", &insert("before-snapshot"), label)
+        .await
+        .expect("d1_write before-snapshot failed");
+
+    let snap = data::snapshot_create(&client, &project, "demo", Some("contract probe"), label)
+        .await
+        .expect("snapshot_create failed");
+    let listed = data::snapshot_list(&client, &project, "demo", label)
+        .await
+        .expect("snapshot_list failed");
+    assert!(listed.iter().any(|s| s.id == snap.id));
+
+    // Destructive change after the snapshot: insert an extra row and delete
+    // the snapshot's row through the curated path.
+    data::d1_write(&client, &project, "demo", &insert("after-snapshot"), label)
+        .await
+        .expect("d1_write after-snapshot failed");
+    let page = data::d1_rows(
+        &client,
+        &project,
+        "demo",
+        "outer_contract_probe",
+        &data::D1RowsQuery {
+            page: 0,
+            page_size: 10,
+            sort: None,
+            filters: vec![data::D1FilterQuery {
+                column: "note".to_string(),
+                op: "eq".to_string(),
+                value: "before-snapshot".to_string(),
+            }],
+            search: String::new(),
+        },
+        label,
+    )
+    .await
+    .expect("d1_rows before delete failed");
+    let id_column = page
+        .columns
+        .iter()
+        .position(|c| c == "id")
+        .expect("id column");
+    let keys: Vec<serde_json::Map<String, serde_json::Value>> = page
+        .rows
+        .iter()
+        .map(|row| {
+            serde_json::Map::from_iter([(
+                "id".to_string(),
+                serde_json::Value::String(row[id_column].clone().unwrap_or_default()),
+            )])
+        })
+        .collect();
+    assert_eq!(keys.len(), 1, "expected exactly the snapshot row");
+    let deleted = data::d1_delete_rows(
+        &client,
+        &project,
+        "demo",
+        &data::D1DeleteRowsBody {
+            table: "outer_contract_probe".to_string(),
+            keys,
+        },
+        label,
+    )
+    .await
+    .expect("d1_delete_rows failed");
+    assert_eq!(deleted, 1, "expected one deleted probe row");
+    let before_restore = probe_notes(&client, &project, label).await;
+    eprintln!("contract: notes after destructive change = {before_restore:?}");
+    assert_eq!(
+        before_restore,
+        vec!["after-snapshot".to_string()],
+        "the destructive delete/insert must be visible before the restore"
+    );
+
+    // Restore, then re-query: the snapshot's row is back and the later insert
+    // is gone (the whole table is rewound, not just the deleted row).
+    let restored = data::snapshot_restore(&client, &project, "demo", &snap.id, label)
+        .await
+        .expect("snapshot_restore failed");
+    assert_eq!(restored.restored.id, snap.id);
+    assert_ne!(restored.pre_restore.id, snap.id);
+    let after_restore = probe_notes(&client, &project, label).await;
+    eprintln!(
+        "contract: restore of {} (safety net {}) -> notes {after_restore:?}",
+        restored.restored.id, restored.pre_restore.id
+    );
+    assert_eq!(
+        after_restore,
+        vec!["before-snapshot".to_string()],
+        "restore did not put the pre-snapshot rows back"
+    );
+
+    // Download the dump through Outer's validated, unauthenticated client:
+    // bytes arrive and match the stored size.
+    let download = data::snapshot_download(&client, &project, "demo", &snap.id, label)
+        .await
+        .expect("snapshot_download failed");
+    assert!(!download.download_url.is_empty());
+    let bytes = data::snapshot_bytes(&client, &download)
+        .await
+        .expect("snapshot_bytes failed");
+    assert!(!bytes.is_empty(), "snapshot dump came back empty");
+    assert_eq!(
+        bytes.len() as i64,
+        download.snapshot.size_bytes,
+        "snapshot size disagrees with the downloaded bytes"
+    );
+    assert!(
+        bytes
+            .windows(b"before-snapshot".len())
+            .any(|window| window == b"before-snapshot"),
+        "downloaded dump does not contain the snapshot's row"
+    );
+    eprintln!(
+        "contract: dump {} bytes (advertised {}), contains the snapshot row",
+        bytes.len(),
+        download.snapshot.size_bytes
+    );
+
+    // Raw query still works after the restore and rewinds the table.
+    let raw = data::d1_query(
+        &client,
+        &project,
+        "demo",
+        "SELECT COUNT(*) AS n FROM outer_contract_probe",
+        10,
+        label,
+    )
+    .await
+    .expect("raw query failed");
+    assert_eq!(raw.columns, vec!["n"]);
+    assert_eq!(raw.rows, vec![vec![Some("1".to_string())]]);
+
+    // R2: upload, list with a prefix, preview, raw bytes, delete.
+    let key = "outer-contract/probe.txt";
+    let uploaded = data::r2_upload(
+        &client,
+        &project,
+        "uploads",
+        key,
+        Some("text/plain"),
+        b"hello contract".to_vec(),
+        label,
+    )
+    .await
+    .expect("r2_upload failed");
+    assert_eq!(uploaded, 14);
+    let listing = data::r2_list(
+        &client,
+        &project,
+        "uploads",
+        Some("outer-contract"),
+        None,
+        label,
+    )
+    .await
+    .expect("r2_list failed");
+    assert!(listing.objects.iter().any(|o| o.key == key));
+    let file = data::r2_file(&client, &project, "uploads", key, label)
+        .await
+        .expect("r2_file failed");
+    assert_eq!(file.text.as_deref(), Some("hello contract"));
+    let raw = data::r2_raw(&client, &project, "uploads", key, label)
+        .await
+        .expect("r2_raw failed");
+    assert_eq!(raw.1, b"hello contract");
+    let removed = data::r2_delete(&client, &project, "uploads", &[key.to_string()], label)
+        .await
+        .expect("r2_delete failed");
+    assert_eq!(removed, 1);
+
+    // Durable Objects: at least the declared class lists; inspect is
+    // best-effort (a never-instantiated class has no rows).
+    let classes = data::do_classes(&client, &project, label)
+        .await
+        .expect("do_classes failed");
+    assert!(!classes.is_empty(), "fixture should declare a DO class");
+    data::do_instances(&client, &project, &classes[0], label)
+        .await
+        .expect("do_instances failed");
+
+    data::d1_query(
+        &client,
+        &project,
+        "demo",
+        "DROP TABLE IF EXISTS outer_contract_probe",
+        10,
+        label,
+    )
+    .await
+    .ok();
+}
+
+/// The probe table's `note` column in insertion order.
+async fn probe_notes(client: &NoitePlatform, project: &ProjectRef, label: &str) -> Vec<String> {
+    let page = outer::platform::data::d1_query(
+        client,
+        project,
+        "demo",
+        "SELECT note FROM outer_contract_probe ORDER BY id",
+        10,
+        label,
+    )
+    .await
+    .expect("re-query probe notes failed");
+    page.rows
+        .iter()
+        .map(|row| row.first().cloned().flatten().unwrap_or_default())
+        .collect()
 }

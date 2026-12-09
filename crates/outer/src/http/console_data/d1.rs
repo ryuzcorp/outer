@@ -25,6 +25,7 @@ use crate::deploy::manifest::manifest_dbs;
 use crate::deploy::migrate::D1Database;
 use crate::fleet::manager::{FleetManager, FleetStorage};
 use crate::http::console::guard;
+use crate::platform::data as pdata;
 use crate::store::Store;
 
 // D1 reads and writes go through the shared owner check in `super`
@@ -112,6 +113,38 @@ pub struct D1Filter {
     /// `%` wildcards as typed.
     #[serde(default)]
     pub value: String,
+}
+
+/// A console `key`/`values` map as Noite's JSON object: `None` is SQL NULL.
+fn json_values(
+    values: &BTreeMap<String, Option<String>>,
+) -> serde_json::Map<String, serde_json::Value> {
+    values
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.clone()
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+            )
+        })
+        .collect()
+}
+
+/// Noite's wire spelling for one filter op (its `D1FilterOp` is snake_case).
+fn filter_op_str(op: D1FilterOp) -> &'static str {
+    match op {
+        D1FilterOp::Eq => "eq",
+        D1FilterOp::Neq => "neq",
+        D1FilterOp::Lt => "lt",
+        D1FilterOp::Lte => "lte",
+        D1FilterOp::Gt => "gt",
+        D1FilterOp::Gte => "gte",
+        D1FilterOp::Like => "like",
+        D1FilterOp::IsNull => "is_null",
+        D1FilterOp::NotNull => "not_null",
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1603,10 +1636,26 @@ async fn api_databases(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
-    let ctx = D1Ctx::from_state(&state);
     let result = async {
+        if let Some((noite, project)) =
+            pdata::backend(mcp, &app).map_err(|e| pdata::d1_err(e, None, None))?
+        {
+            // Hosted: Noite's deployed config names each binding; it exposes
+            // one name per database (no separate database_name), so the
+            // binding serves both columns like the native synthesized view.
+            let names = pdata::d1_databases(&noite, &project, pdata::LBL_CONSOLE_READ)
+                .await
+                .map_err(|e| pdata::d1_err(e, None, None))?;
+            return Ok(json!({
+                "databases": names.iter().map(|name| json!({
+                    "binding": name,
+                    "database_name": name,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        let ctx = D1Ctx::from_state(&state);
         let state = deployed_state(&ctx, &app.slug).await?;
-        Ok::<_, D1Error>(json!({
+        Ok(json!({
             "databases": state.dbs.iter().map(|db| json!({
                 "binding": db.binding,
                 "database_name": db.database_name,
@@ -1643,10 +1692,26 @@ async fn api_tables(
     if binding.len() > 128 {
         return d1_response(Err(D1Error::UnknownDatabase(binding)));
     }
-    let ctx = D1Ctx::from_state(&state);
     let result = async {
+        if let Some((noite, project)) =
+            pdata::backend(mcp, &app).map_err(|e| pdata::d1_err(e, Some(&binding), None))?
+        {
+            let (database, tables) =
+                pdata::d1_tables(&noite, &project, &binding, pdata::LBL_CONSOLE_READ)
+                    .await
+                    .map_err(|e| pdata::d1_err(e, Some(&binding), None))?;
+            return Ok(json!({
+                "binding": binding,
+                "database": database,
+                "tables": tables.iter().map(|t| json!({
+                    "name": t.name,
+                    "row_count": t.row_count,
+                })).collect::<Vec<_>>(),
+            }));
+        }
+        let ctx = D1Ctx::from_state(&state);
         let (identity, tables) = list_tables(&ctx, &app, &binding).await?;
-        Ok::<_, D1Error>(json!({
+        Ok(json!({
             "binding": binding,
             "database": identity,
             "tables": tables,
@@ -1679,10 +1744,40 @@ async fn api_schema(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
-    let ctx = D1Ctx::from_state(&state);
     let result = async {
+        if let Some((noite, project)) =
+            pdata::backend(mcp, &app).map_err(|e| pdata::d1_err(e, Some(&binding), Some(&table)))?
+        {
+            let schema =
+                pdata::d1_schema(&noite, &project, &binding, &table, pdata::LBL_CONSOLE_READ)
+                    .await
+                    .map_err(|e| pdata::d1_err(e, Some(&binding), Some(&table)))?;
+            return Ok(json!({
+                "binding": binding,
+                "table": schema.table,
+                "columns": schema.columns.iter().map(|c| json!({
+                    "name": c.name,
+                    "type": c.col_type,
+                    "not_null": c.not_null,
+                    "default_value": c.default_value,
+                    "pk": c.pk,
+                })).collect::<Vec<_>>(),
+                "foreign_keys": schema.foreign_keys.iter().map(|f| json!({
+                    "from": f.from,
+                    "table": f.table,
+                    "to": f.to,
+                })).collect::<Vec<_>>(),
+                "indexes": schema.indexes.iter().map(|i| json!({
+                    "name": i.name,
+                    "unique": i.unique,
+                    "columns": i.columns,
+                })).collect::<Vec<_>>(),
+                "sql": schema.sql,
+            }));
+        }
+        let ctx = D1Ctx::from_state(&state);
         let schema = table_schema(&ctx, &app, &binding, &table).await?;
-        Ok::<_, D1Error>(json!({
+        Ok(json!({
             "binding": schema.binding,
             "table": schema.table,
             "columns": schema.columns,
@@ -1719,10 +1814,50 @@ async fn api_rows(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
-    let ctx = D1Ctx::from_state(&state);
     let result = async {
+        if let Some((noite, project)) =
+            pdata::backend(mcp, &app).map_err(|e| pdata::d1_err(e, Some(&binding), Some(&table)))?
+        {
+            let query = pdata::D1RowsQuery {
+                page: body.page,
+                page_size: body.page_size,
+                sort: body.sort.as_ref().map(|s| pdata::D1SortQuery {
+                    column: s.column.clone(),
+                    desc: s.desc,
+                }),
+                filters: body
+                    .filters
+                    .iter()
+                    .map(|f| pdata::D1FilterQuery {
+                        column: f.column.clone(),
+                        op: filter_op_str(f.op.unwrap_or(D1FilterOp::Eq)).to_string(),
+                        value: f.value.clone(),
+                    })
+                    .collect(),
+                search: body.search.clone(),
+            };
+            let rows = pdata::d1_rows(
+                &noite,
+                &project,
+                &binding,
+                &table,
+                &query,
+                pdata::LBL_CONSOLE_READ,
+            )
+            .await
+            .map_err(|e| pdata::d1_err(e, Some(&binding), Some(&table)))?;
+            return Ok(json!({
+                "table": rows.table,
+                "columns": rows.columns,
+                "rows": rows.rows,
+                "total": rows.total,
+                "page": rows.page,
+                "page_size": rows.page_size,
+            }));
+        }
+        let ctx = D1Ctx::from_state(&state);
         let rows = table_rows(&ctx, &app, &binding, &table, &body).await?;
-        Ok::<_, D1Error>(json!({
+        Ok(json!({
             "table": rows.table,
             "columns": rows.columns,
             "rows": rows.rows,
@@ -1758,8 +1893,29 @@ async fn api_write(
             return res;
         }
     }
-    let ctx = D1Ctx::from_state(&state);
-    let outcome = write_row(&ctx, &app, &binding, &table, &body).await;
+    let outcome = match pdata::backend(mcp, &app) {
+        Err(err) => Err(pdata::d1_err(err, Some(&binding), Some(&table))),
+        Ok(Some((noite, project))) => {
+            let op = match body.op {
+                D1WriteOp::Insert => "insert",
+                D1WriteOp::Update => "update",
+                D1WriteOp::Delete => "delete",
+            };
+            let wire = pdata::D1WriteBody {
+                op: op.to_string(),
+                table: table.clone(),
+                key: json_values(&body.key),
+                values: json_values(&body.values),
+            };
+            pdata::d1_write(&noite, &project, &binding, &wire, pdata::LBL_CONSOLE_WRITE)
+                .await
+                .map_err(|e| pdata::d1_err_mutation(e, Some(&binding), Some(&table)))
+        }
+        Ok(None) => {
+            let ctx = D1Ctx::from_state(&state);
+            write_row(&ctx, &app, &binding, &table, &body).await
+        }
+    };
     let op = match body.op {
         D1WriteOp::Insert => "insert",
         D1WriteOp::Update => "update",
@@ -1786,6 +1942,12 @@ async fn api_write(
             format!("refused d1 {op} on {table}"),
             Err(D1Error::UnknownDatabase(binding.clone())),
         ),
+        // Keep a platform/infrastructure failure's own message (hosted
+        // mutations report an uncertain result here), not a cello wrapper.
+        Err(D1Error::Unavailable(detail)) => (
+            format!("failed d1 {op} on {table}"),
+            Err(D1Error::Unavailable(anyhow::anyhow!("{detail:#}"))),
+        ),
         Err(err) => (
             format!("failed d1 {op} on {table}"),
             Err(D1Error::Cello(format!("{err:#}"))),
@@ -1802,7 +1964,15 @@ async fn api_write(
     let summary = crate::http::console::audit_summary(&account, &summary, admin);
     if outcome.is_ok() {
         if let Err(res) = crate::http::console::audit_mutation(
-            &ctx.pool, &app.id, &account, "d1_write", &summary, o, code, 0, admin,
+            &state.mcp.pool,
+            &app.id,
+            &account,
+            "d1_write",
+            &summary,
+            o,
+            code,
+            0,
+            admin,
         )
         .await
         {
@@ -1810,7 +1980,14 @@ async fn api_write(
         }
     } else {
         crate::http::console::audit_console_refusal(
-            &ctx.pool, &app.id, &account, "d1_write", &summary, code, 0, admin,
+            &state.mcp.pool,
+            &app.id,
+            &account,
+            "d1_write",
+            &summary,
+            code,
+            0,
+            admin,
         )
         .await;
     }
@@ -1833,9 +2010,23 @@ async fn api_delete_rows(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
-    let ctx = D1Ctx::from_state(&state);
     let keys = body.keys.len();
-    let outcome = delete_rows(&ctx, &app, &binding, &table, &body.keys).await;
+    let outcome = match pdata::backend(mcp, &app) {
+        Err(err) => Err(pdata::d1_err(err, Some(&binding), Some(&table))),
+        Ok(Some((noite, project))) => {
+            let wire = pdata::D1DeleteRowsBody {
+                table: table.clone(),
+                keys: body.keys.iter().map(json_values).collect(),
+            };
+            pdata::d1_delete_rows(&noite, &project, &binding, &wire, pdata::LBL_CONSOLE_WRITE)
+                .await
+                .map_err(|e| pdata::d1_err_mutation(e, Some(&binding), Some(&table)))
+        }
+        Ok(None) => {
+            let ctx = D1Ctx::from_state(&state);
+            delete_rows(&ctx, &app, &binding, &table, &body.keys).await
+        }
+    };
     let (summary, result) = match &outcome {
         Ok(deleted) => (
             format!(
@@ -1856,6 +2047,10 @@ async fn api_delete_rows(
             format!("refused d1 bulk delete on {table}"),
             Err(D1Error::UnknownDatabase(binding.clone())),
         ),
+        Err(D1Error::Unavailable(detail)) => (
+            format!("failed d1 bulk delete on {table}"),
+            Err(D1Error::Unavailable(anyhow::anyhow!("{detail:#}"))),
+        ),
         Err(err) => (
             format!("failed d1 bulk delete on {table}"),
             Err(D1Error::Cello(format!("{err:#}"))),
@@ -1871,7 +2066,7 @@ async fn api_delete_rows(
     let summary = crate::http::console::audit_summary(&account, &summary, admin);
     if outcome.is_ok() {
         if let Err(res) = crate::http::console::audit_mutation(
-            &ctx.pool,
+            &state.mcp.pool,
             &app.id,
             &account,
             "d1_delete_rows",
@@ -1887,7 +2082,7 @@ async fn api_delete_rows(
         }
     } else {
         crate::http::console::audit_console_refusal(
-            &ctx.pool,
+            &state.mcp.pool,
             &app.id,
             &account,
             "d1_delete_rows",

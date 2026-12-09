@@ -24,6 +24,7 @@ use axum::Router;
 use serde::{Deserialize, Serialize};
 
 use super::{console_app, ok, scoped_creds, unavailable};
+use crate::platform::data as pdata;
 
 /// `cello cell list` reads the bucket directly; 30 s like Noite's.
 const CELLO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -57,8 +58,8 @@ pub struct DoBinding {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DoInstance {
-    id: String,
-    scope: String,
+    pub(crate) id: String,
+    pub(crate) scope: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +70,10 @@ struct InstancesQuery {
 #[derive(Debug, Clone, Deserialize)]
 struct ProbeQuery {
     scope: String,
+    /// Optional on the native probe (it addresses the fleet directly by
+    /// scope); the hosted path needs a class, or walks every declared one.
+    #[serde(default)]
+    class: Option<String>,
 }
 
 /// Parse `durable_objects` from the built wrangler config: an object with a
@@ -254,6 +259,23 @@ async fn api_classes(
         Ok(pair) => pair,
         Err(res) => return res,
     };
+    match pdata::backend(&state.mcp, &app) {
+        Err(err) => return unavailable(format!("{err:#}")),
+        Ok(Some((noite, project))) => {
+            return match pdata::do_classes(&noite, &project, pdata::LBL_CONSOLE_READ).await {
+                // Noite lists class names; the console's `name` is the class
+                // there (same shape the native manifest fallback produces).
+                Ok(classes) => ok(serde_json::json!({
+                    "classes": classes.iter().map(|class| serde_json::json!({
+                        "name": class,
+                        "class": class,
+                    })).collect::<Vec<_>>(),
+                })),
+                Err(err) => unavailable(format!("{err:#}")),
+            };
+        }
+        Ok(None) => {}
+    }
     match declared_classes(&state, &app.slug).await {
         Ok(bindings) => ok(serde_json::json!({"classes": bindings})),
         Err(err) => unavailable(format!("{err:#}")),
@@ -270,6 +292,39 @@ async fn api_instances(
         Ok(pair) => pair,
         Err(res) => return res,
     };
+    match pdata::backend(&state.mcp, &app) {
+        Err(err) => return unavailable(format!("{err:#}")),
+        Ok(Some((noite, project))) => {
+            return match pdata::do_instances(
+                &noite,
+                &project,
+                &query.class,
+                pdata::LBL_CONSOLE_READ,
+            )
+            .await
+            {
+                Ok(instances) => ok(serde_json::json!({
+                    "class_name": query.class,
+                    "instances": instances.iter().map(|i| serde_json::json!({
+                        // The probe rides the same inspect call on hosted
+                        // (the instance list row carries its own preview);
+                        // the list shape keeps just the identity.
+                        "id": i.id,
+                        "scope": i.scope,
+                    })).collect::<Vec<_>>(),
+                })),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if matches!(err, crate::platform::PlatformError::Api { status: 404, .. }) {
+                        super::bad_request(msg)
+                    } else {
+                        unavailable(msg)
+                    }
+                }
+            };
+        }
+        Ok(None) => {}
+    }
     match instances_inner(&state, &app.slug, &query).await {
         Ok(instances) => ok(serde_json::json!({
             "class_name": query.class,
@@ -323,10 +378,46 @@ async fn api_probe(
         Ok(pair) => pair,
         Err(res) => return res,
     };
+    // Hosted apps have no local fleet listener to probe: Noite's inspect
+    // response already carries each instance's own `?read=1` preview.
+    match pdata::backend(&state.mcp, &app) {
+        Ok(Some((noite, project))) => {
+            let preview = hosted_preview(&noite, &project, &query).await;
+            return ok(serde_json::json!({"scope": query.scope, "preview": preview}));
+        }
+        // A flagged row without a client is an internal error; the probe
+        // still answers its best-effort contract rather than a 500.
+        Err(_) => return ok(serde_json::json!({"scope": query.scope, "preview": null})),
+        Ok(None) => {}
+    }
     // Best-effort by contract: a sleeping fleet, a missing handler, or any
     // failure answers `preview: null`, never an error.
     let preview = probe_instance(app.internal_port, &query.scope).await;
     ok(serde_json::json!({"scope": query.scope, "preview": preview}))
+}
+
+/// One instance's preview, found across the declared classes (or the named
+/// one). Best-effort: any failure is a blank preview, like the native probe.
+async fn hosted_preview(
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    query: &ProbeQuery,
+) -> Option<String> {
+    let classes = match &query.class {
+        Some(class) => vec![class.clone()],
+        None => pdata::do_classes(noite, project, pdata::LBL_CONSOLE_READ)
+            .await
+            .ok()?,
+    };
+    for class in classes {
+        let instances = pdata::do_instances(noite, project, &class, pdata::LBL_CONSOLE_READ)
+            .await
+            .ok()?;
+        if let Some(found) = instances.into_iter().find(|i| i.scope == query.scope) {
+            return found.preview;
+        }
+    }
+    None
 }
 
 /// `GET /do/{scope}?read=1` on the fleet's internal listener, capped and

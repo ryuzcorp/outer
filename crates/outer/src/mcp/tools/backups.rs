@@ -53,6 +53,41 @@ fn backup_json(row: &crate::d1_backup::BackupRow) -> serde_json::Value {
     })
 }
 
+fn snapshot_json(row: &crate::platform::data::Snapshot) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "binding": row.database,
+        "created_at": row.created_at,
+        "size_bytes": row.size_bytes,
+    })
+}
+
+/// The hosted binding `input` names, or the app's first declared binding
+/// (native's `.next()` behaviour). Unknown names are `not_found`, like the
+/// local `resolve_binding`; zero declared databases is the never-deployed
+/// message.
+async fn resolve_noite_binding(
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    input: Option<&str>,
+    label: &str,
+) -> Result<String, ToolError> {
+    let list = crate::platform::data::d1_databases(noite, project, label)
+        .await
+        .map_err(crate::platform::data::tool_err)?;
+    match (input, list.as_slice()) {
+        (Some(want), list) if list.iter().any(|b| b == want) => Ok(want.to_string()),
+        (Some(want), _) => Err(ToolError::not_found(format!(
+            "unknown database {want:?}"
+        ))),
+        (None, [only]) => Ok(only.clone()),
+        (None, []) => Err(ToolError::not_found(
+            "this app has no deployed database config yet; add a d1_databases binding and deploy first",
+        )),
+        (None, list) => Ok(list[0].clone()),
+    }
+}
+
 fn tool_error(err: D1Error) -> ToolError {
     match err {
         D1Error::UnknownDatabase(binding) => {
@@ -118,6 +153,41 @@ pub async fn list_backups(
     ctx: &Ctx<'_>,
 ) -> Result<serde_json::Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
+    if let Some((noite, project)) =
+        crate::platform::data::backend(ctx.state, &app).map_err(crate::platform::data::tool_err)?
+    {
+        let databases = crate::platform::data::d1_databases(
+            &noite,
+            &project,
+            crate::platform::data::LBL_MCP_BACKUP,
+        )
+        .await
+        .map_err(crate::platform::data::tool_err)?;
+        // No snapshots API exists without a database; zero declared databases
+        // means zero dumps, matching native's empty list (never an error).
+        let binding = match input.binding.as_deref() {
+            Some(want) if databases.iter().any(|b| b == want) => Some(want.to_string()),
+            Some(want) => {
+                return Err(ToolError::not_found(format!("unknown database {want:?}")));
+            }
+            None => databases.first().cloned(),
+        };
+        let rows = match binding {
+            Some(binding) => crate::platform::data::snapshot_list(
+                &noite,
+                &project,
+                &binding,
+                crate::platform::data::LBL_MCP_BACKUP,
+            )
+            .await
+            .map_err(crate::platform::data::tool_err)?,
+            None => Vec::new(),
+        };
+        return Ok(super::ok(
+            format!("{} D1 backup(s) for {:?}", rows.len(), app.slug),
+            json!({"backups": rows.iter().map(snapshot_json).collect::<Vec<_>>()}),
+        ));
+    }
     let mut rows = crate::d1_backup::backups_for(&ctx.state.pool, &app.id)
         .await
         .map_err(super::internal)?;
@@ -135,6 +205,32 @@ pub async fn backup_database(
     ctx: &Ctx<'_>,
 ) -> Result<serde_json::Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
+    if let Some((noite, project)) =
+        crate::platform::data::backend(ctx.state, &app).map_err(crate::platform::data::tool_err)?
+    {
+        // A snapshot is a read of the live database (the escape hatch for a
+        // frozen app), so no storage-writable guard here — same as native.
+        let binding = resolve_noite_binding(
+            &noite,
+            &project,
+            input.binding.as_deref(),
+            crate::platform::data::LBL_MCP_BACKUP,
+        )
+        .await?;
+        let snap = crate::platform::data::snapshot_create(
+            &noite,
+            &project,
+            &binding,
+            None,
+            crate::platform::data::LBL_MCP_BACKUP,
+        )
+        .await
+        .map_err(crate::platform::data::tool_err_mutation)?;
+        return Ok(super::ok(
+            format!("backed up {:?} ({} bytes)", app.slug, snap.size_bytes),
+            json!({"backup": snapshot_json(&snap)}),
+        ));
+    }
     let binding = resolve_binding(ctx, &app.slug, input.binding.as_deref()).await?;
     let d1 = backup_ctx(ctx);
     let row = crate::d1_backup::backup_binding(
@@ -163,6 +259,47 @@ pub async fn restore_backup(
         ));
     }
     let app = owner_app(ctx, &input.app).await?;
+    // A restore rewrites live tables: the frozen-storage plan guard applies
+    // on both backends (parity with the console restore).
+    super::check_storage_writable(&ctx.state.pool, &ctx.state.plans_url(), &app).await?;
+    if let Some((noite, project)) =
+        crate::platform::data::backend(ctx.state, &app).map_err(crate::platform::data::tool_err)?
+    {
+        let binding = resolve_noite_binding(
+            &noite,
+            &project,
+            input.binding.as_deref(),
+            crate::platform::data::LBL_MCP_RESTORE,
+        )
+        .await?;
+        let out = crate::platform::data::snapshot_restore(
+            &noite,
+            &project,
+            &binding,
+            &input.backup_id,
+            crate::platform::data::LBL_MCP_RESTORE,
+        )
+        .await
+        .map_err(crate::platform::data::tool_err_mutation)?;
+        let fresh = out.pre_restore;
+        let restored = out.restored;
+        return Ok(super::ok(
+            format!(
+                "restored {:?} from backup {} (fresh backup {} taken first)",
+                app.slug, input.backup_id, fresh.id,
+            ),
+            json!({
+                "backup": snapshot_json(&fresh),
+                "restore": {
+                    // Noite restores server-side and reports no counts; the
+                    // safety-net snapshot and restored dump are the evidence.
+                    "tables_dropped": 0,
+                    "statements_applied": 0,
+                    "bytes_applied": restored.size_bytes,
+                },
+            }),
+        ));
+    }
     let binding = resolve_binding(ctx, &app.slug, input.binding.as_deref()).await?;
     let d1 = backup_ctx(ctx);
     let (fresh, report) = crate::d1_backup::restore_binding(

@@ -8,19 +8,29 @@ behaviour change.
  
 ## Configure
 
-`deploy/outer.env.example` documents the three knobs; all three live in
-`/srv/outer/outer.env` on prod:
+`deploy/outer.env.example` documents the four knobs; all live in
+`/srv/outer/outer.env` on prod when the hosted backend is enabled:
 
 | Variable | Meaning |
 |---|---|
 | `OUTER_NOITE_API` | Hosted Noite `/v2` base (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. |
 | `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (default unset: native-only). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, default empty: no dogfood). Until the phase-3 gate passes this is the owner's account(s) only. |
+| `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 
-Setting `OUTER_NOITE_API` or `OUTER_NOITE_DOGFOOD` without the grant file
-refuses to boot: a half-configured Noite backend must fail loudly, never
-silently run unscoped. A non-loopback `OUTER_NOITE_API` refuses too, even
-with the file set.
+Setting `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD` or
+`OUTER_NOITE_OBJECT_ENDPOINT` without the grant file refuses to boot: a
+half-configured Noite backend must fail loudly, never silently run unscoped.
+A non-loopback `OUTER_NOITE_API` refuses too, even with the file set. The
+API client and the presigned-download client both disable redirects, so no
+service grant or download request follows a 3xx to another origin.
+
+**Hosted storage caps are not live yet.** The hourly storage sweep still
+sizes the local `fleets/<slug>/` paths, so it cannot see hosted D1/R2 bytes
+and would unfreeze a frozen hosted app; it must learn Noite's usage feed
+before hosted plan caps or billing are trusted. Treat hosted storage limits
+as informational until that cutover lands. Do not substitute the usage
+feed's `durable_bytes` for D1 bytes: that kind is not D1-only.
 
 ## Bootstrap the service grant (on the Noite host)
 

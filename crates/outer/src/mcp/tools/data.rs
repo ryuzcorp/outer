@@ -525,65 +525,129 @@ pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
     let toks = check_read_only(sql)?;
     let params = input.params.unwrap_or_default();
     let final_sql = substitute(sql, &toks, &params)?;
-    // The declared bindings come from the live manifest — the same source
-    // as Console → Data → D1 — so a typo'd binding fails here, before any
-    // cello call.
-    let bindings = crate::http::console_data::d1::database_bindings(&ctx.state.store, &app.slug)
+    // The backend decides where the binding list and the live database are:
+    // hosted apps read Noite's deployed config and never touch the local
+    // fleet or store; native apps keep the manifest + cello path.
+    let backend =
+        crate::platform::data::backend(ctx.state, &app).map_err(crate::platform::data::tool_err)?;
+    let binding = if let Some((noite, project)) = &backend {
+        let list = crate::platform::data::d1_databases(
+            noite,
+            project,
+            crate::platform::data::LBL_MCP_QUERY,
+        )
         .await
-        .map_err(super::internal)?;
-    let binding = match (input.binding, bindings.as_slice()) {
-        (Some(want), list) if list.contains(&want) => want,
-        (Some(want), _) => {
-            return Err(ToolError::invalid_argument(format!(
-                "unknown database {want:?}"
-            )));
+        .map_err(crate::platform::data::tool_err)?;
+        match (input.binding.as_deref(), list.as_slice()) {
+            (Some(want), list) if list.iter().any(|b| b == want) => want.to_string(),
+            (Some(want), _) => {
+                return Err(ToolError::invalid_argument(format!(
+                    "unknown database {want:?}"
+                )));
+            }
+            (None, [only]) => only.clone(),
+            (None, []) => {
+                return Err(ToolError::invalid_argument(
+                    "this app has no D1 database: declare d1_databases in void.config.ts and deploy first",
+                ));
+            }
+            (None, list) => {
+                let names = list.join(", ");
+                return Err(ToolError::invalid_argument(format!(
+                    "this app has several D1 databases ({names}): pass binding explicitly"
+                )));
+            }
         }
-        (None, [only]) => only.clone(),
-        (None, []) => {
-            return Err(ToolError::invalid_argument(
-                "this app has no D1 database: declare d1_databases in void.config.ts and deploy first",
-            ));
-        }
-        (None, list) => {
-            let names = list.join(", ");
-            return Err(ToolError::invalid_argument(format!(
-                "this app has several D1 databases ({names}): pass binding explicitly"
-            )));
+    } else {
+        let bindings =
+            crate::http::console_data::d1::database_bindings(&ctx.state.store, &app.slug)
+                .await
+                .map_err(super::internal)?;
+        match (input.binding.as_deref(), bindings.as_slice()) {
+            (Some(want), list) if list.iter().any(|b| b == want) => want.to_string(),
+            (Some(want), _) => {
+                return Err(ToolError::invalid_argument(format!(
+                    "unknown database {want:?}"
+                )));
+            }
+            (None, [only]) => only.clone(),
+            (None, []) => {
+                return Err(ToolError::invalid_argument(
+                    "this app has no D1 database: declare d1_databases in void.config.ts and deploy first",
+                ));
+            }
+            (None, list) => {
+                let names = list.join(", ");
+                return Err(ToolError::invalid_argument(format!(
+                    "this app has several D1 databases ({names}): pass binding explicitly"
+                )));
+            }
         }
     };
-    // Same path as the Console panel: wake the fleet, resolve the binding
-    // to its cello identity, run one `cello d1 execute` with the shared
-    // 30 s budget. Reads only — the storage-freeze write guard that the
-    // Console grid and commit path check does not apply here.
-    let d1ctx = crate::http::console_data::d1::D1Ctx {
-        cello_bin: ctx.state.fleets.cello_bin(),
-        storage: ctx.state.fleets.storage().clone(),
-        pool: ctx.state.pool.clone(),
-        store: ctx.state.store.clone(),
-        secrets_key: ctx.state.secrets_key.clone(),
-        wake: Some(ctx.state.fleets.clone()),
-    };
-    let (identity, project) = crate::http::console_data::d1::ready_backup(&d1ctx, &app, &binding)
+    // Hosted: one `/v2` raw query (Noite gates it as a write — see the
+    // adapter's docs). Native: the Console cello path, reads only, so the
+    // storage-freeze write guard does not apply.
+    let (mut columns, mut rows, mut truncated) = if let Some((noite, project)) = &backend {
+        let page = crate::platform::data::d1_query(
+            noite,
+            project,
+            &binding,
+            &final_sql,
+            MAX_QUERY_ROWS as u64,
+            crate::platform::data::LBL_MCP_QUERY,
+        )
+        .await
+        .map_err(crate::platform::data::tool_err)?;
+        let rows = page
+            .rows
+            .iter()
+            .map(|cells| {
+                let mut map = serde_json::Map::with_capacity(page.columns.len());
+                for (i, column) in page.columns.iter().enumerate() {
+                    let value = cells
+                        .get(i)
+                        .cloned()
+                        .flatten()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                    map.insert(column.clone(), value);
+                }
+                Value::Object(map)
+            })
+            .collect::<Vec<_>>();
+        (page.columns, rows, page.truncated)
+    } else {
+        let d1ctx = crate::http::console_data::d1::D1Ctx {
+            cello_bin: ctx.state.fleets.cello_bin(),
+            storage: ctx.state.fleets.storage().clone(),
+            pool: ctx.state.pool.clone(),
+            store: ctx.state.store.clone(),
+            secrets_key: ctx.state.secrets_key.clone(),
+            wake: Some(ctx.state.fleets.clone()),
+        };
+        let (identity, project) =
+            crate::http::console_data::d1::ready_backup(&d1ctx, &app, &binding)
+                .await
+                .map_err(map_d1)?;
+        let out = crate::http::console_data::d1::d1_exec(
+            &d1ctx,
+            &app.slug,
+            &identity,
+            &final_sql,
+            true,
+            project.path(),
+        )
         .await
         .map_err(map_d1)?;
-    let out = crate::http::console_data::d1::d1_exec(
-        &d1ctx,
-        &app.slug,
-        &identity,
-        &final_sql,
-        true,
-        project.path(),
-    )
-    .await
-    .map_err(map_d1)?;
-    let mut rows: Vec<Value> = crate::http::console_data::d1::parse_json_rows(&out)
-        .into_iter()
-        .map(Value::Object)
-        .collect();
+        let rows = crate::http::console_data::d1::parse_json_rows(&out)
+            .into_iter()
+            .map(Value::Object)
+            .collect::<Vec<_>>();
+        (Vec::new(), rows, false)
+    };
     // Bounds: at most MAX_QUERY_ROWS rows, values cut past MAX_VALUE_CHARS,
     // trailing rows dropped past MAX_RESULT_BYTES. Every cut sets
     // `truncated`.
-    let mut truncated = false;
     if rows.len() > MAX_QUERY_ROWS {
         rows.truncate(MAX_QUERY_ROWS);
         truncated = true;
@@ -622,7 +686,8 @@ pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
         }
         truncated = true;
     }
-    let mut columns: Vec<String> = Vec::new();
+    // Noite's raw page carries the column order even when zero rows came
+    // back; native rows imply it. Extend (never reorder) from the rows.
     for row in &rows {
         if let Value::Object(map) = row {
             for key in map.keys() {
