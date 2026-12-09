@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ArchiveInfo, ChangedFile, CommitDetail, CommitSummary, DiffResult, FileContent, HistoryPage,
-    SearchHit, SearchOptions, SearchResults, TreeEntry, TreeListing,
+    ArchiveInfo, ChangedFile, CommitDetail, CommitResult, CommitSummary, DeploymentInfo,
+    DiffResult, FileContent, HistoryPage, PendingCommit, Platform, PlatformError, ProjectGrant,
+    ProjectRef, RollbackResult, SearchHit, SearchOptions, SearchResults, TreeEntry, TreeListing,
 };
-use super::{CreateProject, Platform, PlatformError, ProjectGrant, ProjectRef};
+use super::{CreateProject, PreviewLaunch};
 
 /// Grant TTL requested on every mint (seconds): the Noite ceiling
 /// (`MAX_GRANT_TTL_SECS`). Entries stay cached until that expiry and hand
@@ -139,6 +140,14 @@ struct NoiteTree {
 struct NoiteTreeEntry {
     path: String,
     size: u64,
+    /// Git blob id (40 hex): the materializer seeds its scratch mirror
+    /// with it. Defaults for servers that omit it; the materializer then
+    /// fetches the blob it needs.
+    #[serde(default)]
+    sha: String,
+    /// Blob mode (`100644`, `100755`, `120000`). Same default rule.
+    #[serde(default)]
+    mode: String,
 }
 
 /// The `files/{path}` response: the resolved sha, the blob id (the
@@ -239,6 +248,137 @@ struct NoiteArchiveBody {
     git_ref: Option<String>,
 }
 
+/// One full-file write: exactly one of `content` (UTF-8) or
+/// `contentBase64` (raw bytes), mirroring Noite's `CommitPut`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoitePut {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expect_blob: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteRename {
+    from: String,
+    to: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteAuthor {
+    name: String,
+    email: String,
+}
+
+/// `POST /v2/projects/{id}/commits`: direct writes land on main, draft
+/// writes land on `refs/drafts/<draft>`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteCommitsBody {
+    message: String,
+    author: NoiteAuthor,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    puts: Vec<NoitePut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deletes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    renames: Vec<NoiteRename>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteCommitCreated {
+    sha: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoitePromoteBody {
+    draft: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoitePromoted {
+    sha: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteTriggerBody {
+    sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
+}
+
+/// One deployment served through the attempt shape: only the fields the
+/// adapter maps are decoded, the rest is ignored. `error` is absent on
+/// the wire while in flight and on success.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NoiteAttempt {
+    pub(crate) id: String,
+    pub(crate) sha: String,
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteDeploymentPage {
+    #[serde(default)]
+    deployments: Vec<NoiteAttempt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteDeploymentLog {
+    log: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteRollback {
+    sha: String,
+    #[serde(default)]
+    deploy_id: Option<String>,
+}
+
+/// The preview target the create queued a deploy for: only the target id
+/// and the flat URL are decoded.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoitePreview {
+    target: NoitePreviewTarget,
+    deployment: NoiteAttempt,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoitePreviewTarget {
+    id: String,
+}
+
 /// A `git diff --name-status` letter for a Noite lowercase status word.
 /// Unknown words are not an error: they surface as `modified`, the same
 /// bucket the local `changed_paths` mapping falls back to.
@@ -322,6 +462,29 @@ pub struct NoitePlatform {
     /// (and cache hits, which never take a key lock) never wait on it. The
     /// guard drops on abort, so a cancelled mint never wedges the key.
     key_locks: Arc<tokio::sync::Mutex<HashMap<GrantKey, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// One materialized commit: the full-file puts plus the deletes and
+/// renames the commits API takes.
+struct Materialized {
+    puts: Vec<NoitePut>,
+    deletes: Vec<String>,
+    renames: Vec<NoiteRename>,
+}
+
+/// Every path a unified patch touches: the `+++` side names the post-image
+/// (`/dev/null` marks a deletion, which needs no content). Enough for the
+/// materializer to fetch the right base blobs; the patch itself still
+/// applies through the local git machinery.
+fn patch_paths(patch: &str) -> Vec<String> {
+    patch
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("+++ ")?;
+            let path = rest.strip_prefix("b/").unwrap_or(rest);
+            (path != "/dev/null").then(|| path.to_string())
+        })
+        .collect()
 }
 
 impl NoitePlatform {
@@ -602,6 +765,388 @@ impl NoitePlatform {
             .map(Self::encode)
             .collect::<Vec<_>>()
             .join("/")
+    }
+
+    /// A minted `project:deploy` bearer for one user action: commits,
+    /// promotes, triggers, rollbacks, drafts and log reads that gate on
+    /// writes all mint under this scope.
+    async fn deploy_grant(
+        &self,
+        project: &ProjectRef,
+        label: &str,
+    ) -> Result<ProjectGrant, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let owned = ProjectRef {
+            app_id: project.app_id.clone(),
+            slug: project.slug.clone(),
+            noite_project_id: Some(id.to_string()),
+        };
+        self.mint_grant(&owned, &["project:deploy"], label).await
+    }
+
+    /// A minted `project:preview` bearer for one user action: preview
+    /// creates and deletes.
+    async fn preview_grant(
+        &self,
+        project: &ProjectRef,
+        label: &str,
+    ) -> Result<ProjectGrant, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let owned = ProjectRef {
+            app_id: project.app_id.clone(),
+            slug: project.slug.clone(),
+            noite_project_id: Some(id.to_string()),
+        };
+        self.mint_grant(&owned, &["project:preview"], label).await
+    }
+
+    /// `POST` one `/v2` path with a project bearer, decoding the JSON
+    /// body. The bearer travels in the header only, never in the URL.
+    async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: &str,
+        body: &B,
+    ) -> Result<T, PlatformError> {
+        let url = format!("{}{path}", self.api_base);
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        res.json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))
+    }
+
+    /// The stable draft id for one account's draft on one app: the pair
+    /// hashed to the charset Noite accepts (`[A-Za-z0-9._-]{1,64}`), so
+    /// every stage lands on the same `refs/drafts/<id>` the ship promotes.
+    pub fn draft_id_for(app_id: &str, account_id: &str) -> String {
+        let mut sanitized: String = format!("d-{app_id}-{account_id}")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        sanitized.truncate(64);
+        sanitized
+    }
+
+    async fn fetch_tree(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        label: &str,
+    ) -> Result<Option<(String, Vec<NoiteTreeEntry>)>, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let reference = rev.map(Self::encode);
+        let mut query = Vec::new();
+        if let Some(reference) = reference.as_deref() {
+            query.push(("ref", reference));
+        }
+        let path = format!("/v2/projects/{id}/tree");
+        match self
+            .get_json::<NoiteTree>(&path, &query, &grant.bearer)
+            .await
+        {
+            Ok(tree) => Ok(Some((tree.sha, tree.files))),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Materialize `req`'s ops against the tree at `base_rev` (`None` reads
+    /// head) into the full-file puts, deletes and renames the commits API
+    /// takes, returning the resolved base sha (`None` for a root commit).
+    ///
+    /// The ops run through the same `validate_request` + `apply_changes` +
+    /// `require_existing` the native commit runs, on a scratch bare mirror
+    /// seeded with the base tree — blob ids are content hashes, so the
+    /// seeded mirror enforces the same `expect_blob` CAS and the same
+    /// validation errors. A 404 on an explicit base reads as `UnknownBase`
+    /// (like the native commit); a missing head or draft ref reads as an
+    /// empty base for a root or first-draft commit.
+    async fn materialize(
+        &self,
+        project: &ProjectRef,
+        req: &PendingCommit,
+        base_rev: Option<&str>,
+        new_ref: bool,
+        label: &str,
+    ) -> Result<(Materialized, Option<String>), PlatformError> {
+        use crate::git::commit::{CommitError, CommitRequest};
+        // Shape validation first, with no IO: message, caps, paths and
+        // single-file rules fail exactly like the native commit.
+        let creq = CommitRequest {
+            message: req.message.clone(),
+            base: req.base.clone(),
+            changes: req.changes.clone(),
+            author: crate::git::commit::Author {
+                name: req.author_name.clone(),
+                email: req.author_email.clone(),
+            },
+        };
+        let (_message, mut files) = crate::git::commit::validate_request(&creq)
+            .map_err(|err| PlatformError::Commit(Box::new(err)))?;
+        let mut deletes = req.changes.deletes.clone();
+        let mut moves: Vec<crate::git::commit::Move> = req
+            .changes
+            .moves
+            .iter()
+            .map(|m| crate::git::Move {
+                from: m.from.clone(),
+                to: m.to.clone(),
+            })
+            .collect();
+        // Every path whose base content the ops read: writes carry their
+        // bytes, moves and deletes only need existence, everything else
+        // (edits, line edits, inserts, patch hunks) needs the blob.
+        let mut content_paths = Vec::new();
+        for edit in req.changes.edits.iter() {
+            content_paths.push(edit.path.clone());
+        }
+        for edit in req.changes.line_edits.iter() {
+            content_paths.push(edit.path.clone());
+        }
+        for insert in req.changes.inserts.iter() {
+            content_paths.push(insert.path.clone());
+        }
+        if let Some(patch) = req.changes.patch.as_deref() {
+            content_paths.extend(patch_paths(patch));
+        }
+        content_paths.sort();
+        content_paths.dedup();
+        let (base_sha, entries) = match self.fetch_tree(project, base_rev, label).await? {
+            Some(found) => (Some(found.0), found.1),
+            None if new_ref || base_rev.is_none() => (None, Vec::new()),
+            None => {
+                let current = match self.fetch_tree(project, None, label).await? {
+                    Some((sha, _)) => sha,
+                    None => "<unborn>".to_string(),
+                };
+                return Err(PlatformError::Commit(Box::new(CommitError::UnknownBase {
+                    base: base_rev.unwrap_or("<unborn>").to_string(),
+                    current,
+                })));
+            }
+        };
+        // Seed the scratch mirror with the base tree, then fetch every
+        // content path into it. Blob ids are content hashes, so fetched
+        // blobs land under their real ids and `expect_blob` checks read
+        // the same pins the server would.
+        let scratch =
+            tempfile::TempDir::new().map_err(|err| PlatformError::Internal(err.into()))?;
+        let bare = scratch.path().join("seed.git");
+        let bare_str = bare.display().to_string();
+        crate::git::manifest::run_git(
+            &["init", "--bare", "-q", &bare_str],
+            &[],
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|err| {
+            PlatformError::Internal(anyhow::anyhow!("seeding the scratch mirror: {err:#}"))
+        })?;
+        let git_dir = format!("--git-dir={}", bare.display());
+        let mut fetched: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if let Some(base) = base_sha.as_deref() {
+            for path in &content_paths {
+                let content = self
+                    .read_file(
+                        &ProjectRef {
+                            app_id: project.app_id.clone(),
+                            slug: project.slug.clone(),
+                            noite_project_id: project.noite_project_id.clone(),
+                        },
+                        Some(base),
+                        path,
+                        label,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        PlatformError::Api { status: 404, .. } => {
+                            PlatformError::Commit(Box::new(CommitError::NotFound {
+                                path: path.clone(),
+                            }))
+                        }
+                        other => other,
+                    })?;
+                if content.binary {
+                    return Err(PlatformError::Commit(Box::new(CommitError::InvalidEdit {
+                        path: path.clone(),
+                        reason: "file is not UTF-8 text",
+                    })));
+                }
+                if content.truncated {
+                    return Err(PlatformError::Commit(Box::new(CommitError::TextTooLarge {
+                        path: path.clone(),
+                    })));
+                }
+                let text = String::from_utf8(content.bytes).map_err(|_| {
+                    PlatformError::Commit(Box::new(CommitError::InvalidEdit {
+                        path: path.clone(),
+                        reason: "file is not UTF-8 text",
+                    }))
+                })?;
+                let blob = crate::git::manifest::run_git_stdin(
+                    &[&git_dir, "hash-object", "-w", "--stdin"],
+                    text.as_bytes(),
+                    &[],
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .map_err(|err| PlatformError::Internal(anyhow::anyhow!("hashing {path}: {err:#}")))
+                .and_then(|out| {
+                    String::from_utf8(out).map_err(|err| {
+                        PlatformError::Internal(anyhow::anyhow!("hashing {path}: {err:#}"))
+                    })
+                })?;
+                fetched.insert(path.clone(), blob.trim().to_string());
+            }
+        }
+        let mut index = String::new();
+        for entry in &entries {
+            let mode = if entry.mode.is_empty() {
+                "100644"
+            } else {
+                entry.mode.as_str()
+            };
+            let blob = fetched
+                .get(&entry.path)
+                .map(String::as_str)
+                .unwrap_or_else(|| {
+                    if entry.sha.is_empty() {
+                        // Servers always send the blob id; the placeholder only
+                        // covers a hypothetical omission on paths no op reads.
+                        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+                    } else {
+                        entry.sha.as_str()
+                    }
+                });
+            index.push_str(&format!("{mode} blob {blob}\t{}\n", entry.path));
+        }
+        let tree = crate::git::manifest::run_git_stdin(
+            &[&git_dir, "mktree"],
+            index.as_bytes(),
+            &[],
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|err| PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}")))
+        .and_then(|out| {
+            String::from_utf8(out).map_err(|err| {
+                PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}"))
+            })
+        })?;
+        let tree = tree.trim().to_string();
+        // The synthetic parent the ops apply against (the server parents
+        // the real commit on the resolved base itself).
+        let synth = if base_sha.is_some() {
+            let synth = crate::git::manifest::run_git(
+                &[&git_dir, "commit-tree", &tree, "-m", "outer materialize"],
+                &[
+                    ("GIT_AUTHOR_NAME", "outer"),
+                    ("GIT_AUTHOR_EMAIL", "outer@invalid"),
+                    ("GIT_COMMITTER_NAME", "outer"),
+                    ("GIT_COMMITTER_EMAIL", "outer@invalid"),
+                ],
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .map_err(|err| {
+                PlatformError::Internal(anyhow::anyhow!("seeding the base commit: {err:#}"))
+            })?;
+            Some(synth.trim().to_string())
+        } else {
+            None
+        };
+        crate::git::commit::apply_changes(
+            &bare,
+            synth.as_deref(),
+            &req.changes,
+            &mut files,
+            &mut deletes,
+            &mut moves,
+        )
+        .await
+        .map_err(|err| PlatformError::Commit(Box::new(err)))?;
+        crate::git::commit::require_existing(&bare, synth.as_deref(), &deletes, &moves)
+            .await
+            .map_err(|err| PlatformError::Commit(Box::new(err)))?;
+        // Assemble the API puts: per-file pins travel from the first op
+        // that named one, exactly like the local CAS check reads them.
+        let mut pins: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for write in req.changes.writes.iter() {
+            if let Some(pin) = write.expect_blob.as_deref() {
+                pins.entry(write.path.clone())
+                    .or_insert_with(|| pin.to_string());
+            }
+        }
+        for edit in req.changes.edits.iter() {
+            if let Some(pin) = edit.expect_blob.as_deref() {
+                pins.entry(edit.path.clone())
+                    .or_insert_with(|| pin.to_string());
+            }
+        }
+        for edit in req.changes.line_edits.iter() {
+            if let Some(pin) = edit.expect_blob.as_deref() {
+                pins.entry(edit.path.clone())
+                    .or_insert_with(|| pin.to_string());
+            }
+        }
+        for insert in req.changes.inserts.iter() {
+            if let Some(pin) = insert.expect_blob.as_deref() {
+                pins.entry(insert.path.clone())
+                    .or_insert_with(|| pin.to_string());
+            }
+        }
+        let mut puts = Vec::with_capacity(files.len());
+        for file in files {
+            let pin = pins.remove(&file.path);
+            match String::from_utf8(file.bytes) {
+                Ok(text) => puts.push(NoitePut {
+                    path: file.path,
+                    content: Some(text),
+                    content_base64: None,
+                    expect_blob: pin,
+                }),
+                Err(raw) => puts.push(NoitePut {
+                    path: file.path,
+                    content: None,
+                    content_base64: Some(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        raw.as_bytes(),
+                    )),
+                    expect_blob: pin,
+                }),
+            }
+        }
+        let renames = moves
+            .into_iter()
+            .map(|m| NoiteRename {
+                from: m.from,
+                to: m.to,
+            })
+            .collect();
+        Ok((
+            Materialized {
+                puts,
+                deletes,
+                renames,
+            },
+            base_sha,
+        ))
     }
 }
 
@@ -1014,6 +1559,327 @@ impl Platform for NoitePlatform {
             expires_at: archived.expires_at,
         })
     }
+
+    async fn commit_direct(
+        &self,
+        project: &ProjectRef,
+        req: PendingCommit,
+        label: &str,
+    ) -> Result<CommitResult, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let (material, base_sha) = self
+            .materialize(project, &req, req.base.as_deref(), false, label)
+            .await?;
+        let grant = self.deploy_grant(project, label).await?;
+        let body = NoiteCommitsBody {
+            message: req.message,
+            author: NoiteAuthor {
+                name: req.author_name,
+                email: req.author_email,
+            },
+            puts: material.puts,
+            deletes: material.deletes,
+            renames: material.renames,
+            parent: base_sha,
+            mode: None,
+            draft: None,
+            idempotency_key: Some(req.idempotency_key),
+        };
+        let created: NoiteCommitCreated = self
+            .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
+            .await?;
+        // Noite commits skip the local formatter: nothing is rewritten and
+        // nothing is skipped.
+        Ok(CommitResult {
+            sha: created.sha,
+            formatted: Vec::new(),
+            format_skipped: Vec::new(),
+        })
+    }
+
+    async fn deployment_status(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        _preview: bool,
+        label: &str,
+    ) -> Result<DeploymentInfo, PlatformError> {
+        // Status and log reads are reads on Noite, even for deploy-scoped
+        // callers: every attempt id resolves on its own.
+        self.deployment(project, deploy_id, label).await
+    }
+
+    async fn deployment_log(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        _preview: bool,
+        label: &str,
+    ) -> Result<String, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let log: NoiteDeploymentLog = self
+            .get_json(
+                &format!(
+                    "/v2/projects/{id}/deployments/{}/log",
+                    Self::encode(deploy_id)
+                ),
+                &[],
+                &grant.bearer,
+            )
+            .await?;
+        Ok(log.log)
+    }
+
+    async fn rollback(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        _author_name: &str,
+        _author_email: &str,
+        label: &str,
+    ) -> Result<RollbackResult, PlatformError> {
+        // The author is the service-side rollback itself: Noite pins the
+        // rejected tip and drives the restore through the deploy path.
+        let id = Self::hosted_id(project)?.to_string();
+        let grant = self.deploy_grant(project, label).await?;
+        let body = serde_json::json!({ "sha": sha });
+        let restored: NoiteRollback = self
+            .post_json(&format!("/v2/projects/{id}/rollback"), &grant.bearer, &body)
+            .await?;
+        Ok(RollbackResult {
+            sha: restored.sha,
+            deploy_id: restored.deploy_id,
+        })
+    }
+}
+
+/// The write calls only the write tools use: drafts, promotes, triggers,
+/// previews and the latest-deploy lookup. Native apps never reach these;
+/// their tools stay on the existing table/fleet paths.
+impl NoitePlatform {
+    /// Commit `req`'s ops onto `refs/drafts/<draft>`, materialized exactly
+    /// like [`Platform::commit_direct`]. The first commit parents on
+    /// `parent` (the main tip the draft was staged against, so a moved
+    /// main fails fast); later commits CAS on the draft tip itself.
+    pub async fn commit_draft(
+        &self,
+        project: &ProjectRef,
+        draft: &str,
+        req: &PendingCommit,
+        parent: Option<&str>,
+        label: &str,
+    ) -> Result<CommitResult, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let draft_ref = format!("refs/drafts/{draft}");
+        let tip = match self.fetch_tree(project, Some(&draft_ref), label).await? {
+            Some((sha, _)) => Some(sha),
+            None => None,
+        };
+        let base_rev = tip.as_deref().or(req.base.as_deref());
+        let (material, _) = self
+            .materialize(project, req, base_rev, tip.is_none(), label)
+            .await?;
+        let grant = self.deploy_grant(project, label).await?;
+        let body = NoiteCommitsBody {
+            message: req.message.clone(),
+            author: NoiteAuthor {
+                name: req.author_name.clone(),
+                email: req.author_email.clone(),
+            },
+            puts: material.puts,
+            deletes: material.deletes,
+            renames: material.renames,
+            parent: tip.or_else(|| parent.map(str::to_string)),
+            mode: Some("draft".to_string()),
+            draft: Some(draft.to_string()),
+            idempotency_key: Some(req.idempotency_key.clone()),
+        };
+        let created: NoiteCommitCreated = self
+            .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
+            .await?;
+        Ok(CommitResult {
+            sha: created.sha,
+            formatted: Vec::new(),
+            format_skipped: Vec::new(),
+        })
+    }
+
+    /// Move `main` to a draft's tip through the normal deploy path
+    /// (fast-forward only): the ship of a staged draft. Returns the new
+    /// main tip; the caller triggers the deploy itself.
+    pub async fn promote(
+        &self,
+        project: &ProjectRef,
+        draft: &str,
+        parent: Option<&str>,
+        key: &str,
+        label: &str,
+    ) -> Result<String, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let grant = self.deploy_grant(project, label).await?;
+        let body = NoitePromoteBody {
+            draft: draft.to_string(),
+            parent: parent.map(str::to_string),
+            idempotency_key: Some(key.to_string()),
+        };
+        let promoted: NoitePromoted = self
+            .post_json(&format!("/v2/projects/{id}/promote"), &grant.bearer, &body)
+            .await?;
+        Ok(promoted.sha)
+    }
+
+    /// Drive `sha` on the production target (idempotent on the key):
+    /// the deploy behind `commit` and `ship`. Returns the attempt the
+    /// caller polls with [`Platform::deployment_status`].
+    pub async fn trigger_deploy(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        key: &str,
+        label: &str,
+    ) -> Result<DeploymentInfo, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let grant = self.deploy_grant(project, label).await?;
+        let body = NoiteTriggerBody {
+            sha: sha.to_string(),
+            idempotency_key: Some(key.to_string()),
+        };
+        let attempt: NoiteAttempt = self
+            .post_json(
+                &format!("/v2/projects/{id}/deployments"),
+                &grant.bearer,
+                &body,
+            )
+            .await?;
+        Ok(DeploymentInfo::from_attempt(&attempt))
+    }
+
+    /// One deployment by id (status reads are `project:read` on Noite),
+    /// mapped onto the Outer deploy vocabulary.
+    pub async fn deployment(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        label: &str,
+    ) -> Result<DeploymentInfo, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let attempt: NoiteAttempt = self
+            .get_json(
+                &format!("/v2/projects/{id}/deployments/{}", Self::encode(deploy_id)),
+                &[],
+                &grant.bearer,
+            )
+            .await?;
+        Ok(DeploymentInfo::from_attempt(&attempt))
+    }
+
+    /// The newest deployment across production and preview targets, for
+    /// callers that hold no deploy id (the `deploy_status` without one).
+    /// `None` before the first deploy.
+    pub async fn latest_deployment(
+        &self,
+        project: &ProjectRef,
+        label: &str,
+    ) -> Result<Option<DeploymentInfo>, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let page: NoiteDeploymentPage = self
+            .get_json(
+                &format!("/v2/projects/{id}/deployments"),
+                &[("limit", "1")],
+                &grant.bearer,
+            )
+            .await?;
+        Ok(page
+            .deployments
+            .into_iter()
+            .next()
+            .as_ref()
+            .map(DeploymentInfo::from_attempt))
+    }
+
+    /// Create (idempotently) the preview target for `source_ref` — a
+    /// branch or `refs/drafts/<id>` — queuing a deploy of the ref's
+    /// current tip. Returns the target, its flat URL and the queued
+    /// deployment to poll.
+    pub async fn preview_create(
+        &self,
+        project: &ProjectRef,
+        source_ref: &str,
+        label: &str,
+    ) -> Result<PreviewLaunch, PlatformError> {
+        let id = Self::hosted_id(project)?.to_string();
+        let grant = self.preview_grant(project, label).await?;
+        let body = serde_json::json!({ "sourceRef": source_ref });
+        let preview: NoitePreview = self
+            .post_json(&format!("/v2/projects/{id}/previews"), &grant.bearer, &body)
+            .await?;
+        Ok(PreviewLaunch {
+            target_id: preview.target.id,
+            url: preview.url,
+            deploy_id: preview.deployment.id,
+        })
+    }
+
+    /// Delete a preview target. A missing target reads as done (a retried
+    /// discard, or one reclaimed out of band).
+    pub async fn preview_delete(
+        &self,
+        project: &ProjectRef,
+        target_id: &str,
+        label: &str,
+    ) -> Result<(), PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.preview_grant(project, label).await?;
+        let url = format!(
+            "{}/v2/projects/{id}/previews/{}",
+            self.api_base,
+            Self::encode(target_id)
+        );
+        let res = self
+            .client
+            .delete(&url)
+            .bearer_auth(&grant.bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        match check_ok(res).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Discard a draft ref without promoting it. A missing draft reads as
+    /// done, like the preview delete above.
+    pub async fn delete_draft(
+        &self,
+        project: &ProjectRef,
+        draft: &str,
+        label: &str,
+    ) -> Result<(), PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.deploy_grant(project, label).await?;
+        let url = format!(
+            "{}/v2/projects/{id}/drafts/{}",
+            self.api_base,
+            Self::encode(draft)
+        );
+        let res = self
+            .client
+            .delete(&url)
+            .bearer_auth(&grant.bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        match check_ok(res).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_not_found() => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Accept any 2xx (create answers 201, replayed idempotent creates and
@@ -1025,10 +1891,9 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
     if status.is_success() {
         return Ok(res);
     }
-    let message = res
-        .json::<serde_json::Value>()
-        .await
-        .ok()
+    let body = res.json::<serde_json::Value>().await.ok();
+    let message = body
+        .as_ref()
         .and_then(|body| {
             body.get("message")
                 .and_then(serde_json::Value::as_str)
@@ -1038,6 +1903,18 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
     let mut message = message.chars().take(300).collect::<String>();
     if message.is_empty() {
         message = format!("request failed with {status}");
+    }
+    // A coded 409 (`tip_moved`, `blob_conflict`) is the caller's to retry:
+    // it surfaces as `Conflict` so write paths map it onto the existing
+    // conflict errors instead of `internal`.
+    if status == reqwest::StatusCode::CONFLICT {
+        if let Some(code) = body.as_ref().and_then(|body| {
+            body.get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        }) {
+            return Err(PlatformError::Conflict { code, message });
+        }
     }
     Err(PlatformError::Api {
         status: status.as_u16(),

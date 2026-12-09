@@ -96,6 +96,14 @@ pub fn rev_err(err: anyhow::Error) -> ToolError {
 pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
     use crate::platform::PlatformError as E;
     match err {
+        // A commit refused the same way on both backends: the existing
+        // commit errors, so agents read identical messages.
+        E::Commit(err) => ToolError::from_commit(*err),
+        // Coded 409s without a fresh-tip lookup (the write paths use
+        // `platform_write_err`, which re-reads the tip first): the code
+        // still beats a generic `internal`.
+        E::Conflict { code, message } => ToolError::new("conflict", format!("{code}: {message}")),
+        E::Invalid(message) => ToolError::invalid_argument(message),
         E::Api { status, message } => match status {
             404 => ToolError::not_found(message),
             400 => ToolError::invalid_argument(message),
@@ -149,6 +157,179 @@ pub const MCP_EXPORT_LABEL: &str = "mcp:export";
 /// mint as `console:read`, console exports as `console:export`.
 pub const CONSOLE_READ_LABEL: &str = "console:read";
 pub const CONSOLE_EXPORT_LABEL: &str = "console:export";
+
+/// Grant labels name the user action in Noite's audit trail: every write
+/// mints under its own label, so one action's bearer never serves another.
+pub const MCP_COMMIT_LABEL: &str = "mcp:commit";
+pub const MCP_STAGE_LABEL: &str = "mcp:stage";
+pub const MCP_CHECK_LABEL: &str = "mcp:check";
+pub const MCP_SHIP_LABEL: &str = "mcp:ship";
+pub const MCP_ROLLBACK_LABEL: &str = "mcp:rollback";
+pub const MCP_EXAMPLE_LABEL: &str = "mcp:example";
+
+/// One idempotency key per user action: the same key + body replays the
+/// first call's sha on Noite instead of committing twice, so a retry after
+/// a dropped response is safe. Well under Noite's 128-byte ceiling.
+pub fn write_key(prefix: &str) -> String {
+    format!("outer-{prefix}-{}", uuid::Uuid::new_v4().as_simple())
+}
+
+/// Which retry hint a moved tip carries: a direct commit re-reads and
+/// retries with the fresh base; a ship restages the draft on the new head.
+pub enum MovedHint {
+    Commit,
+    Ship,
+}
+
+/// A [`PlatformError`](crate::platform::PlatformError) from a write path as
+/// a tool error. Commit refusals keep the existing commit errors (identical
+/// messages on both backends); a moved tip re-reads the fresh head first
+/// so the retry hint names it, exactly like the native conflict does. A
+/// stale blob pin already names the path and both blobs.
+pub async fn platform_write_err(
+    backend: &crate::platform::Backend,
+    label: &str,
+    err: crate::platform::PlatformError,
+    hint: MovedHint,
+) -> ToolError {
+    use crate::platform::PlatformError as E;
+    match err {
+        E::Commit(err) => ToolError::from_commit(*err),
+        E::Conflict { code, message } if code == "tip_moved" => {
+            let tip = backend
+                .history(None, None, 0, 1, label)
+                .await
+                .ok()
+                .and_then(|page| {
+                    page.head
+                        .or_else(|| page.commits.first().map(|entry| entry.sha.clone()))
+                })
+                .unwrap_or_default();
+            match hint {
+                MovedHint::Commit => ToolError::conflict(
+                    format!("tip moved under this commit: main is {tip}"),
+                    &tip,
+                )
+                .with_user(format!(
+                    "Someone changed the code since you read it. Read the latest files and retry with base {tip}."
+                )),
+                MovedHint::Ship => ToolError::conflict(
+                    format!(
+                        "the draft no longer promotes cleanly: main moved to {tip}; restage the draft on the new head and ship again ({message})"
+                    ),
+                    &tip,
+                )
+                .with_user(format!(
+                    "Someone changed the code since this draft was staged. Read the latest files, restage the draft and ship again with the new head {tip}."
+                )),
+            }
+        }
+        E::Conflict { message, .. } => ToolError::new("conflict", message),
+        other => platform_err(other),
+    }
+}
+
+/// Poll one Noite deployment to a terminal status (or the tool wait):
+/// the `wait` behind `commit`/`ship`/`check`/`rollback` on Noite.
+pub async fn poll_noite_deploy(
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    deploy_id: &str,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<crate::platform::DeploymentInfo, ToolError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let info = noite
+            .deployment(project, deploy_id, label)
+            .await
+            .map_err(platform_err)?;
+        if crate::platform::is_terminal_deploy_status(&info.status)
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(info);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// One Noite deploy outcome in the same keys [`outcome_json`] serves:
+/// `status`/`deploy_id`/`sha`, the success URL, the wall time, the (empty)
+/// steps list, the close reason when terminal-and-not-success, and the log
+/// tail with parsed diagnostics on failure.
+pub fn noite_deploy_value(
+    url: Option<String>,
+    info: &crate::platform::DeploymentInfo,
+    log: Option<&str>,
+    elapsed_ms: u64,
+) -> Value {
+    let mut out = json!({
+        "status": info.status,
+        "deploy_id": info.deploy_id,
+        "sha": info.sha,
+    });
+    if info.status == "success" {
+        if let Some(url) = url {
+            out["url"] = json!(url);
+        }
+    }
+    out["duration_ms"] = json!(elapsed_ms);
+    out["steps"] = json!([]);
+    if let Some(error) = &info.error {
+        out["error"] = json!(error);
+    }
+    if info.status == "failed" {
+        let tail = log.unwrap_or("").to_string();
+        out["log_tail"] = json!(tail_8k(&tail));
+        let diagnostics = diagnostics::parse_diagnostics(&tail);
+        out["diagnostics"] = json!(diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>());
+    }
+    out
+}
+
+/// Poll a triggered Noite deployment and render its deploy object: the
+/// full [`noite_deploy_value`] when `wait` holds (or the wait lapses), else
+/// the in-progress shape native background deploys return. The success URL
+/// is the caller's (app host for live, preview URL for previews).
+pub async fn await_noite_deploy(
+    state: &crate::mcp::McpState,
+    backend: &crate::platform::Backend,
+    noche: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    url: Option<String>,
+    sha: &str,
+    deploy_id: &str,
+    wait: bool,
+    label: &str,
+    started: std::time::Instant,
+) -> Result<Value, ToolError> {
+    // Parity with the native background answer: `wait: false` reports
+    // in-progress without fetching, whatever the attempt already did.
+    if !wait {
+        return Ok(json!({
+            "status": "building",
+            "sha": sha,
+            "next": "call deploy_status with wait: true",
+        }));
+    }
+    let info = poll_noite_deploy(noche, project, deploy_id, state.tool_wait, label).await?;
+    let log = if info.status == "failed" {
+        Some(
+            backend
+                .deployment_log(deploy_id, false, label)
+                .await
+                .map_err(platform_err)?,
+        )
+    } else {
+        None
+    };
+    Ok(noite_deploy_value(
+        url,
+        &info,
+        log.as_deref(),
+        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+    ))
+}
 
 /// The §8.4 notice, prepended as its own text block to every data block a
 /// tool returns that an app or its visitors could have written.

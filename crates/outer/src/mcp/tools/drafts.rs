@@ -352,6 +352,10 @@ pub async fn stage(input: StageInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
             "stage needs at least one write, edit, line edit, insert, patch, move or delete",
         ));
     }
+    let backend = super::backend_for(ctx, &app)?;
+    if matches!(backend, crate::platform::Backend::Noite(..)) {
+        return noche_stage(ctx, &app, &backend, caller, staged).await;
+    }
     let bare = crate::git::manifest::ensure_synced(
         &ctx.state.store,
         &ctx.state.git,
@@ -610,6 +614,143 @@ async fn discard_data(ctx: &Ctx<'_>, slug: &str) -> Result<Value, ToolError> {
         json!({
             "draft": {"app": app.slug, "dropped": dropped},
             "next": "stage {app, ...} starts a new draft",
+        }),
+    ))
+}
+
+/// Staged draft ops in commit shapes: the materializer takes the same
+/// `CommitChanges` the commit path validates, so staging validates
+/// exactly like a commit.
+fn draft_to_changes(ops: DraftOps) -> crate::git::commit::CommitChanges {
+    use crate::git::commit::{CommitChanges, Edit, FileWrite, Insert, LineEdit, Move, WriteBody};
+    CommitChanges {
+        writes: ops
+            .writes
+            .into_iter()
+            .map(|w| FileWrite {
+                path: w.path,
+                body: match (w.content, w.base64) {
+                    (Some(text), _) => WriteBody::Text(text),
+                    (None, Some(b64)) => WriteBody::Base64(b64),
+                    (None, None) => WriteBody::Text(String::new()),
+                },
+                expect_blob: w.expect_blob,
+            })
+            .collect(),
+        edits: ops
+            .edits
+            .into_iter()
+            .map(|e| Edit {
+                path: e.path,
+                old: e.old,
+                new: e.new,
+                replace_all: e.replace_all,
+                expect_blob: e.expect_blob,
+            })
+            .collect(),
+        line_edits: ops
+            .line_edits
+            .into_iter()
+            .map(|e| LineEdit {
+                path: e.path,
+                start_line: e.start_line,
+                end_line: e.end_line,
+                new: e.new,
+                expect_blob: e.expect_blob,
+            })
+            .collect(),
+        inserts: ops
+            .inserts
+            .into_iter()
+            .map(|i| Insert {
+                path: i.path,
+                after_line: i.after_line,
+                text: i.text,
+                expect_blob: i.expect_blob,
+            })
+            .collect(),
+        patch: ops.patch,
+        deletes: ops.deletes,
+        moves: ops
+            .moves
+            .into_iter()
+            .map(|m| Move {
+                from: m.from,
+                to: m.to,
+            })
+            .collect(),
+    }
+}
+
+/// The `stage` path for Noite apps: the merged ops validate exactly like
+/// the native path (single-touch rules included, from the local draft
+/// table), and each call appends one commit onto the server draft ref the
+/// ship later promotes. Output shape matches the native answer.
+async fn noche_stage(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    backend: &crate::platform::Backend,
+    caller: &crate::auth::Principal,
+    staged: DraftOps,
+) -> Result<Value, ToolError> {
+    use super::{MovedHint, MCP_STAGE_LABEL};
+    let crate::platform::Backend::Noite(noite, project) = backend else {
+        return Err(internal(anyhow::anyhow!(
+            "backend switched under this stage; retry"
+        )));
+    };
+    let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
+    let existing = load_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
+    // The base pins at the first stage like the native path; an empty
+    // hosted repo stages against no base (a root draft commit).
+    let base = match &existing {
+        Some(d) if !d.base_sha.is_empty() => Some(d.base_sha.clone()),
+        Some(_) => None,
+        None => {
+            backend
+                .history(None, None, 0, 1, MCP_STAGE_LABEL)
+                .await
+                .map_err(super::platform_err)?
+                .head
+        }
+    };
+    let mut ops = existing.map(|d| d.ops).unwrap_or_default();
+    ops.append(staged).map_err(ToolError::from_commit)?;
+    let count = ops_summary(&ops)["files"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
+    let req = crate::platform::PendingCommit {
+        message: format!("stage: {count} file(s)"),
+        base: base.clone(),
+        author_name: author.name,
+        author_email: author.email,
+        changes: draft_to_changes(ops.clone()),
+        idempotency_key: super::write_key("stage"),
+    };
+    if let Err(err) = noite
+        .commit_draft(project, &draft_id, &req, base.as_deref(), MCP_STAGE_LABEL)
+        .await
+    {
+        return Err(
+            super::platform_write_err(backend, MCP_STAGE_LABEL, err, MovedHint::Commit).await,
+        );
+    }
+    save_draft(
+        &ctx.state.pool,
+        &app.id,
+        &caller.account_id,
+        base.as_deref().unwrap_or(""),
+        &ops,
+    )
+    .await?;
+    let summary = format!("Staged {count} file(s) in the draft for {}.", app.slug);
+    Ok(ok(
+        summary,
+        json!({
+            "draft": {"app": app.slug, "base": base.unwrap_or_default(), "staged": ops_summary(&ops)},
+            "next": "check {app, diff: true} shows the staged diff; check {app} verifies it; ship {app, message} deploys it as one commit",
         }),
     ))
 }

@@ -2406,7 +2406,7 @@ fn flush_file(
 /// Deletes and move sources must name a file in the base tree. Without this
 /// check git's index update drops a missing path silently and the agent never
 /// learns its delete did nothing.
-async fn require_existing(
+pub(crate) async fn require_existing(
     bare: &Path,
     parent: Option<&str>,
     deletes: &[String],

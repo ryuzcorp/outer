@@ -229,6 +229,119 @@ pub struct ArchiveInfo {
     pub expires_at: String,
 }
 
+/// One commit the write path carries: the message, the head CAS (`base`),
+/// the caller identity, the full change set (writes, edits, line edits,
+/// inserts, patch, deletes, moves — exactly what `commit`/`stage` accept),
+/// and the idempotency key that makes a retry safe. The backends apply the
+/// same order with the same validation; Noite materializes the ops into
+/// full-file puts before sending them.
+#[derive(Debug, Clone)]
+pub struct PendingCommit {
+    pub message: String,
+    pub base: Option<String>,
+    pub author_name: String,
+    pub author_email: String,
+    pub changes: crate::git::commit::CommitChanges,
+    pub idempotency_key: String,
+}
+
+/// One file the platform formatter skipped, with why (native only: Noite
+/// commits skip the local formatter and report no skips).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatSkipped {
+    pub path: String,
+    pub reason: String,
+}
+
+/// What a direct or draft commit produced: the new commit sha, the files
+/// the formatter rewrote, and the files committed unformatted with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitResult {
+    pub sha: String,
+    pub formatted: Vec<String>,
+    pub format_skipped: Vec<FormatSkipped>,
+}
+
+/// One deployment in the Outer deploy vocabulary (`queued`, `building`,
+/// `deploying`, `success`, `failed`, `cancelled`, `stalled`): the deploy
+/// row id, the commit it drives, the status, and the close reason when
+/// terminal-and-not-success. Noite's target vocabulary
+/// (`checking`/`staging`/`migrating`/`activating`/`serving`/`superseded`/
+/// `stopped`) is mapped by [`outer_deploy_status`]; unknown values pass
+/// through unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentInfo {
+    pub deploy_id: String,
+    pub sha: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+/// What a rollback produced: the restore commit sha and, when the backend
+/// deploys as part of the rollback (Noite), the deployment driving it.
+/// Native rollbacks only commit; the caller triggers the deploy itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackResult {
+    pub sha: String,
+    pub deploy_id: Option<String>,
+}
+
+/// Map one Noite attempt status onto the Outer deploy vocabulary. Terminal
+/// states map exactly (`serving` is a success, `stopped`/`superseded` are
+/// `stalled`); in-flight states collapse onto `building`, except
+/// `activating`, which is already swapping traffic (`deploying`).
+/// Anything else (including the v1 deploy vocabulary Noite serves through
+/// the same endpoint) passes through unchanged.
+pub fn outer_deploy_status(noite: &str) -> &str {
+    match noite {
+        "queued" => "queued",
+        "building" | "checking" | "staging" | "migrating" => "building",
+        "activating" | "deploying" => "deploying",
+        "serving" | "success" => "success",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "stopped" | "superseded" | "stalled" => "stalled",
+        other => other,
+    }
+}
+
+/// True when no more polling can change the outcome.
+pub fn is_terminal_deploy_status(status: &str) -> bool {
+    matches!(status, "success" | "failed" | "cancelled" | "stalled")
+}
+
+impl DeploymentInfo {
+    /// Build from one Noite attempt: the Outer status vocabulary plus the
+    /// close reason when terminal-and-not-success (the same `error` the
+    /// deploy row carries natively).
+    pub(crate) fn from_attempt(attempt: &crate::platform::noite::NoiteAttempt) -> Self {
+        let status = outer_deploy_status(&attempt.status).to_string();
+        let terminal = is_terminal_deploy_status(&status);
+        Self {
+            deploy_id: attempt.id.clone(),
+            sha: attempt.sha.clone(),
+            status,
+            error: if terminal {
+                attempt.error.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// What a Noite preview launch produced: the preview target id, the flat
+/// hostname URL serving it, and the deployment the create queued for the
+/// ref's current tip (the caller polls it like any other deployment).
+/// Native previews ride the fleet reservation flow and never produce this
+/// shape; only the Noite backend returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewLaunch {
+    pub target_id: String,
+    pub url: String,
+    pub deploy_id: String,
+}
+
 /// Why a platform call refused. The bearer never appears here.
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -239,6 +352,20 @@ pub enum PlatformError {
     /// message}` body; the bearer is never part of it.
     #[error("noite refused ({status}): {message}")]
     Api { status: u16, message: String },
+    /// Noite answered 409 with a coded body: `tip_moved` (a stale CAS
+    /// parent) or `blob_conflict` (a stale per-file pin). The message is
+    /// Noite's own; callers map it onto the existing conflict errors.
+    #[error("noite conflict ({code}): {message}")]
+    Conflict { code: String, message: String },
+    /// The write was refused before reaching Noite (an unreadable base
+    /// file, an unmaterializable op). The caller's bug, like a 400.
+    #[error("invalid platform write: {0}")]
+    Invalid(String),
+    /// A commit the backend refused the same way the local commit path
+    /// does. Callers map it with the existing commit errors, so agents
+    /// read identical messages on both backends.
+    #[error("commit failed: {0}")]
+    Commit(#[from] Box<crate::git::commit::CommitError>),
     /// The local database or pool failed.
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
@@ -361,6 +488,48 @@ pub trait Platform: Send + Sync {
         rev: Option<&str>,
         label: &str,
     ) -> impl Future<Output = Result<ArchiveInfo, PlatformError>> + Send;
+    /// Commit `req` onto the main ref: validate, apply and publish like
+    /// `commit` does today (native), or materialize the ops into full-file
+    /// puts and send them with CAS `parent` and `idempotency_key` (Noite).
+    /// A moved head fails the commit; the caller maps the conflict.
+    fn commit_direct(
+        &self,
+        project: &ProjectRef,
+        req: PendingCommit,
+        label: &str,
+    ) -> impl Future<Output = Result<CommitResult, PlatformError>> + Send;
+    /// One deployment's status in the Outer vocabulary (see
+    /// [`DeploymentInfo`]). `preview` selects the preview runs on native;
+    /// on Noite every attempt id resolves on its own. Noite mints with
+    /// `project:read` (its status and log reads are reads).
+    fn deployment_status(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        preview: bool,
+        label: &str,
+    ) -> impl Future<Output = Result<DeploymentInfo, PlatformError>> + Send;
+    /// One deployment's stored build log (untrusted: it may hold app or
+    /// visitor text). Empty while in flight.
+    fn deployment_log(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        preview: bool,
+        label: &str,
+    ) -> impl Future<Output = Result<String, PlatformError>> + Send;
+    /// Restore `sha` as the serving tree in one commit. Native only
+    /// commits (the caller triggers the deploy itself); Noite pins the
+    /// rejected tip and drives the rollback through the deploy path, so
+    /// the result carries the deployment to poll.
+    fn rollback(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        author_name: &str,
+        author_email: &str,
+        label: &str,
+    ) -> impl Future<Output = Result<RollbackResult, PlatformError>> + Send;
 }
 /// The hosted project ref for `app`, or `None` when the app runs native.
 /// A `noite` row with no hosted id is a bug, never a native app: fail
@@ -519,7 +688,59 @@ impl Backend {
             Backend::Noite(n, p) => n.archive(p, rev, label).await,
         }
     }
+    /// Commit `req` onto the main ref through the app's backend.
+    pub async fn commit_direct(
+        &self,
+        req: PendingCommit,
+        label: &str,
+    ) -> Result<CommitResult, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.commit_direct(p, req, label).await,
+            Backend::Noite(n, p) => n.commit_direct(p, req, label).await,
+        }
+    }
+
+    /// One deployment's status through the app's backend.
+    pub async fn deployment_status(
+        &self,
+        deploy_id: &str,
+        preview: bool,
+        label: &str,
+    ) -> Result<DeploymentInfo, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.deployment_status(p, deploy_id, preview, label).await,
+            Backend::Noite(n, p) => n.deployment_status(p, deploy_id, preview, label).await,
+        }
+    }
+
+    /// One deployment's stored build log through the app's backend.
+    pub async fn deployment_log(
+        &self,
+        deploy_id: &str,
+        preview: bool,
+        label: &str,
+    ) -> Result<String, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.deployment_log(p, deploy_id, preview, label).await,
+            Backend::Noite(n, p) => n.deployment_log(p, deploy_id, preview, label).await,
+        }
+    }
+
+    /// Restore `sha` through the app's backend.
+    pub async fn rollback(
+        &self,
+        sha: &str,
+        author_name: &str,
+        author_email: &str,
+        label: &str,
+    ) -> Result<RollbackResult, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.rollback(p, sha, author_name, author_email, label).await,
+            Backend::Noite(n, p) => n.rollback(p, sha, author_name, author_email, label).await,
+        }
+    }
 }
+
 pub fn dogfood_for(noite: Option<&NoitePlatform>, owner_id: &str) -> bool {
     match noite {
         Some(n) => n.dogfood_for(owner_id),
@@ -823,6 +1044,29 @@ pub async fn recheck_switch_admission(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deploy_status_mapping_covers_the_target_vocabulary() {
+        // Terminal states map exactly; in-flight states collapse onto the
+        // Outer words agents already read.
+        assert_eq!(outer_deploy_status("serving"), "success");
+        assert_eq!(outer_deploy_status("failed"), "failed");
+        assert_eq!(outer_deploy_status("cancelled"), "cancelled");
+        assert_eq!(outer_deploy_status("stopped"), "stalled");
+        assert_eq!(outer_deploy_status("superseded"), "stalled");
+        assert_eq!(outer_deploy_status("queued"), "queued");
+        assert_eq!(outer_deploy_status("building"), "building");
+        assert_eq!(outer_deploy_status("checking"), "building");
+        assert_eq!(outer_deploy_status("activating"), "deploying");
+        // The v1 deploy vocabulary Noite serves through the same endpoint
+        // passes through unchanged.
+        assert_eq!(outer_deploy_status("success"), "success");
+        assert_eq!(outer_deploy_status("stalled"), "stalled");
+        assert!(is_terminal_deploy_status("success"));
+        assert!(is_terminal_deploy_status("failed"));
+        assert!(!is_terminal_deploy_status("building"));
+        assert!(!is_terminal_deploy_status("deploying"));
+    }
+
     use super::*;
 
     async fn setup() -> (tempfile::TempDir, SqlitePool) {
