@@ -49,7 +49,7 @@ impl Platform for NativePlatform {
     async fn list_projects(&self, owner_id: &str) -> Result<Vec<ProjectRef>, PlatformError> {
         let apps = crate::apps::list(&self.pool)
             .await
-            .map_err(|err| PlatformError::Internal(err.into()))?;
+            .map_err(PlatformError::Internal)?;
         Ok(apps
             .into_iter()
             .filter(|app| app.owner_id == owner_id)
@@ -64,7 +64,7 @@ impl Platform for NativePlatform {
     async fn delete_project(&self, project: &ProjectRef) -> Result<(), PlatformError> {
         let removed = crate::apps::delete_row(&self.pool, &project.app_id)
             .await
-            .map_err(|err| PlatformError::Internal(err.into()))?;
+            .map_err(PlatformError::Internal)?;
         if removed {
             Ok(())
         } else {
