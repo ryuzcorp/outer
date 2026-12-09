@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::{
+    ArchiveInfo, ChangedFile, CommitDetail, CommitSummary, DiffResult, FileContent, HistoryPage,
+    SearchHit, SearchOptions, SearchResults, TreeEntry, TreeListing,
+};
 use super::{CreateProject, Platform, PlatformError, ProjectGrant, ProjectRef};
 
 /// Grant TTL requested on every mint (seconds): the Noite ceiling
@@ -119,6 +123,180 @@ struct MintGrantBody {
 #[serde(rename_all = "camelCase")]
 struct MintedGrant {
     bearer: String,
+}
+/// The `tree` response: the resolved sha, the entries, and whether the cap
+/// cut the listing (`host/source.rs` caps at 5,000 like the local reader).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteTree {
+    sha: String,
+    files: Vec<NoiteTreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteTreeEntry {
+    path: String,
+    size: u64,
+}
+
+/// The `files/{path}` response: the resolved sha, the blob id (the
+/// `expectBlob` pin), the size, and the text (empty when `truncated` or
+/// `binary`).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteBlob {
+    sha: String,
+    blob: String,
+    size: u64,
+    truncated: bool,
+    binary: bool,
+    text: String,
+}
+
+/// One `search` hit: `context` marks a surrounding line, not the match
+/// itself.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteMatch {
+    path: String,
+    line: u64,
+    text: String,
+    context: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteSearch {
+    #[serde(rename = "ref")]
+    git_ref: String,
+    sha: String,
+    matches: Vec<NoiteMatch>,
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteCommitSummary {
+    sha: String,
+    parents: Vec<String>,
+    author_name: String,
+    author_email: String,
+    authored_at: i64,
+    subject: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteLog {
+    commits: Vec<NoiteCommitSummary>,
+    next_skip: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteFileStat {
+    path: String,
+    status: String,
+    additions: Option<i64>,
+    deletions: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteCommitDetail {
+    commit: NoiteCommitSummary,
+    body: String,
+    files: Vec<NoiteFileStat>,
+    patch: String,
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteCompare {
+    base_sha: String,
+    head_sha: String,
+    files: Vec<NoiteFileStat>,
+    patch: String,
+    truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteArchive {
+    sha: String,
+    size_bytes: u64,
+    url: String,
+    expires_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteArchiveBody {
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+}
+
+/// A `git diff --name-status` letter for a Noite lowercase status word.
+/// Unknown words are not an error: they surface as `modified`, the same
+/// bucket the local `changed_paths` mapping falls back to.
+fn status_letter(status: &str) -> char {
+    match status {
+        "added" => 'A',
+        "deleted" => 'D',
+        "renamed" => 'R',
+        "modified" => 'M',
+        _ => 'M',
+    }
+}
+
+fn changed_file(stat: NoiteFileStat) -> ChangedFile {
+    let binary = stat.additions.is_none() || stat.deletions.is_none();
+    ChangedFile {
+        path: stat.path,
+        status: status_letter(&stat.status),
+        added: stat.additions.unwrap_or(0).max(0) as u64,
+        removed: stat.deletions.unwrap_or(0).max(0) as u64,
+        binary,
+    }
+}
+/// Fold Noite's per-match `context` flags into the shared shape's
+/// `before`/`after` lines. `radius` is the `context=` radius sent with the
+/// search: every emitted line on the same path within `radius` lines of a
+/// match belongs to that side of it (`before` when above the match,
+/// `after` when below) — match lines included, excluding only the hit
+/// line itself — and a line within range of two matches lands on both,
+/// the same overlap the native reader's `attach_context` produces.
+/// Context with no match in range is dropped. Emission is per-file in
+/// line order, so pushing in order keeps every window ascending.
+fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
+    let mut hits: Vec<SearchHit> = Vec::new();
+    for m in &matches {
+        if !m.context {
+            hits.push(SearchHit {
+                path: m.path.clone(),
+                line: m.line,
+                text: m.text.clone(),
+                before: Vec::new(),
+                after: Vec::new(),
+            });
+        }
+    }
+    for m in &matches {
+        for hit in hits.iter_mut() {
+            if hit.path != m.path || m.line == hit.line {
+                continue;
+            }
+            if m.line < hit.line && hit.line - m.line <= radius {
+                hit.before.push(m.text.clone());
+            } else if m.line > hit.line && m.line - hit.line <= radius {
+                hit.after.push(m.text.clone());
+            }
+        }
+    }
+    hits
 }
 
 /// The hosted Noite client: loopback `/v2` with the service grant.
@@ -268,6 +446,81 @@ impl NoitePlatform {
             expires_at: Instant::now() + Duration::from_secs(GRANT_TTL_SECS as u64),
         })
     }
+    /// The hosted id every read/write addresses. A native-shaped ref here
+    /// is a caller bug: fail loudly instead of addressing the wrong scope.
+    fn hosted_id(project: &ProjectRef) -> Result<&str, PlatformError> {
+        project.noite_project_id.as_deref().ok_or_else(|| {
+            PlatformError::Internal(anyhow::anyhow!(
+                "native project {} has no hosted id",
+                project.slug
+            ))
+        })
+    }
+
+    /// A minted `project:read` bearer for one user action. All reads share
+    /// this scope (archives are the exception: Noite gates them as writes).
+    async fn read_grant(
+        &self,
+        project: &ProjectRef,
+        label: &str,
+    ) -> Result<ProjectGrant, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let owned = ProjectRef {
+            app_id: project.app_id.clone(),
+            slug: project.slug.clone(),
+            noite_project_id: Some(id.to_string()),
+        };
+        self.mint_grant(&owned, &["project:read"], label).await
+    }
+
+    /// `GET` one `/v2` path with a project bearer, decoding the JSON body.
+    /// Query pairs are appended verbatim (callers encode values); the
+    /// bearer travels in the header only, never in the URL.
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        bearer: &str,
+    ) -> Result<T, PlatformError> {
+        let mut url = format!("{}{path}", self.api_base);
+        if !query.is_empty() {
+            url.push('?');
+            url.push_str(
+                &query
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&"),
+            );
+        }
+        let res = self
+            .client
+            .get(&url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        res.json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))
+    }
+
+    /// Encode one query value (`ref`, prefix, search text, globs): the
+    /// loopback API takes raw query strings, so values are percent-encoded
+    /// the same way the label filter already is.
+    fn encode(value: &str) -> String {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    }
+
+    /// Encode a repo-relative file path segment by segment: `/` separates
+    /// the wildcard capture, everything else is encoded.
+    fn encode_path(path: &str) -> String {
+        path.split('/')
+            .map(Self::encode)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
 }
 
 /// Never log the bearer — not even inside a `Debug`.
@@ -407,6 +660,277 @@ impl Platform for NoitePlatform {
             .await?;
         self.grants.lock().await.put(key, minted.bearer.clone());
         Ok(minted)
+    }
+
+    async fn read_tree(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        prefix: Option<&str>,
+        label: &str,
+    ) -> Result<TreeListing, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let reference = rev.map(Self::encode);
+        let pr = prefix.map(Self::encode);
+        let mut query = Vec::new();
+        if let Some(reference) = reference.as_deref() {
+            query.push(("ref", reference));
+        }
+        if let Some(pr) = pr.as_deref() {
+            query.push(("prefix", pr));
+        }
+        let path = format!("/v2/projects/{id}/tree");
+        let tree: NoiteTree = self.get_json(&path, &query, &grant.bearer).await?;
+        Ok(TreeListing {
+            sha: tree.sha,
+            files: tree
+                .files
+                .into_iter()
+                .map(|f| TreeEntry {
+                    path: f.path,
+                    size: f.size,
+                })
+                .collect(),
+            truncated: tree.truncated,
+        })
+    }
+
+    async fn read_file(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        path: &str,
+        label: &str,
+    ) -> Result<FileContent, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let reference = rev.map(Self::encode);
+        let mut query = Vec::new();
+        if let Some(reference) = reference.as_deref() {
+            query.push(("ref", reference));
+        }
+        let route = format!("/v2/projects/{id}/files/{}", Self::encode_path(path));
+        let blob: NoiteBlob = self.get_json(&route, &query, &grant.bearer).await?;
+        Ok(FileContent {
+            sha: blob.sha,
+            blob: blob.blob,
+            size: blob.size,
+            truncated: blob.truncated,
+            binary: blob.binary,
+            bytes: blob.text.into_bytes(),
+        })
+    }
+
+    async fn search(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        query_text: &str,
+        opts: &SearchOptions,
+        label: &str,
+    ) -> Result<SearchResults, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        // The API takes one query string plus one `paths` key per glob;
+        // both are percent-encoded into the raw query the helper appends.
+        let mut raw = format!("query={}", Self::encode(query_text));
+        for glob in &opts.paths {
+            raw.push_str(&format!("&paths={}", Self::encode(glob)));
+        }
+        let mut params = String::new();
+        if let Some(rev) = rev {
+            params.push_str(&format!("&ref={}", Self::encode(rev)));
+        }
+        if opts.regex {
+            params.push_str("&regex=true");
+        }
+        params.push_str(&format!("&context={}", opts.context.min(5)));
+        if opts.case_insensitive {
+            params.push_str("&caseInsensitive=true");
+        }
+        if opts.word {
+            params.push_str("&word=true");
+        }
+        if opts.include_generated {
+            params.push_str("&includeGenerated=true");
+        }
+        params.push_str(&format!("&limit={}", opts.limit.min(200)));
+        raw.push_str(&params);
+        let url = format!("{}/v2/projects/{id}/search?{raw}", self.api_base);
+        let res = self
+            .client
+            .get(&url)
+            .bearer_auth(&grant.bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let found: NoiteSearch = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        // Noite flags context lines per match; the shared shape carries
+        // `before`/`after` instead: fold with the radius the search was
+        // asked for (Noite clamps `context` to 5 server-side, same as here).
+        let hits = fold_context(found.matches, opts.context.min(5) as u64);
+        Ok(SearchResults {
+            sha: found.sha,
+            git_ref: found.git_ref,
+            hits,
+            truncated: found.truncated,
+        })
+    }
+
+    async fn history(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        path: Option<&str>,
+        skip: usize,
+        limit: usize,
+        label: &str,
+    ) -> Result<HistoryPage, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let reference = rev.map(Self::encode);
+        let at_path = path.map(Self::encode);
+        let skip_s = skip.to_string();
+        let limit_s = limit.clamp(1, 100).to_string();
+        let mut query = Vec::new();
+        if let Some(reference) = reference.as_deref() {
+            query.push(("ref", reference));
+        }
+        if let Some(at_path) = at_path.as_deref() {
+            query.push(("path", at_path));
+        }
+        query.push(("skip", &skip_s));
+        query.push(("limit", &limit_s));
+        let route = format!("/v2/projects/{id}/history");
+        let log: NoiteLog = self.get_json(&route, &query, &grant.bearer).await?;
+        // The shared cursor is `skip + entries.len()`, like the local
+        // reader: a null `nextSkip` (last page) lands on the same value.
+        let next_skip = log
+            .next_skip
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(skip + log.commits.len());
+        Ok(HistoryPage {
+            head: log.commits.first().map(|c| c.sha.clone()),
+            commits: log
+                .commits
+                .into_iter()
+                .map(|c| CommitSummary {
+                    sha: c.sha,
+                    author_name: c.author_name,
+                    author_email: c.author_email,
+                    at: c.authored_at,
+                    message: c.subject,
+                })
+                .collect(),
+            next_skip,
+        })
+    }
+
+    async fn commit_detail(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        paths: &[String],
+        label: &str,
+    ) -> Result<CommitDetail, PlatformError> {
+        // The commit endpoint has no path filter: callers narrow the patch
+        // client-side with `filter_patch`.
+        let _ = paths;
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let route = format!("/v2/projects/{id}/commits/{}", Self::encode(sha));
+        let detail: NoiteCommitDetail = self.get_json(&route, &[], &grant.bearer).await?;
+        // Noite splits `%B` into `subject` + `body`; the local reader keeps
+        // the whole trimmed body as the message, so rejoin them the way git
+        // lays them out (`subject`, blank, `body`). `parents` rides on the
+        // detail summary, so a root commit (empty parents) reports `root`
+        // like the local reader does.
+        let message = if detail.body.is_empty() {
+            detail.commit.subject.clone()
+        } else {
+            format!("{}\n\n{}", detail.commit.subject, detail.body)
+        };
+        let root = detail.commit.parents.is_empty();
+        Ok(CommitDetail {
+            commit: CommitSummary {
+                sha: detail.commit.sha,
+                author_name: detail.commit.author_name,
+                author_email: detail.commit.author_email,
+                at: detail.commit.authored_at,
+                message,
+            },
+            files: detail.files.into_iter().map(changed_file).collect(),
+            patch: detail.patch,
+            truncated: detail.truncated,
+            root,
+            parents: detail.commit.parents,
+        })
+    }
+
+    async fn diff(
+        &self,
+        project: &ProjectRef,
+        base: &str,
+        head: &str,
+        label: &str,
+    ) -> Result<DiffResult, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let (base_e, head_e) = (Self::encode(base), Self::encode(head));
+        let route = format!("/v2/projects/{id}/diff");
+        let query = [("base", base_e.as_str()), ("head", head_e.as_str())];
+        let compared: NoiteCompare = self.get_json(&route, &query, &grant.bearer).await?;
+        Ok(DiffResult {
+            base_sha: compared.base_sha,
+            head_sha: compared.head_sha,
+            files: compared.files.into_iter().map(changed_file).collect(),
+            patch: compared.patch,
+            truncated: compared.truncated,
+        })
+    }
+
+    async fn archive(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        label: &str,
+    ) -> Result<ArchiveInfo, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        // Archives are writes in Noite's scope table, so this is the one
+        // read-cluster call that mints `project:deploy`.
+        let owned = ProjectRef {
+            app_id: project.app_id.clone(),
+            slug: project.slug.clone(),
+            noite_project_id: Some(id.to_string()),
+        };
+        let grant = self.mint_grant(&owned, &["project:deploy"], label).await?;
+        let url = format!("{}/v2/projects/{id}/archives", self.api_base);
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(&grant.bearer)
+            .json(&NoiteArchiveBody {
+                git_ref: rev.map(str::to_string),
+            })
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let archived: NoiteArchive = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(ArchiveInfo {
+            sha: archived.sha,
+            url: archived.url,
+            size_bytes: archived.size_bytes,
+            expires_at: archived.expires_at,
+        })
     }
 }
 
@@ -771,5 +1295,185 @@ mod tests {
             "the abort plus the retry is two wire mints, never a wedged key"
         );
         server.abort();
+    }
+
+    #[test]
+    fn read_dtos_match_noites_camel_case_shapes() {
+        // Fixtures mirror `host/source.rs` + `farol_commits.rs` field for
+        // field: a rename on either side breaks these before it breaks a
+        // probe run.
+        let tree: NoiteTree = serde_json::from_str(
+            r#"{"sha":"abc","files":[{"path":"a.ts","size":3,"sha":"b1","mode":"100644"}],"truncated":false}"#,
+        )
+        .expect("tree shape");
+        assert_eq!(tree.files.len(), 1);
+        let blob: NoiteBlob = serde_json::from_str(
+            r#"{"sha":"abc","path":"a.ts","blob":"b1","size":3,"truncated":false,"binary":false,"text":"hi\n"}"#,
+        )
+        .expect("blob shape");
+        assert!(!blob.binary && !blob.truncated);
+        let search: NoiteSearch = serde_json::from_str(
+            r#"{"ref":"main","sha":"abc","matches":[{"path":"a.ts","line":2,"text":"hi","context":false}],"truncated":false}"#,
+        )
+        .expect("search shape");
+        assert_eq!(search.matches.len(), 1);
+        let log: NoiteLog = serde_json::from_str(
+            r#"{"commits":[{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"committerName":"a","committedAt":1,"subject":"s"}],"nextSkip":null}"#,
+        )
+        .expect("log shape");
+        assert!(log.next_skip.is_none());
+        let detail: NoiteCommitDetail = serde_json::from_str(
+            r#"{"commit":{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"committerName":"a","committedAt":1,"subject":"s"},"body":"","files":[{"path":"a.ts","oldPath":null,"additions":1,"deletions":0,"status":"added"}],"patch":"p","truncated":false}"#,
+        )
+        .expect("detail shape");
+        assert_eq!(detail.files.len(), 1);
+        let compare: NoiteCompare = serde_json::from_str(
+            r#"{"base":"main","head":"x","baseSha":"a","headSha":"b","ahead":1,"behind":0,"commits":[],"files":[],"mergeBase":null,"patch":"","truncated":false,"mergeable":true,"conflicts":[]}"#,
+        )
+        .expect("compare shape");
+        assert_eq!(compare.base_sha, "a");
+        let archive: NoiteArchive = serde_json::from_str(
+            r#"{"sha":"abc","sizeBytes":10,"url":"https://x/y.zip","expiresAt":"2030-01-01T00:00:00Z"}"#,
+        )
+        .expect("archive shape");
+        assert_eq!(archive.size_bytes, 10);
+    }
+
+    #[test]
+    fn status_letters_cover_noites_status_words() {
+        for (word, letter) in [
+            ("added", 'A'),
+            ("modified", 'M'),
+            ("deleted", 'D'),
+            ("renamed", 'R'),
+            ("whatever", 'M'),
+        ] {
+            assert_eq!(status_letter(word), letter, "{word}");
+        }
+        // Null counts are binary files with no line counts.
+        let binary = changed_file(NoiteFileStat {
+            path: "a.png".to_string(),
+            status: "added".to_string(),
+            additions: None,
+            deletions: None,
+        });
+        assert!(binary.binary);
+        assert_eq!((binary.added, binary.removed), (0, 0));
+        let text = changed_file(NoiteFileStat {
+            path: "a.ts".to_string(),
+            status: "modified".to_string(),
+            additions: Some(3),
+            deletions: Some(1),
+        });
+        assert!(!text.binary);
+        assert_eq!((text.added, text.removed), (3, 1));
+    }
+
+    #[test]
+    fn context_folds_into_before_and_after() {
+        let hit = |path: &str, line: u64, text: &str, context: bool| NoiteMatch {
+            path: path.to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit("a.ts", 1, "use x", true),
+                hit("a.ts", 2, "x()", false),
+                hit("a.ts", 3, "done", true),
+                hit("b.ts", 9, "x = 1", false),
+                hit("b.ts", 10, "tail", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["use x".to_string()]);
+        assert_eq!(hits[0].after, vec!["done".to_string()]);
+        assert!(hits[1].before.is_empty());
+        assert_eq!(hits[1].after, vec!["tail".to_string()]);
+        // Context with no real match is dropped, never a phantom hit.
+        assert!(fold_context(vec![hit("a.ts", 1, "x", true)], 1).is_empty());
+    }
+
+    #[test]
+    fn distant_matches_keep_only_their_own_window() {
+        // Matches at lines 10 and 20 with radius 1: the lines between them
+        // belong to neither window, and neither match steals the other's.
+        let hit = |line: u64, text: &str, context: bool| NoiteMatch {
+            path: "context.txt".to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit(9, "filler 9", true),
+                hit(10, "needle ten", false),
+                hit(11, "filler 11", true),
+                hit(19, "filler 19", true),
+                hit(20, "needle twenty", false),
+                hit(21, "filler 21", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["filler 9".to_string()]);
+        assert_eq!(hits[0].after, vec!["filler 11".to_string()]);
+        assert_eq!(hits[1].before, vec!["filler 19".to_string()]);
+        assert_eq!(hits[1].after, vec!["filler 21".to_string()]);
+    }
+
+    #[test]
+    fn overlap_lines_land_on_both_sides() {
+        // Matches at lines 10 and 12 with radius 1: line 11 is after the
+        // first and before the second, like the native reader attaches it.
+        let hit = |line: u64, text: &str, context: bool| NoiteMatch {
+            path: "a.ts".to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit(9, "nine", true),
+                hit(10, "ten", false),
+                hit(11, "eleven", true),
+                hit(12, "twelve", false),
+                hit(13, "thirteen", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["nine".to_string()]);
+        assert_eq!(hits[0].after, vec!["eleven".to_string()]);
+        assert_eq!(hits[1].before, vec!["eleven".to_string()]);
+        assert_eq!(hits[1].after, vec!["thirteen".to_string()]);
+    }
+
+    #[test]
+    fn adjacent_matches_borrow_each_other() {
+        // `needle one\nneedle two\n` with radius 1: each match line is the
+        // other's context, exactly as the native blob read attaches it.
+        let hit = |line: u64, text: &str, context: bool| NoiteMatch {
+            path: "a.ts".to_string(),
+            line,
+            text: text.to_string(),
+            context,
+        };
+        let hits = fold_context(
+            vec![
+                hit(9, "nine", true),
+                hit(10, "needle one", false),
+                hit(11, "needle two", false),
+                hit(12, "twelve", true),
+            ],
+            1,
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].before, vec!["nine".to_string()]);
+        assert_eq!(hits[0].after, vec!["needle two".to_string()]);
+        assert_eq!(hits[1].before, vec!["needle one".to_string()]);
+        assert_eq!(hits[1].after, vec!["twelve".to_string()]);
     }
 }

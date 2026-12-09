@@ -467,9 +467,10 @@ async fn list_branch(
     prefix: &str,
 ) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
-    // Validate before git runs: bad shape is `invalid_argument` with a
-    // message built only from agent input, so no server path can leak.
-    // Anything the mirror itself reports after that is `internal`.
+    // Validate before the backend runs: bad shape is `invalid_argument`
+    // with a message built only from agent input, so no server path can
+    // leak. Anything the backend itself reports after that maps through
+    // `platform_err`.
     let prefix = if prefix.is_empty() {
         None
     } else {
@@ -482,18 +483,23 @@ async fn list_branch(
     if let Some(rev) = input.sha.as_deref() {
         check_rev("sha", rev)?;
     }
-    let bare = mirror(ctx, &app.slug).await?;
-    let (sha, files, truncated) =
-        crate::git::local::list_files(&bare, input.sha.as_deref(), prefix, 5000)
-            .await
-            .map_err(super::rev_err)?;
-    let files: Vec<Value> = files
+    let backend = super::backend_for(ctx, &app)?;
+    let listing = backend
+        .read_tree(input.sha.as_deref(), prefix, super::MCP_READ_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    let files: Vec<Value> = listing
+        .files
         .iter()
         .map(|f| json!({"path": f.path, "size": f.size}))
         .collect();
     Ok(ok(
-        format!("{} file(s) at {}.", files.len(), &sha[..12.min(sha.len())]),
-        json!({"sha": sha, "files": files, "truncated": truncated}),
+        format!(
+            "{} file(s) at {}.",
+            files.len(),
+            &listing.sha[..12.min(listing.sha.len())]
+        ),
+        json!({"sha": listing.sha, "files": files, "truncated": listing.truncated}),
     ))
 }
 
@@ -530,11 +536,27 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
     if let Some(rev) = input.sha.as_deref() {
         check_rev("sha", rev)?;
     }
-    let bare = mirror(ctx, &app.slug).await?;
-    let head = crate::git::local::resolve_rev(&bare, input.sha.as_deref())
+    let backend = super::backend_for(ctx, &app)?;
+    let head = backend
+        .read_tree(input.sha.as_deref(), None, super::MCP_READ_LABEL)
         .await
-        .map_err(super::rev_err)?
-        .ok_or_else(|| ToolError::not_found("app has no commits yet"))?;
+        .map(|listing| listing.sha)
+        .map_err(|e| match &e {
+            // The tree call resolves the rev exactly like `resolve_rev`
+            // did: an unknown sha is the caller's bug, and an empty repo
+            // names the missing commits.
+            crate::platform::PlatformError::Internal(err)
+                if crate::git::local::is_unknown_rev(err) =>
+            {
+                ToolError::not_found("unknown commit")
+            }
+            crate::platform::PlatformError::Internal(err)
+                if err.to_string().contains("no commits yet") =>
+            {
+                ToolError::not_found("app has no commits yet")
+            }
+            _ => super::platform_err(e),
+        })?;
     let mut used = 0usize;
     let mut budget_spent = false;
     let mut truncated = false;
@@ -555,7 +577,7 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
             truncated = true;
             continue;
         }
-        match read_one(&bare, &head, entry).await {
+        match read_one(&backend, &head, entry).await {
             Ok((mut file, numbered)) => {
                 if used + numbered.len() > MAX_READ_OUTPUT_BYTES {
                     let room = MAX_READ_OUTPUT_BYTES.saturating_sub(used);
@@ -614,10 +636,36 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
     ))
 }
 
+/// Map a `read_file` failure to the inline `(code, message)`: the old
+/// local message-sniffs for `Internal` errors, and `platform_err`'s code
+/// for everything else (a Noite 404 stays `not_found`, a 429 stays
+/// `rate_limited`).
+fn read_file_err(path: &str, err: crate::platform::PlatformError) -> (&'static str, String) {
+    match err {
+        // The old inline rules, on the local failure message: a
+        // missing file is `not_found`, an over-cap or shape refusal
+        // is `invalid_argument`, and anything else names the file.
+        crate::platform::PlatformError::Internal(e) => {
+            let msg = e.to_string();
+            if msg.contains("not found") {
+                ("not_found", msg)
+            } else if msg.contains("over the") || msg.contains("must") || msg.contains("path") {
+                ("invalid_argument", msg)
+            } else {
+                ("invalid_argument", format!("cannot read {path}: {msg}"))
+            }
+        }
+        other => {
+            let mapped = super::platform_err(other);
+            (mapped.code, mapped.message)
+        }
+    }
+}
+
 /// Read one entry: `Ok` carries the structured file (without `text`) plus
 /// the numbered text; `Err` carries the inline `(code, message)`.
 async fn read_one(
-    bare: &std::path::Path,
+    backend: &crate::platform::Backend,
     head: &str,
     entry: &ReadFileEntry,
 ) -> Result<(Value, String), (&'static str, String)> {
@@ -638,38 +686,38 @@ async fn read_one(
     if let Err(e) = crate::git::local::validate_read_path(&entry.path) {
         return Err(("invalid_argument", e.to_string()));
     }
-    let (_, bytes) = crate::git::local::read_blob(bare, Some(head), &entry.path)
+    let content = backend
+        .read_file(Some(head), &entry.path, super::MCP_READ_LABEL)
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("not found") {
-                ("not_found", msg)
-            } else if msg.contains("over the") || msg.contains("must") || msg.contains("path") {
-                ("invalid_argument", msg)
-            } else {
-                (
-                    "invalid_argument",
-                    format!("cannot read {}: {msg}", entry.path),
-                )
-            }
-        })?;
-    if bytes.contains(&0) {
+        .map_err(|e| read_file_err(&entry.path, e))?;
+    // Noite cuts over-cap blobs server-side (`truncated` with empty
+    // bytes); the local reader refuses them with "over the … read cap".
+    // Either way the entry fails inline naming the size.
+    if content.truncated {
         return Err((
             "invalid_argument",
-            format!("{} is binary ({} bytes)", entry.path, bytes.len()),
+            format!(
+                "{} is {} bytes, over the {}-byte read cap",
+                entry.path,
+                content.size,
+                crate::git::local::MAX_READ_BYTES
+            ),
         ));
     }
-    let text = String::from_utf8(bytes).map_err(|e| {
+    if content.binary || content.bytes.contains(&0) {
+        return Err((
+            "invalid_argument",
+            format!("{} is binary ({} bytes)", entry.path, content.size),
+        ));
+    }
+    let text = String::from_utf8(content.bytes).map_err(|e| {
         (
             "invalid_argument",
             format!("{} is not UTF-8: {e}", entry.path),
         )
     })?;
     let total = text.lines().count() as u64;
-    let blob = crate::git::local::blob_sha(bare, Some(head), &entry.path)
-        .await
-        .map(|(_, blob)| blob)
-        .unwrap_or_default();
+    let blob = content.blob;
     if let Some(symbol) = entry.symbol.as_deref() {
         let decl = crate::git::symbol::extract_symbol(&entry.path, &text, symbol)
             .map_err(|e| ("invalid_argument", e.to_string()))?;
@@ -754,35 +802,52 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
         }
     }
     let (app, _) = visible_app(ctx, &input.app).await?;
-    let bare = mirror(ctx, &app.slug).await?;
-    let opts = crate::git::local::GrepOptions {
+    let backend = super::backend_for(ctx, &app)?;
+    let opts = crate::platform::SearchOptions {
         regex: input.regex.unwrap_or(false) && !symbol,
         case_insensitive: input.case_insensitive.unwrap_or(false),
         word: input.word.unwrap_or(false) || symbol,
         paths: input.paths.clone().unwrap_or_default(),
         include_generated: input.include_generated.unwrap_or(false),
         context,
+        limit: crate::git::local::MAX_GREP_MATCHES,
     };
-    let (sha, files, truncated) = crate::git::local::grep_search(&bare, None, &input.query, &opts)
+    let results = backend
+        .search(None, &input.query, &opts, super::MCP_READ_LABEL)
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("query")
-                || msg.contains("regex")
-                || msg.contains("context")
-                || msg.contains("glob")
-            {
-                ToolError::invalid_argument(msg)
-            } else {
-                internal(e)
+        .map_err(|e| match &e {
+            // The old precedence, on the local failure message: a bad
+            // query shape is the caller's bug, everything else (including
+            // an empty repo) is infrastructure.
+            crate::platform::PlatformError::Internal(err) => {
+                let msg = err.to_string();
+                if msg.contains("query")
+                    || msg.contains("regex")
+                    || msg.contains("context")
+                    || msg.contains("glob")
+                {
+                    ToolError::invalid_argument(msg)
+                } else {
+                    internal(anyhow::anyhow!("{msg}"))
+                }
             }
+            _ => super::platform_err(e),
         })?;
+    // Regroup the flat hits by file, in order — the shape `grep_search`
+    // used to return.
+    let mut files: Vec<(String, Vec<crate::platform::SearchHit>)> = Vec::new();
+    for hit in results.hits {
+        match files.last_mut() {
+            Some((path, hits)) if *path == hit.path => hits.push(hit),
+            _ => files.push((hit.path.clone(), vec![hit])),
+        }
+    }
     if symbol {
         return search_symbol(
-            &bare,
-            &sha,
+            &backend,
+            &results.sha,
             files,
-            truncated,
+            results.truncated,
             &input.query,
             opts.case_insensitive,
         )
@@ -791,11 +856,11 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
     let mut structured_files = Vec::with_capacity(files.len());
     let mut data = Vec::new();
     let mut total = 0usize;
-    for file in &files {
-        let mut matches = Vec::with_capacity(file.matches.len());
-        for hit in &file.matches {
+    for (path, matches) in &files {
+        let mut out = Vec::with_capacity(matches.len());
+        for hit in matches {
             total += 1;
-            data.push(format!("{}:{}:{}", file.path, hit.line, hit.text));
+            data.push(format!("{path}:{}:{}", hit.line, hit.text));
             let mut m = json!({"line": hit.line, "text": hit.text});
             if !hit.before.is_empty() {
                 m["before"] = json!(hit.before);
@@ -803,9 +868,9 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
             if !hit.after.is_empty() {
                 m["after"] = json!(hit.after);
             }
-            matches.push(m);
+            out.push(m);
         }
-        structured_files.push(json!({"path": file.path, "matches": matches}));
+        structured_files.push(json!({"path": path, "matches": out}));
     }
     Ok(ok_untrusted(
         format!("{total} match(es) in {} file(s).", files.len()),
@@ -814,17 +879,18 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
         } else {
             data.join("\n")
         },
-        json!({"sha": sha, "files": structured_files, "truncated": truncated}),
+        json!({"sha": results.sha, "files": structured_files, "truncated": results.truncated}),
     ))
 }
-
 /// Split word matches into definitions (declaration lines for `query`) and
 /// usages (every other match). Files the parser refuses contribute usages
-/// only — an unparseable file never hides a hit.
+/// only — an unparseable file never hides a hit. File text comes from the
+/// backend (a truncated or missing blob reads as no declarations, exactly
+/// like the old best-effort local read).
 async fn search_symbol(
-    bare: &std::path::Path,
+    backend: &crate::platform::Backend,
     sha: &str,
-    files: Vec<crate::git::local::FileHits>,
+    files: Vec<(String, Vec<crate::platform::SearchHit>)>,
     truncated: bool,
     query: &str,
     case_insensitive: bool,
@@ -840,12 +906,15 @@ async fn search_symbol(
     let mut data = Vec::new();
     let mut defs = 0usize;
     let mut uses = 0usize;
-    for file in &files {
+    for (path, matches) in &files {
         let mut decl_lines: Vec<(u64, u64)> = Vec::new();
-        if let Ok((_, bytes)) = crate::git::local::read_blob(bare, Some(sha), &file.path).await {
-            if !bytes.contains(&0) {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    if let Ok(decls) = crate::git::symbol::top_level_decls(&file.path, &text) {
+        if let Ok(content) = backend
+            .read_file(Some(sha), path, super::MCP_READ_LABEL)
+            .await
+        {
+            if !content.truncated && !content.binary && !content.bytes.contains(&0) {
+                if let Ok(text) = String::from_utf8(content.bytes) {
+                    if let Ok(decls) = crate::git::symbol::top_level_decls(path, &text) {
                         decl_lines = decls
                             .iter()
                             .filter(|d| same(&d.name))
@@ -857,16 +926,16 @@ async fn search_symbol(
         }
         let mut definitions = Vec::new();
         let mut usages = Vec::new();
-        for hit in &file.matches {
+        for hit in matches {
             match decl_lines.iter().find(|(start, _)| *start == hit.line) {
                 Some((start, end)) => {
                     defs += 1;
-                    data.push(format!("{}:{start}:def {query}", file.path));
+                    data.push(format!("{path}:{start}:def {query}"));
                     definitions.push(json!({"line": start, "end_line": end}));
                 }
                 None => {
                     uses += 1;
-                    data.push(format!("{}:{}:{}", file.path, hit.line, hit.text));
+                    data.push(format!("{path}:{}:{}", hit.line, hit.text));
                     let mut m = json!({"line": hit.line, "text": hit.text});
                     if !hit.before.is_empty() {
                         m["before"] = json!(hit.before);
@@ -878,8 +947,7 @@ async fn search_symbol(
                 }
             }
         }
-        structured_files
-            .push(json!({"path": file.path, "definitions": definitions, "usages": usages}));
+        structured_files.push(json!({"path": path, "definitions": definitions, "usages": usages}));
     }
     Ok(ok_untrusted(
         format!(
@@ -1241,12 +1309,25 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
         crate::git::local::validate_read_path(path)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
-    let bare = mirror(ctx, &app.slug).await?;
+    let backend = super::backend_for(ctx, &app)?;
     let skip = input.skip.unwrap_or(0) as usize;
-    let (head, entries, next_skip) = crate::git::local::log(&bare, input.path.as_deref(), skip, 50)
+    let page = match backend
+        .history(None, input.path.as_deref(), skip, 50, super::MCP_READ_LABEL)
         .await
-        .map_err(internal)?;
-    let commits: Vec<Value> = entries
+    {
+        Ok(page) => page,
+        // An empty hosted repo 404s ("no commits yet"); the list branch
+        // answers `(no commits)` instead, like native.
+        Err(crate::platform::PlatformError::Api {
+            status: 404,
+            message,
+        }) if message.contains("no commits yet") => {
+            return empty_history();
+        }
+        Err(e) => return Err(super::platform_err(e)),
+    };
+    let commits: Vec<Value> = page
+        .commits
         .iter()
         .map(|e| {
             json!({
@@ -1260,7 +1341,8 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
         .collect();
     // The list is framed like the `sha` branch: author names and messages
     // travel with the notice, since the tool is advertised untrusted.
-    let data = entries
+    let data = page
+        .commits
         .iter()
         .map(|e| format!("{} {}: {}", e.sha, e.author_name, e.message))
         .collect::<Vec<_>>()
@@ -1272,7 +1354,16 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
         } else {
             data
         },
-        json!({"head": head, "commits": commits, "next_skip": next_skip}),
+        json!({"head": page.head, "commits": commits, "next_skip": page.next_skip}),
+    ))
+}
+
+/// The empty history page: no commits yet.
+fn empty_history() -> Result<Value, ToolError> {
+    Ok(ok_untrusted(
+        "0 commit(s).",
+        "(no commits)".to_string(),
+        json!({"head": Value::Null, "commits": [], "next_skip": 0}),
     ))
 }
 
@@ -1295,24 +1386,31 @@ async fn show_commit_data(
         crate::git::local::validate_read_path(path)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
-    let bare = mirror(ctx, &app.slug).await?;
-    let shown = crate::git::local::show(&bare, sha, &paths)
+    let backend = super::backend_for(ctx, &app)?;
+    let detail = backend
+        .commit_detail(sha, &paths, super::MCP_READ_LABEL)
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("unknown commit") {
-                ToolError::not_found(msg)
-            } else {
-                internal(e)
+        .map_err(|e| match &e {
+            crate::platform::PlatformError::Internal(err)
+                if err.to_string().contains("unknown commit") =>
+            {
+                ToolError::not_found(err.to_string())
             }
+            _ => super::platform_err(e),
         })?;
-    // The read_files budget helper, on the patch only: stats are never cut.
-    let patch = truncate_utf8(&shown.patch, MAX_SHOW_PATCH_BYTES);
-    let cut = patch.len() < shown.patch.len();
-    let truncated = shown.truncated || cut;
-    let mut stat_lines = Vec::with_capacity(shown.stats.len());
-    let mut files = Vec::with_capacity(shown.stats.len());
-    for stat in &shown.stats {
+    // Native narrows the patch to `paths` in git; the Noite commit endpoint
+    // has no such filter, so narrow client-side there only. Path narrowing
+    // is selection, never truncation: `truncated` answers only the backend
+    // flag and the byte-budget cut below.
+    let (patch, cut) = select_patch(
+        &detail.patch,
+        &paths,
+        matches!(backend, crate::platform::Backend::Noite(..)),
+    );
+    let truncated = detail.truncated || cut;
+    let mut stat_lines = Vec::with_capacity(detail.files.len());
+    let mut files = Vec::with_capacity(detail.files.len());
+    for stat in &detail.files {
         let status = stat.status.to_string();
         stat_lines.push(if stat.binary {
             format!("{status} {} binary", stat.path)
@@ -1328,7 +1426,7 @@ async fn show_commit_data(
     }
     let mut summary = format!(
         "{} ({} file(s)).\n{}",
-        &shown.commit.sha[..12.min(shown.commit.sha.len())],
+        &detail.commit.sha[..12.min(detail.commit.sha.len())],
         files.len(),
         stat_lines.join("\n"),
     );
@@ -1336,26 +1434,187 @@ async fn show_commit_data(
         summary.push_str(
             "\nPatch cut at 20 KB. To see files, call open_app for the tree, or read_files {paths} for contents.",
         );
-    } else if shown.root {
+    } else if detail.root {
         summary.push_str(
             "\nRoot commit: the patch is the whole tree. To see files, call open_app for the tree, or read_files {paths} for contents.",
         );
     }
     let structured = json!({
         "commit": {
-            "sha": shown.commit.sha,
-            "author": shown.commit.author_name,
-            "email": shown.commit.author_email,
-            "at": shown.commit.at,
-            "message": shown.commit.message,
+            "sha": detail.commit.sha,
+            "author": detail.commit.author_name,
+            "email": detail.commit.author_email,
+            "at": detail.commit.at,
+            "message": detail.commit.message,
         },
         "files": files,
         // The patch rides in the text block only (like `read_files`):
         // duplicating it here doubled every response.
         "truncated": truncated,
-        "root": shown.root,
+        "root": detail.root,
     });
     Ok(ok_untrusted(summary, patch.to_string(), structured))
+}
+
+/// Narrow `patch` to `paths` (for backends without server-side filtering)
+/// and cap it at the output budget: the shown patch and whether the
+/// budget cut it. Narrowing is selection, never truncation — a small
+/// patch filtered to one file is complete, not cut.
+fn select_patch(patch: &str, paths: &[String], filter: bool) -> (String, bool) {
+    let filtered = if filter {
+        filter_patch(patch, paths)
+    } else {
+        patch.to_string()
+    };
+    // The read_files budget helper, on the patch only: stats are never cut.
+    let shown = truncate_utf8(&filtered, MAX_SHOW_PATCH_BYTES);
+    let cut = shown.len() < filtered.len();
+    (shown.to_string(), cut)
+}
+
+/// Keep only the `diff --git` sections of `patch` that touch `paths`.
+/// `paths` is empty in the common case and the patch passes through
+/// untouched. A selector matches a file exactly or names a directory it
+/// lives under (`src` keeps `src/a.ts`), against either side of the
+/// header (a rename keeps the section when either name matches).
+/// Sections whose header does not parse stay in — never hide data the
+/// caller cannot otherwise see.
+fn filter_patch(patch: &str, paths: &[String]) -> String {
+    if paths.is_empty() {
+        return patch.to_string();
+    }
+    let mut kept = String::new();
+    let mut current: Option<(String, String)> = None;
+    let mut buf = String::new();
+    let flush = |current: &mut Option<(String, String)>, buf: &mut String, kept: &mut String| {
+        match current.take() {
+            // A section whose header parsed: keep it only on a match.
+            Some((a, b)) if paths.iter().any(|f| path_hit(f, &a) || path_hit(f, &b)) => {
+                kept.push_str(buf)
+            }
+            Some(_) => {}
+            // Preamble before the first section: keep it.
+            None if !buf.is_empty() => kept.push_str(buf),
+            None => {}
+        }
+        buf.clear();
+    };
+    for line in patch.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush(&mut current, &mut buf, &mut kept);
+            match split_diff_git(rest) {
+                Some(names) => {
+                    current = Some(names);
+                    buf.push_str(line);
+                }
+                // Unparseable header: keep the section verbatim, never
+                // hide data behind a parse failure.
+                None => kept.push_str(line),
+            }
+            continue;
+        }
+        buf.push_str(line);
+    }
+    flush(&mut current, &mut buf, &mut kept);
+    kept
+}
+
+/// A `paths` selector hits a section file exactly or by directory: `src`
+/// keeps `src/a.ts`, while a bare prefix (`sr`) matches nothing. A
+/// trailing slash on the selector is tolerated.
+fn path_hit(selector: &str, path: &str) -> bool {
+    let selector = selector.strip_suffix('/').unwrap_or(selector);
+    path == selector || path.starts_with(&format!("{selector}/"))
+}
+
+/// Split a `diff --git` header tail into its `(a-side, b-side)` paths,
+/// without their `a/`/`b/` prefixes. Handles C-quoted names (git quotes
+/// non-ASCII bytes by default) and unquoted names containing spaces;
+/// anything else is `None` so the caller keeps the section.
+fn split_diff_git(rest: &str) -> Option<(String, String)> {
+    let rest = rest.trim_end();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let (a, after) = unquote_c(quoted)?;
+        let after = after.strip_prefix(' ')?;
+        let (b, tail) = unquote_c(after.strip_prefix('"')?)?;
+        if !tail.trim().is_empty() {
+            return None;
+        }
+        return Some((
+            a.strip_prefix("a/")?.to_string(),
+            b.strip_prefix("b/")?.to_string(),
+        ));
+    }
+    // Unquoted: `a/<path> b/<path>`. Paths may contain spaces, so every
+    // ` b/` boundary is a candidate split: prefer the one whose sides
+    // agree (both sides name the same file outside renames), else the
+    // single candidate, else give up and keep the section.
+    let mut candidates = Vec::new();
+    let mut from = 0;
+    while let Some(i) = rest[from..].find(" b/") {
+        let i = from + i;
+        let (left, right) = rest.split_at(i);
+        let right = &right[1..]; // drop the joining space
+        if let (Some(a), Some(b)) = (left.strip_prefix("a/"), right.strip_prefix("b/")) {
+            candidates.push((a.to_string(), b.to_string()));
+        }
+        from = i + 1;
+    }
+    if candidates.iter().any(|(a, b)| a == b) {
+        candidates.into_iter().find(|(a, b)| a == b)
+    } else if candidates.len() == 1 {
+        candidates.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Parse one C-quoted git name (the text after the opening `"`): the name
+/// and the text after the closing quote. Git emits `\\`, `\"`, `\n`,
+/// `\t`, `\r`, `\a`, `\b`, `\f`, `\v` and `\ooo` octal escapes; anything
+/// else (or a missing close quote, or non-UTF-8 bytes) is `None`.
+fn unquote_c(s: &str) -> Option<(String, &str)> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((String::from_utf8(bytes).ok()?, &s[i + 1..])),
+            '\\' => {
+                let (_, e) = chars.next()?;
+                match e {
+                    'n' => bytes.push(b'\n'),
+                    't' => bytes.push(b'\t'),
+                    'r' => bytes.push(b'\r'),
+                    'a' => bytes.push(0x07),
+                    'b' => bytes.push(0x08),
+                    'f' => bytes.push(0x0c),
+                    'v' => bytes.push(0x0b),
+                    '\\' => bytes.push(b'\\'),
+                    '"' => bytes.push(b'"'),
+                    '0'..='7' => {
+                        let mut val = e.to_digit(8)?;
+                        for _ in 0..2 {
+                            let mut peek = chars.clone();
+                            match peek.next() {
+                                Some((_, d @ '0'..='7')) => {
+                                    chars = peek;
+                                    val = val * 8 + d.to_digit(8)?;
+                                }
+                                _ => break,
+                            }
+                        }
+                        bytes.push(u8::try_from(val).ok()?);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    None
 }
 
 pub async fn rollback(input: RollbackInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
@@ -1507,4 +1766,108 @@ pub async fn rollback_to(
         &structured["deploy"].clone(),
         structured,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATCH: &str =
+        "diff --git a/a.ts b/a.ts\n+++ b/a.ts\n+hi\ndiff --git a/b.ts b/b.ts\n+++ b/b.ts\n+yo\n";
+
+    #[test]
+    fn filter_patch_keeps_only_matching_sections() {
+        assert_eq!(filter_patch(PATCH, &[]), PATCH);
+        let kept = filter_patch(PATCH, &["b.ts".to_string()]);
+        assert!(kept.contains("diff --git a/b.ts"), "{kept}");
+        assert!(!kept.contains("a/a.ts"), "{kept}");
+        // No section matches: the patch narrows to nothing (the stat list
+        // still names every file).
+        assert_eq!(filter_patch(PATCH, &["nope.ts".to_string()]), String::new());
+    }
+
+    #[test]
+    fn read_file_errors_keep_platform_codes() {
+        use crate::platform::PlatformError as E;
+        let (code, _) = read_file_err(
+            "a.ts",
+            E::Api {
+                status: 404,
+                message: "no such file".to_string(),
+            },
+        );
+        assert_eq!(code, "not_found");
+        let (code, msg) = read_file_err(
+            "a.ts",
+            E::Api {
+                status: 429,
+                message: "slow down".to_string(),
+            },
+        );
+        assert_eq!(code, "rate_limited");
+        assert_eq!(msg, "slow down");
+        // The local sniffs stay: a missing file is not_found even though
+        // it arrives as Internal.
+        let (code, _) = read_file_err("a.ts", E::Internal(anyhow::anyhow!("a.ts not found")));
+        assert_eq!(code, "not_found");
+    }
+
+    const DIR_PATCH: &str = "diff --git a/src/a.ts b/src/a.ts\n+++ b/src/a.ts\n+hi\n\
+         diff --git a/other/b.ts b/other/b.ts\n+++ b/other/b.ts\n+yo\n";
+
+    #[test]
+    fn filter_patch_matches_directory_prefixes() {
+        let kept = filter_patch(DIR_PATCH, &["src".to_string()]);
+        assert!(kept.contains("src/a.ts"), "{kept}");
+        assert!(!kept.contains("other/b.ts"), "{kept}");
+        // Exact files still match, and a trailing slash is tolerated.
+        assert!(filter_patch(DIR_PATCH, &["src/a.ts".to_string()]).contains("src/a.ts"));
+        assert!(filter_patch(DIR_PATCH, &["src/".to_string()]).contains("src/a.ts"));
+        // A bare filename prefix is not a directory: `sr` matches nothing.
+        assert_eq!(filter_patch(DIR_PATCH, &["sr".to_string()]), String::new());
+    }
+
+    const SPACE_PATCH: &str = "diff --git a/a b/name.ts b/a b/name.ts\n+++ b/a b/name.ts\n+hi\n\
+         diff --git a/plain.ts b/plain.ts\n+++ b/plain.ts\n+yo\n";
+    // "grüße.ts" as git C-quotes it with core.quotePath (the default).
+    const QUOTED_PATCH: &str =
+        "diff --git \"a/gr\\303\\274\\303\\237e.ts\" \"b/gr\\303\\274\\303\\237e.ts\"\n+++ b/gr.ts\n+hi\n\
+         diff --git a/plain.ts b/plain.ts\n+++ b/plain.ts\n+yo\n";
+
+    #[test]
+    fn filter_patch_parses_spaced_names() {
+        let kept = filter_patch(SPACE_PATCH, &["a b".to_string()]);
+        assert!(kept.contains("a b/name.ts"), "{kept}");
+        assert!(!kept.contains("plain.ts"), "{kept}");
+        // The b-side alone never names the file: `name.ts` matches nothing.
+        assert_eq!(
+            filter_patch(SPACE_PATCH, &["name.ts".to_string()]),
+            String::new()
+        );
+    }
+
+    #[test]
+    fn filter_patch_unquotes_c_quoted_names() {
+        let kept = filter_patch(QUOTED_PATCH, &["grüße.ts".to_string()]);
+        // The quoted section survives (header kept verbatim); the plain
+        // section is filtered out.
+        assert!(kept.contains("diff --git \"a/gr"), "{kept}");
+        assert!(!kept.contains("plain.ts"), "{kept}");
+        let kept = filter_patch(QUOTED_PATCH, &["plain.ts".to_string()]);
+        assert!(kept.contains("plain.ts"), "{kept}");
+        assert!(!kept.contains("gr\\303"), "{kept}");
+    }
+
+    #[test]
+    fn select_patch_marks_only_byte_cuts() {
+        // Narrowing a small patch to one file is selection, not a cut.
+        let (shown, cut) = select_patch(PATCH, &["b.ts".to_string()], true);
+        assert!(shown.contains("diff --git a/b.ts"), "{shown}");
+        assert!(!cut);
+        // An over-budget patch is cut even unfiltered.
+        let big = "x\n".repeat(30_000);
+        let (shown, cut) = select_patch(&big, &[], true);
+        assert!(shown.len() <= super::MAX_SHOW_PATCH_BYTES);
+        assert!(cut);
+    }
 }

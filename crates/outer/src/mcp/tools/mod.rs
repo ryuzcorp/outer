@@ -86,6 +86,66 @@ pub fn rev_err(err: anyhow::Error) -> ToolError {
         internal(err)
     }
 }
+/// A [`PlatformError`](crate::platform::PlatformError) as a tool error:
+/// Noite's 404/400 become `not_found`/`invalid_argument` with Noite's own
+/// message, 429 becomes `rate_limited`, and anything else is `internal`.
+/// Local failures keep the old call-site rules: an unknown rev is the
+/// caller's bug (`not_found`, "unknown commit"), a missing repo or file is
+/// `not_found`, and a path/shape refusal is `invalid_argument`.
+pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
+    use crate::platform::PlatformError as E;
+    match err {
+        E::Api { status, message } => match status {
+            404 => ToolError::not_found(message),
+            400 => ToolError::invalid_argument(message),
+            429 => ToolError::rate_limited(message, 60),
+            _ => internal(anyhow::anyhow!("{message}")),
+        },
+        E::Transport(detail) => internal(anyhow::anyhow!("{detail}")),
+        E::Internal(err) => {
+            if crate::git::local::is_unknown_rev(&err) {
+                return ToolError::not_found("unknown commit");
+            }
+            let msg = err.to_string();
+            // `diff_range`/`show` report unknown revs as a message, not
+            // the `UnknownRev` type: both are the caller's bug.
+            if msg.contains("unknown commit")
+                || msg.contains("not found")
+                || msg.contains("no commits yet")
+            {
+                return ToolError::not_found(msg);
+            }
+            if msg.contains("over the")
+                || msg.contains("must")
+                || msg.contains("exceeds")
+                || msg.contains("is not a commit sha")
+            {
+                return ToolError::invalid_argument(msg);
+            }
+            internal(err)
+        }
+    }
+}
+
+/// The backend a read runs on: native for unflagged apps, the hosted
+/// project for `noite` apps. A `noite` row without a configured client (or
+/// hosted id) is `internal`, never a silent native read.
+pub fn backend_for(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+) -> Result<crate::platform::Backend, ToolError> {
+    crate::platform::backend_for(ctx.state, app).map_err(platform_err)
+}
+
+/// Grant labels name the user action in Noite's audit trail: MCP reads mint
+/// as `mcp:read`, console reads as `console:read`, exports as
+/// `mcp:export`/`console:export`.
+pub const MCP_READ_LABEL: &str = "mcp:read";
+pub const MCP_EXPORT_LABEL: &str = "mcp:export";
+/// Grant labels name the user action in Noite's audit trail: console reads
+/// mint as `console:read`, console exports as `console:export`.
+pub const CONSOLE_READ_LABEL: &str = "console:read";
+pub const CONSOLE_EXPORT_LABEL: &str = "console:export";
 
 /// The §8.4 notice, prepended as its own text block to every data block a
 /// tool returns that an app or its visitors could have written.

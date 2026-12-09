@@ -310,3 +310,326 @@ async fn recreate_after_delete_mints_a_fresh_project() {
 
     client.delete_project(&second).await.ok();
 }
+
+/// API base for the raw seeding calls below (the client hides it).
+fn api_base() -> String {
+    std::env::var("OUTER_NOITE_API").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string())
+}
+
+/// One direct commit through the Noite commits API: the probe needs
+/// content before the reads have anything to return. Returns the new sha.
+async fn seed_commit(
+    client: &NoitePlatform,
+    project: &ProjectRef,
+    tag: &str,
+    files: &[(&str, &str)],
+    message: &str,
+) -> String {
+    use outer::platform::Platform as _;
+    let grant = client
+        .mint_grant(project, &["project:deploy"], "contract:seed")
+        .await
+        .unwrap_or_else(|err| panic!("seed mint failed: {err}"));
+    let puts: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(path, content)| serde_json::json!({"path": path, "content": content}))
+        .collect();
+    let res = reqwest::Client::new()
+        .post(format!(
+            "{}/v2/projects/{}/commits",
+            api_base(),
+            project_id(project)
+        ))
+        .bearer_auth(grant.bearer)
+        .json(&serde_json::json!({
+            "message": message,
+            "author": {"name": "contract", "email": "contract@outer.now"},
+            "puts": puts,
+            "idempotencyKey": format!("outer-ci-seed-{tag}"),
+        }))
+        .send()
+        .await
+        .expect("seed commit failed to send");
+    assert!(
+        res.status().is_success(),
+        "seed commit refused: {}",
+        res.status()
+    );
+    res.json::<serde_json::Value>()
+        .await
+        .expect("seed commit body")
+        .get("sha")
+        .and_then(serde_json::Value::as_str)
+        .expect("seed commit sha")
+        .to_string()
+}
+
+/// Every read-cluster method against one seeded project: tree (full and
+/// prefixed), file, search, history (list, paging, path filter), commit
+/// detail and diff. Fails before the adapter routes these tools.
+#[tokio::test]
+#[ignore]
+async fn reads_tree_file_search_history_detail_diff_round_trip() {
+    use outer::platform::{Platform as _, SearchOptions};
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let owner = "outer-ci-owner-reads";
+    let slug = unique_slug("reads");
+    let project = create(&client, owner, &slug).await;
+
+    let sha1 = seed_commit(
+        &client,
+        &project,
+        &slug,
+        &[
+            (
+                "pages/index.tsx",
+                "export default function Page() {\n  return \"hello\";\n}\n",
+            ),
+            ("AGENTS.md", "# rules\n\nBe kind.\n"),
+        ],
+        "seed two files",
+    )
+    .await;
+    let sha2 = seed_commit(
+        &client,
+        &project,
+        &format!("{slug}-2"),
+        &[(
+            "pages/index.tsx",
+            "export default function Page() {\n  return \"hello world\";\n}\n",
+        )],
+        "seed second commit",
+    )
+    .await;
+
+    // Tree: full listing, then the prefix slice.
+    let tree = client
+        .read_tree(&project, None, None, "contract:read")
+        .await
+        .expect("read_tree failed");
+    assert_eq!(tree.sha, sha2, "tree must resolve to the tip");
+    assert_eq!(tree.files.len(), 2, "tree must name both files");
+    assert!(!tree.truncated);
+    let sub = client
+        .read_tree(&project, Some(&sha2), Some("pages"), "contract:read")
+        .await
+        .expect("prefixed read_tree failed");
+    assert_eq!(sub.files.len(), 1);
+    assert_eq!(sub.files[0].path, "pages/index.tsx");
+
+    // File: bytes, blob pin and size at both tips.
+    let file = client
+        .read_file(&project, Some(&sha1), "pages/index.tsx", "contract:read")
+        .await
+        .expect("read_file failed");
+    assert_eq!(file.sha, sha1);
+    assert!(!file.blob.is_empty(), "read must report the blob pin");
+    assert!(String::from_utf8(file.bytes.clone())
+        .expect("utf8")
+        .contains("hello"));
+    assert!(!file.binary && !file.truncated);
+
+    // Search: the word at the tip.
+    let results = client
+        .search(
+            &project,
+            None,
+            "hello world",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 1,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("search failed");
+    assert_eq!(results.sha, sha2);
+    assert!(
+        results
+            .hits
+            .iter()
+            .any(|h| h.path == "pages/index.tsx" && h.line == 2),
+        "search must hit the seeded line"
+    );
+
+    // Context mapping: matches at lines 10 and 20 with radius 1. The
+    // line before a distant match belongs to it (`hit2.before=[19]`),
+    // and lines between the windows belong to neither. Lines 30 and 31
+    // are adjacent matches: each carries the other on its facing side,
+    // mirroring the adjacent_matches_borrow_each_other unit case.
+    let probe_text = (1..=33)
+        .map(|n| match n {
+            10 => "needle ten".to_string(),
+            20 => "needle twenty".to_string(),
+            30 => "needle thirty".to_string(),
+            31 => "needle thirty-one".to_string(),
+            _ => format!("filler {n}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    seed_commit(
+        &client,
+        &project,
+        &format!("{slug}-3"),
+        &[("context.txt", probe_text.as_str())],
+        "seed context probe",
+    )
+    .await;
+    let ctx = client
+        .search(
+            &project,
+            None,
+            "needle",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 1,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("context search failed");
+    let hit10 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 10)
+        .expect("search must hit line 10");
+    assert_eq!(hit10.before, vec!["filler 9".to_string()]);
+    assert_eq!(hit10.after, vec!["filler 11".to_string()]);
+    let hit20 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 20)
+        .expect("search must hit line 20");
+    assert_eq!(hit20.before, vec!["filler 19".to_string()]);
+    assert_eq!(hit20.after, vec!["filler 21".to_string()]);
+    let hit30 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 30)
+        .expect("search must hit line 30");
+    assert_eq!(hit30.before, vec!["filler 29".to_string()]);
+    assert_eq!(hit30.after, vec!["needle thirty-one".to_string()]);
+    let hit31 = ctx
+        .hits
+        .iter()
+        .find(|h| h.path == "context.txt" && h.line == 31)
+        .expect("search must hit line 31");
+    assert_eq!(hit31.before, vec!["needle thirty".to_string()]);
+    assert_eq!(hit31.after, vec!["filler 32".to_string()]);
+
+    // History: three commits, newest first; skip pages past the first.
+    let page = client
+        .history(&project, None, None, 0, 50, "contract:read")
+        .await
+        .expect("history failed");
+    assert_eq!(page.commits.len(), 3);
+    assert_eq!(page.commits[0].message, "seed context probe");
+    assert_eq!(page.next_skip, 3);
+    let page2 = client
+        .history(&project, None, None, 1, 50, "contract:read")
+        .await
+        .expect("paged history failed");
+    assert_eq!(page2.commits.len(), 2, "skip must page past the tip");
+    let touched = client
+        .history(&project, None, Some("AGENTS.md"), 0, 50, "contract:read")
+        .await
+        .expect("path history failed");
+    assert_eq!(
+        touched.commits.len(),
+        1,
+        "only the first commit touches AGENTS.md"
+    );
+
+    // Detail: the tip names its file with +/- counts and a patch.
+    let detail = client
+        .commit_detail(&project, &sha2, &[], "contract:read")
+        .await
+        .expect("commit_detail failed");
+    assert_eq!(detail.commit.sha, sha2);
+    assert_eq!(detail.files.len(), 1);
+    assert_eq!(detail.files[0].status, 'M');
+    assert!(!detail.patch.is_empty());
+
+    // Diff: the second commit modifies exactly one file.
+    let compared = client
+        .diff(&project, &sha1, &sha2, "contract:read")
+        .await
+        .expect("diff failed");
+    assert_eq!((compared.base_sha, compared.head_sha), (sha1, sha2));
+    assert_eq!(compared.files.len(), 1);
+    assert_eq!(compared.files[0].path, "pages/index.tsx");
+
+    client.delete_project(&project).await.ok();
+}
+
+/// Archives mint `project:deploy` and answer a presigned URL; a
+/// `project:read` grant must be refused. Fails before the adapter mints
+/// the right scope for exports.
+#[tokio::test]
+#[ignore]
+async fn archive_mints_deploy_and_answers_presigned_url() {
+    use outer::platform::Platform as _;
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let owner = "outer-ci-owner-archive";
+    let slug = unique_slug("archive");
+    let project = create(&client, owner, &slug).await;
+    let sha = seed_commit(
+        &client,
+        &project,
+        &slug,
+        &[("pages/index.tsx", "export default 1;\n")],
+        "seed archive",
+    )
+    .await;
+
+    let info = client
+        .archive(&project, None, "contract:export")
+        .await
+        .expect("archive failed");
+    assert_eq!(info.sha, sha, "archive must pin the tip");
+    assert!(
+        info.url.starts_with("http"),
+        "archive must answer a download URL"
+    );
+    assert!(info.size_bytes > 0);
+    assert!(!info.expires_at.is_empty());
+
+    // A read-scoped grant must not mint an archive.
+    let read_grant = client
+        .mint_grant(&project, &["project:read"], "contract:read")
+        .await
+        .expect("read mint failed");
+    let res = reqwest::Client::new()
+        .post(format!(
+            "{}/v2/projects/{}/archives",
+            api_base(),
+            project_id(&project)
+        ))
+        .bearer_auth(read_grant.bearer)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("archive with read grant failed to send");
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "archives with project:read must be refused"
+    );
+
+    client.delete_project(&project).await.ok();
+}

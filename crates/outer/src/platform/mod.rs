@@ -86,6 +86,143 @@ impl ProjectGrant {
         }
     }
 }
+/// One file in a tree listing: the repo-relative path and its size.
+/// (Noite also reports the blob id and mode; no caller needs them, so they
+/// stay out of the shared shape.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub path: String,
+    pub size: u64,
+}
+
+/// A tree listing at one commit: the resolved sha, the entries in listing
+/// order, and whether the cap cut the listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeListing {
+    pub sha: String,
+    pub files: Vec<TreeEntry>,
+    pub truncated: bool,
+}
+
+/// One file's bytes at one commit: the resolved sha, the blob id (the
+/// `expect_blob` pin the write path takes back), the size, whether the
+/// server cut the blob at its read cap (bytes are then empty), whether it
+/// is binary, and the raw bytes. Text callers detect binary through
+/// `binary` (set by Noite) or the NUL scan (native, same as today) and
+/// decode UTF-8 themselves, exactly like the local `read_blob` callers do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileContent {
+    pub sha: String,
+    pub blob: String,
+    pub size: u64,
+    pub truncated: bool,
+    pub binary: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// What [`Platform::search`] takes: the same knobs the MCP `search_code`
+/// tool accepts. `limit` caps the reported matches.
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub regex: bool,
+    pub case_insensitive: bool,
+    pub word: bool,
+    pub paths: Vec<String>,
+    pub include_generated: bool,
+    pub context: u8,
+    pub limit: usize,
+}
+
+/// One search hit: the repo-relative path, the 1-based line number, the
+/// line's text, and the surrounding context lines (empty unless `context`
+/// was asked for).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: String,
+    pub line: u64,
+    pub text: String,
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+}
+
+/// A bounded code search: the resolved sha, the ref that was searched, the
+/// hits in `git grep` order, and whether more existed past the cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchResults {
+    pub sha: String,
+    pub git_ref: String,
+    pub hits: Vec<SearchHit>,
+    pub truncated: bool,
+}
+
+/// One commit's metadata, as the history list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub sha: String,
+    pub author_name: String,
+    pub author_email: String,
+    /// Author time, unix seconds.
+    pub at: i64,
+    pub message: String,
+}
+
+/// One page of history: the head sha (`None` before the first commit), the
+/// entries, and the `next_skip` cursor (the skip that fetches the next
+/// page: `skip + entries.len()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPage {
+    pub head: Option<String>,
+    pub commits: Vec<CommitSummary>,
+    pub next_skip: usize,
+}
+
+/// One file in a commit or a range diff: the path, the single-letter status
+/// (`A`/`M`/`D`/`R`/`T`…, as `git diff --name-status` reports), the
+/// added/removed line counts (0 for binary files), and whether it is
+/// binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub status: char,
+    pub added: u64,
+    pub removed: u64,
+    pub binary: bool,
+}
+
+/// One commit with its files and unified patch: the metadata, every changed
+/// file (never cut), the patch (cut at the byte cap with `truncated` set),
+/// whether this is a root commit (the patch shows the whole tree), and the
+/// commit's parents (empty for a root commit; callers use the first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDetail {
+    pub commit: CommitSummary,
+    pub files: Vec<ChangedFile>,
+    pub patch: String,
+    pub truncated: bool,
+    pub root: bool,
+    pub parents: Vec<String>,
+}
+
+/// The changed files and unified patch between two commits: the resolved
+/// shas, the per-file stats, the patch, and whether the patch was cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffResult {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub files: Vec<ChangedFile>,
+    pub patch: String,
+    pub truncated: bool,
+}
+
+/// A one-hour presigned zip download of one revision: the archived commit
+/// sha, the URL, its size in bytes, and when the URL stops working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveInfo {
+    pub sha: String,
+    pub url: String,
+    pub size_bytes: u64,
+    pub expires_at: String,
+}
 
 /// Why a platform call refused. The bearer never appears here.
 #[derive(Debug, thiserror::Error)]
@@ -150,6 +287,233 @@ pub trait Platform: Send + Sync {
         scopes: &[&str],
         label: &str,
     ) -> impl Future<Output = Result<ProjectGrant, PlatformError>> + Send;
+    /// Every blob under `rev`'s tree (default: head), optionally under
+    /// `prefix/`. Noite mints with `project:read`; ranged reads slice the
+    /// whole file locally.
+    fn read_tree(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        prefix: Option<&str>,
+        label: &str,
+    ) -> impl Future<Output = Result<TreeListing, PlatformError>> + Send;
+    /// The blob at `rev:path`: its sha and bytes. Blobs over the read cap
+    /// fail (native) or truncate (Noite sets `truncated` with empty bytes);
+    /// callers report the cap from `size` either way.
+    fn read_file(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        path: &str,
+        label: &str,
+    ) -> impl Future<Output = Result<FileContent, PlatformError>> + Send;
+    /// Bounded code search at `rev` (default: head), in `git grep` order
+    /// with `before`/`after` attached when `opts.context` is nonzero.
+    fn search(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        query: &str,
+        opts: &SearchOptions,
+        label: &str,
+    ) -> impl Future<Output = Result<SearchResults, PlatformError>> + Send;
+    /// One page of history at `rev` (default: head), optionally touching
+    /// `path`: `skip` commits past the tip, then `limit` commits.
+    fn history(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        path: Option<&str>,
+        skip: usize,
+        limit: usize,
+        label: &str,
+    ) -> impl Future<Output = Result<HistoryPage, PlatformError>> + Send;
+    /// One commit's metadata, changed files and unified patch. `paths`
+    /// narrows the patch to those files (the stats still name every
+    /// changed file); backends without server-side filtering narrow
+    /// client-side instead.
+    fn commit_detail(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        paths: &[String],
+        label: &str,
+    ) -> impl Future<Output = Result<CommitDetail, PlatformError>> + Send;
+    /// The changed files and unified patch between `base` and `head`.
+    fn diff(
+        &self,
+        project: &ProjectRef,
+        base: &str,
+        head: &str,
+        label: &str,
+    ) -> impl Future<Output = Result<DiffResult, PlatformError>> + Send;
+    /// A one-hour presigned zip of `rev` (default: head). Noite mints with
+    /// `project:deploy` (its scope table gates archives as writes); the
+    /// bytes travel over the presigned URL, never through Outer.
+    fn archive(
+        &self,
+        project: &ProjectRef,
+        rev: Option<&str>,
+        label: &str,
+    ) -> impl Future<Output = Result<ArchiveInfo, PlatformError>> + Send;
+}
+/// The hosted project ref for `app`, or `None` when the app runs native.
+/// A `noite` row with no hosted id is a bug, never a native app: fail
+/// loudly instead of reading the wrong backend.
+pub fn project_ref(app: &crate::apps::App) -> Result<Option<ProjectRef>, PlatformError> {
+    if app.platform == PlatformKind::Native {
+        return Ok(None);
+    }
+    let Some(noite_project_id) = app.noite_project_id.clone() else {
+        return Err(PlatformError::Internal(anyhow::anyhow!(
+            "app {} is flagged noite with no hosted project id",
+            app.slug
+        )));
+    };
+    Ok(Some(ProjectRef {
+        app_id: app.id.clone(),
+        slug: app.slug.clone(),
+        noite_project_id: Some(noite_project_id),
+    }))
+}
+
+/// The backend a read runs on: native resolves the local mirror, Noite
+/// mints a per-action project grant. Call sites switch once on
+/// [`backend_for`]; every method below keeps the shared output shape for
+/// both backends, so tools and console routes format once.
+pub enum Backend {
+    Native(NativePlatform, ProjectRef),
+    Noite(NoitePlatform, ProjectRef),
+}
+
+/// The backend for `app`: Noite when the row names a hosted project and
+/// the client is configured, else native. A `noite` row without a
+/// configured client is an internal error, never a silent native read.
+pub fn backend_for(
+    state: &crate::mcp::McpState,
+    app: &crate::apps::App,
+) -> Result<Backend, PlatformError> {
+    let native_ref = || ProjectRef {
+        app_id: app.id.clone(),
+        slug: app.slug.clone(),
+        noite_project_id: None,
+    };
+    match project_ref(app)? {
+        Some(project) => match &state.noite {
+            Some(noite) => Ok(Backend::Noite(noite.clone(), project)),
+            None => Err(PlatformError::Internal(anyhow::anyhow!(
+                "app {} is flagged noite without a configured Noite client",
+                app.slug
+            ))),
+        },
+        None => Ok(Backend::Native(
+            NativePlatform::new(
+                state.pool.clone(),
+                state.alloc,
+                state.store.clone(),
+                state.git.clone(),
+                state.sync.clone(),
+            ),
+            native_ref(),
+        )),
+    }
+}
+
+impl Backend {
+    /// The project the call addresses (native: the app row; Noite: the
+    /// hosted id).
+    pub fn project(&self) -> ProjectRef {
+        match self {
+            Backend::Native(_, project) => project.clone(),
+            Backend::Noite(_, project) => project.clone(),
+        }
+    }
+
+    pub async fn read_tree(
+        &self,
+        rev: Option<&str>,
+        prefix: Option<&str>,
+        label: &str,
+    ) -> Result<TreeListing, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.read_tree(p, rev, prefix, label).await,
+            Backend::Noite(n, p) => n.read_tree(p, rev, prefix, label).await,
+        }
+    }
+
+    pub async fn read_file(
+        &self,
+        rev: Option<&str>,
+        path: &str,
+        label: &str,
+    ) -> Result<FileContent, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.read_file(p, rev, path, label).await,
+            Backend::Noite(n, p) => n.read_file(p, rev, path, label).await,
+        }
+    }
+
+    pub async fn search(
+        &self,
+        rev: Option<&str>,
+        query: &str,
+        opts: &SearchOptions,
+        label: &str,
+    ) -> Result<SearchResults, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.search(p, rev, query, opts, label).await,
+            Backend::Noite(n, p) => n.search(p, rev, query, opts, label).await,
+        }
+    }
+
+    pub async fn history(
+        &self,
+        rev: Option<&str>,
+        path: Option<&str>,
+        skip: usize,
+        limit: usize,
+        label: &str,
+    ) -> Result<HistoryPage, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.history(p, rev, path, skip, limit, label).await,
+            Backend::Noite(n, p) => n.history(p, rev, path, skip, limit, label).await,
+        }
+    }
+
+    pub async fn commit_detail(
+        &self,
+        sha: &str,
+        paths: &[String],
+        label: &str,
+    ) -> Result<CommitDetail, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.commit_detail(p, sha, paths, label).await,
+            Backend::Noite(n, p) => n.commit_detail(p, sha, paths, label).await,
+        }
+    }
+
+    pub async fn diff(
+        &self,
+        base: &str,
+        head: &str,
+        label: &str,
+    ) -> Result<DiffResult, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.diff(p, base, head, label).await,
+            Backend::Noite(n, p) => n.diff(p, base, head, label).await,
+        }
+    }
+
+    pub async fn archive(
+        &self,
+        rev: Option<&str>,
+        label: &str,
+    ) -> Result<ArchiveInfo, PlatformError> {
+        match self {
+            Backend::Native(n, p) => n.archive(p, rev, label).await,
+            Backend::Noite(n, p) => n.archive(p, rev, label).await,
+        }
+    }
 }
 pub fn dogfood_for(noite: Option<&NoitePlatform>, owner_id: &str) -> bool {
     match noite {

@@ -88,10 +88,53 @@ Everything in this section exists in slice 1:
 
 ## Later slices
 
-Planned, not yet implemented: deploy/commit/data/observe through the
+- Planned, not yet implemented: deploy/commit/data/observe through the
 adapter, proxy forwarding (Outer-side gates such as visitor-gate/password,
 adults-only, private/locked and storage freeze stay enforced in Outer until
 then), console rewiring, and Noite usage-feed quota inputs.
+
+## Read deltas (slice 2)
+
+Same output shapes, thinner data — all verified against Noite main
+(`apps/runner/src/host/forge.rs`, openapi `v2.json`):
+
+- History `message` is the subject only: `GitCommitSummary` carries `subject`
+  but no body (`%s` in `log_format`). `commit_detail.message` is rejoined
+  as `subject + "\n\n" + body` (≈ `%B`), matching the native reader.
+- History `head` is the page tip (first commit of the page) rather than the
+  branch tip: with `skip > 0` it names the commit the page starts at, while
+  native always names the branch tip.
+- Diff/compare is three-dot: Noite's `GitCompare` diffs
+  `merge-base(base, head)..head` (commits only on `head`), while native
+  diffs the two-dot range `base..head`. With a divergent base the file list
+  and patch can differ: comparing `from=B, to=A` where A precedes B answers
+  no files on Noite (nothing is only on the older side) where native shows
+  the reverse diff. This also shapes `open_app(sha=A, changed_since=B)`
+  and console "compare with live" when live is older.
+- Console `code/diff` `parent` is the detail summary's first parent (null
+  for a root commit) — real Noite data, not a placeholder.
+- `open_app` tree `lines` are null: `TreeEntry` has no per-file line
+  counts, so there is nothing to sum.
+- Empty hosted repo: MCP history answers `(no commits)`; tree/file reads
+  404 `not_found` with Noite's message.
+### Noite follow-ups (needs a Noite change, not Outer)
+
+1. `body` on `GitCommitSummary` (`GET /v2/projects/{id}/history` and
+   `GitCompare.commits`): the server already runs `%B` for the detail
+   endpoint (`commit_body` in `forge.rs`) — exposing the same string on
+   summaries would let history messages match native verbatim.
+2. Per-file line counts on `TreeEntry` (`GET /v2/projects/{id}/tree`,
+   e.g. `lines: Option<u64>` for text files): would let `open_app` report
+   tree line counts for hosted apps. Heavier to serve — acceptable to keep
+   the null delta if Noite declines.
+3. Read-scoped archives (`POST /v2/projects/{id}/archives`): the endpoint
+   lives under the `project:deploy` scope, so every export mints a deploy
+   grant. Honoring `project:read` for archive mints would let read-only
+   exports stop borrowing a write scope.
+4. Two-dot compare (`GET /v2/projects/{id}/diff`): the endpoint always
+   diffs `merge-base(base, head)..head`. A two-tip mode (an explicit flag
+   or a `..` spelling alongside `...`) would let the shared diff/compare
+   match native verbatim for divergent bases.
 
 
 ## Troubleshoot

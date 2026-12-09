@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use super::{check_rev, ok, owner_app, Ctx};
 use crate::git::export;
 use crate::mcp::error::ToolError;
+use crate::mcp::McpState;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExportCodeInput {
@@ -50,51 +51,73 @@ pub(crate) fn tool_error(app: &str, err: export::ExportError) -> ToolError {
 /// `POST /api/console/apps/:slug/export` endpoint (same caps, same
 /// messages). Export is available on every plan (owner-only stays): the
 /// caller checks the role first; this builds the zip. A plan-lookup failure
-/// propagates as `internal`.
-#[allow(clippy::too_many_arguments)]
+/// propagates as `internal`. Hosted apps export through the Noite archives
+/// API (which mints `project:deploy`); the track row below is native
+/// bookkeeping and is skipped for them.
 pub(crate) async fn export_for_owner(
-    pool: &sqlx::SqlitePool,
-    store: &crate::store::Store,
-    git: &crate::git::manifest::GitConfig,
-    sync: &crate::git::manifest::GitSync,
-    slug: &str,
-    app_id: &str,
+    state: &McpState,
+    app: &crate::apps::App,
     rev: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
+    label: &str,
 ) -> Result<export::ExportOutcome, ToolError> {
     if let Some(rev) = rev {
         check_rev("sha", rev)?;
     }
-    export::export_app(
-        &export::ExportDeps {
-            pool,
-            store,
-            git,
-            sync,
-        },
-        export::ExportParams {
-            slug,
-            app_id,
-            rev,
-            caps: &export::ExportCaps::default(),
-            now,
-        },
-    )
-    .await
-    .map_err(|err| tool_error(slug, err))
+    let backend = crate::platform::backend_for(state, app).map_err(super::platform_err)?;
+    match backend {
+        crate::platform::Backend::Native(_, project) => export::export_app(
+            &export::ExportDeps {
+                pool: &state.pool,
+                store: &state.store,
+                git: &state.git,
+                sync: &state.sync,
+            },
+            export::ExportParams {
+                slug: &project.slug,
+                app_id: &project.app_id,
+                rev,
+                caps: &export::ExportCaps::default(),
+                now,
+            },
+        )
+        .await
+        .map_err(|err| tool_error(&project.slug, err)),
+        crate::platform::Backend::Noite(_, _) => {
+            let info = backend.archive(rev, label).await.map_err(|e| match &e {
+                crate::platform::PlatformError::Api {
+                    status: 404,
+                    message,
+                } if message.contains("no commits yet") => ToolError::not_found(format!(
+                    "{} has no commits yet; nothing to export",
+                    app.slug
+                )),
+                crate::platform::PlatformError::Internal(err)
+                    if crate::git::local::is_unknown_rev(err) =>
+                {
+                    ToolError::invalid_argument(format!("{rev:?} is not a commit on {}", app.slug))
+                }
+                _ => super::platform_err(e),
+            })?;
+            Ok(export::ExportOutcome {
+                sha: info.sha,
+                key: String::new(),
+                bytes: info.size_bytes,
+                url: info.url,
+                expires_at: info.expires_at,
+            })
+        }
+    }
 }
 
 pub async fn export_code(input: ExportCodeInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
     let outcome = export_for_owner(
-        &ctx.state.pool,
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        &app.slug,
-        &app.id,
+        ctx.state,
+        &app,
         input.sha.as_deref(),
         chrono::Utc::now(),
+        super::MCP_EXPORT_LABEL,
     )
     .await?;
     Ok(ok(
