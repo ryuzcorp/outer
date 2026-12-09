@@ -43,6 +43,14 @@ services:
       RUNNER_APP_UID_BASE: "200000"
       RUNNER_APP_UID_RANGE: "1000"
       RUNNER_MAX_APPS_PER_USER: "32"
+    # Hosted tenancy enforces tenant isolation at boot and `/ready` stays
+    # 503 until the self-check passes (same as Noite's own hosted lanes,
+    # which layer docker/compose.multi.yaml over these base grants):
+    # NET_ADMIN (+setuid/setgid/chown) for the nft egress fence, SYS_ADMIN
+    # plus apparmor:unconfined for the cgroupfs remount. Narrower than
+    # `privileged`: no extra devices, seccomp stays on.
+    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
+    security_opt: [apparmor:unconfined]
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
