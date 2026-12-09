@@ -5,6 +5,11 @@ Setting `OUTER_NOITE_GRANT_FILE` opts into the hosted Noite backend for
 dogfood accounts: their new apps are created on Noite (`platform='noite'`)
 through the loopback `/v2` API, while everyone else stays native with zero
 behaviour change.
+ 
+## Configure
+
+`deploy/outer.env.example` documents the three knobs; all three live in
+`/srv/outer/outer.env` on prod:
 
 | Variable | Meaning |
 |---|---|

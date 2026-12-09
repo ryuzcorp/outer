@@ -102,6 +102,14 @@ pub enum PlatformError {
     Internal(#[from] anyhow::Error),
 }
 
+impl PlatformError {
+    /// A 404 from Noite: the project is already gone (a retried delete, or
+    /// one removed out of band). Callers treat it as done, never a failure.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, PlatformError::Api { status: 404, .. })
+    }
+}
+
 /// One method per platform effect cluster, lifecycle first. Later slices
 /// add the read/write/config/data/observe clusters; each addition lands
 /// with its fail-before probe. Methods desugar to `impl Future` (not
@@ -203,13 +211,21 @@ pub async fn switch_to_native(
                 app.slug
             );
         };
-        n.delete_project(&ProjectRef {
-            app_id: app.id.clone(),
-            slug: app.slug.clone(),
-            noite_project_id: Some(hosted_id),
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("deleting the hosted project: {err:#}"))?;
+        match n
+            .delete_project(&ProjectRef {
+                app_id: app.id.clone(),
+                slug: app.slug.clone(),
+                noite_project_id: Some(hosted_id),
+            })
+            .await
+        {
+            Ok(()) => {}
+            // Already gone (an out-of-band delete, or a retry after the row
+            // update below failed): done, not an error — same as
+            // `apps/delete.rs`.
+            Err(err) if err.is_not_found() => {}
+            Err(err) => return Err(anyhow::anyhow!("deleting the hosted project: {err:#}")),
+        }
     }
     sqlx::query("UPDATE app SET platform = 'native', noite_project_id = NULL WHERE id = ?1")
         .bind(&app.id)
@@ -236,7 +252,7 @@ pub async fn cleanup_hosted_project(noite: Option<&NoitePlatform>, app: &crate::
         );
         return;
     };
-    if let Err(err) = n
+    match n
         .delete_project(&ProjectRef {
             app_id: app.id.clone(),
             slug: app.slug.clone(),
@@ -244,11 +260,15 @@ pub async fn cleanup_hosted_project(noite: Option<&NoitePlatform>, app: &crate::
         })
         .await
     {
-        tracing::warn!(
+        Ok(()) => {}
+        // Already gone (a seed retry cleaned it, or it was removed out of
+        // band): done, not a warning — same as `apps/delete.rs`.
+        Err(err) if err.is_not_found() => {}
+        Err(err) => tracing::warn!(
             slug = %app.slug,
             error = %format!("{err:#}"),
             "seed failed and the hosted project {hosted_id:?} would not delete; it lingers under its outer.owner label"
-        );
+        ),
     }
 }
 
@@ -289,11 +309,37 @@ pub async fn provision_dogfood_project(
         )
         .await
         .map_err(|err| anyhow::anyhow!("recording the outer.app label: {err:#}"))?;
-    sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ?1 WHERE id = ?2")
-        .bind(project.noite_project_id.as_deref())
-        .bind(&app.id)
-        .execute(pool)
-        .await?;
+    let updated =
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ?1 WHERE id = ?2")
+            .bind(project.noite_project_id.as_deref())
+            .bind(&app.id)
+            .execute(pool)
+            .await?;
+    if updated.rows_affected() != 1 {
+        // The row went away mid-provision (the owner deleted the
+        // still-native app): the just-created hosted project would orphan,
+        // so remove it by the in-memory id the row no longer carries, then
+        // fail. A delete failure warns loudly with the id for manual
+        // deletion — same ownership as `cleanup_hosted_project`.
+        let orphan = ProjectRef {
+            app_id: app.id.clone(),
+            slug: app.slug.clone(),
+            noite_project_id: Some(hosted_id.clone()),
+        };
+        match noite.delete_project(&orphan).await {
+            Ok(()) => {}
+            Err(err) if err.is_not_found() => {}
+            Err(err) => tracing::warn!(
+                slug = %app.slug,
+                error = %format!("{err:#}"),
+                "provisioned hosted project {hosted_id:?} for a deleted app and could not remove it; delete it manually"
+            ),
+        }
+        anyhow::bail!(
+            "app {:?} vanished mid-provision; the hosted project was removed",
+            app.slug
+        );
+    }
     app.platform = PlatformKind::Noite;
     app.noite_project_id = project.noite_project_id;
     Ok(())
@@ -302,17 +348,40 @@ pub async fn provision_dogfood_project(
 /// Recheck deploy history after a `noite` switch provisioned the hosted
 /// project: a first deploy may have queued while Noite provisioned, after
 /// the pre-switch check passed. On a hit the switch is compensated — the
-/// just-provisioned project is deleted again via [`switch_to_native`],
-/// which also flips the row and the copy back — and refused, so the app
-/// keeps its deploy history on native. A switch with no deploy history
-/// succeeds untouched.
+/// just-provisioned project is deleted again best-effort and the row and
+/// the copy flip back to native — and refused, so the app keeps its deploy
+/// history on native. Even when the compensating delete fails the row still
+/// flips back (a later `native` switch cannot retry: deploys now refuse it),
+/// and the failure warns loudly with the project id for manual deletion. A
+/// switch with no deploy history succeeds untouched.
 pub async fn recheck_switch_admission(
     pool: &SqlitePool,
     noite: &NoitePlatform,
     app: &mut crate::apps::App,
 ) -> anyhow::Result<()> {
     if has_deploys(pool, &app.id).await? {
-        switch_to_native(pool, Some(noite), app).await?;
+        if let Some(hosted_id) = app.noite_project_id.clone() {
+            let orphan = ProjectRef {
+                app_id: app.id.clone(),
+                slug: app.slug.clone(),
+                noite_project_id: Some(hosted_id.clone()),
+            };
+            match noite.delete_project(&orphan).await {
+                Ok(()) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => tracing::warn!(
+                    slug = %app.slug,
+                    error = %format!("{err:#}"),
+                    "switch compensated to native but hosted project {hosted_id:?} would not delete; delete it manually"
+                ),
+            }
+        }
+        sqlx::query("UPDATE app SET platform = 'native', noite_project_id = NULL WHERE id = ?1")
+            .bind(&app.id)
+            .execute(pool)
+            .await?;
+        app.platform = PlatformKind::Native;
+        app.noite_project_id = None;
         return Err(refuse_switch(&app.slug));
     }
     Ok(())
@@ -468,18 +537,30 @@ mod tests {
                             .and_then(|path| path.rsplit('/').next())
                             .unwrap_or("")
                             .to_string();
-                        deleted.lock().await.push(id);
-                        (204u16, "")
+                        if id == "gone-id" {
+                            (
+                                404u16,
+                                "{\"code\":\"not_found\",\"message\":\"stub: gone\"}",
+                            )
+                        } else if id == "h-500" {
+                            (500u16, "{\"code\":\"internal\",\"message\":\"stub: boom\"}")
+                        } else {
+                            deleted.lock().await.push(id);
+                            (204u16, "")
+                        }
                     } else {
                         (
                             404u16,
                             "{\"code\":\"not_found\",\"message\":\"stub: no such route\"}",
                         )
                     };
-                    let reason = if status == 204 {
-                        "No Content"
-                    } else {
-                        "Created"
+                    let reason = match status {
+                        200 => "OK",
+                        201 => "Created",
+                        204 => "No Content",
+                        404 => "Not Found",
+                        500 => "Internal Server Error",
+                        _ => "Created",
                     };
                     let response = format!(
                         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -546,5 +627,125 @@ mod tests {
             .unwrap();
         assert_eq!(row.platform, PlatformKind::Native);
         assert_eq!(row.noite_project_id, None);
+    }
+
+    /// A hosted project deleted out of band (or by a retry whose row update
+    /// failed) is done, not an error: the switch still clears the row.
+    #[tokio::test]
+    async fn switch_to_native_treats_a_missing_hosted_project_as_done() {
+        let (_dir, pool) = setup().await;
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(deleted.clone()).await;
+        let noite = NoitePlatform::for_tests(&api_base);
+        let app = make_app(&pool, "groceries").await;
+        sqlx::query(
+            "UPDATE app SET platform = 'noite', noite_project_id = 'gone-id' WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        switch_to_native(&pool, Some(&noite), &mut app)
+            .await
+            .unwrap();
+        assert_eq!(app.platform, PlatformKind::Native);
+        assert_eq!(app.noite_project_id, None);
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.platform, PlatformKind::Native);
+        assert_eq!(row.noite_project_id, None);
+        assert!(deleted.lock().await.is_empty());
+    }
+
+    /// The owner deletes the still-native app mid-provision: the row update
+    /// hits zero rows, the just-created hosted project is removed by the
+    /// in-memory id, and provisioning fails instead of reporting success.
+    #[tokio::test]
+    async fn provision_cleans_up_when_the_row_is_gone() {
+        let (_dir, pool) = setup().await;
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(deleted.clone()).await;
+        let noite = NoitePlatform::for_tests(&api_base);
+        let owner = crate::apps::ensure_account(&pool, "ana@example.com")
+            .await
+            .unwrap();
+        let mut app = make_app(&pool, "groceries").await;
+        sqlx::query("DELETE FROM app WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = provision_dogfood_project(&pool, &noite, &owner, &mut app)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("vanished mid-provision"),
+            "must name the lost row: {err:#}"
+        );
+        assert_eq!(
+            *deleted.lock().await,
+            vec!["h-1".to_string()],
+            "the orphan must be removed by the in-memory id"
+        );
+        assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
+        assert_eq!(app.platform, PlatformKind::Native);
+    }
+
+    /// Compensation is best-effort: even when the hosted delete fails (500
+    /// here), the row still flips back to native and the switch is refused,
+    /// with the project id left to the operator's warning for manual
+    /// deletion. A retry cannot help (deploys now refuse it), so failing
+    /// here would strand the row on `noite`.
+    #[tokio::test]
+    async fn switch_recheck_flips_to_native_when_compensation_fails() {
+        let (_dir, pool) = setup().await;
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(deleted.clone()).await;
+        let noite = NoitePlatform::for_tests(&api_base);
+        let app = make_app(&pool, "groceries").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-500' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO deploy (id, app_id, sha, status, created_at) VALUES (?1, ?2, ?3, 'queued', ?4)",
+        )
+        .bind("deploy-1")
+        .bind(&app.id)
+        .bind("abc123")
+        .bind(1i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = recheck_switch_admission(&pool, &noite, &mut app)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("has deploys"),
+            "must refuse the raced switch: {err:#}"
+        );
+        assert_eq!(app.platform, PlatformKind::Native);
+        assert_eq!(app.noite_project_id, None);
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.platform, PlatformKind::Native);
+        assert_eq!(row.noite_project_id, None);
+        assert!(
+            deleted.lock().await.is_empty(),
+            "the failed delete must not be recorded as done"
+        );
     }
 }

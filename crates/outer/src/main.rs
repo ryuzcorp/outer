@@ -766,8 +766,16 @@ async fn admin_platform(config: Config, slug: String, direction: String) -> anyh
             };
             let platform = outer::platform::NoitePlatform::new(cfg)?;
             let owner_id = app.owner_id.clone();
-            outer::platform::provision_dogfood_project(&pool, &platform, &owner_id, &mut app)
-                .await?;
+            if let Err(err) =
+                outer::platform::provision_dogfood_project(&pool, &platform, &owner_id, &mut app)
+                    .await
+            {
+                // `provision` records the hosted id on `app` before the calls
+                // that can still fail: remove the orphan the same way failed
+                // seeds do, then return the error.
+                outer::platform::cleanup_hosted_project(Some(&platform), &app).await;
+                return Err(err);
+            }
             // Recheck after provisioning: a first deploy may have queued
             // while Noite provisioned. On a hit the switch is compensated
             // (the hosted project is deleted again) and refused.

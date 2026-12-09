@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 
 use super::{CreateProject, Platform, PlatformError, ProjectGrant, ProjectRef};
 
@@ -61,6 +60,9 @@ impl GrantCache {
 
     fn put(&mut self, key: GrantKey, bearer: String) {
         let minted_at = Instant::now();
+        // Drop dead entries with the write: the map keys on a bounded set of
+        // (project, scopes, label) triples and must not grow past it.
+        self.entries.retain(|_, entry| entry.expires_at > minted_at);
         self.entries.insert(
             key,
             CachedGrant {
@@ -121,7 +123,7 @@ struct MintedGrant {
 
 /// The hosted Noite client: loopback `/v2` with the service grant.
 /// Build once from [`crate::config::NoiteConfig`]; share by reference.
-/// Clone shares the grant cache and the in-flight mints (one mint budget
+/// Clone shares the grant cache and the per-key mint locks (one mint budget
 /// per client).
 #[derive(Clone)]
 pub struct NoitePlatform {
@@ -130,10 +132,11 @@ pub struct NoitePlatform {
     service_bearer: String,
     dogfood_accounts: HashSet<String>,
     grants: Arc<tokio::sync::Mutex<GrantCache>>,
-    /// One [`Notify`] per key with a mint on the wire: concurrent actions
-    /// on that key wait on it instead of minting twice, while other keys
-    /// (and cache hits) never wait on it.
-    inflight: Arc<tokio::sync::Mutex<HashMap<GrantKey, Arc<Notify>>>>,
+    /// One mutex per key with a mint on the wire: concurrent actions on
+    /// that key serialize on it instead of minting twice, while other keys
+    /// (and cache hits, which never take a key lock) never wait on it. The
+    /// guard drops on abort, so a cancelled mint never wedges the key.
+    key_locks: Arc<tokio::sync::Mutex<HashMap<GrantKey, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl NoitePlatform {
@@ -167,7 +170,7 @@ impl NoitePlatform {
             service_bearer: bearer,
             dogfood_accounts: cfg.dogfood_accounts.iter().cloned().collect(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
-            inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -180,7 +183,7 @@ impl NoitePlatform {
             service_bearer: "outer-test-bearer".to_string(),
             dogfood_accounts: HashSet::new(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
-            inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -363,56 +366,47 @@ impl Platform for NoitePlatform {
             scopes: sorted.clone(),
             label: label.to_string(),
         };
-        loop {
-            // Fast path: a live entry serves without touching any mint.
-            {
-                let cache = self.grants.lock().await;
-                if let Some((bearer, remaining)) = cache.get(&key) {
-                    return Ok(ProjectGrant {
-                        bearer: bearer.to_string(),
-                        expires_at: Instant::now() + remaining,
-                    });
-                }
+        // Fast path: a live entry serves without touching any key lock.
+        {
+            let cache = self.grants.lock().await;
+            if let Some((bearer, remaining)) = cache.get(&key) {
+                return Ok(ProjectGrant {
+                    bearer: bearer.to_string(),
+                    expires_at: Instant::now() + remaining,
+                });
             }
-            // Slow path: at most one mint per key is on the wire. A second
-            // action on the same key waits on its `Notify` and rechecks the
-            // cache; any other key (and every cache hit above) never waits
-            // on another key's mint.
-            let waiter = {
-                let mut inflight = self.inflight.lock().await;
-                match inflight.get(&key) {
-                    Some(notify) => Some(notify.clone()),
-                    None => {
-                        inflight.insert(key.clone(), Arc::new(Notify::new()));
-                        None
-                    }
-                }
-            };
-            if let Some(waiter) = waiter {
-                waiter.notified().await;
-                continue;
-            }
-            let minted = self
-                .mint_grant_uncached(
-                    id,
-                    &sorted.iter().map(String::as_str).collect::<Vec<_>>(),
-                    label,
-                )
-                .await;
-            {
-                if let Ok(grant) = &minted {
-                    self.grants
-                        .lock()
-                        .await
-                        .put(key.clone(), grant.bearer.clone());
-                }
-                let mut inflight = self.inflight.lock().await;
-                if let Some(notify) = inflight.remove(&key) {
-                    notify.notify_waiters();
-                }
-            }
-            return minted;
         }
+        // Slow path: serialize on the key's mutex. The recheck inside covers
+        // the caller that missed while waiting: whoever mints first fills
+        // the cache and the rest hit above. The guard drops on abort, so a
+        // cancelled mint never wedges the key; hits on other keys never take
+        // a key lock at all.
+        let key_lock = {
+            let mut locks = self.key_locks.lock().await;
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _held = key_lock.lock().await;
+        {
+            let cache = self.grants.lock().await;
+            if let Some((bearer, remaining)) = cache.get(&key) {
+                return Ok(ProjectGrant {
+                    bearer: bearer.to_string(),
+                    expires_at: Instant::now() + remaining,
+                });
+            }
+        }
+        let minted = self
+            .mint_grant_uncached(
+                id,
+                &sorted.iter().map(String::as_str).collect::<Vec<_>>(),
+                label,
+            )
+            .await?;
+        self.grants.lock().await.put(key, minted.bearer.clone());
+        Ok(minted)
     }
 }
 
@@ -515,22 +509,37 @@ mod tests {
         assert!(cache.get(&key).is_none(), "an expired entry must miss");
     }
 
-    /// Ten concurrent actions on one key mint exactly once: the stub counts
-    /// the wire mints, and every action gets the one bearer.
-    #[tokio::test]
-    async fn concurrent_mints_singleflight_onto_one_wire_mint() {
+    /// Every mint-test await sits under this: a stuck stub fails the test
+    /// instead of hanging `cargo test --locked`.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Stub `/v2/grants` server for the mint tests: counts every request it
+    /// fully reads. When `hold` is set, each request first signals `arrived`
+    /// and then parks on `release` before answering — the signal goes out
+    /// *before* the wait, so the test's release can never fire while the
+    /// stub is not yet waiting (no missed wakeup, no hang).
+    async fn spawn_grant_stub(
+        hold: Option<(
+            tokio::sync::mpsc::UnboundedSender<()>,
+            Arc<tokio::sync::Notify>,
+        )>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let wire_mints = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let serve_requests = requests.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let serve_mints = wire_mints.clone();
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let serve_mints = serve_mints.clone();
+                let serve_requests = serve_requests.clone();
+                let hold = hold.clone();
                 tokio::spawn(async move {
                     // One request per connection (`connection: close` below):
                     // headers, then the body they name.
@@ -564,16 +573,30 @@ mod tests {
                         }
                         taken += n;
                     }
-                    serve_mints.fetch_add(1, Ordering::SeqCst);
+                    serve_requests.fetch_add(1, Ordering::SeqCst);
+                    if let Some((arrived, release)) = hold {
+                        let _ = arrived.send(());
+                        release.notified().await;
+                    }
                     let body = r#"{"bearer":"stub-bearer","grantId":"g-1","expiresAt":"2030-01-01T00:00:00Z"}"#;
                     let response = format!(
                         "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
-                    socket.write_all(response.as_bytes()).await.unwrap();
+                    let _ = socket.write_all(response.as_bytes()).await;
                 });
             }
         });
+        (addr, requests, server)
+    }
+
+    /// Ten concurrent actions on one key mint exactly once: the stub counts
+    /// the wire mints, and every action gets the one bearer.
+    #[tokio::test]
+    async fn concurrent_mints_singleflight_onto_one_wire_mint() {
+        use std::sync::atomic::Ordering;
+
+        let (addr, requests, server) = spawn_grant_stub(None).await;
         let platform = NoitePlatform::for_tests(&format!("http://{addr}"));
         let project = ProjectRef {
             app_id: String::new(),
@@ -591,11 +614,15 @@ mod tests {
             }));
         }
         for task in tasks {
-            let grant = task.await.unwrap().expect("mint must succeed");
+            let grant = tokio::time::timeout(TEST_TIMEOUT, task)
+                .await
+                .expect("a minter must finish")
+                .expect("a minter must not panic")
+                .expect("mint must succeed");
             assert_eq!(grant.bearer, "stub-bearer");
         }
         assert_eq!(
-            wire_mints.load(Ordering::SeqCst),
+            requests.load(Ordering::SeqCst),
             1,
             "ten concurrent actions must share one wire mint"
         );
@@ -622,68 +649,14 @@ mod tests {
     }
 
     /// A cache hit on key B returns while key A's mint is still blocked on
-    /// the wire: singleflight is per key, not one global mint lock.
+    /// the wire: the mint lock is per key, not one global mint lock.
     #[tokio::test]
     async fn cache_hit_does_not_wait_on_another_keys_mint() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::atomic::Ordering;
 
-        let wire_mints = Arc::new(AtomicUsize::new(0));
-        // Closed gate: the stub holds every mint request open until the
-        // test opens it, so key A's mint stays in flight on demand.
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let serve_mints = wire_mints.clone();
-        let serve_gate = gate.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let serve_mints = serve_mints.clone();
-                let serve_gate = serve_gate.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let mut head = Vec::new();
-                    let body_len = loop {
-                        let n = socket.read(&mut buf).await.unwrap();
-                        if n == 0 {
-                            return;
-                        }
-                        head.extend_from_slice(&buf[..n]);
-                        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let headers = String::from_utf8_lossy(&head[..end]);
-                            let len = headers
-                                .lines()
-                                .find_map(|line| {
-                                    line.strip_prefix("content-length:")
-                                        .or_else(|| line.strip_prefix("Content-Length:"))
-                                        .and_then(|v| v.trim().parse::<usize>().ok())
-                                })
-                                .unwrap_or(0);
-                            break (end + 4) + len;
-                        }
-                    };
-                    let mut taken = head.len();
-                    while taken < body_len {
-                        let n = socket.read(&mut buf).await.unwrap();
-                        if n == 0 {
-                            return;
-                        }
-                        taken += n;
-                    }
-                    // Key A's mint waits here until the gate opens.
-                    serve_gate.notified().await;
-                    serve_mints.fetch_add(1, Ordering::SeqCst);
-                    let body = r#"{"bearer":"stub-bearer","grantId":"g-1","expiresAt":"2030-01-01T00:00:00Z"}"#;
-                    let response = format!(
-                        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    socket.write_all(response.as_bytes()).await.unwrap();
-                });
-            }
-        });
+        let (arrived_tx, mut arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (addr, requests, server) = spawn_grant_stub(Some((arrived_tx, release.clone()))).await;
         let platform = NoitePlatform::for_tests(&format!("http://{addr}"));
         // Seed key B straight into the cache: a hit that must never dial.
         let key_b = GrantKey {
@@ -712,23 +685,15 @@ mod tests {
                 .mint_grant(&project_a, &["project:read"], "mcp:commit")
                 .await
         });
-        // Wait until key A's mint is on the wire (blocked at the gate).
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while wire_mints.load(Ordering::SeqCst) == 0 {
-            // The stub counts only once it answers, after the gate: poll
-            // the inflight map instead, which the minter fills first.
-            if platform.inflight.lock().await.len() == 1 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "key A's mint never went in flight"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // Rendezvous: the stub signals after reading A's request, before it
+        // parks on the gate — A's mint is provably in flight.
+        tokio::time::timeout(TEST_TIMEOUT, arrived_rx.recv())
+            .await
+            .expect("key A's mint must reach the stub")
+            .expect("the stub must signal the arrival");
         // Key B hits the cache while A's mint is still blocked.
         let hit = tokio::time::timeout(
-            Duration::from_secs(10),
+            TEST_TIMEOUT,
             platform.mint_grant(&project_b, &["project:read"], "mcp:commit"),
         )
         .await
@@ -736,13 +701,74 @@ mod tests {
         .expect("cached hit must succeed");
         assert_eq!(hit.bearer, "bearer-b");
         // Open the gate: A's mint completes with exactly one wire mint.
-        gate.notify_waiters();
-        let grant_a = mint_a.await.unwrap().expect("mint must succeed");
+        release.notify_waiters();
+        let grant_a = tokio::time::timeout(TEST_TIMEOUT, mint_a)
+            .await
+            .expect("key A's mint must finish")
+            .expect("key A's mint must not panic")
+            .expect("mint must succeed");
         assert_eq!(grant_a.bearer, "stub-bearer");
         assert_eq!(
-            wire_mints.load(Ordering::SeqCst),
+            requests.load(Ordering::SeqCst),
             1,
             "only key A minted on the wire"
+        );
+        server.abort();
+    }
+
+    /// Aborting a minter mid-mint frees the key: the guard drops with the
+    /// task, so the next caller mints instead of hanging on a dead owner.
+    #[tokio::test]
+    async fn aborted_mint_does_not_wedge_the_key() {
+        use std::sync::atomic::Ordering;
+
+        let (arrived_tx, mut arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (addr, requests, server) = spawn_grant_stub(Some((arrived_tx, release.clone()))).await;
+        let platform = NoitePlatform::for_tests(&format!("http://{addr}"));
+        let project = ProjectRef {
+            app_id: String::new(),
+            slug: "groceries".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        };
+        // Park the first mint on the stub gate, then cancel it.
+        let minter = platform.clone();
+        let owned = project.clone();
+        let mint_a = tokio::spawn(async move {
+            minter
+                .mint_grant(&owned, &["project:read"], "mcp:commit")
+                .await
+        });
+        tokio::time::timeout(TEST_TIMEOUT, arrived_rx.recv())
+            .await
+            .expect("the first mint must reach the stub")
+            .expect("the stub must signal the arrival");
+        mint_a.abort();
+        let outcome = tokio::time::timeout(TEST_TIMEOUT, mint_a)
+            .await
+            .expect("the abort must take effect");
+        assert!(outcome.is_err(), "the first mint must die with the abort");
+        // The next caller on the same key mints on the wire and succeeds.
+        let retry = tokio::spawn(async move {
+            platform
+                .mint_grant(&project, &["project:read"], "mcp:commit")
+                .await
+        });
+        tokio::time::timeout(TEST_TIMEOUT, arrived_rx.recv())
+            .await
+            .expect("the retry must reach the stub")
+            .expect("the stub must signal the arrival");
+        release.notify_waiters();
+        let grant = tokio::time::timeout(TEST_TIMEOUT, retry)
+            .await
+            .expect("the retry must finish")
+            .expect("the retry must not panic")
+            .expect("the retry mint must succeed");
+        assert_eq!(grant.bearer, "stub-bearer");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the abort plus the retry is two wire mints, never a wedged key"
         );
         server.abort();
     }
