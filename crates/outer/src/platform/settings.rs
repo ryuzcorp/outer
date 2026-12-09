@@ -54,6 +54,9 @@
 //!   `limits`/`state` on the create body and apply them in the same
 //!   transaction.
 
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,7 +84,7 @@ pub struct EnvVar {
 }
 
 /// One custom-domain claim as Noite serves it (`SettingsDomain`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DomainClaim {
     pub hostname: String,
     /// `pending` or `verified` (Noite's vocab).
@@ -90,6 +93,20 @@ pub struct DomainClaim {
     /// Only pending claims carry it, and only to a grant that can manage
     /// domains (the instance bearer here).
     pub verification_token: Option<String>,
+}
+
+impl std::fmt::Debug for DomainClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DomainClaim")
+            .field("hostname", &self.hostname)
+            .field("status", &self.status)
+            .field("verified_at", &self.verified_at)
+            .field(
+                "verification_token",
+                &self.verification_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl DomainClaim {
@@ -153,6 +170,10 @@ pub struct Limits {
     pub backups_keep: Option<i64>,
     #[serde(default)]
     pub index_policy: Option<String>,
+    /// Fields a newer Noite pin adds: carried through a read-merge-write
+    /// instead of being reset to the platform default (finding 4).
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The fields `configure_app` pushes to Noite. Everything else in
@@ -198,6 +219,23 @@ pub fn for_app(state: &McpState, app: &App) -> Result<Option<NoiteSettings>, Pla
         )));
     };
     Ok(Some(NoiteSettings::for_project(noite, project)))
+}
+
+/// One lock per hosted project for read-merge-write settings operations
+/// (limits patches/reconciles and the secret cap check). The lock is
+/// process-wide so every `NoiteSettings` clone and backend shares it.
+fn project_locks() -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+async fn project_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = project_locks().lock().await;
+    locks
+        .entry(id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 impl NoiteSettings {
@@ -331,6 +369,26 @@ impl NoiteSettings {
         Ok(wire.into_env())
     }
 
+    /// Cap-check and write one secret under the project lock: Noite has no
+    /// per-app cap, so this is the atomic equivalent of native
+    /// `secrets::set`'s conditional insert. `None` means the cap refused.
+    pub async fn set_secret_capped(
+        &self,
+        name: &str,
+        value: &str,
+        max_names: u64,
+        label: &str,
+    ) -> Result<Option<EnvVar>, PlatformError> {
+        let id = self.id()?;
+        let lock = project_lock(id).await;
+        let _held = lock.lock().await;
+        let existing = self.list_env(label).await?;
+        if !existing.iter().any(|row| row.name == name) && existing.len() as u64 >= max_names {
+            return Ok(None);
+        }
+        self.set_secret(name, value, label).await.map(Some)
+    }
+
     /// `DELETE .../env/{name}`: idempotent server-side (a missing name is
     /// still 200). Callers that need native's `not_found` read the list
     /// first.
@@ -445,8 +503,16 @@ impl NoiteSettings {
     }
 
     /// `PUT .../limits`: a full replacement (null clears to the platform
-    /// default). Idempotent: replaying the same body converges.
+    /// default). Idempotent: replaying the same body converges. Serialized
+    /// per project so a concurrent patch cannot interleave its GET/PUT.
     pub async fn put_limits(&self, limits: &Limits) -> Result<Limits, PlatformError> {
+        let id = self.id()?;
+        let lock = project_lock(id).await;
+        let _held = lock.lock().await;
+        self.put_limits_unlocked(limits).await
+    }
+
+    async fn put_limits_unlocked(&self, limits: &Limits) -> Result<Limits, PlatformError> {
         let id = self.id()?;
         let key = self.idempotency_key("limits-put", limits);
         self.send_json(
@@ -467,6 +533,9 @@ impl NoiteSettings {
         patch: LimitsPatch,
         label: &str,
     ) -> Result<Limits, PlatformError> {
+        let id = self.id()?;
+        let lock = project_lock(id).await;
+        let _held = lock.lock().await;
         let mut next = self.get_limits(label).await?;
         if let Some(policy) = patch.index_policy {
             next.index_policy = Some(policy);
@@ -474,7 +543,7 @@ impl NoiteSettings {
         if let Some(sleep) = patch.sleep_after_s {
             next.sleep_after_s = sleep;
         }
-        self.put_limits(&next).await
+        self.put_limits_unlocked(&next).await
     }
 
     /// Reconcile the product's plan/visibility/keep-warm decision as the
@@ -487,6 +556,9 @@ impl NoiteSettings {
         visibility: Visibility,
         always_on: bool,
     ) -> Result<Limits, PlatformError> {
+        let id = self.id()?;
+        let lock = project_lock(id).await;
+        let _held = lock.lock().await;
         let desired = plan_limits(plan, visibility, always_on);
         let current = self.get_limits("admin:provision").await?;
         if plan_owned_fields_match(&current, &desired) {
@@ -502,7 +574,7 @@ impl NoiteSettings {
             index_policy: desired.index_policy,
             ..current
         };
-        self.put_limits(&next).await
+        self.put_limits_unlocked(&next).await
     }
 
     /// `configure_app` visibility: `unlisted` → `noindex`, `public` →
@@ -568,7 +640,54 @@ impl NoiteSettings {
     }
 }
 
-/// The Noite wire row: `value` is intentionally absent, so the masked (or
+/// Apply a visibility change with Noite first (finding 3): a Noite refusal
+/// leaves the Outer row untouched, so the caller's error is true. The Pro
+/// gate runs before either write. Native apps pass `None` and keep the
+/// local-only path.
+pub async fn apply_visibility(
+    pool: &sqlx::SqlitePool,
+    hosted: Option<&NoiteSettings>,
+    app: &App,
+    visibility: Visibility,
+    plan: &str,
+    label: &str,
+) -> Result<(), crate::apps::VisibilityError> {
+    if visibility == Visibility::Public && plan != "pro" {
+        return Err(crate::apps::VisibilityError::ProOnly);
+    }
+    if let Some(hosted) = hosted {
+        hosted
+            .set_visibility(visibility, label)
+            .await
+            .map_err(|err| crate::apps::VisibilityError::Internal(anyhow::anyhow!("{err:#}")))?;
+    }
+    crate::apps::set_visibility(pool, &app.id, visibility, plan).await
+}
+
+/// Apply a keep-warm change with Noite first (finding 3), same contract as
+/// [`apply_visibility`].
+pub async fn apply_always_on(
+    pool: &sqlx::SqlitePool,
+    hosted: Option<&NoiteSettings>,
+    app: &App,
+    on: bool,
+    plan: &str,
+    label: &str,
+) -> Result<(), crate::apps::always_on::AlwaysOnError> {
+    if on && plan != "pro" {
+        return Err(crate::apps::always_on::AlwaysOnError::ProOnly {
+            slug: app.slug.clone(),
+        });
+    }
+    if let Some(hosted) = hosted {
+        hosted.set_always_on(plan, on, label).await.map_err(|err| {
+            crate::apps::always_on::AlwaysOnError::Internal(anyhow::anyhow!("{err:#}"))
+        })?;
+    }
+    crate::apps::always_on::set_always_on(pool, &app.id, on, plan).await
+}
+
+/// The Noite wire row: `value` is intentionally absent/// The Noite wire row: `value` is intentionally absent, so the masked (or
 /// FLAG_*) value never leaves this function.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -588,7 +707,7 @@ impl EnvVarWire {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct SetEnvBody<'a> {
     name: &'a str,
     value: &'a str,
@@ -641,6 +760,7 @@ pub fn plan_limits(plan: &str, visibility: Visibility, always_on: bool) -> Limit
         log_retention_days: Some(crate::limits::log_retention_ms(plan) / 86_400_000),
         backups_keep: Some(crate::limits::backups_keep(plan)),
         index_policy: Some(index_policy(visibility).to_string()),
+        extra: serde_json::Map::new(),
     }
 }
 
@@ -672,7 +792,7 @@ fn plan_sleep_after_s(plan: &str, always_on: bool) -> Option<i64> {
     } else if crate::limits::is_pro(plan) {
         None
     } else {
-        Some(900)
+        Some(crate::limits::FREE_SLEEP_AFTER.as_secs() as i64)
     }
 }
 
@@ -994,7 +1114,7 @@ mod tests {
 
     #[tokio::test]
     async fn limits_patch_reads_with_a_project_grant_and_writes_the_full_body() {
-        let limits = r#"{"appRpm":100,"clientRpm":50,"monthlyCap":1000,"memoryMb":512,"sleepAfterS":1800,"logRetentionDays":3,"backupsKeep":7,"indexPolicy":"index"}"#;
+        let limits = r#"{"appRpm":100,"clientRpm":50,"monthlyCap":1000,"memoryMb":512,"sleepAfterS":1800,"logRetentionDays":3,"backupsKeep":7,"indexPolicy":"index","futureField":7}"#;
         let (addr, seen, server) = spawn_stub(vec![
             route("POST", "/v2/grants", MINT),
             route("GET", "/v2/projects/p-1/limits", limits),
@@ -1043,6 +1163,10 @@ mod tests {
         assert_eq!(sent["logRetentionDays"], 3);
         assert_eq!(sent["backupsKeep"], 7);
         assert_eq!(sent["monthlyCap"], 1000);
+        assert_eq!(
+            sent["futureField"], 7,
+            "unknown server fields survive a read-merge-write"
+        );
     }
 
     #[tokio::test]
@@ -1165,5 +1289,221 @@ mod tests {
         assert_eq!(pro.backups_keep, Some(30));
         assert_eq!(pro.sleep_after_s, Some(0));
         assert_eq!(pro.index_policy.as_deref(), Some("index"));
+    }
+    /// A limits stub whose GET/PUT share state, with a small delay so two
+    /// unserialized patches would overlap their reads.
+    async fn spawn_limits_stub(
+        initial: serde_json::Value,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<Mutex<serde_json::Value>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = Arc::new(Mutex::new(initial));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut head = Vec::new();
+                    let body_len = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let text = String::from_utf8_lossy(&head[..end]);
+                            let len = text
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            break (end + 4) + len;
+                        }
+                    };
+                    let mut taken = head.len();
+                    while taken < body_len {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        taken += n;
+                    }
+                    let text = String::from_utf8_lossy(&head).to_string();
+                    let first = text.lines().next().unwrap_or_default().to_string();
+                    let (status, body) = if first.starts_with("POST /v2/grants") {
+                        (201u16, MINT.to_string())
+                    } else if first.starts_with("GET /v2/projects/p-1/limits") {
+                        // Widen the read-modify-write window.
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                        (200, shared.lock().unwrap().to_string())
+                    } else if first.starts_with("PUT /v2/projects/p-1/limits") {
+                        let body = text
+                            .find("\r\n\r\n")
+                            .map(|at| text[at + 4..].to_string())
+                            .unwrap_or_default();
+                        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        *shared.lock().unwrap() = parsed.clone();
+                        (200, parsed.to_string())
+                    } else {
+                        (404, r#"{"code":"not_found","message":"no route"}"#.into())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, state, server)
+    }
+
+    async fn pool_with_app(id: &str) -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let owner = crate::apps::ensure_account(&pool, "ana@example.com")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, visibility, \
+             last_activity_at, created_at) VALUES (?1, 'groceries', ?2, 210000, 18000, 18001, \
+             'unlisted', 0, 0)",
+        )
+        .bind(id)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn visibility_and_keep_warm_fail_without_touching_the_row() {
+        let (_dir, pool) = pool_with_app("app-1").await;
+        let app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        let limits = r#"{"indexPolicy":"noindex","sleepAfterS":900}"#;
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route("GET", "/v2/projects/p-1/limits", limits),
+            Route {
+                method: "PUT",
+                path: "/v2/projects/p-1/limits",
+                status: 500,
+                body: r#"{"code":"internal","message":"stub: down"}"#.to_string(),
+            },
+        ])
+        .await;
+        let hosted = settings_at(addr);
+
+        let err = apply_visibility(
+            &pool,
+            Some(&hosted),
+            &app,
+            Visibility::Public,
+            "pro",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::apps::VisibilityError::Internal(_)));
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.visibility,
+            Visibility::Unlisted,
+            "a Noite refusal leaves the product row unchanged"
+        );
+
+        let err = apply_always_on(&pool, Some(&hosted), &app, true, "pro", "test")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::apps::always_on::AlwaysOnError::Internal(_)
+        ));
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.always_on, "keep-warm stays off after the refusal");
+
+        // Plans are refused before any Noite call; none of the writes above
+        // reached a local row either.
+        let puts = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "PUT")
+            .count();
+        assert_eq!(puts, 2, "both attempts reached the failing Noite write");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_limit_patches_serialize_and_preserve_unknown_fields() {
+        let initial = serde_json::json!({
+            "indexPolicy": "noindex",
+            "sleepAfterS": 900,
+            "futureField": 7,
+        });
+        let (addr, state, server) = spawn_limits_stub(initial).await;
+        let hosted = settings_at(addr);
+        let index = {
+            let hosted = hosted.clone();
+            tokio::spawn(async move {
+                hosted
+                    .patch_limits(
+                        LimitsPatch {
+                            index_policy: Some("index".to_string()),
+                            sleep_after_s: None,
+                        },
+                        "test:index",
+                    )
+                    .await
+            })
+        };
+        let warm = {
+            let hosted = hosted.clone();
+            tokio::spawn(async move {
+                hosted
+                    .patch_limits(
+                        LimitsPatch {
+                            index_policy: None,
+                            sleep_after_s: Some(Some(0)),
+                        },
+                        "test:warm",
+                    )
+                    .await
+            })
+        };
+        index.await.unwrap().unwrap();
+        warm.await.unwrap().unwrap();
+        server.abort();
+        let final_state = state.lock().unwrap().clone();
+        assert_eq!(final_state["indexPolicy"], "index");
+        assert_eq!(final_state["sleepAfterS"], 0);
+        assert_eq!(
+            final_state["futureField"], 7,
+            "an additive server field is carried through both patches"
+        );
     }
 }

@@ -84,10 +84,17 @@ fn domain_json(view: &domains::DomainView) -> Value {
 }
 
 fn dns_help(view: &domains::DomainView) -> String {
-    let mut out = format!(
-        "Point a CNAME from {} to {}.",
-        view.hostname, view.cname_target
-    );
+    let mut out = if view.cname_target.is_empty() {
+        // Noite's domain projection carries no target yet and the operator
+        // has not configured OUTER_NOITE_CNAME_TARGET: say so instead of
+        // printing an empty "point it at .".
+        "Ask your platform operator for the CNAME target.".to_string()
+    } else {
+        format!(
+            "Point a CNAME from {} to {}.",
+            view.hostname, view.cname_target
+        )
+    };
     for txt in &view.txt_records {
         out.push_str(&format!(" Also add TXT {} with {:?}.", txt.name, txt.value));
     }
@@ -184,11 +191,19 @@ async fn set_hosted_domain(
         &normalized,
         &ctx.state.domain,
         &ctx.state.apps_domain,
-        &domains::cname_target(&ctx.state.domain),
+        hosted.cname_target(),
     )
     .map_err(|err| tool_error(err, &ctx.state.plans_url()))?;
     let claims = hosted.add_domain(&normalized).await.map_err(platform_err)?;
-    let view = claims.first().map(|c| c.view(hosted.cname_target()));
+    // Match the requested hostname, never another claim the all-tenant
+    // instance credential can see.
+    let claim = claims
+        .into_iter()
+        .find(|claim| claim.hostname == normalized)
+        .ok_or_else(|| {
+            ToolError::internal("Noite's domain answer did not name the claimed hostname")
+        })?;
+    let view = Some(claim.view(hosted.cname_target()));
     let summary = match view.as_ref() {
         Some(v) => format!(
             "{} now points at {} ({}). {}",

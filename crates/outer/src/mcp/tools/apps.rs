@@ -720,17 +720,20 @@ pub(crate) async fn apply_visibility(
     // The Pro gate lives in the shared domain function, so the console
     // endpoint gating on the same function refuses identically.
     let plan = super::plan_of(&ctx.state.pool, &app.owner_id).await?;
-    apps::set_visibility(&ctx.state.pool, &app.id, visibility, &plan)
-        .await
-        .map_err(|err| visibility_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
-    if let Some(hosted) = settings::for_app(ctx.state, &app).map_err(platform_err)? {
-        // Noite owns the edge for a hosted app: push the indexing policy,
-        // never the native Cloudflare purge below.
-        hosted
-            .set_visibility(visibility, "mcp:configure_app")
-            .await
-            .map_err(platform_err)?;
-    } else {
+    let hosted = settings::for_app(ctx.state, &app).map_err(platform_err)?;
+    // Noite first: a refusal leaves the Outer row alone, so the reported
+    // outcome is true (finding 3).
+    settings::apply_visibility(
+        &ctx.state.pool,
+        hosted.as_ref(),
+        &app,
+        visibility,
+        &plan,
+        "mcp:configure_app",
+    )
+    .await
+    .map_err(|err| visibility_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
+    if hosted.is_none() {
         // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the
         // edge caches (robots.txt for hours): purge the host so the new
         // answer is what crawlers see. Best-effort, like the deploy and
@@ -780,17 +783,17 @@ pub(crate) async fn apply_always_on(
     // The Pro gate lives in the shared domain function, so the console
     // endpoint gating on the same function refuses identically.
     let plan = super::plan_of(&ctx.state.pool, &app.owner_id).await?;
-    apps::always_on::set_always_on(&ctx.state.pool, &app.id, input.on, &plan)
-        .await
-        .map_err(|err| always_on_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
-    if let Some(hosted) = settings::for_app(ctx.state, &app).map_err(platform_err)? {
-        // Keep-warm is the per-project idle timeout at Noite: never sleep
-        // when on, the plan's threshold when off.
-        hosted
-            .set_always_on(&plan, input.on, "mcp:configure_app")
-            .await
-            .map_err(platform_err)?;
-    }
+    let hosted = settings::for_app(ctx.state, &app).map_err(platform_err)?;
+    settings::apply_always_on(
+        &ctx.state.pool,
+        hosted.as_ref(),
+        &app,
+        input.on,
+        &plan,
+        "mcp:configure_app",
+    )
+    .await
+    .map_err(|err| always_on_tool_error(&app.slug, err, &ctx.state.plans_url()))?;
     Ok(ok(
         if input.on {
             format!("{} stays awake from now on.", app.slug)

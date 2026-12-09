@@ -118,25 +118,20 @@ async fn set_one(
         )));
     }
     if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
-        // Noite caps nothing per app, so the product cap is enforced here
-        // before the write; the set itself is an upsert by name.
-        let existing = hosted
-            .list_env("mcp:set_secret")
+        // Noite caps nothing per app, so the product cap is enforced here;
+        // the adapter serializes check-and-set per project (native's insert
+        // is atomic the same way).
+        let written = hosted
+            .set_secret_capped(key, value, secrets::MAX_SECRETS_PER_APP, "mcp:set_secret")
             .await
             .map_err(platform_err)?;
-        if !existing.iter().any(|row| row.name == key)
-            && existing.len() as u64 >= secrets::MAX_SECRETS_PER_APP
-        {
+        if written.is_none() {
             return Err(ToolError::invalid_argument(format!(
                 "{} already has the maximum {} secrets; unset one first",
                 app.slug,
                 secrets::MAX_SECRETS_PER_APP
             )));
         }
-        hosted
-            .set_secret(key, value, "mcp:set_secret")
-            .await
-            .map_err(platform_err)?;
         return Ok(ok(
             format!(
                 "Secret {key:?} set on {}. Applies on next deploy.",

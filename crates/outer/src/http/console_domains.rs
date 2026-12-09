@@ -259,7 +259,7 @@ async fn api_add(
                 &normalized,
                 &state.mcp.domain,
                 &state.mcp.apps_domain,
-                &domains::cname_target(&state.mcp.domain),
+                hosted.cname_target(),
             )?;
             // One domain per app stays Outer's product rule.
             let current = hosted

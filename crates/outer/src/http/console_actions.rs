@@ -230,17 +230,20 @@ async fn set_app_visibility(
     visibility: crate::apps::Visibility,
 ) -> Result<serde_json::Value, ToolError> {
     let plan = plan_of(&mcp.pool, &app.owner_id).await?;
-    crate::apps::set_visibility(&mcp.pool, &app.id, visibility, &plan)
-        .await
-        .map_err(|err| {
-            crate::mcp::tools::apps::visibility_tool_error(&app.slug, err, &mcp.plans_url())
-        })?;
-    if let Some(hosted) = settings::for_app(mcp, app).map_err(platform_err)? {
-        hosted
-            .set_visibility(visibility, "console:configure_app")
-            .await
-            .map_err(platform_err)?;
-    } else {
+    let hosted = settings::for_app(mcp, app).map_err(platform_err)?;
+    settings::apply_visibility(
+        &mcp.pool,
+        hosted.as_ref(),
+        app,
+        visibility,
+        &plan,
+        "console:configure_app",
+    )
+    .await
+    .map_err(|err| {
+        crate::mcp::tools::apps::visibility_tool_error(&app.slug, err, &mcp.plans_url())
+    })?;
+    if hosted.is_none() {
         // Same purge as the MCP tool: visibility changes `X-Robots-Tag` and
         // `/robots.txt`, which the edge caches for hours.
         let host = format!("{}.{}", app.slug, mcp.delete_cfg.apps_domain);
@@ -434,17 +437,19 @@ async fn set_app_always_on(
     on: bool,
 ) -> Result<serde_json::Value, ToolError> {
     let plan = plan_of(&mcp.pool, &app.owner_id).await?;
-    crate::apps::always_on::set_always_on(&mcp.pool, &app.id, on, &plan)
-        .await
-        .map_err(|err| {
-            crate::mcp::tools::apps::always_on_tool_error(&app.slug, err, &mcp.plans_url())
-        })?;
-    if let Some(hosted) = settings::for_app(mcp, app).map_err(platform_err)? {
-        hosted
-            .set_always_on(&plan, on, "console:configure_app")
-            .await
-            .map_err(platform_err)?;
-    }
+    let hosted = settings::for_app(mcp, app).map_err(platform_err)?;
+    settings::apply_always_on(
+        &mcp.pool,
+        hosted.as_ref(),
+        app,
+        on,
+        &plan,
+        "console:configure_app",
+    )
+    .await
+    .map_err(|err| {
+        crate::mcp::tools::apps::always_on_tool_error(&app.slug, err, &mcp.plans_url())
+    })?;
     Ok(json!({"always_on": on}))
 }
 
@@ -648,23 +653,22 @@ async fn set_app_secret(
         )));
     }
     if let Some(hosted) = settings::for_app(mcp, app).map_err(platform_err)? {
-        let existing = hosted
-            .list_env("console:set_secret")
+        let written = hosted
+            .set_secret_capped(
+                name,
+                value,
+                crate::secrets::MAX_SECRETS_PER_APP,
+                "console:set_secret",
+            )
             .await
             .map_err(platform_err)?;
-        if !existing.iter().any(|row| row.name == name)
-            && existing.len() as u64 >= crate::secrets::MAX_SECRETS_PER_APP
-        {
+        let Some(row) = written else {
             return Err(ToolError::invalid_argument(format!(
                 "{} already has the maximum {} secrets; unset one first",
                 app.slug,
                 crate::secrets::MAX_SECRETS_PER_APP
             )));
-        }
-        let row = hosted
-            .set_secret(name, value, "console:set_secret")
-            .await
-            .map_err(platform_err)?;
+        };
         return Ok(json!({
             "name": row.name,
             "updated_at": row.updated_at,

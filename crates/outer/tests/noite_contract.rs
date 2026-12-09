@@ -1119,12 +1119,14 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
     assert_eq!(limits.index_policy.as_deref(), Some("index"));
     assert_eq!(limits.sleep_after_s, Some(0));
 
-    // Sealed env: write, read back masked, replay the same write, delete.
+    // Sealed env: capped write, read back masked, replay the same write,
+    // cap refusal, delete.
     let value = "s3cr3t-live-value";
     let row = hosted
-        .set_secret("OUTER_CI_KEY", value, "mcp:set_secret")
+        .set_secret_capped("OUTER_CI_KEY", value, 1, "mcp:set_secret")
         .await
-        .expect("set_secret failed");
+        .expect("set_secret_capped failed")
+        .expect("the first secret fits the cap");
     assert_eq!(row.name, "OUTER_CI_KEY");
     assert!(row.secret, "the stored row is sealed");
     let rows = hosted
@@ -1151,6 +1153,14 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
         rows.len(),
         "an upsert by name does not duplicate the row"
     );
+    assert!(
+        hosted
+            .set_secret_capped("OUTER_CI_KEY_2", "another", 1, "mcp:set_secret")
+            .await
+            .expect("capped second write failed")
+            .is_none(),
+        "the project cap refuses a second name"
+    );
     hosted
         .delete_secret("OUTER_CI_KEY", "mcp:set_secret")
         .await
@@ -1164,6 +1174,18 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             .any(|row| row.name == "OUTER_CI_KEY"),
         "the deleted secret is gone"
     );
+    assert!(
+        hosted
+            .set_secret_capped("OUTER_CI_KEY_2", "another", 1, "mcp:set_secret")
+            .await
+            .expect("capped write after delete failed")
+            .is_some(),
+        "the freed slot accepts the second name"
+    );
+    hosted
+        .delete_secret("OUTER_CI_KEY_2", "mcp:set_secret")
+        .await
+        .expect("second delete failed");
 
     // Project state via instance:state, both directions.
     let held = hosted

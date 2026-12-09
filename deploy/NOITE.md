@@ -90,6 +90,24 @@ Current Noite `/v2` gaps, with the narrow fix requested upstream:
   adds it on a later pin). Until that pin lands, Outer reconciles with a
   separate read-then-`PUT`.
 
+## Activation blockers (edge/billing slice)
+
+Hosted settings stay behind `OUTER_NOITE_DOGFOOD` (owner accounts) until
+two dependencies land in the edge/billing slice; do not move ingress or
+enable hosted apps for non-owner/free accounts before then:
+
+- **Plan downgrade/transfer:** removing Pro extras currently touches local
+  rows and native Cloudflare/fleets only. A Pro→Free hosted app would keep
+  its Noite custom-domain claim and `indexPolicy: index`, and a stop would
+  not reach Noite. Downgrade/transfer must pass the Noite client through,
+  remove the claim, set `noindex`, and push the stop state.
+- **Lifecycle/policy state:** moderation `held`/`suspended`, inactivity
+  `expired`, quota `paused` and `desired_state` stops live only in Outer's
+  proxy today. Pointing custom hostnames or `*.outer.now` straight at
+  Noite's edge bypasses them (and the visitor/adults-only gate). Synchronize
+  those decisions into project state, or keep Outer's proxy as the only
+  ingress.
+
 ## Bootstrap the service grant (on the Noite host)
 
 The bearer is a service-principal instance grant with exactly the 7 closed
