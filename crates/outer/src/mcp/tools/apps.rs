@@ -177,6 +177,13 @@ async fn seed_app(
     }
     let author = crate::ops::noreply_author(owner_id, owner_email, &ctx.state.domain);
     let seeded = async {
+        // Dogfood accounts provision the hosted project first: on failure
+        // the cleanup below removes the row and purges the repo, and the
+        // slug stays claimable. Unflagged accounts skip this entirely.
+        if let Some(noite) = crate::platform::dogfood_client(ctx.state.noite.as_ref(), owner_id) {
+            crate::platform::provision_dogfood_project(&ctx.state.pool, noite, owner_id, &mut app)
+                .await?;
+        }
         // Claim-point wipe: a crashed delete can leave local orphans behind
         // under this now-unclaimed slug. The row insert above is the claim
         // and nothing local is written yet, so wipe before `init_repo`. A
@@ -208,6 +215,7 @@ async fn seed_app(
     }
     .await;
     if let Err(err) = seeded {
+        crate::platform::cleanup_hosted_project(ctx.state.noite.as_ref(), &app).await;
         let _ =
             crate::git::manifest::purge(&ctx.state.store, &ctx.state.git, &ctx.state.sync, slug)
                 .await;
@@ -845,6 +853,7 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
         git: &ctx.state.git,
         sync: &ctx.state.sync,
         fleets: Some(&ctx.state.fleets),
+        noite: ctx.state.noite.as_ref(),
     };
     let out = crate::apps::delete::delete_app(
         &deps,
@@ -1046,6 +1055,8 @@ mod tests {
             notify_owner: true,
             notify_token_gen: 0,
             browser_telemetry: false,
+            platform: crate::platform::PlatformKind::Native,
+            noite_project_id: None,
             preview_sha: None,
             preview_updated_at: None,
             preview_port: None,

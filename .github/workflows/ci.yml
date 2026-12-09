@@ -108,3 +108,71 @@ jobs:
       - run: scripts/check-migrations.sh
         env:
           OUTER_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+  # Stack spec §7 phase 3 slice 1: the platform lifecycle against a real
+  # hosted Noite (`NOITE_TENANCY=hosted`, `NOITE_INGRESS=external`) from the
+  # pinned image in e2e/noite-contract.compose.yml. The package is public,
+  # so the default `GITHUB_TOKEN` pulls it; no secret is involved. The
+  # probes live in crates/outer/tests/noite_contract.rs (`#[ignore]`d, so
+  # the `rust` job above never runs them).
+  noite-contract:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Start hosted Noite
+        run: |
+          docker compose -f e2e/noite-contract.compose.yml up -d
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/ready >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ready" != 1 ]; then
+            echo "noite never became ready"
+            docker compose -f e2e/noite-contract.compose.yml logs noite | tail -50
+            exit 1
+          fi
+      - name: Bootstrap service principal and instance grant
+        run: |
+          compose="docker compose -f e2e/noite-contract.compose.yml"
+          principal_json=$($compose exec -T noite noite-runner admin principal create --kind service --display "outer-ci")
+          principal_id=$(printf '%s\n' "$principal_json" | sed -n 's/.*"principal_id": "\([^"]*\)".*/\1/p')
+          if [ -z "$principal_id" ]; then
+            printf '%s\n' "$principal_json"
+            echo "error: principal create printed no id"
+            exit 1
+          fi
+          # The grant output carries the bearer: never print it, even on
+          # failure. Only the principal id (not a secret) may hit the log.
+          grant_json=$($compose exec -T noite noite-runner admin grant create \
+            --principal "$principal_id" \
+            --scope instance:projects --scope instance:limits --scope instance:state \
+            --scope instance:domains --scope instance:usage --scope instance:grants \
+            --scope instance:audit \
+            --instance --ttl-secs 3600 --label outer-ci)
+          bearer=$(printf '%s\n' "$grant_json" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')
+          if [ -z "$bearer" ]; then
+            echo "error: grant create printed no bearer (output suppressed: it carries the bearer)"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$bearer" > /tmp/outer-ci-noite-grant
+          chmod 600 /tmp/outer-ci-noite-grant
+      - name: Run contract probes
+        env:
+          CARGO_TERM_COLOR: always
+        run: |
+          OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
+            cargo test --locked --test noite_contract -- --ignored
+      - name: Tear down Noite
+        if: always()
+        run: |
+          docker compose -f e2e/noite-contract.compose.yml down -v || true
+          rm -f /tmp/outer-ci-noite-grant

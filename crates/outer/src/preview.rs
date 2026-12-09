@@ -112,6 +112,12 @@ pub fn preview_app(app: &App) -> Option<App> {
         preview_port: None,
         preview_internal_port: None,
         browser_telemetry: app.browser_telemetry,
+        // Previews are local fleet renders, never hosted projects: a
+        // synthetic preview row must not inherit the source app's backend,
+        // or proxy and delete paths would address a Noite project id that
+        // names the app's live project (or nothing at all).
+        platform: crate::platform::PlatformKind::Native,
+        noite_project_id: None,
     })
 }
 
@@ -353,6 +359,8 @@ mod tests {
             notify_owner: true,
             notify_token_gen: 0,
             browser_telemetry: false,
+            platform: crate::platform::PlatformKind::Native,
+            noite_project_id: None,
             created_at: 500,
             always_on: false,
             preview_sha: Some("b".repeat(40)),
@@ -404,7 +412,14 @@ mod tests {
         cleared.preview_port = None;
         cleared.preview_internal_port = None;
         assert!(preview_of(&cleared).is_none());
-        assert!(preview_app(&cleared).is_none());
+        // The synthetic preview is always a local fleet render, even when
+        // the source app is hosted on Noite.
+        let mut hosted = app.clone();
+        hosted.platform = crate::platform::PlatformKind::Noite;
+        hosted.noite_project_id = Some("h-1".to_string());
+        let hosted_fleet = preview_app(&hosted).unwrap();
+        assert_eq!(hosted_fleet.platform, crate::platform::PlatformKind::Native);
+        assert_eq!(hosted_fleet.noite_project_id, None);
     }
 
     async fn pool() -> SqlitePool {

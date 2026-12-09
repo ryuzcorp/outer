@@ -28,6 +28,10 @@ pub struct Platform {
     pub domain: String,
     /// The installed per-app egress policy: create/delete refreshes it.
     pub egress: crate::fleet::egress::EgressFirewall,
+    /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only. The
+    /// dogfood create path provisions through it (see
+    /// [`crate::platform::provision_dogfood_project`]).
+    pub noite: Option<crate::platform::NoitePlatform>,
 }
 
 pub fn noreply_author(account_id: &str, email: &str, domain: &str) -> Author {
@@ -98,6 +102,13 @@ pub async fn create_app(
     }
     let author = noreply_author(&owner_id, owner_email, &p.domain);
     let seeded = async {
+        // Dogfood accounts provision the hosted project before any local
+        // state exists: on failure the cleanup below removes the row and
+        // the slug stays claimable, exactly like a seed failure. Unflagged
+        // accounts skip this entirely (no client, no dial).
+        if let Some(noite) = crate::platform::dogfood_client(p.noite.as_ref(), &owner_id) {
+            crate::platform::provision_dogfood_project(&p.pool, noite, &owner_id, &mut app).await?;
+        }
         // Claim-point wipe: a crashed delete can leave local orphans behind
         // under this now-unclaimed slug. The row insert above is the claim
         // and nothing local is written yet, so wipe before `init_repo`. A
@@ -119,6 +130,7 @@ pub async fn create_app(
     let sha = match seeded {
         Ok(sha) => sha,
         Err(err) => {
+            crate::platform::cleanup_hosted_project(p.noite.as_ref(), &app).await;
             let _ = manifest::purge(&p.store, &p.git, &p.sync, slug).await;
             let _ = sqlx::query("DELETE FROM app WHERE id = ?1")
                 .bind(&app.id)
@@ -169,6 +181,7 @@ pub async fn delete_app(
         git: &p.git,
         sync: &p.sync,
         fleets: None,
+        noite: p.noite.as_ref(),
     };
     let out = crate::apps::delete::delete_app(&deps, cfg, slug, confirm, locks)
         .await
@@ -273,6 +286,7 @@ mod tests {
             cgroups: None,
             domain: "outer.localhost".to_string(),
             egress: crate::fleet::egress::EgressFirewall::disabled(),
+            noite: None,
         };
         let (app, outcome) = create_app(
             &p,

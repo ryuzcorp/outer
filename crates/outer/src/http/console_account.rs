@@ -468,6 +468,7 @@ async fn api_delete_account(
         billing: &mcp.billing,
         sender: &mcp.auth.config.email,
         mcp_url: &mcp_url,
+        noite: mcp.noite.as_ref(),
     };
     match accounts::delete_account(&deps, &account.id, &confirm).await {
         Ok(out) => {

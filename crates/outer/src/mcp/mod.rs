@@ -599,6 +599,10 @@ pub struct McpState {
     /// gate change path enqueues host purges here so a slow Cloudflare never
     /// holds up the `set_access` response.
     pub purges: crate::deploy::pipeline::PurgeTasks,
+    /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only. The
+    /// dogfood `create_app` path provisions through it; every other tool
+    /// ignores it (slice 1).
+    pub noite: Option<crate::platform::NoitePlatform>,
 }
 impl McpState {
     /// `https://<slug>.outer.now`, or the localhost equivalent in dev.
@@ -744,6 +748,7 @@ impl McpState {
             },
             egress: crate::fleet::egress::EgressFirewall::disabled(),
             purges: crate::deploy::pipeline::PurgeTasks::default(),
+            noite: None,
         }
     }
 

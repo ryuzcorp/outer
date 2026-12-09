@@ -36,6 +36,7 @@ const USAGE: &str = "usage:
   outer oauth-client add --name NAME --redirect-uri URI [--redirect-uri URI…] [--auth client_secret_basic|client_secret_post]
   outer seed demo --owner EMAIL [--url URL]
   outer account pro EMAIL
+  outer admin platform SLUG native|noite
   outer state adopt-lineage --expect-instance ID
   outer state release-backup --sha SHA
   outer state list
@@ -106,6 +107,10 @@ async fn main() -> ExitCode {
         ["account", "pro", email] => {
             let email = email.to_string();
             run(move |config| account_pro(config, email)).await
+        }
+        ["admin", "platform", slug, direction] => {
+            let (slug, direction) = (slug.to_string(), direction.to_string());
+            run(move |config| admin_platform(config, slug, direction)).await
         }
         ["hash-password"] => hash_password().await,
         ["version"] => {
@@ -383,7 +388,19 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
         cgroups: cgroups(),
         domain: config.domain.clone(),
         egress,
+        noite: build_noite(config)?,
     })
+}
+
+/// The hosted Noite client when `OUTER_NOITE_GRANT_FILE` is set, else
+/// `None` (native-only). The bearer is read from the file here, at boot,
+/// and never appears in logs or errors (see `platform::noite`).
+fn build_noite(config: &Config) -> anyhow::Result<Option<outer::platform::NoitePlatform>> {
+    config
+        .noite
+        .as_ref()
+        .map(outer::platform::NoitePlatform::new)
+        .transpose()
 }
 
 /// `--flag value` pairs from the words after a subcommand.
@@ -706,6 +723,77 @@ async fn account_pro(config: Config, email: String) -> anyhow::Result<()> {
         } else {
             "updated"
         }
+    );
+    Ok(())
+}
+
+/// `outer admin platform SLUG native|noite`: flip one app between the
+/// native backend and the hosted Noite backend (stack spec §7 phase 3).
+/// Both directions refuse apps with deploy history: without the phase-4
+/// mover the switch would strand fleets, git history and data (see
+/// [`outer::platform::refuse_switch`]). The `noite` direction provisions
+/// the hosted project with the same idempotent labels as the dogfood
+/// create path; the `native` direction deletes the hosted project first
+/// so nothing billable lingers. Idempotent (a rerun on the target backend
+/// is a no-op) and prints the outcome as JSON.
+async fn admin_platform(config: Config, slug: String, direction: String) -> anyhow::Result<()> {
+    let target = match direction.as_str() {
+        "native" => outer::platform::PlatformKind::Native,
+        "noite" => outer::platform::PlatformKind::Noite,
+        other => anyhow::bail!("unknown platform {other:?}: want native|noite"),
+    };
+    std::fs::create_dir_all(&config.data_dir)?;
+    let pool = outer::db::open(&config.db_path()).await?;
+    let mut app = outer::apps::get_by_slug(&pool, &slug)
+        .await?
+        .with_context(|| format!("no app {slug:?}"))?;
+    if app.platform == target {
+        println!(
+            "{}",
+            serde_json::json!({"slug": app.slug, "platform": target.as_str(), "switched": false})
+        );
+        return Ok(());
+    }
+    if outer::platform::has_deploys(&pool, &app.id).await? {
+        return Err(outer::platform::refuse_switch(&slug));
+    }
+    match target {
+        outer::platform::PlatformKind::Noite => {
+            let Some(cfg) = config.noite.as_ref() else {
+                anyhow::bail!(
+                    "noite is not configured: set OUTER_NOITE_API and OUTER_NOITE_GRANT_FILE (see deploy/NOITE.md)"
+                );
+            };
+            let platform = outer::platform::NoitePlatform::new(cfg)?;
+            let owner_id = app.owner_id.clone();
+            if let Err(err) =
+                outer::platform::provision_dogfood_project(&pool, &platform, &owner_id, &mut app)
+                    .await
+            {
+                // `provision` records the hosted id on `app` before the calls
+                // that can still fail: remove the orphan the same way failed
+                // seeds do, then return the error.
+                outer::platform::cleanup_hosted_project(Some(&platform), &app).await;
+                return Err(err);
+            }
+            // Recheck after provisioning: a first deploy may have queued
+            // while Noite provisioned. On a hit the switch is compensated
+            // (the hosted project is deleted again) and refused.
+            outer::platform::recheck_switch_admission(&pool, &platform, &mut app).await?;
+        }
+        outer::platform::PlatformKind::Native => {
+            let cfg_noite = build_noite(&config)?;
+            outer::platform::switch_to_native(&pool, cfg_noite.as_ref(), &mut app).await?;
+        }
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "slug": app.slug,
+            "platform": app.platform.as_str(),
+            "noite_project_id": app.noite_project_id,
+            "switched": true,
+        })
     );
     Ok(())
 }
@@ -1057,6 +1145,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         },
         purges: purges.clone(),
         egress: egress.clone(),
+        noite: build_noite(&config)?,
         secrets_key: secrets_key.clone(),
         unsub_key: config.outer_secret.as_bytes().to_vec(),
         billing: outer::billing::BillingState::from_config(
@@ -1104,6 +1193,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         let sweep_deploys = mcp.deploys.clone();
         let sweep_locks = mcp.rollback_locks.clone();
         let sweep_delete = mcp.delete_cfg.clone();
+        let sweep_noite = mcp.noite.clone();
         let sweep_jev = mcp.jev.clone();
         let sweep_crawl = config.crawl.clone();
         let sweep_effects = crawl_effects.clone();
@@ -1175,6 +1265,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 deploys: sweep_deploys.clone(),
                 rollback_locks: sweep_locks.clone(),
                 delete_cfg: sweep_delete.clone(),
+                noite: sweep_noite.clone(),
             };
             outer::billing::spawn_grace_sweep(
                 sweep_billing.clone(),

@@ -572,6 +572,7 @@ mod tests {
                     apps_domain: "outer.now".to_string(),
                     cache_purge: None,
                 },
+                noite: None,
             },
             windows: Windows::new(90, 7),
         }
@@ -1035,6 +1036,89 @@ mod tests {
                 ..Counts::default()
             }
         );
+        let gone: Option<String> = sqlx::query_scalar("SELECT id FROM app WHERE id = 'app1'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, None);
+    }
+
+    /// The inactivity sweep purges a `noite` app through the same hosted
+    /// delete as the billing sweep: the stub records the project delete
+    /// and the local row goes away.
+    #[tokio::test]
+    async fn purge_of_a_noite_app_deletes_the_hosted_project() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_deleted = deleted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let serve_deleted = serve_deleted.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let first = String::from_utf8_lossy(&head);
+                    let first = first.lines().next().unwrap_or("");
+                    let (status, body) = if first.starts_with("DELETE /v2/projects/") {
+                        let id = first
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|path| path.rsplit('/').next())
+                            .unwrap_or("")
+                            .to_string();
+                        serve_deleted.lock().unwrap().push(id);
+                        (204u16, "")
+                    } else {
+                        (404u16, "{\"code\":\"not_found\",\"message\":\"stub\"}")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} x\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool().await;
+        seed_user(&pool, "a1", "ana@example.com", "free").await;
+        seed_app(&pool, "app1", "groceries", "a1", T0).await;
+        sqlx::query(
+            "UPDATE app SET platform = 'noite', noite_project_id = 'h-sweep', \
+             expired_at = ?1, inactivity_notices = ?2 WHERE id = 'app1'",
+        )
+        .bind(T0 + 90 * DAY_MS)
+        .bind(NOTICE_30D)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (sender, _) = capture();
+        let mut deps = sweep_deps(dir.path(), sender);
+        deps.retention.noite = Some(crate::platform::NoitePlatform::for_tests(&format!(
+            "http://{addr}"
+        )));
+        assert_eq!(
+            run_sweep(&pool, &deps, T0 + 97 * DAY_MS).await.unwrap(),
+            Counts {
+                purged: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["h-sweep".to_string()]);
         let gone: Option<String> = sqlx::query_scalar("SELECT id FROM app WHERE id = 'app1'")
             .fetch_optional(&pool)
             .await

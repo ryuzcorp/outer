@@ -4510,6 +4510,8 @@ mod tests {
             preview_updated_at: None,
             preview_port: None,
             preview_internal_port: None,
+            platform: crate::platform::PlatformKind::Native,
+            noite_project_id: None,
         }
     }
 
@@ -8864,6 +8866,8 @@ exit 0
             preview_updated_at: None,
             preview_port: None,
             preview_internal_port: None,
+            platform: crate::platform::PlatformKind::Native,
+            noite_project_id: None,
         };
 
         let data = tempfile::tempdir().unwrap();

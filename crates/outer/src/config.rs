@@ -300,6 +300,7 @@ impl std::fmt::Debug for Config {
             .field("runtime", &self.runtime)
             .field("crawl", &self.crawl)
             .field("ops", &self.ops)
+            .field("noite", &self.noite)
             .finish()
     }
 }
@@ -399,6 +400,27 @@ pub struct Config {
     /// Operator alerting (L-24): disk/queue/Jev thresholds and the
     /// per-kind mail cooldown (`OUTER_OPS_*`).
     pub ops: crate::ops_alerts::OpsAlertConfig,
+    /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only.
+    pub noite: Option<NoiteConfig>,
+}
+
+/// Hosted Noite backend (stack spec §7 phase 3, slice 1): how Outer reaches
+/// the Noite `/v2` API it provisions dogfood apps on. `None` (no
+/// `OUTER_NOITE_GRANT_FILE`) means native-only: every app stays on the
+/// local fleet/git/store and nothing dials Noite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoiteConfig {
+    /// Hosted Noite API base (`OUTER_NOITE_API`, default
+    /// `http://127.0.0.1:8080`): the loopback `/v2` on the Noite host.
+    pub api_base: String,
+    /// File holding the long-lived service-grant bearer
+    /// (`OUTER_NOITE_GRANT_FILE`, no default): read at boot, never logged.
+    /// The bearer lives in this file only, never in env or the repo.
+    pub grant_file: std::path::PathBuf,
+    /// Accounts whose new apps are created on Noite (`OUTER_NOITE_DOGFOOD`,
+    /// comma-separated account ids, default empty): the dogfood set. Until
+    /// the phase-3 gate passes this is the owner's account(s) only.
+    pub dogfood_accounts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -820,7 +842,74 @@ impl Config {
                 &mut problems,
             )),
         };
-
+        // Hosted Noite is opt-in by grant file: without it every app is
+        // native and nothing dials Noite. A dogfood list or API base
+        // without the file is a misconfiguration, caught here — not a
+        // silent native fallback.
+        let noite = match get("OUTER_NOITE_GRANT_FILE") {
+            None => {
+                if get("OUTER_NOITE_DOGFOOD").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_DOGFOOD is set but OUTER_NOITE_GRANT_FILE is not: dogfood needs the hosted Noite client"
+                            .to_string(),
+                    );
+                }
+                if get("OUTER_NOITE_API").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_API is set but OUTER_NOITE_GRANT_FILE is not: the API base needs the service grant file"
+                            .to_string(),
+                    );
+                }
+                None
+            }
+            Some(path) => {
+                let api_base = get("OUTER_NOITE_API")
+                    .unwrap_or("http://127.0.0.1:8080")
+                    .to_string();
+                if !(api_base.starts_with("http://") || api_base.starts_with("https://")) {
+                    problems.push(format!(
+                        "OUTER_NOITE_API={api_base:?} must be an http(s) URL (the loopback Noite /v2 base)"
+                    ));
+                } else {
+                    // Fail closed: the service grant is a powerful instance
+                    // credential, so the client only ever dials the loopback
+                    // Noite on this host — never a remote URL, even with the
+                    // file set. `Url` normalises case and default ports; the
+                    // host allowlist is exactly the loopback set.
+                    let loopback = match url::Url::parse(&api_base)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_string))
+                    {
+                        Some(host) => {
+                            // `host_str` keeps the IPv6 brackets (`[::1]`).
+                            let bare = host.trim_start_matches('[').trim_end_matches(']');
+                            matches!(
+                                bare.to_lowercase().as_str(),
+                                "127.0.0.1" | "::1" | "localhost"
+                            )
+                        }
+                        None => false,
+                    };
+                    if !loopback {
+                        problems.push(format!(
+                            "OUTER_NOITE_API={api_base:?} must stay on loopback (127.0.0.1, ::1 or localhost): the service grant never travels to a remote host"
+                        ));
+                    }
+                }
+                Some(NoiteConfig {
+                    api_base,
+                    grant_file: PathBuf::from(path),
+                    dogfood_accounts: get("OUTER_NOITE_DOGFOOD")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(|part| part.trim().to_string())
+                                .filter(|part| !part.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                })
+            }
+        };
         let config = Config {
             domain,
             data_dir,
@@ -854,6 +943,7 @@ impl Config {
             runtime,
             crawl,
             ops,
+            noite,
         };
         problems.extend(config.validate());
         if problems.is_empty() {
@@ -2521,5 +2611,88 @@ mod tests {
         ]))
         .unwrap();
         assert!(cfg.signup_open);
+    }
+
+    #[test]
+    fn noite_client_is_opt_in_by_grant_file() {
+        // No keys: native-only, no problems, nothing dials Noite.
+        let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
+        assert!(cfg.noite.is_none());
+        // A dogfood list or API base without the grant file refuses
+        // loudly: slice 1 never silently falls back to native.
+        for pairs in [
+            vec![("OUTER_STORE", "memory"), ("OUTER_NOITE_DOGFOOD", "acct-1")],
+            vec![
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_API", "http://127.0.0.1:8080"),
+            ],
+        ] {
+            let err = Config::from_vars(&vars(&pairs)).unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("OUTER_NOITE_GRANT_FILE")),
+                "{err:?}"
+            );
+            assert_no_secrets(&err);
+        }
+        // A non-URL API base refuses even with the file.
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+            ("OUTER_NOITE_API", "127.0.0.1:8080"),
+        ]))
+        .unwrap_err();
+        assert!(err.iter().any(|p| p.contains("OUTER_NOITE_API")), "{err:?}");
+        // Grant file alone: default loopback base, empty dogfood set.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+        ]))
+        .unwrap();
+        let noite = cfg.noite.expect("grant file configures the client");
+        assert_eq!(noite.api_base, "http://127.0.0.1:8080");
+        // A remote API base refuses even with the file: the service grant
+        // only ever travels to loopback. Each loopback spelling passes.
+        for base in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let cfg = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+                ("OUTER_NOITE_API", base),
+            ]))
+            .unwrap();
+            assert_eq!(cfg.noite.expect("client").api_base, base);
+        }
+        for base in [
+            "https://noite.example.com",
+            "http://10.0.0.5:8080",
+            "http://0.0.0.0:8080",
+            "http://example.com.",
+        ] {
+            let err = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+                ("OUTER_NOITE_API", base),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("loopback")),
+                "{base}: {err:?}"
+            );
+            assert_no_secrets(&err);
+        }
+        // Dogfood parses comma-separated, trims, drops empties.
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
+            ("OUTER_NOITE_DOGFOOD", " acct-1,,acct-2 "),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.noite.expect("client").dogfood_accounts,
+            vec!["acct-1".to_string(), "acct-2".to_string()]
+        );
     }
 }

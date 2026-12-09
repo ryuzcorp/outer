@@ -110,6 +110,10 @@ pub struct DeleteDeps<'a> {
     pub git: &'a GitConfig,
     pub sync: &'a GitSync,
     pub fleets: Option<&'a FleetManager>,
+    /// Hosted backend for `platform = 'noite'` rows: deleted best-effort
+    /// (warn, never fail) once local state is gone. `None` deletes the
+    /// local row anyway and warns that the hosted project may linger.
+    pub noite: Option<&'a crate::platform::NoitePlatform>,
 }
 
 /// Delete `slug` after `confirm` proves intent. See the module docs for the
@@ -127,8 +131,9 @@ pub async fn delete_app(
         git,
         sync,
         fleets,
+        noite,
     } = deps;
-    let (pool, store, git, sync, fleets) = (*pool, *store, *git, *sync, *fleets);
+    let (pool, store, git, sync, fleets, noite) = (*pool, *store, *git, *sync, *fleets, *noite);
     let app = crate::apps::get_by_slug(pool, slug)
         .await
         .map_err(internal)?
@@ -211,6 +216,51 @@ pub async fn delete_app(
     .await
     .map_err(internal)?;
 
+    // 3b. Hosted project: `platform = 'noite'` rows name a Noite project.
+    // Delete it best-effort once local state is gone: a failure (or a
+    // missing client) warns instead of failing, and the local row still goes
+    // away below. A 404 (already gone, e.g. retried delete) counts as done.
+    // A row that claims `noite` without an id warns: nothing to address.
+    if app.platform == crate::platform::PlatformKind::Noite {
+        match (noite, app.noite_project_id.as_deref()) {
+            (Some(backend), Some(hosted_id)) => {
+                use crate::platform::{Platform as _, PlatformError};
+                match backend
+                    .delete_project(&crate::platform::ProjectRef {
+                        app_id: app.id.clone(),
+                        slug: app.slug.clone(),
+                        noite_project_id: Some(hosted_id.to_string()),
+                    })
+                    .await
+                {
+                    Ok(()) => {}
+                    // Already gone (retried delete, or removed out of band):
+                    // done, not a warning.
+                    Err(PlatformError::Api { status: 404, .. }) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            slug = %slug,
+                            error = %format!("{err:#}"),
+                            "hosted project {hosted_id:?} would not delete; it lingers under its outer.owner label"
+                        );
+                    }
+                }
+            }
+            (None, Some(hosted_id)) => {
+                tracing::warn!(
+                    slug = %slug,
+                    "deleting a hosted app with no Noite client; project {hosted_id:?} may linger under its outer.owner label"
+                );
+            }
+            (_, None) => {
+                tracing::warn!(
+                    slug = %slug,
+                    "app row claims platform 'noite' with no hosted id; nothing to delete on Noite"
+                );
+            }
+        }
+    }
+
     // 4. Rows: every app-scoped child explicitly, then the app row itself —
     // LAST, so a failure above keeps the row and a retry finishes the job.
     // `CHILD_TABLES` is a compile-time list, never agent input: the table
@@ -245,4 +295,89 @@ pub async fn delete_app(
     Ok(DeleteOutput {
         slug: slug.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn setup() -> (tempfile::TempDir, SqlitePool, Store, GitConfig, GitSync) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let sync = GitSync::default();
+        (dir, pool, store, git, sync)
+    }
+
+    async fn make_app(pool: &SqlitePool, slug: &str) -> crate::apps::App {
+        let owner = crate::apps::ensure_account(pool, "ana@example.com")
+            .await
+            .unwrap();
+        let alloc = crate::apps::Allocation {
+            uid_range: (210_000, 210_009),
+            port_range: (18_000, 18_099),
+        };
+        crate::apps::create(
+            pool,
+            &owner,
+            slug,
+            None,
+            &alloc,
+            crate::limits::app_limit(""),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A `noite` row whose hosted project is unreachable still deletes
+    /// locally: the hosted delete is best-effort and never fails the app
+    /// delete. No client at all warns and moves on.
+    #[tokio::test]
+    async fn delete_app_removes_a_hosted_row_without_a_client() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
+            .lock_owned()
+            .await;
+        let deps = DeleteDeps {
+            pool: &pool,
+            store: &store,
+            git: &git,
+            sync: &sync,
+            fleets: None,
+            noite: None,
+        };
+        let cfg = DeleteConfig {
+            data_dir: dir.path().to_path_buf(),
+            cgroups: None,
+            apps_domain: "outer.localhost".to_string(),
+            cache_purge: None,
+        };
+        let out = delete_app(
+            &deps,
+            &cfg,
+            "groceries",
+            "groceries",
+            DeleteLocks {
+                deploy: &deploy,
+                rollback: None,
+                wake: None,
+            },
+        )
+        .await
+        .expect("hosted row must delete locally without a client");
+        assert_eq!(out.slug, "groceries");
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }
