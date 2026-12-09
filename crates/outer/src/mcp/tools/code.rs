@@ -1064,7 +1064,7 @@ pub async fn commit(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolErro
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
     if let crate::platform::Backend::Noite(noite, project) = &backend {
-        return noche_commit(ctx, &app, &backend, noite, project, input, request, claim).await;
+        return noite_commit(ctx, &app, &backend, noite, project, input, request, claim).await;
     }
     let outcome = match git::commit::commit_with_outcome(
         &ctx.state.store,
@@ -1141,7 +1141,7 @@ async fn commit_preview_routed(input: CommitInput, ctx: &Ctx<'_>) -> Result<Valu
             "backend switched under this preview commit; retry",
         ));
     };
-    noche_commit_preview(
+    noite_commit_preview(
         ctx,
         &app,
         &backend,
@@ -1162,11 +1162,11 @@ async fn commit_preview_routed(input: CommitInput, ctx: &Ctx<'_>) -> Result<Valu
 /// runs on Noite (no content gate yet — the publish-gate hook lands in
 /// slice 8 — and no local formatter pass).
 #[allow(clippy::too_many_arguments)]
-async fn noche_commit(
+async fn noite_commit(
     ctx: &Ctx<'_>,
     app: &App,
     backend: &crate::platform::Backend,
-    noche: &crate::platform::NoitePlatform,
+    noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     input: CommitInput,
     request: git::CommitRequest,
@@ -1176,8 +1176,8 @@ async fn noche_commit(
     let started = std::time::Instant::now();
     let wait = input.wait.unwrap_or(true);
     if input.preview.unwrap_or(false) {
-        return noche_commit_preview(
-            ctx, app, backend, noche, project, input.wait, request, claim, started,
+        return noite_commit_preview(
+            ctx, app, backend, noite, project, input.wait, request, claim, started,
         )
         .await;
     }
@@ -1206,8 +1206,10 @@ async fn noche_commit(
     };
     let sha = outcome.sha.clone();
     let deploy_key = super::write_key("deploy");
-    let info = match noche
-        .trigger_deploy(project, &sha, &deploy_key, MCP_COMMIT_LABEL)
+    // Publishing `main` already deploys the moved tip on Noite; joining
+    // that attempt is what keeps one production deployment per commit.
+    let info = match noite
+        .ensure_production_deploy(project, &sha, &deploy_key, MCP_COMMIT_LABEL)
         .await
     {
         Ok(info) => info,
@@ -1225,7 +1227,7 @@ async fn noche_commit(
     };
     let deploy = if wait {
         let info = super::poll_noite_deploy(
-            noche,
+            noite,
             project,
             &info.deploy_id,
             ctx.state.tool_wait,
@@ -1285,11 +1287,12 @@ async fn noche_commit(
 /// The `commit {preview: true}` path for Noite apps: the ops land on an
 /// ephemeral draft ref and the preview target builds the draft tip. No
 /// ports, no fleet rows, no local draft table.
-async fn noche_commit_preview(
+#[allow(clippy::too_many_arguments)]
+async fn noite_commit_preview(
     ctx: &Ctx<'_>,
     app: &App,
     backend: &crate::platform::Backend,
-    noche: &crate::platform::NoitePlatform,
+    noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     wait: Option<bool>,
     request: git::CommitRequest,
@@ -1307,7 +1310,7 @@ async fn noche_commit_preview(
         changes: request.changes,
         idempotency_key: super::write_key("commit"),
     };
-    let outcome = match noche
+    let outcome = match noite
         .commit_draft(project, &draft, &req, req.base.as_deref(), MCP_COMMIT_LABEL)
         .await
     {
@@ -1326,7 +1329,7 @@ async fn noche_commit_preview(
         }
     };
     let sha = outcome.sha;
-    let launch = match noche
+    let launch = match noite
         .preview_create(project, &format!("refs/drafts/{draft}"), MCP_COMMIT_LABEL)
         .await
     {
@@ -1343,7 +1346,7 @@ async fn noche_commit_preview(
     };
     let deploy = if wait {
         let info = super::poll_noite_deploy(
-            noche,
+            noite,
             project,
             &launch.deploy_id,
             ctx.state.tool_wait,
@@ -1916,6 +1919,206 @@ pub async fn rollback(input: RollbackInput, ctx: &Ctx<'_>) -> Result<Value, Tool
     .await
 }
 
+/// The `rollback_to` path for Noite apps: the target must be a successfully
+/// deployed commit (matched by sha prefix over the recent hundred
+/// attempts), and the server pins the rejected tip and drives the restore
+/// through the deploy path itself. Output keys match the native answer;
+/// rollbacks never count as code changes on either backend.
+#[allow(clippy::too_many_arguments)]
+async fn noite_rollback_to(
+    state: &McpState,
+    app: &App,
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    account_id: &str,
+    email: &str,
+    sha: &str,
+    wait: bool,
+) -> Result<Value, ToolError> {
+    use super::{MovedHint, MCP_ROLLBACK_LABEL};
+    let started = std::time::Instant::now();
+    // Coalesce: a deploy already queued or running for this app wins over
+    // a new rollback. Report it (awaited or not) instead of building.
+    if let Some(info) = noite
+        .latest_deployment(project, MCP_ROLLBACK_LABEL)
+        .await
+        .map_err(super::platform_err)?
+    {
+        if !crate::platform::is_terminal_deploy_status(&info.status) {
+            let deploy = if wait {
+                let settled = super::poll_noite_deploy(
+                    noite,
+                    project,
+                    &info.deploy_id,
+                    state.tool_wait,
+                    MCP_ROLLBACK_LABEL,
+                )
+                .await?;
+                if crate::platform::is_terminal_deploy_status(&settled.status) {
+                    super::noite_deploy_value(
+                        Some(state.app_url(&app.slug)),
+                        &settled,
+                        None,
+                        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    )
+                } else {
+                    json!({
+                        "status": settled.status,
+                        "deploy_id": settled.deploy_id,
+                        "sha": settled.sha,
+                        "next": "call deploy_status with wait: true",
+                    })
+                }
+            } else {
+                json!({
+                    "status": info.status,
+                    "deploy_id": info.deploy_id,
+                    "sha": info.sha,
+                    "next": "call deploy_status with wait: true",
+                })
+            };
+            let structured = json!({"commit": {"sha": info.sha}, "deploy": deploy});
+            let summary = format!(
+                "A deploy is already running; reporting it instead of a new rollback ({}).",
+                structured["deploy"]["status"].as_str().unwrap_or("")
+            );
+            return Ok(super::ok_deploy(
+                summary,
+                &structured["deploy"].clone(),
+                structured,
+            ));
+        }
+    }
+    // The target must be a successfully deployed commit: its tree is known
+    // good. Agents quote short shas from `history`: a prefix names the
+    // target when it matches exactly one successful deploy in the recent
+    // hundred attempts.
+    let attempts = noite
+        .list_deployments(project, 100, MCP_ROLLBACK_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    let prefix = sha.to_ascii_lowercase();
+    let mut matches = attempts
+        .iter()
+        .filter(|info| info.status == "success" && info.sha.starts_with(&prefix))
+        .map(|info| info.sha.clone());
+    let target = match (matches.next(), matches.next()) {
+        (Some(one), None) => one,
+        (None, _) => {
+            return Err(ToolError::invalid_argument(format!(
+                "{sha:?} is not a successfully deployed commit of {:?}; pick a sha from history whose deploy succeeded",
+                app.slug
+            )))
+        }
+        _ => {
+            return Err(ToolError::invalid_argument(format!(
+                "{sha:?} matches more than one deployed commit of {:?}; give more of the sha",
+                app.slug
+            )))
+        }
+    };
+    // The daily budget is claimed after the cheap checks and before the
+    // rollback: a refused rollback costs nothing, and one whose commit
+    // never happens gives the claim back.
+    super::check_no_drain(state)?;
+    super::claim_rollback(&state.pool, &app.id).await?;
+    let refund = async || {
+        if let Err(err) = super::refund_rollback(&state.pool, &app.id).await {
+            tracing::warn!("rollback refund failed: {err:#}");
+        }
+    };
+    if let Err(err) = super::check_build_quota(&state.pool, &state.plans_url(), &app.owner_id).await
+    {
+        refund().await;
+        return Err(err);
+    }
+    if let Err(err) = super::check_storage_writable(&state.pool, &state.plans_url(), app).await {
+        refund().await;
+        return Err(err);
+    }
+    let author = noreply_author(account_id, email, &state.domain);
+    let result = match backend
+        .rollback(&target, &author.name, &author.email, MCP_ROLLBACK_LABEL)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            refund().await;
+            return Err(match err {
+                // The server-side equivalents of a bad rollback target:
+                // nothing serves yet, or the target already serves.
+                crate::platform::PlatformError::Api {
+                    status: 409,
+                    message,
+                } if message.contains("already serves") || message.contains("nothing serving") => {
+                    ToolError::invalid_argument(format!("cannot roll back to {target}: {message}"))
+                }
+                crate::platform::PlatformError::Commit(commit) => match *commit {
+                    CommitError::BadRollback { target, reason } => ToolError::invalid_argument(
+                        format!("cannot roll back to {target}: {reason}"),
+                    ),
+                    other => ToolError::from_commit(other),
+                },
+                other => {
+                    super::platform_write_err(backend, MCP_ROLLBACK_LABEL, other, MovedHint::Commit)
+                        .await
+                }
+            });
+        }
+    };
+    // Rollbacks don't count as code changes (spec §14.1).
+    let deploy_id = match result.deploy_id {
+        Some(id) => id,
+        // The rollback drove no deployment itself: trigger the restore
+        // commit's deploy explicitly so the rollback never lands silent.
+        None => match noite
+            .ensure_production_deploy(
+                project,
+                &result.sha,
+                &super::write_key("deploy"),
+                MCP_ROLLBACK_LABEL,
+            )
+            .await
+        {
+            Ok(info) => info.deploy_id,
+            Err(err) => {
+                return Err(super::platform_write_err(
+                    backend,
+                    MCP_ROLLBACK_LABEL,
+                    err,
+                    MovedHint::Commit,
+                )
+                .await);
+            }
+        },
+    };
+    let deploy = super::await_noite_deploy(
+        state,
+        backend,
+        noite,
+        project,
+        Some(state.app_url(&app.slug)),
+        &result.sha,
+        &deploy_id,
+        wait,
+        MCP_ROLLBACK_LABEL,
+        started,
+    )
+    .await?;
+    let summary = format!(
+        "Rolled back to {} ({}).",
+        &target[..12.min(target.len())],
+        deploy["status"].as_str().unwrap_or("")
+    );
+    let structured = json!({"commit": {"sha": result.sha}, "deploy": deploy});
+    Ok(super::ok_deploy(
+        summary,
+        &structured["deploy"].clone(),
+        structured,
+    ))
+}
+
 /// The shared rollback path: the MCP tool and the console endpoint both run
 /// here, so the target checks, the daily quota and the
 /// new-commit-then-deploy shape are identical. `app` must already be
@@ -1941,6 +2144,13 @@ pub async fn rollback_to(
     })?;
     // Coalesce: a deploy already queued or running for this app wins over a
     // new rollback commit. Report it (awaited or not) instead of building.
+    let backend = crate::platform::backend_for(state, app).map_err(super::platform_err)?;
+    if let crate::platform::Backend::Noite(noite, project) = &backend {
+        return noite_rollback_to(
+            state, app, &backend, noite, project, account_id, email, sha, wait,
+        )
+        .await;
+    }
     if let Some(row) = super::latest_deploy(&state.pool, &app.id).await? {
         if !super::is_terminal(&row.status) {
             let deploy = super::await_row(

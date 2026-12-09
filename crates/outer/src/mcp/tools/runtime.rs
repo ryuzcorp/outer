@@ -33,9 +33,176 @@ pub struct AppLogsInput {
     pub since: Option<u64>,
 }
 
+/// The `deploy_status` branch for Noite apps: attempt ids resolve on their
+/// own (the `preview` flag only scopes native rows), and a missing id
+/// serves the latest deployment plus the recent five — the same keys as
+/// the native answer.
+async fn noite_deploy_status(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    input: &DeployStatusInput,
+) -> Result<Value, ToolError> {
+    use super::MCP_READ_LABEL;
+    let wait = input.wait.unwrap_or(false);
+    if let Some(deploy_id) = input.deploy_id.as_deref() {
+        let info = match noite.deployment(project, deploy_id, MCP_READ_LABEL).await {
+            Ok(info) => info,
+            Err(err) if err.is_not_found() => {
+                return Err(ToolError::not_found(format!("no deploy {deploy_id:?}")));
+            }
+            Err(err) => return Err(super::platform_err(err)),
+        };
+        return noite_deploy_answer(
+            ctx,
+            app,
+            backend,
+            noite,
+            project,
+            info,
+            wait,
+            input.log.unwrap_or(false),
+        )
+        .await;
+    }
+    // No id: the latest deployment, waiting for the first one to appear
+    // when `wait` holds — the same shape `await_row` answers natively.
+    let deadline = tokio::time::Instant::now() + ctx.state.tool_wait;
+    let latest = loop {
+        let latest = noite
+            .latest_deployment(project, MCP_READ_LABEL)
+            .await
+            .map_err(super::platform_err)?;
+        match latest {
+            Some(info) if crate::platform::is_terminal_deploy_status(&info.status) || !wait => {
+                break Some(info);
+            }
+            Some(info) => {
+                if tokio::time::Instant::now() >= deadline {
+                    break Some(info);
+                }
+            }
+            None => {
+                if !wait || tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    };
+    let Some(info) = latest else {
+        return Ok(json!({
+            "status": "building",
+            "next": "call deploy_status with wait: true",
+        }));
+    };
+    let mut deploy = noite_deploy_answer(
+        ctx,
+        app,
+        backend,
+        noite,
+        project,
+        info,
+        wait,
+        input.log.unwrap_or(false),
+    )
+    .await?;
+    // The recent five ride with the no-id answer, like the native branch.
+    let recent = noite
+        .list_deployments(project, 5, MCP_READ_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    deploy["recent"] = json!(recent
+        .iter()
+        .map(|info| json!({
+            "deploy_id": info.deploy_id,
+            "sha": info.sha,
+            "status": info.status,
+        }))
+        .collect::<Vec<_>>());
+    Ok(deploy)
+}
+
+/// One Noite deployment in the `deploy_json` keys: full detail at a
+/// terminal state, `{status, deploy_id, sha, next}` while it is still
+/// running. The `log` branch merges the full build log behind the §8.4
+/// notice, like the native branch.
+#[allow(clippy::too_many_arguments)]
+async fn noite_deploy_answer(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    info: crate::platform::DeploymentInfo,
+    wait: bool,
+    log: bool,
+) -> Result<Value, ToolError> {
+    use super::MCP_READ_LABEL;
+    let info = if wait && !crate::platform::is_terminal_deploy_status(&info.status) {
+        super::poll_noite_deploy(
+            noite,
+            project,
+            &info.deploy_id,
+            ctx.state.tool_wait,
+            MCP_READ_LABEL,
+        )
+        .await?
+    } else {
+        info
+    };
+    if !crate::platform::is_terminal_deploy_status(&info.status) {
+        return Ok(json!({
+            "status": info.status,
+            "deploy_id": info.deploy_id,
+            "sha": info.sha,
+            "next": "call deploy_status with wait: true",
+        }));
+    }
+    let mut deploy = super::noite_deploy_value(Some(ctx.state.app_url(&app.slug)), &info, None, 0);
+    if info.status == "failed" || log {
+        let body = backend
+            .deployment_log(&info.deploy_id, false, MCP_READ_LABEL)
+            .await
+            .map_err(super::platform_err)?;
+        if info.status == "failed" {
+            deploy["log_tail"] = json!(super::tail_8k(&body));
+            let diagnostics = super::diagnostics::parse_diagnostics(&body);
+            deploy["diagnostics"] = json!(diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>());
+        }
+        if log {
+            deploy["log"] = json!(body);
+        }
+    }
+    if log {
+        let status = deploy["status"].as_str().unwrap_or("").to_string();
+        let log_text = deploy["log"].as_str().unwrap_or("");
+        return Ok(super::ok_untrusted(
+            format!("Deploy is {status}."),
+            if log_text.is_empty() {
+                "(empty log)".to_string()
+            } else {
+                log_text.to_string()
+            },
+            deploy,
+        ));
+    }
+    Ok(super::ok_deploy(
+        format!("Deploy is {}.", deploy["status"].as_str().unwrap_or("")),
+        &deploy.clone(),
+        deploy,
+    ))
+}
+
 pub async fn deploy_status(input: DeployStatusInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     let kind = kind_for(input.preview);
+    let backend = super::backend_for(ctx, &app)?;
+    if let crate::platform::Backend::Noite(noite, project) = &backend {
+        return noite_deploy_status(ctx, &app, &backend, noite, project, &input).await;
+    }
     if let Some(deploy_id) = input.deploy_id.as_deref() {
         if deploy_by(&ctx.state.pool, &app.id, Some(deploy_id), kind)
             .await?

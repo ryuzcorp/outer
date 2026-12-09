@@ -1,4 +1,3 @@
-//! The draft tools: `stage`, `check {diff?}` and `ship {discard?}`
 //! (spec §1.5).
 //!
 //! A draft is per account per app: the staged ops in the full `commit` shapes
@@ -354,7 +353,7 @@ pub async fn stage(input: StageInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     }
     let backend = super::backend_for(ctx, &app)?;
     if matches!(backend, crate::platform::Backend::Noite(..)) {
-        return noche_stage(ctx, &app, &backend, caller, staged).await;
+        return noite_stage(ctx, &app, &backend, caller, staged).await;
     }
     let bare = crate::git::manifest::ensure_synced(
         &ctx.state.store,
@@ -450,6 +449,194 @@ async fn diff_data(
     ))
 }
 
+/// The `check` build for Noite apps: the staged ops already sit on the
+/// server draft ref (each stage commits it), so the check builds the draft
+/// tip as an ephemeral preview target and deletes the target once the
+/// build settles (or the wait lapses). Output keys match the native
+/// answer; the build runs server-side, so nothing is charged locally.
+async fn noite_check_inner(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+) -> Result<(String, Value, String), ToolError> {
+    use super::MCP_CHECK_LABEL;
+    let caller = super::authed(ctx)?;
+    let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
+    let source_ref = format!("refs/drafts/{draft_id}");
+    let launch = match noite
+        .preview_create(project, &source_ref, MCP_CHECK_LABEL)
+        .await
+    {
+        Ok(launch) => launch,
+        Err(err) if err.is_not_found() => {
+            return Err(ToolError::not_found(format!(
+                "no draft for {:?} on the server; stage again",
+                app.slug
+            )));
+        }
+        Err(err) => {
+            return Err(super::platform_write_err(
+                backend,
+                MCP_CHECK_LABEL,
+                err,
+                super::MovedHint::Commit,
+            )
+            .await);
+        }
+    };
+    let info = super::poll_noite_deploy(
+        noite,
+        project,
+        &launch.deploy_id,
+        ctx.state.tool_wait,
+        MCP_CHECK_LABEL,
+    )
+    .await?;
+    let terminal = crate::platform::is_terminal_deploy_status(&info.status);
+    let log = backend
+        .deployment_log(&launch.deploy_id, false, MCP_CHECK_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    // The check target is ephemeral: remove it once the build settles (or
+    // the wait lapses), so checks leave no preview behind. A lapsed wait
+    // reports the last status with a re-run hint, never a false pass.
+    let _ = noite
+        .preview_delete(project, &launch.target_id, MCP_CHECK_LABEL)
+        .await;
+    let diagnostics = super::diagnostics::parse_diagnostics(&log);
+    let status = if info.status == "success" {
+        "pass"
+    } else if terminal {
+        "fail"
+    } else {
+        info.status.as_str()
+    };
+    let summary = if status == "pass" {
+        format!(
+            "Check passed for {} ({} diagnostic(s)).",
+            app.slug,
+            diagnostics.len()
+        )
+    } else if terminal {
+        format!(
+            "Check failed for {} ({} diagnostic(s)): fix them, stage again, re-check.",
+            app.slug,
+            diagnostics.len()
+        )
+    } else {
+        format!(
+            "Check for {} did not finish in time ({}); the check preview was cleaned up — re-run check to verify.",
+            app.slug, info.status,
+        )
+    };
+    let check_json = json!({
+        "app": app.slug,
+        "status": status,
+        "steps": [],
+        "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
+        "log_tail": super::tail_8k(&log),
+        "build_ms_charged": 0,
+        "lockfile_refreshed": false,
+    });
+    let next = if status == "pass" {
+        "ship {app, message} deploys the draft as one commit".to_string()
+    } else if terminal {
+        "read the diagnostics, stage corrections, check again; ship {app, discard: true} drops it"
+            .to_string()
+    } else {
+        "re-run check {app} to verify".to_string()
+    };
+    Ok((summary, check_json, next))
+}
+
+/// The staged unified diff for Noite apps: base head to server draft tip.
+/// A fresh-repo draft has no base, so it shows the tip commit itself
+/// (exact for a single stage). Same keys as the native diff branch.
+async fn noite_diff_data(
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    app: &crate::apps::App,
+    base: &str,
+    caller: &crate::auth::Principal,
+) -> Result<(String, Value, String), ToolError> {
+    use super::MCP_CHECK_LABEL;
+    let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
+    // Noite serves a raw sha only when a branch or tag reaches it, and a
+    // draft-only commit is reachable from `refs/drafts/<id>` alone, so the
+    // reads below name the ref.
+    let draft_ref = format!("refs/drafts/{draft_id}");
+    let tip = noite
+        .draft_tip(project, &draft_id, MCP_CHECK_LABEL)
+        .await
+        .map_err(super::platform_err)?
+        .ok_or_else(|| {
+            ToolError::not_found(format!(
+                "no draft for {:?} on the server; stage again",
+                app.slug
+            ))
+        })?;
+    if base.is_empty() {
+        let detail = backend
+            .commit_detail(&draft_ref, &[], MCP_CHECK_LABEL)
+            .await
+            .map_err(super::platform_err)?;
+        let files: Vec<Value> = detail
+            .files
+            .iter()
+            .map(|s| {
+                json!({
+                    "path": s.path,
+                    "status": s.status.to_string(),
+                    "added": s.added,
+                    "removed": s.removed,
+                })
+            })
+            .collect();
+        return Ok((
+            format!("Draft for {}: {} file(s) changed.", app.slug, files.len()),
+            json!({
+                "app": app.slug,
+                "base": base,
+                "tree": tip,
+                "files": files,
+                "patch": detail.patch,
+                "truncated": detail.truncated,
+            }),
+            detail.patch,
+        ));
+    }
+    let compared = backend
+        .diff(base, &draft_ref, MCP_CHECK_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    let files: Vec<Value> = compared
+        .files
+        .iter()
+        .map(|s| {
+            json!({
+                "path": s.path,
+                "status": s.status.to_string(),
+                "added": s.added,
+                "removed": s.removed,
+            })
+        })
+        .collect();
+    Ok((
+        format!("Draft for {}: {} file(s) changed.", app.slug, files.len()),
+        json!({
+            "app": app.slug,
+            "base": compared.base_sha,
+            "tree": compared.head_sha,
+            "files": files,
+            "patch": compared.patch,
+            "truncated": compared.truncated,
+        }),
+        compared.patch,
+    ))
+}
 /// Verify the draft in the build sandbox: install, build, typecheck, lint
 /// and tests. Never deploys, never runs the content gate, never spends a
 /// code change — the wall time lands on the owner's daily build minutes.
@@ -462,6 +649,24 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     // Admission runs before the work, next to the commit path's own checks:
     // a refused build spends nothing.
     check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+    let backend = super::backend_for(ctx, &app)?;
+    if let crate::platform::Backend::Noite(noite, project) = &backend {
+        // The server draft already carries every staged op (each stage
+        // commits it); the diff rides on the tip when asked.
+        if input.diff.unwrap_or(false) {
+            let (diff_summary, draft_json, patch) =
+                noite_diff_data(&backend, noite, project, &app, &draft.base_sha, caller).await?;
+            let checked = noite_check_inner(ctx, &app, &backend, noite, project).await?;
+            return Ok(ok_untrusted(
+                format!("{} {}", checked.0, diff_summary),
+                patch,
+                json!({"check": checked.1, "draft": draft_json, "next": checked.2}),
+            ));
+        }
+        let (summary, check_json, next) =
+            noite_check_inner(ctx, &app, &backend, noite, project).await?;
+        return Ok(ok(summary, json!({"check": check_json, "next": next})));
+    }
     let bare = crate::git::manifest::ensure_synced(
         &ctx.state.store,
         &ctx.state.git,
@@ -540,6 +745,251 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     Ok(ok(summary, json!({"check": check_json, "next": next})))
 }
 
+/// The `ship` path for Noite apps: promote the server draft to main, then
+/// drive exactly one deploy for the promoted sha and clear the local draft.
+///
+/// Promoting moves main through the normal ref path, so Noite usually
+/// queues the tip's own production deploy by itself; the explicit trigger
+/// after it is still required — the tip deploy may never come (a busy or
+/// paused target skips it) — and it can never double the deploy (a second
+/// attempt for an in-flight sha coalesces onto the running one and returns
+/// it). Either way the polled attempt is the one deploy of this ship.
+#[allow(clippy::too_many_arguments)]
+async fn noite_ship(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    caller: &crate::auth::Principal,
+    draft: StoredDraft,
+    message: String,
+    wait: bool,
+) -> Result<Value, ToolError> {
+    use super::{MovedHint, MCP_SHIP_LABEL};
+    let started = std::time::Instant::now();
+    // The same guards and quota as `commit`: a ship lands code and deploys
+    // it. A handoff refuses before the claim, so a retry costs no quota.
+    super::check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+    super::check_storage_writable(&ctx.state.pool, &ctx.state.plans_url(), app).await?;
+    super::check_no_drain(ctx.state)?;
+    let claim = super::claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+    let refund = async || {
+        if let Err(err) = super::refund_change(&ctx.state.pool, &app.owner_id).await {
+            tracing::warn!("ship refund failed: {err:#}");
+        }
+    };
+    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
+    let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
+    // The promote CAS parent: the current main tip, so a main that moved
+    // under the draft fails the promote instead of shipping over it. An
+    // empty repo has no tip yet (the first change ships through `commit`,
+    // like the native path).
+    let tip = match backend.history(None, None, 0, 1, MCP_SHIP_LABEL).await {
+        Ok(page) => page.head,
+        Err(crate::platform::PlatformError::Api { status: 404, .. }) => {
+            refund().await;
+            return Err(ToolError::not_found("app has no commits yet"));
+        }
+        Err(err) => {
+            refund().await;
+            return Err(super::platform_err(err));
+        }
+    };
+    let rebased = tip.as_deref() != Some(draft.base_sha.as_str());
+    // Promote, rebuilding the server draft on the fresh tip and retrying
+    // once when main moved underneath (the rebase the native ship does).
+    // A rebuilt draft that still does not apply is a conflict; the local
+    // draft stays so the agent can diff, fix and ship again.
+    let mut parent = tip;
+    let mut rebuilt = false;
+    let sha = loop {
+        let key = super::write_key("ship");
+        match noite
+            .promote(project, &draft_id, parent.as_deref(), &key, MCP_SHIP_LABEL)
+            .await
+        {
+            Ok(sha) => break sha,
+            Err(err) if is_cas_conflict(&err) && !rebuilt => {
+                let fresh = backend
+                    .history(None, None, 0, 1, MCP_SHIP_LABEL)
+                    .await
+                    .map_err(super::platform_err)?
+                    .head;
+                // The staged ops already passed stage-time validation, so a
+                // rebuild failure means they no longer apply on the fresh
+                // tip: the same conflict the native ship answers.
+                let req = crate::platform::PendingCommit {
+                    message: message.clone(),
+                    base: fresh.clone(),
+                    author_name: author.name.clone(),
+                    author_email: author.email.clone(),
+                    changes: draft_to_changes(draft.ops.clone()),
+                    idempotency_key: super::write_key("ship-rebase"),
+                };
+                // The stale draft tip is gone once the rebuild lands; drop
+                // it first so the retry parents on the fresh tip alone.
+                let _ = noite.delete_draft(project, &draft_id, MCP_SHIP_LABEL).await;
+                if let Err(rebuild) = noite
+                    .commit_draft(project, &draft_id, &req, fresh.as_deref(), MCP_SHIP_LABEL)
+                    .await
+                {
+                    refund().await;
+                    match rebuild {
+                        crate::platform::PlatformError::Commit(_) => {
+                            let current = fresh.clone().unwrap_or_else(|| "<unborn>".to_string());
+                            return Err(ToolError::conflict(
+                                format!(
+                                    "the draft no longer applies cleanly: main moved to {current}; diff the draft, stage a fix and ship again"
+                                ),
+                                &current,
+                            )
+                            .with_user(format!(
+                                "Someone changed the code since this draft was staged. Read the latest files, stage a fix and ship again with base {current}."
+                            )));
+                        }
+                        other => {
+                            return Err(super::platform_write_err(
+                                backend,
+                                MCP_SHIP_LABEL,
+                                other,
+                                MovedHint::Ship,
+                            )
+                            .await);
+                        }
+                    }
+                }
+                parent = fresh;
+                rebuilt = true;
+            }
+            Err(err) => {
+                refund().await;
+                return Err(noite_promote_err(backend, err).await);
+            }
+        }
+    };
+    // The promote already moved `main`, and Noite deploys a moved tip by
+    // itself: joining the attempt it queued is what keeps exactly one
+    // production deployment per ship, whether that attempt is still in
+    // flight or already finished.
+    let info = match noite
+        .ensure_production_deploy(project, &sha, &super::write_key("deploy"), MCP_SHIP_LABEL)
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => {
+            // The commit exists, so the change counts even though no deploy
+            // runs: report the mapping error, like a blocked native deploy.
+            return Err(
+                super::platform_write_err(backend, MCP_SHIP_LABEL, err, MovedHint::Ship).await,
+            );
+        }
+    };
+    let deploy = super::await_noite_deploy(
+        ctx.state,
+        backend,
+        noite,
+        project,
+        Some(ctx.state.app_url(&app.slug)),
+        &sha,
+        &info.deploy_id,
+        wait,
+        MCP_SHIP_LABEL,
+        started,
+    )
+    .await?;
+    super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
+    // The ship landed (the deploy may still have failed): clear the local
+    // draft exactly once, so a retry ships nothing twice. The promote
+    // already deleted the server draft; the delete is best-effort.
+    clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
+    let _ = noite.delete_draft(project, &draft_id, MCP_SHIP_LABEL).await;
+    let quota =
+        json!({"limit": claim.limit, "used": claim.used, "resets_at": super::resets_at_utc()});
+    let summary = format!(
+        "Shipped {} ({}).",
+        &sha[..12.min(sha.len())],
+        deploy["status"].as_str().unwrap_or("")
+    );
+    let structured = json!({
+        "commit": {"sha": sha, "formatted": []},
+        "deploy": deploy,
+        "quota": quota,
+        "draft": {"cleared": true, "rebased": rebased},
+    });
+    Ok(super::ok_deploy(
+        summary,
+        &structured["deploy"].clone(),
+        structured,
+    ))
+}
+
+/// A promote refusal that is really a moved tip: the coded `tip_moved` CAS
+/// failure, or the uncoded 409 the fast-forward check answers with. Both
+/// retry against the fresh tip (the rebase above); anything else maps
+/// straight onto the write errors.
+fn is_cas_conflict(err: &crate::platform::PlatformError) -> bool {
+    use crate::platform::PlatformError as E;
+    matches!(err, E::Conflict { .. } | E::Api { status: 409, .. })
+}
+
+/// Map a promote refusal that is NOT a moved tip (or a second one): the
+/// conflict hint names the fresh tip so the retry restages on it. A gone
+/// server draft may mean the promote already landed and the response was
+/// lost — say so, and point at history instead of restaging blindly.
+async fn noite_promote_err(
+    backend: &crate::platform::Backend,
+    err: crate::platform::PlatformError,
+) -> ToolError {
+    use super::{MovedHint, MCP_SHIP_LABEL};
+    use crate::platform::PlatformError as E;
+    // A moved tip that survived the rebase (or failed it twice): the
+    // uncoded 409 from the fast-forward check carries Noite's message
+    // without a code, so code it here and keep the message. The borrow
+    // check below runs first so the by-value match keeps the message.
+    if let E::Api {
+        status: 404,
+        message,
+    } = &err
+    {
+        if message.contains("unknown draft") {
+            let tip = backend
+                .history(None, None, 0, 1, MCP_SHIP_LABEL)
+                .await
+                .ok()
+                .and_then(|page| {
+                    page.head
+                        .or_else(|| page.commits.first().map(|entry| entry.sha.clone()))
+                })
+                .unwrap_or_default();
+            return ToolError::conflict(
+                format!(
+                    "the staged draft is gone on the server ({message}); it may have shipped already — check history before staging again",
+                ),
+                &tip,
+            );
+        }
+    }
+    let conflict = match &err {
+        E::Conflict { code, message } => Some(E::Conflict {
+            code: code.clone(),
+            message: message.clone(),
+        }),
+        E::Api {
+            status: 409,
+            message,
+        } => Some(E::Conflict {
+            code: "promote_conflict".to_string(),
+            message: message.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(conflict) = conflict {
+        return super::platform_write_err(backend, MCP_SHIP_LABEL, conflict, MovedHint::Ship).await;
+    }
+    super::platform_write_err(backend, MCP_SHIP_LABEL, err, MovedHint::Ship).await
+}
+
 /// Ship the draft as ONE commit through the normal commit path (gate,
 /// deploy, one code change), then clear it — or, with `discard: true`,
 /// drop the draft without deploying. A head that moved under the draft
@@ -559,6 +1009,21 @@ pub async fn ship(input: ShipInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let draft = load_draft(&ctx.state.pool, &app.id, &caller.account_id)
         .await?
         .ok_or_else(|| ToolError::not_found(format!("no draft for {:?}", app.slug)))?;
+    let backend = super::backend_for(ctx, &app)?;
+    if let crate::platform::Backend::Noite(noite, project) = &backend {
+        return noite_ship(
+            ctx,
+            &app,
+            &backend,
+            noite,
+            project,
+            caller,
+            draft,
+            message,
+            input.wait.unwrap_or(true),
+        )
+        .await;
+    }
     let bare = crate::git::manifest::ensure_synced(
         &ctx.state.store,
         &ctx.state.git,
@@ -604,6 +1069,15 @@ pub async fn ship(input: ShipInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
 async fn discard_data(ctx: &Ctx<'_>, slug: &str) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, slug).await?;
     let caller = authed(ctx)?;
+    // Noite apps hold the draft on the server too: drop it there first. A
+    // missing server draft reads as done, like the cleared local row.
+    if let crate::platform::Backend::Noite(noite, project) = &super::backend_for(ctx, &app)? {
+        let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
+        noite
+            .delete_draft(project, &draft_id, super::MCP_SHIP_LABEL)
+            .await
+            .map_err(super::platform_err)?;
+    }
     let dropped = clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
     Ok(ok(
         if dropped {
@@ -686,7 +1160,7 @@ fn draft_to_changes(ops: DraftOps) -> crate::git::commit::CommitChanges {
 /// the native path (single-touch rules included, from the local draft
 /// table), and each call appends one commit onto the server draft ref the
 /// ship later promotes. Output shape matches the native answer.
-async fn noche_stage(
+async fn noite_stage(
     ctx: &Ctx<'_>,
     app: &crate::apps::App,
     backend: &crate::platform::Backend,

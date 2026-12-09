@@ -291,10 +291,11 @@ pub fn noite_deploy_value(
 /// full [`noite_deploy_value`] when `wait` holds (or the wait lapses), else
 /// the in-progress shape native background deploys return. The success URL
 /// is the caller's (app host for live, preview URL for previews).
+#[allow(clippy::too_many_arguments)]
 pub async fn await_noite_deploy(
     state: &crate::mcp::McpState,
     backend: &crate::platform::Backend,
-    noche: &crate::platform::NoitePlatform,
+    noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     url: Option<String>,
     sha: &str,
@@ -312,7 +313,7 @@ pub async fn await_noite_deploy(
             "next": "call deploy_status with wait: true",
         }));
     }
-    let info = poll_noite_deploy(noche, project, deploy_id, state.tool_wait, label).await?;
+    let info = poll_noite_deploy(noite, project, deploy_id, state.tool_wait, label).await?;
     let log = if info.status == "failed" {
         Some(
             backend

@@ -338,6 +338,10 @@ pub(crate) struct NoiteAttempt {
     pub(crate) id: String,
     pub(crate) sha: String,
     pub(crate) status: String,
+    /// `production` or `refs/heads/<branch>`; absent on shapes that do not
+    /// carry it (a preview create's queued deployment).
+    #[serde(default)]
+    pub(crate) source_ref: Option<String>,
     #[serde(default)]
     pub(crate) error: Option<String>,
 }
@@ -355,11 +359,13 @@ struct NoiteDeploymentLog {
     log: String,
 }
 
+/// What `POST …/rollback` answers: the v2 `TargetAttempt` shape, whose row
+/// id is the deployment to poll (`id`, not `deployId`).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NoiteRollback {
     sha: String,
-    #[serde(default)]
+    #[serde(default, rename = "id")]
     deploy_id: Option<String>,
 }
 
@@ -437,6 +443,60 @@ fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
         }
     }
     hits
+}
+
+/// Rebuild one tree from a flat path list, with `mktree --missing` per
+/// directory: `mktree` takes basenames only, so nested paths become
+/// post-order directory trees. Missing blobs are allowed on purpose (see
+/// the materializer); the server's blob ids still reach the tree entries,
+/// which is what the `expect_blob` pins compare.
+fn seed_tree<'a>(
+    git_dir: &'a str,
+    entries: Vec<(Vec<String>, String, String)>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, PlatformError>> + Send + 'a>>
+{
+    Box::pin(async move {
+        // Split this level into files and subdirectories, and recurse into
+        // each subdirectory first so its tree id exists for the parent.
+        let mut files: Vec<String> = Vec::new();
+        let mut dirs: std::collections::BTreeMap<String, Vec<(Vec<String>, String, String)>> =
+            std::collections::BTreeMap::new();
+        for (mut path, mode, sha) in entries {
+            if path.is_empty() {
+                continue;
+            }
+            if path.len() == 1 {
+                let name = path.remove(0);
+                files.push(format!("{mode} blob {sha}\t{name}\n"));
+            } else {
+                let name = path.remove(0);
+                dirs.entry(name).or_default().push((path, mode, sha));
+            }
+        }
+        let mut index = String::new();
+        for (name, children) in dirs {
+            let subtree = seed_tree(git_dir, children).await?;
+            index.push_str(&format!("040000 tree {subtree}\t{name}\n"));
+        }
+        for line in files {
+            index.push_str(&line);
+        }
+        let out = crate::git::manifest::run_git_stdin(
+            &[git_dir, "mktree", "--missing"],
+            index.as_bytes(),
+            &[],
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|err| {
+            PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}"))
+        })?;
+        String::from_utf8(out)
+            .map(|tree| tree.trim().to_string())
+            .map_err(|err| {
+                PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}"))
+            })
+    })
 }
 
 /// The hosted Noite client: loopback `/v2` with the service grant.
@@ -960,7 +1020,11 @@ impl NoitePlatform {
         let git_dir = format!("--git-dir={}", bare.display());
         let mut fetched: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        if let Some(base) = base_sha.as_deref() {
+        // Content reads go through the caller's revision (a draft ref when
+        // the base is one), never the resolved sha alone: a draft-only
+        // commit is invisible to Noite's sha reads.
+        let read_rev = base_rev.or(base_sha.as_deref());
+        if base_sha.is_some() {
             for path in &content_paths {
                 let content = self
                     .read_file(
@@ -969,7 +1033,7 @@ impl NoitePlatform {
                             slug: project.slug.clone(),
                             noite_project_id: project.noite_project_id.clone(),
                         },
-                        Some(base),
+                        read_rev,
                         path,
                         label,
                     )
@@ -1015,41 +1079,40 @@ impl NoitePlatform {
                 fetched.insert(path.clone(), blob.trim().to_string());
             }
         }
-        let mut index = String::new();
-        for entry in &entries {
-            let mode = if entry.mode.is_empty() {
-                "100644"
-            } else {
-                entry.mode.as_str()
-            };
-            let blob = fetched
-                .get(&entry.path)
-                .map(String::as_str)
-                .unwrap_or_else(|| {
-                    if entry.sha.is_empty() {
-                        // Servers always send the blob id; the placeholder only
-                        // covers a hypothetical omission on paths no op reads.
-                        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-                    } else {
-                        entry.sha.as_str()
-                    }
-                });
-            index.push_str(&format!("{mode} blob {blob}\t{}\n", entry.path));
-        }
-        let tree = crate::git::manifest::run_git_stdin(
-            &[&git_dir, "mktree"],
-            index.as_bytes(),
-            &[],
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .map_err(|err| PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}")))
-        .and_then(|out| {
-            String::from_utf8(out).map_err(|err| {
-                PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}"))
+        // Only the content paths were fetched. Every other entry keeps the
+        // server's own blob id so `expect_blob` compares the pins the server
+        // would; the object itself need not exist here (`--missing`), and no
+        // op reads it — writes carry their bytes, deletes/moves only need the
+        // entry, and anything that needs base text is in `content_paths`.
+        let tree_entries: Vec<(Vec<String>, String, String)> = entries
+            .iter()
+            .map(|entry| {
+                let mode = if entry.mode.is_empty() {
+                    "100644"
+                } else {
+                    entry.mode.as_str()
+                };
+                let blob = fetched
+                    .get(&entry.path)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| {
+                        if entry.sha.is_empty() {
+                            // Servers always send the blob id; the placeholder
+                            // only covers a hypothetical omission on paths no
+                            // op reads.
+                            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+                        } else {
+                            entry.sha.as_str()
+                        }
+                    });
+                (
+                    entry.path.split('/').map(str::to_string).collect(),
+                    mode.to_string(),
+                    blob.to_string(),
+                )
             })
-        })?;
-        let tree = tree.trim().to_string();
+            .collect();
+        let tree = seed_tree(&git_dir, tree_entries).await?;
         // The synthetic parent the ops apply against (the server parents
         // the real commit on the resolved base itself).
         let synth = if base_sha.is_some() {
@@ -1660,8 +1723,16 @@ impl Platform for NoitePlatform {
 impl NoitePlatform {
     /// Commit `req`'s ops onto `refs/drafts/<draft>`, materialized exactly
     /// like [`Platform::commit_direct`]. The first commit parents on
-    /// `parent` (the main tip the draft was staged against, so a moved
-    /// main fails fast); later commits CAS on the draft tip itself.
+    /// Commit the op list onto the server draft, CAS'd on its current tip
+    /// (or on the caller's base for a first draft commit).
+    ///
+    /// Noite's commits API cannot yet advance an existing draft ref: the
+    /// CAS reads `git show-ref --heads --tags`, which never lists a draft,
+    /// so a second draft commit is treated as a create and refused as
+    /// `tip moved` (reported upstream). Drafts are one commit per stage
+    /// until that lands; reads go through `refs/drafts/<id>` because a
+    /// draft-only sha is not readable (`resolve_user_ref` allows only
+    /// commits a branch or tag reaches).
     pub async fn commit_draft(
         &self,
         project: &ProjectRef,
@@ -1672,11 +1743,18 @@ impl NoitePlatform {
     ) -> Result<CommitResult, PlatformError> {
         let id = Self::hosted_id(project)?.to_string();
         let draft_ref = format!("refs/drafts/{draft}");
-        let tip = match self.fetch_tree(project, Some(&draft_ref), label).await? {
-            Some((sha, _)) => Some(sha),
-            None => None,
+        let tip = self
+            .fetch_tree(project, Some(&draft_ref), label)
+            .await?
+            .map(|(sha, _)| sha);
+        // Base reads go through the draft ref, not the tip sha: Noite only
+        // serves a raw sha that a branch or tag reaches, and a draft-only
+        // commit is reachable from `refs/drafts/<id>` alone.
+        let base_rev = if tip.is_some() {
+            Some(draft_ref.as_str())
+        } else {
+            req.base.as_deref()
         };
-        let base_rev = tip.as_deref().or(req.base.as_deref());
         let (material, _) = self
             .materialize(project, req, base_rev, tip.is_none(), label)
             .await?;
@@ -1775,6 +1853,88 @@ impl NoitePlatform {
         Ok(DeploymentInfo::from_attempt(&attempt))
     }
 
+    /// The newest deployments across production and preview targets, newest
+    /// first (the `deploy_status` no-id branch and the rollback prefix
+    /// search page through these). Status reads are `project:read` on
+    /// Noite. The cap is Noite's page ceiling (100).
+    pub async fn list_deployments(
+        &self,
+        project: &ProjectRef,
+        limit: u16,
+        label: &str,
+    ) -> Result<Vec<DeploymentInfo>, PlatformError> {
+        Ok(self
+            .attempt_page(project, limit, label)
+            .await?
+            .iter()
+            .map(DeploymentInfo::from_attempt)
+            .collect())
+    }
+
+    /// The raw attempt page: the callers that filter by target
+    /// ([`Self::production_attempt_for`]) need the row's source ref, which
+    /// [`DeploymentInfo`] does not carry.
+    async fn attempt_page(
+        &self,
+        project: &ProjectRef,
+        limit: u16,
+        label: &str,
+    ) -> Result<Vec<NoiteAttempt>, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let limit_s = limit.clamp(1, 100).to_string();
+        let page: NoiteDeploymentPage = self
+            .get_json(
+                &format!("/v2/projects/{id}/deployments"),
+                &[("limit", limit_s.as_str())],
+                &grant.bearer,
+            )
+            .await?;
+        Ok(page.deployments)
+    }
+
+    /// The production attempt driving `sha`, if the project already has
+    /// one. Publishing `main` (a commit, a promote, a rollback's restore
+    /// commit) makes Noite deploy the moved tip by itself, so the attempt
+    /// is usually already there — in flight, or already finished. Newest
+    /// first over Noite's page ceiling (100): the attempt this call cares
+    /// about is at most a few rows old, because it was queued for the
+    /// write that just landed.
+    pub async fn production_attempt_for(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        label: &str,
+    ) -> Result<Option<DeploymentInfo>, PlatformError> {
+        Ok(self
+            .attempt_page(project, 100, label)
+            .await?
+            .iter()
+            .find(|attempt| {
+                attempt.sha == sha && attempt.source_ref.as_deref() == Some("production")
+            })
+            .map(DeploymentInfo::from_attempt))
+    }
+
+    /// The attempt that deploys `sha` on production, joining one Noite
+    /// already queued and triggering only when there is none. This is what
+    /// keeps one production deployment per change: Noite coalesces a
+    /// repeated trigger only while an attempt is in flight, so triggering
+    /// again after the automatic deploy finished would queue a second
+    /// build of the same sha and supersede the first.
+    pub async fn ensure_production_deploy(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        key: &str,
+        label: &str,
+    ) -> Result<DeploymentInfo, PlatformError> {
+        if let Some(info) = self.production_attempt_for(project, sha, label).await? {
+            return Ok(info);
+        }
+        self.trigger_deploy(project, sha, key, label).await
+    }
+
     /// The newest deployment across production and preview targets, for
     /// callers that hold no deploy id (the `deploy_status` without one).
     /// `None` before the first deploy.
@@ -1783,21 +1943,27 @@ impl NoitePlatform {
         project: &ProjectRef,
         label: &str,
     ) -> Result<Option<DeploymentInfo>, PlatformError> {
-        let id = Self::hosted_id(project)?;
-        let grant = self.read_grant(project, label).await?;
-        let page: NoiteDeploymentPage = self
-            .get_json(
-                &format!("/v2/projects/{id}/deployments"),
-                &[("limit", "1")],
-                &grant.bearer,
-            )
-            .await?;
-        Ok(page
-            .deployments
+        Ok(self
+            .list_deployments(project, 1, label)
+            .await?
             .into_iter()
-            .next()
-            .as_ref()
-            .map(DeploymentInfo::from_attempt))
+            .next())
+    }
+
+    /// The tip of one server draft ref (`refs/drafts/<draft>`), or `None`
+    /// when the draft is gone (never created, already promoted, or
+    /// discarded out of band). Reads the tree and keeps only the sha.
+    pub async fn draft_tip(
+        &self,
+        project: &ProjectRef,
+        draft: &str,
+        label: &str,
+    ) -> Result<Option<String>, PlatformError> {
+        let draft_ref = format!("refs/drafts/{draft}");
+        Ok(self
+            .fetch_tree(project, Some(&draft_ref), label)
+            .await?
+            .map(|(sha, _)| sha))
     }
 
     /// Create (idempotently) the preview target for `source_ref` — a
@@ -2438,5 +2604,259 @@ mod tests {
         assert_eq!(hits[0].after, vec!["needle two".to_string()]);
         assert_eq!(hits[1].before, vec!["needle one".to_string()]);
         assert_eq!(hits[1].after, vec!["twelve".to_string()]);
+    }
+
+    /// Path-routed JSON stub: records every request line, answers by path
+    /// prefix (query ignored), 404s the rest. The grant route mints the
+    /// stub bearer so cached-grant paths work unchanged.
+    async fn spawn_route_stub(
+        routes: Vec<(String, u16, String)>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<tokio::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seen: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        // The probe reads through this clone; the server task moves `seen`.
+        let recorded = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let routes = routes.clone();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut head = Vec::new();
+                    let body_len = loop {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&head[..end]);
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("content-length:")
+                                        .or_else(|| line.strip_prefix("Content-Length:"))
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            break (end + 4) + len;
+                        }
+                    };
+                    let mut taken = head.len();
+                    while taken < body_len {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        taken += n;
+                    }
+                    let request_line = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().await.push(request_line.clone());
+                    let target = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    let method = request_line.split_whitespace().next().unwrap_or_default();
+                    let path = target.split('?').next().unwrap_or_default().to_string();
+                    let method_path = format!("{method} {path}");
+                    let (status, body) = routes
+                        .iter()
+                        .find(|(prefix, _, _)| method_path.starts_with(prefix.as_str()))
+                        .map(|(_, status, body)| (*status, body.clone()))
+                        .unwrap_or((404, r#"{"message":"no stub route"}"#.to_string()));
+                    let reason = match status {
+                        200 => "OK",
+                        201 => "Created",
+                        _ => "Error",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, recorded, server)
+    }
+
+    /// The write-path list/tip/rollback shapes against the stub: the list
+    /// maps attempts onto the Outer vocabulary, the draft tip reads the
+    /// draft ref's tree, and the rollback's deployment rides on the
+    /// attempt `id` (fail-before: the first cut decoded `deployId` and
+    /// lost the deploy to poll).
+    #[tokio::test]
+    async fn write_paths_hit_the_documented_shapes() {
+        let sha = "a".repeat(40);
+        let attempt = format!(
+            r#"{{"id":"dep-1","sha":"{sha}","status":"serving","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}"#
+        );
+        let tree = format!(r#"{{"sha":"{sha}","files":[],"truncated":false}}"#);
+        let (addr, seen, server) = spawn_route_stub(vec![
+            (
+                "POST /v2/grants".to_string(),
+                200,
+                r#"{"bearer":"stub-bearer"}"#.to_string(),
+            ),
+            (
+                "GET /v2/projects/p-1/deployments".to_string(),
+                200,
+                format!(r#"{{"deployments":[{attempt}]}}"#),
+            ),
+            ("GET /v2/projects/p-1/tree".to_string(), 200, tree),
+            (
+                "POST /v2/projects/p-1/rollback".to_string(),
+                200,
+                format!(r#"{{"sha":"{sha}","id":"dep-9"}}"#),
+            ),
+        ])
+        .await;
+        let platform = NoitePlatform::for_tests(&format!("http://{addr}"));
+        let project = ProjectRef {
+            app_id: "app-1".to_string(),
+            slug: "groceries".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        };
+        let listed = tokio::time::timeout(
+            TEST_TIMEOUT,
+            platform.list_deployments(&project, 100, "mcp:test"),
+        )
+        .await
+        .expect("list must finish")
+        .expect("list must succeed");
+        assert_eq!(listed.len(), 1, "the stub serves one attempt");
+        assert_eq!(listed[0].deploy_id, "dep-1");
+        assert_eq!(listed[0].sha, sha);
+        assert_eq!(listed[0].status, "success", "serving maps to success");
+        let tip =
+            tokio::time::timeout(TEST_TIMEOUT, platform.draft_tip(&project, "d1", "mcp:test"))
+                .await
+                .expect("tip must finish")
+                .expect("tip must succeed");
+        assert_eq!(tip.as_deref(), Some(sha.as_str()));
+        let restored = tokio::time::timeout(
+            TEST_TIMEOUT,
+            crate::platform::Platform::rollback(&platform, &project, &sha, "t", "t@e", "mcp:test"),
+        )
+        .await
+        .expect("rollback must finish")
+        .expect("rollback must succeed");
+        assert_eq!(restored.sha, sha);
+        assert_eq!(
+            restored.deploy_id.as_deref(),
+            Some("dep-9"),
+            "the rollback deployment rides on the attempt id"
+        );
+        let seen = seen.lock().await.join("\n");
+        for route in [
+            "GET /v2/projects/p-1/deployments?limit=100 ",
+            "GET /v2/projects/p-1/tree?ref=refs%2Fdrafts%2Fd1 ",
+            "POST /v2/projects/p-1/rollback ",
+        ] {
+            assert!(seen.contains(route), "stub never saw {route}:\n{seen}");
+        }
+        server.abort();
+    }
+
+    /// A deploy asked for after Noite already queued or finished one for the
+    /// same sha must join that attempt: a bare repeat trigger only coalesces
+    /// while an attempt is in flight, so it would queue a second build once
+    /// the automatic deploy finished. The filter is production-only, so a
+    /// preview attempt for the same sha is never joined, and a missing
+    /// production attempt still triggers.
+    #[tokio::test]
+    async fn deploys_join_a_finished_production_attempt_instead_of_triggering() {
+        let sha = "b".repeat(40);
+        let other = "c".repeat(40);
+        let attempt = |id: &str, sha: &str, source: &str, status: &str| {
+            format!(
+                r#"{{"id":"{id}","sha":"{sha}","sourceRef":"{source}","status":"{status}","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}}"#
+            )
+        };
+        let page = format!(
+            r#"{{"deployments":[{},{},{}]}}"#,
+            attempt("preview-1", &sha, "refs/heads/preview", "serving"),
+            attempt("dep-old", &other, "production", "serving"),
+            attempt("dep-joined", &sha, "production", "serving"),
+        );
+        let (addr, seen, server) = spawn_route_stub(vec![
+            (
+                "POST /v2/grants".to_string(),
+                200,
+                r#"{"bearer":"stub-bearer"}"#.to_string(),
+            ),
+            (
+                "GET /v2/projects/p-1/deployments".to_string(),
+                200,
+                page.clone(),
+            ),
+            (
+                "POST /v2/projects/p-1/deployments".to_string(),
+                200,
+                attempt("dep-new", &sha, "production", "queued"),
+            ),
+        ])
+        .await;
+        let platform = NoitePlatform::for_tests(&format!("http://{addr}"));
+        let project = ProjectRef {
+            app_id: "app-1".to_string(),
+            slug: "groceries".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        };
+        let joined = tokio::time::timeout(
+            TEST_TIMEOUT,
+            platform.ensure_production_deploy(&project, &sha, "key-1", "mcp:test"),
+        )
+        .await
+        .expect("ensure must finish")
+        .expect("ensure must succeed");
+        assert_eq!(
+            joined.deploy_id, "dep-joined",
+            "the finished production attempt must be joined, not redeployed"
+        );
+        let seen_log = seen.lock().await.join("\n");
+        assert!(
+            !seen_log.contains("POST /v2/projects/p-1/deployments "),
+            "a joined deploy must not trigger: {seen_log}"
+        );
+
+        // No production attempt for this sha: ensure triggers one.
+        let missing = "d".repeat(40);
+        let triggered = tokio::time::timeout(
+            TEST_TIMEOUT,
+            platform.ensure_production_deploy(&project, &missing, "key-2", "mcp:test"),
+        )
+        .await
+        .expect("ensure must finish")
+        .expect("ensure must trigger");
+        assert_eq!(triggered.deploy_id, "dep-new");
+        let seen_log = seen.lock().await.join("\n");
+        assert!(
+            seen_log.contains("POST /v2/projects/p-1/deployments "),
+            "a sha with no attempt must trigger one: {seen_log}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn rollback_without_an_attempt_id_decodes_to_none() {
+        let parsed: NoiteRollback =
+            serde_json::from_str(r#"{"sha":"abc"}"#).expect("legacy rollback shape");
+        assert_eq!(parsed.sha, "abc");
+        assert_eq!(parsed.deploy_id, None);
     }
 }

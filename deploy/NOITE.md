@@ -388,8 +388,13 @@ Everything in this section exists in slice 1:
   noite-flagged app hosts (HTTP streaming, WebSocket upgrades, Host
   preserved, attested client IP). Both stay behind the cache/exposure gate
   above.
-- Still planned: deploy/commit/data/observe through the adapter, console
-  rewiring, Noite usage-feed quota inputs, and moving the ingress rule.
+- Implemented across the read/write slices: code reads (slice 2) and the
+  write tools (commit, stage, check, ship, deploy_status, rollback,
+  add_example) route through the platform, and data/config/observe have
+  their own adapter slices (see the deltas below).
+- Still planned: console rewiring, Noite usage-feed quota inputs, moving
+  the ingress rule, and proxy-forwarded Outer gates (visitor-gate/password,
+  adults-only, private/locked, storage freeze) until forwarding lands.
 
 ## Read deltas (slice 2)
 
@@ -434,6 +439,69 @@ Same output shapes, thinner data — all verified against Noite main
    or a `..` spelling alongside `...`) would let the shared diff/compare
    match native verbatim for divergent bases.
 
+
+## Write deltas (slice 3)
+
+`check`, `ship` (+ `discard`), `deploy_status`, `rollback_to` and
+`add_example` route through the platform for Noite apps with identical
+output keys. Verified against Noite main (`api/farol_commits.rs`,
+`api/farol_projects.rs`, `api/farol_ops.rs`, `host/forge.rs`,
+`host/loop.rs`, `deployment_target/store.rs`):
+
+- Promote deploys on its own: `POST …/promote` moves main through
+  `publish_refname`, which sends the tip notify that `drain_tip` turns
+  into a production deploy (unless stopped, busy, or auto-paused).
+  `ship` then asks for the production attempt already driving the sha
+  (`GET …/deployments`, filtered to `sourceRef: production`) and polls
+  it; it triggers explicitly only when no attempt exists. That join — not
+  the trigger — is what keeps one deploy per ship: `advance_desired`
+  coalesces a repeated trigger only while an attempt is in flight, so a
+  trigger sent after the automatic deploy finished would queue a second
+  build of the same sha. A concurrent automatic deploy either coalesces
+  onto the trigger or skips once the sha serves, so there is never none.
+- `ship` preserves per-stage draft commits in history; native squashes to
+  one commit. A main that moved under the draft rebuilds the server draft
+  from the full local op list onto the fresh tip and retries the promote
+  once (the native rebase); ops that no longer apply answer `conflict`
+  with the current sha.
+- `commit`, `add_example` and a rollback's restore commit use the same
+  join (publishing main notifies the tip), so every write path answers
+  with the one production deployment of its sha.
+- A server draft holds one commit per stage for now: Noite's commit CAS
+  reads `git show-ref --heads --tags`, which never lists a draft, so a
+  second commit to an existing draft ref is refused as `tip moved`
+  (reported upstream; advancing a draft atomically lands in Noite).
+  A draft-only sha is also invisible to sha-based tree/file reads
+  (`resolve_user_ref` allows only commits a branch or tag reaches), so
+  `check {diff: true}` names `refs/drafts/<id>` for the head.
+- `check` builds the draft tip as an ephemeral preview target and deletes
+  the target once the build settles or the tool wait lapses. No system
+  prompt change: `build_ms_charged` is 0 (the build runs server-side and
+  nothing is charged locally) and `lockfile_refreshed` is false.
+  `check {diff: true}` diffs base head to server draft tip; a fresh-repo
+  draft (no base) shows the tip commit itself.
+- `deploy_status` without an id serves the latest deployment plus the
+  recent five (same keys as the native branch). Attempt ids resolve on
+  their own, so `preview: true` only scopes native rows. No success URL
+  is stored for preview attempts: the live app URL is served.
+- `rollback_to` matches the target by sha prefix over the recent hundred
+  attempts (native matches over all deploy rows); a prefix matching
+  outside that window reads as not-deployed. The server pins the rejected
+  tip and drives the restore through the deploy path, so the answer
+  carries the deployment to poll — decoded from the attempt `id` (the
+  wire has no `deployId`).
+- `add_example` plans from backend reads (one listing plus one read per
+  touched file). `bun.lock` over the hosted read cap reads as missing
+  (falls back to the package.json range); any other truncated file fails
+  loudly. Migration numbers come from the listing prefix.
+- CAS mapping: a stale parent is the coded `tip_moved` 409; a stale blob
+  pin is the coded `blob_conflict` 409. The fast-forward refusal from the
+  promote path is an *uncoded* 409 and is mapped adapter-side. A gone
+  server draft (never created, promoted, or discarded out of band) reads
+  as `not_found`.
+- `commit {preview: true}` keeps its Pro gate on both backends. `check`'s
+  ephemeral preview target is not plan-gated, matching the native check,
+  and is deleted after polling either way.
 
 ## Troubleshoot
 

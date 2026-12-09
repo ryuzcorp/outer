@@ -25,6 +25,223 @@ pub struct AddExampleInput {
     pub wait: Option<bool>,
 }
 
+/// The `add_example` path for Noite apps: the head tree reads through the
+/// backend (one listing plus one read per file the apply engine touches),
+/// the plan applies identically, and the result commits through the
+/// commits API and deploys through the deployments API. Output keys match
+/// the native answer.
+#[allow(clippy::too_many_arguments)]
+async fn noite_add_example(
+    ctx: &Ctx<'_>,
+    app: &crate::apps::App,
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    name: String,
+    inputs: Vec<crate::examples::apply::ExampleInput>,
+    wait: Option<bool>,
+    claim: super::Claim,
+) -> Result<Value, ToolError> {
+    use super::{MovedHint, MCP_EXAMPLE_LABEL};
+    let started = std::time::Instant::now();
+    let caller = authed(ctx)?;
+    let author = crate::ops::noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
+    let planned = async {
+        let (head, tree) = noite_head_tree(backend, &inputs).await?;
+        // `pages/_nav.ts`, the website starter has no nav file.
+        let app_template = if tree.contains_key("pages/_nav.ts") {
+            "app"
+        } else {
+            "website"
+        };
+        crate::examples::apply::plan_apply(&tree, app_template, &inputs, &[name.as_str()])
+            .map(|plan| (head, plan))
+            .map_err(|refusal| ToolError::invalid_argument(refusal.to_string()))
+    }
+    .await;
+    let (head, plan) = match planned {
+        Ok(planned) => planned,
+        Err(err) => {
+            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
+                tracing::warn!("add_example refund failed: {refund:#}");
+            }
+            return Err(err);
+        }
+    };
+    let req = crate::platform::PendingCommit {
+        message: format!("add_example: {}", plan.added.join(", ")),
+        // Full-file writes planned from `head`: a commit that landed since
+        // would be silently overwritten, so the CAS refuses with `conflict`
+        // (current sha included) and the agent re-runs add_example.
+        base: Some(head),
+        author_name: author.name,
+        author_email: author.email,
+        changes: crate::git::CommitChanges {
+            writes: plan
+                .writes
+                .iter()
+                .map(|(path, text)| crate::git::FileWrite {
+                    path: path.clone(),
+                    body: crate::git::WriteBody::Text(text.clone()),
+                    expect_blob: None,
+                })
+                .collect(),
+            ..Default::default()
+        },
+        idempotency_key: super::write_key("example"),
+    };
+    let outcome = match backend.commit_direct(req, MCP_EXAMPLE_LABEL).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
+                tracing::warn!("add_example refund failed: {refund:#}");
+            }
+            return Err(super::platform_write_err(
+                backend,
+                MCP_EXAMPLE_LABEL,
+                e,
+                MovedHint::Commit,
+            )
+            .await);
+        }
+    };
+    let sha = outcome.sha;
+    let url = ctx.state.app_url(&app.slug);
+    // The commit published `main`, which auto-deploys on Noite: join the
+    // queued attempt instead of queueing a second build of the same sha.
+    let info = match noite
+        .ensure_production_deploy(
+            project,
+            &sha,
+            &super::write_key("deploy"),
+            MCP_EXAMPLE_LABEL,
+        )
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => {
+            // The commit exists, so the change counts even though no deploy
+            // runs: report the mapping error, like a blocked native deploy.
+            return Err(super::platform_write_err(
+                backend,
+                MCP_EXAMPLE_LABEL,
+                err,
+                MovedHint::Commit,
+            )
+            .await);
+        }
+    };
+    let deploy = super::await_noite_deploy(
+        ctx.state,
+        backend,
+        noite,
+        project,
+        Some(url.clone()),
+        &sha,
+        &info.deploy_id,
+        wait.unwrap_or(true),
+        MCP_EXAMPLE_LABEL,
+        started,
+    )
+    .await?;
+    super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
+    let quota =
+        json!({"limit": claim.limit, "used": claim.used, "resets_at": super::resets_at_utc()});
+    let summary = add_summary(&app.slug, &plan, &deploy, &url);
+    let structured = json!({
+        "commit": {"sha": sha},
+        "added": plan.added,
+        "files": plan.files,
+        "nav": plan.nav,
+        "deploy": deploy,
+        "quota": quota,
+        "next": "Customise the copy with commit; check with look_at_app.",
+    });
+    Ok(ok_deploy(
+        summary,
+        &structured["deploy"].clone(),
+        structured,
+    ))
+}
+
+/// The head sha and the tree as the apply engine sees it at that sha:
+/// every non-migration file the closure touches (with text), plus the
+/// `db/migrations/` names (numbers only), the two edited files,
+/// `package.json` and `bun.lock` — but only when some input declares
+/// minimum versions. Every read pins the sha the listing resolved, so the
+/// plan and the commit's CAS base are the same commit. An empty hosted
+/// repo reads as "no commits yet", like the native path.
+async fn noite_head_tree(
+    backend: &crate::platform::Backend,
+    inputs: &[crate::examples::apply::ExampleInput],
+) -> Result<(String, BTreeMap<String, String>), ToolError> {
+    use super::MCP_EXAMPLE_LABEL;
+    let listing = backend
+        .read_tree(None, None, MCP_EXAMPLE_LABEL)
+        .await
+        .map_err(|err| match err {
+            crate::platform::PlatformError::Api { status: 404, .. } => {
+                ToolError::not_found("app has no commits yet")
+            }
+            other => super::platform_err(other),
+        })?;
+    let head = listing.sha;
+    let mut need: BTreeSet<&str> = BTreeSet::new();
+    for input in inputs {
+        for (path, _) in &input.files {
+            need.insert(path.as_str());
+        }
+    }
+    need.insert("pages/_nav.ts");
+    need.insert("void.config.ts");
+    need.insert("package.json");
+    let want_lock = inputs.iter().any(|input| !input.packages.is_empty());
+    if want_lock {
+        need.insert("bun.lock");
+    }
+    let mut tree = BTreeMap::new();
+    for path in need {
+        match backend
+            .read_file(Some(&head), path, MCP_EXAMPLE_LABEL)
+            .await
+        {
+            Ok(content) => {
+                // `bun.lock` reads uncapped natively: past the cap a capped
+                // read would break every apply, while a missing lockfile
+                // simply falls back to the package.json range. Any other
+                // truncation is unexpected and fails loudly.
+                if content.truncated {
+                    if path == "bun.lock" {
+                        continue;
+                    }
+                    return Err(internal(anyhow::anyhow!(
+                        "{path} exceeds the hosted read cap"
+                    )));
+                }
+                match String::from_utf8(content.bytes) {
+                    Ok(text) => {
+                        tree.insert(path.to_string(), text);
+                    }
+                    Err(_) => {
+                        return Err(ToolError::invalid_argument(format!(
+                            "{path} is not UTF-8: move it aside or convert it by hand, then retry"
+                        )));
+                    }
+                }
+            }
+            Err(err) if err.is_not_found() => {}
+            Err(err) => return Err(super::platform_err(err)),
+        }
+    }
+    // Migration numbers only: renumbered writes never collide with them.
+    for entry in &listing.files {
+        if entry.path.starts_with("db/migrations/") {
+            tree.entry(entry.path.clone()).or_insert_with(String::new);
+        }
+    }
+    Ok((head, tree))
+}
+
 pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     let caller = authed(ctx)?;
@@ -49,6 +266,13 @@ pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value,
     // A handoff refuses before the claim, so a retry costs no quota.
     super::check_no_drain(ctx.state)?;
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+    let backend = super::backend_for(ctx, &app)?;
+    if let crate::platform::Backend::Noite(noite, project) = &backend {
+        return noite_add_example(
+            ctx, &app, &backend, noite, project, input.name, inputs, input.wait, claim,
+        )
+        .await;
+    }
     let planned = async {
         let bare = super::code::mirror_for(ctx, &app.slug).await?;
         let (head, tree) = head_tree(&bare, &inputs).await?;
