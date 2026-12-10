@@ -2012,9 +2012,16 @@ impl NoitePlatform {
     ) -> Result<Option<String>, PlatformError> {
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
-        let targets: Vec<NoiteTarget> = self
+        let targets: Vec<NoiteTarget> = match self
             .get_json(&format!("/v2/projects/{id}/targets"), &[], &grant.bearer)
-            .await?;
+            .await
+        {
+            Ok(targets) => targets,
+            // A pin (or a stub) without the targets route still has
+            // `sourceRef` on each attempt; the caller falls back to that.
+            Err(err) if err.is_not_found() => return Ok(None),
+            Err(err) => return Err(err),
+        };
         Ok(targets
             .into_iter()
             .find(|target| target.kind == "production")
