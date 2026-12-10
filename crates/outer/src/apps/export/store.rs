@@ -211,6 +211,8 @@ pub enum TransferError {
     ReadLimit { key: String, limit: u64 },
     #[error("listing {prefix} failed: {detail}")]
     Listing { prefix: String, detail: String },
+    #[error("listing {prefix} exceeds the {limit}-object bound")]
+    InventoryLimit { prefix: String, limit: u64 },
     #[error("local export spool failed: {detail}")]
     Spool { detail: String },
 }
@@ -257,6 +259,13 @@ pub(crate) struct MemoryState {
     pub(crate) drop_metadata: bool,
     /// Successful PUTs, so a replay can prove it wrote nothing.
     pub(crate) puts: u64,
+    /// Emulate S3 paging for listing tests: the maximum page a request may
+    /// return. `None` pages at the S3 limit.
+    pub(crate) page_size: Option<usize>,
+    /// LIST requests served, to prove a bounded reader stops early.
+    pub(crate) list_requests: u64,
+    /// Object keys a listing actually visited.
+    pub(crate) keys_scanned: u64,
 }
 
 impl TransferStore {
@@ -321,6 +330,13 @@ impl TransferStore {
 
     /// Every object under `prefix`, paged until the store stops truncating.
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>, TransferError> {
+        self.list_bounded(prefix, u64::MAX).await
+    }
+
+    /// Every object under `prefix`, stopping as soon as more than `max`
+    /// objects exist. A bounded reader never materializes an unbounded
+    /// inventory, and an excess is a typed artifact refusal, not an outage.
+    pub async fn list_bounded(&self, prefix: &str, max: u64) -> Result<Vec<String>, TransferError> {
         match &self.backend {
             Backend::S3 { bucket, creds } => {
                 let mut out = Vec::new();
@@ -328,7 +344,10 @@ impl TransferStore {
                 loop {
                     let mut action = bucket.list_objects_v2(Some(creds));
                     action.with_prefix(prefix.to_string());
-                    action.with_max_keys(1000);
+                    let page = (max.saturating_sub(out.len() as u64))
+                        .saturating_add(1)
+                        .min(1000);
+                    action.with_max_keys(usize::try_from(page).unwrap_or(1000));
                     if let Some(token) = token.as_deref() {
                         action.with_continuation_token(token.to_string());
                     }
@@ -357,6 +376,12 @@ impl TransferStore {
                         })?;
                     for object in std::mem::take(&mut parsed.contents) {
                         out.push(object.key);
+                        if out.len() as u64 > max {
+                            return Err(TransferError::InventoryLimit {
+                                prefix: prefix.to_string(),
+                                limit: max,
+                            });
+                        }
                     }
                     token = parsed.next_continuation_token;
                     if token.is_none() {
@@ -367,13 +392,60 @@ impl TransferStore {
             }
             #[cfg(test)]
             Backend::Memory(state) => {
-                let state = state.lock().expect("memory store");
-                Ok(state
-                    .objects
-                    .keys()
-                    .filter(|key| key.starts_with(prefix))
-                    .cloned()
-                    .collect())
+                // Emulate the S3 page loop so a bounded reader can be proven
+                // to stop before materializing the whole inventory.
+                let mut state = state.lock().expect("memory store");
+                let page_size = state.page_size;
+                let mut out = Vec::new();
+                let mut cursor = prefix.to_string();
+                let mut requests = 0_u64;
+                let mut scanned = 0_u64;
+                let mut exceeded = false;
+                loop {
+                    let want = (max.saturating_sub(out.len() as u64))
+                        .saturating_add(1)
+                        .min(1000);
+                    let want = match page_size {
+                        Some(size) => want.min(size as u64),
+                        None => want,
+                    }
+                    .max(1) as usize;
+                    requests += 1;
+                    let mut page = Vec::new();
+                    for (key, _) in state.objects.range(cursor.clone()..) {
+                        if !key.starts_with(prefix) {
+                            break;
+                        }
+                        page.push(key.clone());
+                        if page.len() >= want {
+                            break;
+                        }
+                    }
+                    if page.is_empty() {
+                        break;
+                    }
+                    scanned += page.len() as u64;
+                    cursor = format!("{}\u{0}", page.last().expect("non-empty page"));
+                    for key in page {
+                        out.push(key);
+                        if out.len() as u64 > max {
+                            exceeded = true;
+                            break;
+                        }
+                    }
+                    if exceeded {
+                        break;
+                    }
+                }
+                state.list_requests += requests;
+                state.keys_scanned += scanned;
+                if exceeded {
+                    return Err(TransferError::InventoryLimit {
+                        prefix: prefix.to_string(),
+                        limit: max,
+                    });
+                }
+                Ok(out)
             }
         }
     }
@@ -386,14 +458,26 @@ impl TransferStore {
         limit: usize,
     ) -> Result<(Vec<u8>, Fetched), TransferError> {
         let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
-        let path = spool_path(key);
+        // The guard removes the directory and every file in it when it drops,
+        // including when this future is cancelled. The file is created with
+        // `create_new`, so a planted path is refused rather than truncated.
+        let dir = private_spool_dir()?;
+        let path = dir.path().join("object");
         let fetched = self.fetch_to_file_inner(key, &path, limit_u64).await?;
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|_| TransferError::Spool {
                 detail: "cannot read a bounded spool file".into(),
             })?;
-        let _ = tokio::fs::remove_file(&path).await;
+        // Injected after the actual read: the caller's post-read validation
+        // fails and the guard must still remove the bytes. Thread-local, so
+        // parallel tests cannot race.
+        #[cfg(test)]
+        if FAIL_AFTER_READ.with(|flag| flag.replace(false)) {
+            return Err(TransferError::Spool {
+                detail: "test: post-fetch read check failed".into(),
+            });
+        }
         Ok((bytes, fetched))
     }
 
@@ -510,10 +594,41 @@ impl TransferStore {
         self.fetch_to_file_inner(key, dest, u64::MAX).await
     }
 
+    /// Like [`fetch_to_file`](Self::fetch_to_file) with a hard byte cap: a
+    /// body larger than `limit` fails with `ReadLimit` instead of filling the
+    /// spool. An artifact verifier reads an object bounded by its declared
+    /// size.
+    pub async fn fetch_to_file_bounded(
+        &self,
+        key: &str,
+        dest: &Path,
+        limit: u64,
+    ) -> Result<Fetched, TransferError> {
+        self.fetch_to_file_inner(key, dest, limit).await
+    }
+
     async fn fetch_to_file_inner(
         &self,
         key: &str,
         dest: &Path,
+        limit: u64,
+    ) -> Result<Fetched, TransferError> {
+        // Create first: a pre-existing foreign file or symlink is refused by
+        // `create_new` and must survive untouched. Only a file this call
+        // created is ever removed, by the guard on error or cancellation.
+        let file = create_private_spool_file(dest)?;
+        let mut guard = SpoolFileGuard::new(dest);
+        let result = self.fetch_to_file_body(key, file, limit).await;
+        if result.is_ok() {
+            guard.disarm();
+        }
+        result
+    }
+
+    async fn fetch_to_file_body(
+        &self,
+        key: &str,
+        mut file: tokio::fs::File,
         limit: u64,
     ) -> Result<Fetched, TransferError> {
         match &self.backend {
@@ -548,12 +663,6 @@ impl TransferStore {
                         limit,
                     });
                 }
-                let mut file =
-                    tokio::fs::File::create(dest)
-                        .await
-                        .map_err(|_| TransferError::Spool {
-                            detail: "cannot create a spool file".into(),
-                        })?;
                 let mut hasher = Sha256::new();
                 let mut size = 0_u64;
                 let mut stream = resp.bytes_stream();
@@ -610,11 +719,14 @@ impl TransferStore {
                         limit,
                     });
                 }
-                tokio::fs::write(dest, &bytes)
+                file.write_all(&bytes)
                     .await
                     .map_err(|_| TransferError::Spool {
                         detail: "cannot write a spool file".into(),
                     })?;
+                file.flush().await.map_err(|_| TransferError::Spool {
+                    detail: "cannot flush a spool file".into(),
+                })?;
                 Ok(Fetched {
                     size: bytes.len() as u64,
                     sha256: sha256_hex(&bytes),
@@ -727,20 +839,37 @@ impl TransferStore {
         bytes: &[u8],
         headers: &[(String, String)],
     ) -> Result<Fetched, TransferError> {
-        let path = spool_path(key);
-        tokio::fs::write(&path, bytes)
+        // The guard removes the spool copy on success, on every error path and
+        // when the future is cancelled.
+        let dir = private_spool_dir()?;
+        let path = dir.path().join("object");
+        self.put_bytes_inner(key, &path, bytes, headers).await
+    }
+
+    async fn put_bytes_inner(
+        &self,
+        key: &str,
+        path: &Path,
+        bytes: &[u8],
+        headers: &[(String, String)],
+    ) -> Result<Fetched, TransferError> {
+        let mut file = create_private_spool_file(path)?;
+        file.write_all(bytes)
             .await
             .map_err(|_| TransferError::Spool {
                 detail: "cannot write a generated object".into(),
             })?;
+        file.flush().await.map_err(|_| TransferError::Spool {
+            detail: "cannot flush a generated object".into(),
+        })?;
+        drop(file);
         let expected = Fetched {
             size: bytes.len() as u64,
             sha256: sha256_hex(bytes),
             headers: headers.to_vec(),
         };
-        self.put_file(key, &path, expected.size, headers).await?;
+        self.put_file(key, path, expected.size, headers).await?;
         self.verify(key, &expected).await?;
-        let _ = tokio::fs::remove_file(&path).await;
         Ok(expected)
     }
 
@@ -900,23 +1029,141 @@ async fn read_bounded(
     Ok(body)
 }
 
-fn spool_path(key: &str) -> std::path::PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let name = key
-        .rsplit('/')
-        .next()
-        .unwrap_or("object")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(64)
-        .collect::<String>();
-    std::env::temp_dir().join(format!(
-        "outer-export-{}-{stamp}-{name}",
-        std::process::id()
-    ))
+/// A tempfile builder whose directories are created 0700 in the first place
+/// (never chmodded afterwards). Callers verify the mode and fail closed.
+pub(crate) fn private_dir_builder(prefix: &str) -> tempfile::Builder<'_, '_> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+}
+
+/// A random, owner-only spool directory under `base`. The guard removes the
+/// directory and its files when it drops, including on cancellation. The mode
+/// is verified (never chmodded): a runtime that cannot give 0700 fails closed.
+fn private_spool_dir_in(base: &Path) -> Result<tempfile::TempDir, TransferError> {
+    let dir = private_dir_builder("outer-spool-")
+        .tempdir_in(base)
+        .map_err(|_| TransferError::Spool {
+            detail: "cannot create a private spool directory".into(),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path())
+            .map_err(|_| TransferError::Spool {
+                detail: "cannot inspect a private spool directory".into(),
+            })?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o700 {
+            return Err(TransferError::Spool {
+                detail: "private spool directory mode is not 0700".into(),
+            });
+        }
+    }
+    Ok(dir)
+}
+
+fn private_spool_dir() -> Result<tempfile::TempDir, TransferError> {
+    private_spool_dir_in(&spool_base())
+}
+
+/// The spool root. Tests may pin a private base; production uses the OS
+/// temporary directory, but each call gets a fresh random 0700 child.
+fn spool_base() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(base) = SPOOL_BASE.with(|slot| slot.borrow().clone()) {
+        return base;
+    }
+    std::env::temp_dir()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SPOOL_BASE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_spool_base(base: Option<std::path::PathBuf>) {
+    SPOOL_BASE.with(|slot| *slot.borrow_mut() = base);
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_AFTER_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_after_read() {
+    FAIL_AFTER_READ.with(|flag| flag.set(true));
+}
+
+/// Create a spool file that only the owner can read. `create_new` refuses any
+/// pre-existing path (including a planted symlink or foreign file) instead of
+/// truncating it, `O_NOFOLLOW` refuses a final-component symlink explicitly,
+/// and the mode is verified rather than chmodded afterwards.
+fn create_private_spool_file(path: &Path) -> Result<tokio::fs::File, TransferError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|_| TransferError::Spool {
+        detail: "cannot create a spool file".into(),
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let metadata = file.metadata().map_err(|_| TransferError::Spool {
+            detail: "cannot inspect a spool file".into(),
+        })?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(TransferError::Spool {
+                detail: "spool file is not owner-only".into(),
+            });
+        }
+    }
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// Removes a spool file on drop unless disarmed. Constructed only after the
+/// file was created by this process, so a foreign pre-existing path is never
+/// deleted, including when the read future is cancelled.
+struct SpoolFileGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl SpoolFileGuard {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SpoolFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Stream a file as a reqwest body without buffering it.
@@ -1021,5 +1268,183 @@ mod tests {
             .put_bytes("root/object", b"x", &headers)
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_spool_dirs_are_0700_and_removed_on_drop() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = private_spool_dir_in(base.path()).unwrap();
+        assert_eq!(mode(dir.path()), 0o700);
+        std::fs::write(dir.path().join("tenant"), b"secret").unwrap();
+        drop(dir);
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_symlink_or_foreign_file_is_refused_not_truncated() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let victim = base.path().join("victim");
+        std::fs::write(&victim, b"do not touch").unwrap();
+        let link = base.path().join("link");
+        symlink(&victim, &link).unwrap();
+        assert!(create_private_spool_file(&link).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not touch");
+
+        let existing = base.path().join("existing");
+        std::fs::write(&existing, b"keep").unwrap();
+        assert!(create_private_spool_file(&existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stale_pid_named_spool_directory_is_never_reused() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = tempfile::tempdir().unwrap();
+        let stale = base
+            .path()
+            .join(format!("outer-transfer-{}", std::process::id()));
+        std::fs::create_dir(&stale).unwrap();
+        std::fs::write(stale.join("marker"), b"stale").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let dir = private_spool_dir_in(base.path()).unwrap();
+        assert_ne!(dir.path(), stale);
+        assert_eq!(mode(dir.path()), 0o700);
+        assert_eq!(std::fs::read(stale.join("marker")).unwrap(), b"stale");
+        assert_eq!(mode(&stale), 0o777);
+    }
+
+    #[tokio::test]
+    async fn put_bytes_removes_its_spool_copy_on_success_and_failure() {
+        let base = tempfile::tempdir().unwrap();
+        set_spool_base(Some(base.path().to_path_buf()));
+        let store = TransferStore::memory(locator("artifacts"));
+        let headers = vec![("content-type".to_string(), "text/plain".to_string())];
+        store.put_bytes("root/a", b"body", &headers).await.unwrap();
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_none());
+        store
+            .memory_state()
+            .lock()
+            .unwrap()
+            .fail_puts
+            .insert("root/b".to_string());
+        assert!(store.put_bytes("root/b", b"body", &headers).await.is_err());
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_none());
+        set_spool_base(None);
+    }
+
+    #[tokio::test]
+    async fn fetch_bounded_cleans_up_when_the_read_fails_after_fetch() {
+        let base = tempfile::tempdir().unwrap();
+        set_spool_base(Some(base.path().to_path_buf()));
+        let store = TransferStore::memory(locator("artifacts"));
+        let headers = vec![("content-type".to_string(), "text/plain".to_string())];
+        store.put_bytes("root/a", b"body", &headers).await.unwrap();
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_none());
+
+        fail_after_read();
+        let err = store.fetch_bounded("root/a", 1024).await.unwrap_err();
+        assert!(matches!(err, TransferError::Spool { .. }));
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_none());
+        set_spool_base(None);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_spool_owner_removes_its_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let base_path = base.path().to_path_buf();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let dir = private_spool_dir_in(&base_path).unwrap();
+            tokio::fs::write(dir.path().join("tenant"), b"secret")
+                .await
+                .unwrap();
+            let _ = ready_tx.send(());
+            futures::future::pending::<()>().await;
+        });
+        ready_rx.await.unwrap();
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_some());
+        task.abort();
+        let _ = task.await;
+        assert!(std::fs::read_dir(base.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_to_file_never_deletes_a_foreign_destination() {
+        let base = tempfile::tempdir().unwrap();
+        let store = TransferStore::memory(locator("artifacts"));
+        let headers = vec![("content-type".to_string(), "text/plain".to_string())];
+        store.put_bytes("root/a", b"body", &headers).await.unwrap();
+
+        let foreign = base.path().join("foreign");
+        std::fs::write(&foreign, b"keep me").unwrap();
+        assert!(matches!(
+            store.fetch_to_file("root/a", &foreign).await,
+            Err(TransferError::Spool { .. })
+        ));
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep me");
+
+        let victim = base.path().join("victim");
+        std::fs::write(&victim, b"also keep").unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(store.fetch_to_file("root/a", &link).await.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"also keep");
+
+        // A successful public read leaves the created file for the caller.
+        let fresh = base.path().join("fresh");
+        store.fetch_to_file("root/a", &fresh).await.unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"body");
+    }
+
+    #[tokio::test]
+    async fn list_bounded_stops_before_materializing_past_the_cap() {
+        let store = TransferStore::memory(locator("artifacts"));
+        store.memory_state().lock().unwrap().page_size = Some(3);
+        let headers = vec![("content-type".to_string(), "text/plain".to_string())];
+        for index in 0..20 {
+            store
+                .put_bytes(&format!("root/{index:02}"), b"x", &headers)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            store.list_bounded("root/", 5).await,
+            Err(TransferError::InventoryLimit { limit: 5, .. })
+        ));
+        let memory = store.memory_state();
+        let state = memory.lock().unwrap();
+        assert_eq!(state.keys_scanned, 6, "one past the cap, not all 20 keys");
+        assert_eq!(
+            state.list_requests, 2,
+            "stops at the first page past the cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_bounded_refuses_one_object_past_the_cap() {
+        let store = TransferStore::memory(locator("artifacts"));
+        let headers = vec![("content-type".to_string(), "text/plain".to_string())];
+        for key in ["root/a", "root/b", "root/c"] {
+            store.put_bytes(key, b"x", &headers).await.unwrap();
+        }
+        assert_eq!(store.list_bounded("root/", 3).await.unwrap().len(), 3);
+        assert!(matches!(
+            store.list_bounded("root/", 2).await,
+            Err(TransferError::InventoryLimit { limit: 2, .. })
+        ));
     }
 }
