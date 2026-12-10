@@ -9,7 +9,8 @@ then activates and verifies the destination before pointing Outer's row at it.
 There is no MCP tool or console route. Nothing runs unless an operator invokes
 a command for one slug, and source data is never deleted.
 
-Migration `0014_app_migration_journal.sql` adds:
+Migrations `0014_app_migration_journal.sql` through
+`0017_app_data_intent.sql` add:
 
 | Object | Purpose |
 |---|---|
@@ -17,6 +18,7 @@ Migration `0014_app_migration_journal.sql` adds:
 | `app_migration_event` | Append-only phase log with a timestamp and a short detail. |
 | `app_migration_effect` | Idempotent external-effect log keyed by `(operation_id, effect_key)`. A resumed operation checks this key instead of repeating a completed effect. |
 | `app_write_lease` | Admission leases a writer holds until its final write. The fence drains by waiting for non-expired leases. |
+| `app_data_intent` | One create-only row per admitted native console R2 `put`/`delete`, armed in the same immediate transaction that re-reads `app.migration_state` and cleared only on a definitive acknowledgement (or a spawn failure). No key, bucket, body, credential or destination is stored. Migration `0017_app_data_intent.sql`. |
 | `app.migration_state` | The durable admission marker: `none`, `migrating`, `complete` or `failed`. |
 
 ## Invariants
@@ -91,8 +93,9 @@ Phases and gates, in order:
    only exit 0 certifies; exit 4 is a Handoff and fails the operation. The
    fence and the operation stay in place on failure.
 3. `stopped`: wait for every admitted write lease to drain (deploys take one
-   for their whole run), refuse an in-flight deploy, and re-certify the
-   journal's `stop_exit_code = 0` on the far side of the drain, then copy.
+   for their whole run), refuse an in-flight deploy, refuse while any console
+   R2 mutation intent is unsettled, and re-certify the journal's
+   `stop_exit_code = 0` on the far side of the drain, then copy.
 4. Copy: `fleets/{slug}/cells/**` (blank `own.json` per materialized cell at
    the source epoch), `r2/**`, `kv/blobs/**`, `kv/blobs-v2/**`, a
    `git bundle --all`, `project.json` (limits, state, plaintext env — Outer has
@@ -109,6 +112,39 @@ Phases and gates, in order:
    `ExportReceipt` JSON is stored too, and the operation reaches `exported`.
    A replay verifies the manifest in the artifact store and returns that
    receipt without copying anything.
+
+### Console R2 mutation intents
+
+This slice closes the native console R2 seam only. The console's bucket
+browser calls `cello r2 put` / `cello r2 delete` directly against
+`fleets/{slug}/r2/` through scoped credentials; stopping the fleet does not
+settle a child that is already running. Every such mutation therefore passes
+one choke point:
+
+1. After local key/bucket/header validation and before the child starts, a
+   create-only `app_data_intent` row is armed in one `BEGIN IMMEDIATE`
+   transaction that re-reads `app.migration_state`. Only a `none` marker
+   admits; `migrating`, `complete`, `failed` or a missing app refuses without
+   starting a child. The console answers a typed `409 conflict` for a fenced
+   app (`WriteDenied::Migrating`), not a store error.
+2. A definitive child success deletes exactly that row. A spawn failure, the
+   only failure that proves no request was sent, also deletes it. Every other
+   outcome — timeout, signal, non-zero exit, dropped HTTP request, killed
+   process, restart, lost response — leaves the row armed on purpose.
+3. The export's `stopped` phase refuses while `COUNT(*) > 0`. `set_fence` is
+   an immediate transaction guarded on `migration_state = 'none'` and `arm`
+   re-reads the same marker, so whichever commits first orders the other: the
+   fence is durable before the zero read, and no new intent can appear after
+   it. A concurrent clear only means an already-admitted child got its
+   definitive acknowledgement.
+
+This is a hard block, not a resolution mechanism. A stuck row may represent a
+write the store accepted with a lost response; no TTL, list/HEAD read,
+unfence, resume or operator force-forget clears it, and this slice does not
+claim whole-source atomicity. Resolving such an intent against the certified
+snapshot remains an operator investigation outside this command; do not treat
+an unfenced, serving app as certified. Hosted (Noite) R2 mutations are not
+gated here: they have their own runner-side barrier in Noite #449.
 
 D1 declarations come from the live deployed manifest's
 `raw_metadata.bindings` (the same reader the migrate order uses). Each

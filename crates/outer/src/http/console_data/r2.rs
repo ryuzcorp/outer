@@ -10,7 +10,11 @@
 //! `r2_buckets` instead of the runner's app registry.
 //!
 //! Reads work on a sleeping fleet (S3 + bucket-direct cello calls need no
-//! running node). Every write is audited (`r2_put`, `r2_delete`).
+//! running node). Every write is audited (`r2_put`, `r2_delete`) and every
+//! native write passes one admission choke point: a durable
+//! [`crate::apps::data_intent`] row is armed before the `cello r2` child
+//! starts, so a fenced app is refused and an unsettled remote write blocks a
+//! later export certification. Hosted apps keep their Noite path uncoupled.
 
 use std::time::Duration;
 
@@ -24,6 +28,8 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use super::{cello_env, console_app, run_cello, scoped_creds, scoped_s3};
+use crate::apps::data_intent::{self, Operation};
+use crate::apps::migration::WriteDenied;
 use crate::platform::data as pdata;
 
 /// R2's own key bound (1..=1024 bytes).
@@ -578,6 +584,19 @@ fn status_for(msg: &str, user_message: &str) -> Response {
     }
 }
 
+/// A refused native mutation keeps its typed meaning: a fenced app is a 409
+/// conflict (retrying cannot help until the move ends) and a vanished app is
+/// a 404. Store failures stay on the generic backend path.
+fn mutation_refusal(error: &anyhow::Error) -> Option<Response> {
+    match error.downcast_ref::<WriteDenied>()? {
+        WriteDenied::Migrating { .. } => Some(super::conflict(
+            "this app is being moved; R2 mutations are refused until the operation ends",
+        )),
+        WriteDenied::UnknownApp(_) => Some(super::missing("app not found")),
+        WriteDenied::Internal(_) => None,
+    }
+}
+
 async fn api_buckets(
     Path(slug): Path<String>,
     headers: HeaderMap,
@@ -1094,7 +1113,7 @@ async fn api_put(
         .await
         .map(|uploaded| uploaded as usize)
         .map_err(pdata::anyhow_mutation),
-        None => put_inner(&state, &app.slug, &query, content_type.as_deref(), &bytes).await,
+        None => put_inner(&state, &app, &query, content_type.as_deref(), &bytes).await,
     };
     match outcome {
         Ok(size) => {
@@ -1145,22 +1164,75 @@ async fn api_put(
                 admin,
             )
             .await;
-            status_for(&msg, "Couldn't upload right now. Try again.")
+            mutation_refusal(&err)
+                .unwrap_or_else(|| status_for(&msg, "Couldn't upload right now. Try again."))
+        }
+    }
+}
+
+/// The one choke point every native console R2 mutation goes through.
+///
+/// The durable intent is armed first; only then does the `cello r2` child
+/// start. `run_cello`'s future is inert until polled, so no request can leave
+/// this process before [`data_intent::arm`] committed. A definitive success
+/// clears the intent; a spawn failure (provably nothing sent) clears it too;
+/// every other failure leaves it armed on purpose. A dropped future (HTTP
+/// disconnect, cancelled task) never reaches either clear: the child is killed
+/// by `kill_on_drop`, and the armed row keeps the remote outcome ambiguous.
+async fn run_admitted_cello(
+    state: &super::AppState,
+    app_id: &str,
+    operation: Operation,
+    args: &[String],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let intent = data_intent::arm(&state.mcp.pool, app_id, operation).await?;
+    match run_cello(state, args, env, timeout).await {
+        Ok(output) => {
+            if let Err(error) = data_intent::clear(&state.mcp.pool, &intent).await {
+                tracing::warn!(
+                    app = intent.app_id(),
+                    error = %error,
+                    "R2 mutation acknowledged but its durable intent could not be cleared; it stays armed"
+                );
+            }
+            Ok(output)
+        }
+        Err(error) => {
+            if super::provably_not_started(&error) {
+                if let Err(clear_error) = data_intent::clear(&state.mcp.pool, &intent).await {
+                    tracing::warn!(
+                        app = intent.app_id(),
+                        error = %clear_error,
+                        "R2 mutation never started but its durable intent could not be cleared; it stays armed"
+                    );
+                }
+            } else {
+                // Timeout, signal, non-zero exit or a truncated response: the
+                // store may already have the write. Keep the row armed; only
+                // an operator resolution can settle it. No key or body is logged.
+                tracing::warn!(
+                    app = intent.app_id(),
+                    "R2 mutation result is unsettled; its durable intent stays armed"
+                );
+            }
+            Err(error)
         }
     }
 }
 
 async fn put_inner(
     state: &super::AppState,
-    slug: &str,
+    app: &crate::apps::App,
     query: &KeyQuery,
     content_type: Option<&str>,
     bytes: &[u8],
 ) -> anyhow::Result<usize> {
-    let buckets = declared_buckets(state, slug).await?;
+    let buckets = declared_buckets(state, &app.slug).await?;
     let bucket = find_bucket(&buckets, &query.bucket)?;
     // Validated before anything is staged or passed to cello.
-    let _full = object_key(slug, bucket, &query.key)?;
+    let _full = object_key(&app.slug, bucket, &query.key)?;
     if let Some(ct) = content_type {
         if !r2_header_ok(ct) {
             anyhow::bail!("invalid content type");
@@ -1174,9 +1246,9 @@ async fn put_inner(
     let spool_path = spool.path().to_string_lossy().into_owned();
     let settings = super::deploy_settings(state)?;
     let storage = &settings.storage;
-    let creds = scoped_creds(state, slug).await?;
+    let creds = scoped_creds(state, &app.slug).await?;
     let args = cello_put_argv(
-        &storage.bucket_url(slug),
+        &storage.bucket_url(&app.slug),
         &storage.endpoint,
         &storage.region,
         &bucket.bucket,
@@ -1184,7 +1256,15 @@ async fn put_inner(
         &spool_path,
         content_type,
     );
-    run_cello(state, &args, &cello_env(storage, &creds), CELLO_PUT_TIMEOUT).await?;
+    run_admitted_cello(
+        state,
+        &app.id,
+        Operation::Put,
+        &args,
+        &cello_env(storage, &creds),
+        CELLO_PUT_TIMEOUT,
+    )
+    .await?;
     Ok(size)
 }
 
@@ -1218,7 +1298,7 @@ async fn api_delete(
         .await
         .map(|deleted| deleted as usize)
         .map_err(pdata::anyhow_mutation),
-        None => delete_inner(&state, &app.slug, &body).await,
+        None => delete_inner(&state, &app, &body).await,
     };
     match outcome {
         Ok(count) => {
@@ -1270,17 +1350,18 @@ async fn api_delete(
                 admin,
             )
             .await;
-            status_for(&msg, "Couldn't delete right now. Try again.")
+            mutation_refusal(&err)
+                .unwrap_or_else(|| status_for(&msg, "Couldn't delete right now. Try again."))
         }
     }
 }
 
 async fn delete_inner(
     state: &super::AppState,
-    slug: &str,
+    app: &crate::apps::App,
     body: &DeleteBody,
 ) -> anyhow::Result<usize> {
-    let buckets = declared_buckets(state, slug).await?;
+    let buckets = declared_buckets(state, &app.slug).await?;
     let bucket = find_bucket(&buckets, &body.bucket)?;
     if body.keys.is_empty() || body.keys.len() > R2_DELETE_LIMIT {
         anyhow::bail!("select 1 to {R2_DELETE_LIMIT} objects");
@@ -1292,15 +1373,23 @@ async fn delete_inner(
     }
     let settings = super::deploy_settings(state)?;
     let storage = &settings.storage;
-    let creds = scoped_creds(state, slug).await?;
+    let creds = scoped_creds(state, &app.slug).await?;
     let args = cello_delete_argv(
-        &storage.bucket_url(slug),
+        &storage.bucket_url(&app.slug),
         &storage.endpoint,
         &storage.region,
         &bucket.bucket,
         &body.keys,
     );
-    run_cello(state, &args, &cello_env(storage, &creds), CELLO_TIMEOUT).await?;
+    run_admitted_cello(
+        state,
+        &app.id,
+        Operation::Delete,
+        &args,
+        &cello_env(storage, &creds),
+        CELLO_TIMEOUT,
+    )
+    .await?;
     Ok(body.keys.len())
 }
 

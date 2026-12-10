@@ -13,8 +13,10 @@
 //!   from the recorded phase, and a resumed run continues from that phase.
 //! - Before the first destination PUT the source is fenced, its fleet has
 //!   exited 0 from Cello's Preserve stop (`--require-drain-proof`), every
-//!   admitted write lease has drained, and no deploy or prefix cleanup is in
-//!   flight. Any failed gate fails the journal; the fence stays until an
+//!   admitted write lease has drained, every console R2 mutation intent has a
+//!   definitive outcome (a `cello r2 put|delete` whose result was uncertain
+//!   stays armed and blocks certification), and no deploy or prefix cleanup is
+//!   in flight. Any failed gate fails the journal; the fence stays until an
 //!   operator clears it (the runbook's decision, not this command's).
 //! - The destination prefix must be empty for a fresh operation. A resumed
 //!   operation may find only objects this operation planned, verifies each
@@ -305,6 +307,12 @@ async fn run(
 
     // 3. Stopped: certify the drain and gates, then copy.
     if op.phase == crate::apps::migration::Phase::Stopped {
+        // The fence is durable before this read, and `data_intent::arm` admits
+        // only a `none` marker, so no new console R2 intent can appear after
+        // this zero. An armed row means an admitted `cello r2 put|delete` may
+        // still settle remotely; refuse before the receipt path and before
+        // the first destination PUT.
+        certify_data_intents(ctx.pool, app).await?;
         if let Some(receipt) =
             maybe_finish_from_receipt(ctx.pool, op_id, claim, &op, dest_store).await?
         {
@@ -588,6 +596,32 @@ async fn wait_for_preserve_stop(
     )
     .await
     .map_err(journal)
+}
+
+/// Refuse certification while any console R2 mutation still has an unsettled
+/// remote outcome.
+///
+/// The durable fence (`app.migration_state` != `none`) was committed before
+/// this phase, and [`crate::apps::data_intent::arm`] re-reads that marker in
+/// the same immediate transaction as its insert. A zero read here is therefore
+/// stable through the first destination PUT: no new intent can be armed, and a
+/// concurrent clear only means that an already-admitted child got its
+/// definitive acknowledgement. An armed row is a hard block: the slice has no
+/// TTL, retry or force-forget that could guess what the store did.
+async fn certify_data_intents(
+    pool: &sqlx::SqlitePool,
+    app: &crate::apps::App,
+) -> Result<(), ArtifactError> {
+    let count = crate::apps::data_intent::unsettled(pool, &app.id)
+        .await
+        .map_err(ArtifactError::Internal)?;
+    if count > 0 {
+        return Err(ArtifactError::DataIntentUnsettled {
+            slug: app.slug.clone(),
+            count,
+        });
+    }
+    Ok(())
 }
 
 async fn certify_drain(
