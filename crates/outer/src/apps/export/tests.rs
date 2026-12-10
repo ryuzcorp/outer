@@ -488,6 +488,44 @@ async fn an_unsettled_console_r2_mutation_refuses_before_the_first_put() {
 }
 
 #[tokio::test]
+async fn an_unsettled_git_publication_refuses_before_the_first_put() {
+    let fx = fixture().await;
+    seed_source(&fx).await;
+    // A native manifest PUT whose acknowledgement was lost: the durable Git
+    // intent is armed and never cleared. It was armed before the export's
+    // fence, which is the only ordering the arm transaction admits.
+    let intent = crate::apps::data_intent::arm_git(
+        &fx.pool,
+        &fx.app.id,
+        crate::apps::data_intent::GitOperation::PublishMain,
+        &fx.app.slug,
+    )
+    .await
+    .unwrap();
+
+    let err = export_with_certified_stop(&fx, None).await.unwrap_err();
+    assert!(
+        matches!(err, ArtifactError::DataIntentUnsettled { count: 1, .. }),
+        "{err}"
+    );
+    assert!(
+        fx.dest.memory_state().lock().unwrap().objects.is_empty(),
+        "certification refused before the first destination PUT"
+    );
+    assert_eq!(
+        crate::apps::data_intent::unsettled_git(&fx.pool, &fx.app.id)
+            .await
+            .unwrap(),
+        1
+    );
+    // Only a direct PUT success or a proven no-effect outcome may clear it.
+    crate::apps::data_intent::clear_git(&fx.pool, &intent)
+        .await
+        .unwrap();
+    assert!(super::certify_data_intents(&fx.pool, &fx.app).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_uncertified_stop_fails_the_operation_and_keeps_the_fence() {
     let fx = fixture().await;
     seed_source(&fx).await;

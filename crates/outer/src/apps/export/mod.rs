@@ -598,16 +598,17 @@ async fn wait_for_preserve_stop(
     .map_err(journal)
 }
 
-/// Refuse certification while any console R2 mutation still has an unsettled
-/// remote outcome.
+/// Refuse certification while any source mutation (console R2 or native Git
+/// publication) still has an unsettled remote outcome.
 ///
 /// The durable fence (`app.migration_state` != `none`) was committed before
-/// this phase, and [`crate::apps::data_intent::arm`] re-reads that marker in
-/// the same immediate transaction as its insert. A zero read here is therefore
-/// stable through the first destination PUT: no new intent can be armed, and a
-/// concurrent clear only means that an already-admitted child got its
-/// definitive acknowledgement. An armed row is a hard block: the slice has no
-/// TTL, retry or force-forget that could guess what the store did.
+/// this phase, and the intent arm functions (`data_intent::arm` /
+/// `data_intent::arm_git`) re-read that marker in the same immediate
+/// transaction as their insert. A zero read here is therefore stable through
+/// the first destination PUT: no new intent can be armed, and a concurrent
+/// clear only means that an already-admitted write got its definitive
+/// acknowledgement. An armed row is a hard block: the slice has no TTL,
+/// retry or force-forget that could guess what the store did.
 async fn certify_data_intents(
     pool: &sqlx::SqlitePool,
     app: &crate::apps::App,
