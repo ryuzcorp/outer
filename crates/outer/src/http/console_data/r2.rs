@@ -14,8 +14,12 @@
 //! native write passes one admission choke point: a durable
 //! [`crate::apps::data_intent`] row is armed before the `cello r2` child
 //! starts, so a fenced app is refused and an unsettled remote write blocks a
-//! later export certification. Hosted apps keep their Noite path uncoupled.
+//! later export certification. After admission a bounded detached task owns
+//! the spool, the child deadline, the intent and its audit/measurement
+//! effects, so an HTTP disconnect cannot cancel the write or abandon its
+//! cleanup. Hosted apps keep their Noite path uncoupled.
 
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -26,6 +30,7 @@ use axum::routing::{get, post, put};
 use axum::Router;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 use super::{cello_env, console_app, run_cello, scoped_creds, scoped_s3};
 use crate::apps::data_intent::{self, Operation};
@@ -53,6 +58,14 @@ const R2_UPLOAD_CAP: usize = 67_108_864;
 /// link must fail on stall, not on a fixed wall.
 const CELLO_PUT_TIMEOUT: Duration = Duration::from_secs(300);
 const CELLO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bound on detached native R2 mutations. Each task owns a spool file, a
+/// `cello r2` child, its deadline and the durable intent until it clears, so
+/// a disconnected client can neither leave unbounded children behind nor
+/// block new admissions forever.
+const NATIVE_MUTATION_CONCURRENCY: usize = 8;
+static NATIVE_MUTATION_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(NATIVE_MUTATION_CONCURRENCY)));
 
 /// Content types a browser renders as a document: served inline like the
 /// rest, but under a sandbox, so a direct visit to the raw URL cannot run
@@ -1100,96 +1113,198 @@ async fn api_put(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let outcome = match &hosted {
-        Some((noite, project)) => pdata::r2_upload(
-            noite,
-            project,
-            &query.bucket,
-            &query.key,
-            content_type.as_deref(),
-            bytes.to_vec(),
-            pdata::LBL_CONSOLE_WRITE,
-        )
-        .await
-        .map(|uploaded| uploaded as usize)
-        .map_err(pdata::anyhow_mutation),
-        None => put_inner(&state, &app, &query, content_type.as_deref(), &bytes).await,
-    };
-    match outcome {
-        Ok(size) => {
-            // Keep the stored sweep measurement current: the prospective gate
-            // above read it, so the upload's bytes join it now. Best effort —
-            // a write failure here must not fail an upload that succeeded.
-            // Hosted bytes live on Noite, so the native counter is untouched.
-            if hosted.is_none() {
-                adjust_r2_measured(&state.mcp.pool, &app.id, size as i64).await;
+    match &hosted {
+        Some((noite, project)) => {
+            let outcome = pdata::r2_upload(
+                noite,
+                project,
+                &query.bucket,
+                &query.key,
+                content_type.as_deref(),
+                bytes.to_vec(),
+                pdata::LBL_CONSOLE_WRITE,
+            )
+            .await
+            .map(|uploaded| uploaded as usize)
+            .map_err(pdata::anyhow_mutation);
+            match outcome {
+                Ok(size) => {
+                    // Hosted bytes live on Noite, so the native counter is
+                    // untouched; the audit shape is the shared one.
+                    let summary = super::super::console::audit_summary(
+                        &account,
+                        &format!("r2_put {} {} ({} bytes)", query.bucket, query.key, size),
+                        admin,
+                    );
+                    if let Err(res) = super::super::console::audit_mutation(
+                        &state.mcp.pool,
+                        &app.id,
+                        &account,
+                        "r2_put",
+                        &summary,
+                        "ok",
+                        None,
+                        0,
+                        admin,
+                    )
+                    .await
+                    {
+                        return *res;
+                    }
+                    super::ok(serde_json::json!({"key": query.key, "size": size}))
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let summary = super::super::console::audit_summary(
+                        &account,
+                        &format!("r2_put {} {}", query.bucket, query.key),
+                        admin,
+                    );
+                    super::super::console::audit_console_refusal(
+                        &state.mcp.pool,
+                        &app.id,
+                        &account,
+                        "r2_put",
+                        &summary,
+                        None,
+                        0,
+                        admin,
+                    )
+                    .await;
+                    mutation_refusal(&err).unwrap_or_else(|| {
+                        status_for(&msg, "Couldn't upload right now. Try again.")
+                    })
+                }
             }
-            let summary = super::super::console::audit_summary(
+        }
+        None => {
+            put_native(
+                &state,
+                &app,
+                &query,
+                content_type.as_deref(),
+                &bytes,
                 &account,
-                &format!("r2_put {} {} ({} bytes)", query.bucket, query.key, size),
-                admin,
-            );
-            if let Err(res) = super::super::console::audit_mutation(
-                &state.mcp.pool,
-                &app.id,
-                &account,
-                "r2_put",
-                &summary,
-                "ok",
-                None,
-                0,
                 admin,
             )
             .await
-            {
-                return *res;
-            }
-            super::ok(serde_json::json!({"key": query.key, "size": size}))
-        }
-        Err(err) => {
-            let msg = format!("{err:#}");
-            let summary = super::super::console::audit_summary(
-                &account,
-                &format!("r2_put {} {}", query.bucket, query.key),
-                admin,
-            );
-            super::super::console::audit_console_refusal(
-                &state.mcp.pool,
-                &app.id,
-                &account,
-                "r2_put",
-                &summary,
-                None,
-                0,
-                admin,
-            )
-            .await;
-            mutation_refusal(&err)
-                .unwrap_or_else(|| status_for(&msg, "Couldn't upload right now. Try again."))
         }
     }
 }
 
 /// The one choke point every native console R2 mutation goes through.
 ///
-/// The durable intent is armed first; only then does the `cello r2` child
-/// start. `run_cello`'s future is inert until polled, so no request can leave
-/// this process before [`data_intent::arm`] committed. A definitive success
-/// clears the intent; a spawn failure (provably nothing sent) clears it too;
-/// every other failure leaves it armed on purpose. A dropped future (HTTP
-/// disconnect, cancelled task) never reaches either clear: the child is killed
-/// by `kill_on_drop`, and the armed row keeps the remote outcome ambiguous.
-async fn run_admitted_cello(
-    state: &super::AppState,
-    app_id: &str,
+/// The request prepares everything the child needs (the spooled upload, or the
+/// delete argv and env), acquires a bounded permit, and arms the durable
+/// intent while this request future still owns cancellation. The handoff to a
+/// detached task then happens with no intervening await: once `arm` returned,
+/// the spawn below cannot be cancelled by the client. The task owns the armed
+/// intent, the permit, the child deadline and every resource, so an HTTP
+/// disconnect cannot kill a running `cello` child or abandon its cleanup.
+///
+/// A definitive success clears the intent and writes the normal audit and
+/// measurement update even when the caller is already gone. A spawn failure
+/// (provably nothing sent) clears it too. Every other failure leaves the row
+/// armed on purpose; the detached task's death without a definitive result is
+/// treated the same way by the certifier.
+struct OwnedMutation {
+    app_id: String,
     operation: Operation,
-    args: &[String],
-    env: &[(String, String)],
+    args: Vec<String>,
+    env: Vec<(String, String)>,
     timeout: Duration,
-) -> anyhow::Result<String> {
-    let intent = data_intent::arm(&state.mcp.pool, app_id, operation).await?;
-    match run_cello(state, args, env, timeout).await {
-        Ok(output) => {
+    success: NativeSuccess,
+    audit: MutationAudit,
+    /// Keep the spooled upload alive for exactly as long as the child needs
+    /// it; the request no longer owns the file after the handoff.
+    _spool: Option<tempfile::NamedTempFile>,
+}
+
+/// What a definitive success records and answers.
+enum NativeSuccess {
+    Put { size: usize },
+    Delete { keys: usize },
+}
+
+impl NativeSuccess {
+    fn count(&self) -> usize {
+        match self {
+            NativeSuccess::Put { size } => *size,
+            NativeSuccess::Delete { keys } => *keys,
+        }
+    }
+}
+
+/// The audit fields one native mutation uses on both outcomes. The worker
+/// carries them so a success after the client disconnected still records the
+/// row the connected path always wrote.
+#[derive(Clone)]
+struct MutationAudit {
+    tool: &'static str,
+    ok_summary: String,
+    err_summary: String,
+    account: crate::auth::AccountRow,
+    admin: bool,
+}
+
+/// Why a native mutation did not produce a success response.
+enum NativeFailure {
+    /// Refused before any child was started (validation, a fenced app, a
+    /// missing app). The handler audits this outcome.
+    BeforeChild(anyhow::Error),
+    /// The child ran and its failure audit was already written by the worker.
+    Child(anyhow::Error),
+    /// A successful write whose admin audit failed; answer this response.
+    Response(Box<Response>),
+}
+
+/// Bound and arm one native mutation, then hand the whole lifecycle to a
+/// detached task.
+///
+/// The permit is acquired before the durable arm: a client that disconnects
+/// while the lane is full leaves no intent and starts no child. The arm is
+/// awaited here so a disconnect before admission also leaves nothing behind.
+/// There is deliberately no await between the successful arm and
+/// `tokio::spawn`, so a cancelled request can never abandon a child that was
+/// provably never started.
+async fn start_owned_mutation(
+    state: &super::AppState,
+    job: OwnedMutation,
+) -> Result<usize, NativeFailure> {
+    let permit = NATIVE_MUTATION_PERMITS
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the native R2 mutation semaphore is never closed");
+    let intent = data_intent::arm(&state.mcp.pool, &job.app_id, job.operation)
+        .await
+        .map_err(|denied| NativeFailure::BeforeChild(denied.into()))?;
+    // No await until the spawned task is running its child. `tokio::spawn`
+    // itself is synchronous, and the task calls `run_cello` first; its spawn
+    // of the cello child happens before the task's first pending await.
+    let handle = tokio::spawn(run_owned_mutation(state.clone(), intent, permit, job));
+    match handle.await {
+        Ok(result) => result,
+        Err(join) => Err(NativeFailure::BeforeChild(anyhow::anyhow!(
+            "the owned R2 mutation task ended without a result: {join}"
+        ))),
+    }
+}
+
+/// The detached half: run the child, clear or latch the intent, and write the
+/// same measurement/audit effects the connected path used to write. Holding
+/// `_permit` until this task ends is what bounds how many detached children
+/// and spool files can exist.
+async fn run_owned_mutation(
+    state: super::AppState,
+    intent: data_intent::Intent,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    job: OwnedMutation,
+) -> Result<usize, NativeFailure> {
+    let _permit = permit;
+    let result = run_cello(&state, &job.args, &job.env, job.timeout).await;
+    match result {
+        Ok(_) => {
             if let Err(error) = data_intent::clear(&state.mcp.pool, &intent).await {
                 tracing::warn!(
                     app = intent.app_id(),
@@ -1197,7 +1312,30 @@ async fn run_admitted_cello(
                     "R2 mutation acknowledged but its durable intent could not be cleared; it stays armed"
                 );
             }
-            Ok(output)
+            match &job.success {
+                NativeSuccess::Put { size } => {
+                    adjust_r2_measured(&state.mcp.pool, &job.app_id, *size as i64).await;
+                }
+                NativeSuccess::Delete { .. } => {
+                    clear_r2_measured(&state.mcp.pool, &job.app_id).await;
+                }
+            }
+            if let Err(res) = super::super::console::audit_mutation(
+                &state.mcp.pool,
+                &job.app_id,
+                &job.audit.account,
+                job.audit.tool,
+                &job.audit.ok_summary,
+                "ok",
+                None,
+                0,
+                job.audit.admin,
+            )
+            .await
+            {
+                return Err(NativeFailure::Response(res));
+            }
+            Ok(job.success.count())
         }
         Err(error) => {
             if super::provably_not_started(&error) {
@@ -1217,18 +1355,69 @@ async fn run_admitted_cello(
                     "R2 mutation result is unsettled; its durable intent stays armed"
                 );
             }
-            Err(error)
+            super::super::console::audit_console_refusal(
+                &state.mcp.pool,
+                &job.app_id,
+                &job.audit.account,
+                job.audit.tool,
+                &job.audit.err_summary,
+                None,
+                0,
+                job.audit.admin,
+            )
+            .await;
+            Err(NativeFailure::Child(error))
         }
     }
 }
 
-async fn put_inner(
+/// Turn a native failure into the same response shape the connected handler
+/// always answered, auditing only the failures that happened before a child.
+async fn native_failure_response(
+    state: &super::AppState,
+    app_id: &str,
+    audit: &MutationAudit,
+    failure: NativeFailure,
+    user_message: &str,
+) -> Response {
+    match failure {
+        NativeFailure::Response(res) => *res,
+        NativeFailure::BeforeChild(err) => {
+            super::super::console::audit_console_refusal(
+                &state.mcp.pool,
+                app_id,
+                &audit.account,
+                audit.tool,
+                &audit.err_summary,
+                None,
+                0,
+                audit.admin,
+            )
+            .await;
+            let msg = format!("{err:#}");
+            mutation_refusal(&err).unwrap_or_else(|| status_for(&msg, user_message))
+        }
+        NativeFailure::Child(err) => {
+            let msg = format!("{err:#}");
+            mutation_refusal(&err).unwrap_or_else(|| status_for(&msg, user_message))
+        }
+    }
+}
+
+/// Everything the child needs, built while the request is still alive.
+struct PreparedMutation {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    spool: Option<tempfile::NamedTempFile>,
+}
+
+async fn prepare_put(
     state: &super::AppState,
     app: &crate::apps::App,
     query: &KeyQuery,
     content_type: Option<&str>,
     bytes: &[u8],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<PreparedMutation> {
     let buckets = declared_buckets(state, &app.slug).await?;
     let bucket = find_bucket(&buckets, &query.bucket)?;
     // Validated before anything is staged or passed to cello.
@@ -1238,7 +1427,6 @@ async fn put_inner(
             anyhow::bail!("invalid content type");
         }
     }
-    let size = bytes.len();
     // Spool to a file: `cello r2 put` reads `--path`, and the body must not
     // sit buffered twice for a 64 MiB upload.
     let spool = tempfile::NamedTempFile::new()?;
@@ -1256,16 +1444,74 @@ async fn put_inner(
         &spool_path,
         content_type,
     );
-    run_admitted_cello(
-        state,
-        &app.id,
-        Operation::Put,
-        &args,
-        &cello_env(storage, &creds),
-        CELLO_PUT_TIMEOUT,
-    )
-    .await?;
-    Ok(size)
+    Ok(PreparedMutation {
+        args,
+        env: cello_env(storage, &creds),
+        spool: Some(spool),
+    })
+}
+
+async fn put_native(
+    state: &super::AppState,
+    app: &crate::apps::App,
+    query: &KeyQuery,
+    content_type: Option<&str>,
+    bytes: &[u8],
+    account: &crate::auth::AccountRow,
+    admin: bool,
+) -> Response {
+    let size = bytes.len();
+    let audit = MutationAudit {
+        tool: "r2_put",
+        ok_summary: super::super::console::audit_summary(
+            account,
+            &format!("r2_put {} {} ({} bytes)", query.bucket, query.key, size),
+            admin,
+        ),
+        err_summary: super::super::console::audit_summary(
+            account,
+            &format!("r2_put {} {}", query.bucket, query.key),
+            admin,
+        ),
+        account: account.clone(),
+        admin,
+    };
+    let prepared = match prepare_put(state, app, query, content_type, bytes).await {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            return native_failure_response(
+                state,
+                &app.id,
+                &audit,
+                NativeFailure::BeforeChild(err),
+                "Couldn't upload right now. Try again.",
+            )
+            .await
+        }
+    };
+    let job = OwnedMutation {
+        app_id: app.id.clone(),
+        operation: Operation::Put,
+        args: prepared.args,
+        env: prepared.env,
+        timeout: CELLO_PUT_TIMEOUT,
+        success: NativeSuccess::Put { size },
+        audit: audit.clone(),
+        _spool: prepared.spool,
+    };
+    match start_owned_mutation(state, job).await {
+        Ok(size) => super::ok(serde_json::json!({"key": query.key, "size": size})),
+        Err(failure) => {
+            native_failure_response(
+                state,
+                &app.id,
+                &audit,
+                failure,
+                "Couldn't upload right now. Try again.",
+            )
+            .await
+        }
+    }
 }
 
 async fn api_delete(
@@ -1287,80 +1533,77 @@ async fn api_delete(
             );
         }
     };
-    let outcome = match &hosted {
-        Some((noite, project)) => pdata::r2_delete(
-            noite,
-            project,
-            &body.bucket,
-            &body.keys,
-            pdata::LBL_CONSOLE_WRITE,
-        )
-        .await
-        .map(|deleted| deleted as usize)
-        .map_err(pdata::anyhow_mutation),
-        None => delete_inner(&state, &app, &body).await,
-    };
-    match outcome {
-        Ok(count) => {
-            // The stored measurement no longer reflects reality (cello does
-            // not report freed bytes): clear it so the next upload re-sizes
-            // live instead of refusing against a stale-high number. Best
-            // effort, like the put-side adjustment. Hosted deletes leave the
-            // native counter alone (their bytes are Noite's).
-            if hosted.is_none() {
-                clear_r2_measured(&state.mcp.pool, &app.id).await;
-            }
-            let summary = super::super::console::audit_summary(
-                &account,
-                &format!("r2_delete {} ({} keys)", body.bucket, count),
-                admin,
-            );
-            if let Err(res) = super::super::console::audit_mutation(
-                &state.mcp.pool,
-                &app.id,
-                &account,
-                "r2_delete",
-                &summary,
-                "ok",
-                None,
-                0,
-                admin,
+    match &hosted {
+        Some((noite, project)) => {
+            let outcome = pdata::r2_delete(
+                noite,
+                project,
+                &body.bucket,
+                &body.keys,
+                pdata::LBL_CONSOLE_WRITE,
             )
             .await
-            {
-                return *res;
+            .map(|deleted| deleted as usize)
+            .map_err(pdata::anyhow_mutation);
+            match outcome {
+                Ok(count) => {
+                    // Hosted deletes leave the native counter alone (their
+                    // bytes are Noite's).
+                    let summary = super::super::console::audit_summary(
+                        &account,
+                        &format!("r2_delete {} ({} keys)", body.bucket, count),
+                        admin,
+                    );
+                    if let Err(res) = super::super::console::audit_mutation(
+                        &state.mcp.pool,
+                        &app.id,
+                        &account,
+                        "r2_delete",
+                        &summary,
+                        "ok",
+                        None,
+                        0,
+                        admin,
+                    )
+                    .await
+                    {
+                        return *res;
+                    }
+                    super::ok(serde_json::json!({"deleted": count}))
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let summary = super::super::console::audit_summary(
+                        &account,
+                        &format!("r2_delete {}", body.bucket),
+                        admin,
+                    );
+                    super::super::console::audit_console_refusal(
+                        &state.mcp.pool,
+                        &app.id,
+                        &account,
+                        "r2_delete",
+                        &summary,
+                        None,
+                        0,
+                        admin,
+                    )
+                    .await;
+                    mutation_refusal(&err).unwrap_or_else(|| {
+                        status_for(&msg, "Couldn't delete right now. Try again.")
+                    })
+                }
             }
-            super::ok(serde_json::json!({"deleted": count}))
         }
-        Err(err) => {
-            let msg = format!("{err:#}");
-            let summary = super::super::console::audit_summary(
-                &account,
-                &format!("r2_delete {}", body.bucket),
-                admin,
-            );
-            super::super::console::audit_console_refusal(
-                &state.mcp.pool,
-                &app.id,
-                &account,
-                "r2_delete",
-                &summary,
-                None,
-                0,
-                admin,
-            )
-            .await;
-            mutation_refusal(&err)
-                .unwrap_or_else(|| status_for(&msg, "Couldn't delete right now. Try again."))
-        }
+        None => delete_native(&state, &app, &body, &account, admin).await,
     }
 }
 
-async fn delete_inner(
+async fn prepare_delete(
     state: &super::AppState,
     app: &crate::apps::App,
     body: &DeleteBody,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<PreparedMutation> {
     let buckets = declared_buckets(state, &app.slug).await?;
     let bucket = find_bucket(&buckets, &body.bucket)?;
     if body.keys.is_empty() || body.keys.len() > R2_DELETE_LIMIT {
@@ -1381,16 +1624,72 @@ async fn delete_inner(
         &bucket.bucket,
         &body.keys,
     );
-    run_admitted_cello(
-        state,
-        &app.id,
-        Operation::Delete,
-        &args,
-        &cello_env(storage, &creds),
-        CELLO_TIMEOUT,
-    )
-    .await?;
-    Ok(body.keys.len())
+    Ok(PreparedMutation {
+        args,
+        env: cello_env(storage, &creds),
+        spool: None,
+    })
+}
+
+async fn delete_native(
+    state: &super::AppState,
+    app: &crate::apps::App,
+    body: &DeleteBody,
+    account: &crate::auth::AccountRow,
+    admin: bool,
+) -> Response {
+    let keys = body.keys.len();
+    let audit = MutationAudit {
+        tool: "r2_delete",
+        ok_summary: super::super::console::audit_summary(
+            account,
+            &format!("r2_delete {} ({} keys)", body.bucket, keys),
+            admin,
+        ),
+        err_summary: super::super::console::audit_summary(
+            account,
+            &format!("r2_delete {}", body.bucket),
+            admin,
+        ),
+        account: account.clone(),
+        admin,
+    };
+    let prepared = match prepare_delete(state, app, body).await {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            return native_failure_response(
+                state,
+                &app.id,
+                &audit,
+                NativeFailure::BeforeChild(err),
+                "Couldn't delete right now. Try again.",
+            )
+            .await
+        }
+    };
+    let job = OwnedMutation {
+        app_id: app.id.clone(),
+        operation: Operation::Delete,
+        args: prepared.args,
+        env: prepared.env,
+        timeout: CELLO_TIMEOUT,
+        success: NativeSuccess::Delete { keys },
+        audit: audit.clone(),
+        _spool: None,
+    };
+    match start_owned_mutation(state, job).await {
+        Ok(count) => super::ok(serde_json::json!({"deleted": count})),
+        Err(failure) => {
+            native_failure_response(
+                state,
+                &app.id,
+                &audit,
+                failure,
+                "Couldn't delete right now. Try again.",
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]
