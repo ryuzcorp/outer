@@ -313,8 +313,10 @@ pub enum UnsetOutcome {
 /// distinct names. The cap and the app's migration admission are checked in
 /// the same immediate transaction as the write, so a concurrent
 /// [`crate::apps::migration::set_fence`] either commits first (this write is
-/// refused) or waits and then the export sees this value; there is no window
-/// where a fenced app still changes an exported secret name or sealed value.
+/// refused) or waits for this commit; the export then reads the committed
+/// name set, while the sealed value stays local for the operator's reseal and
+/// is never part of the export. There is no window where a fenced app still
+/// adds or replaces an exported secret name.
 ///
 /// Updates to an existing name always pass the cap. The caller encrypts
 /// before this call, so no cipher work happens under the transaction.
@@ -781,7 +783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_committed_before_the_fence_stays_exported_unchanged() {
+    async fn a_write_committed_before_the_fence_keeps_the_name_and_reseal_value() {
         let (_dir, pool) = pool().await;
         app(&pool, "app1").await;
         let key = SecretsKey::test_key();
@@ -790,7 +792,8 @@ mod tests {
 
         fence(&pool, "app1").await;
 
-        // Both exported fields survive: the name and the sealed value.
+        // The export-visible name is retained; the sealed value is retained
+        // locally for the operator's reseal and never exported.
         let meta = list(&pool, "app1").await.unwrap();
         assert_eq!(
             meta,
