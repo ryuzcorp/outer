@@ -1126,6 +1126,67 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // Console-capture tokens: `look_at_app` mints into this table, the app
     // proxy claims from it. One table shared by both states, never global.
     let look_tokens = outer::look_tokens::LookTokens::new();
+    // Hosted ingress attestation (stack spec §4.1/§4.5): with the phase-3
+    // edge origin configured, no hosted route is forwarded and no hosted
+    // decision is allowed until Noite's live `/ready` proof matches the
+    // configured bind, uid and netns. The boot probe never fails the native
+    // process: an unproven edge serves 503 for noite apps while native apps
+    // and the console stay up, and the background prober keeps retiring and
+    // re-establishing the proof. Built before the crawl wiring so the crawl
+    // holds the same handle by identity.
+    let edge_spec = config.noite.as_ref().and_then(|noite| {
+        let edge = noite.edge_base.clone()?;
+        Some((
+            noite.api_base.clone(),
+            edge,
+            noite.edge_trusted_uid.unwrap_or(0),
+        ))
+    });
+    let edge_ready = match edge_spec {
+        Some((api_base, edge_base, trusted_uid)) => {
+            let ingress_cfg = outer::platform::ingress::EdgeIngressConfig::from_noite(
+                &api_base,
+                &edge_base,
+                trusted_uid,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let ingress = outer::platform::ingress::EdgeIngress::new(ingress_cfg);
+            match ingress.probe().await {
+                Ok(proof) => tracing::info!(
+                    bind = %proof.bind(),
+                    uid = proof.trusted_uid(),
+                    "hosted ingress attested from Noite /ready"
+                ),
+                Err(reason) => tracing::error!(
+                    reason = %reason,
+                    "hosted ingress not proven at boot; noite apps stay 503 until it is"
+                ),
+            }
+            Some(ingress)
+        }
+        None => None,
+    };
+    // Hosted apps join the crawl only by explicit opt-in, and only through
+    // the configured loopback Noite edge. The shared proof handle is the
+    // gate: a missing, unproven or stale attestation refuses each hosted
+    // fetch, and a hosted app never falls back to a native loopback port.
+    let hosted_crawl = if config.crawl.hosted {
+        match config.noite.as_ref().and_then(|n| n.edge_base.clone()) {
+            Some(edge_base) => Some(outer::moderation::crawl::HostedCrawl {
+                edge_base,
+                apps_domain: rt.apps_domain.clone(),
+                edge_ready: edge_ready.clone(),
+            }),
+            None => {
+                tracing::warn!(
+                    "OUTER_CRAWL_HOSTED is set but OUTER_NOITE_EDGE is not: hosted apps stay out of the crawl"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mcp = outer::mcp::McpState {
         pool: pool.clone(),
         auth: auth.clone(),
@@ -1147,6 +1208,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         jev,
         rollback_locks: outer::mcp::RollbackLocks::default(),
         crawl: config.crawl.clone(),
+        hosted_crawl: hosted_crawl.clone(),
         browser: browser_render(&config),
         look_tokens: look_tokens.clone(),
         delete_cfg: outer::apps::delete::DeleteConfig {
@@ -1182,6 +1244,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         jev: mcp.jev.clone(),
         cfg: config.crawl.clone(),
         effects: crawl_effects.clone(),
+        hosted: hosted_crawl.clone(),
     };
     // Background writers wait out a release handoff: while the flag file is
     // fresh the old process still owns its fleets and runs its own sweeps,
@@ -1209,6 +1272,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         let sweep_jev = mcp.jev.clone();
         let sweep_crawl = config.crawl.clone();
         let sweep_effects = crawl_effects.clone();
+        let sweep_hosted = hosted_crawl.clone();
         // Operator alerting (L-24): the sweep mails OUTER_ADMIN_EMAILS when
         // the platform itself needs attention. Inside the handoff-delayed
         // writers block, so a release never double-pages.
@@ -1336,6 +1400,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 cfg: sweep_crawl.clone(),
                 jev: sweep_jev.clone(),
                 effects: sweep_effects,
+                hosted: sweep_hosted,
             });
             // Operator alerts (L-24): snapshot failures, low disk, email
             // outages (429 included), Jev outages, suspensions and deep
@@ -1365,45 +1430,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let drain = mcp.deploys.drain_handle();
     let access_key = outer::access::AccessKey::derive(&config.outer_secret);
     let age_key = outer::age::AgeKey::derive(&config.outer_secret);
-    // Hosted ingress attestation (stack spec §4.1/§4.5): with the phase-3
-    // edge origin configured, no hosted route is forwarded and no hosted
-    // decision is allowed until Noite's live `/ready` proof matches the
-    // configured bind, uid and netns. The boot probe never fails the native
-    // process: an unproven edge serves 503 for noite apps while native apps
-    // and the console stay up, and the background prober keeps retiring and
-    // re-establishing the proof.
-    let edge_spec = config.noite.as_ref().and_then(|noite| {
-        let edge = noite.edge_base.clone()?;
-        Some((
-            noite.api_base.clone(),
-            edge,
-            noite.edge_trusted_uid.unwrap_or(0),
-        ))
-    });
-    let edge_ready = match edge_spec {
-        Some((api_base, edge_base, trusted_uid)) => {
-            let ingress_cfg = outer::platform::ingress::EdgeIngressConfig::from_noite(
-                &api_base,
-                &edge_base,
-                trusted_uid,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let ingress = outer::platform::ingress::EdgeIngress::new(ingress_cfg);
-            match ingress.probe().await {
-                Ok(proof) => tracing::info!(
-                    bind = %proof.bind(),
-                    uid = proof.trusted_uid(),
-                    "hosted ingress attested from Noite /ready"
-                ),
-                Err(reason) => tracing::error!(
-                    reason = %reason,
-                    "hosted ingress not proven at boot; noite apps stay 503 until it is"
-                ),
-            }
-            Some(ingress)
-        }
-        None => None,
-    };
     // Refresh the proof every few seconds; a failed refresh clears it at
     // once, so a hosted route never outlives the guard it trusts.
     let ingress_task = edge_ready.as_ref().map(|ingress| ingress.spawn());

@@ -16,7 +16,7 @@ use super::{
 use crate::apps::{self, App, ModerationState, Visibility};
 use crate::collaborators::Role;
 use crate::mcp::error::ToolError;
-use crate::moderation::crawl::{self, EffectDeps, LoopbackFetch};
+use crate::moderation::crawl::{self, EffectDeps};
 use crate::platform::settings;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -686,11 +686,14 @@ pub(crate) async fn request_review_inner(
     }
 }
 
-/// The held branch: rate limit, wake, crawl now, apply. The crawl is bounded
-/// by `(1 + max_pages) × page_timeout` plus one Jev call, so running it inline
-/// is cheaper than a poll loop. A clean result lifts the hold (the crawl's
-/// own `held → ok` edge) and the answer says the app serves again; anything
-/// else leaves it held with the finding that keeps it queued.
+/// The held branch: rate limit, wake (native only), crawl now, apply. The
+/// crawl is bounded by `(1 + max_pages) × page_timeout` plus one Jev call, so
+/// running it inline is cheaper than a poll loop. A clean result lifts a
+/// native hold (the crawl's own `held → ok` edge) and the answer says the app
+/// serves again. A hosted hold never lifts here: until Noite exposes a
+/// look-token/internal content read, only an admin action can lift it, so the
+/// answer says the app stays queued; anything else leaves it held with the
+/// finding that keeps it queued.
 async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
     let last_crawl_at: Option<i64> =
         sqlx::query_scalar("SELECT last_crawl_at FROM app WHERE id = ?1")
@@ -714,11 +717,13 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
             ));
         }
     }
-    ctx.state
-        .fleets
-        .ensure_awake(&ctx.state.pool, &app)
-        .await
-        .map_err(internal)?;
+    if app.platform == crate::platform::PlatformKind::Native {
+        ctx.state
+            .fleets
+            .ensure_awake(&ctx.state.pool, &app)
+            .await
+            .map_err(internal)?;
+    }
     // The crawl's clock starts after the wake, so its watermark reflects
     // when the pages were actually read.
     let now = crate::apps::now_ms();
@@ -726,14 +731,33 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
         .await
         .map_err(internal)?
         .ok_or_else(|| ToolError::not_found(format!("no app {:?}", app.slug)))?;
-    let fetch = LoopbackFetch::new(app.port, ctx.state.crawl.page_timeout).map_err(internal)?;
-    let (result, effects) = crawl::crawl_app(
+    // The same per-platform selection the sweep and report paths use: a
+    // hosted app goes through the proven Noite edge, never an app port.
+    let Some((fetch, page_root)) = crawl::fetch_for(
+        &app,
+        ctx.state.hosted_crawl.as_ref(),
+        ctx.state.crawl.page_timeout,
+    ) else {
+        return Err(if app.platform == crate::platform::PlatformKind::Noite {
+            ToolError::rate_limited(
+                format!(
+                    "{} was not re-crawled: its hosted edge has no fresh ingress proof (or OUTER_CRAWL_HOSTED is off). Retry once the edge is attested; a hosted hold still lifts only by admin review.",
+                    app.slug
+                ),
+                30,
+            )
+        } else {
+            ToolError::internal(format!("{} has no crawlable loopback port", app.slug))
+        });
+    };
+    let (result, effects) = crawl::crawl_app_at(
         &ctx.state.pool,
         &app,
         &fetch,
         ctx.state.jev.as_ref(),
         &ctx.state.crawl,
         now,
+        &page_root,
     )
     .await
     .map_err(internal)?;
@@ -761,6 +785,10 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
         Some(finding) => format!(
             "The hold stays: {} was flagged ({:?}). The app is in the admin review queue, which is worked daily.",
             finding.page, finding.excerpt
+        ),
+        None if current.platform == crate::platform::PlatformKind::Noite => format!(
+            "The hold stays: {} is a hosted app, and hosted holds lift only by admin review; its re-crawl is not a lift signal. The app is in the admin review queue, which is worked daily.",
+            current.slug
         ),
         None => format!(
             "The hold stays: the re-crawl of {} did not come back clean. The app is in the admin review queue, which is worked daily.",

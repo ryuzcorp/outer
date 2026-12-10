@@ -204,6 +204,31 @@ in the Noite service environment (a test fixture may override them for
 verification). To disable, remove/clear the Noite variables and restart
 Noite before removing the Outer pair, or every deploy fails closed.
 
+## Hosted after-live crawl
+
+`OUTER_CRAWL_HOSTED=1` also puts hosted apps into the periodic after-live
+crawl and the report-triggered crawl. Their `/` plus same-origin links are
+fetched through `OUTER_NOITE_EDGE` with the app's public Host and the
+trusted loopback forwarding headers, and only while the shared external
+ingress proof (`EdgeIngress::is_ready`, the same live handle the proxy
+forwards with) is fresh. A missing, unproven or stale proof refuses that
+app's crawl: it is never fetched on configuration alone, and never falls
+back to a native loopback port. Pages go through the same extraction, Jev
+predicates and `moderation_check` rows as native. A hold or suspension
+writes the local `moderation_state` and bumps the `app_hosted_policy`
+generation, so the existing reconcile applies the effective Noite state;
+fleet stops and Cloudflare purges are skipped for hosted rows. Default 0:
+the edge request can wake a sleeping project. A PIN/password or adults-only
+gate answers the crawl with its own challenge page, so hosted review covers
+what an anonymous visitor sees (native reads the fleet directly and is not
+gated). A Noite state page or an edge-auth refusal is never read as clean
+evidence: no pass check, lift or email is produced from it. A hosted hold is
+admin-only — a crawl or `request_review` cannot lift it until a Noite
+look-token/internal content read exists. A hosted deploy also runs no
+post-deploy crawl: the publish gate reviews the new content before
+activation, while the periodic sweep (public apps daily while awake) or an
+abuse report covers runtime changes.
+
 ## Real-wire fixture
 
 `e2e/noite-edge.compose.yml` + `e2e/noite-edge-fixture.sh` +

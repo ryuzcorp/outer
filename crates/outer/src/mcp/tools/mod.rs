@@ -1236,6 +1236,7 @@ async fn run_deploy_inner(
     let crawl_apps_domain = state.apps_domain.clone();
     let crawl_purge = state.delete_cfg.cache_purge.clone();
     let crawl_pool = state.pool.clone();
+    let crawl_hosted = state.hosted_crawl.clone();
     let handle = tokio::spawn(async move {
         let outcome = match kind {
             crate::deploy::DeployKind::Main => {
@@ -1282,27 +1283,39 @@ async fn run_deploy_inner(
                     let fleets = crawl_fleets.clone();
                     let apps_domain = crawl_apps_domain.clone();
                     let purge = crawl_purge.clone();
+                    let hosted = crawl_hosted.clone();
                     tokio::spawn(async move {
-                        // A held app was blocked from waking since the hold;
-                        // wake it and re-read the row so the crawl can lift
-                        // the hold on a clean result.
-                        let app =
+                        // A held native app was blocked from waking since the
+                        // hold; wake it and re-read the row so the crawl can
+                        // lift the hold on a clean result. A hosted app has
+                        // no local fleet to wake, and is never crawled
+                        // through an app port.
+                        let app = if app.platform == crate::platform::PlatformKind::Native {
                             crate::moderation::crawl::prepare_deploy_crawl(&pool, &fleets, &app)
-                                .await;
-                        let Ok(fetch) = crate::moderation::crawl::LoopbackFetch::new(
-                            app.port,
+                                .await
+                        } else {
+                            app
+                        };
+                        let Some((fetch, page_root)) = crate::moderation::crawl::fetch_for(
+                            &app,
+                            hosted.as_ref(),
                             cfg.page_timeout,
                         ) else {
+                            tracing::warn!(
+                                slug = %app.slug,
+                                "post-deploy crawl: no fetcher (hosted ingress unproven or native port unavailable)"
+                            );
                             return;
                         };
                         let now = crate::apps::now_ms();
-                        match crate::moderation::crawl::crawl_app(
+                        match crate::moderation::crawl::crawl_app_at(
                             &pool,
                             &app,
                             &fetch,
                             jev.as_ref(),
                             &cfg,
                             now,
+                            &page_root,
                         )
                         .await
                         {
