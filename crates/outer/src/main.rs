@@ -1106,10 +1106,24 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
         .join(format!("move-{}", std::process::id()));
     std::fs::create_dir_all(&spool_dir)?;
     let move_edge_client = match noite_cfg.edge_base.as_deref() {
-        Some(base) => Some(
-            outer::platform::edge_client::EdgeHttpClient::new(base).map_err(anyhow::Error::msg)?,
-        ),
         None => None,
+        Some(base) => match noite_cfg.edge_socket.clone() {
+            Some(_) => {
+                let socket = noite_cfg.edge_socket_target().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "OUTER_NOITE_EDGE_SOCKET is set but no socket target could be built"
+                    )
+                })?;
+                Some(
+                    outer::platform::edge_client::EdgeHttpClient::with_socket(base, socket)
+                        .map_err(anyhow::Error::msg)?,
+                )
+            }
+            None => Some(
+                outer::platform::edge_client::EdgeHttpClient::new(base)
+                    .map_err(anyhow::Error::msg)?,
+            ),
+        },
     };
     // A fresh move must state the route it will verify; there is no safe
     // default because the Noite edge may serve the Noite base, the Outer app
@@ -1273,8 +1287,9 @@ async fn hash_password() -> ExitCode {
 }
 
 /// `outer edge-connector`: the opt-in unprivileged bridge between root Outer
-/// and Noite's non-root loopback edge. L1 ships the process but does not wire
-/// it into Outer's transport yet; it reads only the three edge settings.
+/// and Noite's non-root loopback edge. It reads only the three edge settings,
+/// never the rest of Outer's config, and refuses to run as any uid but the
+/// configured connector uid (never root).
 async fn edge_connector() -> anyhow::Result<()> {
     use anyhow::Context as _;
     let raw = |name: &str| {
@@ -1624,15 +1639,32 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // and the console stay up, and the background prober keeps retiring and
     // re-establishing the proof. Built before the crawl wiring so the crawl
     // holds the same handle by identity.
-    let edge_client = match config
+    let edge_socket = config
         .noite
         .as_ref()
-        .and_then(|noite| noite.edge_base.as_deref())
-    {
-        Some(base) => Some(
-            outer::platform::edge_client::EdgeHttpClient::new(base).map_err(anyhow::Error::msg)?,
-        ),
+        .and_then(|noite| noite.edge_socket_target());
+    let edge_client = match config.noite.as_ref() {
         None => None,
+        Some(noite) => match noite.edge_base.as_deref() {
+            None => None,
+            Some(base) => match noite.edge_socket.clone() {
+                Some(_) => {
+                    let socket = noite.edge_socket_target().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "OUTER_NOITE_EDGE_SOCKET is set but no socket target could be built"
+                        )
+                    })?;
+                    Some(
+                        outer::platform::edge_client::EdgeHttpClient::with_socket(base, socket)
+                            .map_err(anyhow::Error::msg)?,
+                    )
+                }
+                None => Some(
+                    outer::platform::edge_client::EdgeHttpClient::new(base)
+                        .map_err(anyhow::Error::msg)?,
+                ),
+            },
+        },
     };
     let edge_spec = config.noite.as_ref().and_then(|noite| {
         let edge = noite.edge_base.clone()?;
@@ -1648,6 +1680,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 &api_base,
                 &edge_base,
                 trusted_uid,
+                edge_socket.clone(),
             )
             .map_err(anyhow::Error::msg)?;
             let ingress = outer::platform::ingress::EdgeIngress::new(ingress_cfg);

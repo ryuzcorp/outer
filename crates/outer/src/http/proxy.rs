@@ -46,10 +46,9 @@ pub struct ProxyState {
     /// Upstream HTTP/1 client: idle pool entries recycled. Per state, never
     /// global, so tests cannot share connections or throttle entries.
     pub client: UpstreamClient,
-    /// The centralized edge client (`OUTER_NOITE_EDGE`): the proxy forward,
-    /// the hosted crawl and the move route probe share this type. `None`
-    /// means the configured origin failed to parse and the forward fails
-    /// closed.
+    /// The centralized edge client (`OUTER_NOITE_EDGE`, direct TCP or the
+    /// verified Unix connector). `None` means the edge origin failed to parse
+    /// and every noite forward fails closed.
     edge_client: Option<crate::platform::edge_client::EdgeHttpClient>,
     /// Last `touch_request` write per app: `touch_request` writes at most
     /// [`TOUCH_EVERY_MS`] often per app.
@@ -159,32 +158,57 @@ impl ProxyState {
         self
     }
 
-    /// Wire the phase-3 Noite edge origin (loopback HTTP origin, already
+    /// Record the phase-3 Noite edge origin (loopback HTTP origin, already
     /// validated by config). No call site switches an app to it: the app's
     /// own `platform` flag decides, and a noite app without this origin
-    /// fails closed with 503.
+    /// fails closed with 503. The transport is selected separately by
+    /// [`Self::with_edge_client`] or [`Self::with_edge_socket`]; recording
+    /// only the origin leaves hosted routes closed.
     pub fn with_noite_edge(mut self, edge: Option<String>) -> Self {
-        self.edge_client = match edge.as_deref() {
-            Some(base) => match crate::platform::edge_client::EdgeHttpClient::new(base) {
-                Ok(client) => Some(client),
-                Err(err) => {
-                    tracing::error!(error = %err, "edge origin is unusable; hosted routes stay closed");
-                    None
-                }
-            },
-            None => None,
-        };
         self.noite_edge = edge;
         self
     }
 
-    /// Wire a shared edge client built once by the integration owner. The
-    /// caller still sets `noite_edge` for URL construction.
+    /// Select the shared edge transport (main builds one for the proxy, the
+    /// crawl and the move probe). Call after [`Self::with_noite_edge`]; this
+    /// is the only transport selector for the shared client, and `None`
+    /// leaves hosted routes closed.
     pub fn with_edge_client(
         mut self,
         client: Option<crate::platform::edge_client::EdgeHttpClient>,
     ) -> Self {
         self.edge_client = client;
+        self
+    }
+
+    /// Wire the verified Unix connector (`OUTER_NOITE_EDGE_SOCKET`). Setting
+    /// it switches the edge transport for this state: a failed dial is a 502,
+    /// never a TCP retry against the configured origin. A socket without a
+    /// recorded origin also leaves the transport closed instead of reusing
+    /// any previously built client.
+    pub fn with_edge_socket(
+        mut self,
+        socket: Option<crate::platform::edge_client::EdgeSocket>,
+    ) -> Self {
+        if let Some(socket) = socket {
+            self.edge_client = match self.noite_edge.as_deref() {
+                Some(base) => {
+                    match crate::platform::edge_client::EdgeHttpClient::with_socket(base, socket) {
+                        Ok(client) => Some(client),
+                        Err(err) => {
+                            tracing::error!(error = %err, "edge socket client refused; hosted routes stay closed");
+                            None
+                        }
+                    }
+                }
+                None => {
+                    tracing::error!(
+                        "edge socket is set without an edge origin; hosted routes stay closed"
+                    );
+                    None
+                }
+            };
+        }
         self
     }
 
@@ -7854,6 +7878,9 @@ mod tests {
                 unsafe { libc::geteuid() },
             )
         });
+        let client = edge
+            .as_deref()
+            .and_then(|edge| crate::platform::edge_client::EdgeHttpClient::new(edge).ok());
         ProxyState::new(
             pool,
             manager(dir),
@@ -7862,6 +7889,7 @@ mod tests {
             MetricsAgg::new(),
         )
         .with_noite_edge(edge)
+        .with_edge_client(client)
         .with_edge_ready(ready)
         .with_edge_headers_timeout(timeout)
     }
@@ -8063,6 +8091,7 @@ mod tests {
                 ready_url: "http://127.0.0.1:9/ready".to_string(),
                 expected_bind: "127.0.0.1:9701".to_string(),
                 trusted_uid: unsafe { libc::geteuid() },
+                socket: None,
             },
         );
         let unproven = ProxyState::new(
@@ -8129,6 +8158,257 @@ mod tests {
         );
         let (status, _, _) = body_text(handle(timeout, req).await).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    /// Start the real Unix connector in-process for the UDS transport tests.
+    /// Tests are not root, so the accept path uses this uid instead of 0;
+    /// production pins `allowed_peer_uid = 0` in the CLI.
+    async fn start_connector(
+        socket: &std::path::Path,
+        upstream: SocketAddr,
+    ) -> tokio::task::JoinHandle<()> {
+        let config = crate::platform::edge_connector::ConnectorConfig {
+            socket: socket.to_path_buf(),
+            upstream,
+            allowed_peer_uid: unsafe { libc::geteuid() },
+            max_connections: crate::platform::edge_connector::MAX_CONNECTIONS,
+        };
+        let task = tokio::spawn(async move {
+            let _ = crate::platform::edge_connector::serve(config).await;
+        });
+        for _ in 0..200 {
+            if std::fs::symlink_metadata(socket).is_ok() {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("edge connector never bound {}", socket.display());
+    }
+
+    fn uds_edge_state(
+        pool: sqlx::SqlitePool,
+        dir: &std::path::Path,
+        edge: String,
+        socket: std::path::PathBuf,
+        behind_tunnel: bool,
+    ) -> ProxyState {
+        let ready = crate::platform::ingress::EdgeIngress::attested_for_tests(
+            edge.trim_start_matches("http://"),
+            unsafe { libc::geteuid() },
+        );
+        let expected = crate::platform::edge_client::parse_edge_origin(&edge)
+            .expect("test edge origin")
+            .addr;
+        ProxyState::new(
+            pool,
+            manager(dir),
+            "outer.test".to_string(),
+            behind_tunnel,
+            MetricsAgg::new(),
+        )
+        .with_noite_edge(Some(edge))
+        .with_edge_ready(Some(ready))
+        .with_edge_socket(Some(crate::platform::edge_client::EdgeSocket {
+            path: socket,
+            peer_uid: unsafe { libc::geteuid() },
+            expected,
+        }))
+        .with_edge_headers_timeout(Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn noite_edge_socket_forwards_streams_and_attested_https_headers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9711).await;
+        let edge = start_fake_edge().await;
+        let run_dir = fix._dir.path().join("edge-run");
+        std::fs::create_dir(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = run_dir.join("edge.sock");
+        let connector = start_connector(&socket, edge.addr).await;
+        let state = uds_edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            format!("http://{}", edge.addr),
+            socket,
+            true,
+        );
+        let payload = vec![b'z'; 512 * 1024];
+        let req = edge_request(
+            "POST",
+            "http://shop.outer.test/upload?q=2",
+            "shop.outer.test",
+            &[("x-forwarded-for", "7.7.7.7")],
+            payload.clone(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let echo = echo(&text);
+        assert_eq!(echo["headers"]["host"], "shop.outer.test");
+        assert_eq!(
+            echo["headers"]["x-forwarded-proto"], "https",
+            "the tunnel scheme is what the connector carries"
+        );
+        assert_eq!(
+            echo["headers"]["x-forwarded-for"], "198.51.100.7",
+            "the connector changes no header; Outer still overwrites the spoof"
+        );
+        assert_eq!(echo["body_len"], 512 * 1024);
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 1);
+        connector.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_edge_socket_never_retries_tcp() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9712).await;
+        let edge = start_fake_edge().await;
+        // The proof is fresh and the TCP origin is live, but a configured
+        // socket that cannot be dialed must still fail closed: no fallback.
+        let state = uds_edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            format!("http://{}", edge.addr),
+            fix._dir.path().join("missing-connector.sock"),
+            false,
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            edge.hits.load(Ordering::SeqCst),
+            0,
+            "the TCP edge origin is never dialed once the socket is configured"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_target_edge_socket_fails_before_http_and_keeps_native_healthy() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9713).await;
+        let fleet = start_fake_fleet().await;
+        insert_app(
+            &fix.pool,
+            "app-native",
+            "native",
+            fleet.addr.port(),
+            "public",
+        )
+        .await;
+        let wrong = start_fake_edge().await;
+        let run_dir = fix._dir.path().join("edge-wrong-target");
+        std::fs::create_dir(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = run_dir.join("edge.sock");
+        let connector = start_connector(&socket, wrong.addr).await;
+        let expected: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+        // Readiness: the connector is configured for B while Outer expects A,
+        // so the bind handshake fails before `/ready` is even fetched.
+        let ingress = crate::platform::ingress::EdgeIngress::new(
+            crate::platform::ingress::EdgeIngressConfig {
+                ready_url: "http://127.0.0.1:9/ready".to_string(),
+                expected_bind: "127.0.0.1:9".to_string(),
+                trusted_uid: unsafe { libc::geteuid() },
+                socket: Some(crate::platform::edge_client::EdgeSocket {
+                    path: socket.clone(),
+                    peer_uid: unsafe { libc::geteuid() },
+                    expected,
+                }),
+            },
+        );
+        let err = ingress
+            .fetch_without_authority_gate()
+            .await
+            .expect_err("wrong target must not attest");
+        assert!(err.contains("different endpoint"), "{err}");
+        assert!(ingress.is_ready().is_err());
+
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        )
+        .with_noite_edge(Some("http://127.0.0.1:9".to_string()))
+        .with_edge_ready(Some(ingress))
+        .with_edge_socket(Some(crate::platform::edge_client::EdgeSocket {
+            path: socket.clone(),
+            peer_uid: unsafe { libc::geteuid() },
+            expected,
+        }));
+        let noite = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state.clone(), noite).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+
+        // Even a state that still carries a fresh proof must fail before any
+        // HTTP byte reaches the wrong connector endpoint.
+        let fresh = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        )
+        .with_noite_edge(Some("http://127.0.0.1:9".to_string()))
+        .with_edge_ready(Some(
+            crate::platform::ingress::EdgeIngress::attested_for_tests("127.0.0.1:9", unsafe {
+                libc::geteuid()
+            }),
+        ))
+        .with_edge_socket(Some(crate::platform::edge_client::EdgeSocket {
+            path: socket,
+            peer_uid: unsafe { libc::geteuid() },
+            expected,
+        }));
+        let noite = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(fresh, noite).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // Native apps never consult the edge and stay healthy on the same
+        // database/state shape.
+        let native = edge_request(
+            "GET",
+            "http://native.outer.test/",
+            "native.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(state, native).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fleet.hits.load(Ordering::SeqCst), 1, "native still serves");
+        assert_eq!(
+            wrong.hits.load(Ordering::SeqCst),
+            0,
+            "the wrong connector endpoint never receives HTTP"
+        );
+        connector.abort();
     }
 
     #[tokio::test]
@@ -8297,6 +8577,82 @@ mod tests {
         let mut echoed = [0u8; 4];
         client.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"ping", "the upgraded socket is spliced");
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_is_spliced_through_the_edge_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9714).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(head.contains("upgrade: websocket"), "{head}");
+            assert!(head.contains("host: shop.outer.test"), "{head}");
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut chunk = [0u8; 4];
+            loop {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sock.write_all(&chunk[..n]).await.unwrap(),
+                }
+            }
+        });
+        let run_dir = fix._dir.path().join("edge-ws");
+        std::fs::create_dir(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = run_dir.join("edge.sock");
+        let connector = start_connector(&socket, edge_addr).await;
+        let state = uds_edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            format!("http://{edge_addr}"),
+            socket,
+            false,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /socket HTTP/1.1\r\nHost: shop.outer.test\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            let n = client.read(&mut byte).await.unwrap();
+            assert_eq!(n, 1, "connection closed during handshake");
+            response.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&response);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping", "the upgraded socket is spliced over UDS");
+        connector.abort();
     }
 
     #[tokio::test]
