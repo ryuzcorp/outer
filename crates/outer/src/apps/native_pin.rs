@@ -1539,8 +1539,7 @@ async fn source_inventory(
             .iter()
             .any(|(_, relative)| relative == "wake/format.json" || relative == "wake-format.json");
         if !has_format {
-            return Err(PinError::Dirty {
-                namespace: fleet,
+            return Err(PinError::SourceChanged {
                 detail: "wake data exists without a wake format marker; refusing an \
                          all-or-nothing partial wake copy"
                     .into(),
