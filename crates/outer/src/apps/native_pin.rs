@@ -461,8 +461,8 @@ fn guaranteed(slug: &str) -> Vec<String> {
              present; otherwise wake state is excluded and re-seeded from cells/"
         ),
         format!("fleets/{slug}/fleet/** (may carry fleet key material; encrypted in the pin)"),
-        "all Git refs and the commits/trees/blobs reachable from them at pin time, as \
-         one bundle plus the exact ref map"
+        "the authoritative git/{slug} WAL manifest and every pointed live bundle \
+         when present (main and preview); mirror-only refs are not claimed"
             .to_string(),
         "a typed logical metadata snapshot: app row, owner and plan, collaborators, \
          domains, encrypted app-secret ciphertext, and the live deploy pointer and D1 \
@@ -594,7 +594,7 @@ pub async fn pin_native_app(
         require_zero_intents(ctx.pool, app).await?;
 
         let inventory = source_inventory(ctx.source_store, &app.slug).await?;
-        let git = git_refs(ctx.git, &app.slug).await?;
+        let git = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
         let metadata = build_metadata(&ctx, app, &op).await?;
         let metadata_bytes = serde_json::to_vec_pretty(&metadata)
             .map_err(|error| PinError::Internal(error.into()))?;
@@ -609,7 +609,7 @@ pub async fn pin_native_app(
         let metadata_key = destination_key(&namespace, "metadata.json");
         ensure_pin_key(&metadata_key)?;
 
-        let planned = planned_keys(&namespace, &app.slug, &inventory, &git);
+        let planned = planned_keys(&namespace, &inventory);
         for key in &planned {
             ensure_pin_key(key)?;
         }
@@ -733,31 +733,17 @@ pub async fn pin_native_app(
             }
         }
 
-        // Git WAL as one bundle. It is generated, so resume verifies its ref
-        // map rather than re-deriving identical bytes.
-        let git_key = destination_key(&namespace, &format!("git/{}.bundle", app.slug));
-        ensure_pin_key(&git_key)?;
-        let (git_view, git_headers_readback) =
-            copy_or_verify_git(&ctx, &dest_store, app, &git, &git_key, resumed).await?;
-        if let (Some(size), Some(sha256)) = (git_view.size, git_view.sha256.clone()) {
-            let headers = git_headers_readback;
-            let mut source_headers = BTreeMap::new();
-            source_headers.insert(
-                "content-type".to_string(),
-                "application/x-git-bundle".to_string(),
-            );
-            let object = PinObject {
-                kind: "git".to_string(),
-                source_key: None,
-                key: git_key.clone(),
-                size,
-                sha256,
-                headers,
-                source_headers,
-                protection: None,
-            };
-            bytes_total = checked_bytes(bytes_total, size)?;
-            objects.push(object);
+        // The Git WAL is copied as authoritative bucket objects (manifest +
+        // pointed live bundles), independently of the local mirror.
+        let git_view = git.unwrap_or_else(|| GitView {
+            state: "empty".to_string(),
+            key: None,
+            head: None,
+            refs: BTreeMap::new(),
+            size: None,
+            sha256: None,
+        });
+        if git_view.key.is_some() {
             heartbeat(ctx.pool, operation_id, &claim).await?;
         }
 
@@ -767,12 +753,6 @@ pub async fn pin_native_app(
         if after != inventory {
             return Err(PinError::SourceChanged {
                 detail: "the source object inventory changed while the pin ran".into(),
-            });
-        }
-        let git_after = git_refs(ctx.git, &app.slug).await?;
-        if git_after != git {
-            return Err(PinError::SourceChanged {
-                detail: "the Git ref map changed while the pin ran".into(),
             });
         }
         let metadata_after = build_metadata(&ctx, app, &op).await?;
@@ -968,31 +948,6 @@ fn generated_headers(content_type: &str, extra: &[(&str, &str)]) -> Vec<(String,
     let mut headers = vec![("content-type".to_string(), content_type.to_string())];
     for (name, value) in extra {
         headers.push((name.to_string(), value.to_string()));
-    }
-    headers
-}
-
-fn git_headers(refs: &GitRefs, sha256: &str) -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::new();
-    headers.insert(
-        "content-type".to_string(),
-        "application/x-git-bundle".to_string(),
-    );
-    headers.insert(
-        "x-amz-meta-outer-native-pin-kind".to_string(),
-        "git-bundle".to_string(),
-    );
-    headers.insert(
-        "x-amz-meta-outer-native-pin-sha256".to_string(),
-        sha256.to_string(),
-    );
-    if let Some(head) = refs.head.as_deref() {
-        if head.len() <= 1024 && head.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-            headers.insert(
-                "x-amz-meta-outer-native-pin-head".to_string(),
-                head.to_string(),
-            );
-        }
     }
     headers
 }
@@ -1291,7 +1246,144 @@ struct GitRefs {
     refs: BTreeMap<String, String>,
 }
 
-async fn git_refs(git: &crate::git::GitConfig, slug: &str) -> Result<Option<GitRefs>, PinError> {
+struct WalView {
+    view: GitView,
+    bundles: Vec<String>,
+}
+
+/// Read the authoritative bucket Git WAL. The local bare mirror is only a
+/// consistency witness: a cold or absent mirror never hides the WAL, and a
+/// mirror that disagrees with the WAL fails closed.
+async fn read_git_wal(
+    source: &TransferStore,
+    git: &crate::git::GitConfig,
+    slug: &str,
+    inventory: &BTreeMap<String, &'static str>,
+) -> Result<Option<GitView>, PinError> {
+    let manifest_key = format!("git/{slug}/MANIFEST.json");
+    let (bytes, fetched) = match source.fetch_bounded(&manifest_key, 1024 * 1024).await {
+        Ok(value) => value,
+        Err(TransferError::MissingSource { .. }) => {
+            if inventory.contains_key(&manifest_key)
+                || inventory
+                    .keys()
+                    .any(|key| key.starts_with(&format!("git/{slug}/")))
+            {
+                return Err(PinError::SourceChanged {
+                    detail: format!(
+                        "the Git WAL has objects under git/{slug}/ but no {manifest_key}"
+                    ),
+                });
+            }
+            if let Some(local) = local_git_refs(git, slug).await? {
+                if !local.refs.is_empty() {
+                    return Err(PinError::SourceChanged {
+                        detail: "the local Git mirror has refs but the bucket WAL has no manifest"
+                            .into(),
+                    });
+                }
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let wal = parse_wal_manifest(slug, &bytes, fetched)?;
+    for bundle in &wal.bundles {
+        if !inventory.contains_key(bundle) {
+            return Err(PinError::SourceChanged {
+                detail: format!("the Git WAL names unreadable bundle {bundle:?}"),
+            });
+        }
+    }
+    if let Some(local) = local_git_refs(git, slug).await? {
+        if local.refs != wal.view.refs {
+            return Err(PinError::SourceChanged {
+                detail: "the local Git mirror refs disagree with the bucket WAL".into(),
+            });
+        }
+    }
+    Ok(Some(wal.view))
+}
+
+fn parse_wal_manifest(slug: &str, bytes: &[u8], fetched: Fetched) -> Result<WalView, PinError> {
+    let manifest: crate::git::manifest::Manifest =
+        serde_json::from_slice(bytes).map_err(|error| PinError::SourceChanged {
+            detail: format!("the Git WAL manifest does not parse: {error}"),
+        })?;
+    if manifest.version != crate::git::manifest::MANIFEST_VERSION {
+        return Err(PinError::SourceChanged {
+            detail: format!(
+                "the Git WAL manifest version {} is unsupported",
+                manifest.version
+            ),
+        });
+    }
+    if manifest.main.is_none() && manifest.preview.is_some() {
+        return Err(PinError::SourceChanged {
+            detail: "the Git WAL names a preview without a main tip".into(),
+        });
+    }
+    let mut refs = BTreeMap::new();
+    let mut bundles = Vec::new();
+    let mut head = None;
+    if let Some(main) = manifest.main.as_ref() {
+        validate_git_ref(slug, "main", main)?;
+        refs.insert(crate::git::manifest::MAIN_REF.to_string(), main.sha.clone());
+        head = Some(main.sha.clone());
+        bundles.push(main.bundle.clone());
+    }
+    if let Some(preview) = manifest.preview.as_ref() {
+        validate_git_ref(slug, "preview", preview)?;
+        refs.insert(
+            crate::git::manifest::PREVIEW_REF.to_string(),
+            preview.sha.clone(),
+        );
+        bundles.push(preview.bundle.clone());
+    }
+    bundles.sort();
+    bundles.dedup();
+    Ok(WalView {
+        view: GitView {
+            state: "wal".to_string(),
+            key: Some(crate::git::manifest::manifest_key(slug)),
+            head,
+            refs,
+            size: Some(fetched.size),
+            sha256: Some(fetched.sha256),
+        },
+        bundles,
+    })
+}
+
+fn validate_git_ref(
+    slug: &str,
+    kind: &str,
+    reference: &crate::git::manifest::ManifestRef,
+) -> Result<(), PinError> {
+    let expected_prefix = format!("git/{slug}/{kind}/");
+    if reference.sha.len() < 40
+        || reference.sha.len() > 64
+        || !reference.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(PinError::SourceChanged {
+            detail: format!("the Git WAL {kind} tip is not a git object id"),
+        });
+    }
+    if !reference.bundle.starts_with(&expected_prefix)
+        || !reference.bundle.ends_with(".bundle")
+        || !valid_object_key(&reference.bundle)
+    {
+        return Err(PinError::SourceChanged {
+            detail: format!("the Git WAL {kind} bundle key is not a {expected_prefix}*.bundle"),
+        });
+    }
+    Ok(())
+}
+
+async fn local_git_refs(
+    git: &crate::git::GitConfig,
+    slug: &str,
+) -> Result<Option<GitRefs>, PinError> {
     let bare = crate::git::manifest::mirror_path(git, slug);
     if !bare.join("HEAD").exists() && !bare.join("refs").exists() {
         return Ok(None);
@@ -1337,157 +1429,62 @@ async fn git_refs(git: &crate::git::GitConfig, slug: &str) -> Result<Option<GitR
     Ok(Some(GitRefs { head, refs }))
 }
 
-async fn copy_or_verify_git(
-    ctx: &PinContext<'_>,
-    dest_store: &TransferStore,
-    app: &App,
-    git: &Option<GitRefs>,
-    key: &str,
-    resumed: bool,
-) -> Result<(GitView, BTreeMap<String, String>), PinError> {
-    let Some(git) = git else {
-        return Ok((
-            GitView {
-                state: "empty".to_string(),
-                key: None,
-                head: None,
-                refs: BTreeMap::new(),
-                size: None,
-                sha256: None,
-            },
-            BTreeMap::new(),
-        ));
+async fn verify_git_wal(
+    store: &TransferStore,
+    view: &GitView,
+    entries: &[PinObject],
+) -> Result<(), PinError> {
+    let Some(key) = view.key.as_deref() else {
+        return Ok(());
     };
-    let bare = crate::git::manifest::mirror_path(ctx.git, &app.slug);
-    let exists = if resumed {
-        dest_store.exists(key).await?
-    } else {
-        false
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.source_key.as_deref() == Some(key))
+    else {
+        return Err(PinError::ManifestDamaged {
+            key: key.to_string(),
+            detail: "the Git WAL manifest is not in the pin objects".into(),
+        });
     };
-    if exists {
-        let spool = spool_path(ctx.spool_dir, "git-verify");
-        let fetched = dest_store.fetch_to_file(key, &spool).await?;
-        let heads = git_bundle_heads(&spool).await?;
-        let _ = tokio::fs::remove_file(&spool).await;
-        if !refs_match(&heads, &git.refs, git.head.as_deref()) {
-            return Err(PinError::SourceChanged {
-                detail: "the stored Git bundle does not match the source ref map".into(),
+    let (bytes, fetched) = store
+        .fetch_bounded(&entry.key, 1024 * 1024)
+        .await
+        .map_err(|error| PinError::ManifestDamaged {
+            key: entry.key.clone(),
+            detail: format!("the Git WAL manifest is unreadable: {error}"),
+        })?;
+    if fetched.size != entry.size || fetched.sha256 != entry.sha256 {
+        return Err(PinError::ManifestDamaged {
+            key: entry.key.clone(),
+            detail: "the Git WAL manifest size/SHA-256 changed".into(),
+        });
+    }
+    let slug = key
+        .strip_prefix("git/")
+        .and_then(|rest| rest.strip_suffix("/MANIFEST.json"))
+        .ok_or_else(|| PinError::ManifestDamaged {
+            key: key.to_string(),
+            detail: "the Git WAL manifest key has no slug".into(),
+        })?;
+    let wal = parse_wal_manifest(slug, &bytes, fetched)?;
+    if wal.view.refs != view.refs || wal.view.head != view.head {
+        return Err(PinError::ManifestDamaged {
+            key: key.to_string(),
+            detail: "the Git WAL manifest no longer matches the recorded ref map".into(),
+        });
+    }
+    for bundle in &wal.bundles {
+        if !entries
+            .iter()
+            .any(|entry| entry.source_key.as_deref() == Some(bundle) && entry.kind == "git-wal")
+        {
+            return Err(PinError::ManifestDamaged {
+                key: bundle.clone(),
+                detail: "the Git WAL names a bundle missing from the pin".into(),
             });
         }
-        let expected_headers = git_headers(git, &fetched.sha256);
-        if fetched.header_map() != expected_headers {
-            return Err(PinError::SourceChanged {
-                detail: "the stored Git bundle headers differ from the source plan".into(),
-            });
-        }
-        return Ok((
-            GitView {
-                state: "exported".to_string(),
-                key: Some(key.to_string()),
-                head: git.head.clone(),
-                refs: git.refs.clone(),
-                size: Some(fetched.size),
-                sha256: Some(fetched.sha256.clone()),
-            },
-            fetched.header_map(),
-        ));
     }
-    let bundle = spool_path(ctx.spool_dir, "native-pin.bundle");
-    let bundle_s = bundle.to_string_lossy().into_owned();
-    let bare_s = bare.to_string_lossy().into_owned();
-    let mut args: Vec<&str> = vec!["-C", &bare_s, "bundle", "create", &bundle_s];
-    if git.head.is_some() {
-        args.push("HEAD");
-    }
-    args.push("--all");
-    if let Err(error) = crate::git::manifest::run_git(&args, &[], Duration::from_secs(300)).await {
-        let _ = tokio::fs::remove_file(&bundle).await;
-        return Err(PinError::Internal(error.into()));
-    }
-    let size = tokio::fs::metadata(&bundle)
-        .await
-        .map_err(|error| PinError::Internal(error.into()))?
-        .len();
-    let sha256 = file_sha256(&bundle).await?;
-    let headers = git_headers(git, &sha256);
-    let header_pairs: Vec<(String, String)> = headers
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    dest_store
-        .put_file(key, &bundle, size, &header_pairs)
-        .await?;
-    let expected = Fetched {
-        size,
-        sha256: sha256.clone(),
-        headers: header_pairs,
-    };
-    let actual = dest_store.fetch_to_file(key, &bundle).await?;
-    compare_fetched(key, &expected, &actual)?;
-    let _ = tokio::fs::remove_file(&bundle).await;
-    Ok((
-        GitView {
-            state: "exported".to_string(),
-            key: Some(key.to_string()),
-            head: git.head.clone(),
-            refs: git.refs.clone(),
-            size: Some(size),
-            sha256: Some(sha256),
-        },
-        actual.header_map(),
-    ))
-}
-
-async fn git_bundle_heads(path: &Path) -> Result<BTreeMap<String, String>, PinError> {
-    let path_s = path.to_string_lossy().into_owned();
-    let out = crate::git::manifest::run_git(
-        &["bundle", "list-heads", &path_s],
-        &[],
-        Duration::from_secs(60),
-    )
-    .await
-    .map_err(|error| PinError::Internal(error.into()))?;
-    let mut refs = BTreeMap::new();
-    for line in out.lines() {
-        if let Some((sha, name)) = line.split_once(' ') {
-            if !sha.is_empty() && !name.is_empty() {
-                refs.insert(name.to_string(), sha.to_string());
-            }
-        }
-    }
-    Ok(refs)
-}
-
-fn refs_match(
-    heads: &BTreeMap<String, String>,
-    refs: &BTreeMap<String, String>,
-    head: Option<&str>,
-) -> bool {
-    refs.iter().all(|(name, sha)| heads.get(name) == Some(sha))
-        && head.is_none_or(|head| heads.get("HEAD").map(String::as_str) == Some(head))
-}
-
-async fn file_sha256(path: &Path) -> Result<String, PinError> {
-    use tokio::io::AsyncReadExt as _;
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| PinError::Internal(error.into()))?;
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-    let mut buf = vec![0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buf)
-            .await
-            .map_err(|error| PinError::Internal(error.into()))?;
-        if read == 0 {
-            break;
-        }
-        sha2::Digest::update(&mut hasher, &buf[..read]);
-    }
-    Ok(sha2::Digest::finalize(hasher)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(())
 }
 
 fn spool_path(dir: &Path, name: &str) -> PathBuf {
@@ -1559,6 +1556,19 @@ async fn source_inventory(
             inventory.insert(key, kind_of(&relative));
         }
     }
+    // The Git WAL lives outside the fleet prefix: the authoritative manifest
+    // and the live tip bundles it names. This is copied even when the local
+    // bare mirror is cold or absent.
+    let git_prefix = format!("git/{slug}/");
+    for key in source.list(&git_prefix).await? {
+        if key.len() <= git_prefix.len() || !key.starts_with(&git_prefix) {
+            continue;
+        }
+        if !valid_object_key(&key) {
+            return Err(PinError::Config(format!("unsafe Git WAL key {key:?}")));
+        }
+        inventory.insert(key, "git-wal");
+    }
     Ok(inventory)
 }
 
@@ -1596,20 +1606,12 @@ fn kind_of(relative: &str) -> &'static str {
     }
 }
 
-fn planned_keys(
-    namespace: &str,
-    slug: &str,
-    inventory: &BTreeMap<String, &'static str>,
-    git: &Option<GitRefs>,
-) -> BTreeSet<String> {
+fn planned_keys(namespace: &str, inventory: &BTreeMap<String, &'static str>) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     keys.insert(destination_key(namespace, "metadata.json"));
     keys.insert(destination_key(namespace, "manifest.json"));
     for source_key in inventory.keys() {
         keys.insert(destination_key(namespace, &format!("objects/{source_key}")));
-    }
-    if git.is_some() {
-        keys.insert(destination_key(namespace, &format!("git/{slug}.bundle")));
     }
     keys
 }
@@ -1867,26 +1869,7 @@ async fn replay_pin(
     for entry in &entries {
         verify_entry(ctx, &store, entry).await?;
     }
-    if let Some(key) = manifest.git.key.as_deref() {
-        let spool = spool_path(ctx.spool_dir, "git-replay");
-        let got = store.fetch_to_file(key, &spool).await?;
-        let heads = git_bundle_heads(&spool).await?;
-        let _ = tokio::fs::remove_file(&spool).await;
-        if !refs_match(&heads, &manifest.git.refs, manifest.git.head.as_deref()) {
-            return Err(PinError::ManifestDamaged {
-                key: key.to_string(),
-                detail: "the stored Git bundle no longer matches its ref map".into(),
-            });
-        }
-        let expected_size = manifest.git.size.unwrap_or(got.size);
-        let expected_sha = manifest.git.sha256.clone().unwrap_or_default();
-        if got.size != expected_size || got.sha256 != expected_sha {
-            return Err(PinError::ManifestDamaged {
-                key: key.to_string(),
-                detail: "the stored Git bundle size/SHA-256 changed".into(),
-            });
-        }
-    }
+    verify_git_wal(&store, &manifest.git, &entries).await?;
     Ok(receipt_from_manifest(&manifest, &manifest_key, &fetched))
 }
 

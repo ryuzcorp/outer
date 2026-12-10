@@ -350,6 +350,46 @@ async fn seed_git(fx: &Fixture) {
         ],
         None,
     );
+    // Seed the authoritative bucket WAL, including a real bundle at the
+    // content-addressed key the manifest points at.
+    let bundle_path = fx._dir.path().join("wal.bundle");
+    let bundle_s = bundle_path.to_string_lossy().into_owned();
+    run(
+        &[
+            "-C", &bare_s, "bundle", "create", &bundle_s, "HEAD", "--all",
+        ],
+        None,
+    );
+    let bytes = std::fs::read(&bundle_path).unwrap();
+    let bundle_key = format!("git/groceries/main/{commit}.bundle");
+    fx.source
+        .put_bytes(
+            &bundle_key,
+            &bytes,
+            &[(
+                "content-type".to_string(),
+                "application/x-git-bundle".to_string(),
+            )],
+        )
+        .await
+        .unwrap();
+    let manifest = serde_json::json!({
+        "version": 1,
+        "seq": 1,
+        "main": {"sha": commit, "bundle": bundle_key},
+    });
+    fx.source
+        .put_bytes(
+            "git/groceries/MANIFEST.json",
+            &serde_json::to_vec(&manifest).unwrap(),
+            &json_headers(),
+        )
+        .await
+        .unwrap();
+}
+
+fn json_headers() -> Vec<(String, String)> {
+    vec![("content-type".to_string(), "application/json".to_string())]
 }
 
 async fn pin(fx: &Fixture) -> Result<Pinned, PinError> {
@@ -496,7 +536,7 @@ async fn pins_the_certified_source_with_restore_guarantees_and_no_plaintext() {
         .is_some_and(|key| key.contains("/nodes/") || key.contains("/log/"))));
 
     // Git WAL is a verified bundle with the exact ref map.
-    assert_eq!(manifest.git.state, "exported");
+    assert_eq!(manifest.git.state, "wal");
     assert!(manifest.git.refs.contains_key("refs/heads/main"));
     assert!(manifest.git.size.unwrap() > 0);
 
@@ -837,4 +877,107 @@ async fn a_store_that_drops_metadata_fails_before_the_manifest() {
     .await
     .unwrap();
     assert!(effect.is_none());
+}
+
+#[tokio::test]
+async fn the_authoritative_wal_pins_without_a_local_mirror() {
+    let fx = fixture(true).await;
+    let bare = crate::git::manifest::mirror_path(&fx.git, "groceries");
+    std::fs::remove_dir_all(&bare).unwrap();
+    let pinned = pin(&fx).await.unwrap();
+    let manifest = manifest(&fx);
+    assert_eq!(manifest.git.state, "wal");
+    let manifest_key = "git/groceries/MANIFEST.json";
+    assert!(manifest
+        .objects
+        .iter()
+        .any(|object| object.source_key.as_deref() == Some(manifest_key)));
+    let bundle_key = manifest
+        .git
+        .refs
+        .get("refs/heads/main")
+        .map(|sha| format!("git/groceries/main/{sha}.bundle"))
+        .unwrap();
+    assert!(manifest
+        .objects
+        .iter()
+        .any(|object| object.source_key.as_deref() == Some(bundle_key.as_str())));
+    assert_eq!(pinned.receipt.git.state, "wal");
+}
+
+#[tokio::test]
+async fn a_stale_local_mirror_ref_fails_closed() {
+    let fx = fixture(true).await;
+    let bare = crate::git::manifest::mirror_path(&fx.git, "groceries");
+    let bare_s = bare.to_string_lossy().into_owned();
+    let other = std::process::Command::new("git")
+        .args(["--git-dir", &bare_s, "commit-tree"])
+        .arg("HEAD^{tree}")
+        .args(["-m", "stale"])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    let sha = String::from_utf8_lossy(&other.stdout).trim().to_string();
+    let status = std::process::Command::new("git")
+        .args(["--git-dir", &bare_s, "update-ref", "refs/heads/main", &sha])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn a_missing_pointed_wal_bundle_fails_closed() {
+    let fx = fixture(true).await;
+    let manifest_bytes = {
+        let memory = fx.source.memory_state();
+        let state = memory.lock().unwrap();
+        state
+            .objects
+            .get("git/groceries/MANIFEST.json")
+            .unwrap()
+            .0
+            .clone()
+    };
+    let manifest: crate::git::manifest::Manifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let bundle = manifest.main.unwrap().bundle;
+    fx.source
+        .memory_state()
+        .lock()
+        .unwrap()
+        .objects
+        .remove(&bundle);
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn a_mirror_without_a_wal_manifest_fails_closed() {
+    let fx = fixture(true).await;
+    let state = fx.source.memory_state();
+    let keys: Vec<String> = state
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .filter(|key| key.starts_with("git/groceries/"))
+        .cloned()
+        .collect();
+    for key in keys {
+        state.lock().unwrap().objects.remove(&key);
+    }
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
 }
