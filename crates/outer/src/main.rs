@@ -58,7 +58,9 @@ Pin one certified native source into the operator-only recovery namespace
 before activation. The operation must be a live journal row at stopped or
 exported, owned by the app, with a certified Preserve stop (exit 0), the
 admission fence naming that operation, no admitted write leases, no deploy or
-prefix cleanup in flight, and zero unsettled console-R2/native-Git intents.
+prefix cleanup in flight, and zero unsettled console-R2/D1/native-Git intents.
+The pin destination must be a distinct authority or bucket from the journal's
+artifact reader; a shared prefix never constitutes separation.
 
   --operation UUID   the live journal operation to pin (required)
   --receipt FILE     also write the pin receipt JSON there, mode 0600
@@ -72,7 +74,8 @@ Configuration (read at command start; never printed or journaled):
 
 The pin namespace is operation-bound and operator-managed. This command does
 not activate, unfence, roll back, delete or overwrite source data, and it
-makes no object-lock claim.";
+makes no object-lock claim. A replay reads the locator recorded in the
+journal, not the current slug, so it stays verifiable after activation.";
 
 const MOVE_USAGE: &str = "usage:
   outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume] [--rollback]

@@ -20,7 +20,7 @@
 //!   Git WAL that an already-admitted publication could still move.
 //! - The pin namespace is operation-bound, operator-only and empty (or an
 //!   exact resumable subset of this same pin). It must not overlap the
-//!   artifact reader's prefix on the same bucket.
+//!   distinct authority or bucket from the artifact reader.
 //! - Every copied object is read back and verified by size, SHA-256 and the
 //!   headers a restore needs. Deploy manifests and fleet key material are
 //!   encrypted at rest with the existing `OUTER_SECRET` AES-256-GCM key; no
@@ -66,8 +66,7 @@ const MAX_PIN_OBJECTS: u64 = 200_000;
 const MAX_PIN_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROTECTED_BYTES: usize = 64 * 1024 * 1024;
-/// The artifact reader's root. A pin never shares this prefix on the same
-/// bucket unless the export reader itself is scoped elsewhere.
+/// Tenant and artifact namespaces that can never be an operator pin prefix.
 const TENANT_OBJECT_PREFIXES: &[&str] = &["fleets/", "git/", "outer/exports/"];
 
 /// Where the operator-owned pin goes. Read only from `OUTER_PIN_*`; never
@@ -76,8 +75,7 @@ const TENANT_OBJECT_PREFIXES: &[&str] = &["fleets/", "git/", "outer/exports/"];
 pub struct PinConfig {
     pub endpoint: String,
     pub bucket: String,
-    /// Required, non-empty, and disjoint from `OUTER_EXPORT_PREFIX` when both
-    /// name the same endpoint and bucket.
+    /// Required, non-empty, and outside every tenant/artifact namespace.
     pub prefix: String,
     pub region: String,
     pub keys: Keys,
