@@ -91,6 +91,20 @@ pub fn decide(app: &App) -> Serving {
     Serving::Live
 }
 
+/// The effective Noite edge state for one row (stack spec §4.5), derived from
+/// the same [`decide`] precedence. Noite has no "stopped" or "paused" page, so
+/// those map to `suspended`: all four non-live arms are non-serving, and the
+/// mapping never invents a state that could serve traffic.
+pub fn noite_state(app: &App) -> &'static str {
+    match decide(app) {
+        Serving::Expired => "expired",
+        Serving::Suspended => "suspended",
+        Serving::Held => "held",
+        Serving::Stopped(_) | Serving::Paused(_) => "suspended",
+        Serving::Live => "active",
+    }
+}
+
 /// The serving predicate as one string literal, so the sweeps can splice it
 /// into a `concat!` query and keep sqlx's compile-time check. Not a `const`:
 /// `concat!` needs the literal, not its value.
@@ -173,6 +187,25 @@ mod tests {
 
         app.expired_at = Some(1);
         assert_eq!(decide(&app), Serving::Expired);
+    }
+
+    #[test]
+    fn noite_state_follows_the_same_precedence_and_never_serves_a_restriction() {
+        let mut app = live_app();
+        assert_eq!(noite_state(&app), "active");
+
+        app.desired_state = DesiredState::Stopped;
+        app.downgraded_stopped_at = Some(1);
+        assert_eq!(noite_state(&app), "suspended");
+
+        app.moderation_state = ModerationState::Held;
+        assert_eq!(noite_state(&app), "held");
+
+        app.moderation_state = ModerationState::Suspended;
+        assert_eq!(noite_state(&app), "suspended");
+
+        app.expired_at = Some(1);
+        assert_eq!(noite_state(&app), "expired");
     }
 
     #[test]

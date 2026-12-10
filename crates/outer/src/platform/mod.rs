@@ -12,7 +12,9 @@ pub mod data;
 pub mod edge;
 pub mod native;
 pub mod noite;
+pub mod policy;
 pub mod settings;
+pub mod usage;
 use sqlx::SqlitePool;
 use std::future::Future;
 
@@ -614,6 +616,7 @@ pub async fn switch_to_native(
         .bind(&app.id)
         .execute(pool)
         .await?;
+    crate::platform::policy::forget_app(pool, &app.id).await?;
     app.platform = PlatformKind::Native;
     app.noite_project_id = None;
     Ok(())
@@ -769,6 +772,7 @@ pub async fn provision_dogfood_project(
             app.slug
         );
     }
+    crate::platform::policy::ensure_provisioned(pool, &app.id, crate::apps::now_ms()).await?;
     app.platform = PlatformKind::Noite;
     app.noite_project_id = project.noite_project_id;
     Ok(())
@@ -809,6 +813,7 @@ pub async fn recheck_switch_admission(
             .bind(&app.id)
             .execute(pool)
             .await?;
+        crate::platform::policy::forget_app(pool, &app.id).await?;
         app.platform = PlatformKind::Native;
         app.noite_project_id = None;
         return Err(refuse_switch(&app.slug));

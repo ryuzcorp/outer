@@ -746,7 +746,7 @@ pub async fn backup_due_apps(pool: &SqlitePool, now_ms: i64) -> anyhow::Result<V
     let cutoff = now_ms.saturating_sub(BACKUP_EVERY_MS);
     let ids: Vec<String> = sqlx::query_scalar(concat!(
         "SELECT a.id FROM app AS a \
-         WHERE ",
+         WHERE a.platform = 'native' AND ",
         crate::apps::serving::serving_sql!(),
         " \
            AND (a.last_request_at >= ?1 \

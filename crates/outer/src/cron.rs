@@ -121,6 +121,7 @@ pub async fn due(pool: &SqlitePool, now_ms: i64, lead_ms: i64) -> anyhow::Result
         "SELECT c.app_id AS app_id, c.next_at AS next_at \
          FROM app_cron AS c JOIN app AS a ON a.id = c.app_id \
          WHERE c.next_at <= ?1 \
+           AND a.platform = 'native' \
            AND ",
         crate::apps::serving::serving_sql!(),
         " \
@@ -470,6 +471,7 @@ mod tests {
         let suspended = app(&pool, &owner, "suspended").await;
         let paused = app(&pool, &owner, "paused").await;
         let expired = app(&pool, &owner, "expired").await;
+        let hosted = app(&pool, &owner, "hosted").await;
         for (id, sql) in [
             (
                 &stopped.id,
@@ -488,6 +490,10 @@ mod tests {
                 "UPDATE app SET paused_reason = 'over quota' WHERE id = ?1",
             ),
             (&expired.id, "UPDATE app SET expired_at = ?2 WHERE id = ?1"),
+            (
+                &hosted.id,
+                "UPDATE app SET platform = 'noite', noite_project_id = 'hosted-cron' WHERE id = ?1",
+            ),
         ] {
             sqlx::query(sql)
                 .bind(id)
@@ -503,6 +509,7 @@ mod tests {
             &suspended.id,
             &paused.id,
             &expired.id,
+            &hosted.id,
         ] {
             sqlx::query(
                 "INSERT INTO app_cron (app_id, expr, next_at) VALUES (?1, '0 * * * *', ?2)",

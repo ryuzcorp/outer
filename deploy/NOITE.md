@@ -104,14 +104,18 @@ set, `OUTER_NOITE_EDGE_TRUSTED_UID` must equal its euid and be outside the
 tenant uid range, or the boot fails. Do not activate the forward or the hook
 until the ingress owner lands the rule and the readiness proof.
 
-**Temporary interim policy predicate.** Until `platform::policy` lands
-(OuterPolicySync PR #262), `platform/edge.rs` reads `app_hosted_policy`
-directly: missing tables/row, `generation != ready_generation` or a DB error
-denies, and custom hosts need `app_hosted_domain` at the ready generation
-plus `user.plan='pro'`. This is marked TEMPORARY in code and is replaced by
-`policy::authorize_host` + `flat_preview_matches`; do not add rules to it.
-The tables are detected once at bind, so restart Outer after applying the
-policy migration (a running process otherwise denies every decision).
+**Policy gate.** The edge decision server now calls
+`platform::policy::authorize_host` (the interim table-reading predicate is
+gone). It requires a ready `app_hosted_policy` generation, a matching
+`applied_index` (so a local `noindex` denies until Noite's route agrees), a
+live serving decision, and a host positively owned at that generation:
+tenant base, canonical flat `<slug-prefix>-p-<hash8>` preview, legacy
+two-level `<label>.<slug>.<base>` preview, or an `app_hosted_domain` row for
+a custom host with a current Pro owner. Missing tables/row, a pending
+transition or any DB error denies. Apply the policy migration before
+restarting Outer; a missing table denies every decision. This swap is what
+arms edge attestation; the activation gate below stays closed until it is
+proven.
 
 ## Real-wire fixture (held until the exact image is green)
 
@@ -188,12 +192,17 @@ verified on the affected hosts:
 Until the gate passes, keep `OUTER_NOITE_EDGE` unset (noite apps then fail
 closed rather than being served by mistake) and do not arm the Noite hook.
 
-**Hosted storage caps are not live yet.** The hourly storage sweep still
-sizes the local `fleets/<slug>/` paths, so it cannot see hosted D1/R2 bytes
-and would unfreeze a frozen hosted app; it must learn Noite's usage feed
-before hosted plan caps or billing are trusted. Treat hosted storage limits
-as informational until that cutover lands. Do not substitute the usage
-feed's `durable_bytes` for D1 bytes: that kind is not D1-only.
+**Hosted storage caps are partial.** The hourly sweep now consumes Noite's
+usage feed for hosted apps and never sizes their local paths. `r2_bytes` is
+authoritative and can raise a freeze. Noite does not yet expose a `d1_bytes`
+kind: `durable_bytes` covers every non-R2 fleet-prefix byte (D1 SQLite files
+plus DO/engine state), so it is not a D1 size and never drives the cap. A
+hosted freeze is therefore only cleared after both a real D1 sample and a
+real R2 sample are at or under the plan caps; until Noite ships `d1_bytes`,
+a freeze stays in place. Required Noite field: usage kind `d1_bytes`, the
+complete logical D1 size per project from the live serving deployment
+(versioned sample, omissions not zero). Requests/build admission metering
+and full billing remain follow-ups; they are activation blockers below.
 
 ## Config surface (hosted apps)
 
@@ -252,23 +261,54 @@ Current Noite `/v2` gaps, with the narrow fix requested upstream:
   adds it on a later pin). Until that pin lands, Outer reconciles with a
   separate read-then-`PUT`.
 
-## Activation blockers (edge/billing slice)
+## Hosted lifecycle policy
 
-Hosted settings stay behind `OUTER_NOITE_DOGFOOD` (owner accounts) until
-two dependencies land in the edge/billing slice; do not move ingress or
-enable hosted apps for non-owner/free accounts before then:
+Migrations 0011 add `app_hosted_policy`, `app_hosted_domain`,
+`noite_usage_cursor` and `app_usage_window`. Every policy input marks a
+generation in the same SQLite transaction as its local change:
 
-- **Plan downgrade/transfer:** removing Pro extras currently touches local
-  rows and native Cloudflare/fleets only. A Pro→Free hosted app would keep
-  its Noite custom-domain claim and `indexPolicy: index`, and a stop would
-  not reach Noite. Downgrade/transfer must pass the Noite client through,
-  remove the claim, set `noindex`, and push the stop state.
-- **Lifecycle/policy state:** moderation `held`/`suspended`, inactivity
-  `expired`, quota `paused` and `desired_state` stops live only in Outer's
-  proxy today. Pointing custom hostnames or `*.outer.now` straight at
-  Noite's edge bypasses them (and the visitor/adults-only gate). Synchronize
-  those decisions into project state, or keep Outer's proxy as the only
-  ingress.
+- plan downgrade (`plan_downgrade`) and re-upgrade (`set_pro`);
+- ownership transfer and the over-limit stop it may apply;
+- ban, admin suspend/restore, crawl hold/suspend/lift and review restore;
+- inactivity expiry and restore;
+- custom-domain add/verify/remove (`*_tracked`).
+
+One reconcile owner (`platform::policy` sweep, every 30 s, inside the
+handoff-delayed writers) then applies, in order: `outer.owner`/`outer.app`
+labels, the effective state from `apps::serving::noite_state` (the same
+precedence as the proxy: expired > suspended > held > stopped/paused >
+live), plan limits and `indexPolicy`, pending custom-domain removals, the
+verified custom hosts at the new generation, and finally
+`ready_generation = generation` and `applied_index` via CAS.
+`generation != ready_generation`, or an `applied_index` that differs from
+local visibility, is the pending predicate: the edge denies while either
+is true, so tightening to `noindex` does not wait for Noite's route push.
+
+- **Downgrade/transfer:** hosted custom claims are removed, visibility
+  becomes `unlisted`/`noindex`, plan limits are pushed, and an over-cap app
+  is set to `suspended`. Native Cloudflare/fleet/store calls are skipped
+  for `platform='noite'` rows; the durable policy row is the retry.
+- **Moderation/expiry/stop:** the local row changes first, so the proxy and
+  the edge decision server deny immediately; Noite's state is best-effort
+  and reconciled if unavailable. Noite has no "stopped"/"paused" page, so
+  those map to `suspended`; `held` and `expired` map directly.
+- **Edge gate:** the edge decision server must call
+  `platform::policy::authorize_host(pool, app, host, surface, bases)`
+  before any cookie/access decision. It denies a hosted app whose
+  generation is pending, whose serving decision is not `Live`, or whose
+  host is not positively owned at the ready generation. A custom host also
+  needs the current owner to be Pro, so a downgrade or transfer denies the
+  claim immediately, before Noite drops it. `flat_preview_matches` is the
+  one flat preview matcher.
+
+**Activation blockers (do not point ingress at Noite yet):**
+
+- The edge decision server with `authorize_host` must be deployed and
+  live-proven; until then Outer's proxy is the only ingress and direct
+  Noite hosts could bypass the policy.
+- Requests/build admission metering and full billing are follow-ups.
+- Noite `d1_bytes` is missing, so hosted D1 caps and freezes are not
+  authoritative (see above). Do not substitute `durable_bytes`.
 
 `OUTER_NOITE_DOGFOOD` gates automatic creation only. The admin command
 `outer admin platform <slug> noite` can move a never-deployed app outside

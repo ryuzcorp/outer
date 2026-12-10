@@ -151,7 +151,10 @@ async fn set_hosted_domain(
                 app.slug, existing.hostname, hostname
             )));
         }
-        return match hosted.verify_domain(&existing.hostname).await {
+        return match hosted
+            .verify_domain_tracked(&ctx.state.pool, &existing.hostname)
+            .await
+        {
             Ok(claims) => Ok(hosted_output(
                 app,
                 claims.first().map(|c| c.view(hosted.cname_target())),
@@ -166,7 +169,7 @@ async fn set_hosted_domain(
                 message,
             }) => {
                 let claims = hosted
-                    .add_domain(&existing.hostname)
+                    .add_domain_tracked(&ctx.state.pool, &existing.hostname)
                     .await
                     .map_err(platform_err)?;
                 Ok(hosted_output(
@@ -194,7 +197,10 @@ async fn set_hosted_domain(
         hosted.cname_target(),
     )
     .map_err(|err| tool_error(err, &ctx.state.plans_url()))?;
-    let claims = hosted.add_domain(&normalized).await.map_err(platform_err)?;
+    let claims = hosted
+        .add_domain_tracked(&ctx.state.pool, &normalized)
+        .await
+        .map_err(platform_err)?;
     // Match the requested hostname, never another claim the all-tenant
     // instance credential can see.
     let claim = claims
@@ -325,7 +331,7 @@ async fn remove_one(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, Tool
         };
         let hostname = existing.hostname.clone();
         hosted
-            .remove_domain(&hostname)
+            .remove_domain_tracked(&ctx.state.pool, &hostname)
             .await
             .map_err(platform_err)?;
         let message = format!("{hostname} no longer serves {}.", app.slug);

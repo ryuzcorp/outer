@@ -1,0 +1,9 @@
+---
+title: Hosted lifecycle policy and plan enforcement
+type: changelog
+date: 2026-12-10
+changelog:
+  category: Features
+---
+
+Hosted Noite apps now enforce Outer's lifecycle policy instead of relying on Outer's proxy alone. Plan downgrades and ownership transfers remove hosted custom-domain claims, switch public apps to `noindex`, push the new plan limits and suspend apps over the new owner's cap. Moderation holds/suspensions, inactivity expiry and restore, bans and desired-state stops all set the effective Noite project state from the same precedence the proxy uses. A durable per-app generation reconciles those changes with Noite, retries when Noite is unavailable, and leaves the app pending (denied by the edge) rather than public. Native Cloudflare, fleet and store effects are no longer touched for hosted apps. The storage sweep now consumes Noite's usage feed for real R2 bytes; hosted D1 caps stay withheld until Noite exposes a `d1_bytes` sample, and a hosted freeze is never cleared from native measurements. Hosted apps remain dogfood-only until the edge gate is live and request/build/D1 metering lands.

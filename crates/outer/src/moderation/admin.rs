@@ -295,11 +295,21 @@ pub async fn apply_review(
                 return Err(ToolError::not_found(format!("no app {id:?}")));
             };
             if verdict == Verdict::Allow {
-                sqlx::query("UPDATE app SET moderation_state = 'ok' WHERE id = ?1")
+                let rows = sqlx::query("UPDATE app SET moderation_state = 'ok' WHERE id = ?1")
                     .bind(&app_id)
                     .execute(pool)
                     .await
-                    .map_err(|err| ToolError::internal(format!("review update failed: {err:#}")))?;
+                    .map_err(|err| ToolError::internal(format!("review update failed: {err:#}")))?
+                    .rows_affected();
+                if rows > 0 {
+                    crate::platform::policy::mark_pool_best_effort(
+                        pool,
+                        &app_id,
+                        false,
+                        crate::apps::now_ms(),
+                    )
+                    .await;
+                }
             }
             sqlx::query(
                 "UPDATE moderation_check SET reviewed_by = ?1, reviewed_at = ?2 \
@@ -348,6 +358,10 @@ pub async fn set_moderation_state(
         .fetch_one(pool)
         .await
         .map_err(|err| ToolError::internal(format!("moderation lookup failed: {err:#}")))?;
+    // The local state is authoritative for the edge; the hosted state
+    // reconcile is durable even if this best-effort mark is lost.
+    crate::platform::policy::mark_pool_best_effort(pool, &app_id, false, crate::apps::now_ms())
+        .await;
     Ok((app_id, slug.to_string()))
 }
 
@@ -428,6 +442,9 @@ pub async fn ban_account(
     .execute(&mut *tx)
     .await
     .map_err(|err| ToolError::internal(format!("ban update failed: {err:#}")))?;
+    crate::platform::policy::mark_owner(&mut tx, &user_id, false, crate::apps::now_ms())
+        .await
+        .map_err(|err| ToolError::internal(format!("ban policy update failed: {err:#}")))?;
     tx.commit()
         .await
         .map_err(|err| ToolError::internal(format!("ban update failed: {err:#}")))?;

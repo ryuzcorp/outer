@@ -275,7 +275,7 @@ async fn api_add(
                 }
             }
             let claims = hosted
-                .add_domain(&normalized)
+                .add_domain_tracked(&state.mcp.pool, &normalized)
                 .await
                 .map_err(|err| match err {
                     crate::platform::PlatformError::Api {
@@ -386,7 +386,10 @@ async fn api_refresh(
         let Some(existing) = claims.first() else {
             return super::console::ok_json(json!({"domain": serde_json::Value::Null}));
         };
-        return match hosted.verify_domain(&existing.hostname).await {
+        return match hosted
+            .verify_domain_tracked(&state.mcp.pool, &existing.hostname)
+            .await
+        {
             Ok(claims) => {
                 let out = claims
                     .iter()
@@ -400,7 +403,10 @@ async fn api_refresh(
             // idempotent no-op server-side) and show the instructions
             // instead of an error.
             Err(crate::platform::PlatformError::Api { status: 400, .. }) => {
-                match hosted.add_domain(&existing.hostname).await {
+                match hosted
+                    .add_domain_tracked(&state.mcp.pool, &existing.hostname)
+                    .await
+                {
                     Ok(claims) => {
                         let out = claims
                             .iter()
@@ -462,7 +468,7 @@ async fn api_remove(
             };
             let hostname = existing.hostname.clone();
             hosted
-                .remove_domain(&hostname)
+                .remove_domain_tracked(&state.mcp.pool, &hostname)
                 .await
                 .map_err(|err| match err {
                     crate::platform::PlatformError::Api { status: 404, .. } => {

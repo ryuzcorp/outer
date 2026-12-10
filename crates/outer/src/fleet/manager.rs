@@ -817,6 +817,7 @@ impl FleetManager {
         let rows: Vec<(String, String)> = sqlx::query_as(concat!(
             "SELECT a.id AS id, a.slug AS slug FROM app AS a JOIN user AS u ON u.id = a.owner_id \
              WHERE a.always_on = 1 AND u.plan = 'pro' \
+               AND a.platform = 'native' \
                AND ",
             crate::apps::serving::serving_sql!(),
             " \
