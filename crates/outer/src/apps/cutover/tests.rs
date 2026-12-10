@@ -49,6 +49,9 @@ struct FakeData {
     ready_ok: bool,
     expected_host: String,
     grant_bearer: String,
+    /// Apply the `active` state, then answer 504: the operator never learns
+    /// whether Noite committed the activation.
+    lose_active_state_write: bool,
 }
 
 #[derive(Clone)]
@@ -100,6 +103,10 @@ impl Fake {
 
     async fn set_route(&self, ok: bool) {
         self.data.lock().await.route_ok = ok;
+    }
+
+    async fn lose_active_state_write(&self) {
+        self.data.lock().await.lose_active_state_write = true;
     }
 
     async fn snapshot(&self) -> Snapshot {
@@ -233,6 +240,13 @@ async fn put_project_state(
         Some(project) => {
             project.state = state.clone();
             data.state_writes.push(state.clone());
+            if state == "active" && data.lose_active_state_write {
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(json!({"message": "gateway timeout after the state write"})),
+                )
+                    .into_response();
+            }
             Json(json!({
                 "projectId": id,
                 "state": state,
@@ -418,6 +432,7 @@ async fn start_fake() -> FakeServer {
             ready_ok: true,
             expected_host: HOST.to_string(),
             grant_bearer: "grant-bearer-secret".to_string(),
+            lose_active_state_write: false,
         })),
     };
     let app = Router::new()
@@ -766,7 +781,7 @@ async fn import_timeout_is_replayed_with_the_same_key() {
 }
 
 #[tokio::test]
-async fn wrong_import_receipt_keeps_source_fenced_and_rollback_restores_it() {
+async fn wrong_import_receipt_keeps_source_fenced_and_refuses_native_rollback() {
     let fx = fixture().await;
     fx.server.fake.mode(ImportMode::WrongReceipt).await;
     let mut app = fx.app.clone();
@@ -788,22 +803,29 @@ async fn wrong_import_receipt_keeps_source_fenced_and_rollback_restores_it() {
             .as_deref(),
         Some("held")
     );
-    let rolled = rollback_move(
-        RollbackContext {
-            pool: &fx.pool,
-            noite: &fx.noite,
-        },
-        &current,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(rolled.phase, Phase::RolledBack);
-    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+    assert!(
+        op.destination_write_uncertain_at.is_some(),
+        "the import request is preceded by durable uncertainty"
+    );
+    let error = rollback_move(RollbackContext { pool: &fx.pool }, &current, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, MoveError::DestinationMayWrite { .. }),
+        "{error}"
+    );
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "migrating");
     let snap = fx.server.fake.snapshot().await;
     assert_eq!(
-        snap.delete_calls, 1,
-        "the held, never-activated destination is deleted"
+        snap.delete_calls, 0,
+        "an imported destination is never deleted by a native rollback"
+    );
+    assert_eq!(
+        snap.projects
+            .get(op.dest_project_id.as_deref().unwrap())
+            .unwrap()
+            .state,
+        "held"
     );
     assert!(!fx
         .source
@@ -863,6 +885,222 @@ async fn failed_route_verification_leaves_destination_held_then_resume_completes
 }
 
 #[tokio::test]
+async fn lost_activation_response_is_durable_and_refuses_rollback() {
+    let fx = fixture().await;
+    fx.server.fake.lose_active_state_write().await;
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::Platform(_)), "{error}");
+    let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Imported);
+    assert!(
+        op.destination_write_uncertain_at.is_some(),
+        "uncertainty must be committed before the activation request"
+    );
+    let dest = op.dest_project_id.clone().unwrap();
+    assert_eq!(
+        fx.server.fake.state(&dest).await.as_deref(),
+        Some("active"),
+        "the fake committed the activation before losing the response"
+    );
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "migrating");
+
+    for attempt in 1..=2 {
+        let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = rollback_move(
+            RollbackContext { pool: &fx.pool },
+            &current,
+            Some(&op.operation_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, MoveError::DestinationMayWrite { .. }),
+            "attempt {attempt}: {error}"
+        );
+        let snap = fx.server.fake.snapshot().await;
+        assert_eq!(snap.delete_calls, 0);
+        assert_eq!(
+            snap.projects.get(&dest).unwrap().state,
+            "active",
+            "a destination that may have written is left untouched"
+        );
+        assert_eq!(
+            snap.state_writes,
+            vec!["active".to_string()],
+            "rollback issued no deactivation"
+        );
+        assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "migrating");
+        let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.platform, crate::platform::PlatformKind::Native);
+        assert_eq!(current.noite_project_id, None);
+    }
+}
+
+#[tokio::test]
+async fn failed_write_uncertainty_mark_never_requests_the_import_or_activation() {
+    let fx = fixture().await;
+    sqlx::query(
+        "CREATE TRIGGER test_refuse_uncertainty \
+         BEFORE UPDATE OF destination_write_uncertain_at ON app_migration \
+         BEGIN SELECT RAISE(ABORT, 'uncertainty marker unavailable'); END",
+    )
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::Journal(_)), "{error}");
+    let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Exported);
+    assert_eq!(op.destination_write_uncertain_at, None);
+    let dest = op.dest_project_id.clone().unwrap();
+    assert_eq!(
+        fx.server.fake.state(&dest).await.as_deref(),
+        Some("held"),
+        "neither the import nor activation may run without the durable mark"
+    );
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.import_calls, 0, "no import request before the mark");
+    assert!(
+        snap.state_writes.is_empty(),
+        "no external state write before the mark"
+    );
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "migrating");
+}
+
+async fn failed_operation_with_destination(fx: &Fixture, state: &str) -> (Operation, String) {
+    let labels = artifact_labels(&fx.cfg);
+    let spec = NewOperation {
+        app_id: &fx.app.id,
+        destination: "artifact",
+        dest_project_id: None,
+        dest_labels: &labels,
+        actor_uid: 1000,
+        actor_host: "test",
+    };
+    let op = journal::create(&fx.pool, &spec, None).await.unwrap();
+    let dest = fx.server.fake.seed_project(SLUG, state).await;
+    sqlx::query(
+        "UPDATE app_migration SET phase = 'failed', fence_epoch = 1, dest_project_id = ?1, \
+         dest_created = 1, move_host = ?2 WHERE operation_id = ?3",
+    )
+    .bind(&dest)
+    .bind(HOST)
+    .bind(&op.operation_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE app SET migration_state = 'failed', migration_operation_id = ?1 WHERE id = ?2",
+    )
+    .bind(&op.operation_id)
+    .bind(&fx.app.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    (
+        journal::get(&fx.pool, &op.operation_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        dest,
+    )
+}
+
+#[tokio::test]
+async fn rollback_refuses_a_managed_destination_with_no_write_marker() {
+    let fx = fixture().await;
+    let (op, dest) = failed_operation_with_destination(&fx, "held").await;
+    assert_eq!(op.destination_write_uncertain_at, None);
+    assert_eq!(op.destination_activated_at, None);
+    let app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    for attempt in 1..=2 {
+        let error = rollback_move(
+            RollbackContext { pool: &fx.pool },
+            &app,
+            Some(&op.operation_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, MoveError::DestinationMayWrite { .. }),
+            "attempt {attempt}: {error}"
+        );
+        let snap = fx.server.fake.snapshot().await;
+        assert_eq!(snap.delete_calls, 0, "no managed destination is dropped");
+        assert_eq!(snap.projects.get(&dest).unwrap().state, "held");
+        assert!(
+            snap.state_writes.is_empty(),
+            "rollback must not deactivate it either"
+        );
+        assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "failed");
+    }
+    let stored = latest_operation(&fx).await;
+    assert_eq!(
+        stored.destination_write_uncertain_at, None,
+        "the recorded destination alone is the durable evidence; no network probe"
+    );
+}
+
+#[tokio::test]
+async fn rollback_refuses_a_legacy_import_request_without_a_destination_id() {
+    let fx = fixture().await;
+    let labels = artifact_labels(&fx.cfg);
+    let spec = NewOperation {
+        app_id: &fx.app.id,
+        destination: "artifact",
+        dest_project_id: None,
+        dest_labels: &labels,
+        actor_uid: 1000,
+        actor_host: "test",
+    };
+    let op = journal::create(&fx.pool, &spec, None).await.unwrap();
+    sqlx::query(
+        "UPDATE app_migration SET phase = 'failed', fence_epoch = 1, \
+         import_operation_key = 'outer-import-legacy', dest_project_id = NULL \
+         WHERE operation_id = ?1",
+    )
+    .bind(&op.operation_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE app SET migration_state = 'failed', migration_operation_id = ?1 WHERE id = ?2",
+    )
+    .bind(&op.operation_id)
+    .bind(&fx.app.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = rollback_move(
+        RollbackContext { pool: &fx.pool },
+        &app,
+        Some(&op.operation_id),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MoveError::DestinationMayWrite { .. }),
+        "{error}"
+    );
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "failed");
+}
+
+#[tokio::test]
 async fn resume_from_exported_imports_once_into_the_journaled_destination() {
     let fx = fixture().await;
     let op = {
@@ -913,16 +1151,9 @@ async fn rollback_refuses_a_completed_move() {
         .await
         .unwrap()
         .unwrap();
-    let error = rollback_move(
-        RollbackContext {
-            pool: &fx.pool,
-            noite: &fx.noite,
-        },
-        &current,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let error = rollback_move(RollbackContext { pool: &fx.pool }, &current, None)
+        .await
+        .unwrap_err();
     assert!(matches!(error, MoveError::SourceMoved(_)), "{error}");
     let snap = fx.server.fake.snapshot().await;
     assert_eq!(snap.delete_calls, 0);
@@ -937,7 +1168,7 @@ async fn rollback_refuses_a_completed_move() {
 }
 
 #[tokio::test]
-async fn rollback_deactivates_but_keeps_an_activated_destination() {
+async fn rollback_refuses_an_activated_destination_and_keeps_the_source_fenced() {
     let fx = fixture().await;
     let labels = artifact_labels(&fx.cfg);
     let spec = NewOperation {
@@ -982,27 +1213,43 @@ async fn rollback_deactivates_but_keeps_an_activated_destination() {
         .await
         .unwrap()
         .unwrap();
-    let report = rollback_move(
-        RollbackContext {
-            pool: &fx.pool,
-            noite: &fx.noite,
-        },
-        &app,
-        Some(&op.operation_id),
-    )
-    .await
-    .unwrap();
-    assert_eq!(report.phase, Phase::RolledBack);
-    assert_eq!(fx.server.fake.state(&dest).await.as_deref(), Some("held"));
-    let snap = fx.server.fake.snapshot().await;
-    assert_eq!(snap.delete_calls, 0, "activated destination data is kept");
-    assert_eq!(snap.state_writes.last().map(String::as_str), Some("held"));
-    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+    for attempt in 1..=2 {
+        let error = rollback_move(
+            RollbackContext { pool: &fx.pool },
+            &app,
+            Some(&op.operation_id),
+        )
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(current.platform, crate::platform::PlatformKind::Native);
-    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+        .unwrap_err();
+        assert!(
+            matches!(error, MoveError::DestinationMayWrite { .. }),
+            "attempt {attempt}: {error}"
+        );
+        assert_eq!(
+            fx.server.fake.state(&dest).await.as_deref(),
+            Some("active"),
+            "attempt {attempt} must not deactivate a potentially writable destination"
+        );
+        let snap = fx.server.fake.snapshot().await;
+        assert_eq!(snap.delete_calls, 0, "activated destination data is kept");
+        assert!(
+            snap.state_writes.is_empty(),
+            "no external mutation before the guard passes: {snap:?}"
+        );
+        let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.platform,
+            crate::platform::PlatformKind::Noite,
+            "the pointer must not move back to the stale native source"
+        );
+        assert_eq!(current.noite_project_id.as_deref(), Some(dest.as_str()));
+        assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "migrating");
+    }
+    let stored = latest_operation(&fx).await;
+    assert_eq!(stored.phase, Phase::Activated);
 }
 
 #[tokio::test]
@@ -1014,6 +1261,10 @@ async fn always_timing_out_import_never_mints_a_second_key() {
     assert!(matches!(error, MoveError::ImportTimeout { .. }), "{error}");
     let op = latest_operation(&fx).await;
     assert_eq!(op.phase, Phase::Exported);
+    assert!(
+        op.destination_write_uncertain_at.is_some(),
+        "the import request was preceded by durable uncertainty"
+    );
     let snap = fx.server.fake.snapshot().await;
     assert!(snap.import_calls >= 2);
     assert!(snap
@@ -1126,7 +1377,7 @@ async fn resume_with_a_conflicting_expect_host_is_refused() {
 }
 
 #[tokio::test]
-async fn failed_operation_rollback_deletes_only_the_held_destination_and_unfences() {
+async fn failed_pre_destination_rollback_unfences_without_touching_a_destination() {
     let fx = fixture().await;
     let labels = artifact_labels(&fx.cfg);
     let spec = NewOperation {
@@ -1138,13 +1389,10 @@ async fn failed_operation_rollback_deletes_only_the_held_destination_and_unfence
         actor_host: "test",
     };
     let op = journal::create(&fx.pool, &spec, None).await.unwrap();
-    let dest = fx.server.fake.seed_project(SLUG, "held").await;
     sqlx::query(
-        "UPDATE app_migration SET phase = 'failed', fence_epoch = 1, dest_project_id = ?1, \
-         dest_created = 1, move_host = ?2 WHERE operation_id = ?3",
+        "UPDATE app_migration SET phase = 'failed', fence_epoch = 1 \
+         WHERE operation_id = ?1",
     )
-    .bind(&dest)
-    .bind(HOST)
     .bind(&op.operation_id)
     .execute(&fx.pool)
     .await
@@ -1162,10 +1410,7 @@ async fn failed_operation_rollback_deletes_only_the_held_destination_and_unfence
         .unwrap()
         .unwrap();
     let report = rollback_move(
-        RollbackContext {
-            pool: &fx.pool,
-            noite: &fx.noite,
-        },
+        RollbackContext { pool: &fx.pool },
         &app,
         Some(&op.operation_id),
     )
@@ -1174,62 +1419,46 @@ async fn failed_operation_rollback_deletes_only_the_held_destination_and_unfence
     assert_eq!(report.phase, Phase::Failed);
     assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
     let snap = fx.server.fake.snapshot().await;
-    assert_eq!(snap.delete_calls, 1);
-    assert!(!snap.projects.contains_key(&dest));
+    assert_eq!(snap.delete_calls, 0);
+    assert!(snap.projects.is_empty());
 }
 
 #[tokio::test]
-async fn repeated_rollback_after_activation_keeps_the_destination() {
+async fn rollback_after_activation_is_refused_even_after_the_failure_deactivated_it() {
     let fx = fixture().await;
     fx.server.fake.set_route(false).await;
     let mut app = fx.app.clone();
     let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
     assert!(matches!(error, MoveError::Verification { .. }), "{error}");
     let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Imported);
     let dest = op.dest_project_id.clone().unwrap();
-    // The failed verification deactivated the destination, but activation was
-    // durable, so even the first rollback must keep it.
-    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+    // The failed verification deactivated the destination, but activation had
+    // been attempted, so rollback must not treat it as never writable.
+    for attempt in 1..=2 {
+        let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+            .await
+            .unwrap()
+            .unwrap();
+        let error = rollback_move(
+            RollbackContext { pool: &fx.pool },
+            &current,
+            Some(&op.operation_id),
+        )
         .await
-        .unwrap()
-        .unwrap();
-    let first = rollback_move(
-        RollbackContext {
-            pool: &fx.pool,
-            noite: &fx.noite,
-        },
-        &current,
-        Some(&op.operation_id),
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.phase, Phase::RolledBack);
-    let snap = fx.server.fake.snapshot().await;
-    assert_eq!(snap.delete_calls, 0);
-    assert_eq!(snap.projects.get(&dest).unwrap().state, "held");
-    // A crash/retry after the rollback must not delete the data either.
-    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
-        .await
-        .unwrap()
-        .unwrap();
-    let second = rollback_move(
-        RollbackContext {
-            pool: &fx.pool,
-            noite: &fx.noite,
-        },
-        &current,
-        Some(&op.operation_id),
-    )
-    .await
-    .unwrap();
-    assert_eq!(second.phase, Phase::RolledBack);
-    let after = fx.server.fake.snapshot().await;
-    assert_eq!(
-        after.delete_calls, 0,
-        "repeat rollback kept the activated data"
-    );
-    assert_eq!(after.projects.get(&dest).unwrap().state, "held");
-    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+        .unwrap_err();
+        assert!(
+            matches!(error, MoveError::DestinationMayWrite { .. }),
+            "attempt {attempt}: {error}"
+        );
+        let snap = fx.server.fake.snapshot().await;
+        assert_eq!(
+            snap.delete_calls, 0,
+            "a destination that may have written is never deleted"
+        );
+        assert_eq!(snap.projects.get(&dest).unwrap().state, "held");
+        assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "migrating");
+    }
 }
 
 #[tokio::test]

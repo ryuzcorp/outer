@@ -20,10 +20,17 @@
 //!   A resumed operation never creates a second destination and never imports
 //!   into another one.
 //! - The destination is created `held`, an import leaves it `held`, and it is
-//!   activated only after the verified import receipt is in the journal. A
-//!   failed activation/verification deactivates it again and restores Outer's
-//!   pointer; the source stays fenced until the operator rolls the operation
-//!   back.
+//!   activated only after the verified import receipt is in the journal. The
+//!   journal records write uncertainty **before the first import request** and
+//!   again before activation, so a lost response, timeout or killed process
+//!   can never make a destination look like it was never written.
+//! - A native rollback is only allowed while the journal records no managed
+//!   destination and no import evidence. Once one exists (including a
+//!   `held`, empty or never-deployed project), the fence clear fails closed:
+//!   `held` gates serving, not Noite's deploy/migration/data APIs, data
+//!   grants can write without a deploy, and reads do not serialize with
+//!   writes. No never-writable barrier proof exists yet, so the source stays
+//!   fenced and the destination is neither deactivated nor deleted.
 //! - Source data is never deleted. `completed` keeps the source fenced for
 //!   good; the seven-day source retention is explicitly out of this command.
 
@@ -200,6 +207,13 @@ pub enum MoveError {
     Verification { detail: String },
     #[error("rollback refused: {detail}")]
     RollbackRefused { detail: String },
+    #[error(
+        "rollback refused: the destination may already accept writes ({detail}); \
+         fence and certify it, export and verify its current data back, or present \
+         a durable interlocked Noite never-writable proof, before the native source \
+         serves again (neither exists in this slice); the source stays fenced"
+    )]
+    DestinationMayWrite { detail: String },
     #[error("operation {0:?} completed; the source was moved and cannot roll back")]
     SourceMoved(String),
     #[error(transparent)]
@@ -739,6 +753,20 @@ async fn ensure_imported(
     require_held(ctx, project).await?;
     let key = expected_key.clone();
     let op = journal::set_import_key(ctx.pool, &op.operation_id, claim, &key).await?;
+    // The import request is the first remote operation that can write the
+    // destination. Commit the uncertainty first; a lost response or kill must
+    // never leave an imported destination looking like it was never written.
+    // A normally completed import keeps the marker but resumes forward
+    // without consulting it, so this cannot reactivate a stale source.
+    let op = journal::mark_destination_write_uncertain(ctx.pool, &op.operation_id, claim).await?;
+    let _ = journal::record_effect(
+        ctx.pool,
+        &op.operation_id,
+        claim,
+        "import:requested",
+        Some(&project_id),
+    )
+    .await;
     let body = ImportRequest {
         operation_key: key.clone(),
         receipt: export_receipt.clone(),
@@ -948,6 +976,15 @@ async fn run_cutover(
             if state != "held" && state != "active" {
                 return Err(MoveError::DestinationNotHeld { project_id, state });
             }
+            // Durable write uncertainty strictly before the activation
+            // request. A lost response, timeout or kill after this point can
+            // never look like a held destination that was never writable.
+            // If this mark fails, do not activate at all.
+            if let Err(error) =
+                journal::mark_destination_write_uncertain(ctx.pool, &op.operation_id, claim).await
+            {
+                return Err(MoveError::Journal(error));
+            }
             if state != "active" {
                 let active = settings.set_state("active").await?;
                 if active.state != "active" {
@@ -1152,13 +1189,28 @@ async fn report(pool: &SqlitePool, op: &Operation) -> Result<MoveReport, MoveErr
     })
 }
 
-/// Roll one move back to a serving native source. The source is never deleted;
-/// the destination is deactivated and, when this operation created it and it
-/// never reached `activated`, deleted. Data that reached an activated
-/// destination is kept for the owner's decision.
+/// Roll one move back to a serving native source. Native rollback is only
+/// available while the journal records no managed destination: once a
+/// destination exists it may contain imported or externally written data, and
+/// no durable "never writable" barrier proof exists yet. Such an operation is
+/// held with the source fenced; its destination is neither dropped nor
+/// reversed.
 pub struct RollbackContext<'a> {
     pub pool: &'a SqlitePool,
-    pub noite: &'a NoitePlatform,
+}
+
+/// Why a native restore must not proceed, or `None` when the journal records
+/// no managed destination and no destination-write evidence. This is a
+/// fail-closed journal check, not a network probe: `held` suppresses serving,
+/// but Noite's deploy, D1 migration and data APIs do not consult it, and a
+/// read cannot prove that a prior write did not commit. Until Noite can issue
+/// a positive, durable never-writable barrier proof, any recorded destination
+/// is treated as potentially written.
+async fn native_restore_refusal(
+    pool: &SqlitePool,
+    op: &Operation,
+) -> Result<Option<String>, MoveError> {
+    Ok(journal::destination_write_evidence_db(pool, op).await?)
 }
 
 pub async fn rollback_move(
@@ -1183,15 +1235,22 @@ pub async fn rollback_move(
             ),
         });
     }
+    if op.phase != Phase::Completed {
+        if let Some(detail) = native_restore_refusal(ctx.pool, &op).await? {
+            return Err(MoveError::DestinationMayWrite { detail });
+        }
+    }
     match op.phase {
         Phase::Completed => Err(MoveError::SourceMoved(op.operation_id)),
         Phase::RolledBack => return finish_rolled_back(ctx, app, op).await,
         Phase::Failed => {
-            cleanup_destination(&ctx, &op, None, true).await?;
             restore_pointer_if_needed(ctx.pool, app, &op).await?;
             match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
                 Ok(op) => report(ctx.pool, &op).await,
                 Err(journal::UnfenceError::NotFenced { .. }) => report(ctx.pool, &op).await,
+                Err(journal::UnfenceError::DestinationMayHaveWrites { detail, .. }) => {
+                    Err(MoveError::DestinationMayWrite { detail })
+                }
                 Err(error) => Err(MoveError::RollbackRefused {
                     detail: format!("{error}"),
                 }),
@@ -1200,47 +1259,39 @@ pub async fn rollback_move(
         _ => {
             let instance = format!("rollback-{}", std::process::id());
             let claim = claim_operation(ctx.pool, &op.operation_id, &instance).await?;
-            let activated = cleanup_destination(&ctx, &op, Some(&claim), false).await?;
-            let _ = activated;
             restore_pointer_if_needed(ctx.pool, app, &op).await?;
             let op = journal::transition(
                 ctx.pool,
                 &op.operation_id,
                 &claim,
                 Phase::RolledBack,
-                Some("operator rolled the move back to the native source"),
+                Some("operator rolled the move back before a managed destination"),
             )
             .await?;
             let cleared = match journal::clear_fence(ctx.pool, &op.operation_id, &claim).await {
                 Ok(op) => op,
+                Err(journal::TransitionError::NativeRestoreUnsafe { detail, .. }) => {
+                    let _ = journal::release_claim(ctx.pool, &op.operation_id, &claim).await;
+                    return Err(MoveError::DestinationMayWrite { detail });
+                }
                 Err(error) => {
                     let _ = journal::release_claim(ctx.pool, &op.operation_id, &claim).await;
-                    journal::unfence_terminal(ctx.pool, &op.operation_id)
-                        .await
-                        .map_err(|fallback| MoveError::RollbackRefused {
-                            detail: format!("clearing the fence: {error}; {fallback}"),
-                        })?
+                    match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
+                        Ok(op) => op,
+                        Err(journal::UnfenceError::DestinationMayHaveWrites { detail, .. }) => {
+                            return Err(MoveError::DestinationMayWrite { detail })
+                        }
+                        Err(fallback) => {
+                            return Err(MoveError::RollbackRefused {
+                                detail: format!("clearing the fence: {error}; {fallback}"),
+                            })
+                        }
+                    }
                 }
             };
             let _ = journal::release_claim(ctx.pool, &op.operation_id, &claim).await;
             report(ctx.pool, &cleared).await
         }
-    }
-}
-
-async fn finish_rolled_back(
-    ctx: RollbackContext<'_>,
-    app: &App,
-    op: Operation,
-) -> Result<MoveReport, MoveError> {
-    restore_pointer_if_needed(ctx.pool, app, &op).await?;
-    cleanup_destination(&ctx, &op, None, true).await?;
-    match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
-        Ok(op) => report(ctx.pool, &op).await,
-        Err(journal::UnfenceError::NotFenced { .. }) => report(ctx.pool, &op).await,
-        Err(error) => Err(MoveError::RollbackRefused {
-            detail: format!("{error}"),
-        }),
     }
 }
 
@@ -1266,79 +1317,22 @@ async fn restore_pointer_if_needed(
     Ok(())
 }
 
-/// Deactivate the destination and, when safe, delete it. Returns whether the
-/// destination was observed activated (or recorded as such); such a project
-/// is kept after being set back to `held`.
-async fn cleanup_destination(
-    ctx: &RollbackContext<'_>,
-    op: &Operation,
-    claim: Option<&Claim>,
-    terminal: bool,
-) -> Result<bool, MoveError> {
-    let Some(project_id) = op.dest_project_id.as_deref() else {
-        return Ok(false);
-    };
-    let project = ProjectRef {
-        app_id: op.app_id.clone(),
-        slug: op.slug.clone(),
-        noite_project_id: Some(project_id.to_string()),
-    };
-    let settings = NoiteSettings::for_project(ctx.noite, project.clone());
-    let mut state = match settings.get_state("admin:rollback").await {
-        Ok(state) => Some(state.state),
-        Err(error) if error.is_not_found() => None,
-        Err(error) => {
-            return Err(MoveError::RollbackRefused {
-                detail: format!("reading the destination before deactivation: {error}"),
-            })
+async fn finish_rolled_back(
+    ctx: RollbackContext<'_>,
+    app: &App,
+    op: Operation,
+) -> Result<MoveReport, MoveError> {
+    restore_pointer_if_needed(ctx.pool, app, &op).await?;
+    match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
+        Ok(op) => report(ctx.pool, &op).await,
+        Err(journal::UnfenceError::NotFenced { .. }) => report(ctx.pool, &op).await,
+        Err(journal::UnfenceError::DestinationMayHaveWrites { detail, .. }) => {
+            Err(MoveError::DestinationMayWrite { detail })
         }
-    };
-    let mut activated = op.destination_activated_at.is_some() || state.as_deref() == Some("active");
-    if !terminal {
-        if let Some(claim) = claim {
-            if journal::has_effect(ctx.pool, &op.operation_id, claim, "activation:performed")
-                .await
-                .unwrap_or(false)
-            {
-                activated = true;
-            }
-        }
+        Err(error) => Err(MoveError::RollbackRefused {
+            detail: format!("{error}"),
+        }),
     }
-    if activated {
-        // Persist the fact before deactivating. Without this a crash between
-        // "observed active" and "set held" would let a later terminal
-        // rollback see only a held, created project and delete it.
-        if !terminal && matches!(op.phase, Phase::Imported | Phase::Activated) {
-            if let Some(claim) = claim {
-                journal::mark_destination_activated(ctx.pool, &op.operation_id, claim).await?;
-            }
-        } else {
-            journal::mark_destination_activated_terminal(ctx.pool, &op.operation_id).await?;
-        }
-    }
-    if state.as_deref() == Some("active") {
-        let held = settings.set_state("held").await?;
-        state = Some(held.state);
-    }
-    if let Some(state) = state.as_deref() {
-        if state != "held" {
-            return Err(MoveError::RollbackRefused {
-                detail: format!("destination {project_id:?} is {state}, not held"),
-            });
-        }
-    }
-    if op.dest_created && !activated && state.is_some() {
-        match ctx.noite.delete_project(&project).await {
-            Ok(()) => {}
-            Err(error) if error.is_not_found() => {}
-            Err(error) => {
-                return Err(MoveError::RollbackRefused {
-                    detail: format!("deleting the held destination: {error}"),
-                })
-            }
-        }
-    }
-    Ok(activated)
 }
 
 #[cfg(test)]

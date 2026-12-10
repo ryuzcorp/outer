@@ -60,8 +60,12 @@ key, then activate, verify and point Outer's hosted fields at it.
   --expect-host HOST public host the destination must serve; required on a
                      fresh move, read from the journal on a resume
   --resume           resume the app's live operation (a rerun already resumes)
-  --rollback         deactivate/clean the destination and return the source
-                     to service; completed moves are refused
+  --rollback         return the source to service only while the journal
+                     records no managed destination or import evidence; once
+                     one is recorded (even `held`/empty), the source stays
+                     fenced pending a verified reverse transfer or a durable
+                     interlocked Noite never-writable proof (neither exists
+                     today); a completed move is refused
 
 Configuration (read at command start; never printed or journaled):
   OUTER_NOITE_API, OUTER_NOITE_GRANT_FILE, OUTER_NOITE_EDGE
@@ -1004,7 +1008,8 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
 ///   --expect-host HOST public host the destination must serve (required on a
 ///                      fresh move; a resume reads the journaled host)
 ///   --resume           accepted for symmetry; a rerun already resumes
-///   --rollback         roll the move back and return the source to service
+///   --rollback         roll back only if no managed destination or import
+///                      evidence is recorded; otherwise the source stays fenced
 async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let mut operation: Option<String> = None;
@@ -1033,17 +1038,15 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
     }
     if !rollback {
         eprintln!(
-            "warning: the source answers 503 from the fence until the move \
-             completes or is rolled back, and the destination needs an external \
-             deploy plus a re-set of its secret values before activation can be \
-             verified"
+            "warning: the source answers 503 from the fence. A native rollback is \
+             only available while no managed destination is recorded; once the \
+             destination exists (including held and undeployed) it may have been \
+             written, so the source stays fenced pending verified reverse movement \
+             or an interlocked Noite never-writable proof (neither exists today). \
+             The destination still needs an external deploy and secret re-set \
+             before activation can be verified"
         );
     }
-    let noite_cfg = config
-        .noite
-        .as_ref()
-        .context("`admin app move` requires the Noite client (OUTER_NOITE_GRANT_FILE)")?;
-    let noite = outer::platform::NoitePlatform::new(noite_cfg)?;
     std::fs::create_dir_all(&config.data_dir)?;
     let pool = outer::db::open(&config.db_path()).await?;
     let app = outer::apps::get_by_slug(&pool, &slug)
@@ -1052,10 +1055,7 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
 
     if rollback {
         let result = outer::apps::cutover::rollback_move(
-            outer::apps::cutover::RollbackContext {
-                pool: &pool,
-                noite: &noite,
-            },
+            outer::apps::cutover::RollbackContext { pool: &pool },
             &app,
             operation.as_deref(),
         )
@@ -1070,6 +1070,11 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
         return Ok(());
     }
 
+    let noite_cfg = config
+        .noite
+        .as_ref()
+        .context("`admin app move` requires the Noite client (OUTER_NOITE_GRANT_FILE)")?;
+    let noite = outer::platform::NoitePlatform::new(noite_cfg)?;
     let destination = outer::apps::export::DestinationConfig::from_env()?;
     let store = build_store(&config)?;
     let git = git_config(&config);
@@ -1142,7 +1147,11 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
         eprintln!("the 7-day source-retention and deletion window is out of this command's scope");
     } else {
         eprintln!(
-            "operation {} is {}; the source answers 503 until it is rolled back",
+            "operation {} is {}; the source answers 503. Once a managed \
+             destination or import is recorded this is a fail-closed hold: \
+             native rollback and unfence are refused until verified reverse \
+             movement or a durable interlocked Noite never-writable proof \
+             exists (neither does today)",
             report.operation_id, report.phase
         );
     }
@@ -1151,10 +1160,14 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
 
 /// `outer admin app unfence --operation UUID`: clear the admission fence left
 /// by a terminal (failed/rolled-back) export operation so the source serves
-/// again. Operator recovery only: the marker must name that operation it is
-/// terminal, no other operation may hold a live fence, and no write lease may
-/// be live. Never used to clear a live operation (that requires its own
-/// claim) and never for a completed move.
+/// again. Operator recovery only: the marker must name that operation, it is
+/// terminal, no other operation may hold a live fence, no write lease may be
+/// live, and the journal must hold no evidence that the destination could
+/// have written (a recorded destination, import request/receipt, activation
+/// attempt or marker). There is no network waiver: an empty deployment list
+/// does not prove the destination was never written. Never used to clear a
+/// live operation (that requires its own claim) and never for a completed
+/// move.
 async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let mut operation: Option<String> = None;
@@ -1184,13 +1197,14 @@ async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<
     Ok(())
 }
 
-/// `outer admin app rollback --operation UUID`: abort a **successful** export
-/// (`exported`) instead of importing it. Transitions `exported ->
-/// rolled_back` through the journal's one-step machine under a claim (taking
-/// over an expired owner), then clears the fence with the normal marker CAS
-/// so the source serves again. Refused for `completed` (the source was moved)
-/// and any other phase; a live owner is protected (retry after release or
-/// expiry).
+/// `outer admin app rollback --operation UUID`: abort a **pure successful
+/// export** (`exported` with no destination, import key or receipt) instead
+/// of importing it. Transitions `exported -> rolled_back` through the
+/// journal's one-step machine under a claim (taking over an expired owner),
+/// then clears the fence with the normal marker CAS so the source serves
+/// again. A move-owned row is refused and directed to `admin app move ...
+/// --rollback`; `completed` (the source was moved) and any other phase are
+/// refused; a live owner is protected (retry after release or expiry).
 async fn admin_app_rollback(config: Config, args: Vec<String>) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let mut operation: Option<String> = None;

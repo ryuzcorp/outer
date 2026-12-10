@@ -37,9 +37,10 @@ use super::now_ms;
 const OPERATION_COLS: &str = "operation_id, app_id, slug, destination, dest_project_id, \
     dest_labels, phase, source_epoch, fence_epoch, manifest_digest, manifest_size, \
     receipt_json, stop_requested_at, stop_exit_code, stop_detail, stop_completed_at, \
-    destination_activated_at, actor_uid, actor_host, last_error, owner_instance_id, \
-    owner_generation, owner_heartbeat_at, owner_expires_at, created_at, updated_at, \
-    import_receipt_json, import_operation_key, move_host, dest_created";
+    destination_activated_at, destination_write_uncertain_at, actor_uid, actor_host, \
+    last_error, owner_instance_id, owner_generation, owner_heartbeat_at, owner_expires_at, \
+    created_at, updated_at, import_receipt_json, import_operation_key, move_host, \
+    dest_created";
 
 const TERMINAL_PHASES: &str = "'completed', 'rolled_back', 'failed'";
 
@@ -150,7 +151,13 @@ pub struct Operation {
     pub stop_exit_code: Option<i64>,
     pub stop_detail: Option<String>,
     pub stop_completed_at: Option<i64>,
+    /// When the destination was observed/known activated. Persisted before
+    /// the `activated` phase so a crash cannot hide that it may have written.
     pub destination_activated_at: Option<i64>,
+    /// When activation was first attempted. Written **before** the external
+    /// `active` request, so a lost response, timeout or kill leaves durable
+    /// evidence that the destination may already accept writes.
+    pub destination_write_uncertain_at: Option<i64>,
     pub actor_uid: i64,
     pub actor_host: String,
     pub last_error: Option<String>,
@@ -197,6 +204,7 @@ struct OperationRow {
     stop_detail: Option<String>,
     stop_completed_at: Option<i64>,
     destination_activated_at: Option<i64>,
+    destination_write_uncertain_at: Option<i64>,
     actor_uid: i64,
     actor_host: String,
     last_error: Option<String>,
@@ -232,6 +240,7 @@ impl OperationRow {
             stop_detail: self.stop_detail,
             stop_completed_at: self.stop_completed_at,
             destination_activated_at: self.destination_activated_at,
+            destination_write_uncertain_at: self.destination_write_uncertain_at,
             actor_uid: self.actor_uid,
             actor_host: self.actor_host,
             last_error: self.last_error,
@@ -809,6 +818,13 @@ pub enum TransitionError {
     InvalidTransition { from: Phase, to: Phase },
     #[error("the fence can only be cleared from rolled_back or failed (phase {phase})")]
     FenceNotClearable { phase: Phase },
+    #[error(
+        "operation {operation_id:?} cannot reopen the native source: {detail}; {NATIVE_RESTORE_GATE}"
+    )]
+    NativeRestoreUnsafe {
+        operation_id: String,
+        detail: String,
+    },
     #[error("the app fence now belongs to another operation or is already open")]
     FenceSuperseded,
     #[error("manifest digest must be 64 hex characters")]
@@ -1000,6 +1016,88 @@ pub async fn set_fence(
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
 }
 
+/// What an unfence/rollback must do before the native source may serve again
+/// once the destination could have accepted writes (stack spec §7 step 8).
+pub const NATIVE_RESTORE_GATE: &str = "fence and certify the destination, export \
+    its current data and complete a verified reverse movement, or present a \
+    durable interlocked Noite never-writable proof, before the native source \
+    serves again; neither exists in this slice, so the source stays fenced";
+
+/// Durable journal facts that the destination may already accept writes.
+/// Checked by the fence clear/unfence CAS, never inferred from a `held` edge
+/// state: Noite's deploy, migration and data APIs are not gated by `held`,
+/// and no reads serialize with writes. A managed destination therefore fails
+/// closed until Noite can issue a positive, durable never-writable barrier
+/// proof (not present today).
+pub fn destination_write_evidence(op: &Operation) -> Option<String> {
+    if matches!(op.phase, Phase::Imported | Phase::Activated) {
+        return Some(format!("the operation reached `{}`", op.phase));
+    }
+    if op.dest_project_id.is_some() {
+        return Some(
+            "the journal records a managed destination that may contain imported or \
+             externally written data"
+                .to_string(),
+        );
+    }
+    if op.destination_write_uncertain_at.is_some() {
+        return Some(
+            "an import or activation may have been requested; a lost response could have \
+             written the destination"
+                .to_string(),
+        );
+    }
+    if op.destination_activated_at.is_some() {
+        return Some("the destination was recorded as activated".to_string());
+    }
+    if op.import_operation_key.is_some() || op.import_receipt_json.is_some() {
+        return Some(
+            "the journal records an import request or receipt; the destination may have \
+             been written"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// The external-effect half of [`destination_write_evidence`], for rows that
+/// predate the managed-destination and uncertainty checks.
+async fn destination_write_effect_recorded<'c, E>(
+    executor: E,
+    operation_id: &str,
+) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'c, Database = sqlx::Sqlite>,
+{
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM app_migration_effect WHERE operation_id = ?1 \
+         AND effect_key IN ('dest:create', 'import:requested', 'activation:performed', \
+                            'activation:attempted') LIMIT 1",
+    )
+    .bind(operation_id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// The full durable refusal reason, or `None` when the journal has no
+/// destination-write evidence at all. This never contacts Noite: an empty
+/// deployment list or a `held` state is not a never-writable proof.
+pub async fn destination_write_evidence_db(
+    pool: &SqlitePool,
+    op: &Operation,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some(reason) = destination_write_evidence(op) {
+        return Ok(Some(reason));
+    }
+    if destination_write_effect_recorded(pool, &op.operation_id).await? {
+        return Ok(Some(
+            "the journal recorded a destination write effect".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Clear the fence after a rollback or a failed operation. Only an explicit
 /// operator decision does this; a terminal phase by itself never reopens
 /// writers. `completed` keeps the source fenced (the destination is live).
@@ -1023,6 +1121,22 @@ pub async fn clear_fence(
     }
     if !matches!(op.phase, Phase::RolledBack | Phase::Failed) {
         return Err(TransitionError::FenceNotClearable { phase: op.phase });
+    }
+    // The common clearance CAS refuses once the destination could have
+    // accepted writes. This is checked on durable journal facts, not on the
+    // current Noite edge state: `held` does not gate deploy/migration/data
+    // APIs, so a held project is not proof of a read-only destination.
+    if let Some(detail) = destination_write_evidence(&op) {
+        return Err(TransitionError::NativeRestoreUnsafe {
+            operation_id: operation_id.to_string(),
+            detail,
+        });
+    }
+    if destination_write_effect_recorded(&mut *tx, operation_id).await? {
+        return Err(TransitionError::NativeRestoreUnsafe {
+            operation_id: operation_id.to_string(),
+            detail: "the journal recorded the activation effect".to_string(),
+        });
     }
     let marker: (String, Option<String>) =
         sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
@@ -1098,6 +1212,14 @@ pub enum UnfenceError {
     },
     #[error("app {app_id:?} still has {count} live write lease(s); wait for the drain")]
     LeasesActive { app_id: String, count: u64 },
+    #[error(
+        "app {app_id:?} cannot unfence operation {operation_id:?}: {detail}; {NATIVE_RESTORE_GATE}"
+    )]
+    DestinationMayHaveWrites {
+        app_id: String,
+        operation_id: String,
+        detail: String,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -1116,6 +1238,11 @@ impl From<sqlx::Error> for UnfenceError {
 /// - the phase must be `failed` or `rolled_back` (`completed` keeps the
 ///   source fenced; an active operation must use [`clear_fence`] under its
 ///   own claim, which this path never bypasses);
+/// - the journal must hold no evidence that the destination could have
+///   accepted writes (an activation attempt, an activation marker, an
+///   `activated` phase or the activation effect). Noite's deploy, migration
+///   and data APIs are not gated by `held`, so a held project is not proof
+///   of a read-only destination;
 /// - the durable marker must name this operation, no other operation may
 ///   hold a live fence, and the admission lease table must be drained;
 /// - an uncompleted stop request is abandoned in the same transaction, so
@@ -1141,6 +1268,19 @@ pub async fn unfence_terminal(
                 phase,
             })
         }
+    }
+    let evidence = match destination_write_evidence(&op) {
+        Some(detail) => Some(detail),
+        None => destination_write_effect_recorded(&mut *tx, operation_id)
+            .await?
+            .then(|| "the journal recorded the activation effect".to_string()),
+    };
+    if let Some(detail) = evidence {
+        return Err(UnfenceError::DestinationMayHaveWrites {
+            app_id: op.app_id.clone(),
+            operation_id: operation_id.to_string(),
+            detail,
+        });
     }
     let marker: (String, Option<String>) =
         sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
@@ -1281,6 +1421,11 @@ pub enum RollbackError {
         operation_id: String,
     },
     #[error(
+        "operation {operation_id:?} is a move operation ({slug}); use \
+         `outer admin app move {slug} --rollback --operation {operation_id}` instead"
+    )]
+    MoveOwned { operation_id: String, slug: String },
+    #[error(
         "operation {0:?} is still owned by a live process; release it or retry after its lease expires"
     )]
     OperationLive(String),
@@ -1302,10 +1447,12 @@ impl From<sqlx::Error> for RollbackError {
     }
 }
 
-/// Abort a successful export: `exported -> rolled_back`, then clear the
-/// fence so the source serves again. This is the one shipped way back from a
-/// certified artifact that will not be imported (there is no activation
-/// yet); `completed` stays fenced for good and is refused.
+/// Abort a **pure** successful export: `exported -> rolled_back`, then clear
+/// the fence so the source serves again. This is the shipped way back from a
+/// certified artifact that will not be imported. A move-owned operation (any
+/// recorded destination, import key or receipt) is refused with
+/// [`RollbackError::MoveOwned`]; it must go through the move command's
+/// fail-closed rollback. `completed` stays fenced for good and is refused.
 ///
 /// The transition stays the journal's one-step machine. The caller's own
 /// claim is used when free; an expired owner is replaced by the explicit
@@ -1322,6 +1469,19 @@ pub async fn rollback_exported(
     let op = get(pool, operation_id)
         .await?
         .ok_or_else(|| RollbackError::NotFound(operation_id.to_string()))?;
+    // This convenience command only aborts a pure export. A move-owned row
+    // can carry a destination, import key or receipt; aborting it here would
+    // bypass the destination guard. Send it to the move command, whose
+    // rollback applies the fail-closed check.
+    if op.dest_project_id.is_some()
+        || op.import_operation_key.is_some()
+        || op.import_receipt_json.is_some()
+    {
+        return Err(RollbackError::MoveOwned {
+            operation_id: operation_id.to_string(),
+            slug: op.slug.clone(),
+        });
+    }
     match op.phase {
         Phase::Completed => return Err(RollbackError::SourceMoved(operation_id.to_string())),
         Phase::RolledBack => {
@@ -1848,11 +2008,81 @@ pub async fn set_import_receipt(
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
 }
 
+/// Persist write uncertainty **before** the first potentially mutating remote
+/// operation: the import request (phase `exported`) and the activation
+/// `PUT .../state active` (phase `imported`). The write is committed in its
+/// own transaction, so a lost response, a timeout or a killed process leaves
+/// the uncertainty durable instead of looking like a destination that was
+/// never written. A failure here must abort before the remote request.
+pub async fn mark_destination_write_uncertain(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+) -> Result<Operation, TransitionError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if !matches!(
+        op.phase,
+        Phase::Exported | Phase::Imported | Phase::Activated
+    ) {
+        return Err(TransitionError::PhaseMismatch {
+            expected: Phase::Exported,
+            actual: op.phase,
+        });
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET destination_write_uncertain_at = \
+         COALESCE(destination_write_uncertain_at, ?1), updated_at = ?1 \
+         WHERE operation_id = ?2 AND owner_instance_id = ?3 AND owner_generation = ?4 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?1",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "destination write-uncertainty marker CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Persist write uncertainty on a row without a live claim. No phase
+/// changes; this only makes the fact durable before a later unfence can
+/// consult it.
+pub async fn mark_destination_write_uncertain_terminal(
+    pool: &SqlitePool,
+    operation_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_ms();
+    sqlx::query(
+        "UPDATE app_migration SET destination_write_uncertain_at = \
+         COALESCE(destination_write_uncertain_at, ?1) WHERE operation_id = ?2",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Record that the destination was actually activated, while the operation is
 /// still `imported`. This is the durable fact rollback consults: a crash or a
 /// failed verification after activation must never let a later rollback
 /// delete the destination's data. The `activated` transition writes the same
-/// column again; this only needs to be first.
+/// column again; this only needs to be first. [`mark_destination_write_uncertain`]
+/// must already have been committed before the activation request.
 pub async fn mark_destination_activated(
     pool: &SqlitePool,
     operation_id: &str,
@@ -2308,7 +2538,7 @@ mod tests {
         NewOperation {
             app_id,
             destination: "noite",
-            dest_project_id: Some("project-1"),
+            dest_project_id: None,
             dest_labels: labels,
             actor_uid: 1000,
             actor_host: "test-host",
@@ -2345,7 +2575,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.phase, Phase::Started);
         assert_eq!(first.slug, "app1");
-        assert_eq!(first.dest_project_id.as_deref(), Some("project-1"));
+        assert_eq!(first.dest_project_id, None);
         assert_eq!(first.actor_uid, 1000);
         assert_eq!(first.actor_host, "test-host");
 
@@ -3444,7 +3674,13 @@ mod tests {
         let op = fail(pool, &op.operation_id, &claim, "the stop timed out")
             .await
             .unwrap();
-        (op, claim)
+        // These are export-only operations: no managed destination exists.
+        sqlx::query("UPDATE app_migration SET dest_project_id = NULL WHERE operation_id = ?1")
+            .bind(&op.operation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        (get(pool, &op.operation_id).await.unwrap().unwrap(), claim)
     }
 
     #[tokio::test]
@@ -3503,6 +3739,79 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, UnfenceError::NotFenced { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn operator_unfence_refuses_when_the_destination_may_have_written() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, _claim) = failed_fenced(&fx.pool).await;
+
+        // A row shipped by #276 can have the activation marker without the
+        // newer uncertainty column: it must still be refused.
+        sqlx::query(
+            "UPDATE app_migration SET destination_activated_at = 1 WHERE operation_id = ?1",
+        )
+        .bind(&op.operation_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, UnfenceError::DestinationMayHaveWrites { .. }),
+            "{err}"
+        );
+        let (state,): (String,) =
+            sqlx::query_as("SELECT migration_state FROM app WHERE id = 'app1'")
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "failed", "the source stays fenced");
+
+        // The write-uncertainty marker alone is enough, even with no
+        // activation marker (a lost activation response).
+        sqlx::query(
+            "UPDATE app_migration SET destination_activated_at = NULL, \
+             destination_write_uncertain_at = 2 WHERE operation_id = ?1",
+        )
+        .bind(&op.operation_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, UnfenceError::DestinationMayHaveWrites { .. }),
+            "{err}"
+        );
+        let (state,): (String,) =
+            sqlx::query_as("SELECT migration_state FROM app WHERE id = 'app1'")
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "failed");
+
+        // Any recorded managed destination is fail-closed even with no marker
+        // and no deployment probe: it may hold imported or API-written data.
+        sqlx::query(
+            "UPDATE app_migration SET destination_activated_at = NULL, \
+             destination_write_uncertain_at = NULL, dest_project_id = 'project-legacy' \
+             WHERE operation_id = ?1",
+        )
+        .bind(&op.operation_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, UnfenceError::DestinationMayHaveWrites { .. }),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -3611,7 +3920,13 @@ mod tests {
         )
         .await
         .unwrap();
-        (op, claim)
+        // `admin app export` never records a move destination.
+        sqlx::query("UPDATE app_migration SET dest_project_id = NULL WHERE operation_id = ?1")
+            .bind(&op.operation_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        (get(pool, &op.operation_id).await.unwrap().unwrap(), claim)
     }
 
     async fn marker(pool: &SqlitePool) -> (String, Option<String>) {
@@ -3673,6 +3988,76 @@ mod tests {
             seen.last().map(|event| event.phase),
             Some(Phase::RolledBack)
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_exported_refuses_a_move_owned_exported_operation() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = exported_op(&fx.pool).await;
+        release_claim(&fx.pool, &op.operation_id, &claim)
+            .await
+            .unwrap();
+
+        // Any move-owned fact refuses the convenience command, even while the
+        // phase is still `exported`; it must not clear the fence.
+        for update in [
+            "dest_project_id = 'project-move'",
+            "import_operation_key = 'outer-import-legacy'",
+            "import_receipt_json = '{}'",
+        ] {
+            let sql = format!(
+                "UPDATE app_migration SET destination_write_uncertain_at = NULL, \
+                 destination_activated_at = NULL, dest_project_id = NULL, \
+                 import_operation_key = NULL, import_receipt_json = NULL, {update} \
+                 WHERE operation_id = ?1"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(&op.operation_id)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            let err = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RollbackError::MoveOwned { .. }),
+                "{update}: {err}"
+            );
+            let stored = get(&fx.pool, &op.operation_id).await.unwrap().unwrap();
+            assert_eq!(stored.phase, Phase::Exported);
+            assert_eq!(marker(&fx.pool).await.0, "migrating");
+        }
+    }
+
+    #[tokio::test]
+    async fn common_cas_refuses_legacy_import_evidence_on_a_failed_row() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, _claim) = failed_fenced(&fx.pool).await;
+        for (column, value) in [
+            ("import_operation_key", "outer-import-legacy"),
+            ("import_receipt_json", "{}"),
+        ] {
+            let sql = format!(
+                "UPDATE app_migration SET import_operation_key = NULL, \
+                 import_receipt_json = NULL, {column} = ?1 WHERE operation_id = ?2"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(value)
+                .bind(&op.operation_id)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            let err = unfence_terminal(&fx.pool, &op.operation_id)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, UnfenceError::DestinationMayHaveWrites { .. }),
+                "{column}: {err}"
+            );
+            assert_eq!(marker(&fx.pool).await.0, "failed");
+        }
     }
 
     #[tokio::test]
