@@ -101,9 +101,86 @@ pub struct Manifest {
 pub struct GitSync {
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     applied: Arc<Mutex<HashMap<String, u64>>>,
+    /// Admission for native source publication. A clone made by [`admit`]
+    /// holds the app's migration write lease until it is dropped; nested
+    /// effects (a preview commit and its cap-rollback, a promote and its
+    /// cleanup) reuse that clone instead of taking a second lease.
+    admission: Option<Arc<SourceAdmission>>,
+    /// Production syncs require one: a publication that reaches the WAL
+    /// without admission fails closed instead of racing an export. Unit-test
+    /// syncs leave this off so the pure git tests need no database.
+    require_admission: bool,
+}
+
+#[derive(Debug)]
+enum SourceAdmission {
+    /// This process holds the app's write lease for the whole operation.
+    Lease {
+        /// Held only for its drop: the lease is the admission, not a value.
+        _writer: crate::apps::migration::WriteLeaseGuard,
+    },
+    /// The deploy pipeline already holds its lease for the whole deploy; its
+    /// lockfile refresh commits under that admission, never a second one.
+    CoveredByDeploy,
 }
 
 impl GitSync {
+    /// A sync for the serving process: every authoritative ref/WAL write must
+    /// carry an [`admit`](Self::admit)ed clone (or a deploy-covered one).
+    pub fn production() -> Self {
+        Self {
+            require_admission: true,
+            ..Self::default()
+        }
+    }
+
+    /// Take the app's migration write lease and return a clone that holds it.
+    /// The lease is acquired before the caller's first authoritative effect,
+    /// so a fence either denies this call here or drains after the clone is
+    /// dropped. Calling it on a clone that already holds one reuses that
+    /// admission: nested effects never take a second lease.
+    pub async fn admit(
+        &self,
+        pool: &sqlx::SqlitePool,
+        app_id: &str,
+        purpose: &str,
+    ) -> Result<Self, crate::apps::migration::WriteDenied> {
+        if self.admission.is_some() {
+            return Ok(self.clone());
+        }
+        let writer = crate::apps::migration::WriteLeaseGuard::acquire(
+            pool,
+            app_id,
+            &format!("git-{purpose}-{}", std::process::id()),
+            purpose,
+            Duration::from_secs(300),
+        )
+        .await?;
+        let mut admitted = self.clone();
+        admitted.admission = Some(Arc::new(SourceAdmission::Lease { _writer: writer }));
+        admitted.require_admission = true;
+        Ok(admitted)
+    }
+
+    /// Mark a sync as covered by the deploy pipeline's already-held lease.
+    /// Used only by the pipeline's own lockfile commit.
+    pub fn covered_by_deploy_admission(&self) -> Self {
+        if self.admission.is_some() {
+            return self.clone();
+        }
+        let mut covered = self.clone();
+        covered.admission = Some(Arc::new(SourceAdmission::CoveredByDeploy));
+        covered.require_admission = true;
+        covered
+    }
+
+    fn require_source_admission(&self, effect: &str, slug: &str) -> anyhow::Result<()> {
+        if self.require_admission && self.admission.is_none() {
+            anyhow::bail!("refusing native {effect} for {slug}: no migration write admission");
+        }
+        Ok(())
+    }
+
     /// Hold across a whole publish (mirror CAS, bundle, manifest).
     pub async fn lock(&self, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
@@ -340,6 +417,7 @@ pub async fn init_repo(
     slug: &str,
 ) -> anyhow::Result<()> {
     validate_slug(slug)?;
+    sync.require_source_admission("repo init", slug)?;
     let _guard = sync.lock(slug).await;
     let bare = mirror_path(cfg, slug);
     if bare.join("HEAD").exists() {
@@ -543,6 +621,7 @@ pub async fn publish(
     new_sha: &str,
 ) -> anyhow::Result<String> {
     validate_slug(slug)?;
+    sync.require_source_admission("main publish", slug)?;
     if !is_full_sha(new_sha) {
         anyhow::bail!("publish needs a full sha, got {new_sha:?}");
     }
@@ -641,6 +720,7 @@ pub async fn publish_preview(
     new_sha: &str,
 ) -> anyhow::Result<String> {
     validate_slug(slug)?;
+    sync.require_source_admission("preview publish", slug)?;
     if !is_full_sha(new_sha) {
         anyhow::bail!("publish_preview needs a full sha, got {new_sha:?}");
     }
@@ -722,6 +802,7 @@ pub async fn promote_preview(
     preview_sha: &str,
 ) -> anyhow::Result<String> {
     validate_slug(slug)?;
+    sync.require_source_admission("preview promote", slug)?;
     if !is_full_sha(preview_sha) {
         anyhow::bail!("promote_preview needs a full sha, got {preview_sha:?}");
     }
@@ -852,6 +933,7 @@ pub async fn clear_preview(
     slug: &str,
 ) -> anyhow::Result<bool> {
     validate_slug(slug)?;
+    sync.require_source_admission("preview clear", slug)?;
     let _guard = sync.lock(slug).await;
     let old = read_manifest(store, slug).await?;
     let Some(_) = old.as_ref().and_then(|m| m.preview.clone()) else {
@@ -1233,5 +1315,191 @@ mod tests {
             .unwrap()
             .preview
             .is_none());
+    }
+    async fn admission_fixture(id: &str) -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("admission.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('u1', 'u1@example.com', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+             VALUES (?1, ?1, 'u1', 1000, 0, 0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (dir, pool)
+    }
+
+    async fn fence_app(pool: &sqlx::SqlitePool, app_id: &str) {
+        use crate::apps::migration::{self, NewOperation};
+        let labels = serde_json::json!({});
+        let op = migration::create(
+            pool,
+            &NewOperation {
+                app_id,
+                destination: "noite",
+                dest_project_id: Some("project-1"),
+                dest_labels: &labels,
+                actor_uid: 1000,
+                actor_host: "test-host",
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let claim = migration::claim(
+            pool,
+            &op.operation_id,
+            "admission-test",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        migration::set_fence(pool, &op.operation_id, &claim)
+            .await
+            .unwrap();
+    }
+
+    /// A native main writer arriving after the fence is denied at admission:
+    /// no lease row and no ref/WAL effect.
+    #[tokio::test]
+    async fn fenced_app_refuses_main_writer_admission() {
+        let (_dir, pool) = admission_fixture("fenced-main").await;
+        let sync = GitSync::production();
+        fence_app(&pool, "fenced-main").await;
+        let denied = match sync.admit(&pool, "fenced-main", "commit").await {
+            Ok(_) => panic!("a fenced app must refuse admission"),
+            Err(denied) => denied,
+        };
+        assert!(
+            matches!(
+                denied,
+                crate::apps::migration::WriteDenied::Migrating { .. }
+            ),
+            "a fenced app must refuse admission: {denied}"
+        );
+        assert_eq!(
+            crate::apps::migration::active_lease_count(&pool, "fenced-main")
+                .await
+                .unwrap(),
+            0,
+            "a denied writer holds no lease for the drain to wait on"
+        );
+    }
+
+    /// A preview/ref writer arriving after the fence is denied the same way,
+    /// and an unadmitted direct publication fails closed in production.
+    #[tokio::test]
+    async fn fenced_app_refuses_preview_ref_admission() {
+        let (_dir, pool) = admission_fixture("fenced-preview").await;
+        let store = Store::memory();
+        let git = GitConfig::new(_dir.path().join("git"), None);
+        let sync = GitSync::production();
+        fence_app(&pool, "fenced-preview").await;
+        let denied = match sync.admit(&pool, "fenced-preview", "commit-preview").await {
+            Ok(_) => panic!("a fenced app must refuse preview admission"),
+            Err(denied) => denied,
+        };
+        assert!(matches!(
+            denied,
+            crate::apps::migration::WriteDenied::Migrating { .. }
+        ));
+
+        // No caller may reach the preview WAL without admission: the
+        // production sync refuses before the first ref effect, so even a
+        // well-formed sha never reaches the mirror or the store.
+        let sha = "a".repeat(40);
+        let err = publish_preview(&store, &git, &sync, "fenced-preview", None, &sha)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no migration write admission"),
+            "unadmitted preview publish must fail closed: {err:#}"
+        );
+        assert!(read_manifest(&store, "fenced-preview")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// An admitted writer that began before the fence is visible to
+    /// `wait_for_drain` and may finish its ref/WAL work; the drain returns
+    /// only after the admission clone is dropped.
+    #[tokio::test]
+    async fn admitted_writer_is_observed_by_drain() {
+        use crate::apps::migration;
+        let (dir, pool) = admission_fixture("draining").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let base = GitSync::production();
+        let admitted = base.admit(&pool, "draining", "commit").await.unwrap();
+        init_repo(&store, &git, &admitted, "draining")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "draining");
+        let first = commit_on_empty_tree(&bare, None).await;
+        publish(&store, &git, &admitted, "draining", None, &first)
+            .await
+            .unwrap();
+
+        // A nested effect (the preview publish and its rollback shape) reuses
+        // the held lease instead of taking a second one.
+        let nested = admitted
+            .admit(&pool, "draining", "commit-preview")
+            .await
+            .unwrap();
+        assert_eq!(
+            migration::active_lease_count(&pool, "draining")
+                .await
+                .unwrap(),
+            1
+        );
+        drop(nested);
+        assert_eq!(
+            migration::active_lease_count(&pool, "draining")
+                .await
+                .unwrap(),
+            1,
+            "dropping a reused admission must not release the original lease"
+        );
+
+        fence_app(&pool, "draining").await;
+        assert_eq!(
+            migration::active_lease_count(&pool, "draining")
+                .await
+                .unwrap(),
+            1,
+            "the admitted writer's lease is what the drain waits on"
+        );
+        assert!(
+            !migration::wait_for_drain(&pool, "draining", Duration::from_millis(100))
+                .await
+                .unwrap(),
+            "the fence must not certify a drain while the writer holds its lease"
+        );
+
+        // The already-admitted writer may complete its own publish: its
+        // lease, not a re-read of the marker, is the admission.
+        let second = commit_on_empty_tree(&bare, Some(&first)).await;
+        publish(&store, &git, &admitted, "draining", Some(&first), &second)
+            .await
+            .unwrap();
+
+        drop(admitted);
+        assert!(
+            migration::wait_for_drain(&pool, "draining", Duration::from_secs(2))
+                .await
+                .unwrap(),
+            "dropping the admitted clone releases the lease for the drain"
+        );
     }
 }

@@ -299,7 +299,12 @@ pub async fn discard_state(
     if app.slug != slug || preview_of(&app).is_none() {
         return Ok(false);
     }
-    crate::git::manifest::clear_preview(store, git, sync, slug).await?;
+    // The manifest clear is a native source mutation. Admission precedes it,
+    // so a fenced app's preview survives the sweep until its move ends; the
+    // clone is dropped before the fleet/row cleanup below.
+    let admitted = sync.admit(pool, app_id, "preview-discard").await?;
+    crate::git::manifest::clear_preview(store, git, &admitted, slug).await?;
+    drop(admitted);
     clear_preview_trial_state(pool, store, git, fleets, app_id, slug).await?;
     Ok(true)
 }

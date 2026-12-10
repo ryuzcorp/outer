@@ -1998,10 +1998,13 @@ impl Deployer {
         };
         let author = crate::git::commit::platform_author(&self.settings.domain);
         let verb = if had_lock { "Refresh" } else { "Add" };
+        // The deploy already holds its write lease for this whole run. This
+        // commit rides that admission instead of taking a second lease.
+        let admitted = sync.covered_by_deploy_admission();
         match crate::git::commit::commit(
             store,
             git,
-            sync,
+            &admitted,
             git_slug,
             crate::git::commit::CommitRequest {
                 message: format!("{verb} bun.lock (package.json changed)"),

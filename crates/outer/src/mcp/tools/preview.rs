@@ -115,13 +115,24 @@ pub async fn promote_preview_to(
         }
     }
     let sha = preview.sha.clone();
+    // The fast-forward is a native source mutation: admit it before the
+    // ref/WAL flips, hold through the manifest write, and release before the
+    // trial cleanup and the live deploy (which takes its own lease).
+    let admitted = match state
+        .sync
+        .admit(&state.pool, &app.id, "preview-promote")
+        .await
+    {
+        Ok(admitted) => admitted,
+        Err(denied) => return Err(super::source_refusal(denied)),
+    };
     // Fast-forward main to the preview commit. The sync lock serializes this
     // with racing main and preview commits; a moved main refuses instead of
     // superseding the live change.
     match crate::git::manifest::promote_preview(
         &state.store,
         &state.git,
-        &state.sync,
+        &admitted,
         &app.slug,
         &sha,
     )
@@ -144,6 +155,7 @@ pub async fn promote_preview_to(
         }
         Err(e) => return Err(map_promote_err(state, &app.slug, &e).await),
     }
+    drop(admitted);
     // The preview is over: stop its fleet and wipe the trial namespace,
     // deploy rows and row state (same cleanup as discard, minus the manifest
     // entry the promote already cleared). The next preview then starts from

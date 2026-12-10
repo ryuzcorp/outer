@@ -118,6 +118,9 @@ pub async fn create_app(
         if let Some(noite) = crate::platform::dogfood_client(p.noite.as_ref(), &owner_id) {
             crate::platform::provision_dogfood_project(&p.pool, noite, &owner_id, &mut app).await?;
         }
+        // The seed is this app's first source write: admit before the wipe,
+        // repo init and import, so a fenced app is never seeded or re-wiped.
+        let admitted = p.sync.admit(&p.pool, &app.id, "create-seed").await?;
         // Claim-point wipe: a crashed delete can leave local orphans behind
         // under this now-unclaimed slug. The row insert above is the claim
         // and nothing local is written yet, so wipe before `init_repo`. A
@@ -127,10 +130,10 @@ pub async fn create_app(
         crate::apps::local::remove_local_state(&p.data_dir, &p.git, p.cgroups.as_deref(), slug)
             .await?;
         p.sync.forget(slug).await;
-        manifest::init_repo(&p.store, &p.git, &p.sync, slug).await?;
+        manifest::init_repo(&p.store, &p.git, &admitted, slug).await?;
         let message = template.seed_message(&reference.sha);
         let sha = crate::git::commit::import_dir(
-            &p.store, &p.git, &p.sync, slug, &tree, &message, &author,
+            &p.store, &p.git, &admitted, slug, &tree, &message, &author,
         )
         .await?;
         anyhow::Ok(sha)
