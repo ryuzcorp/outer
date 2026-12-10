@@ -219,12 +219,13 @@ writes the local `moderation_state` and bumps the `app_hosted_policy`
 generation, so the existing reconcile applies the effective Noite state;
 fleet stops and Cloudflare purges are skipped for hosted rows. Default 0:
 the edge request can wake a sleeping project. A PIN/password or adults-only
-gate answers the crawl with its own challenge page, so hosted review covers
-what an anonymous visitor sees (native reads the fleet directly and is not
-gated). A Noite state page or an edge-auth refusal is never read as clean
-evidence: no pass check, lift or email is produced from it. A hosted hold is
-admin-only — a crawl or `request_review` cannot lift it until a Noite
-look-token/internal content read exists. A hosted deploy also runs no
+gate answers the crawl with its own challenge page; the challenge is not app
+content, so the crawl records no evidence from it and reviews only ungated
+pages (native reads the fleet directly and is not gated). A Noite state page
+or an edge-auth refusal is never read as clean evidence: no pass check, lift
+or email is produced from it. A hosted hold is admin-only — a crawl or
+`request_review` cannot lift it until a Noite look-token/internal content
+read exists. A hosted deploy also runs no
 post-deploy crawl: the publish gate reviews the new content before
 activation, while the periodic sweep (public apps daily while awake) or an
 abuse report covers runtime changes.
