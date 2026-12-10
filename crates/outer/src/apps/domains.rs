@@ -736,7 +736,7 @@ async fn commit_status_exact(
     status: &str,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if !markers_none(&mut *tx, app_id).await? {
+    if !markers_none(&mut tx, app_id).await? {
         tx.rollback().await?;
         return Ok(false);
     }
@@ -2387,12 +2387,12 @@ mod tests {
         let row = stored_for_app(&pool, &app.id).await.unwrap().unwrap();
         assert_eq!(row.cf_custom_hostname_id, "cf-shop.example.com");
         assert!(
-            fake.state
+            !fake
+                .state
                 .lock()
                 .unwrap()
                 .outer_app
-                .get("cf-shop.example.com")
-                .is_none(),
+                .contains_key("cf-shop.example.com"),
             "the successful retry is untagged"
         );
     }

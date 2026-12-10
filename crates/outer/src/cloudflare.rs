@@ -861,7 +861,7 @@ pub(crate) mod fake_saas {
             if let Some((code, body)) = s.fail_with.remove(&method) {
                 (code, body)
             } else {
-                route(&method, &path, &parsed, &mut *s)
+                route(&method, &path, &parsed, &mut s)
             }
         };
         let payload = payload.to_string();
