@@ -10483,6 +10483,10 @@ async fn noite_mcp_stage_ship_round_trip() {
         dogfood_accounts: vec![account_id.clone()],
         object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
         cname_target: None,
+        edge_base: std::env::var("OUTER_NOITE_EDGE").ok(),
+        edge_trusted_uid: std::env::var("OUTER_NOITE_EDGE_TRUSTED_UID")
+            .ok()
+            .and_then(|raw| raw.parse().ok()),
     };
     state.noite = Some(NoitePlatform::new(&cfg).expect("contract grant must build a client"));
     let slug = format!(
