@@ -608,6 +608,22 @@ fn spent_daily_quota_message(
     }
 }
 
+/// How long a fenced app asks a caller to wait before retrying a code write.
+/// A per-app move targets under a minute; a longer move simply refuses again.
+const MIGRATION_RETRY_AFTER_S: u64 = 60;
+
+/// A native source write was refused by the migration fence. The app is
+/// being moved to another platform; its code is read-only until the move
+/// ends (a failed or rolled-back move reopens it).
+pub fn source_refusal(denied: crate::apps::migration::WriteDenied) -> ToolError {
+    match denied {
+        crate::apps::migration::WriteDenied::Migrating { .. } => {
+            ToolError::rate_limited(denied.to_string(), MIGRATION_RETRY_AFTER_S)
+        }
+        other => internal(anyhow::anyhow!("{other}")),
+    }
+}
+
 /// Release handoff or SIGTERM drain: refuse before any quota is claimed or
 /// any deploy row is written, retryably. Callers check this before
 /// [`claim_change`]; the [`run_deploy`] gate backstops paths that reach a

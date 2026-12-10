@@ -1355,8 +1355,10 @@ impl Deployer {
                 "bun.lock installed in the preview worktree only; previews never commit to main"
                     .to_string()
             } else {
-                self.commit_refreshed_lockfile(store, git, sync, git_slug, sha, &bytes, had_lock)
-                    .await
+                self.commit_refreshed_lockfile(
+                    pool, store, git, sync, app, git_slug, sha, &bytes, had_lock,
+                )
+                .await
             };
             push_step(steps, log, "lockfile", started, false, &line);
         }
@@ -1952,9 +1954,11 @@ impl Deployer {
     #[allow(clippy::too_many_arguments)]
     async fn commit_refreshed_lockfile(
         &self,
+        pool: &SqlitePool,
         store: &Store,
         git: &GitConfig,
         sync: &GitSync,
+        app: &App,
         git_slug: &str,
         base_sha: &str,
         lock_bytes: &[u8],
@@ -1998,10 +2002,15 @@ impl Deployer {
         };
         let author = crate::git::commit::platform_author(&self.settings.domain);
         let verb = if had_lock { "Refresh" } else { "Add" };
+        // The deploy already holds its write lease for this whole run. This
+        // commit rides that admission instead of taking a second lease, but
+        // still carries the real app/DB identity so its manifest PUT arms a
+        // durable Git intent.
+        let admitted = sync.covered_by_deploy_admission(pool, &app.id);
         match crate::git::commit::commit(
             store,
             git,
-            sync,
+            &admitted,
             git_slug,
             crate::git::commit::CommitRequest {
                 message: format!("{verb} bun.lock (package.json changed)"),

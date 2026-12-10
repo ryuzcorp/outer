@@ -1066,10 +1066,27 @@ pub async fn commit(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolErro
     if let crate::platform::Backend::Noite(noite, project) = &backend {
         return noite_commit(ctx, &app, &backend, noite, project, input, request, claim).await;
     }
+    // Admission comes before the first ref/WAL effect and covers the whole
+    // git work. A fence either denies it here (the claim is refunded) or
+    // drains after this clone is dropped, before the deploy's own lease.
+    let admitted = match ctx
+        .state
+        .sync
+        .admit(&ctx.state.pool, &app.id, "commit")
+        .await
+    {
+        Ok(admitted) => admitted,
+        Err(denied) => {
+            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
+                tracing::warn!("commit refund failed: {refund:#}");
+            }
+            return Err(super::source_refusal(denied));
+        }
+    };
     let outcome = match git::commit::commit_with_outcome(
         &ctx.state.store,
         &ctx.state.git,
-        &ctx.state.sync,
+        &admitted,
         &app.slug,
         request,
     )
@@ -1083,6 +1100,7 @@ pub async fn commit(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolErro
             return Err(ToolError::from_commit(e));
         }
     };
+    drop(admitted);
     let sha = outcome.sha;
     let deploy = run_deploy(ctx.state, &app, &sha, input.wait.unwrap_or(true)).await?;
     // Quota threshold emails (alerts #2), off the critical path.
@@ -1480,10 +1498,27 @@ async fn commit_to_preview(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, T
     // A handoff refuses before the claim, so a retry costs no quota.
     super::check_no_drain(ctx.state)?;
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+    // One admission covers the preview publish and its cap/port rollback:
+    // the rollback below must not take a second lease after this mutation
+    // was admitted.
+    let admitted = match ctx
+        .state
+        .sync
+        .admit(&ctx.state.pool, &app.id, "commit-preview")
+        .await
+    {
+        Ok(admitted) => admitted,
+        Err(denied) => {
+            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
+                tracing::warn!("commit refund failed: {refund:#}");
+            }
+            return Err(super::source_refusal(denied));
+        }
+    };
     let outcome = match git::commit::commit_preview(
         &ctx.state.store,
         &ctx.state.git,
-        &ctx.state.sync,
+        &admitted,
         &app.slug,
         request,
     )
@@ -1518,7 +1553,7 @@ async fn commit_to_preview(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, T
                     let _ = crate::git::manifest::clear_preview(
                         &ctx.state.store,
                         &ctx.state.git,
-                        &ctx.state.sync,
+                        &admitted,
                         &app.slug,
                     )
                     .await;
@@ -1543,7 +1578,7 @@ async fn commit_to_preview(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, T
                     let _ = crate::git::manifest::clear_preview(
                         &ctx.state.store,
                         &ctx.state.git,
-                        &ctx.state.sync,
+                        &admitted,
                         &app.slug,
                     )
                     .await;
@@ -1561,6 +1596,9 @@ async fn commit_to_preview(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, T
             }
         }
     };
+    // The source mutation (publish, or its rollback) is over; the preview
+    // deploy takes its own lease from the pipeline.
+    drop(admitted);
     let now = crate::apps::now_ms();
     crate::preview::set_preview(&ctx.state.pool, &app.id, &sha, now, port, internal_port)
         .await
@@ -2265,6 +2303,13 @@ pub async fn rollback_to(
             )))
         }
     };
+    // Admission before the budget claim and any ref effect: a fenced app
+    // refuses without spending the rollback, and an admitted rollback drains
+    // before an export reads the repo.
+    let admitted = match state.sync.admit(&state.pool, &app.id, "rollback").await {
+        Ok(admitted) => admitted,
+        Err(denied) => return Err(super::source_refusal(denied)),
+    };
     // The daily budget is claimed after the cheap checks and before the git
     // work: a refused or redundant rollback costs nothing, and a rollback
     // whose commit never happens gives the claim back.
@@ -2291,7 +2336,7 @@ pub async fn rollback_to(
     let sha = match git::commit::rollback(
         &state.store,
         &state.git,
-        &state.sync,
+        &admitted,
         &app.slug,
         &target,
         &author,
@@ -2311,6 +2356,7 @@ pub async fn rollback_to(
             });
         }
     };
+    drop(admitted);
     // Rollbacks don't count as code changes (spec §14.1).
     let deploy = run_deploy(state, app, &sha, wait).await?;
     let summary = format!(

@@ -293,6 +293,20 @@ pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value,
         )
         .await;
     }
+    let admitted = match ctx
+        .state
+        .sync
+        .admit(&ctx.state.pool, &app.id, "add-example")
+        .await
+    {
+        Ok(admitted) => admitted,
+        Err(denied) => {
+            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
+                tracing::warn!("add_example refund failed: {refund:#}");
+            }
+            return Err(super::source_refusal(denied));
+        }
+    };
     let planned = async {
         let bare = super::code::mirror_for(ctx, &app.slug).await?;
         let (head, tree) = head_tree(&bare, &inputs).await?;
@@ -340,7 +354,7 @@ pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value,
     let outcome = match git::commit::commit_with_outcome(
         &ctx.state.store,
         &ctx.state.git,
-        &ctx.state.sync,
+        &admitted,
         &app.slug,
         request,
     )
@@ -354,6 +368,7 @@ pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value,
             return Err(ToolError::from_commit(e));
         }
     };
+    drop(admitted);
     let sha = outcome.sha;
     let url = ctx.state.app_url(&app.slug);
     let deploy = run_deploy(ctx.state, &app, &sha, input.wait.unwrap_or(true)).await?;

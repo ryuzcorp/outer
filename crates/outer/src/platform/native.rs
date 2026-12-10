@@ -400,10 +400,17 @@ impl Platform for NativePlatform {
         // Today's commit path, moved verbatim: validate, apply, format and
         // publish through the manifest WAL. Failures travel as the commit
         // error itself, so callers map both backends with `from_commit`.
+        // Admission is taken here, before any ref effect, and held through
+        // the publish and its repair.
+        let admitted = self
+            .sync
+            .admit(&self.pool, &project.app_id, "platform-commit")
+            .await
+            .map_err(|denied| PlatformError::Invalid(denied.to_string()))?;
         let outcome = crate::git::commit::commit_with_outcome(
             &self.store,
             &self.git,
-            &self.sync,
+            &admitted,
             &project.slug,
             crate::git::commit::CommitRequest {
                 message: req.message,
@@ -478,10 +485,16 @@ impl Platform for NativePlatform {
     ) -> Result<RollbackResult, PlatformError> {
         // Today's rollback commit (a new commit restoring the target tree);
         // the caller triggers the deploy itself, so no deployment yet.
+        // Admission covers the rollback's ref publish only.
+        let admitted = self
+            .sync
+            .admit(&self.pool, &project.app_id, "platform-rollback")
+            .await
+            .map_err(|denied| PlatformError::Invalid(denied.to_string()))?;
         let restored = crate::git::commit::rollback(
             &self.store,
             &self.git,
-            &self.sync,
+            &admitted,
             &project.slug,
             sha,
             &crate::git::commit::Author {

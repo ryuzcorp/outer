@@ -438,7 +438,7 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
         pool,
         store,
         git: git_config(config),
-        sync: GitSync::default(),
+        sync: GitSync::production(),
         deployer,
         alloc: Allocation {
             uid_range: rt.app_uid_range,
@@ -1508,7 +1508,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         tracing::warn!(error = %format!("{err:#}"), "startup prefix cleanup drain failed");
     }
     let git = git_config(&config);
-    let git_sync = outer::git::GitSync::default();
+    let git_sync = outer::git::GitSync::production();
 
     // One client for the pipeline gate and the slug/name check alike: both
     // fail closed when it is `None` on localhost dev, and pass with a

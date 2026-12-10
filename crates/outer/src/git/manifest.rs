@@ -3,6 +3,7 @@
 // s3/exec/Config helpers, and GitConfig carries only repos_dir.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,9 +102,167 @@ pub struct Manifest {
 pub struct GitSync {
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     applied: Arc<Mutex<HashMap<String, u64>>>,
+    /// Admission for native source publication. A clone made by [`admit`]
+    /// holds the app's migration write lease until it is dropped; nested
+    /// effects (a preview commit and its cap-rollback, a promote and its
+    /// cleanup) reuse that clone instead of taking a second lease.
+    admission: Option<Arc<GitAdmission>>,
+    /// Production syncs require one: a publication that reaches the WAL
+    /// without admission fails closed instead of racing an export. Unit-test
+    /// syncs leave this off so the pure git tests need no database.
+    require_admission: bool,
+}
+
+/// The app/DB identity every admitted publication arms its durable Git intent
+/// under. `lease` is present for normal writers and absent for the deploy
+/// pipeline's lockfile commit, which rides the deploy's already-held lease.
+struct GitAdmission {
+    pool: sqlx::SqlitePool,
+    app_id: String,
+    _lease: Option<crate::apps::migration::WriteLeaseGuard>,
+}
+
+/// One publication's durable intent. Constructed only by
+/// [`GitSync::begin_publication`], so the private `cas_update`/`write_manifest`
+/// primitives cannot be called without arming first. Dropping it leaves the
+/// row armed; only a direct PUT success or a proven no-effect outcome may
+/// [`settle`](Self::settle).
+struct Publication {
+    pool: Option<sqlx::SqlitePool>,
+    intent: Option<crate::apps::data_intent::GitIntent>,
+}
+
+impl Publication {
+    /// Clear the intent after a direct authoritative PUT success or after
+    /// proving no authoritative effect. Never call this on an uncertain PUT.
+    async fn settle(&self) {
+        let (Some(pool), Some(intent)) = (&self.pool, &self.intent) else {
+            return;
+        };
+        // A local delete that loses a transient lock must not turn a direct
+        // PUT success into a false export block. Retry briefly; after that,
+        // leave the row armed and report it.
+        for attempt in 0..3 {
+            match crate::apps::data_intent::clear_git(pool, intent).await {
+                Ok(()) => return,
+                Err(error) if attempt < 2 => {
+                    tracing::warn!(
+                        app = intent.app_id(),
+                        error = %error,
+                        "git publication settled but its durable intent clear failed; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        app = intent.app_id(),
+                        error = %error,
+                        "git publication settled but its durable intent could not be cleared; it stays armed"
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl GitSync {
+    /// A sync for the serving process: every authoritative ref/WAL write must
+    /// carry an [`admit`](Self::admit)ed clone (or a deploy-covered one).
+    pub fn production() -> Self {
+        Self {
+            require_admission: true,
+            ..Self::default()
+        }
+    }
+
+    /// Take the app's migration write lease and return a clone that holds it.
+    /// The lease is acquired before the caller's first authoritative effect,
+    /// so a fence either denies this call here or drains after the clone is
+    /// dropped. Calling it on a clone that already holds one reuses that
+    /// admission: nested effects never take a second lease.
+    pub async fn admit(
+        &self,
+        pool: &sqlx::SqlitePool,
+        app_id: &str,
+        purpose: &str,
+    ) -> Result<Self, crate::apps::migration::WriteDenied> {
+        if let Some(admission) = &self.admission {
+            if admission.app_id != app_id {
+                return Err(crate::apps::migration::WriteDenied::Internal(
+                    anyhow::anyhow!(
+                        "git admission is for app {:?}, not {app_id:?}",
+                        admission.app_id
+                    ),
+                ));
+            }
+            return Ok(self.clone());
+        }
+        let writer = crate::apps::migration::WriteLeaseGuard::acquire(
+            pool,
+            app_id,
+            &format!("git-{purpose}-{}", std::process::id()),
+            purpose,
+            Duration::from_secs(300),
+        )
+        .await?;
+        let mut admitted = self.clone();
+        admitted.admission = Some(Arc::new(GitAdmission {
+            pool: pool.clone(),
+            app_id: app_id.to_string(),
+            _lease: Some(writer),
+        }));
+        admitted.require_admission = true;
+        Ok(admitted)
+    }
+
+    /// Mark a sync as covered by the deploy pipeline's already-held lease.
+    /// Carries the real app/DB identity so the lockfile publication still arms
+    /// a durable intent; it invents no lease of its own.
+    pub fn covered_by_deploy_admission(&self, pool: &sqlx::SqlitePool, app_id: &str) -> Self {
+        if self.admission.is_some() {
+            return self.clone();
+        }
+        let mut covered = self.clone();
+        covered.admission = Some(Arc::new(GitAdmission {
+            pool: pool.clone(),
+            app_id: app_id.to_string(),
+            _lease: None,
+        }));
+        covered.require_admission = true;
+        covered
+    }
+
+    /// Arm the durable Git intent for one publication. A fence committed
+    /// first refuses here, before any ref or WAL mutation.
+    async fn begin_publication(
+        &self,
+        operation: crate::apps::data_intent::GitOperation,
+        slug: &str,
+    ) -> anyhow::Result<Publication> {
+        match self.admission.as_deref() {
+            Some(admission) => {
+                let intent = crate::apps::data_intent::arm_git(
+                    &admission.pool,
+                    &admission.app_id,
+                    operation,
+                    slug,
+                )
+                .await?;
+                Ok(Publication {
+                    pool: Some(admission.pool.clone()),
+                    intent: Some(intent),
+                })
+            }
+            None if self.require_admission => {
+                anyhow::bail!("refusing native {slug}: no migration write admission")
+            }
+            None => Ok(Publication {
+                pool: None,
+                intent: None,
+            }),
+        }
+    }
+
     /// Hold across a whole publish (mirror CAS, bundle, manifest).
     pub async fn lock(&self, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
@@ -303,7 +462,12 @@ pub async fn read_manifest(store: &Store, slug: &str) -> anyhow::Result<Option<M
     Ok(Some(manifest))
 }
 
-async fn write_manifest(store: &Store, slug: &str, manifest: &Manifest) -> anyhow::Result<()> {
+async fn write_manifest(
+    store: &Store,
+    slug: &str,
+    manifest: &Manifest,
+    _publication: &Publication,
+) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec(manifest)?;
     store.put(&manifest_key(slug), bytes).await
 }
@@ -331,9 +495,36 @@ pub async fn pending_manifest(
     Ok(Some(manifest))
 }
 
+async fn spawn_publication<F, T>(task: F) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    // The task owns its arguments, admitted GitSync (lease) and durable
+    // intent. If the client future is dropped, the task keeps running; the
+    // intent, not the caller's stack, is what export certification sees.
+    match tokio::spawn(task).await {
+        Ok(result) => result,
+        Err(error) => Err(anyhow::anyhow!("native publication task failed: {error}")),
+    }
+}
+
 /// Create the bare mirror (`--initial-branch=main`) and write the empty
 /// manifest (seq 0, `main: null`).
 pub async fn init_repo(
+    store: &Store,
+    cfg: &GitConfig,
+    sync: &GitSync,
+    slug: &str,
+) -> anyhow::Result<()> {
+    let store = store.clone();
+    let cfg = cfg.clone();
+    let sync = sync.clone();
+    let slug = slug.to_string();
+    spawn_publication(async move { init_repo_inner(&store, &cfg, &sync, &slug).await }).await
+}
+
+async fn init_repo_inner(
     store: &Store,
     cfg: &GitConfig,
     sync: &GitSync,
@@ -345,17 +536,30 @@ pub async fn init_repo(
     if bare.join("HEAD").exists() {
         anyhow::bail!("repo for {slug} already exists");
     }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::InitRepo, slug)
+        .await?;
     if bare.exists() {
-        tokio::fs::remove_dir_all(&bare).await?;
+        if let Err(error) = tokio::fs::remove_dir_all(&bare).await {
+            // No manifest PUT was issued; a stale local mirror is not an
+            // authoritative effect.
+            publication.settle().await;
+            return Err(error.into());
+        }
     }
-    init_bare(&bare).await?;
+    if let Err(error) = init_bare(&bare).await {
+        // No manifest PUT was issued; the local mirror is only local state.
+        publication.settle().await;
+        return Err(error);
+    }
     let manifest = Manifest {
         version: MANIFEST_VERSION,
         seq: 0,
         main: None,
         preview: None,
     };
-    write_manifest(store, slug, &manifest).await?;
+    write_manifest(store, slug, &manifest, &publication).await?;
+    publication.settle().await;
     sync.reset_applied_seq(slug, 0).await;
     Ok(())
 }
@@ -399,6 +603,19 @@ pub async fn head_of_ref(bare: &Path, refname: &str) -> anyhow::Result<Option<St
         Ok(out) => Ok(Some(out.trim().to_string())),
         Err(_) => Ok(None),
     }
+}
+
+/// Whether both authoritative local refs are exactly the given values. Used
+/// only to prove a failed publication left no local authoritative effect
+/// before settling its intent.
+async fn refs_restored(bare: &Path, main: Option<&str>, preview: Option<&str>) -> bool {
+    head_of_ref(bare, MAIN_REF).await.ok().flatten().as_deref() == main
+        && head_of_ref(bare, PREVIEW_REF)
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == preview
 }
 
 /// Bring the mirror to what the manifest says, then return it. Hot path
@@ -542,6 +759,34 @@ pub async fn publish(
     expected_old: Option<&str>,
     new_sha: &str,
 ) -> anyhow::Result<String> {
+    let store = store.clone();
+    let cfg = cfg.clone();
+    let sync = sync.clone();
+    let slug = slug.to_string();
+    let expected_old = expected_old.map(str::to_string);
+    let new_sha = new_sha.to_string();
+    spawn_publication(async move {
+        publish_inner(
+            &store,
+            &cfg,
+            &sync,
+            &slug,
+            expected_old.as_deref(),
+            &new_sha,
+        )
+        .await
+    })
+    .await
+}
+
+async fn publish_inner(
+    store: &Store,
+    cfg: &GitConfig,
+    sync: &GitSync,
+    slug: &str,
+    expected_old: Option<&str>,
+    new_sha: &str,
+) -> anyhow::Result<String> {
     validate_slug(slug)?;
     if !is_full_sha(new_sha) {
         anyhow::bail!("publish needs a full sha, got {new_sha:?}");
@@ -553,7 +798,28 @@ pub async fn publish(
     }
     // Read before the CAS: a failed read must leave the mirror untouched.
     let old = read_manifest(store, slug).await?;
-    cas_update(&bare, MAIN_REF, expected_old, new_sha).await?;
+    // A normal same-base loser sees the winner's tip here, before it arms an
+    // intent or mutates anything. The same sha published by another writer is
+    // still an expectation mismatch, never a false latch.
+    let current = head_of_ref(&bare, MAIN_REF).await?;
+    if current.as_deref() != expected_old {
+        anyhow::bail!(
+            "tip moved under this update: {MAIN_REF} is {}",
+            current.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::PublishMain, slug)
+        .await?;
+    match cas_update(&bare, MAIN_REF, expected_old, new_sha, &publication).await? {
+        CasUpdate::Applied => {}
+        CasUpdate::ExpectedMismatch => {
+            // The pre-update expectation check failed inside a serialized
+            // attempt: no authoritative effect, so this does not latch.
+            publication.settle().await;
+            anyhow::bail!("tip moved under this update: {MAIN_REF}");
+        }
+    }
     let bundle = bundle_key(slug, new_sha);
     let uploaded = async {
         let tmp = tmp_path(&format!("bundle-{slug}"));
@@ -584,6 +850,10 @@ pub async fn publish(
         if !bundle_is_live(old.as_ref(), &bundle) {
             let _ = store.delete(&bundle).await;
         }
+        if head_of_ref(&bare, MAIN_REF).await.ok().flatten().as_deref() == expected_old {
+            // The manifest PUT was never issued and the local ref is back.
+            publication.settle().await;
+        }
         return Err(e);
     }
     let seq = old.as_ref().map(|m| m.seq + 1).unwrap_or(1);
@@ -598,13 +868,12 @@ pub async fn publish(
         // racing this publish keep their ref and bundle.
         preview: old.as_ref().and_then(|m| m.preview.clone()),
     };
-    if let Err(e) = write_manifest(store, slug, &manifest).await {
+    if let Err(e) = write_manifest(store, slug, &manifest, &publication).await {
         // The write may have landed despite the error (a response lost after
         // the store applied it). Re-read to learn the truth instead of
         // rolling back blindly: a manifest that already names our tip means
-        // the flip happened, so adopt it. Otherwise — or when the truth is
-        // unreadable — restore the ref; the kept bundle lets the next sync
-        // rebuild the mirror from the manifest either way.
+        // the flip happened, so adopt it. The durable intent stays armed in
+        // every case: this read is not a request-unique acknowledgement.
         match read_manifest(store, slug).await {
             Ok(current) if manifest_names_tip(current.as_ref(), seq, new_sha) => {
                 sync.set_applied_seq(slug, seq).await;
@@ -617,6 +886,7 @@ pub async fn publish(
         }
         return Err(e);
     }
+    publication.settle().await;
     sync.set_applied_seq(slug, seq).await;
     // Prune superseded bundles only after the flip, so concurrent readers
     // already moved on.
@@ -640,6 +910,34 @@ pub async fn publish_preview(
     expected_old: Option<&str>,
     new_sha: &str,
 ) -> anyhow::Result<String> {
+    let store = store.clone();
+    let cfg = cfg.clone();
+    let sync = sync.clone();
+    let slug = slug.to_string();
+    let expected_old = expected_old.map(str::to_string);
+    let new_sha = new_sha.to_string();
+    spawn_publication(async move {
+        publish_preview_inner(
+            &store,
+            &cfg,
+            &sync,
+            &slug,
+            expected_old.as_deref(),
+            &new_sha,
+        )
+        .await
+    })
+    .await
+}
+
+async fn publish_preview_inner(
+    store: &Store,
+    cfg: &GitConfig,
+    sync: &GitSync,
+    slug: &str,
+    expected_old: Option<&str>,
+    new_sha: &str,
+) -> anyhow::Result<String> {
     validate_slug(slug)?;
     if !is_full_sha(new_sha) {
         anyhow::bail!("publish_preview needs a full sha, got {new_sha:?}");
@@ -650,7 +948,25 @@ pub async fn publish_preview(
         rehydrate_inner(store, cfg, sync, slug).await?;
     }
     let old = read_manifest(store, slug).await?;
-    cas_update(&bare, PREVIEW_REF, expected_old, new_sha).await?;
+    // A normal same-base preview loser sees the winner's preview tip here,
+    // before it arms an intent or mutates anything.
+    let current = head_of_ref(&bare, PREVIEW_REF).await?;
+    if current.as_deref() != expected_old {
+        anyhow::bail!(
+            "tip moved under this update: {PREVIEW_REF} is {}",
+            current.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::PublishPreview, slug)
+        .await?;
+    match cas_update(&bare, PREVIEW_REF, expected_old, new_sha, &publication).await? {
+        CasUpdate::Applied => {}
+        CasUpdate::ExpectedMismatch => {
+            publication.settle().await;
+            anyhow::bail!("tip moved under this update: {PREVIEW_REF}");
+        }
+    }
     let bundle = preview_bundle_key(slug, new_sha);
     let uploaded = async {
         let tmp = tmp_path(&format!("preview-bundle-{slug}"));
@@ -678,6 +994,15 @@ pub async fn publish_preview(
         if !preview_bundle_is_live(old.as_ref(), &bundle) {
             let _ = store.delete(&bundle).await;
         }
+        if head_of_ref(&bare, PREVIEW_REF)
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == expected_old
+        {
+            publication.settle().await;
+        }
         return Err(e);
     }
     let seq = old.as_ref().map(|m| m.seq + 1).unwrap_or(1);
@@ -690,7 +1015,9 @@ pub async fn publish_preview(
             bundle: bundle.clone(),
         }),
     };
-    if let Err(e) = write_manifest(store, slug, &manifest).await {
+    if let Err(e) = write_manifest(store, slug, &manifest, &publication).await {
+        // The durable intent stays armed: this re-read is adoption for the
+        // local mirror, not a request-unique acknowledgement.
         match read_manifest(store, slug).await {
             Ok(current) if manifest_names_preview_tip(current.as_ref(), seq, new_sha) => {
                 sync.set_applied_seq(slug, seq).await;
@@ -703,6 +1030,7 @@ pub async fn publish_preview(
         }
         return Err(e);
     }
+    publication.settle().await;
     sync.set_applied_seq(slug, seq).await;
     prune_preview_bundles(store, slug, &bundle).await;
     Ok(new_sha.to_string())
@@ -715,6 +1043,24 @@ pub async fn publish_preview(
 /// entry — all in one manifest write. Preview bundles are deleted: the
 /// preview is over, and its history now ships inside the main bundle.
 pub async fn promote_preview(
+    store: &Store,
+    cfg: &GitConfig,
+    sync: &GitSync,
+    slug: &str,
+    preview_sha: &str,
+) -> anyhow::Result<String> {
+    let store = store.clone();
+    let cfg = cfg.clone();
+    let sync = sync.clone();
+    let slug = slug.to_string();
+    let preview_sha = preview_sha.to_string();
+    spawn_publication(async move {
+        promote_preview_inner(&store, &cfg, &sync, &slug, &preview_sha).await
+    })
+    .await
+}
+
+async fn promote_preview_inner(
     store: &Store,
     cfg: &GitConfig,
     sync: &GitSync,
@@ -759,7 +1105,40 @@ pub async fn promote_preview(
             );
         }
     }
-    cas_update(&bare, MAIN_REF, main_head.as_deref(), preview_sha).await?;
+    // Promote mutates two refs; a promote-under-lock mirror mismatch is a
+    // normal loser and must be refused before arming an intent.
+    let current_main = head_of_ref(&bare, MAIN_REF).await?;
+    if current_main.as_deref() != main_head.as_deref() {
+        anyhow::bail!(
+            "main ref moved under this promote: {MAIN_REF} is {}",
+            current_main.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let current_preview = head_of_ref(&bare, PREVIEW_REF).await?;
+    if current_preview.as_deref() != Some(preview_sha) {
+        anyhow::bail!(
+            "preview ref moved under this promote: {PREVIEW_REF} is {}",
+            current_preview.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::PromotePreview, slug)
+        .await?;
+    match cas_update(
+        &bare,
+        MAIN_REF,
+        main_head.as_deref(),
+        preview_sha,
+        &publication,
+    )
+    .await?
+    {
+        CasUpdate::Applied => {}
+        CasUpdate::ExpectedMismatch => {
+            publication.settle().await;
+            anyhow::bail!("main ref moved under this promote: {MAIN_REF}");
+        }
+    }
     // The trial ref dies with the promote: delete it from the mirror before
     // the manifest flip, so no window ever shows a manifest without a
     // preview entry next to a mirror that still has the ref. A crash here
@@ -778,6 +1157,10 @@ pub async fn promote_preview(
     .await
     {
         let _ = set_ref(&bare, MAIN_REF, main_head.as_deref()).await;
+        let _ = set_ref(&bare, PREVIEW_REF, Some(preview_sha)).await;
+        if refs_restored(&bare, main_head.as_deref(), Some(preview_sha)).await {
+            publication.settle().await;
+        }
         return Err(e);
     }
     let bundle = bundle_key(slug, preview_sha);
@@ -804,8 +1187,12 @@ pub async fn promote_preview(
     .await;
     if let Err(e) = uploaded {
         let _ = set_ref(&bare, MAIN_REF, main_head.as_deref()).await;
+        let _ = set_ref(&bare, PREVIEW_REF, Some(preview_sha)).await;
         if !bundle_is_live(old.as_ref(), &bundle) {
             let _ = store.delete(&bundle).await;
+        }
+        if refs_restored(&bare, main_head.as_deref(), Some(preview_sha)).await {
+            publication.settle().await;
         }
         return Err(e);
     }
@@ -819,7 +1206,9 @@ pub async fn promote_preview(
         }),
         preview: None,
     };
-    if let Err(e) = write_manifest(store, slug, &manifest).await {
+    if let Err(e) = write_manifest(store, slug, &manifest, &publication).await {
+        // Adoption here is for the local mirror only; the intent stays armed
+        // because this read is not a request-unique acknowledgement.
         match read_manifest(store, slug).await {
             Ok(current) if manifest_names_tip(current.as_ref(), seq, preview_sha) => {
                 sync.set_applied_seq(slug, seq).await;
@@ -833,6 +1222,7 @@ pub async fn promote_preview(
         }
         return Err(e);
     }
+    publication.settle().await;
     sync.set_applied_seq(slug, seq).await;
     prune_superseded(store, slug, &bundle).await;
     delete_preview_bundles(store, slug).await;
@@ -851,10 +1241,33 @@ pub async fn clear_preview(
     sync: &GitSync,
     slug: &str,
 ) -> anyhow::Result<bool> {
+    let store = store.clone();
+    let cfg = cfg.clone();
+    let sync = sync.clone();
+    let slug = slug.to_string();
+    spawn_publication(async move { clear_preview_inner(&store, &cfg, &sync, &slug).await }).await
+}
+
+async fn clear_preview_inner(
+    store: &Store,
+    cfg: &GitConfig,
+    sync: &GitSync,
+    slug: &str,
+) -> anyhow::Result<bool> {
     validate_slug(slug)?;
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::ClearPreview, slug)
+        .await?;
     let _guard = sync.lock(slug).await;
-    let old = read_manifest(store, slug).await?;
+    let old = match read_manifest(store, slug).await {
+        Ok(old) => old,
+        Err(error) => {
+            publication.settle().await;
+            return Err(error);
+        }
+    };
     let Some(_) = old.as_ref().and_then(|m| m.preview.clone()) else {
+        publication.settle().await;
         delete_preview_bundles(store, slug).await;
         return Ok(false);
     };
@@ -865,7 +1278,8 @@ pub async fn clear_preview(
         main: old.as_ref().and_then(|m| m.main.clone()),
         preview: None,
     };
-    write_manifest(store, slug, &manifest).await?;
+    write_manifest(store, slug, &manifest, &publication).await?;
+    publication.settle().await;
     sync.set_applied_seq(slug, seq).await;
     delete_preview_bundles(store, slug).await;
     let bare = mirror_path(cfg, slug);
@@ -969,14 +1383,32 @@ pub async fn purge(
     Ok(())
 }
 
-/// Compare-and-swap one ref. Distinguishes "the tip moved" from a real
-/// git failure by re-reading the ref after a failed update.
+/// The typed result of a compare-and-swap attempt. Only an expectation
+/// mismatch proven *before* `update-ref` starts is a safe no-effect outcome;
+/// any error from the update itself stays uncertain.
+enum CasUpdate {
+    Applied,
+    ExpectedMismatch,
+}
+
+/// Compare-and-swap one ref. The expectation is checked immediately before
+/// the update; a mismatch returns [`CasUpdate::ExpectedMismatch`] without
+/// attempting the update. Once `update-ref` runs, any error is uncertain:
+/// the caller leaves the publication intent armed.
 async fn cas_update(
     bare: &Path,
     refname: &str,
     expected_old: Option<&str>,
     new_sha: &str,
-) -> anyhow::Result<()> {
+    _publication: &Publication,
+) -> anyhow::Result<CasUpdate> {
+    // This read is before the update: a mismatch here proves our update was
+    // never attempted, even though the caller's earlier precheck may have
+    // raced another process.
+    let current = head_of_ref(bare, refname).await?;
+    if current.as_deref() != expected_old {
+        return Ok(CasUpdate::ExpectedMismatch);
+    }
     let git_dir = format!("--git-dir={}", bare.display());
     // An empty old value is git's "the ref must not exist yet".
     let args = vec![
@@ -986,17 +1418,10 @@ async fn cas_update(
         new_sha,
         expected_old.unwrap_or(""),
     ];
-    if let Err(e) = run_git(&args, &[], Duration::from_secs(15)).await {
-        let now = head_of_ref(bare, refname).await.unwrap_or(None);
-        if now.as_deref() != expected_old {
-            anyhow::bail!(
-                "tip moved under this update: {refname} is {}",
-                now.as_deref().unwrap_or("<absent>")
-            );
-        }
-        return Err(e.context("update-ref"));
-    }
-    Ok(())
+    run_git(&args, &[], Duration::from_secs(15))
+        .await
+        .context("update-ref")?;
+    Ok(CasUpdate::Applied)
 }
 
 async fn set_ref(bare: &Path, refname: &str, sha: Option<&str>) -> anyhow::Result<()> {
@@ -1233,5 +1658,600 @@ mod tests {
             .unwrap()
             .preview
             .is_none());
+    }
+    async fn admission_fixture(id: &str) -> (tempfile::TempDir, sqlx::SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("admission.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('u1', 'u1@example.com', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+             VALUES (?1, ?1, 'u1', 1000, 0, 0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        (dir, pool)
+    }
+
+    async fn fence_app(pool: &sqlx::SqlitePool, app_id: &str) {
+        use crate::apps::migration::{self, NewOperation};
+        let labels = serde_json::json!({});
+        let op = migration::create(
+            pool,
+            &NewOperation {
+                app_id,
+                destination: "noite",
+                dest_project_id: Some("project-1"),
+                dest_labels: &labels,
+                actor_uid: 1000,
+                actor_host: "test-host",
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let claim = migration::claim(
+            pool,
+            &op.operation_id,
+            "admission-test",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        migration::set_fence(pool, &op.operation_id, &claim)
+            .await
+            .unwrap();
+    }
+
+    /// A native main writer arriving after the fence is denied at admission:
+    /// no lease row and no ref/WAL effect.
+    #[tokio::test]
+    async fn fenced_app_refuses_main_writer_admission() {
+        let (_dir, pool) = admission_fixture("fenced-main").await;
+        let sync = GitSync::production();
+        fence_app(&pool, "fenced-main").await;
+        let denied = match sync.admit(&pool, "fenced-main", "commit").await {
+            Ok(_) => panic!("a fenced app must refuse admission"),
+            Err(denied) => denied,
+        };
+        assert!(
+            matches!(
+                denied,
+                crate::apps::migration::WriteDenied::Migrating { .. }
+            ),
+            "a fenced app must refuse admission: {denied}"
+        );
+        assert_eq!(
+            crate::apps::migration::active_lease_count(&pool, "fenced-main")
+                .await
+                .unwrap(),
+            0,
+            "a denied writer holds no lease for the drain to wait on"
+        );
+    }
+
+    /// A preview/ref writer arriving after the fence is denied the same way,
+    /// and an unadmitted direct publication fails closed in production.
+    #[tokio::test]
+    async fn fenced_app_refuses_preview_ref_admission() {
+        let (_dir, pool) = admission_fixture("fenced-preview").await;
+        let store = Store::memory();
+        let git = GitConfig::new(_dir.path().join("git"), None);
+        let sync = GitSync::production();
+        fence_app(&pool, "fenced-preview").await;
+        let denied = match sync.admit(&pool, "fenced-preview", "commit-preview").await {
+            Ok(_) => panic!("a fenced app must refuse preview admission"),
+            Err(denied) => denied,
+        };
+        assert!(matches!(
+            denied,
+            crate::apps::migration::WriteDenied::Migrating { .. }
+        ));
+
+        // No caller may reach the preview WAL without admission: the
+        // production sync refuses before the first ref effect, so even a
+        // well-formed sha never reaches the mirror or the store.
+        let sha = "a".repeat(40);
+        let err = publish_preview(&store, &git, &sync, "fenced-preview", None, &sha)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no migration write admission"),
+            "unadmitted preview publish must fail closed: {err:#}"
+        );
+        assert!(read_manifest(&store, "fenced-preview")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// An admitted writer that began before the fence is visible to
+    /// `wait_for_drain` and may finish its ref/WAL work; the drain returns
+    /// only after the admission clone is dropped.
+    #[tokio::test]
+    async fn admitted_writer_is_observed_by_drain() {
+        use crate::apps::migration;
+        let (dir, pool) = admission_fixture("draining").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let base = GitSync::production();
+        let admitted = base.admit(&pool, "draining", "commit").await.unwrap();
+        init_repo(&store, &git, &admitted, "draining")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "draining");
+        let first = commit_on_empty_tree(&bare, None).await;
+        publish(&store, &git, &admitted, "draining", None, &first)
+            .await
+            .unwrap();
+
+        // A nested effect (the preview publish and its rollback shape) reuses
+        // the held lease instead of taking a second one.
+        let nested = admitted
+            .admit(&pool, "draining", "commit-preview")
+            .await
+            .unwrap();
+        assert_eq!(
+            migration::active_lease_count(&pool, "draining")
+                .await
+                .unwrap(),
+            1
+        );
+        drop(nested);
+        assert_eq!(
+            migration::active_lease_count(&pool, "draining")
+                .await
+                .unwrap(),
+            1,
+            "dropping a reused admission must not release the original lease"
+        );
+
+        fence_app(&pool, "draining").await;
+        assert_eq!(
+            migration::active_lease_count(&pool, "draining")
+                .await
+                .unwrap(),
+            1,
+            "the admitted writer's lease is what the drain waits on"
+        );
+        assert!(
+            !migration::wait_for_drain(&pool, "draining", Duration::from_millis(100))
+                .await
+                .unwrap(),
+            "the fence must not certify a drain while the writer holds its lease"
+        );
+
+        // A publication that has not armed its intent by the time the fence
+        // wins is refused before any ref/WAL mutation, even though this clone
+        // still holds its earlier lease.
+        let second = commit_on_empty_tree(&bare, Some(&first)).await;
+        let error = publish(&store, &git, &admitted, "draining", Some(&first), &second)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("being moved"),
+            "the fence must refuse the unarmed publication: {error:#}"
+        );
+        assert_eq!(
+            head_of(&bare).await.unwrap().as_deref(),
+            Some(first.as_str()),
+            "a refused publication leaves the local ref untouched"
+        );
+        let manifest = read_manifest(&store, "draining").await.unwrap().unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, first);
+
+        drop(admitted);
+        assert!(
+            migration::wait_for_drain(&pool, "draining", Duration::from_secs(2))
+                .await
+                .unwrap(),
+            "dropping the admitted clone releases the lease for the drain"
+        );
+    }
+    /// A manifest PUT error that may have landed keeps the durable Git intent
+    /// armed. A later read that happens to show the target is not a
+    /// request-unique acknowledgement and must not clear it.
+    #[tokio::test]
+    async fn an_uncertain_manifest_put_keeps_the_git_intent_armed() {
+        let (_dir, pool) = admission_fixture("latched").await;
+        let store = Store::memory();
+        let sync = GitSync::production()
+            .admit(&pool, "latched", "test")
+            .await
+            .unwrap();
+        let publication = sync
+            .begin_publication(
+                crate::apps::data_intent::GitOperation::PublishMain,
+                "latched",
+            )
+            .await
+            .unwrap();
+        let sha = "a".repeat(40);
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            seq: 1,
+            main: Some(ManifestRef {
+                sha: sha.clone(),
+                bundle: bundle_key("latched", &sha),
+            }),
+            preview: None,
+        };
+        store.fail_next(1, "simulated lost manifest acknowledgement");
+        let error = write_manifest(&store, "latched", &manifest, &publication)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("lost manifest acknowledgement"),
+            "{error:#}"
+        );
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "latched")
+                .await
+                .unwrap(),
+            1,
+            "a failed manifest PUT must leave the intent armed"
+        );
+
+        // The PUT may have landed anyway. A read that now shows the exact
+        // target is still not proof: the intent must stay armed.
+        store
+            .put(
+                &manifest_key("latched"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_manifest(&store, "latched").await.unwrap().unwrap().seq,
+            1
+        );
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "latched")
+                .await
+                .unwrap(),
+            1,
+            "a latest-read match must not settle an uncertain PUT"
+        );
+    }
+
+    /// Dropping the caller future must not cancel the spawned publication:
+    /// the task owns the admitted lease and intent, finishes the manifest PUT
+    /// and clears the intent on success.
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_cancel_the_spawned_publication() {
+        use futures::poll;
+
+        let (dir, pool) = admission_fixture("detached").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "detached", "commit")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "detached")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "detached");
+        let sha = commit_on_empty_tree(&bare, None).await;
+
+        {
+            let fut = publish(&store, &git, &admitted, "detached", None, &sha);
+            tokio::pin!(fut);
+            // First poll starts the spawned task; dropping the caller future
+            // must leave that task running with its own admitted GitSync clone.
+            assert!(poll!(fut.as_mut()).is_pending());
+        }
+        drop(admitted);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let manifest = read_manifest(&store, "detached").await.unwrap();
+            let settled = manifest
+                .as_ref()
+                .and_then(|m| m.main.as_ref())
+                .is_some_and(|main| main.sha == sha);
+            let intents = crate::apps::data_intent::unsettled_git(&pool, "detached")
+                .await
+                .unwrap();
+            if settled && intents == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the detached publication did not finish after the caller dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(head_of(&bare).await.unwrap().as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            crate::apps::migration::active_lease_count(&pool, "detached")
+                .await
+                .unwrap(),
+            0,
+            "the detached task's lease is released once it finishes"
+        );
+    }
+    /// A reused admission is bound to its app: a nested effect for another
+    /// app cannot ride the first app's lease/intent identity.
+    #[tokio::test]
+    async fn admission_reuse_is_bound_to_one_app() {
+        let (_dir, pool) = admission_fixture("bound-a").await;
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+             VALUES ('bound-b', 'bound-b', 'u1', 1001, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let admitted = GitSync::production()
+            .admit(&pool, "bound-a", "test")
+            .await
+            .unwrap();
+        let denied = match admitted.admit(&pool, "bound-b", "test").await {
+            Ok(_) => panic!("an admission for one app must not cover another"),
+            Err(denied) => denied,
+        };
+        assert!(matches!(
+            denied,
+            crate::apps::migration::WriteDenied::Internal(_)
+        ));
+    }
+    /// A normal same-base main CAS loser sees the winner's ref under the slug
+    /// lock: it must refuse before arming an intent, never latch a row. The
+    /// winner's tip stays intact and a rebased retry succeeds, leaving the
+    /// aggregate intent count at zero.
+    #[tokio::test]
+    async fn sequential_same_base_main_losers_do_not_latch_intents() {
+        let (dir, pool) = admission_fixture("samebase-main").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "samebase-main", "commit")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "samebase-main")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "samebase-main");
+        let base = commit_on_empty_tree(&bare, None).await;
+        let winner = commit_on_empty_tree(&bare, Some(&base)).await;
+        let loser = commit_on_empty_tree(&bare, Some(&base)).await;
+        let retry = commit_on_empty_tree(&bare, Some(&winner)).await;
+        set_ref(&bare, MAIN_REF, Some(&base)).await.unwrap();
+
+        publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&base),
+            &winner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0
+        );
+
+        let error = publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&base),
+            &loser,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tip moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0,
+            "a pre-update expectation mismatch must not leave an intent"
+        );
+        assert_eq!(
+            head_of(&bare).await.unwrap().as_deref(),
+            Some(winner.as_str())
+        );
+        let manifest = read_manifest(&store, "samebase-main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, winner);
+        assert!(store
+            .get(&bundle_key("samebase-main", &winner))
+            .await
+            .unwrap()
+            .is_some());
+
+        // Publishing the winner's sha again is still an expectation
+        // mismatch, not a false latch.
+        let error = publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&base),
+            &winner,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tip moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A rebased retry on the winning tip succeeds and clears everything.
+        publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&winner),
+            &retry,
+        )
+        .await
+        .unwrap();
+        let manifest = read_manifest(&store, "samebase-main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, retry);
+        assert_eq!(
+            crate::apps::data_intent::unsettled(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// The preview ref has the same normal-loser rule: a stale same-base
+    /// preview publish must not arm an intent, and a rebased retry clears.
+    #[tokio::test]
+    async fn sequential_same_base_preview_losers_do_not_latch_intents() {
+        let (dir, pool) = admission_fixture("samebase-preview").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "samebase-preview", "commit-preview")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "samebase-preview")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "samebase-preview");
+        let base = commit_on_empty_tree(&bare, None).await;
+        let winner = commit_on_empty_tree(&bare, Some(&base)).await;
+        let loser = commit_on_empty_tree(&bare, Some(&base)).await;
+        let retry = commit_on_empty_tree(&bare, Some(&winner)).await;
+        set_ref(&bare, PREVIEW_REF, Some(&base)).await.unwrap();
+
+        publish_preview(
+            &store,
+            &git,
+            &admitted,
+            "samebase-preview",
+            Some(&base),
+            &winner,
+        )
+        .await
+        .unwrap();
+        let error = publish_preview(
+            &store,
+            &git,
+            &admitted,
+            "samebase-preview",
+            Some(&base),
+            &loser,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tip moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-preview")
+                .await
+                .unwrap(),
+            0,
+            "a stale preview publish must not leave an intent"
+        );
+        assert_eq!(
+            head_of_ref(&bare, PREVIEW_REF).await.unwrap().as_deref(),
+            Some(winner.as_str())
+        );
+        let manifest = read_manifest(&store, "samebase-preview")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.preview.as_ref().unwrap().sha, winner);
+
+        publish_preview(
+            &store,
+            &git,
+            &admitted,
+            "samebase-preview",
+            Some(&winner),
+            &retry,
+        )
+        .await
+        .unwrap();
+        let manifest = read_manifest(&store, "samebase-preview")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.preview.as_ref().unwrap().sha, retry);
+        assert_eq!(
+            crate::apps::data_intent::unsettled(&pool, "samebase-preview")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Promote is not waived: a mirror ref that disagrees with the manifest
+    /// under the slug lock refuses before arming, leaving both refs and the
+    /// manifest untouched.
+    #[tokio::test]
+    async fn promote_mirror_mismatch_does_not_arm_an_intent() {
+        let (dir, pool) = admission_fixture("promote-mismatch").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "promote-mismatch", "preview-promote")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "promote-mismatch")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "promote-mismatch");
+        let root = commit_on_empty_tree(&bare, None).await;
+        let preview = commit_on_empty_tree(&bare, Some(&root)).await;
+        let other = commit_on_empty_tree(&bare, Some(&root)).await;
+        publish(&store, &git, &admitted, "promote-mismatch", None, &root)
+            .await
+            .unwrap();
+        publish_preview(&store, &git, &admitted, "promote-mismatch", None, &preview)
+            .await
+            .unwrap();
+        // Under the slug lock the mirror main disagrees with the manifest.
+        set_ref(&bare, MAIN_REF, Some(&other)).await.unwrap();
+
+        let error = promote_preview(&store, &git, &admitted, "promote-mismatch", &preview)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("main ref moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "promote-mismatch")
+                .await
+                .unwrap(),
+            0,
+            "a mirror mismatch must refuse before arming"
+        );
+        let manifest = read_manifest(&store, "promote-mismatch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, root);
+        assert_eq!(manifest.preview.as_ref().unwrap().sha, preview);
+        assert_eq!(
+            head_of(&bare).await.unwrap().as_deref(),
+            Some(other.as_str())
+        );
     }
 }

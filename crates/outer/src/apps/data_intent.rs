@@ -7,25 +7,32 @@
 //! can still let that remote write settle after an export certified the
 //! source snapshot.
 //!
-//! This module is the restart-durable barrier for that seam. One create-only
-//! row is armed in the same immediate transaction that re-reads
-//! `app.migration_state`, immediately before the child starts, and it is
-//! deleted only on a definitive positive acknowledgement or a spawn failure
-//! that proves nothing was sent. Every other outcome (timeout, signal,
-//! non-zero exit, cancellation, restart) leaves the row armed on purpose; no
-//! time delay, list/HEAD read, process death or unfence clears it.
+//! The same seam exists for native Git publication: a commit, preview
+//! publish, promote, preview clear or repo init can issue an authoritative
+//! manifest PUT after the request is gone. [`GitIntent`] is the durable
+//! barrier for that write, stored in `app_git_intent` (migration 0019).
 //!
-//! Ordering with [`crate::apps::migration::set_fence`]: both use one
-//! `BEGIN IMMEDIATE` transaction, and [`arm`] admits only the marker `none`.
+//! One create-only row is armed in the same immediate transaction that
+//! re-reads `app.migration_state`, immediately before the first authoritative
+//! mutation, and it is deleted only on a direct PUT success or an outcome
+//! that proves no authoritative effect (no request was issued and local refs
+//! are verified restored). Every other outcome (lost response, cancellation,
+//! restart) leaves the row armed on purpose; no time delay, list/latest-read,
+//! process death or unfence clears it. A manifest read that happens to name
+//! the intended tip is not a request-unique acknowledgement and must not
+//! settle a Git intent.
+//!
+//! Ordering with [`crate::apps::migration::set_fence`]: both arm functions
+//! use one `BEGIN IMMEDIATE` transaction and admit only the marker `none`.
 //! Whichever commits first orders the other — a fence committed first refuses
-//! the arm without starting a child, and an arm committed first is visible to
-//! the export's zero-intent certification read. Because the fence is durable
+//! the arm before any mutation, and an arm committed first is visible to the
+//! export's zero-intent certification read. Because the fence is durable
 //! before that read, no new intent can appear after it.
 //!
-//! The row carries no key, bucket, object body, credential or destination:
+//! Rows carry no key, bucket, object body, credential or destination:
 //! certification only needs an operator-safe count. There is deliberately no
 //! TTL cleanup and no force-forget path; an ambiguous intent is a hard cutover
-//! block until its remote outcome is resolved against the certified snapshot.
+//! block until its remote outcome is resolved.
 
 use sqlx::SqlitePool;
 
@@ -124,9 +131,134 @@ pub async fn clear(pool: &SqlitePool, intent: &Intent) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The authoritative Git WAL operations that can leave a remote PUT
+/// unresolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitOperation {
+    PublishMain,
+    PublishPreview,
+    PromotePreview,
+    ClearPreview,
+    InitRepo,
+}
+
+impl GitOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            GitOperation::PublishMain => "publish_main",
+            GitOperation::PublishPreview => "publish_preview",
+            GitOperation::PromotePreview => "promote_preview",
+            GitOperation::ClearPreview => "clear_preview",
+            GitOperation::InitRepo => "init_repo",
+        }
+    }
+}
+
+/// One armed native Git publication. The caller clears exactly this row only
+/// after a direct PUT success or a proven no-effect outcome; dropping the
+/// value clears nothing.
+#[derive(Debug, Clone)]
+pub struct GitIntent {
+    app_id: String,
+    intent_id: String,
+}
+
+impl GitIntent {
+    /// The app this intent belongs to (safe to log; never a key or body).
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+}
+
+/// Arm one native Git publication under the app's durable fence ordering.
+///
+/// `slug` is checked against the app row so a lease/intent for one app can
+/// never cover another slug. One immediate transaction re-reads the marker,
+/// so a fence committed first refuses before any ref or WAL mutation. The
+/// caller must not touch an authoritative ref or manifest before this
+/// returns.
+pub async fn arm_git(
+    pool: &SqlitePool,
+    app_id: &str,
+    operation: GitOperation,
+    slug: &str,
+) -> Result<GitIntent, WriteDenied> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT slug, migration_state, migration_operation_id FROM app WHERE id = ?1",
+    )
+    .bind(app_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((app_slug, state, migration_operation_id)) = row else {
+        tx.rollback().await?;
+        return Err(WriteDenied::UnknownApp(app_id.to_string()));
+    };
+    if app_slug != slug {
+        tx.rollback().await?;
+        return Err(WriteDenied::Internal(anyhow::anyhow!(
+            "git intent app {app_id:?} has slug {app_slug:?}, not {slug:?}"
+        )));
+    }
+    if state != "none" {
+        tx.rollback().await?;
+        return Err(WriteDenied::Migrating {
+            app_id: app_id.to_string(),
+            operation_id: migration_operation_id,
+        });
+    }
+    let intent_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO app_git_intent (intent_id, app_id, operation, slug, armed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&intent_id)
+    .bind(app_id)
+    .bind(operation.as_str())
+    .bind(slug)
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(GitIntent {
+        app_id: app_id.to_string(),
+        intent_id,
+    })
+}
+
+/// Clear exactly the caller's own Git row after a direct PUT success or a
+/// proven no-authoritative-effect outcome.
+///
+/// Never call this on an uncertain PUT: a failed clear is reported and leaves
+/// the row armed, so export refuses instead of claiming the write settled.
+pub async fn clear_git(pool: &SqlitePool, intent: &GitIntent) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM app_git_intent WHERE intent_id = ?1 AND app_id = ?2")
+        .bind(&intent.intent_id)
+        .bind(&intent.app_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// How many native Git publications for this app still have an unsettled
+/// outcome.
+pub async fn unsettled_git(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_git_intent WHERE app_id = ?1")
+        .bind(app_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(count.max(0) as u64)
+}
+
+/// All durable source-mutation intents for this app (console R2 + native Git).
+/// This is the one zero read export certification uses.
+pub async fn unsettled(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
+    Ok(unsettled_git(pool, app_id).await? + unsettled_r2(pool, app_id).await?)
+}
+
 /// How many console R2 mutations for this app still have an unsettled
 /// outcome. Only a count is returned; no key, bucket or body is exposed.
-pub async fn unsettled(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
+pub async fn unsettled_r2(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
         .bind(app_id)
         .fetch_one(pool)
@@ -251,5 +383,67 @@ mod tests {
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 1);
         clear(&fx.pool, &intent).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
+    }
+    #[tokio::test]
+    async fn git_arm_clears_and_shares_the_single_zero_read() {
+        let fx = fixture().await;
+        let git = arm_git(&fx.pool, "app1", GitOperation::PublishMain, "app1")
+            .await
+            .unwrap();
+        assert_eq!(unsettled_git(&fx.pool, "app1").await.unwrap(), 1);
+        assert_eq!(unsettled_r2(&fx.pool, "app1").await.unwrap(), 0);
+        assert_eq!(
+            unsettled(&fx.pool, "app1").await.unwrap(),
+            1,
+            "the shared certification read counts the Git intent"
+        );
+        let r2 = arm(&fx.pool, "app1", Operation::Put).await.unwrap();
+        assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 2);
+        clear_git(&fx.pool, &git).await.unwrap();
+        clear(&fx.pool, &r2).await.unwrap();
+        assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_committed_fence_refuses_git_arm_before_mutation() {
+        let fx = fixture().await;
+        fence(&fx.pool, "app1").await;
+        let error = arm_git(&fx.pool, "app1", GitOperation::PublishPreview, "app1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WriteDenied::Migrating { .. }),
+            "a fenced app must refuse the Git arm: {error:?}"
+        );
+        assert_eq!(unsettled_git(&fx.pool, "app1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_armed_git_intent_survives_a_later_fence() {
+        let fx = fixture().await;
+        let intent = arm_git(&fx.pool, "app1", GitOperation::PromotePreview, "app1")
+            .await
+            .unwrap();
+        fence(&fx.pool, "app1").await;
+        assert_eq!(
+            unsettled(&fx.pool, "app1").await.unwrap(),
+            1,
+            "an armed Git publication remains a hard export block"
+        );
+        clear_git(&fx.pool, &intent).await.unwrap();
+        assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn git_arm_refuses_a_mismatched_slug() {
+        let fx = fixture().await;
+        let error = arm_git(&fx.pool, "app1", GitOperation::PublishMain, "other")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, WriteDenied::Internal(_)),
+            "the app/slug binding must be checked before a row is armed: {error:?}"
+        );
+        assert_eq!(unsettled_git(&fx.pool, "app1").await.unwrap(), 0);
     }
 }
