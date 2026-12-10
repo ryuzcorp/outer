@@ -1,8 +1,18 @@
 # Headless hosted Noite on outer-vps (stack spec §4.1 boot slice).
 #
-# One disposable-looking but independent stack: the real Noite runner plus
-# the bundled RustFS store, pinned by tag *and* digest. It boots offline as
-# far as Outer is concerned: no public listener, no tunnel, no dashboard, no
+# STOP-THE-LINE (2026-12-10 review): the pinned image ac7ced6 advertises each
+# tenant fleet's app listener as `0.0.0.0:<fleet port>` (Noite
+# host/supervisor.rs), not loopback. With `network_mode: host` a tenant can
+# dial another fleet on the host's public IP and bypass the edge. This file
+# is BOOT-ONLY until a separately reviewed Noite image pins fleet listeners
+# to 127.0.0.1 and the digest below is updated: do not create projects or
+# deploys, enable Outer forwarding, or move ingress. Do not "fix" it with a
+# host firewall rule or by reproducing the bypass. The preflight in
+# deploy/NOITE-HEADLESS.md is the gate.
+#
+# One independent stack: the real Noite runner plus the bundled RustFS
+# store, pinned by tag *and* digest. It boots offline as far as Outer is
+# concerned: no public control-plane listener, no tunnel, no dashboard, no
 # Docker socket, no tenant app, no Outer volume and no Outer env. Outer's
 # existing compose project is `outer`; this one is `outer-noite` and shares
 # nothing with it.
@@ -23,19 +33,25 @@
 # exactly one Noite per host network namespace — Noite installs the fixed nft
 # table `inet noite`, so a second copy would fight over the same chain.
 # Never add `ports:`, a Cloudflare tunnel, the dashboard, or the host Docker
-# socket here. `NOITE_INGRESS=external` renders no :80/:443 site at all.
+# socket here. `NOITE_INGRESS=external` renders no :80/:443 site; tenant
+# fleet listeners are the open blocker above, not covered by that statement.
 name: outer-noite
 
 services:
   noite:
-    # Green main image: ryuzcorp/noite ac7ced6, images.yml run 48575793456.
-    # Tag plus multi-arch index digest; bump both in one change and re-run
-    # the readiness checks in deploy/NOITE-HEADLESS.md. Never float the tag.
+    # BOOT-ONLY PIN: this image's tenant fleet app listener is
+    # `0.0.0.0:<fleet port>`. Keep it only for boot/preflight work; replace
+    # the tag+digest with the separately reviewed loopback-listener Noite
+    # build before any project, deploy or routing. Green source at this pin:
+    # ryuzcorp/noite ac7ced6, images.yml run 48575793456. Never float the tag.
     image: ghcr.io/ryuzcorp/noite:ac7ced6@sha256:fe11a99fd1304e5a1263a4710a67e102efa341e898914ac122b8dd0515c20a6b
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.
     stop_grace_period: 35s
+    # Host netns is needed for the loopback edge/store, but it is exactly why
+    # the wildcard fleet listener above is blocking: a tenant can reach it on
+    # the host public IP. Do not admit fleets on this pin.
     network_mode: host
     # Per-fleet cgroups need a writable cgroupfs mount. A private cgroup
     # namespace (Docker's default, pinned here) plus SYS_ADMIN lets the
@@ -48,9 +64,9 @@ services:
     security_opt: [apparmor:unconfined]
     environment:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
-      # Host shape, not a public site: no public :80/:443 is rendered in
-      # external mode. HTTPS_PORT only shapes the app URLs the API returns
-      # (a dev default would produce unreachable :9443 links); auto_https is
+      # Host shape, not a public control-plane site: no public :80/:443 is
+      # rendered in external mode. HTTPS_PORT only shapes the app URLs the API
+      # returns (a dev default would produce unreachable :9443 links); auto_https is
       # left on so those URLs stay https while Caddy still renders only the
       # loopback edge.
       BASE_DOMAIN: ${NOITE_BASE_DOMAIN:?set NOITE_BASE_DOMAIN in /srv/outer-noite/noite.env (e.g. outer.now)}
@@ -62,10 +78,12 @@ services:
       GIT_PUBLIC_BASE: http://127.0.0.1:8080/v1/git
       NOITE_DASHBOARD_ORIGINS: ""
       # External ingress: the edge serves the loopback bind only, supervises
-      # no cloudflared, and renders no public site. The one local uid that may
-      # dial the edge is the future non-root Outer euid; it is deliberately
-      # inert until the connector lands. The nft OUTPUT allowlist accepts
-      # exactly this uid on 127.0.0.1:8091 and rejects every other uid.
+      # no cloudflared, and renders no public :80/:443 site. This is the
+      # CONTROL PLANE only; tenant fleet listeners are separate and are the
+      # blocking wildcard-bind issue above. The one local uid that may dial
+      # the edge is the future non-root Outer euid; it is deliberately inert
+      # until the connector lands. The nft OUTPUT allowlist accepts exactly
+      # this uid on 127.0.0.1:8091 and rejects every other uid.
       NOITE_INGRESS: external
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
@@ -82,7 +100,9 @@ services:
       # uids and 20000-29999 for fleet ports. Build uids are the image's
       # baked 10030-11053; the shared fleet uid is 10020. 30000-32767 stays
       # below the host ephemeral range (32768+), so the two stacks never
-      # compete for a loopback port.
+      # compete for a port. The pin still binds these fleet listeners to
+      # 0.0.0.0 (see the stop-the-line), so this range is reserved, not
+      # proven loopback-only; the preflight gates on the actual binds.
       RUNNER_APP_UID_BASE: "300000"
       RUNNER_APP_UID_RANGE: "1024"
       RUNNER_BUILD_UID_BASE: "10030"
@@ -106,7 +126,8 @@ services:
       NOITE_S3_BUCKET: outer-noite
       AWS_REGION: ${AWS_REGION:-us-east-1}
       # Hosted refuses root bucket credentials. `rustfs` selects the scoped
-      # RustFS policy; the runner mints one key per project/scope. It gets
+      # RustFS policy; the runner mints one key per project/scope (the /ready
+      # label is not a mint proof; see deploy/NOITE-HEADLESS.md). It gets
       # the store's root pair under the AWS names because that is exactly
       # what the S3 client reads; the store's own service gets RUSTFS_*.
       NOITE_CREDENTIAL_PROVIDER: rustfs
