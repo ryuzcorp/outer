@@ -510,6 +510,16 @@ pub async fn pin_native_app(
     dest_store: &TransferStore,
     operation_id: &str,
 ) -> Result<Pinned, PinError> {
+    let normalized_prefix = normalize_prefix(Some(&destination.prefix))
+        .map_err(|detail| PinError::Config(format!("pin prefix {detail}")))?;
+    if destination.prefix.is_empty() || normalized_prefix != destination.prefix {
+        return Err(PinError::Config(
+            "the pin destination prefix must be a non-empty, normalized operator prefix".into(),
+        ));
+    }
+    validate_operator_prefix(&destination.prefix)
+        .map_err(|detail| PinError::Config(format!("pin prefix {detail}")))?;
+
     let mut op = migration::get(ctx.pool, operation_id)
         .await?
         .ok_or_else(|| PinError::OperationNotFound(operation_id.to_string()))?;
