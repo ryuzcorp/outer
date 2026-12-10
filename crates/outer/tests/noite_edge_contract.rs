@@ -393,12 +393,15 @@ async fn real_wire_edge_auth_contract() {
     assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
     assert_eq!(headers.get("location").unwrap(), "/headers");
     let access_cookie = set_cookie(&headers, "__Host-outer-access").expect("access cookie");
+    // Hosted cookie isolation: the browser holds the app cookie under the
+    // host-locked prefix (`__Host-n.session`); the edge maps it back to
+    // `session` for the fleet and drops the reserved gate cookie.
     let (status, headers, body) = f
         .request(
             reqwest::Method::GET,
             &f.host,
             "/headers",
-            &[("cookie", &format!("session=app; {access_cookie}"))],
+            &[("cookie", &format!("__Host-n.session=app; {access_cookie}"))],
             None,
         )
         .await;
@@ -406,7 +409,7 @@ async fn real_wire_edge_auth_contract() {
     let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         echoed["cookie"], "session=app",
-        "Noite strips the reserved gate cookie before the fleet; the app jar survives"
+        "Noite strips the reserved gate cookie and un-prefixes the app jar before the fleet"
     );
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),

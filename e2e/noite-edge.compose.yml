@@ -26,6 +26,9 @@ services:
       # preview host instead (SPEC-V2 §5.3).
       NOITE_TENANCY: ${NOITE_EDGE_TENANCY:-hosted}
       NOITE_INGRESS: external
+      # Hosted isolation rewrites app cookies to this host-locked prefix; pin
+      # it so the contract's cookie round-trip is deterministic.
+      NOITE_COOKIE_PREFIX: __Host-n.
       # The one uid allowed to dial the loopback edge (the authority on the
       # host). Noite refuses root and tenant/build/fleet ranges; the nft
       # OUTPUT allowlist accepts exactly this uid on the edge ip:port.
