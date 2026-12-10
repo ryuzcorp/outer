@@ -1,14 +1,14 @@
-# Headless hosted Noite on outer-vps (stack spec §4.1 boot slice).
+# Headless hosted Noite on outer-vps (stack spec §4.1 boot/canary slice).
 #
-# STOP-THE-LINE (2026-12-10 review): the pinned image ac7ced6 advertises each
-# tenant fleet's app listener as `0.0.0.0:<fleet port>` (Noite
-# host/supervisor.rs), not loopback. With `network_mode: host` a tenant can
-# dial another fleet on the host's public IP and bypass the edge. This file
-# is BOOT-ONLY until a separately reviewed Noite image pins fleet listeners
-# to 127.0.0.1 and the digest below is updated: do not create projects or
-# deploys, enable Outer forwarding, or move ingress. Do not "fix" it with a
-# host firewall rule or by reproducing the bypass. The preflight in
-# deploy/NOITE-HEADLESS.md is the gate.
+# Reviewed loopback pin: upstream main a6418803 (#458, independently reviewed
+# at 421a423c) binds every tenant fleet app listener to 127.0.0.1:<port>, not
+# 0.0.0.0. The digest below is the exact multi-arch index for that tag. This
+# is still a boot/canary slice: after the host-mode and control-listener
+# checks, permit exactly one isolated disposable synthetic canary through the
+# normal app path, inspect its real serving/control binds and scoped-key
+# proof, then delete it. No real tenant move, public route or unverified
+# production action. Do not reproduce hostile reachability or add host
+# firewall rules.
 #
 # One independent stack: the real Noite runner plus the bundled RustFS
 # store, pinned by tag *and* digest. It boots offline as far as Outer is
@@ -33,25 +33,22 @@
 # exactly one Noite per host network namespace — Noite installs the fixed nft
 # table `inet noite`, so a second copy would fight over the same chain.
 # Never add `ports:`, a Cloudflare tunnel, the dashboard, or the host Docker
-# socket here. `NOITE_INGRESS=external` renders no :80/:443 site; tenant
-# fleet listeners are the open blocker above, not covered by that statement.
+# socket here. `NOITE_INGRESS=external` renders no :80/:443 site.
 name: outer-noite
 
 services:
   noite:
-    # BOOT-ONLY PIN: this image's tenant fleet app listener is
-    # `0.0.0.0:<fleet port>`. Keep it only for boot/preflight work; replace
-    # the tag+digest with the separately reviewed loopback-listener Noite
-    # build before any project, deploy or routing. Green source at this pin:
-    # ryuzcorp/noite ac7ced6, images.yml run 48575793456. Never float the tag.
-    image: ghcr.io/ryuzcorp/noite:ac7ced6@sha256:fe11a99fd1304e5a1263a4710a67e102efa341e898914ac122b8dd0515c20a6b
+    # Reviewed loopback-listener pin: ryuzcorp/noite a6418803 (#458),
+    # reviewed at 421a423c; images.yml run 48648594048 is green. Never float
+    # the tag. Canary-only until the host checks and disposable canary pass.
+    image: ghcr.io/ryuzcorp/noite:a641880@sha256:a7456bdf89c513677c17893c967af4bc0054cfd39bf9a6a0507292d6047b7c65
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.
     stop_grace_period: 35s
-    # Host netns is needed for the loopback edge/store, but it is exactly why
-    # the wildcard fleet listener above is blocking: a tenant can reach it on
-    # the host public IP. Do not admit fleets on this pin.
+    # Host netns is needed for the loopback edge/store and the reviewed fleet
+    # listeners; verify NetworkMode=host and the host/Outer netns match before
+    # admitting even the disposable canary.
     network_mode: host
     # Per-fleet cgroups need a writable cgroupfs mount. A private cgroup
     # namespace (Docker's default, pinned here) plus SYS_ADMIN lets the
@@ -78,12 +75,11 @@ services:
       GIT_PUBLIC_BASE: http://127.0.0.1:8080/v1/git
       NOITE_DASHBOARD_ORIGINS: ""
       # External ingress: the edge serves the loopback bind only, supervises
-      # no cloudflared, and renders no public :80/:443 site. This is the
-      # CONTROL PLANE only; tenant fleet listeners are separate and are the
-      # blocking wildcard-bind issue above. The one local uid that may dial
-      # the edge is the future non-root Outer euid; it is deliberately inert
-      # until the connector lands. The nft OUTPUT allowlist accepts exactly
-      # this uid on 127.0.0.1:8091 and rejects every other uid.
+      # no cloudflared, and renders no public :80/:443 site. The reviewed
+      # pin binds tenant fleet listeners on 127.0.0.1 as well. The one local
+      # uid that may dial the edge is the future non-root Outer euid; it is
+      # deliberately inert until the connector lands. The nft OUTPUT allowlist
+      # accepts exactly this uid on 127.0.0.1:8091 and rejects every other uid.
       NOITE_INGRESS: external
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
@@ -99,10 +95,9 @@ services:
       # Disjoint from Outer on outer-vps: Outer uses 200000-201023 for app
       # uids and 20000-29999 for fleet ports. Build uids are the image's
       # baked 10030-11053; the shared fleet uid is 10020. 30000-32767 stays
-      # below the host ephemeral range (32768+), so the two stacks never
-      # compete for a port. The pin still binds these fleet listeners to
-      # 0.0.0.0 (see the stop-the-line), so this range is reserved, not
-      # proven loopback-only; the preflight gates on the actual binds.
+      # below the host ephemeral range (32768+) and the reviewed pin binds
+      # every fleet listener on 127.0.0.1; the host checklist still inspects
+      # the canary's actual binds before admitting anything else.
       RUNNER_APP_UID_BASE: "300000"
       RUNNER_APP_UID_RANGE: "1024"
       RUNNER_BUILD_UID_BASE: "10030"
