@@ -326,6 +326,21 @@ complete logical D1 size per project from the live serving deployment
 (versioned sample, omissions not zero). Requests/build admission metering
 and full billing remain follow-ups; they are activation blockers below.
 
+**Hosted build measurements are observational.** On `feedVersion: 3` the
+usage consumer also reads the optional `builderMs` on a stable `build_ms`
+attempt — Noite's persisted tenant builder-stage time (CI workflow, package
+install and build command). It is stored beside, never derived from, the
+attempt's `value`, which remains admission-to-terminal wall clock. `0` is a
+measured sub-millisecond stage; an absent field is unknown, and an older or
+omitted replay cannot clear a stored measurement. Nothing here changes
+admission or billing: build-minutes admission still uses native
+install+build time only. The first v3 page after a v2 cursor replays once
+from Noite's default 24 h lookback, so measurements inside that window
+behind the cursor are recovered; older history is not backfilled.
+Migration 0013 resets only a stale v3 capability marker left by a v2
+consumer and leaves the cursor and records in place. Usage records remain
+at-least-once; the attempt id makes a replay idempotent.
+
 ## Config surface (hosted apps)
 
 A hosted app's settings go through the same MCP tools and console cards as
