@@ -82,6 +82,17 @@ impl EdgeIngress {
         });
         ingress
     }
+
+    /// Record a fresh proof on an already-created handle, the way a
+    /// successful background probe restores readiness after a refusal.
+    pub(crate) fn attest_for_tests(&self) {
+        *self.proof.write().unwrap() = Some(IngressProof {
+            bind: self.config.expected_bind.clone(),
+            trusted_uid: self.config.trusted_uid,
+            netns: netns_inode(),
+            checked_at: Instant::now(),
+        });
+    }
 }
 
 /// One live `/ready` proof, kept only while fresh.

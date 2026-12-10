@@ -213,6 +213,10 @@ pub struct CrawlHooks {
     pub jev: Option<JevClient>,
     pub cfg: CrawlConfig,
     pub effects: EffectDeps,
+    /// Hosted crawl path (`OUTER_CRAWL_HOSTED` + a configured Noite edge).
+    /// `None` records the report and leaves the hosted app to the admin
+    /// queue instead of scanning a native loopback port that has no fleet.
+    pub hosted: Option<crawl::HostedCrawl>,
 }
 
 type UpstreamClient =
@@ -2120,12 +2124,21 @@ async fn report_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
             let pool = state.pool.clone();
             let owned = app.clone();
             tokio::spawn(async move {
-                let Ok(fetch) = crawl::LoopbackFetch::new(owned.port, hooks.cfg.page_timeout)
+                let Some((fetch, page_root)) =
+                    crawl::fetch_for(&owned, hooks.hosted.as_ref(), hooks.cfg.page_timeout)
                 else {
                     return;
                 };
-                match crawl::crawl_app(&pool, &owned, &fetch, hooks.jev.as_ref(), &hooks.cfg, now)
-                    .await
+                match crawl::crawl_app_at(
+                    &pool,
+                    &owned,
+                    &fetch,
+                    hooks.jev.as_ref(),
+                    &hooks.cfg,
+                    now,
+                    &page_root,
+                )
+                .await
                 {
                     Ok((_result, effects)) => {
                         crawl::apply_effects(&hooks.effects, &owned, &effects).await;

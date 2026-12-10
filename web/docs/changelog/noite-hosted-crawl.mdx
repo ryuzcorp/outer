@@ -1,0 +1,9 @@
+---
+title: Hosted apps in the after-live crawl
+type: changelog
+date: 2026-12-10
+changelog:
+  category: Features
+---
+
+With `OUTER_CRAWL_HOSTED=1`, hosted Noite apps join the after-live crawl and the abuse-report re-crawl. Their pages and same-origin links are fetched through the configured loopback Noite edge with the app's public host, and only while the shared external-ingress proof is fresh: a missing, unproven or stale proof refuses that app's crawl, and it never falls back to a native loopback port. Fetched pages are reviewed with the same extraction, Jev thresholds and `moderation_check` rows as native apps. A profane rendered page holds the app, phishing or severe content suspends it, and a classifier or fetch failure fails open without touching the watermark. A Noite state page or edge-auth refusal is not app content: it writes no pass check, lifts no hold and sends no email. Hosted holds and suspensions write the local moderation state and bump the existing hosted policy generation, so Noite receives the effective state; no native fleet or Cloudflare effect runs for hosted apps. A hosted hold is admin-only: a crawl or `request_review` cannot lift it until a Noite look-token/internal content read exists. The switch is off by default, and without `OUTER_NOITE_EDGE` hosted apps stay out of the sweep rather than scanning an unrelated loopback port; an edge request can wake a sleeping project, so enable it only where that edge is configured.

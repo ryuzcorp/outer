@@ -131,6 +131,12 @@ pub struct CrawlConfig {
     /// Abuse reports accepted per client IP per hour on `/.outer/report`
     /// (`OUTER_REPORTS_PER_HOUR`, default 5).
     pub reports_per_hour: u32,
+    /// Include hosted (Noite) apps in the after-live crawl
+    /// (`OUTER_CRAWL_HOSTED`, default off). Their pages are fetched through
+    /// the configured loopback Noite edge only while its external-ingress
+    /// proof is fresh; enabling this without `OUTER_NOITE_EDGE` logs and
+    /// leaves hosted apps uncrawled.
+    pub hosted: bool,
 }
 
 impl Default for CrawlConfig {
@@ -142,6 +148,7 @@ impl Default for CrawlConfig {
             unlisted_interval: Duration::from_secs(7 * 86_400),
             bad_hosts: Vec::new(),
             reports_per_hour: 5,
+            hosted: false,
         }
     }
 }
@@ -902,6 +909,16 @@ impl Config {
                 5,
                 &mut problems,
             ),
+            hosted: match get("OUTER_CRAWL_HOSTED") {
+                None | Some("0") | Some("false") => false,
+                Some("1") | Some("true") => true,
+                Some(other) => {
+                    problems.push(format!(
+                        "OUTER_CRAWL_HOSTED={other:?} must be 1 or 0 (whether hosted Noite apps join the crawl sweep)"
+                    ));
+                    false
+                }
+            },
         };
         let ops = crate::ops_alerts::OpsAlertConfig {
             disk_free_pct: parse_num(
