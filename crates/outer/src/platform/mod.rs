@@ -850,6 +850,72 @@ pub async fn switch_to_native(
     Ok(())
 }
 
+/// Point an existing app at a hosted project after cutover verification. This
+/// is the same pair of fields [`provision_dogfood_project`] writes, with the
+/// hosted policy row so noite's edge decision hook sees a provisioned app.
+/// The update is idempotent for the same destination and refuses to hijack a
+/// row that already names another project.
+pub async fn adopt_hosted_pointer(
+    pool: &SqlitePool,
+    app: &mut crate::apps::App,
+    hosted_id: &str,
+) -> anyhow::Result<()> {
+    let updated = sqlx::query(
+        "UPDATE app SET platform = 'noite', noite_project_id = ?1 \
+         WHERE id = ?2 AND migration_state <> 'complete' \
+         AND ((platform = 'native' AND noite_project_id IS NULL) \
+              OR (platform = 'noite' AND noite_project_id = ?1))",
+    )
+    .bind(hosted_id)
+    .bind(&app.id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        let current: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT platform, noite_project_id, migration_state FROM app WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .fetch_optional(pool)
+        .await?;
+        anyhow::bail!(
+            "app {:?} cannot adopt hosted project {hosted_id:?}: current row is {current:?} \
+             (a completed move or another hosted project owns it)",
+            app.slug
+        );
+    }
+    let now = crate::apps::now_ms();
+    usage::sync_project_owner(pool, &app.id, now).await?;
+    policy::ensure_provisioned(pool, &app.id, now).await?;
+    app.platform = PlatformKind::Noite;
+    app.noite_project_id = Some(hosted_id.to_string());
+    Ok(())
+}
+
+/// Undo [`adopt_hosted_pointer`] on a failed cutover. Only a row that still
+/// names exactly this destination is changed; the migration fence is left in
+/// place, so the native source stays 503 until the operation is rolled back.
+pub async fn restore_native_pointer(
+    pool: &SqlitePool,
+    app_id: &str,
+    expected_hosted_id: &str,
+) -> anyhow::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE app SET platform = 'native', noite_project_id = NULL \
+         WHERE id = ?1 AND platform = 'noite' AND noite_project_id = ?2 \
+         AND migration_state <> 'complete'",
+    )
+    .bind(app_id)
+    .bind(expected_hosted_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated == 1 {
+        policy::forget_app(pool, app_id).await?;
+    }
+    Ok(updated == 1)
+}
+
 /// Best-effort hosted cleanup after a failed create or seed: the local row
 /// is going away, so delete the hosted project it named (if any) without
 /// ever failing the cleanup itself. A missing backend or a failed delete

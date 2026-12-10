@@ -104,6 +104,19 @@ struct CreateProjectBody {
     idempotency_key: String,
 }
 
+/// `POST /v2/projects` with an explicit initial state: the operator move
+/// creates the destination `held` in the same transaction as the row, so no
+/// window exists where it could be `active` (and importable never).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateHeldBody {
+    slug: String,
+    name: String,
+    labels: std::collections::BTreeMap<String, String>,
+    state: &'static str,
+    idempotency_key: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PatchLabelsBody {
@@ -717,6 +730,111 @@ impl NoitePlatform {
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
         check_ok(res).await?;
         Ok(())
+    }
+
+    /// Create one destination project already `held`, carrying the owner, app
+    /// and operation labels. A replay with the same operation id returns the
+    /// project the first attempt created; a different operation's create with
+    /// the same slug is refused by Noite, never silently adopted here.
+    pub async fn create_held_project(
+        &self,
+        operation_id: &str,
+        owner_id: &str,
+        app_id: &str,
+        slug: &str,
+        name: &str,
+    ) -> Result<ProjectRef, PlatformError> {
+        let url = format!("{}/v2/projects", self.api_base);
+        let labels = std::collections::BTreeMap::from([
+            ("outer.owner".to_string(), owner_id.to_string()),
+            ("outer.app".to_string(), app_id.to_string()),
+            ("outer.move".to_string(), operation_id.to_string()),
+        ]);
+        let body = CreateHeldBody {
+            slug: slug.to_string(),
+            name: name.to_string(),
+            labels,
+            state: "held",
+            idempotency_key: format!("outer-move-{operation_id}"),
+        };
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.service_bearer)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let project: NoiteProject = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(ProjectRef {
+            app_id: project.labels.get("outer.app").cloned().unwrap_or_default(),
+            slug: project.slug,
+            noite_project_id: Some(project.id),
+        })
+    }
+
+    /// Projects carrying one `key=value` label, exactly as `GET
+    /// /v2/projects?label=` answers. Used to recover a destination created by
+    /// this operation before its id reached the journal.
+    pub async fn projects_by_label(&self, label: &str) -> Result<Vec<ProjectRef>, PlatformError> {
+        Ok(self
+            .get_projects(label)
+            .await?
+            .into_iter()
+            .map(|project| ProjectRef {
+                app_id: project
+                    .labels
+                    .get("outer.app")
+                    .cloned()
+                    .unwrap_or_else(|| project.id.clone()),
+                slug: project.slug,
+                noite_project_id: Some(project.id),
+            })
+            .collect())
+    }
+
+    /// `GET /ready` on the loopback runner: 200 only when reconcile, storage,
+    /// isolation and the external-ingress proof all hold.
+    pub async fn ready(&self) -> Result<(), PlatformError> {
+        let res = self
+            .client
+            .get(format!("{}/ready", self.api_base))
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        check_ok(res).await?;
+        Ok(())
+    }
+
+    /// `POST /v2/projects/{id}/transfer/import` with a project `deploy`
+    /// grant. The runner detaches the install, so a timeout is not a failure:
+    /// callers replay the same key and body until the stored receipt returns.
+    pub async fn import_artifact(
+        &self,
+        project_id: &str,
+        bearer: &str,
+        body: &crate::apps::export::artifact::ImportRequest,
+    ) -> Result<crate::apps::export::artifact::ImportReceipt, PlatformError> {
+        let url = format!(
+            "{}/v2/projects/{}/transfer/import",
+            self.api_base, project_id
+        );
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        res.json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))
     }
 
     async fn get_projects(&self, label: &str) -> Result<Vec<NoiteProject>, PlatformError> {

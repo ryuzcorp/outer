@@ -10,6 +10,7 @@ use anyhow::Context as _;
 use sqlx::SqlitePool;
 
 pub mod always_on;
+pub mod cutover;
 pub mod delete;
 pub mod domains;
 pub mod export;

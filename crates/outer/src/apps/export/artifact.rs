@@ -356,6 +356,83 @@ pub struct ExportReceipt {
     pub secrets: SecretsView,
 }
 
+/// The artifact store and credentials a destination importer reads from.
+/// Request-only: never journaled, printed or included in a receipt.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportSource {
+    pub endpoint: String,
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+/// Never let an artifact credential reach a `Debug` line.
+impl std::fmt::Debug for ImportSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportSource")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("access_key_id", &"[redacted]")
+            .field("secret_access_key", &"[redacted]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// `POST /v2/projects/{id}/transfer/import` body. The receipt is the exact
+/// certified export receipt the journal stored; the source credentials are
+/// request-only.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRequest {
+    pub operation_key: String,
+    pub receipt: ExportReceipt,
+    pub source: ImportSource,
+}
+
+/// What Noite's importer installed. The destination stays `held`; the caller
+/// must deploy and verify before activating. No field carries a credential.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReceipt {
+    pub operation_key: String,
+    /// Destination project id.
+    pub project_id: String,
+    /// Source project id carried by the artifact (Outer's app id).
+    pub source_project_id: String,
+    /// The project slug both sides share.
+    pub source_slug: String,
+    pub fence_id: String,
+    pub manifest_sha256: String,
+    pub manifest_size: u64,
+    pub project_sha256: String,
+    /// Every installed object except the manifest and the git bundle.
+    pub objects: u64,
+    pub bytes: u64,
+    pub cells: Vec<CellView>,
+    pub d1: Vec<D1View>,
+    pub git: GitView,
+    /// Secret names installed as name-only rows; values are never exported.
+    pub secrets_required: Vec<String>,
+    pub env: Vec<String>,
+    /// Always `held`: an import never activates the project.
+    pub state: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// The artifact-level refusal. Every variant names the fact that failed; a
 /// caller never has to guess which object or declaration is unsupported.
 #[derive(Debug, thiserror::Error)]
