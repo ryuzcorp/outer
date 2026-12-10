@@ -35,12 +35,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use http_body_util::BodyExt as _;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::apps::{brand_in_text, App, ModerationState};
 use crate::config::CrawlConfig;
 use crate::moderation::jev::{ChunkScores, CrawlClassify, JevClient};
+use crate::platform::edge_client::EdgeHttpClient;
 use crate::platform::ingress::EdgeIngress;
 
 /// How often the periodic sweep looks for due apps.
@@ -173,32 +175,29 @@ impl PageFetch for LoopbackFetch {
 /// with: a proof that expired or was revoked mid-crawl refuses the next page
 /// instead of trusting the attestation that held when the crawl started.
 pub struct EdgeFetch {
-    client: reqwest::Client,
+    client: EdgeHttpClient,
     base: String,
     host: String,
     max_bytes: usize,
     ingress: Arc<EdgeIngress>,
+    timeout: Duration,
 }
 
 impl EdgeFetch {
-    pub fn new(
-        edge_base: &str,
+    pub fn with_client(
+        client: EdgeHttpClient,
         host: &str,
         ingress: Arc<EdgeIngress>,
         timeout: Duration,
-    ) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| anyhow::anyhow!("building the hosted crawl client: {e:#}"))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
+            base: client.base(),
             client,
-            base: edge_base.trim_end_matches('/').to_string(),
             host: host.to_string(),
             max_bytes: MAX_PAGE_BYTES,
             ingress,
-        })
+            timeout,
+        }
     }
 }
 
@@ -218,19 +217,64 @@ impl PageFetch for EdgeFetch {
         let url = format!("{}{path}", self.base);
         // External-ingress Noite trusts the co-located product's forwarded
         // headers; the loopback source address is the only admitted peer.
-        let res = self
-            .client
-            .get(&url)
-            .header(reqwest::header::HOST, &self.host)
+        let request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(url)
+            .header(hyper::header::HOST, &self.host)
+            .header(hyper::header::ACCEPT, "*/*")
             .header("x-forwarded-host", &self.host)
             .header("x-forwarded-for", "127.0.0.1")
             .header("cf-connecting-ip", "127.0.0.1")
             .header("x-forwarded-proto", "https")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        read_page(path, res, self.max_bytes).await
+            .body(axum::body::Body::empty())
+            .map_err(|err| err.to_string())?;
+        tokio::time::timeout(self.timeout, async {
+            let res = self
+                .client
+                .request(request)
+                .await
+                .map_err(|err| err.to_string())?;
+            read_edge_page(path, res, self.max_bytes).await
+        })
+        .await
+        .map_err(|_| "hosted edge request timed out".to_string())?
     }
+}
+
+async fn read_edge_page(
+    path: &str,
+    mut res: hyper::Response<hyper::body::Incoming>,
+    max_bytes: usize,
+) -> Result<FetchedPage, String> {
+    let status = res.status().as_u16();
+    let content_type = res
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut body = Vec::new();
+    while body.len() < max_bytes {
+        let Some(frame) = res.body_mut().frame().await else {
+            break;
+        };
+        let frame = frame.map_err(|err| err.to_string())?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let room = max_bytes - body.len();
+        if data.len() >= room {
+            body.extend_from_slice(&data[..room]);
+            break;
+        }
+        body.extend_from_slice(&data);
+    }
+    Ok(FetchedPage {
+        path: path.to_string(),
+        status,
+        content_type,
+        body,
+    })
 }
 
 /// Which platform's fetcher one crawl uses. The sweep and the report path
@@ -238,7 +282,7 @@ impl PageFetch for EdgeFetch {
 /// port (which would scan nothing and silently skip moderation).
 pub enum CrawlFetch {
     Native(LoopbackFetch),
-    Hosted(EdgeFetch),
+    Hosted(Box<EdgeFetch>),
 }
 
 impl PageFetch for CrawlFetch {
@@ -257,7 +301,9 @@ impl PageFetch for CrawlFetch {
 /// stay out of every crawl path exactly as before.
 #[derive(Clone)]
 pub struct HostedCrawl {
-    pub edge_base: String,
+    /// Shared, already-built edge transport. `None` refuses the crawl rather
+    /// than building a second transport with different semantics.
+    pub edge_client: Option<EdgeHttpClient>,
     pub apps_domain: String,
     /// `ProxyState::edge_ready` by identity. A missing handle is a wiring
     /// gap, and an unproven or stale one refuses the crawl: hosted pages are
@@ -282,9 +328,15 @@ impl HostedCrawl {
             .is_ready()
             .map_err(|reason| format!("hosted ingress not ready: {reason}"))?;
         let host = self.host(app);
-        let fetch = EdgeFetch::new(&self.edge_base, &host, ingress.clone(), timeout)
-            .map_err(|err| format!("{err:#}"))?;
-        Ok((CrawlFetch::Hosted(fetch), format!("https://{host}/")))
+        let client = self
+            .edge_client
+            .clone()
+            .ok_or_else(|| "hosted edge transport is not configured".to_string())?;
+        let fetch = EdgeFetch::with_client(client, &host, ingress.clone(), timeout);
+        Ok((
+            CrawlFetch::Hosted(Box::new(fetch)),
+            format!("https://{host}/"),
+        ))
     }
 }
 
@@ -2974,9 +3026,18 @@ mod tests {
         })
     }
 
+    fn test_fetch(edge_base: &str, ingress: Arc<EdgeIngress>) -> EdgeFetch {
+        EdgeFetch::with_client(
+            EdgeHttpClient::new(edge_base).unwrap(),
+            "shop.outer.test",
+            ingress,
+            Duration::from_secs(5),
+        )
+    }
+
     fn hosted_crawl(edge_base: &str, ingress: Option<Arc<EdgeIngress>>) -> HostedCrawl {
         HostedCrawl {
-            edge_base: edge_base.to_string(),
+            edge_client: EdgeHttpClient::new(edge_base).ok(),
             apps_domain: "outer.test".to_string(),
             edge_ready: ingress,
         }
@@ -3120,13 +3181,7 @@ mod tests {
         });
         let ingress = crawl_ingress();
         ingress.attest_for_tests();
-        let fetch = EdgeFetch::new(
-            &format!("http://{addr}"),
-            "shop.outer.test",
-            ingress,
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let fetch = test_fetch(&format!("http://{addr}"), ingress);
         let page = fetch.fetch("/").await.unwrap();
         assert_eq!(page.status, 302);
         assert!(
@@ -3176,13 +3231,7 @@ mod tests {
         });
         let ingress = crawl_ingress();
         ingress.attest_for_tests();
-        let fetch = EdgeFetch::new(
-            &format!("http://{addr}"),
-            "shop.outer.test",
-            ingress,
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let fetch = test_fetch(&format!("http://{addr}"), ingress);
         let page = tokio::time::timeout(Duration::from_secs(3), fetch.fetch("/"))
             .await
             .expect("a capped body returns instead of waiting for the rest")
@@ -3244,13 +3293,7 @@ mod tests {
         });
         let ingress = crawl_ingress();
         ingress.attest_for_tests();
-        let fetch = EdgeFetch::new(
-            &format!("http://{addr}"),
-            "shop.outer.test",
-            ingress,
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let fetch = test_fetch(&format!("http://{addr}"), ingress);
         let short = fetch.fetch("/short").await.unwrap();
         assert_eq!(short.body, short_body);
         assert!(hosted_page_is_evidence(&short));

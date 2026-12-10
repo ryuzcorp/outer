@@ -46,6 +46,11 @@ pub struct ProxyState {
     /// Upstream HTTP/1 client: idle pool entries recycled. Per state, never
     /// global, so tests cannot share connections or throttle entries.
     pub client: UpstreamClient,
+    /// The centralized edge client (`OUTER_NOITE_EDGE`): the proxy forward,
+    /// the hosted crawl and the move route probe share this type. `None`
+    /// means the configured origin failed to parse and the forward fails
+    /// closed.
+    edge_client: Option<crate::platform::edge_client::EdgeHttpClient>,
     /// Last `touch_request` write per app: `touch_request` writes at most
     /// [`TOUCH_EVERY_MS`] often per app.
     pub last_touch_ms: Arc<Mutex<HashMap<String, i64>>>,
@@ -119,6 +124,7 @@ impl ProxyState {
             apps_domain: apps_domain.clone(),
             behind_tunnel,
             client,
+            edge_client: None,
             last_touch_ms: Arc::new(Mutex::new(HashMap::new())),
             metrics,
             look_tokens: LookTokens::new(),
@@ -158,7 +164,27 @@ impl ProxyState {
     /// own `platform` flag decides, and a noite app without this origin
     /// fails closed with 503.
     pub fn with_noite_edge(mut self, edge: Option<String>) -> Self {
+        self.edge_client = match edge.as_deref() {
+            Some(base) => match crate::platform::edge_client::EdgeHttpClient::new(base) {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    tracing::error!(error = %err, "edge origin is unusable; hosted routes stay closed");
+                    None
+                }
+            },
+            None => None,
+        };
         self.noite_edge = edge;
+        self
+    }
+
+    /// Wire a shared edge client built once by the integration owner. The
+    /// caller still sets `noite_edge` for URL construction.
+    pub fn with_edge_client(
+        mut self,
+        client: Option<crate::platform::edge_client::EdgeHttpClient>,
+    ) -> Self {
+        self.edge_client = client;
         self
     }
 
@@ -487,10 +513,10 @@ async fn forward_to_edge(
         tracing::warn!(slug = %app.slug, "noite app has no hosted project id; refusing to forward");
         return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
     }
-    let Some(edge) = state.noite_edge.as_deref() else {
+    if state.noite_edge.is_none() {
         tracing::warn!(slug = %app.slug, "noite app has no configured edge origin; refusing to forward");
         return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
-    };
+    }
     match state.edge_ready.as_ref() {
         Some(ready) => {
             if let Err(reason) = ready.is_ready() {
@@ -543,7 +569,14 @@ async fn forward_to_edge(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let uri = format!("{edge}{path}");
+    // Use the client's canonical base, not the raw env spelling: `localhost`
+    // and an uppercase scheme normalize to the same loopback authority that
+    // the client validates. The raw value still gates "no edge configured".
+    let Some(client) = state.edge_client.as_ref() else {
+        tracing::warn!(slug = %app.slug, "noite edge has no usable transport; refusing to forward");
+        return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
+    };
+    let uri = format!("{}{path}", client.base());
     let mut outbound = hyper::Request::builder()
         .method(parts.method)
         .uri(uri)
@@ -585,22 +618,22 @@ async fn forward_to_edge(
         Ok(req) => req,
         Err(_) => return text(StatusCode::BAD_GATEWAY, "edge unavailable"),
     };
-    let mut upstream = match tokio::time::timeout(
-        state.edge_headers_timeout,
-        state.client.request(outbound),
-    )
-    .await
-    {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => {
-            tracing::warn!(slug = %app.slug, error = %err, "noite edge connect failed");
-            return text(StatusCode::BAD_GATEWAY, "edge unavailable");
-        }
-        Err(_) => {
-            tracing::warn!(slug = %app.slug, "noite edge response timed out");
-            return text(StatusCode::GATEWAY_TIMEOUT, "edge unavailable");
-        }
+    let Some(client) = state.edge_client.as_ref() else {
+        tracing::warn!(slug = %app.slug, "noite edge has no usable transport; refusing to forward");
+        return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
     };
+    let mut upstream =
+        match tokio::time::timeout(state.edge_headers_timeout, client.request(outbound)).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                tracing::warn!(slug = %app.slug, error = %err, "noite edge connect failed");
+                return text(StatusCode::BAD_GATEWAY, "edge unavailable");
+            }
+            Err(_) => {
+                tracing::warn!(slug = %app.slug, "noite edge response timed out");
+                return text(StatusCode::GATEWAY_TIMEOUT, "edge unavailable");
+            }
+        };
     if upgrade && upstream.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(server_upgrade) = server_upgrade {
             let client_upgrade = hyper::upgrade::on(&mut upstream);
@@ -7908,6 +7941,34 @@ mod tests {
         );
         assert_eq!(echo["body_len"], 512 * 1024, "the body streams through");
         assert_eq!(edge.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn localhost_and_uppercase_edge_authorities_forward() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9700).await;
+        let edge = start_fake_edge().await;
+        let port = edge.addr.port();
+        for scheme in ["http", "HTTP"] {
+            let state = edge_state(
+                fix.pool.clone(),
+                fix._dir.path(),
+                Some(format!("{scheme}://localhost:{port}")),
+                false,
+                Duration::from_secs(2),
+            );
+            let req = edge_request(
+                "GET",
+                "http://shop.outer.test/",
+                "shop.outer.test",
+                &[],
+                Vec::new(),
+                "198.51.100.7:5555",
+            );
+            let (status, _, text) = body_text(handle(state, req).await).await;
+            assert_eq!(status, StatusCode::OK, "{scheme}: {text}");
+        }
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
