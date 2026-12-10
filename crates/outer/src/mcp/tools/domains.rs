@@ -64,6 +64,7 @@ pub(crate) fn tool_error(err: domains::DomainError, plans_url: &str) -> ToolErro
             super::with_plans(ToolError::new(code, message).with_user(user), plans_url)
         }
         "internal" => ToolError::internal(message).with_user(user),
+        "conflict" => ToolError::new("conflict", message).with_user(user),
         _ => ToolError::invalid_argument(message).with_user(user),
     }
 }

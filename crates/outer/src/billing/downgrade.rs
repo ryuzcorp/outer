@@ -1,29 +1,24 @@
-//! Downgrade extras and stopped-app retention (spec §3, §7.7).
+//! Stopped-app retention (spec §3, §7.7).
 //!
 //! `downgrade_account` (in `super`) owns the `user`-row transition; this
-//! module owns everything around the owner's apps: stripping Pro extras
-//! through the same shared paths the tools use, and the 30-day
-//! stopped-app retention with its day-23 warning mail.
+//! module owns the 30-day stopped-app retention with its day-23 warning
+//! mail. Custom-domain stripping is not done here: the plan downgrade keeps
+//! every `app_domain` row in its transaction and runs the per-domain
+//! `strip_domains_for_demotion` after the commit (warn-only), so a
+//! Cloudflare or fence failure leaves the row and claim for a later retry
+//! instead of an unledgered remote delete.
 //!
-//! Spec choices, one place: a downgrade deletes every custom hostname on
-//! every owned app (the same `remove_all_for_app` `delete_app` uses:
-//! best-effort Cloudflare SaaS delete, row drop, edge purge of the host),
-//! and forces every public app back to `unlisted` through the shared
-//! `set_visibility` plus the same app-host edge purge the MCP tool and the
-//! console do — the stored visibility must not stay `public` on a Free
-//! account. The visitor gate (`access_mode`) is deliberately untouched:
-//! removing it would expose a private app, so a gated app stays gated and
-//! the owner can only turn it off, never set a new one. Re-upgrading
-//! cancels a pending purge (the stamps clear) and restarts the apps the
-//! downgrade stopped; apps an operator stopped (a ban) stay stopped.
+//! The visitor gate (`access_mode`) is deliberately untouched: removing it
+//! would expose a private app, so a gated app stays gated and the owner can
+//! only turn it off, never set a new one. Re-upgrading cancels a pending
+//! purge (the stamps clear) and restarts the apps the downgrade stopped;
+//! apps an operator stopped (a ban) stay stopped.
 
 use sqlx::SqlitePool;
 
 use crate::apps::delete::{DeleteConfig, DeleteDeps, DeleteLocks};
-use crate::apps::{domains::remove_all_for_app, set_visibility, Visibility};
 use crate::auth::EmailSender;
 use crate::billing::BillingState;
-use crate::cloudflare::{purge_host_cache, CachePurge, CustomHostnames};
 use crate::fleet::manager::FleetManager;
 use crate::git::{GitConfig, GitSync};
 use crate::mcp::{Deploys, RollbackLocks};
@@ -57,45 +52,6 @@ pub enum Retention {
     /// Downgrade purge: the stop stamp still set, the owner still Free, the
     /// warning old enough that the purge date holds, same slug.
     Downgraded { now_secs: i64 },
-}
-
-/// Strip Pro extras from every app `owner_id` owns: custom hostnames go
-/// (spec §7.7: a downgrade deletes the custom hostname) and public apps go
-/// back to unlisted (public is Pro-only, so a stored `public` on a Free
-/// account must not survive). Same shared paths as the tools: SaaS delete
-/// best-effort, rows dropped, edge caches purged. Every app host is purged
-/// too: a downgrade stops all but the two oldest, and the edge may still
-/// hold the stopped apps' cached content even though the stopped page is
-/// `no-store`.
-pub async fn strip_pro_extras(
-    pool: &SqlitePool,
-    cf: Option<&CustomHostnames>,
-    purge: Option<&CachePurge>,
-    apps_domain: &str,
-    owner_id: &str,
-) -> anyhow::Result<()> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: String,
-        slug: String,
-        visibility: String,
-    }
-    let apps: Vec<Row> = sqlx::query_as(
-        "SELECT id, slug, visibility FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC",
-    )
-    .bind(owner_id)
-    .fetch_all(pool)
-    .await?;
-    for app in &apps {
-        remove_all_for_app(pool, cf, purge, &app.id).await;
-        if app.visibility == Visibility::Public.as_str() {
-            // `unlisted` is never gated, so the plan argument is inert;
-            // this is the same function the MCP tool and console call.
-            set_visibility(pool, &app.id, Visibility::Unlisted, "free").await?;
-        }
-        purge_host_cache(purge, &format!("{}.{}", app.slug, apps_domain)).await;
-    }
-    Ok(())
 }
 
 /// What the stopped-app retention pass needs beyond the pool and the

@@ -158,20 +158,38 @@ impl CustomHostnames {
     /// points at us. The POST response may omit `validation_records`, so
     /// callers must GET the hostname for the DNS records to show the user
     /// (see [`CustomHostnames::get`]).
-    pub async fn create(&self, hostname: &str) -> Result<CustomHostname, CfError> {
+    pub async fn create(&self, hostname: &str, app_id: &str) -> Result<CustomHostname, CfError> {
         let client = Self::client()?;
         let url = format!("{}/zones/{}/custom_hostnames", self.api_base, self.zone_id);
-        let response = client
-            .post(&url)
-            .bearer_auth(&self.api_token)
-            .json(&serde_json::json!({
+        // `custom_metadata` is opt-in on a token. Cloudflare answers 1413
+        // when it is unavailable; retry the POST once without the tag and
+        // proceed untagged. Every other refusal is surfaced unchanged.
+        let mut include_metadata = true;
+        loop {
+            let mut body = serde_json::json!({
                 "hostname": hostname,
                 "ssl": {"method": "http", "type": "dv"},
-            }))
-            .send()
-            .await
-            .map_err(|e| CfError::Transport(format!("{e:#}")))?;
-        Self::parse(url, response).await
+            });
+            if include_metadata {
+                // The claim carries its owner so a resumed or teardown
+                // lookup can adopt/delete only this app's hostname.
+                body["custom_metadata"] = serde_json::json!({"outer_app": app_id});
+            }
+            let response = client
+                .post(&url)
+                .bearer_auth(&self.api_token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| CfError::Transport(format!("{e:#}")))?;
+            match Self::parse(url.clone(), response).await {
+                Err(CfError::MetadataDenied) if include_metadata => {
+                    include_metadata = false;
+                    continue;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// `GET /zones/{zone}/custom_hostnames/{id}`: the source of truth for
@@ -191,6 +209,67 @@ impl CustomHostnames {
         Self::parse(url, response).await
     }
 
+    /// `GET /zones/{zone}/custom_hostnames?hostname={hostname}`: look an
+    /// existing custom hostname up by name.
+    ///
+    /// A lost create acknowledgement leaves Outer without the hostname id.
+    /// A retry must adopt the existing claim by name instead of issuing a
+    /// second create; only a definite empty result permits a create. Any
+    /// transport/API/parse failure is an error, never "absent".
+    pub async fn find_by_hostname(
+        &self,
+        hostname: &str,
+    ) -> Result<Option<CustomHostname>, CfError> {
+        let client = Self::client()?;
+        // Normalized hostnames are [a-z0-9.-], so a direct query string
+        // needs no encoding.
+        let url = format!(
+            "{}/zones/{}/custom_hostnames?hostname={hostname}",
+            self.api_base, self.zone_id
+        );
+        let response = client
+            .get(&url)
+            .bearer_auth(&self.api_token)
+            .send()
+            .await
+            .map_err(|e| CfError::Transport(format!("{e:#}")))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            if request_config_error(&body) {
+                return Err(CfError::Api(format!(
+                    "custom hostname list request is misconfigured: {url}"
+                )));
+            }
+            return Err(CfError::NotFound);
+        }
+        if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(Self::refused(status, &body));
+        }
+        let result = body
+            .get("result")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CfError::Api(format!("custom hostname list had no array: {url}")))?;
+        let mut matches: Vec<CustomHostname> = Vec::new();
+        for entry in result {
+            let decoded = CustomHostname::decode(entry).ok_or_else(|| {
+                CfError::Api(format!(
+                    "custom hostname list had an undecodable entry: {url}"
+                ))
+            })?;
+            if decoded.hostname == hostname {
+                matches.push(decoded);
+            }
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.pop()),
+            _ => Err(CfError::Api(format!(
+                "Cloudflare returned more than one custom hostname for {hostname:?}"
+            ))),
+        }
+    }
+
     /// `DELETE /zones/{zone}/custom_hostnames/{id}`. A 404 (already gone
     /// at Cloudflare) is success: the hostname is gone either way.
     pub async fn delete(&self, id: &str) -> Result<(), CfError> {
@@ -206,10 +285,15 @@ impl CustomHostnames {
             .await
             .map_err(|e| CfError::Transport(format!("{e:#}")))?;
         let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
+            if request_config_error(&body) {
+                return Err(CfError::Api(format!(
+                    "custom hostname delete request is misconfigured: {url}"
+                )));
+            }
             return Ok(());
         }
-        let body: serde_json::Value = response.json().await.unwrap_or_default();
         if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
             return Err(Self::refused(status, &body));
         }
@@ -220,6 +304,11 @@ impl CustomHostnames {
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
+            if request_config_error(&body) {
+                return Err(CfError::Api(format!(
+                    "custom hostname request is misconfigured: {url}"
+                )));
+            }
             return Err(CfError::NotFound);
         }
         if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
@@ -250,6 +339,16 @@ impl CustomHostnames {
                     .join("; ")
             })
             .unwrap_or_default();
+        let metadata_denied = body
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .is_some_and(|es| {
+                es.iter()
+                    .any(|e| e.get("code").and_then(|v| v.as_i64()) == Some(1413))
+            });
+        if metadata_denied {
+            return CfError::MetadataDenied;
+        }
         match status {
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => CfError::Auth(
                 format!("Cloudflare refused the request ({status}): {errors}"),
@@ -318,6 +417,10 @@ pub enum CfError {
     /// Bad token or missing permission.
     #[error("Cloudflare auth failed: {0}")]
     Auth(String),
+    /// The token cannot write `custom_metadata` (Cloudflare error 1413).
+    /// The add path retries once without the tag and proceeds untagged.
+    #[error("Cloudflare custom metadata access is not enabled")]
+    MetadataDenied,
     /// Slow down and retry.
     #[error("Cloudflare rate limited the request")]
     RateLimited,
@@ -353,6 +456,9 @@ pub struct CustomHostname {
     /// Certificate issuance: issued and deployed when `active`.
     pub ssl_status: String,
     pub ssl_method: String,
+    /// `custom_metadata.outer_app`: the app this claim belongs to, when the
+    /// claim was created with the current tag. Legacy claims are untagged.
+    pub outer_app: Option<String>,
     /// TXT DCV record (`ssl.validation_records`), if returned yet.
     pub dcv_txt: Option<DnsRecord>,
     /// Hostname-ownership TXT (`ownership_verification`), if returned yet.
@@ -442,6 +548,11 @@ impl CustomHostname {
                 .and_then(|v| v.as_str())
                 .unwrap_or("http")
                 .to_string(),
+            outer_app: result
+                .get("custom_metadata")
+                .and_then(|m| m.get("outer_app"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
             dcv_txt,
             ownership_txt,
             ownership_http_url,
@@ -652,6 +763,15 @@ pub(crate) mod fake_saas {
     pub(crate) struct FakeState {
         /// What GET reports per custom-hostname id.
         pub status: HashMap<String, (String, String)>,
+        /// Hostnames the fake has accepted a POST for, even when the test
+        /// discards the response (hostname -> id).
+        pub created: HashMap<String, String>,
+        /// `outer_app` metadata by custom-hostname id (absent = legacy).
+        pub outer_app: HashMap<String, String>,
+        /// Return two entries from the list endpoint for the same hostname.
+        pub duplicate_matches: bool,
+        /// Refuse a POST carrying `custom_metadata` with Cloudflare 1413.
+        pub metadata_denied: bool,
         /// Next-call failures per method: `{"POST": (409, body)}`.
         pub fail_with: HashMap<String, (u16, serde_json::Value)>,
         pub calls: Vec<(String, String, serde_json::Value)>,
@@ -741,7 +861,7 @@ pub(crate) mod fake_saas {
             if let Some((code, body)) = s.fail_with.remove(&method) {
                 (code, body)
             } else {
-                route(&method, &path, &parsed, &s)
+                route(&method, &path, &parsed, &mut s)
             }
         };
         let payload = payload.to_string();
@@ -758,7 +878,7 @@ pub(crate) mod fake_saas {
         method: &str,
         path: &str,
         body: &serde_json::Value,
-        s: &FakeState,
+        s: &mut FakeState,
     ) -> (u16, serde_json::Value) {
         let ok = |result: serde_json::Value| {
             (
@@ -766,16 +886,93 @@ pub(crate) mod fake_saas {
                 serde_json::json!({"success": true, "errors": [], "result": result}),
             )
         };
+        fn record(
+            id: &str,
+            hostname: &str,
+            status: &str,
+            ssl: &str,
+            outer_app: Option<&str>,
+        ) -> serde_json::Value {
+            let mut value = serde_json::json!({
+                "id": id,
+                "hostname": hostname,
+                "status": status,
+                "ssl": {
+                    "status": ssl,
+                    "method": "http",
+                    "validation_records": [{
+                        "type": "txt",
+                        "txt_name": "_acme-challenge.x",
+                        "txt_value": "dcv-token",
+                    }],
+                },
+                "ownership_verification": {
+                    "type": "txt",
+                    "name": "_cf-custom-hostname.x",
+                    "value": "ownership-token",
+                },
+            });
+            if let Some(app_id) = outer_app {
+                value["custom_metadata"] = serde_json::json!({"outer_app": app_id});
+            }
+            value
+        }
         if method == "POST" && path == "/zones/zone-1/custom_hostnames" {
+            if s.metadata_denied && body.get("custom_metadata").is_some() {
+                return (
+                    403,
+                    serde_json::json!({
+                        "success": false,
+                        "errors": [{"code": 1413, "message": "no custom metadata access"}],
+                    }),
+                );
+            }
             let hostname = body.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+            let id = format!("cf-{hostname}");
+            // Remember the accepted hostname even if the test discards the
+            // response: a resume must find it by name instead of POSTing.
+            s.created.insert(hostname.to_string(), id.clone());
+            if let Some(app_id) = body
+                .get("custom_metadata")
+                .and_then(|m| m.get("outer_app"))
+                .and_then(|v| v.as_str())
+            {
+                s.outer_app.insert(id.clone(), app_id.to_string());
+            }
             // The POST omits validation records (per the docs): only the
             // follow-up GET carries them.
             return ok(serde_json::json!({
-                "id": format!("cf-{hostname}"),
+                "id": id,
                 "hostname": hostname,
                 "status": "pending",
                 "ssl": {"status": "pending", "method": "http"},
             }));
+        }
+        if method == "GET" && path.starts_with("/zones/zone-1/custom_hostnames?") {
+            let wanted = path
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query.split('&').find_map(|pair| {
+                        let (key, value) = pair.split_once('=')?;
+                        (key == "hostname").then(|| value.to_string())
+                    })
+                })
+                .unwrap_or_default();
+            if let Some(id) = s.created.get(&wanted) {
+                let (status, ssl) = s
+                    .status
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| ("pending".to_string(), "pending".to_string()));
+                let outer_app = s.outer_app.get(id).map(String::as_str);
+                let first = record(id, &wanted, &status, &ssl, outer_app);
+                if s.duplicate_matches {
+                    let second = record(&format!("{id}-dup"), &wanted, &status, &ssl, outer_app);
+                    return ok(serde_json::json!([first, second]));
+                }
+                return ok(serde_json::json!([first]));
+            }
+            return ok(serde_json::json!([]));
         }
         if let Some(id) = path.strip_prefix("/zones/zone-1/custom_hostnames/") {
             if method == "GET" {
@@ -784,27 +981,23 @@ pub(crate) mod fake_saas {
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| ("pending".to_string(), "pending".to_string()));
-                return ok(serde_json::json!({
-                    "id": id,
-                    "hostname": id.strip_prefix("cf-").unwrap_or(id),
-                    "status": status,
-                    "ssl": {
-                        "status": ssl,
-                        "method": "http",
-                        "validation_records": [{
-                            "type": "txt",
-                            "txt_name": "_acme-challenge.x",
-                            "txt_value": "dcv-token",
-                        }],
-                    },
-                    "ownership_verification": {
-                        "type": "txt",
-                        "name": "_cf-custom-hostname.x",
-                        "value": "ownership-token",
-                    },
-                }));
+                return ok(record(
+                    id,
+                    id.strip_prefix("cf-").unwrap_or(id),
+                    &status,
+                    &ssl,
+                    s.outer_app.get(id).map(String::as_str),
+                ));
             }
             if method == "DELETE" {
+                if let Some(hostname) = s
+                    .created
+                    .iter()
+                    .find(|(_, value)| value.as_str() == id)
+                    .map(|(hostname, _)| hostname.clone())
+                {
+                    s.created.remove(&hostname);
+                }
                 return ok(serde_json::json!({"id": id}));
             }
         }

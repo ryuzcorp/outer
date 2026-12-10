@@ -770,11 +770,19 @@ pub async fn delete_row(pool: &SqlitePool, app_id: &str) -> anyhow::Result<bool>
         return Ok(false);
     };
     lifecycle::screen_conn(&mut tx, app_id, &slug, lifecycle::Kind::Purge, None).await?;
-    let deleted = sqlx::query("DELETE FROM app WHERE id = ?1")
+    let deleted = match sqlx::query("DELETE FROM app WHERE id = ?1")
         .bind(app_id)
         .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .await
+    {
+        Ok(result) => result.rows_affected(),
+        Err(err) => {
+            if let sqlx::Error::Database(db) = &err {
+                log_child_fk_failure(app_id, db.as_ref());
+            }
+            return Err(err.into());
+        }
+    };
     // Drop redirects touching the slug: one keyed by it (defensive — a live
     // slug never carries one, since claiming deletes it) and any pointing at
     // it (they would 308 to a dead host).
@@ -795,9 +803,28 @@ pub(crate) async fn delete_row_admitted(
     operation_id: &str,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let deleted = lifecycle::delete_admitted_conn(&mut tx, app_id, operation_id).await?;
+    let deleted = match lifecycle::delete_admitted_conn(&mut tx, app_id, operation_id).await {
+        Ok(deleted) => deleted,
+        Err(err) => {
+            if let Some(sqlx::Error::Database(db)) = err.downcast_ref::<sqlx::Error>() {
+                log_child_fk_failure(app_id, db.as_ref());
+            }
+            return Err(err);
+        }
+    };
     tx.commit().await?;
     Ok(deleted)
+}
+
+/// A RESTRICT child (today `app_domain_intent`) must fail the purge loudly:
+/// log the app and the fix instead of returning an opaque FK error.
+fn log_child_fk_failure(app_id: &str, db: &dyn sqlx::error::DatabaseError) {
+    if db.is_foreign_key_violation() {
+        tracing::error!(
+            app = %app_id,
+            "app deletion blocked by a live child row; resolve the armed custom-domain intent (or other RESTRICT child) before purging"
+        );
+    }
 }
 
 /// The app with `slug`, if any.

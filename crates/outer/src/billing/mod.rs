@@ -768,7 +768,7 @@ pub async fn resolve_duplicate_subscription(
 /// `Applied`) run only after the commit, so they never fire for a
 /// rolled-back transition and never twice for one event. They are all
 /// best-effort (`warn`, never `Err` — the precedent is the day-0 mail and
-/// `remove_all_for_app`'s "drop the row anyway"): a 5xx therefore always
+/// the downgrade domain strip's warn-only deferral): a 5xx therefore always
 /// means nothing was applied and no side effect ran, and the retry
 /// re-runs the full transition including its side effects.
 /// Checkout objects carry the account id from the session; the rest resolve
@@ -850,6 +850,7 @@ pub async fn apply_event(
     tx.commit().await?;
     pending
         .run_after_commit(
+            ctx.pool,
             ctx.saas.as_ref(),
             ctx.purge.as_ref(),
             ctx.sender,
@@ -869,13 +870,14 @@ pub async fn apply_event(
 }
 
 /// Work the webhook owes the outside world after its transaction commits.
-/// Collected inside the transaction (ids and hostnames are read from the
-/// rows the transaction is about to change), executed after the commit.
+/// Collected inside the transaction, executed after the commit.
 #[derive(Default)]
 struct PendingEffects {
-    /// `(cf_custom_hostname_id, hostname)`: best-effort SaaS deletes.
-    cf_deletes: Vec<(String, String)>,
-    /// Edge hosts to purge (custom hostnames and app hosts).
+    /// Native apps whose custom domains must be stripped through the
+    /// per-domain intent admission. The rows stay in place until the strip
+    /// settles, so a failure is a deferral, not an unledgered delete.
+    domain_strips: Vec<String>,
+    /// Edge hosts to purge (app hosts).
     purges: Vec<String>,
     /// Day-0 past-due mail: `(account_id, email)`.
     past_due_mail: Option<(String, String)>,
@@ -884,21 +886,22 @@ struct PendingEffects {
 impl PendingEffects {
     async fn run_after_commit(
         &self,
+        pool: &sqlx::SqlitePool,
         saas: Option<&crate::cloudflare::CustomHostnames>,
         purge: Option<&crate::cloudflare::CachePurge>,
         sender: &EmailSender,
         billing: &BillingState,
         now_secs: i64,
     ) {
-        for (cf_id, hostname) in &self.cf_deletes {
-            if let Some(saas) = saas {
-                if let Err(err) = saas.delete(cf_id).await {
-                    tracing::warn!(
-                        hostname = %hostname,
-                        error = %format!("{err:#}"),
-                        "stripe webhook: custom hostname delete failed after commit; row is already dropped"
-                    );
-                }
+        for app_id in &self.domain_strips {
+            if let Err(err) =
+                crate::apps::domains::strip_domains_for_demotion(pool, saas, purge, app_id).await
+            {
+                tracing::warn!(
+                    app = %app_id,
+                    error = %format!("{err:#}"),
+                    "stripe webhook: custom-domain downgrade deferred; row and claim retained"
+                );
             }
         }
         for host in &self.purges {
@@ -1662,6 +1665,7 @@ pub async fn downgrade_account(
     tx.commit().await?;
     pending
         .run_after_commit(
+            ctx.pool,
             ctx.saas.as_ref(),
             ctx.purge.as_ref(),
             ctx.sender,
@@ -1710,20 +1714,17 @@ async fn plan_downgrade(
     .bind(account_id)
     .execute(&mut *conn)
     .await?;
-    // The row half of `downgrade::strip_pro_extras`: drop every custom
-    // hostname row and unlist every public app now; the SaaS deletes and
-    // edge purges run after the commit from `pending`.
+    // Custom domains are not deleted inside the Stripe transaction. The
+    // rows stay in place and the post-commit strip goes through the normal
+    // per-domain intent admission; a failure is a warn-only deferral (the
+    // row and Cloudflare claim remain, fail-closed) instead of an
+    // unledgered remote delete after a committed row drop.
     #[derive(sqlx::FromRow)]
     struct ProApp {
         id: String,
         slug: String,
         visibility: String,
         platform: String,
-    }
-    #[derive(sqlx::FromRow)]
-    struct StoredDomain {
-        hostname: String,
-        cf_custom_hostname_id: Option<String>,
     }
     // Oldest-first by creation time; `id` is a random UUID, so same-
     // millisecond apps tie on both — `rowid` breaks the tie by insertion
@@ -1735,27 +1736,15 @@ async fn plan_downgrade(
     .fetch_all(&mut *conn)
     .await?;
     for app in &apps {
-        let domains: Vec<StoredDomain> = sqlx::query_as(
-            "SELECT hostname, cf_custom_hostname_id FROM app_domain WHERE app_id = ?1",
-        )
-        .bind(&app.id)
-        .fetch_all(&mut *conn)
-        .await?;
-        for domain in &domains {
-            // A hosted app's claims live in Noite; its local table is empty.
-            // Never reach Cloudflare for a hosted row.
-            if app.platform == "native" {
-                if let Some(cf_id) = domain.cf_custom_hostname_id.as_deref() {
-                    pending
-                        .cf_deletes
-                        .push((cf_id.to_string(), domain.hostname.clone()));
-                }
-                pending.purges.push(domain.hostname.clone());
+        if app.platform == "native" {
+            let has_domain: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM app_domain WHERE app_id = ?1 LIMIT 1")
+                    .bind(&app.id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if has_domain.is_some() {
+                pending.domain_strips.push(app.id.clone());
             }
-            sqlx::query("DELETE FROM app_domain WHERE hostname = ?1")
-                .bind(&domain.hostname)
-                .execute(&mut *conn)
-                .await?;
         }
         if app.visibility == crate::apps::Visibility::Public.as_str() {
             // `unlisted` is never gated, so the plan argument is inert.
