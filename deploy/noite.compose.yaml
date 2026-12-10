@@ -93,11 +93,13 @@ services:
       NOITE_COOKIE_PREFIX: __Host-o.
       NOITE_STATE_PATH_PREFIX: /.outer
       # Disjoint from Outer on outer-vps: Outer uses 200000-201023 for app
-      # uids and 20000-29999 for fleet ports. Build uids are the image's
-      # baked 10030-11053; the shared fleet uid is 10020. 30000-32767 stays
-      # below the host ephemeral range (32768+) and the reviewed pin binds
-      # every fleet listener on 127.0.0.1; the host checklist still inspects
-      # the canary's actual binds before admitting anything else.
+      # uids and 20000-29999 for fleet ports. Hosted projects use one project
+      # uid for fleets AND builds; the baked 10030-11053 build range and 10020
+      # shared fleet uid are multi/single defaults, not hosted tenant ids.
+      # 30000-32767 stays below the host ephemeral range (32768+), and the
+      # reviewed pin binds every fleet listener on 127.0.0.1; the host
+      # checklist still inspects the canary's actual binds before admitting
+      # anything else.
       RUNNER_APP_UID_BASE: "300000"
       RUNNER_APP_UID_RANGE: "1024"
       RUNNER_BUILD_UID_BASE: "10030"

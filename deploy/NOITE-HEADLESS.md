@@ -56,8 +56,8 @@ The compose project name and volumes are distinct (`outer-noite`,
 | Resource | This stack | Outer on outer-vps |
 |---|---|---|
 | App/project uid range | `300000-301023` (`RUNNER_APP_UID_BASE=300000`, range 1024) | `200000-201023` |
-| Build uid range | `10030-11053` (image-baked; range 1024) | — |
-| Shared fleet uid/gid | `10020` | — |
+| Hosted fleet/build uid | project uid `300000-301023` (one per project, fleets AND builds) | `200000-201023` |
+| Multi/single-only defaults | fleet `10020`; build `10030-11053` (baked; not hosted tenant ids) | — |
 | Trusted edge uid | `1001` (must be a dedicated non-login uid; verify free) | Outer currently root |
 | Fleet port range | `127.0.0.1:30000-32767` (reviewed #458) | `20000-29999` |
 | Compose project / volumes | `outer-noite` / `outer-noite_*` | `outer` / `outer_*` |
@@ -65,7 +65,9 @@ The compose project name and volumes are distinct (`outer-noite`,
 
 `30000-32767` ends below the host ephemeral range (`32768+`). `1001`,
 `10020`, `10030-11053`, `300000-301023` and `200000-201023` do not overlap.
-Noite's own per-project cgroup leaves are private (`cgroup: private` plus
+Hosted fleets and builds run as the project uid; `10020`/`10030-11053` are
+multi/single defaults and are not hosted tenant identities. Noite's own
+per-project cgroup leaves are private (`cgroup: private` plus
 `SYS_ADMIN` and `apparmor:unconfined`, exactly the grant Outer and the hosted
 fixtures use); tenant demotion and egress nft stay on, and the
 scoped-credentials provider is configured. The provider label is not a
@@ -80,15 +82,15 @@ lift (same as Outer), and `127.0.0.1:8080`, `:8091`, `:9000`, `:2019` plus
 publish-gate port) is used by this stack.
 
 Host tools used below: `docker` with `compose`, `curl`, `jq`, `openssl`,
-`ss` (iproute2), `setpriv` (util-linux), `nft` (nftables), and `sudo` for the
-host-nft cleanup. `gh` and `docker buildx` are needed only for a pin bump.
+`ss`/`ip` (iproute2), `setpriv` (util-linux), `sysctl`, `nft` (nftables), and
+`sudo` for the host-nft cleanup. `gh` and `docker buildx` are needed only for a pin bump.
 Both images already carry `curl` for their healthchecks. Run each checklist
 block in a shell with `set -e`. Do not stop Outer for this.
 
 Run the setup as the user that runs Docker on the VPS (root on outer-vps).
 Install and fill the env file first, then run the fresh-boot preflight:
 
-```sh
+```bash
 install -d -m 0700 /srv/outer-noite
 install -m 0600 deploy/noite.env.example /srv/outer-noite/noite.env
 "${EDITOR:-vi}" /srv/outer-noite/noite.env   # set the required values
@@ -100,7 +102,7 @@ On a fresh boot (not a restart of this same project), prove the trusted uid is
 a dedicated non-login id, the ports are free, and no other Noite owns the host
 nft table:
 
-```sh
+```bash
 uid=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
 test -n "$uid" || { echo "set NOITE_EXTERNAL_INGRESS_UID" >&2; exit 1; }
 if getent passwd "$uid" >/dev/null; then echo "uid $uid is a host login user" >&2; exit 1; fi
@@ -115,7 +117,7 @@ if docker ps -a --format '{{.Names}} {{.Image}}' | grep -E 'noite|outer-noite'; 
 ```
 
 Then:
-```sh
+```bash
 compose=(docker compose --env-file /srv/outer-noite/noite.env \
   -f /srv/outer-noite/noite.compose.yaml)
 "${compose[@]}" config -q          # parse/render only; prints no secrets
@@ -140,7 +142,9 @@ Run after `up`; every check is read-only.
 Noite's own namespace; that is tautological. Compare against the host and
 Outer on the VPS:
 
-```sh
+```bash
+compose=(docker compose --env-file /srv/outer-noite/noite.env \
+  -f /srv/outer-noite/noite.compose.yaml)
 noite_id=$("${compose[@]}" ps -q noite)
 rustfs_id=$("${compose[@]}" ps -q rustfs)
 test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$noite_id")" = host
@@ -158,6 +162,8 @@ if ! docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$noite_id" \
   | grep -qx 'RUNNER_BIND=127.0.0.1:8080'; then echo "RUNNER_BIND is not loopback" >&2; exit 1; fi
 if ss -ltnH | awk '{n=split($4,a,":"); p=a[n]+0; if (p==8080) print $4}' \
   | grep -Ev '^127\.0\.0\.1:'; then echo "API not loopback" >&2; exit 1; fi
+local_range=$(sysctl -n net.ipv4.ip_local_port_range)
+test "$(printf '%s\n' "$local_range" | awk '{print $1}')" -gt 32767
 ```
 
 `NetworkMode` must be exactly `host` for both services, and the three netns
@@ -167,7 +173,9 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
 `PortBindings` alone is vacuous on a non-host namespace.
 
 1. **Readiness is 200 and names the production profile.**
-   ```sh
+   ```bash
+   compose=(docker compose --env-file /srv/outer-noite/noite.env \
+     -f /srv/outer-noite/noite.compose.yaml)
    uid=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
    "${compose[@]}" exec -T noite curl -fsS http://127.0.0.1:8080/ready \
      | jq -e --argjson uid "$uid" '
@@ -192,25 +200,30 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
    uid on `127.0.0.1:8091`, then reject every other uid on that exact
    address, before the loopback rejects. `/ready` fails if this is missing,
    widened or reordered; read it directly:
-   ```sh
+   ```bash
+   compose=(docker compose --env-file /srv/outer-noite/noite.env \
+     -f /srv/outer-noite/noite.compose.yaml)
    "${compose[@]}" exec -T noite nft list chain inet noite output
    ```
    `inet outer` and `inet outer_fw` must be unchanged.
 
 3. **No published port, socket or Outer mount.**
-   ```sh
+   ```bash
+   compose=(docker compose --env-file /srv/outer-noite/noite.env \
+     -f /srv/outer-noite/noite.compose.yaml)
    "${compose[@]}" ps -q noite | xargs docker inspect \
      -f 'image={{.Config.Image}} bindings={{json .HostConfig.PortBindings}} mounts={{json .Mounts}}'
    ```
-   `image` must be the pinned tag+digest above, and `bindings` must be `{}`. (`.NetworkSettings.Ports` may still list the
-   image's `EXPOSE`d `80/tcp`/`443/tcp` with `null` bindings; exposed is not
-   published, and external mode never listens there.) Mounts are only
+   `image` must be the pinned tag+digest above, and `bindings` must be `{}`.
+   Under host networking `.NetworkSettings.Ports` is empty; the image's
+   `EXPOSE`d `80/tcp`/`443/tcp` appear in `.Config.ExposedPorts`, which is
+   not a published port. External mode never listens there. Mounts are only
    `outer-noite_noite-data` (and the store's `outer-noite_rustfs-data` on the
    other service); there is no `/var/run/docker.sock`, `/srv/outer` or
    `/run/edge-auth`.
 
 4. **Listeners are loopback only.**
-   ```sh
+   ```bash
    ss -ltnH | grep -E ':(8080|8091|9000|2019)\b'
    ```
    Every line starts `127.0.0.1:`. Nothing for those ports may show
@@ -220,7 +233,9 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
 
 5. **Readiness is not authentication.** No service grant exists yet, so the
    API must refuse an unauthenticated call:
-   ```sh
+   ```bash
+   compose=(docker compose --env-file /srv/outer-noite/noite.env \
+     -f /srv/outer-noite/noite.compose.yaml)
    "${compose[@]}" exec -T noite \
      curl -s -o /dev/null -w '%{http_code}\n' \
      http://127.0.0.1:8080/v2/projects
@@ -247,10 +262,45 @@ key scope, which no source pin or empty-stack readiness can.
 
 After the pin is booted and every check above passes, permit **exactly one
 isolated disposable synthetic canary** through the normal app path. It
-carries no real tenant data and gets no public route. Run this block with
-`set -e`:
+carries no real tenant data and gets no public route.
 
-```sh
+The canary uses its own **disposable short-TTL `agent` principal**, never
+Outer's service principal/grant. Keep the ids and bearer file for cleanup,
+and never print the bearer:
+
+```bash
+compose=(docker compose --env-file /srv/outer-noite/noite.env \
+  -f /srv/outer-noite/noite.compose.yaml)
+set -euo pipefail
+umask 077
+principal_json=$("${compose[@]}" exec -T noite noite-runner admin principal create \
+  --kind agent --display noite-canary)
+principal_id=$(printf '%s\n' "$principal_json" \
+  | sed -n 's/.*"principal_id": "\([^"]*\)".*/\1/p')
+test -n "$principal_id"
+grant_json=$("${compose[@]}" exec -T noite noite-runner admin grant create \
+  --principal "$principal_id" --scope instance:projects --scope instance:grants \
+  --instance --ttl-secs 900 --label noite-canary)
+instance_grant_id=$(printf '%s\n' "$grant_json" \
+  | sed -n 's/.*"grant_id": "\([^"]*\)".*/\1/p')
+bearer=$(printf '%s\n' "$grant_json" \
+  | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')
+test -n "$instance_grant_id" -a -n "$bearer"
+printf '%s' "$bearer" > /srv/outer-noite/canary-grant
+chmod 600 /srv/outer-noite/canary-grant
+unset bearer
+```
+
+Use that bearer only for the canary's project create/delete. For the normal
+app path, mint a project grant with `POST /v2/grants`
+(`{"projectId":"<id>","scopes":["project:read","project:deploy"],"ttlSecs":900,"label":"noite-canary"}`),
+write the answer to `/srv/outer-noite/canary-project-grant.json` (0600), and
+keep its `grantId` as `project_grant_id` for cleanup. Never print either
+bearer.
+
+Run the listener block with `set -e`:
+
+```bash
 # The canary's serving listeners, read as a tenant uid. Empty output means
 # the canary did not start; stop and diagnose, do not treat empty as a pass.
 setpriv --reuid 300000 --regid 300000 --clear-groups \
@@ -266,7 +316,7 @@ if ss -ltnH | awk '{n=split($4,a,":"); p=a[n]+0; if (p==8080||p==8091||p==9000||
 # One negative reachability probe from the tenant uid: the canary's fleet
 # port must not answer on the host public IP. No tenant Host header and no
 # retry; this is a refusal check, not a bypass reproduction.
-host_ip=$(hostname -I | awk '{print $1}')
+host_ip=$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
 test -n "$host_ip"
 port=$(sed -n '1p' /tmp/noite-canary-listeners | awk -F: '{print $NF}')
 if setpriv --reuid 300000 --regid 300000 --clear-groups \
@@ -292,9 +342,21 @@ the fleet environment holds no root key. Do not use the label as the mint
 proof.
 
 After the checks, delete the canary through the normal authenticated
-project-delete path, verify its app row, fleet and data are gone, and only
-then consider anything else. The canary is not a tenant move, gets no public
-route, and must never be promoted to production.
+project-delete path, verify its app row, fleet and data are gone, then revoke
+the disposable credentials in the same shell:
+
+```bash
+compose=(docker compose --env-file /srv/outer-noite/noite.env \
+  -f /srv/outer-noite/noite.compose.yaml)
+set -e
+"${compose[@]}" exec -T noite noite-runner admin grant revoke "$project_grant_id" || true
+"${compose[@]}" exec -T noite noite-runner admin grant revoke "$instance_grant_id"
+"${compose[@]}" exec -T noite noite-runner admin principal disable --principal "$principal_id"
+rm -f /srv/outer-noite/canary-grant /srv/outer-noite/canary-project-grant.json
+```
+
+The canary is not a tenant move, gets no public route, and must never be
+promoted to production. No Outer service principal or grant is created.
 
 ## Verification status (this draft)
 
@@ -339,8 +401,9 @@ loaded, and the external-ingress nft owner-match chain is live. That is the
 
 It does **not** prove:
 
-- an authenticated `/v2` transit: there is no service principal or grant in
-  this slice (check 5 is the negative);
+- an authenticated `/v2` transit: this slice configures no Outer service
+  principal/grant (check 5 is the negative); the canary preflight's
+  disposable agent grant is separate and revoked;
 - a project-scoped key was minted or a fleet holds only its prefix:
   `credentials: scoped (rustfs)` is a provider label, not a key-mint proof;
 - the reviewed loopback fleet listener has been executed on this host: the
@@ -386,30 +449,33 @@ bypass reproduction for any failed step.
 
 ## #455 and transfer scratch
 
-The pinned image has the verified export/import code (#450-#454), but the
-**#455 scratch-store configuration is not in this image**: there is no
-`NOITE_TRANSFER_SCRATCH_*` parsing, and this compose sets none. Do not
-invent the variables or reuse `NOITE_S3_BUCKET`, and do not use a
-materialized-D1 import as an acceptance check for this slice: its scratch
-store is unavailable/unverified here. Boot and control-plane readiness are
-unaffected; tenant deploys are outside this canary-only slice, and imports
-are blocked separately by the #455 gap. Do not read
-"boots" as "deploys". Test imports only after both the loopback pin and #455
-land and a compose change passes #455's four settings (endpoint equal to
-`S3_ENDPOINT`, a separate bucket, a safe prefix, a region); the store must be
-a scoped non-R2 provider and the scratch bucket must never have had
-versioning enabled.
+The pinned image **contains the #455 scratch gate and its e2e proof**:
+`config.rs` parses `NOITE_TRANSFER_SCRATCH_ENDPOINT/_BUCKET/_PREFIX/_REGION`,
+the credential path mints a scratch-scoped key, and an import with a
+materialized D1 database is refused **HTTP 409**
+`transfer_d1_scratch_not_configured` when no scratch store is configured.
+This compose configures **no scratch store**, so materialized-D1 imports are
+refused 409 and remain unverified here; a declared-but-never-materialized
+database needs no scratch. Do not invent values or reuse `NOITE_S3_BUCKET`,
+and do not use a materialized-D1 import as an acceptance check for this
+slice. Boot and control-plane readiness are unaffected; tenant deploys are
+outside this canary-only slice. Configure scratch only after provisioning a
+dedicated non-R2 scoped bucket with versioning never enabled and endpoint
+equal to `S3_ENDPOINT`; then verify an import.
 
 ## Bootstrap is a separate phase
 
-This slice creates **no** principal or grant. When phase 3 is authorized,
-follow "Bootstrap the service grant" in `deploy/NOITE.md` through the
-container's admin socket (`docker compose ... exec -T noite noite-runner
-admin ...`), keep the bearer on the host at mode 0600, and only then set
-Outer's `OUTER_NOITE_API`, `OUTER_NOITE_GRANT_FILE` and dogfood list. Until
-then `OUTER_NOITE_*` stays unset on Outer. When it is set, the edge is
-`http://127.0.0.1:8091` (not the stale `8081` example in older notes) and
-`OUTER_NOITE_OBJECT_ENDPOINT` is `http://127.0.0.1:9000`.
+This slice creates **no Outer service principal or grant**. The disposable
+canary preflight uses its own short-TTL `agent` principal/grant and revokes
+both when the canary is deleted; it never receives Outer's service
+credential. When phase 3 is authorized, follow "Bootstrap the service
+grant" in `deploy/NOITE.md` through the container's admin socket
+(`docker compose ... exec -T noite noite-runner admin ...`), keep the bearer
+on the host at mode 0600, and only then set Outer's `OUTER_NOITE_API`,
+`OUTER_NOITE_GRANT_FILE` and dogfood list. Until then `OUTER_NOITE_*` stays
+unset on Outer. When it is set, the edge is `http://127.0.0.1:8091` (not the
+stale `8081` example in older notes) and `OUTER_NOITE_OBJECT_ENDPOINT` is
+`http://127.0.0.1:9000`.
 
 Enabling the edge decision server or publish gate is also a separate change:
 add the `/run/edge-auth` mount plus `NOITE_EDGE_AUTH_*`, or
@@ -419,7 +485,9 @@ outside every range above.
 
 ## Stop, remove and roll back
 
-```sh
+```bash
+compose=(docker compose --env-file /srv/outer-noite/noite.env \
+  -f /srv/outer-noite/noite.compose.yaml)
 "${compose[@]}" down              # keeps the two named volumes
 "${compose[@]}" down -v           # empty stack only: destroys runner SQLite + store
 docker ps -a --filter label=com.docker.compose.project=outer-noite
@@ -431,7 +499,7 @@ outlive the container. **Before deleting anything, prove exclusive Noite host
 nft ownership**; the fixed table name is not an ownership marker. After this
 stack is fully down:
 
-```sh
+```bash
 # Must be empty, or show only this project's already-stopped containers.
 docker ps -a --format '{{.Names}} {{.Image}}' | grep -E 'noite|outer-noite'
 # Must match exactly this project.
@@ -444,7 +512,7 @@ sudo nft -a list table inet noite
 Only when no other Noite container/project exists may you remove the tables
 this stack created:
 
-```sh
+```bash
 sudo nft delete table inet noite 2>/dev/null || true
 sudo nft delete table inet noite_gateway 2>/dev/null || true
 ```
@@ -465,7 +533,7 @@ needs the migration/backup plan, not this file.
 The tag alone floats; pin both. For a reviewed pin, use the reviewed commit
 SHA rather than whatever `origin/main` is now. From a Noite checkout:
 
-```sh
+```bash
 git fetch origin
 reviewed=<reviewed commit SHA>   # e.g. a6418803258e779c3b8652fdc993272c891a7ae2
 sha=$(git rev-parse "$reviewed^{commit}")
@@ -499,12 +567,13 @@ only when Noite's own `docker/compose.yaml` moves it.
 - **Capacity** is 1024 projects, bounded by the project uid range (and the
   port range fits it at two ports each). Raising either needs a disjoint
   extension, not a smaller cap.
-- **The project uid range is not in `/etc/passwd`.** The image bakes the
-  build range 10030-11053 and fleet 10020 only. `setuid` itself is numeric,
-  but Node's `os.userInfo()` throws for a uid with no passwd entry, so a
-  Node-based tenant build at uid 30000x can fail. That is pre-existing for
-  the default 200000 range too; the fix is an image change that materializes
-  the configured project range before relying on Node templates.
+- **The hosted project uid range is not in `/etc/passwd`.** Hosted fleets
+  and builds run as the project uid `300000-301023`; the image bakes only
+  the multi/single fleet/build ranges 10020 and 10030-11053. `setuid` itself
+  is numeric, but Node's `os.userInfo()` throws for a uid with no passwd
+  entry, so a Node-based tenant build at uid 30000x can fail. The fix is an
+  image change that materializes the configured project range before relying
+  on Node templates.
 - **Caddy admin :2019** is loopback but reachable by any host-local uid; it
   is a trusted-host control surface, not a tenant one.
 - **No engine**: no Docker socket is mounted, sandboxes are forced off by
