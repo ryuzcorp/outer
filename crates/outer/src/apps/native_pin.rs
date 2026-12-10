@@ -419,6 +419,8 @@ pub enum PinError {
     Bounds { detail: String },
     #[error("the native source changed during the pin: {detail}")]
     SourceChanged { detail: String },
+    #[error("app secret {name:?} cannot be decrypted with the current OUTER_SECRET/AAD")]
+    SecretUnreadable { name: String },
     #[error("protected pin object {key:?} failed verification: {detail}")]
     ProtectedMismatch { key: String, detail: String },
     #[error("pin manifest {key:?} is unreadable or inconsistent: {detail}")]
@@ -469,7 +471,9 @@ fn guaranteed(slug: &str) -> Vec<String> {
          declarations"
             .to_string(),
         "protected values and app-secret ciphertext restore only with the same \
-         OUTER_SECRET, and app-secret ciphertext also only into the same app id"
+         OUTER_SECRET that was active at pin time, and app-secret ciphertext also \
+         only into the same app id; no key id or rotation support exists, so retire \
+         every pin before discarding that key"
             .to_string(),
     ]
 }
@@ -519,6 +523,7 @@ pub async fn pin_native_app(
     }
     validate_operator_prefix(&destination.prefix)
         .map_err(|detail| PinError::Config(format!("pin prefix {detail}")))?;
+    prepare_spool_dir(ctx.spool_dir)?;
 
     let mut op = migration::get(ctx.pool, operation_id)
         .await?
@@ -558,11 +563,6 @@ pub async fn pin_native_app(
         });
     }
 
-    if app.platform != crate::platform::PlatformKind::Native {
-        return Err(PinError::NotNative {
-            slug: app.slug.clone(),
-        });
-    }
     if !matches!(
         op.phase,
         migration::Phase::Stopped | migration::Phase::Exported
@@ -575,6 +575,17 @@ pub async fn pin_native_app(
 
     let instance = instance_id();
     let claim = claim_operation(ctx.pool, operation_id, &instance).await?;
+
+    // The caller's App was loaded before the claim. Re-read it now so the
+    // platform and every metadata build use the row the fence actually owns.
+    let app = crate::apps::get_by_id(ctx.pool, &app.id)
+        .await?
+        .ok_or_else(|| PinError::Internal(anyhow::anyhow!("app {} vanished", app.id)))?;
+    if app.platform != crate::platform::PlatformKind::Native {
+        return Err(PinError::NotNative {
+            slug: app.slug.clone(),
+        });
+    }
 
     let result = async {
         // Re-read after the claim: another process may have moved the row.
@@ -590,12 +601,12 @@ pub async fn pin_native_app(
                 phase: op.phase.as_str().to_string(),
             });
         }
-        require_certified_source(ctx.pool, app, &op).await?;
-        require_zero_intents(ctx.pool, app).await?;
+        require_certified_source(ctx.pool, &app, &op).await?;
+        require_zero_intents(ctx.pool, &app).await?;
 
         let inventory = source_inventory(ctx.source_store, &app.slug).await?;
         let git = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
-        let metadata = build_metadata(&ctx, app, &op).await?;
+        let metadata = build_metadata(&ctx, &app.id, &op).await?;
         let metadata_bytes = serde_json::to_vec_pretty(&metadata)
             .map_err(|error| PinError::Internal(error.into()))?;
         if metadata_bytes.len() > MAX_METADATA_BYTES {
@@ -606,7 +617,24 @@ pub async fn pin_native_app(
                 ),
             });
         }
-        let metadata_key = destination_key(&namespace, "metadata.json");
+        let metadata_aad = metadata_protection_name(operation_id);
+        let metadata_cipher =
+            crate::secrets::encrypt(ctx.secrets_key, &app.id, &metadata_aad, &metadata_bytes);
+        let metadata_protection = Protection {
+            scheme: PROTECTION_SCHEME.to_string(),
+            app_id: app.id.clone(),
+            aad_name: metadata_aad,
+            plaintext_size: metadata_bytes.len() as u64,
+            plaintext_sha256: super::export::store::sha256_hex(&metadata_bytes),
+        };
+        let metadata_key = destination_key(&namespace, "metadata.json.enc");
+        let metadata_headers = generated_headers(
+            "application/octet-stream",
+            &[
+                ("x-amz-meta-outer-native-pin-kind", "metadata"),
+                (PROTECTION_HEADER, PROTECTION_SCHEME),
+            ],
+        );
         ensure_pin_key(&metadata_key)?;
 
         let planned = planned_keys(&namespace, &inventory);
@@ -647,23 +675,35 @@ pub async fn pin_native_app(
         let mut bytes_total = 0_u64;
         let mut protected_total = 0_u64;
 
-        // Metadata first: it is the typed logical half of the recovery set.
-        let metadata_object = match existing_bytes(&dest_store, &metadata_key, MAX_METADATA_BYTES)
-            .await?
+        // Metadata first: it is the typed logical half of the recovery set,
+        // encrypted as one object so owner/collaborator emails, access hashes,
+        // domain ids and secret ciphertext never sit in a readable payload.
+        let metadata_object = match existing_bytes(
+            &dest_store,
+            &metadata_key,
+            MAX_METADATA_BYTES.saturating_add(64),
+        )
+        .await?
         {
             Some((bytes, fetched)) => {
-                let expected = super::export::store::header_map(&generated_headers(
-                    "application/json",
-                    &[("x-amz-meta-outer-native-pin-kind", "metadata")],
-                ));
-                if bytes != metadata_bytes {
-                    return Err(PinError::SourceChanged {
-                        detail: "the logical metadata snapshot differs from the stored pin".into(),
-                    });
-                }
+                let expected = super::export::store::header_map(&metadata_headers);
                 if fetched.header_map() != expected {
                     return Err(PinError::SourceChanged {
                         detail: "the stored metadata object lost its pin headers".into(),
+                    });
+                }
+                let plaintext = crate::secrets::decrypt(
+                    ctx.secrets_key,
+                    &metadata_protection.app_id,
+                    &metadata_protection.aad_name,
+                    &bytes,
+                )
+                .map_err(|_| PinError::SecretUnreadable {
+                    name: "metadata".to_string(),
+                })?;
+                if plaintext != metadata_bytes {
+                    return Err(PinError::SourceChanged {
+                        detail: "the logical metadata snapshot differs from the stored pin".into(),
                     });
                 }
                 object_from_fetched(
@@ -672,24 +712,20 @@ pub async fn pin_native_app(
                     metadata_key.clone(),
                     &fetched,
                     fetched.header_map(),
-                    None,
+                    Some(metadata_protection.clone()),
                 )
             }
             None => {
-                let headers = generated_headers(
-                    "application/json",
-                    &[("x-amz-meta-outer-native-pin-kind", "metadata")],
-                );
                 let stored = dest_store
-                    .put_bytes(&metadata_key, &metadata_bytes, &headers)
+                    .put_bytes(&metadata_key, &metadata_cipher, &metadata_headers)
                     .await?;
                 let readback = readback_bounded(
                     &dest_store,
                     &metadata_key,
-                    MAX_METADATA_BYTES,
+                    MAX_METADATA_BYTES.saturating_add(64),
                     stored.size,
                     &stored.sha256,
-                    &headers,
+                    &metadata_headers,
                 )
                 .await?;
                 object_from_fetched(
@@ -698,11 +734,14 @@ pub async fn pin_native_app(
                     metadata_key.clone(),
                     &readback,
                     readback.header_map(),
-                    None,
+                    Some(metadata_protection.clone()),
                 )
             }
         };
         bytes_total = checked_bytes(bytes_total, metadata_object.size)?;
+        if metadata_object.protection.is_some() {
+            protected_total = protected_total.saturating_add(1);
+        }
         objects.push(metadata_object);
 
         // Source objects: exact bytes and headers; only known secret-bearing
@@ -714,7 +753,7 @@ pub async fn pin_native_app(
             let object = copy_or_verify_source(
                 &ctx,
                 &dest_store,
-                app,
+                &app,
                 operation_id,
                 source_key,
                 kind,
@@ -755,7 +794,7 @@ pub async fn pin_native_app(
                 detail: "the source object inventory changed while the pin ran".into(),
             });
         }
-        let metadata_after = build_metadata(&ctx, app, &op).await?;
+        let metadata_after = build_metadata(&ctx, &app.id, &op).await?;
         let metadata_after_bytes = serde_json::to_vec_pretty(&metadata_after)
             .map_err(|error| PinError::Internal(error.into()))?;
         if metadata_after_bytes != metadata_bytes {
@@ -763,8 +802,8 @@ pub async fn pin_native_app(
                 detail: "the logical metadata snapshot changed while the pin ran".into(),
             });
         }
-        require_certified_source(ctx.pool, app, &op).await?;
-        require_zero_intents(ctx.pool, app).await?;
+        require_certified_source(ctx.pool, &app, &op).await?;
+        require_zero_intents(ctx.pool, &app).await?;
         heartbeat(ctx.pool, operation_id, &claim).await?;
 
         objects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -957,7 +996,7 @@ async fn existing_bytes(
     key: &str,
     limit: usize,
 ) -> Result<Option<(Vec<u8>, Fetched)>, PinError> {
-    match store.fetch_bounded(key, limit).await {
+    match store.fetch_bounded_memory(key, limit).await {
         Ok((bytes, fetched)) => Ok(Some((bytes, fetched))),
         Err(TransferError::MissingSource { .. }) => Ok(None),
         Err(error) => Err(error.into()),
@@ -972,14 +1011,13 @@ async fn readback_bounded(
     expected_sha: &str,
     expected_headers: &[(String, String)],
 ) -> Result<Fetched, PinError> {
-    let (_, fetched) =
-        store
-            .fetch_bounded(key, limit)
-            .await
-            .map_err(|error| PinError::ManifestDamaged {
-                key: key.to_string(),
-                detail: format!("readback failed: {error}"),
-            })?;
+    let (_, fetched) = store
+        .fetch_bounded_memory(key, limit)
+        .await
+        .map_err(|error| PinError::ManifestDamaged {
+            key: key.to_string(),
+            detail: format!("readback failed: {error}"),
+        })?;
     if fetched.size != expected_size || fetched.sha256 != expected_sha {
         return Err(PinError::ManifestDamaged {
             key: key.to_string(),
@@ -1043,7 +1081,7 @@ async fn copy_or_verify_source(
     if protected {
         let (source_bytes, source_fetched) = match ctx
             .source_store
-            .fetch_bounded(source_key, MAX_PROTECTED_BYTES)
+            .fetch_bounded_memory(source_key, MAX_PROTECTED_BYTES)
             .await
         {
             Ok(value) => value,
@@ -1081,7 +1119,7 @@ async fn copy_or_verify_source(
             )
             .await?;
             let (_, readback) = dest_store
-                .fetch_bounded(dest_key, MAX_PROTECTED_BYTES)
+                .fetch_bounded_memory(dest_key, MAX_PROTECTED_BYTES)
                 .await?;
             return Ok(object_from_fetched(
                 kind,
@@ -1098,7 +1136,7 @@ async fn copy_or_verify_source(
             .put_bytes(dest_key, &ciphertext, &headers)
             .await?;
         let (_, readback) = dest_store
-            .fetch_bounded(dest_key, MAX_PROTECTED_BYTES)
+            .fetch_bounded_memory(dest_key, MAX_PROTECTED_BYTES)
             .await?;
         if readback.size != stored.size || readback.sha256 != stored.sha256 {
             return Err(PinError::ProtectedMismatch {
@@ -1187,7 +1225,7 @@ async fn verify_protected_existing(
     expected_headers: &[(String, String)],
 ) -> Result<(), PinError> {
     let (bytes, fetched) = store
-        .fetch_bounded(key, MAX_PROTECTED_BYTES)
+        .fetch_bounded_memory(key, MAX_PROTECTED_BYTES)
         .await
         .map_err(|error| PinError::ProtectedMismatch {
             key: key.to_string(),
@@ -1499,6 +1537,21 @@ fn protection_name(operation_id: &str, source_key: &str) -> String {
     format!("native-pin:{operation_id}:{source_key}")
 }
 
+fn metadata_protection_name(operation_id: &str) -> String {
+    format!("native-pin-metadata:{operation_id}")
+}
+
+fn prepare_spool_dir(dir: &Path) -> Result<(), PinError> {
+    std::fs::create_dir_all(dir).map_err(|error| PinError::Internal(error.into()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| PinError::Internal(error.into()))?;
+    }
+    Ok(())
+}
+
 fn is_protected_key(slug: &str, key: &str) -> bool {
     let fleet = format!("fleets/{slug}/");
     let Some(relative) = key.strip_prefix(&fleet) else {
@@ -1608,7 +1661,7 @@ fn kind_of(relative: &str) -> &'static str {
 
 fn planned_keys(namespace: &str, inventory: &BTreeMap<String, &'static str>) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
-    keys.insert(destination_key(namespace, "metadata.json"));
+    keys.insert(destination_key(namespace, "metadata.json.enc"));
     keys.insert(destination_key(namespace, "manifest.json"));
     for source_key in inventory.keys() {
         keys.insert(destination_key(namespace, &format!("objects/{source_key}")));
@@ -1820,7 +1873,7 @@ async fn replay_pin(
         || manifest.app_id != app.id
         || manifest.slug != app.slug
         || manifest.destination != *destination
-        || manifest.metadata.key != destination_key(namespace, "metadata.json")
+        || manifest.metadata.key != destination_key(namespace, "metadata.json.enc")
     {
         return Err(PinError::ManifestDamaged {
             key: manifest_key,
@@ -1886,7 +1939,7 @@ async fn verify_entry(
     }
     if entry.protection.is_some() {
         let (bytes, fetched) = store
-            .fetch_bounded(&entry.key, MAX_PROTECTED_BYTES)
+            .fetch_bounded_memory(&entry.key, MAX_PROTECTED_BYTES)
             .await
             .map_err(|error| PinError::ProtectedMismatch {
                 key: entry.key.clone(),
@@ -2059,65 +2112,168 @@ struct D1Record {
     cell: String,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct AppSqlRow {
+    id: String,
+    slug: String,
+    owner_id: String,
+    name: Option<String>,
+    uid: i64,
+    port: Option<i64>,
+    internal_port: Option<i64>,
+    visibility: String,
+    moderation_state: String,
+    desired_state: String,
+    paused_reason: Option<String>,
+    created_at: i64,
+    last_deploy_sha: Option<String>,
+    expired_at: Option<i64>,
+    downgraded_stopped_at: Option<i64>,
+    inactivity_notices: i64,
+    downgrade_purge_warned_at: Option<i64>,
+    storage_frozen_at: Option<i64>,
+    storage_frozen_detail: Option<String>,
+    always_on: i64,
+    access_mode: String,
+    access_hash: Option<String>,
+    access_version: i64,
+    adults_only: i64,
+    notify_owner: i64,
+    notify_token_gen: i64,
+    preview_sha: Option<String>,
+    preview_updated_at: Option<i64>,
+    preview_port: Option<i64>,
+    preview_internal_port: Option<i64>,
+    browser_telemetry: i64,
+    platform: String,
+    noite_project_id: Option<String>,
+    migration_state: String,
+    migration_operation_id: Option<String>,
+}
+
 async fn build_metadata(
     ctx: &PinContext<'_>,
-    app: &App,
+    app_id: &str,
     op: &migration::Operation,
 ) -> Result<Metadata, PinError> {
-    let marker: (
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT migration_state, migration_operation_id, expired_at, \
-                downgraded_stopped_at, inactivity_notices, \
-                downgrade_purge_warned_at, storage_frozen_at, storage_frozen_detail \
+    // Read the whole app row at metadata-build time. The caller's `App` is a
+    // pre-claim snapshot and must never be the source of recovery truth.
+    let row: AppSqlRow = sqlx::query_as(
+        "SELECT id, slug, owner_id, name, uid, port, internal_port, visibility, \
+                moderation_state, desired_state, paused_reason, created_at, \
+                last_deploy_sha, expired_at, downgraded_stopped_at, \
+                inactivity_notices, downgrade_purge_warned_at, storage_frozen_at, \
+                storage_frozen_detail, always_on, access_mode, access_hash, \
+                access_version, adults_only, notify_owner, notify_token_gen, \
+                preview_sha, preview_updated_at, preview_port, \
+                preview_internal_port, browser_telemetry, platform, \
+                noite_project_id, migration_state, migration_operation_id \
          FROM app WHERE id = ?1",
     )
-    .bind(&app.id)
+    .bind(app_id)
     .fetch_one(ctx.pool)
     .await?;
     let owner: (String, String, String) =
         sqlx::query_as("SELECT id, email, plan FROM user WHERE id = ?1")
-            .bind(&app.owner_id)
+            .bind(&row.owner_id)
             .fetch_one(ctx.pool)
             .await?;
     let collaborators: Vec<(String, i64)> = sqlx::query_as(
         "SELECT email, notify FROM app_collaborator WHERE app_id = ?1 ORDER BY email",
     )
-    .bind(&app.id)
+    .bind(&row.id)
     .fetch_all(ctx.pool)
     .await?;
     let domains: Vec<(String, String, String, i64)> = sqlx::query_as(
         "SELECT hostname, cf_custom_hostname_id, status, created_at \
          FROM app_domain WHERE app_id = ?1 ORDER BY hostname",
     )
-    .bind(&app.id)
+    .bind(&row.id)
     .fetch_all(ctx.pool)
     .await?;
     let secrets: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
         "SELECT name, value_enc, updated_at FROM app_secret WHERE app_id = ?1 ORDER BY name",
     )
-    .bind(&app.id)
+    .bind(&row.id)
     .fetch_all(ctx.pool)
     .await?;
+    for (name, value_enc, _) in &secrets {
+        // Prove the row is restorable under the current key/AAD before it is
+        // recorded. A corrupt or old-key ciphertext must fail the pin.
+        crate::secrets::decrypt(ctx.secrets_key, &row.id, name, value_enc)
+            .map_err(|_| PinError::SecretUnreadable { name: name.clone() })?;
+    }
     let last_success: Option<String> = sqlx::query_scalar(
         "SELECT sha FROM deploy WHERE app_id = ?1 AND status = 'success' \
          ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
-    .bind(&app.id)
+    .bind(&row.id)
     .fetch_optional(ctx.pool)
     .await?;
+
+    let port = row
+        .port
+        .ok_or_else(|| PinError::Internal(anyhow::anyhow!("app row has no port")))?;
+    let internal_port = row
+        .internal_port
+        .ok_or_else(|| PinError::Internal(anyhow::anyhow!("app row has no internal_port")))?;
+    let app = AppRecord {
+        id: row.id.clone(),
+        slug: row.slug.clone(),
+        owner_id: row.owner_id.clone(),
+        name: row.name.clone(),
+        uid: u32::try_from(row.uid)
+            .map_err(|_| PinError::Internal(anyhow::anyhow!("app uid out of range")))?,
+        port: u16::try_from(port)
+            .map_err(|_| PinError::Internal(anyhow::anyhow!("app port out of range")))?,
+        internal_port: u16::try_from(internal_port)
+            .map_err(|_| PinError::Internal(anyhow::anyhow!("app internal_port out of range")))?,
+        visibility: row.visibility,
+        moderation_state: row.moderation_state,
+        desired_state: row.desired_state,
+        paused_reason: row.paused_reason,
+        created_at: row.created_at,
+        last_deploy_sha: row.last_deploy_sha,
+        expired_at: row.expired_at,
+        downgraded_stopped_at: row.downgraded_stopped_at,
+        inactivity_notices: row.inactivity_notices,
+        downgrade_purge_warned_at: row.downgrade_purge_warned_at,
+        storage_frozen_at: row.storage_frozen_at,
+        storage_frozen_detail: row.storage_frozen_detail,
+        always_on: row.always_on != 0,
+        access_mode: row.access_mode,
+        access_hash: row.access_hash,
+        access_version: row.access_version,
+        adults_only: row.adults_only != 0,
+        notify_owner: row.notify_owner != 0,
+        notify_token_gen: row.notify_token_gen,
+        preview_sha: row.preview_sha,
+        preview_updated_at: row.preview_updated_at,
+        preview_port: row
+            .preview_port
+            .map(|value| {
+                u16::try_from(value)
+                    .map_err(|_| PinError::Internal(anyhow::anyhow!("preview port out of range")))
+            })
+            .transpose()?,
+        preview_internal_port: row
+            .preview_internal_port
+            .map(|value| {
+                u16::try_from(value)
+                    .map_err(|_| PinError::Internal(anyhow::anyhow!("preview port out of range")))
+            })
+            .transpose()?,
+        browser_telemetry: row.browser_telemetry != 0,
+        platform: row.platform,
+        noite_project_id: row.noite_project_id,
+        migration_state: row.migration_state,
+        migration_operation_id: row.migration_operation_id,
+    };
 
     let pointer_key = format!("fleets/{}/deploy/current.json", app.slug);
     let pointer = ctx
         .source_store
-        .fetch_bounded(&pointer_key, 1024 * 1024)
+        .fetch_bounded_memory(&pointer_key, 1024 * 1024)
         .await;
     let (pointer_sha, pointer_prefix, manifest_key, manifest_sha, d1) = match pointer {
         Ok((bytes, fetched)) => {
@@ -2134,7 +2290,7 @@ async fn build_metadata(
             let manifest_key = format!("fleets/{}/{prefix}/manifest.json", app.slug);
             let manifest = ctx
                 .source_store
-                .fetch_bounded(&manifest_key, 16 * 1024 * 1024)
+                .fetch_bounded_memory(&manifest_key, 16 * 1024 * 1024)
                 .await?;
             let manifest_value: serde_json::Value = serde_json::from_slice(&manifest.0)
                 .map_err(|error| PinError::Internal(error.into()))?;
@@ -2180,43 +2336,7 @@ async fn build_metadata(
             bucket: ctx.source_store.locator().bucket.clone(),
             fleet_prefix: format!("fleets/{}/", app.slug),
         },
-        app: AppRecord {
-            id: app.id.clone(),
-            slug: app.slug.clone(),
-            owner_id: app.owner_id.clone(),
-            name: app.name.clone(),
-            uid: app.uid,
-            port: app.port,
-            internal_port: app.internal_port,
-            visibility: app.visibility.as_str().to_string(),
-            moderation_state: app.moderation_state.as_str().to_string(),
-            desired_state: app.desired_state.as_str().to_string(),
-            paused_reason: app.paused_reason.clone(),
-            created_at: app.created_at,
-            last_deploy_sha: app.last_deploy_sha.clone(),
-            expired_at: marker.2,
-            downgraded_stopped_at: marker.3,
-            inactivity_notices: marker.4,
-            downgrade_purge_warned_at: marker.5,
-            storage_frozen_at: marker.6,
-            storage_frozen_detail: marker.7.clone(),
-            always_on: app.always_on,
-            access_mode: app.access_mode.as_str().to_string(),
-            access_hash: app.access_hash.clone(),
-            access_version: app.access_version,
-            adults_only: app.adults_only,
-            notify_owner: app.notify_owner,
-            notify_token_gen: app.notify_token_gen,
-            preview_sha: app.preview_sha.clone(),
-            preview_updated_at: app.preview_updated_at,
-            preview_port: app.preview_port,
-            preview_internal_port: app.preview_internal_port,
-            browser_telemetry: app.browser_telemetry,
-            platform: app.platform.as_str().to_string(),
-            noite_project_id: app.noite_project_id.clone(),
-            migration_state: marker.0,
-            migration_operation_id: marker.1,
-        },
+        app,
         owner: OwnerRecord {
             id: owner.0,
             email: owner.1,

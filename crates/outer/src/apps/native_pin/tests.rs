@@ -421,6 +421,27 @@ fn dest_bytes(fx: &Fixture, key: &str) -> Vec<u8> {
         .clone()
 }
 
+fn decrypted_metadata(fx: &Fixture, manifest: &PinManifest) -> Metadata {
+    let protection = manifest
+        .metadata
+        .protection
+        .as_ref()
+        .expect("metadata is protected");
+    let bytes = dest_bytes(fx, &manifest.metadata.key);
+    let plaintext = crate::secrets::decrypt(
+        &fx.secrets_key,
+        &protection.app_id,
+        &protection.aad_name,
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        super::super::export::store::sha256_hex(&plaintext),
+        protection.plaintext_sha256
+    );
+    serde_json::from_slice(&plaintext).unwrap()
+}
+
 fn manifest(fx: &Fixture) -> PinManifest {
     let key = destination_key(
         &pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id),
@@ -501,7 +522,8 @@ async fn pins_the_certified_source_with_restore_guarantees_and_no_plaintext() {
     // Metadata carries the encrypted app-secret ciphertext only.
     let metadata_bytes = dest_bytes(&fx, &manifest.metadata.key);
     assert!(!String::from_utf8_lossy(&metadata_bytes).contains("plain-secret"));
-    let metadata: Metadata = serde_json::from_slice(&metadata_bytes).unwrap();
+    assert!(manifest.metadata.protection.is_some());
+    let metadata = decrypted_metadata(&fx, &manifest);
     assert_eq!(metadata.format, METADATA_FORMAT);
     assert_eq!(metadata.operation_id, fx.operation.operation_id);
     assert_eq!(metadata.app.id, fx.app.id);
@@ -980,4 +1002,87 @@ async fn a_mirror_without_a_wal_manifest_fails_closed() {
     let error = pin(&fx).await.unwrap_err();
     assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
     assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn metadata_reloads_the_app_row_after_the_caller_snapshot() {
+    let fx = fixture(true).await;
+    sqlx::query(
+        "UPDATE app SET name = 'fresh-name', access_mode = 'pin', \
+                        access_hash = 'fresh-hash', access_version = 9, \
+                        always_on = 1 WHERE id = ?1",
+    )
+    .bind(&fx.app.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    // fx.app is the pre-update snapshot; the pin must not use it.
+    let pinned = pin(&fx).await.unwrap();
+    let metadata = decrypted_metadata(&fx, &manifest(&fx));
+    assert_eq!(metadata.app.name.as_deref(), Some("fresh-name"));
+    assert_eq!(metadata.app.access_mode, "pin");
+    assert_eq!(metadata.app.access_hash.as_deref(), Some("fresh-hash"));
+    assert_eq!(metadata.app.access_version, 9);
+    assert!(metadata.app.always_on);
+    assert_eq!(pinned.receipt.operation_id, fx.operation.operation_id);
+}
+
+#[tokio::test]
+async fn a_corrupt_app_secret_ciphertext_fails_the_pin() {
+    let fx = fixture(true).await;
+    sqlx::query("UPDATE app_secret SET value_enc = ?1 WHERE app_id = ?2 AND name = 'API_KEY'")
+        .bind(b"not-a-valid-ciphertext".to_vec())
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(
+        matches!(error, PinError::SecretUnreadable { ref name } if name == "API_KEY"),
+        "{error}"
+    );
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn metadata_is_encrypted_and_the_spool_is_clean() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    let manifest = manifest(&fx);
+    let protection = manifest.metadata.protection.as_ref().unwrap();
+    let ciphertext = dest_bytes(&fx, &manifest.metadata.key);
+    let text = String::from_utf8_lossy(&ciphertext);
+    assert!(!text.contains("ana@example.com"));
+    assert!(!text.contains("fresh-hash"));
+    assert!(!text.contains("plain-secret"));
+    let plaintext = crate::secrets::decrypt(
+        &fx.secrets_key,
+        &protection.app_id,
+        &protection.aad_name,
+        &ciphertext,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&plaintext).contains("ana@example.com"));
+    let leftovers: Vec<_> = std::fs::read_dir(&fx.spool_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "pin spool must be empty after success"
+    );
+}
+
+#[tokio::test]
+async fn the_memory_fetch_honours_its_hard_limit() {
+    let store = TransferStore::memory(locator("limits"));
+    store.put_bytes("small", b"abcdef", &[]).await.unwrap();
+    let error = store.fetch_bounded_memory("small", 3).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::apps::export::store::TransferError::ReadLimit { .. }
+        ),
+        "{error}"
+    );
 }
