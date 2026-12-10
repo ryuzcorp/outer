@@ -16,24 +16,21 @@
 //! proof), so no deploy, commit, rollback, wake or concurrent rename
 //! interleaves it. Inside:
 //!
-//! 0. Fast pre-check of the target (a live app refuses), then stop the
-//!    fleet first (D1/DO state is at rest in the bucket).
-//! 1. Pre-copy guard under the create lock: re-check the target has no live
-//!    app, then `INSERT OR IGNORE` the target's cleanup rows. A racing
-//!    `create_app` for the target converges here: its check (under the same
-//!    lock) sees our rows and refuses, and if its check ran first we see
-//!    its row and refuse — the claim is recorded under the lock before
-//!    either side touches the bucket. Pending cleanup rows are deliberately
-//!    ignored by this check: they are either our own abandoned attempt's
-//!    (adopted: the copy wipes the target first) or another rename's
-//!    in-flight target (serialized on the new slug's wake lock, which we
-//!    hold).
+//! 0. Fast pre-check of the target (a live app refuses). The durable
+//!    lifecycle admission then reserves the target's three exact cleanup
+//!    rows in the same immediate transaction as the operation identity, and
+//!    only after that commits is the fleet stopped.
+//! 1. Verify that reservation before the copy: the three rows, the app's
+//!    lifecycle marker and this operation's target must all still name the
+//!    same claim. A create's write transaction rechecks the rows, so it
+//!    cannot commit after the reservation; another rename refuses the
+//!    reserved target at admission. No `OR IGNORE` adoption is possible.
 //! 2. Copy both bucket prefixes old→new. The copy wipes the target prefix
-//!    first: the target was unclaimed and must be empty, so anything there
-//!    is an abandoned partial copy and wiping makes a retry converge on
-//!    identical bytes instead of mixing stale with fresh. Overwrite makes
-//!    each object converge; a retry after a crash mid-copy rewrites the
-//!    same bytes.
+//!    first: the reservation proves the target is ours and must be empty,
+//!    so anything there is an abandoned partial copy and wiping makes an
+//!    exact-key retry converge on identical bytes instead of mixing stale
+//!    with fresh. Overwrite makes each object converge; a retry after a
+//!    crash mid-copy rewrites the same bytes.
 //! 3. Move the local dirs (each `rename(2)` atomic). A fresh attempt wipes
 //!    the whole target first, so abandoned orphans never read as
 //!    already-moved; a retry after the moves started leaves missing sources
@@ -45,7 +42,7 @@
 //!    old slug, record the old slug's redirect, and insert the old
 //!    prefixes' cleanup rows. The transaction is the point of no return:
 //!    before it, a failure leaves the old identity fully intact (old
-//!    prefixes untouched, retry with any target converges); after it, the
+//!    prefixes untouched, the same exact-key retry resumes); after it, the
 //!    new identity is durable and only deletions remain.
 //! 5. Post-commit: delete the old prefixes, delete their cleanup rows, purge
 //!    both hosts' edge caches. Every step is warn-and-continue: after the
@@ -56,10 +53,10 @@
 //!
 //! Why the target rows, not wipe-first alone: wiping the target first is
 //! necessary (idempotent retries) but not sufficient — an abandoned target
-//! copy (A→B crashed, retried as A→C) would sit under an unclaimed slug
-//! until someone claims it, and `create_app` never wipes: it would inherit
-//! the stale deploy pointer and D1 state. Recording the target rows before
-//! copying makes the target unclaimable from that moment on, and the flip
+//! copy would sit under an unclaimed slug until someone claims it, and
+//! `create_app` never wipes: it would inherit the stale deploy pointer and
+//! D1 state. Reserving the target rows at admission makes the target
+//! unclaimable from that moment on, and the flip
 //! transaction atomically trades the target rows (live data, never drained)
 //! for the old rows (garbage, drained next pass). A slug with a pending
 //! cleanup row is never claimable — not by create, not by rename — and the
@@ -85,9 +82,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use sqlx::SqlitePool;
 
-use super::{
-    check_slug_preclaim, cleanup_prefixes, lock_for_rename_target, now_ms, App, CreateError,
-};
+use super::{check_slug_preclaim, cleanup_prefixes, now_ms, App, CreateError};
 use crate::fleet::manager::FleetManager;
 use crate::git::{GitConfig, GitSync};
 use crate::store::Store;
@@ -161,6 +156,11 @@ pub enum RenameError {
     PreviewActive(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+    /// A live move, retained source, incident, or another suspended lifecycle
+    /// operation refuses this rename before any stop, target claim or prefix
+    /// effect.
+    #[error(transparent)]
+    Refused(#[from] crate::apps::lifecycle::Refusal),
 }
 
 fn internal(err: impl Into<anyhow::Error>) -> RenameError {
@@ -404,6 +404,25 @@ pub async fn drain_prefix_cleanup(
         if pending.is_empty() {
             continue;
         }
+        // A suspended lifecycle operation owns this slug or names it as a
+        // rename target. Its rows are the claim and its retry may still copy
+        // into them; never let the generic drain delete that data or the
+        // claim out from under it.
+        let held: Option<String> = sqlx::query_scalar(
+            "SELECT operation_id FROM app_lifecycle_op \
+             WHERE slug = ?1 OR target_slug = ?1 LIMIT 1",
+        )
+        .bind(&slug)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(operation_id) = held {
+            tracing::warn!(
+                slug,
+                operation_id,
+                "prefix_cleanup rows name a suspended lifecycle operation; keeping the rows and data"
+            );
+            continue;
+        }
         // A live app owns this slug: its prefixes are live data, never
         // garbage. Impossible under the rename/create locking (neither
         // records a claim the other can miss), so drop just the rows and
@@ -502,6 +521,26 @@ pub async fn rename_app_with_hooks(
         return Err(RenameError::PreviewActive(old_slug.to_string()));
     }
 
+    // Durable lifecycle admission before the stop, target claim or any prefix
+    // move. A move started first refuses here; a rename admitted first is seen
+    // by migration creation/fence in its own immediate transaction. The key
+    // pins old slug, kind and target, so a retry with a different target is a
+    // conflict rather than an adoption of the abandoned copy.
+    let operation = crate::apps::lifecycle::admit(
+        pool,
+        &app.id,
+        old_slug,
+        crate::apps::lifecycle::Kind::Rename,
+        Some(new_slug),
+        None,
+    )
+    .await?;
+
+    // One live process executes the rename. A concurrent exact-key retry is
+    // refused while this one holds the kernel lock; a crash releases it and
+    // the same durable key resumes.
+    let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)?;
+
     // 1. Stop the fleet first: nothing may serve or write while the bucket
     // prefixes and local dirs move. The cached scoped credentials for the
     // old prefix go with it. Missing is a no-op.
@@ -516,35 +555,66 @@ pub async fn rename_app_with_hooks(
     };
     fail_if(hooks, RenameFailStep::AfterStop)?;
 
-    // 2. Claim the target under the create lock (see the module docs): no
-    // live app, then record the target rows so the slug is unclaimable
-    // until the flip trades them away. `OR IGNORE` adopts our own
-    // abandoned attempt's rows — the copy below wipes the target first, so
-    // the retry converges. Redirect rows never block: the flip's
-    // authoritative check deletes the target's row as it claims it.
+    // 2. Verify the target reservation taken atomically by `admit`: the three
+    // exact cleanup rows, this app's lifecycle marker, and this operation's
+    // target all still name the same claim. The rows are stable until this
+    // operation's flip (create/rename refuse them and the drain skips a live
+    // lifecycle op). A create cannot commit under the rows (its write
+    // transaction rechecks them) and another rename cannot adopt them
+    // (admission refuses a reserved target). The copy may now wipe the target.
     let [to_fleets, to_git, to_backups] = cleanup_prefixes(new_slug);
-    {
-        let _guard = lock_for_rename_target().await;
-        let live: Option<String> = sqlx::query_scalar("SELECT id FROM app WHERE slug = ?1")
-            .bind(new_slug)
+    let reserved: Vec<String> = sqlx::query_scalar(
+        "SELECT prefix FROM prefix_cleanup WHERE prefix IN (?1, ?2, ?3) ORDER BY prefix",
+    )
+    .bind(&to_fleets)
+    .bind(&to_git)
+    .bind(&to_backups)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    if reserved.len() != 3 {
+        return Err(internal(anyhow::anyhow!(
+            "rename target {new_slug:?} lost its reservation"
+        )));
+    }
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT lifecycle_operation_id FROM app WHERE id = ?1 AND slug = ?2")
+            .bind(&app.id)
+            .bind(old_slug)
             .fetch_optional(pool)
             .await
             .map_err(internal)?;
-        if live.is_some() {
-            return Err(RenameError::Taken);
-        }
-        let now = now_ms();
-        for prefix in [&to_fleets, &to_git, &to_backups] {
-            sqlx::query(
-                "INSERT OR IGNORE INTO prefix_cleanup (prefix, reason, created_at) \
-                 VALUES (?1, 'rename-target', ?2)",
-            )
-            .bind(prefix)
-            .bind(now)
-            .execute(pool)
-            .await
-            .map_err(internal)?;
-        }
+    if marker.as_deref() != Some(operation.operation_id.as_str()) {
+        return Err(internal(anyhow::anyhow!(
+            "rename operation {} no longer owns {old_slug:?}",
+            operation.operation_id
+        )));
+    }
+    let op_owner: Option<String> = sqlx::query_scalar(
+        "SELECT app_id FROM app_lifecycle_op WHERE operation_id = ?1 \
+         AND kind = 'rename' AND slug = ?2 AND target_slug = ?3",
+    )
+    .bind(&operation.operation_id)
+    .bind(old_slug)
+    .bind(new_slug)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    if op_owner.as_deref() != Some(app.id.as_str()) {
+        return Err(internal(anyhow::anyhow!(
+            "rename operation {} does not own target {new_slug:?}",
+            operation.operation_id
+        )));
+    }
+    let live: Option<String> = sqlx::query_scalar("SELECT id FROM app WHERE slug = ?1")
+        .bind(new_slug)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+    if live.is_some() {
+        return Err(internal(anyhow::anyhow!(
+            "rename target {new_slug:?} acquired a live app despite its reservation"
+        )));
     }
 
     // 3. Bucket: the repo WAL under `git/{old}/`, deploys, D1/DO cell state,
@@ -687,12 +757,15 @@ pub async fn rename_app_with_hooks(
             }
             CreateError::Internal(e) => RenameError::Internal(e),
         })?;
-    let flipped = match sqlx::query("UPDATE app SET slug = ?1 WHERE id = ?2 AND slug = ?3")
-        .bind(new_slug)
-        .bind(&app.id)
-        .bind(old_slug)
-        .execute(&mut *tx)
-        .await
+    let flipped = match sqlx::query(
+        "UPDATE app SET slug = ?1 WHERE id = ?2 AND slug = ?3 AND lifecycle_operation_id = ?4",
+    )
+    .bind(new_slug)
+    .bind(&app.id)
+    .bind(old_slug)
+    .bind(&operation.operation_id)
+    .execute(&mut *tx)
+    .await
     {
         Ok(flipped) => flipped,
         // A racing create took the new slug first: a lost race, not
@@ -706,6 +779,12 @@ pub async fn rename_app_with_hooks(
             app.id
         )));
     }
+    // The flip is the point where the new identity owns the slug; release the
+    // lifecycle admission in the same transaction. A crash before this commit
+    // leaves the suspended operation resumable by the exact old/target key.
+    crate::apps::lifecycle::finish_conn(&mut tx, &operation.operation_id, &app.id)
+        .await
+        .map_err(internal)?;
     // The old slug keeps a redirect to the new one. It never blocks a
     // claim: the flip's authoritative check above deletes the target's row
     // as it claims it, and the proxy serves a live app before consulting
@@ -942,6 +1021,187 @@ mod tests {
         super::super::check_slug_claimable(&fx.pool, slug)
             .await
             .is_ok()
+    }
+
+    #[tokio::test]
+    async fn completed_source_refuses_rename_before_any_effect() {
+        let fx = fx().await;
+        seed_app(&fx, "groceries").await;
+        let app = super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app_migration \
+             (operation_id, app_id, slug, destination, dest_project_id, phase, actor_uid, \
+              actor_host, created_at, updated_at, destination_activated_at) \
+             VALUES ('op-done', ?1, 'groceries', 'noite', 'h-1', 'completed', 1, 'test', 1, 1, 1)",
+        )
+        .bind(&app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE app SET migration_state = 'complete', migration_operation_id = 'op-done', \
+             platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = run(&fx, "groceries", "pantry", RenameHooks::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RenameError::Refused(crate::apps::lifecycle::Refusal::UnsupportedRename { .. })
+            ),
+            "{err}"
+        );
+        assert!(cleanup_rows(&fx).await.is_empty());
+        assert!(fx.store.list("fleets/pantry/").await.unwrap().is_empty());
+        assert!(super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(crate::apps::lifecycle::operation_for(&fx.pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn suspended_rename_resumes_only_the_exact_target() {
+        let fx = fx().await;
+        seed_app(&fx, "groceries").await;
+        let app = super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::apps::lifecycle::admit(
+            &fx.pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Rename,
+            Some("pantry"),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = run(&fx, "groceries", "closet", RenameHooks::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RenameError::Refused(crate::apps::lifecycle::Refusal::Conflict { .. })
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            cleanup_rows(&fx).await,
+            vec![
+                "fleets/pantry/".to_string(),
+                "git/pantry/".to_string(),
+                "outer/backups/pantry/".to_string()
+            ],
+            "the suspended rename owns its target reservation"
+        );
+        // The same exact key resumes and completes, clearing the identity in
+        // the flip transaction.
+        let out = run(&fx, "groceries", "pantry", RenameHooks::default())
+            .await
+            .unwrap();
+        assert_eq!(out.app.slug, "pantry");
+        assert!(crate::apps::lifecycle::operation_for(&fx.pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn create_cannot_take_a_target_reserved_by_a_suspended_rename() {
+        let fx = fx().await;
+        seed_app(&fx, "groceries").await;
+        let app = super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::apps::lifecycle::admit(
+            &fx.pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Rename,
+            Some("pantry"),
+            None,
+        )
+        .await
+        .unwrap();
+        let owner = super::super::ensure_account(&fx.pool, "bob@example.com")
+            .await
+            .unwrap();
+        let err = super::super::create(&fx.pool, &owner, "pantry", None, &alloc(), 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, super::super::CreateError::Taken), "{err}");
+        assert!(super::super::get_by_slug(&fx.pool, "pantry")
+            .await
+            .unwrap()
+            .is_none());
+        // The exact suspended rename still resumes and owns the target.
+        let out = run(&fx, "groceries", "pantry", RenameHooks::default())
+            .await
+            .unwrap();
+        assert_eq!(out.app.slug, "pantry");
+    }
+
+    #[tokio::test]
+    async fn another_app_cannot_adopt_a_suspended_rename_target() {
+        let fx = fx().await;
+        seed_app(&fx, "groceries").await;
+        seed_app(&fx, "cellar").await;
+        let app = super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        crate::apps::lifecycle::admit(
+            &fx.pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Rename,
+            Some("pantry"),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = run(&fx, "cellar", "pantry", RenameHooks::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RenameError::Refused(crate::apps::lifecycle::Refusal::TargetReserved { .. })
+            ),
+            "{err}"
+        );
+        assert!(super::super::get_by_slug(&fx.pool, "cellar")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            cleanup_rows(&fx).await,
+            vec![
+                "fleets/pantry/".to_string(),
+                "git/pantry/".to_string(),
+                "outer/backups/pantry/".to_string()
+            ]
+        );
+        // The original operation still owns the target.
+        let out = run(&fx, "groceries", "pantry", RenameHooks::default())
+            .await
+            .unwrap();
+        assert_eq!(out.app.slug, "pantry");
     }
 
     #[tokio::test]
@@ -1311,7 +1571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crash_after_copy_retries_to_another_slug_without_orphans() {
+    async fn crash_after_copy_refuses_another_target_and_resumes_same() {
         let fx = fx().await;
         seed_app(&fx, "groceries").await;
         // Crash after both prefixes copied, before local moves: the failed
@@ -1352,50 +1612,45 @@ mod tests {
             ]
         );
         assert!(!claimable(&fx, "pantry").await);
-        // Retry to a DIFFERENT slug converges with all data.
-        let out = run(&fx, "groceries", "cellar", RenameHooks::default())
+        // A suspended operation is tied to its exact app+slug+kind+target: a
+        // retry to another target is refused, not adopted, so its late copy
+        // can never land in another app's namespace.
+        let err = run(&fx, "groceries", "cellar", RenameHooks::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RenameError::Refused(crate::apps::lifecycle::Refusal::Conflict { .. })
+            ),
+            "{err}"
+        );
+        assert!(claimable(&fx, "cellar").await);
+        assert!(fx.store.list("fleets/cellar/").await.unwrap().is_empty());
+        // The same exact target resumes and converges with all data.
+        let out = run(&fx, "groceries", "pantry", RenameHooks::default())
             .await
             .unwrap();
-        assert_eq!(out.app.slug, "cellar");
+        assert_eq!(out.app.slug, "pantry");
         assert_eq!(
-            fx.store.get("fleets/cellar/cells/d1.sqlite").await.unwrap(),
+            fx.store.get("fleets/pantry/cells/d1.sqlite").await.unwrap(),
             Some(b"D1DATA".to_vec())
         );
         assert_eq!(
-            fx.store.get("git/cellar/main/MANIFEST.json").await.unwrap(),
+            fx.store.get("git/pantry/main/MANIFEST.json").await.unwrap(),
             Some(b"{}".to_vec())
         );
-        // The first attempt's target is still blocked-by-cleanup until the
-        // drain proves it empty; the old slug redirects (which never blocks).
-        // The successful retry's post-commit already removed its own old
-        // rows, so only the abandoned pantry copy remains.
-        assert!(!claimable(&fx, "pantry").await);
         assert!(claimable(&fx, "groceries").await);
-        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, None)
-            .await
-            .unwrap();
-        assert_eq!(drained, 3, "the abandoned pantry copy's three rows");
-        assert!(fx.store.list("fleets/pantry/").await.unwrap().is_empty());
-        assert!(fx.store.list("git/pantry/").await.unwrap().is_empty());
-        assert!(fx
-            .store
-            .list("outer/backups/pantry/")
-            .await
-            .unwrap()
-            .is_empty());
         assert!(fx.store.list("fleets/groceries/").await.unwrap().is_empty());
         assert!(cleanup_rows(&fx).await.is_empty());
-        // The abandoned target is claimable again, and provably empty: a
-        // fresh app inherits no stale deploy pointer or D1 state.
-        assert!(claimable(&fx, "pantry").await);
-        let owner = super::super::ensure_account(&fx.pool, "bob@example.com")
-            .await
-            .unwrap();
-        super::super::create(&fx.pool, &owner, "pantry", None, &alloc(), 10)
-            .await
-            .unwrap();
-        assert!(fx.store.list("fleets/pantry/").await.unwrap().is_empty());
-        assert!(fx.store.list("git/pantry/").await.unwrap().is_empty());
+        // The target is the live app now, so it is not claimable and its
+        // copied data is intact.
+        assert!(!claimable(&fx, "pantry").await);
+        assert_eq!(
+            fx.store.list("fleets/pantry/").await.unwrap().len(),
+            2,
+            "the live target owns the copied deploy and cell objects"
+        );
     }
 
     #[tokio::test]

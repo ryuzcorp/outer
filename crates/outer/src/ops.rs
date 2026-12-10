@@ -142,12 +142,21 @@ pub async fn create_app(
     let sha = match seeded {
         Ok(sha) => sha,
         Err(err) => {
-            crate::platform::cleanup_hosted_project(p.noite.as_ref(), &app).await;
-            let _ = manifest::purge(&p.store, &p.git, &p.sync, slug).await;
-            let _ = sqlx::query("DELETE FROM app WHERE id = ?1")
-                .bind(&app.id)
-                .execute(&p.pool)
-                .await;
+            if let Err(cleanup) = crate::apps::delete::cleanup_failed_create(
+                &p.pool,
+                &p.store,
+                &p.git,
+                &p.sync,
+                &p.data_dir,
+                p.noite.as_ref(),
+                &app,
+            )
+            .await
+            {
+                return Err(err.context(format!(
+                    "seeding {slug} from the template; create cleanup refused: {cleanup:#}"
+                )));
+            }
             return Err(err.context(format!("seeding {slug} from the template")));
         }
     };

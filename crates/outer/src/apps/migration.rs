@@ -342,6 +342,11 @@ pub enum CreateError {
         app_id: String,
         operation_id: Option<String>,
     },
+    #[error("app {app_id:?} is held by lifecycle operation {operation_id:?}")]
+    LifecycleHeld {
+        app_id: String,
+        operation_id: String,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -361,15 +366,6 @@ pub async fn create(
     spec: &NewOperation<'_>,
     operation_id: Option<&str>,
 ) -> Result<Operation, CreateError> {
-    let app: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT slug, migration_state, migration_operation_id FROM app WHERE id = ?1",
-    )
-    .bind(spec.app_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some((slug, marker_state, marker_operation)) = app else {
-        return Err(CreateError::UnknownApp(spec.app_id.to_string()));
-    };
     if !spec.dest_labels.is_object() {
         return Err(CreateError::InvalidLabels);
     }
@@ -386,34 +382,59 @@ pub async fn create(
             return Ok(existing);
         }
     }
-    // A replay by id above is idempotent even while fenced; anything else must
-    // not start while the admission marker is set. A marker of `none` allows a
-    // live unfenced draft to be resumed even when a terminal row also exists.
-    if marker_state != "none" {
-        return Err(CreateError::Fenced {
-            app_id: spec.app_id.to_string(),
-            operation_id: marker_operation,
-        });
-    }
-    if let Some(existing) = resume_by_app(pool, spec.app_id).await? {
-        if let Some(id) = operation_id {
-            if existing.operation_id != id {
-                return Err(CreateError::Conflict {
-                    app_id: spec.app_id.to_string(),
-                    operation_id: existing.operation_id,
-                });
-            }
-        }
-        return Ok(existing);
-    }
-
     let id = match operation_id {
         Some(id) => id.to_string(),
         None => uuid::Uuid::new_v4().to_string(),
     };
     let now = now_ms();
     let labels = serde_json::to_string(spec.dest_labels).map_err(anyhow::Error::from)?;
-    let mut tx = pool.begin().await?;
+    // The journal creation is an immediate transaction: the app marker, a
+    // suspended lifecycle operation and the one-live-row rule are all read
+    // and enforced under the same write lock that inserts the row. A delete
+    // or rename admitted first is visible here; a move created first is
+    // visible to lifecycle admission. Neither can slip in after the other.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let app: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT slug, migration_state, migration_operation_id, lifecycle_operation_id \
+         FROM app WHERE id = ?1",
+    )
+    .bind(spec.app_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((slug, marker_state, marker_operation, lifecycle_operation)) = app else {
+        tx.rollback().await?;
+        return Err(CreateError::UnknownApp(spec.app_id.to_string()));
+    };
+    // A replay by id above is idempotent even while fenced; anything else must
+    // not start while the admission marker is set. A marker of `none` allows a
+    // live unfenced draft to be resumed even when a terminal row also exists.
+    if marker_state != "none" {
+        tx.rollback().await?;
+        return Err(CreateError::Fenced {
+            app_id: spec.app_id.to_string(),
+            operation_id: marker_operation,
+        });
+    }
+    if let Some(operation_id) = lifecycle_operation {
+        tx.rollback().await?;
+        return Err(CreateError::LifecycleHeld {
+            app_id: spec.app_id.to_string(),
+            operation_id,
+        });
+    }
+    if let Some(existing) = live_by_app(&mut *tx, spec.app_id).await? {
+        if let Some(id) = operation_id {
+            if existing.operation_id != id {
+                tx.rollback().await?;
+                return Err(CreateError::Conflict {
+                    app_id: spec.app_id.to_string(),
+                    operation_id: existing.operation_id,
+                });
+            }
+        }
+        tx.rollback().await?;
+        return Ok(existing);
+    }
     let inserted = sqlx::query(
         "INSERT INTO app_migration (operation_id, app_id, slug, destination, \
          dest_project_id, dest_labels, phase, actor_uid, actor_host, created_at, updated_at) \
@@ -472,13 +493,22 @@ pub async fn get(pool: &SqlitePool, operation_id: &str) -> anyhow::Result<Option
 /// The app's live (nonterminal) operation, if any. This is how a rerun without
 /// `--operation` finds what to resume.
 pub async fn resume_by_app(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option<Operation>> {
+    live_by_app(pool, app_id).await
+}
+
+/// [`resume_by_app`] on an open transaction, so journal creation can enforce
+/// the one-live rule and the lifecycle admission under the same write lock.
+async fn live_by_app<'e, E>(executor: E, app_id: &str) -> anyhow::Result<Option<Operation>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     let row: Option<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {OPERATION_COLS} FROM app_migration \
          WHERE app_id = ?1 AND phase NOT IN ({TERMINAL_PHASES}) \
          ORDER BY created_at DESC, rowid DESC LIMIT 1"
     )))
     .bind(app_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     row.map(OperationRow::into_operation).transpose()
 }
@@ -499,8 +529,11 @@ pub async fn latest_by_app(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Op
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     Open,
-    /// New mutations are refused. `operation_id` is the latest journal row for
-    /// the app (absent only if the marker was set outside this module).
+    /// New mutations are refused. `operation_id` is the app's live lifecycle
+    /// operation when one is admitted, else the latest migration journal row
+    /// (absent only if a marker was set outside this module). The id is always
+    /// a real row id from `app_lifecycle_op` or `app_migration`; it is never a
+    /// value written into `migration_operation_id` by a non-migration caller.
     Fenced {
         operation_id: Option<String>,
     },
@@ -508,14 +541,21 @@ pub enum Admission {
 
 /// Read the durable marker. `Ok(None)` means the app does not exist.
 pub async fn admission(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option<Admission>> {
-    let marker: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
-            .bind(app_id)
-            .fetch_optional(pool)
-            .await?;
-    let Some((state, marker_operation)) = marker else {
+    let marker: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT migration_state, migration_operation_id, lifecycle_operation_id \
+         FROM app WHERE id = ?1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((state, marker_operation, lifecycle_operation)) = marker else {
         return Ok(None);
     };
+    if let Some(operation_id) = lifecycle_operation {
+        return Ok(Some(Admission::Fenced {
+            operation_id: Some(operation_id),
+        }));
+    }
     if state == "none" {
         return Ok(Some(Admission::Open));
     }
@@ -837,6 +877,11 @@ pub enum TransitionError {
     ImportKeyMismatch { current: String, requested: String },
     #[error("the journal already holds a different import receipt")]
     ImportReceiptConflict,
+    #[error("app {app_id:?} is held by lifecycle operation {operation_id:?}")]
+    LifecycleHeld {
+        app_id: String,
+        operation_id: String,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -987,9 +1032,25 @@ pub async fn set_fence(
             "fence CAS lost for {operation_id}"
         )));
     }
+    // A delete, rename or switch admitted before this fence owns the app until
+    // its exact operation completes. Refuse inside the same immediate
+    // transaction instead of fencing under it; the caller can resume the move
+    // only after the lifecycle operation finishes.
+    let lifecycle: Option<String> = sqlx::query_scalar(
+        "SELECT lifecycle_operation_id FROM app WHERE id = ?1 AND lifecycle_operation_id IS NOT NULL",
+    )
+    .bind(&op.app_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(operation_id) = lifecycle {
+        return Err(TransitionError::LifecycleHeld {
+            app_id: op.app_id.clone(),
+            operation_id,
+        });
+    }
     let marked = sqlx::query(
         "UPDATE app SET migration_state = 'migrating', migration_operation_id = ?1 \
-         WHERE id = ?2 AND migration_state = 'none'",
+         WHERE id = ?2 AND migration_state = 'none' AND lifecycle_operation_id IS NULL",
     )
     .bind(operation_id)
     .bind(&op.app_id)
@@ -2325,7 +2386,8 @@ pub async fn acquire_write_lease(
         "INSERT INTO app_write_lease \
          (id, app_id, operation_id, instance_id, purpose, acquired_at, heartbeat_at, expires_at) \
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7 \
-         WHERE EXISTS (SELECT 1 FROM app WHERE id = ?2 AND migration_state = 'none')",
+         WHERE EXISTS (SELECT 1 FROM app WHERE id = ?2 AND migration_state = 'none' \
+                       AND lifecycle_operation_id IS NULL)",
     )
     .bind(&id)
     .bind(app_id)

@@ -15,6 +15,7 @@ pub(crate) mod data_intent;
 pub mod delete;
 pub mod domains;
 pub mod export;
+pub mod lifecycle;
 pub(crate) mod local;
 pub mod migration;
 pub mod rename;
@@ -122,16 +123,6 @@ pub(crate) async fn check_slug_preclaim(pool: &SqlitePool, slug: &str) -> Result
 /// slug, uids and ports must not interleave with itself.
 static CREATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-/// The rename's pre-copy guard runs under the same lock: recording the
-/// target's cleanup rows and checking the target unclaimed must not
-/// interleave with a create's check-then-insert for the same slug. Held
-/// only for two indexed statements, and never while holding app locks in
-/// the other direction (create and delete take no per-app locks under it),
-/// so no lock cycle.
-pub(crate) async fn lock_for_rename_target() -> tokio::sync::MutexGuard<'static, ()> {
-    CREATE_LOCK.lock().await
-}
 
 /// Who may open the app. Unlisted hides it from search engines; the pages
 /// themselves stay reachable to anyone with the link.
@@ -585,6 +576,11 @@ async fn create_inner(
     app_limit: u64,
     now: i64,
 ) -> Result<App, CreateError> {
+    // The commit-time claim check, inside the same immediate-write transaction
+    // as the insert: a rename's admission may have reserved the target after
+    // the caller's fast precheck, and a plain precheck outside this write is
+    // not enough for the check-then-insert race across processes.
+    check_slug_claimable_conn(conn, slug).await?;
     // The plan quota re-checked under the lock AND the write transaction: an
     // earlier check races with concurrent creates, so the count here is the
     // one that counts — across processes, not just tasks.
@@ -753,19 +749,26 @@ pub async fn claim_preview_ports(
 /// whether a row was deleted: `false` means a concurrent delete won the row
 /// (missing rows are otherwise untouched).
 ///
-/// Crash-safety comes from `prefix_cleanup`, not from here: a crashed or
-/// in-flight delete or rename leaves pending cleanup rows behind, and the
-/// claim check refuses any slug with one until the maintenance drain deletes
-/// the leftover prefixes. One transaction: the row and the redirect cleanup
-/// commit together, so a dropped redirect never strands a live app without
-/// one and vice versa.
+/// This is the row-only path (platform compensation, repair). It refuses the
+/// same lifecycle holds as [`delete::delete_app`], in one immediate
+/// transaction with the row delete, so a retained moved source or an open
+/// incident cannot lose its row through this bypass. An admitted purge uses
+/// [`delete_row_admitted`].
+///
+/// Crash-safety for prefixes comes from `prefix_cleanup` on rename and from
+/// the caller's admitted lifecycle row on delete; one transaction here keeps
+/// the row and redirect cleanup together.
 pub async fn delete_row(pool: &SqlitePool, app_id: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM app WHERE id = ?1")
         .bind(app_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
-    let Some(slug) = slug else { return Ok(false) };
-    let mut tx = pool.begin().await?;
+    let Some(slug) = slug else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    lifecycle::screen_conn(&mut tx, app_id, &slug, lifecycle::Kind::Purge, None).await?;
     let deleted = sqlx::query("DELETE FROM app WHERE id = ?1")
         .bind(app_id)
         .execute(&mut *tx)
@@ -780,6 +783,20 @@ pub async fn delete_row(pool: &SqlitePool, app_id: &str) -> anyhow::Result<bool>
         .await?;
     tx.commit().await?;
     Ok(deleted > 0)
+}
+
+/// Finish an admitted purge: delete the row inside the caller's operation
+/// transaction and drop its lifecycle identity only after the exact
+/// app/slug/key matched.
+pub(crate) async fn delete_row_admitted(
+    pool: &SqlitePool,
+    app_id: &str,
+    operation_id: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let deleted = lifecycle::delete_admitted_conn(&mut tx, app_id, operation_id).await?;
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 /// The app with `slug`, if any.
@@ -1081,6 +1098,29 @@ mod tests {
             }
         }
         assert_eq!(wins, 1, "exactly one concurrent create wins the slug");
+    }
+
+    #[tokio::test]
+    async fn create_inner_refuses_a_prefix_reserved_after_the_precheck() {
+        let (_dir, pool, owner) = setup().await;
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO prefix_cleanup (prefix, reason, created_at) \
+             VALUES ('fleets/pantry/', 'rename-target', 1)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let err = create_inner(&mut conn, &owner, "pantry", None, &alloc(), 10, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CreateError::Taken), "{err}");
+        sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+        assert!(get_by_slug(&pool, "pantry").await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -799,9 +799,13 @@ pub fn refuse_switch(slug: &str) -> anyhow::Error {
 pub async fn switch_to_native(
     pool: &SqlitePool,
     noite: Option<&NoitePlatform>,
+    data_dir: &std::path::Path,
     app: &mut crate::apps::App,
 ) -> anyhow::Result<()> {
-    if let Some(hosted_id) = app.noite_project_id.clone() {
+    // Read-only preflight before admission: a missing client or sealed hosted
+    // env refuses without creating a lifecycle row. Only the hosted delete
+    // below is an effect.
+    let cleanup = if let Some(hosted_id) = app.noite_project_id.clone() {
         let Some(n) = noite else {
             anyhow::bail!(
                 "{:?} has hosted project {hosted_id:?}: configure the Noite client (OUTER_NOITE_GRANT_FILE) so the switch can delete it, not orphan it",
@@ -831,6 +835,29 @@ pub async fn switch_to_native(
                 app.slug
             ),
         }
+        Some((n, project))
+    } else {
+        None
+    };
+
+    // A switch deletes the hosted destination and can destroy a moved source's
+    // only live copy. Take the same durable lifecycle identity and process run
+    // lock as delete, so a live move refuses here and a retained/uncertain
+    // source stays fail-closed. A crash leaves this exact operation resumable;
+    // it is not silently retried by another owner.
+    let operation = crate::apps::lifecycle::admit(
+        pool,
+        &app.id,
+        &app.slug,
+        crate::apps::lifecycle::Kind::Switch,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    if let Some((n, project)) = cleanup {
         match n.delete_project(&project).await {
             Ok(()) => {}
             // Already gone (an out-of-band delete, or a retry after the row
@@ -840,10 +867,25 @@ pub async fn switch_to_native(
             Err(err) => return Err(anyhow::anyhow!("deleting the hosted project: {err:#}")),
         }
     }
-    sqlx::query("UPDATE app SET platform = 'native', noite_project_id = NULL WHERE id = ?1")
-        .bind(&app.id)
-        .execute(pool)
-        .await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let updated = sqlx::query(
+        "UPDATE app SET platform = 'native', noite_project_id = NULL \
+         WHERE id = ?1 AND lifecycle_operation_id = ?2",
+    )
+    .bind(&app.id)
+    .bind(&operation.operation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        anyhow::bail!(
+            "app {:?} changed under switch operation {:?}",
+            app.slug,
+            operation.operation_id
+        );
+    }
+    crate::apps::lifecycle::finish_conn(&mut tx, &operation.operation_id, &app.id).await?;
+    tx.commit().await?;
     crate::platform::policy::forget_app(pool, &app.id).await?;
     app.platform = PlatformKind::Native;
     app.noite_project_id = None;
@@ -1327,11 +1369,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switch_to_native_refuses_a_retained_or_live_move() {
+        let (dir, pool) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        sqlx::query(
+            "INSERT INTO app_migration \
+             (operation_id, app_id, slug, destination, dest_project_id, phase, actor_uid, \
+              actor_host, created_at, updated_at, destination_activated_at) \
+             VALUES ('op-done', ?1, 'groceries', 'noite', 'h-1', 'completed', 1, 'test', 1, 1, 1)",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE app SET migration_state = 'complete', migration_operation_id = 'op-done', \
+             platform = 'noite', noite_project_id = NULL WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut kept = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = switch_to_native(&pool, None, dir.path(), &mut kept)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot be switched back"),
+            "{err:#}"
+        );
+        assert_eq!(kept.noite_project_id, None);
+        // A live move refuses before any hosted effect.
+        sqlx::query(
+            "UPDATE app SET migration_state = 'none', migration_operation_id = NULL WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_migration \
+             (operation_id, app_id, slug, destination, phase, actor_uid, actor_host, \
+              created_at, updated_at) \
+             VALUES ('op-live', ?1, 'groceries', 'artifact', 'started', 1, 'test', 2, 2)",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = switch_to_native(&pool, None, dir.path(), &mut kept)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("live migration"), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn switch_to_native_clears_the_row_and_the_copy() {
-        let (_dir, pool) = setup().await;
+        let (dir, pool) = setup().await;
         // A native app with no hosted id clears trivially, no client needed.
         let mut app = make_app(&pool, "groceries").await;
-        switch_to_native(&pool, None, &mut app).await.unwrap();
+        switch_to_native(&pool, None, dir.path(), &mut app)
+            .await
+            .unwrap();
         assert_eq!(app.platform, PlatformKind::Native);
         assert_eq!(app.noite_project_id, None);
         // A row that already reads `noite` but names no hosted id also
@@ -1346,7 +1448,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(app.platform, PlatformKind::Noite);
-        switch_to_native(&pool, None, &mut app).await.unwrap();
+        switch_to_native(&pool, None, dir.path(), &mut app)
+            .await
+            .unwrap();
         assert_eq!(app.platform, PlatformKind::Native);
         assert_eq!(app.noite_project_id, None);
         let row = crate::apps::get_by_slug(&pool, "groceries")
@@ -1359,7 +1463,7 @@ mod tests {
 
     #[tokio::test]
     async fn switch_to_native_refuses_to_orphan_without_a_client() {
-        let (_dir, pool) = setup().await;
+        let (dir, pool) = setup().await;
         let app = make_app(&pool, "groceries").await;
         sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1")
             .bind(&app.id)
@@ -1370,14 +1474,21 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let err = switch_to_native(&pool, None, &mut app).await.unwrap_err();
+        let err = switch_to_native(&pool, None, dir.path(), &mut app)
+            .await
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("OUTER_NOITE_GRANT_FILE"),
             "{err:#}"
         );
-        // Refused means untouched: the row and the copy keep the id.
+        // Refused means untouched: the row and the copy keep the id, and the
+        // read-only preflight left no lifecycle row to abandon.
         assert_eq!(app.platform, PlatformKind::Noite);
         assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
+        assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
         let row = crate::apps::get_by_slug(&pool, "groceries")
             .await
             .unwrap()
@@ -1557,7 +1668,7 @@ mod tests {
     /// failed) is done, not an error: the switch still clears the row.
     #[tokio::test]
     async fn switch_to_native_treats_a_missing_hosted_project_as_done() {
-        let (_dir, pool) = setup().await;
+        let (dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let api_base = stub_noite(deleted.clone(), "[]").await;
         let noite = NoitePlatform::for_tests(&api_base);
@@ -1573,7 +1684,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        switch_to_native(&pool, Some(&noite), &mut app)
+        switch_to_native(&pool, Some(&noite), dir.path(), &mut app)
             .await
             .unwrap();
         assert_eq!(app.platform, PlatformKind::Native);
@@ -1687,7 +1798,7 @@ mod tests {
     /// return, so a switch back is refused while env/secrets exist.
     #[tokio::test]
     async fn switch_to_native_refuses_when_hosted_env_exists() {
-        let (_dir, pool) = setup().await;
+        let (dir, pool) = setup().await;
         let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let api_base = stub_noite(
             deleted.clone(),
@@ -1705,12 +1816,16 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let err = switch_to_native(&pool, Some(&noite), &mut app)
+        let err = switch_to_native(&pool, Some(&noite), dir.path(), &mut app)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("hosted env/secrets"), "{err:#}");
         assert!(deleted.lock().await.is_empty(), "nothing was deleted");
         assert_eq!(app.platform, PlatformKind::Noite);
+        assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Compensation is best-effort: even when the hosted delete fails (500

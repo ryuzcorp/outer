@@ -71,6 +71,11 @@ pub enum DeleteError {
     NotFound(String),
     #[error("confirm {1:?} does not match the slug {0:?}: pass the slug exactly to delete it")]
     ConfirmMismatch(String, String),
+    /// A live move, a completed source under the global retention lock, an
+    /// open incident, or another suspended lifecycle operation refuses this
+    /// delete before any prefix, local or external effect.
+    #[error(transparent)]
+    Refused(#[from] crate::apps::lifecycle::Refusal),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -144,6 +149,32 @@ pub async fn delete_app(
             confirm.to_string(),
         ));
     }
+    // Before the first effect — even the preview-row clear or fleet stop —
+    // take the durable lifecycle identity and refuse a live move, a completed
+    // source under the global retention lock, or an open incident. A retry
+    // after a crash resumes this exact app+slug+kind; it is never a TTL or a
+    // manual lock clear.
+    let operation = match crate::apps::lifecycle::admit(
+        pool,
+        &app.id,
+        &app.slug,
+        crate::apps::lifecycle::Kind::Purge,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(operation) => operation,
+        Err(crate::apps::lifecycle::Refusal::UnknownApp(_)) => {
+            return Err(DeleteError::NotFound(slug.to_string()))
+        }
+        Err(err) => return Err(DeleteError::Refused(err)),
+    };
+    // One live process executes the operation. A second exact-key retry is
+    // refused while this one runs; a crash releases the kernel lock and the
+    // next retry resumes the same durable row.
+    let _run = crate::apps::lifecycle::RunGuard::acquire(&cfg.data_dir, &operation.operation_id)
+        .map_err(DeleteError::Refused)?;
     // Clear the preview columns before stopping anything: a preview request
     // that queued behind the stop re-reads the row under the preview wake
     // lock and bails once no preview is named, instead of respawning the
@@ -274,7 +305,7 @@ pub async fn delete_app(
         .await
         .map_err(internal)?;
     }
-    if !crate::apps::delete_row(pool, &app.id)
+    if !crate::apps::delete_row_admitted(pool, &app.id, &operation.operation_id)
         .await
         .map_err(internal)?
     {
@@ -295,6 +326,50 @@ pub async fn delete_app(
     Ok(DeleteOutput {
         slug: slug.to_string(),
     })
+}
+
+/// Compensate a failed create without bypassing lifecycle ownership. The
+/// transient row is admitted as an ordinary purge first (so a move/rename that
+/// started in the interim refuses), then the hosted project, Git prefix and
+/// row are removed under that exact operation and process run lock. The row
+/// and operation are deleted together; the FK cascade then leaves no orphan
+/// operation if anything else ever removes the row.
+pub async fn cleanup_failed_create(
+    pool: &SqlitePool,
+    store: &Store,
+    git: &GitConfig,
+    sync: &GitSync,
+    data_dir: &std::path::Path,
+    noite: Option<&crate::platform::NoitePlatform>,
+    app: &crate::apps::App,
+) -> anyhow::Result<()> {
+    // A create compensation never adopts an existing suspension, even the
+    // same app+slug+purge key: the owner's full delete must finish that
+    // operation with its complete effect set. A fresh requested id makes an
+    // existing key a Conflict and leaves its row/op untouched.
+    let requested = uuid::Uuid::new_v4().to_string();
+    let operation = match crate::apps::lifecycle::admit(
+        pool,
+        &app.id,
+        &app.slug,
+        crate::apps::lifecycle::Kind::Purge,
+        None,
+        Some(&requested),
+    )
+    .await
+    {
+        Ok(operation) => operation,
+        // The row is already gone: compensation is done, not a cleanup error.
+        Err(crate::apps::lifecycle::Refusal::UnknownApp(_)) => return Ok(()),
+        Err(err) => return Err(anyhow::Error::from(err)),
+    };
+    let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)?;
+    crate::platform::cleanup_hosted_project(noite, app).await;
+    // The prefix purge was best-effort in the original create compensation;
+    // keep that, but never touch it before admission.
+    let _ = manifest::purge(store, git, sync, &app.slug).await;
+    crate::apps::delete_row_admitted(pool, &app.id, &operation.operation_id).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -330,6 +405,315 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A completed move keeps its source under the global retention lock:
+    /// delete refuses before the preview clear, stop or prefix deletion, and
+    /// leaves the source object and row untouched. The sweep sees the same
+    /// typed refusal and skips instead of purging.
+    #[tokio::test]
+    async fn delete_refuses_retained_source_before_any_effect() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        store
+            .put("fleets/groceries/cell/1", b"state".to_vec())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app_migration \
+             (operation_id, app_id, slug, destination, dest_project_id, phase, actor_uid, \
+              actor_host, created_at, updated_at, destination_activated_at) \
+             VALUES ('op-done', ?1, 'groceries', 'noite', 'h-1', 'completed', 1, 'test', 1, 1, 1)",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE app SET migration_state = 'complete', migration_operation_id = 'op-done', \
+             platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
+            .lock_owned()
+            .await;
+        let deps = DeleteDeps {
+            pool: &pool,
+            store: &store,
+            git: &git,
+            sync: &sync,
+            fleets: None,
+            noite: None,
+        };
+        let cfg = DeleteConfig {
+            data_dir: dir.path().to_path_buf(),
+            cgroups: None,
+            apps_domain: "outer.localhost".to_string(),
+            cache_purge: None,
+        };
+        let err = delete_app(
+            &deps,
+            &cfg,
+            "groceries",
+            "groceries",
+            DeleteLocks {
+                deploy: &deploy,
+                rollback: None,
+                wake: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DeleteError::Refused(crate::apps::lifecycle::Refusal::RetentionLocked { .. })
+            ),
+            "{err}"
+        );
+        assert!(store
+            .get("fleets/groceries/cell/1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A suspended delete is resumed by the same app+slug+kind, not by a TTL
+    /// or a broad lock clear, and its late row effect cannot hit a reused
+    /// slug because the row is still present until the operation completes.
+    #[tokio::test]
+    async fn delete_resumes_the_exact_suspended_operation() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        let admitted = crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
+            .lock_owned()
+            .await;
+        let deps = DeleteDeps {
+            pool: &pool,
+            store: &store,
+            git: &git,
+            sync: &sync,
+            fleets: None,
+            noite: None,
+        };
+        let cfg = DeleteConfig {
+            data_dir: dir.path().to_path_buf(),
+            cgroups: None,
+            apps_domain: "outer.localhost".to_string(),
+            cache_purge: None,
+        };
+        delete_app(
+            &deps,
+            &cfg,
+            "groceries",
+            "groceries",
+            DeleteLocks {
+                deploy: &deploy,
+                rollback: None,
+                wake: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_ne!(admitted.source_key, "");
+    }
+
+    /// A second live retry is refused before any effect. Only the process
+    /// holding the kernel lock runs; dropping it (a crash) lets the exact
+    /// durable key resume.
+    #[tokio::test]
+    async fn concurrent_delete_retry_is_refused_until_the_run_guard_drops() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        store
+            .put("fleets/groceries/cell/1", b"state".to_vec())
+            .await
+            .unwrap();
+        let operation = crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let run =
+            crate::apps::lifecycle::RunGuard::acquire(dir.path(), &operation.operation_id).unwrap();
+        let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
+            .lock_owned()
+            .await;
+        let deps = DeleteDeps {
+            pool: &pool,
+            store: &store,
+            git: &git,
+            sync: &sync,
+            fleets: None,
+            noite: None,
+        };
+        let cfg = DeleteConfig {
+            data_dir: dir.path().to_path_buf(),
+            cgroups: None,
+            apps_domain: "outer.localhost".to_string(),
+            cache_purge: None,
+        };
+        let err = delete_app(
+            &deps,
+            &cfg,
+            "groceries",
+            "groceries",
+            DeleteLocks {
+                deploy: &deploy,
+                rollback: None,
+                wake: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DeleteError::Refused(crate::apps::lifecycle::Refusal::OperationLive { .. })
+            ),
+            "{err}"
+        );
+        assert!(store
+            .get("fleets/groceries/cell/1")
+            .await
+            .unwrap()
+            .is_some());
+        drop(run);
+        delete_app(
+            &deps,
+            &cfg,
+            "groceries",
+            "groceries",
+            DeleteLocks {
+                deploy: &deploy,
+                rollback: None,
+                wake: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(store
+            .get("fleets/groceries/cell/1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A create compensation takes a purge admission before touching the
+    /// hosted project, prefix or row. A rename that already owns the row makes
+    /// it refuse instead of bypassing that ownership with a raw delete.
+    #[tokio::test]
+    async fn create_compensation_refuses_another_lifecycle_owner() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        store
+            .put("fleets/groceries/cell/1", b"state".to_vec())
+            .await
+            .unwrap();
+        crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Rename,
+            Some("pantry"),
+            None,
+        )
+        .await
+        .unwrap();
+        let err = cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("different lifecycle operation"));
+        assert!(store
+            .get("fleets/groceries/cell/1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// Even the same app+slug+purge key is not adopted by create
+    /// compensation: that suspended operation belongs to the owner's full
+    /// delete, which has the complete effect set. The compensation refuses
+    /// and leaves the row, op and prefix untouched.
+    #[tokio::test]
+    async fn create_compensation_never_adopts_a_suspended_purge() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        store
+            .put("fleets/groceries/cell/1", b"state".to_vec())
+            .await
+            .unwrap();
+        let suspended = crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let before = crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let err = cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("different lifecycle operation"));
+        let after = crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.operation_id, suspended.operation_id);
+        assert_eq!(after.source_key, before.source_key);
+        assert!(store
+            .get("fleets/groceries/cell/1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     /// A `noite` row whose hosted project is unreachable still deletes

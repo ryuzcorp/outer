@@ -719,6 +719,25 @@ pub async fn delete_account(
             "To delete your account, type your email address exactly.".to_string(),
         ));
     }
+    let owned: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, slug FROM app WHERE owner_id = ?1 ORDER BY slug")
+            .bind(&id)
+            .fetch_all(deps.pool)
+            .await?;
+    // Preflight before canceling billing or deleting anything: an app with no
+    // heir that is under migration retention or an open incident must refuse
+    // the whole account deletion, not leave a half-deleted account. An app
+    // with an heir is transferred below and is not a destructive purge.
+    for (app_id, slug) in &owned {
+        if heir_for_app(deps.pool, app_id, &id).await?.is_some() {
+            continue;
+        }
+        if let Err(err) = crate::apps::lifecycle::precheck_purge(deps.pool, app_id, slug).await {
+            return Err(AccountError::internal(format!(
+                "cannot delete the account: app {slug:?} is held ({err})"
+            )));
+        }
+    }
     // Cancel every live subscription before any row is dropped (see
     // `cancel_all_live_subscriptions`): a failed list or any failed cancel
     // refuses the delete with nothing deleted. An empty list is success —
@@ -733,11 +752,6 @@ pub async fn delete_account(
     .await
     .map_err(cancel_failed)?;
     let canceled_any = !canceled.is_empty();
-    let owned: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, slug FROM app WHERE owner_id = ?1 ORDER BY slug")
-            .bind(&id)
-            .fetch_all(deps.pool)
-            .await?;
     let mut deleted_apps = Vec::with_capacity(owned.len());
     let mut transferred_apps = Vec::new();
     for (app_id, slug) in &owned {
@@ -791,6 +805,12 @@ pub async fn delete_account(
         match crate::apps::delete::delete_app(&app_deps, deps.delete_cfg, slug, slug, locks).await {
             Ok(_) => deleted_apps.push(slug.clone()),
             Err(crate::apps::delete::DeleteError::NotFound(_)) => {}
+            Err(crate::apps::delete::DeleteError::Refused(err)) => {
+                return Err(failed_after_cancel(
+                    canceled_any,
+                    AccountError::internal(format!("refusing to delete owned app {slug:?}: {err}")),
+                ));
+            }
             Err(crate::apps::delete::DeleteError::ConfirmMismatch(_, _)) => {
                 return Err(failed_after_cancel(
                     canceled_any,
