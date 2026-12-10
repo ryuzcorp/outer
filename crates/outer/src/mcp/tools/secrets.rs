@@ -141,9 +141,13 @@ async fn set_one(
         ));
     }
     let blob = secrets::encrypt(&ctx.state.secrets_key, &app.id, key, value.as_bytes());
-    let capped = secrets::set(&ctx.state.pool, &app.id, key, &blob, crate::apps::now_ms())
+    let capped = match secrets::set(&ctx.state.pool, &app.id, key, &blob, crate::apps::now_ms())
         .await
-        .map_err(internal)?;
+        .map_err(super::source_refusal)?
+    {
+        secrets::SetOutcome::Stored => false,
+        secrets::SetOutcome::Capped => true,
+    };
     if capped {
         return Err(ToolError::invalid_argument(format!(
             "{} already has the maximum {} secrets; unset one first",
@@ -185,9 +189,13 @@ async fn unset_one(ctx: &Ctx<'_>, app: &crate::apps::App, key: &str) -> Result<V
             json!({"ok": true, "applies": "next deploy"}),
         ));
     }
-    let removed = secrets::unset(&ctx.state.pool, &app.id, key)
+    let removed = match secrets::unset(&ctx.state.pool, &app.id, key)
         .await
-        .map_err(internal)?;
+        .map_err(super::source_refusal)?
+    {
+        secrets::UnsetOutcome::Removed => true,
+        secrets::UnsetOutcome::Absent => false,
+    };
     if !removed {
         return Err(ToolError::not_found(format!(
             "no secret {key:?} on {}",

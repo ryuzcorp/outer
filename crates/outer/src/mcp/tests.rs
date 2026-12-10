@@ -3439,6 +3439,125 @@ async fn secrets_cap_counts_distinct_names_and_values_stay_out_of_logs() {
     assert!(tools.contains(&"set_secret".to_string()), "{tools:?}");
 }
 
+/// A fenced native app refuses secret writes before touching the sealed row,
+/// records the refusal (never a success), and reopens after the move ends.
+#[tokio::test]
+async fn set_secret_refuses_a_fenced_app_without_auditing_success() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, first) = call(
+        &state,
+        Some(&token),
+        "set_secret",
+        json!({"app": "groceries", "key": "API_KEY", "value": "before"}),
+    )
+    .await;
+    assert_eq!(result(&first)["structuredContent"]["ok"], true);
+
+    let app = app_id(&state, "groceries").await;
+    let before: (Vec<u8>, i64) = sqlx::query_as(
+        "SELECT value_enc, updated_at FROM app_secret WHERE app_id = ?1 AND name = 'API_KEY'",
+    )
+    .bind(&app)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    let ok_before = action_rows(&state, "groceries")
+        .await
+        .iter()
+        .filter(|row| row.outcome == "ok")
+        .count();
+
+    sqlx::query(
+        "UPDATE app SET migration_state = 'migrating', \
+         migration_operation_id = 'op-test' WHERE id = ?1",
+    )
+    .bind(&app)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let (_, refused) = call(
+        &state,
+        Some(&token),
+        "set_secret",
+        json!({"app": "groceries", "key": "API_KEY", "value": "after"}),
+    )
+    .await;
+    let err = is_error(&refused);
+    assert_eq!(err["error"], "rate_limited", "{err}");
+    let (_, refused_unset) = call(
+        &state,
+        Some(&token),
+        "set_secret",
+        json!({"app": "groceries", "key": "API_KEY", "value": null}),
+    )
+    .await;
+    assert_eq!(is_error(&refused_unset)["error"], "rate_limited");
+
+    // The sealed value and the export-visible name set are untouched.
+    let after: (Vec<u8>, i64) = sqlx::query_as(
+        "SELECT value_enc, updated_at FROM app_secret WHERE app_id = ?1 AND name = 'API_KEY'",
+    )
+    .bind(&app)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM app_secret WHERE app_id = ?1")
+        .bind(&app)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(names, vec!["API_KEY".to_string()]);
+
+    // The refusals are logged as errors; no successful audit row appeared.
+    let rows = action_rows(&state, "groceries").await;
+    assert_eq!(
+        rows.iter().filter(|row| row.outcome == "ok").count(),
+        ok_before,
+        "a refusal must not add a success row"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(
+                |row| row.outcome == "error" && row.error_code.as_deref() == Some("rate_limited")
+            )
+            .count(),
+        2,
+        "both refused writes are audited as migration refusals"
+    );
+
+    // Rollback/unfence semantics: once the marker is `none` the same write
+    // succeeds and audits normally.
+    sqlx::query(
+        "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
+         WHERE id = ?1",
+    )
+    .bind(&app)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (_, reopened) = call(
+        &state,
+        Some(&token),
+        "set_secret",
+        json!({"app": "groceries", "key": "API_KEY", "value": "after"}),
+    )
+    .await;
+    assert_eq!(result(&reopened)["structuredContent"]["ok"], true);
+    assert_eq!(
+        action_rows(&state, "groceries")
+            .await
+            .iter()
+            .filter(|row| row.outcome == "ok")
+            .count(),
+        ok_before + 1,
+        "the write after the move is audited as a success"
+    );
+}
+
 /// Flip an account's plan by email.
 async fn set_plan(state: &McpState, email: &str, plan: &str) {
     sqlx::query("UPDATE user SET plan = ?1 WHERE email = ?2")

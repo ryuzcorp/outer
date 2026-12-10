@@ -682,9 +682,13 @@ async fn set_app_secret(
     }
     let blob = crate::secrets::encrypt(&mcp.secrets_key, &app.id, name, value.as_bytes());
     let now = crate::apps::now_ms();
-    let capped = crate::secrets::set(&mcp.pool, &app.id, name, &blob, now)
+    let capped = match crate::secrets::set(&mcp.pool, &app.id, name, &blob, now)
         .await
-        .map_err(crate::mcp::tools::internal)?;
+        .map_err(crate::mcp::tools::source_refusal)?
+    {
+        crate::secrets::SetOutcome::Stored => false,
+        crate::secrets::SetOutcome::Capped => true,
+    };
     if capped {
         return Err(ToolError::invalid_argument(format!(
             "{} already has the maximum {} secrets; unset one first",
@@ -727,9 +731,13 @@ async fn api_secret_delete(
                 .map_err(platform_err)?;
             return Ok(json!({"name": name, "applies": "next deploy"}));
         }
-        let removed = crate::secrets::unset(&mcp.pool, &app.id, &name)
+        let removed = match crate::secrets::unset(&mcp.pool, &app.id, &name)
             .await
-            .map_err(crate::mcp::tools::internal)?;
+            .map_err(crate::mcp::tools::source_refusal)?
+        {
+            crate::secrets::UnsetOutcome::Removed => true,
+            crate::secrets::UnsetOutcome::Absent => false,
+        };
         if !removed {
             return Err(ToolError::not_found(format!(
                 "no secret {name:?} on {}",

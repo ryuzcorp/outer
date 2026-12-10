@@ -3543,7 +3543,7 @@ mod tests {
             let capped = crate::secrets::set(&pool, "app-groceries", name, &enc, now)
                 .await
                 .unwrap();
-            assert!(!capped);
+            assert_eq!(capped, crate::secrets::SetOutcome::Stored);
         }
         let session = login(&pool, "ana@example.com").await;
         let (status, headers, body) = send(
@@ -4371,6 +4371,127 @@ mod tests {
                 "{name}: {body}"
             );
         }
+    }
+
+    /// The console's native secret routes obey the same atomic migration
+    /// fence as the MCP tool: a fenced app refuses both verbs, leaves the
+    /// sealed row and name set untouched, and records only refusals until
+    /// the move ends.
+    #[tokio::test]
+    async fn console_secrets_refuse_a_fenced_app_without_auditing_success() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let ana = login(&pool, "ana@example.com").await;
+        let path = "/api/console/apps/groceries/secrets/API_KEY";
+
+        let (status, _, _) = send(
+            &app,
+            put_json(path, &ana, serde_json::json!({"value": "before"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let before: (Vec<u8>, i64) = sqlx::query_as(
+            "SELECT value_enc, updated_at FROM app_secret \
+             WHERE app_id = 'app-groceries' AND name = 'API_KEY'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let ok_before = action_rows(&pool)
+            .await
+            .iter()
+            .filter(|(_, outcome, _)| outcome == "ok")
+            .count();
+
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', \
+             migration_operation_id = 'op-test' WHERE id = 'app-groceries'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Replacing the value is refused with the shared 429 refusal.
+        let (status, _, body) = send(
+            &app,
+            put_json(path, &ana, serde_json::json!({"value": "after"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = body.parse().unwrap();
+        assert_eq!(body["error"], "rate_limited");
+        // Deleting an existing name is refused before the DELETE.
+        let (status, _, body) = send(&app, delete_authed(path, &ana)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "rate_limited"
+        );
+        // Deleting an absent name is the same refusal, not a 404: a fenced
+        // response never reveals whether the name existed.
+        let (status, _, _) = send(
+            &app,
+            delete_authed("/api/console/apps/groceries/secrets/MISSING", &ana),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+        let after: (Vec<u8>, i64) = sqlx::query_as(
+            "SELECT value_enc, updated_at FROM app_secret \
+             WHERE app_id = 'app-groceries' AND name = 'API_KEY'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after, before, "the failed writes changed nothing");
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM app_secret WHERE app_id = 'app-groceries'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(names, vec!["API_KEY".to_string()]);
+
+        let rows = action_rows(&pool).await;
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, outcome, _)| outcome == "ok")
+                .count(),
+            ok_before,
+            "a refusal must not add a success row"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|(tool, outcome, code)| tool == "set_secret"
+                    && outcome == "error"
+                    && code.as_deref() == Some("rate_limited"))
+                .count(),
+            3,
+            "all three refused mutations are audited as refusals: {rows:?}"
+        );
+
+        // Rollback/unfence: the same write succeeds and audits normally.
+        sqlx::query(
+            "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
+             WHERE id = 'app-groceries'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, _, _) = send(
+            &app,
+            put_json(path, &ana, serde_json::json!({"value": "after"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            action_rows(&pool)
+                .await
+                .iter()
+                .filter(|(_, outcome, _)| outcome == "ok")
+                .count(),
+            ok_before + 1
+        );
     }
 
     #[tokio::test]
