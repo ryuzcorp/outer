@@ -366,10 +366,10 @@ async fn run_move_claimed(
         .ok_or_else(|| MoveError::NoOperation {
             slug: app.slug.clone(),
         })?;
-    let next = claim_operation(ctx.pool, &op.operation_id, instance).await?;
+    let mut next = claim_operation(ctx.pool, &op.operation_id, instance).await?;
     *claim = Some(next.clone());
 
-    op = ensure_imported(ctx, app, &op, &project, &receipt, &next).await?;
+    op = ensure_imported(ctx, app, &op, &project, &receipt, &mut next).await?;
     op = run_cutover(ctx, app, &op, &project, &next).await?;
     let _ = journal::release_claim(ctx.pool, &op.operation_id, &next).await;
     *claim = None;
@@ -686,7 +686,7 @@ async fn ensure_imported(
     op: &Operation,
     project: &ProjectRef,
     export_receipt: &ExportReceipt,
-    claim: &Claim,
+    claim: &mut Claim,
 ) -> Result<Operation, MoveError> {
     let project_id = project
         .noite_project_id
@@ -701,7 +701,32 @@ async fn ensure_imported(
             export_receipt,
             &import_receipt,
         )?;
-        return Ok(op.clone());
+        // The receipt is committed but the process may have died before the
+        // `imported` transition. Finish that transition under this claim
+        // instead of reporting an impossible `exported` state forever.
+        let current = journal::get(ctx.pool, &op.operation_id)
+            .await?
+            .ok_or_else(|| MoveError::NoOperation {
+                slug: app.slug.clone(),
+            })?;
+        return match current.phase {
+            Phase::Exported => journal::transition(
+                ctx.pool,
+                &op.operation_id,
+                claim,
+                Phase::Imported,
+                Some("stored import receipt verified after a crash; import phase completed"),
+            )
+            .await
+            .map_err(MoveError::Journal),
+            Phase::Imported | Phase::Activated | Phase::Completed => Ok(current),
+            phase => Err(MoveError::JournalRefused {
+                detail: format!(
+                    "operation {} is {phase} with a stored import receipt",
+                    op.operation_id
+                ),
+            }),
+        };
     }
     if op.phase != Phase::Exported {
         return Err(MoveError::JournalRefused {
@@ -722,8 +747,18 @@ async fn ensure_imported(
     let grant =
         Platform::mint_grant(ctx.noite, project, &["project:deploy"], "admin:move-import").await?;
     let deadline = Instant::now() + ctx.settings.import_deadline;
+    // The deadline default equals the owner TTL, and an operator can raise it
+    // to Noite's 3300 s ceiling; refresh the claim while replaying so a slow
+    // detached import can never lose ownership mid-flight.
+    let mut last_beat = Instant::now();
     let mut last: Option<String>;
     loop {
+        if last_beat.elapsed() >= Duration::from_secs(30) {
+            *claim = journal::heartbeat(ctx.pool, &op.operation_id, claim, CLAIM_TTL)
+                .await
+                .map_err(MoveError::Claim)?;
+            last_beat = Instant::now();
+        }
         match ctx
             .noite
             .import_artifact(&project_id, &grant.bearer, &body)

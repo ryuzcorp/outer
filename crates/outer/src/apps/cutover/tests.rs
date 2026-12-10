@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use super::*;
+use crate::apps::export::artifact::ImportReceipt;
 use crate::apps::export::export_native_app;
 use crate::apps::export::source::RuntimeLimits;
 use crate::apps::migration::{self as journal, NewOperation, Phase};
@@ -1229,4 +1230,77 @@ async fn repeated_rollback_after_activation_keeps_the_destination() {
     );
     assert_eq!(after.projects.get(&dest).unwrap().state, "held");
     assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+}
+
+#[tokio::test]
+async fn exported_with_a_stored_import_receipt_finishes_instead_of_refusing() {
+    let fx = fixture().await;
+    let op = {
+        let limits = limits();
+        let future = export_native_app(export_context(&fx, &limits), &fx.app, &fx.cfg, None);
+        let (result, ()) = tokio::join!(future, complete_stop(&fx.pool, &fx.app.id, Some(0)));
+        result.unwrap();
+        latest_operation(&fx).await
+    };
+    assert_eq!(op.phase, Phase::Exported);
+    let export: ExportReceipt = serde_json::from_str(op.receipt_json.as_deref().unwrap()).unwrap();
+    let dest = fx.server.fake.seed_project(SLUG, "held").await;
+    let installed = export
+        .objects
+        .saturating_sub(1 + u64::from(export.git.key.is_some()));
+    let import = ImportReceipt {
+        operation_key: format!("outer-import-{}", op.operation_id),
+        project_id: dest.clone(),
+        source_project_id: fx.app.id.clone(),
+        source_slug: SLUG.to_string(),
+        fence_id: export.fence_id.clone(),
+        manifest_sha256: export.manifest_sha256.clone(),
+        manifest_size: export.manifest_size,
+        project_sha256: "ab".repeat(32),
+        objects: installed,
+        bytes: export.bytes.saturating_sub(1),
+        cells: export.cells.clone(),
+        d1: export.d1.clone(),
+        git: export.git.clone(),
+        secrets_required: export.secrets.names.clone(),
+        env: Vec::new(),
+        state: "held".to_string(),
+        warnings: Vec::new(),
+    };
+    // The crash window: receipt committed, `imported` transition never ran.
+    sqlx::query(
+        "UPDATE app_migration SET import_receipt_json = ?1, import_operation_key = ?2, \
+         dest_project_id = ?3, dest_created = 1, move_host = ?4 WHERE operation_id = ?5",
+    )
+    .bind(serde_json::to_string(&import).unwrap())
+    .bind(&import.operation_key)
+    .bind(&dest)
+    .bind(HOST)
+    .bind(&op.operation_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = move_app(
+        context(&fx),
+        &mut app,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::Completed);
+    let stored = latest_operation(&fx).await;
+    assert_eq!(stored.phase, Phase::Completed);
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(
+        snap.import_calls, 0,
+        "the stored receipt must not re-import"
+    );
+    assert_eq!(snap.projects.get(&dest).unwrap().state, "active");
 }
