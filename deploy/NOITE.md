@@ -53,7 +53,10 @@ Create the shared directory on the host and mount it read-write into both
 containers (Outer binds the socket; Noite's runner dials it):
 
 ```sh
-install -d -m 0700 -o outer -g outer /run/edge-auth
+# The shipped Outer image runs as root (no USER), so root owns the socket
+# parent. A non-root image/process must own it instead (never `outer` by
+# habit: validate_socket_parent accepts root or the process euid only).
+install -d -m 0700 -o root -g root /run/edge-auth
 ```
 
 ```yaml
@@ -67,12 +70,14 @@ volumes:
 volumes:
   - /run/edge-auth:/run/edge-auth
 environment:
+  # Required: the challenge path must sit under the state prefix.
+  NOITE_STATE_PATH_PREFIX: /.outer
   NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
   NOITE_EDGE_AUTH_SECRET: ${OUTER_EDGE_AUTH_SECRET}
   NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
   NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
-  # Only when the runner and Outer run as different non-root uids; root or
-  # the runner's own uid need nothing.
+  # Only when Caddy's euid differs from the parent owner (root-run image:
+  # leave it unset). Otherwise set Outer's uid.
   NOITE_EDGE_AUTH_OWNER: <outer uid>
 ```
 
@@ -98,6 +103,15 @@ before activation. Outer enforces the local half now: with `OUTER_NOITE_EDGE`
 set, `OUTER_NOITE_EDGE_TRUSTED_UID` must equal its euid and be outside the
 tenant uid range, or the boot fails. Do not activate the forward or the hook
 until the ingress owner lands the rule and the readiness proof.
+
+**Temporary interim policy predicate.** Until `platform::policy` lands
+(OuterPolicySync PR #262), `platform/edge.rs` reads `app_hosted_policy`
+directly: missing tables/row, `generation != ready_generation` or a DB error
+denies, and custom hosts need `app_hosted_domain` at the ready generation
+plus `user.plan='pro'`. This is marked TEMPORARY in code and is replaced by
+`policy::authorize_host` + `flat_preview_matches`; do not add rules to it.
+The tables are detected once at bind, so restart Outer after applying the
+policy migration (a running process otherwise denies every decision).
 
 ## Real-wire fixture (held until the exact image is green)
 

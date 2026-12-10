@@ -263,7 +263,8 @@ pub async fn resolve_preview_host(
     Ok(found)
 }
 
-/// Which durable policy tables the policy slice created. Detected once at
+/// TEMPORARY interim policy detection for the same swap. Which durable
+/// policy tables the policy slice created. Detected once at
 /// bind time (the migration set is fixed for the process lifetime); absence
 /// is a deny, never an allow.
 #[derive(Clone, Copy, Debug)]
@@ -673,9 +674,11 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     Answer::allow()
 }
 
-/// The row's ready generation, or `None` while the policy tables are
-/// missing, the row is absent, or a transition is pending
-/// (`generation != ready_generation`). Callers deny on `None`.
+/// TEMPORARY interim predicate until `platform::policy::authorize_host`
+/// lands (OuterPolicySync PR #262): the row's ready generation, or `None`
+/// while the policy tables are missing, the row is absent, or a transition
+/// is pending (`generation != ready_generation`). Callers deny on `None`.
+/// Do not add new rules here; swap this for the policy module.
 async fn ready_policy_generation(state: &EdgeState, app: &App) -> anyhow::Result<Option<i64>> {
     if !state.policy.policy {
         return Ok(None);
@@ -1050,11 +1053,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        // The policy slice's durable tables (same shape as its migration);
-        // the edge requires a ready row, so fixtures seed one per app.
+        // Test shorthand for the policy slice's durable tables. After 0011
+        // lands db::open creates the real shape first and these IF NOT
+        // EXISTS statements are no-ops; insert_app seeds a ready row from
+        // whatever shape is present.
         for sql in [
-            "CREATE TABLE app_hosted_policy (app_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, ready_generation INTEGER NOT NULL DEFAULT 1, demote_domains INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER, last_error TEXT, updated_at INTEGER NOT NULL DEFAULT 0)",
-            "CREATE TABLE app_hosted_domain (app_id TEXT NOT NULL, hostname TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (app_id, hostname))",
+            "CREATE TABLE IF NOT EXISTS app_hosted_policy (app_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, ready_generation INTEGER NOT NULL DEFAULT 1, demote_domains INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER, last_error TEXT, updated_at INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS app_hosted_domain (app_id TEXT NOT NULL, hostname TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (app_id, hostname))",
         ] {
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
@@ -1082,14 +1087,46 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO app_hosted_policy (app_id, generation, ready_generation, demote_domains, updated_at) \
-             VALUES (?, 1, 1, 0, 0)",
+        seed_test_policy(pool, id).await;
+    }
+
+    /// Seed a ready policy row from the live table shape, so this fixture
+    /// keeps working before and after the policy slice's 0011 migration.
+    async fn seed_test_policy(pool: &SqlitePool, app_id: &str) {
+        let columns: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('app_hosted_policy')",
         )
-        .bind(id)
-        .execute(pool)
+        .fetch_all(pool)
         .await
-        .unwrap();
+        .expect("inspect app_hosted_policy");
+        let mut names = vec![
+            "app_id".to_string(),
+            "generation".to_string(),
+            "ready_generation".to_string(),
+        ];
+        let mut values = vec!["?".to_string(), "1".to_string(), "1".to_string()];
+        for (name, kind, notnull, default) in columns {
+            if names.contains(&name) || notnull == 0 || default.is_some() {
+                continue;
+            }
+            let value = if kind.to_ascii_uppercase().contains("TEXT") {
+                "''".to_string()
+            } else {
+                "0".to_string()
+            };
+            names.push(name);
+            values.push(value);
+        }
+        let sql = format!(
+            "INSERT INTO app_hosted_policy ({}) VALUES ({})",
+            names.join(", "),
+            values.join(", ")
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(app_id)
+            .execute(pool)
+            .await
+            .expect("seed app_hosted_policy");
     }
 
     async fn gate(pool: &SqlitePool, app_id: &str, mode: &str, secret: &str, adults: bool) {
@@ -1947,6 +1984,40 @@ mod tests {
         assert!(
             expiring.remember("x", REPLAY_WINDOW_SECS),
             "expired ids leave the window"
+        );
+    }
+    #[tokio::test]
+    async fn missing_policy_tables_deny_everything() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        // Simulate a boot before the policy migration: the table is absent,
+        // so detection records false and every decision is a deny.
+        sqlx::query("DROP TABLE app_hosted_policy")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let state = Arc::new(EdgeState {
+            pool: fix.pool.clone(),
+            secret: SECRET.to_string(),
+            apps_domain: "outer.test".to_string(),
+            domain: "outer.test".to_string(),
+            access_key: Some(AccessKey::test_key()),
+            age_key: Some(AgeKey::test_key()),
+            verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
+            replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
+            policy: PolicyTables {
+                policy: false,
+                domains: false,
+            },
+        });
+        let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
+        let (status, headers, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            headers
+                .get("x-noite-edge-auth-response-signature")
+                .is_some(),
+            "the denial is signed even when policy tables are absent"
         );
     }
 }
