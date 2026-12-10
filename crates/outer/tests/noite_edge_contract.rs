@@ -314,10 +314,13 @@ async fn real_wire_edge_auth_contract() {
     let (status, headers, body) = f.get(&f.host, "/").await;
     assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
     assert!(body_text(&body).contains("outer data fixture"));
+    // The edge forces every hook-authorized app response private/no-store
+    // before it leaves the origin (SPEC-V2 §4.5), open apps included, so a
+    // shared cache can never hold one visitor's response.
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),
-        None,
-        "an open app keeps its upstream cache headers"
+        Some("private, no-store"),
+        "hook-authorized origin responses are not cacheable"
     );
 
     // 2. Outer's held state is authoritative even though Noite is active.
