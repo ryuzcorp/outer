@@ -91,7 +91,7 @@ impl Phase {
     }
 
     /// The state machine, mirrored by `app_migration_transition_guard` in
-    /// migration 0013. Forward edges move one phase at a time; `rolled_back`
+    /// migration 0014. Forward edges move one phase at a time; `rolled_back`
     /// and `failed` are reachable from every active phase.
     pub fn can_advance_to(self, next: Phase) -> bool {
         matches!(

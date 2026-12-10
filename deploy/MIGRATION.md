@@ -6,7 +6,7 @@ proxy or fleet-stop change, and no export/import/cutover code yet. Nothing
 here runs unless an operator creates a journal row, and every new table starts
 empty.
 
-Migration `0013_app_migration_journal.sql` adds:
+Migration `0014_app_migration_journal.sql` adds:
 
 | Object | Purpose |
 |---|---|
