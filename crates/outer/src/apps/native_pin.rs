@@ -9,13 +9,15 @@
 //!
 //! What makes a pin trustworthy:
 //!
-//! - The operation must be a live journal row, owned by the app, at `stopped`
-//!   or `exported` — before activation. It must carry the certified
-//!   `--require-drain-proof` Preserve stop (`exit 0`), the durable admission
-//!   fence must name this operation, every admitted write lease must be gone,
-//!   no deploy or prefix cleanup may be in flight, and the shared durable
-//!   intent read (console R2, D1 and native Git) must be zero. A `held` app
-//!   alone is not a fence.
+//! - A fresh copy needs a live journal row owned by the app at `stopped` or
+//!   `exported`, before activation, with the certified `--require-drain-proof`
+//!   Preserve stop (`exit 0`), the durable admission fence naming this
+//!   operation, every admitted write lease gone, no deploy or prefix cleanup
+//!   in flight, and the shared durable intent read (console R2, D1 and native
+//!   Git) at zero. A `held` app alone is not a fence.
+//! - A valid orphan manifest left by a crash before `pin:manifest` is adopted
+//!   at any claimable non-terminal phase; it is validation plus the missing
+//!   locator, not a fresh source copy.
 //! - The pin namespace is operation-bound, operator-only and empty (or an
 //!   exact resumable subset of this same pin). Its authority and bucket must
 //!   be distinct from the journal's artifact reader; a prefix is never a
@@ -232,6 +234,16 @@ pub struct PinContext<'a> {
     pub secrets_key: &'a SecretsKey,
     /// Large-object spool on the data volume, never the OS tmpfs.
     pub spool_dir: &'a Path,
+}
+
+struct SourceCopy<'a, 'ctx> {
+    ctx: &'a PinContext<'ctx>,
+    dest_store: &'a TransferStore,
+    app: &'a App,
+    operation_id: &'a str,
+    namespace: &'a str,
+    protected: bool,
+    resumed: bool,
 }
 
 /// What one pin produced.
@@ -629,19 +641,11 @@ pub async fn pin_native_app(
         claim.clone(),
     ));
 
-    // The caller's App was loaded before the claim. Re-read it now so the
-    // platform and every metadata build use the row the fence actually owns.
-    let app = crate::apps::get_by_id(ctx.pool, &app.id)
-        .await?
-        .ok_or_else(|| PinError::Internal(anyhow::anyhow!("app {} vanished", app.id)))?;
-    if app.platform != crate::platform::PlatformKind::Native {
-        return Err(PinError::NotNative {
-            slug: app.slug.clone(),
-        });
-    }
-
     let result = async {
         // Re-read after the claim: another process may have moved the row.
+        let app = crate::apps::get_by_id(ctx.pool, &app.id)
+            .await?
+            .ok_or_else(|| PinError::Internal(anyhow::anyhow!("app {} vanished", app.id)))?;
         op = migration::get(ctx.pool, operation_id)
             .await?
             .ok_or_else(|| PinError::OperationNotFound(operation_id.to_string()))?;
@@ -654,18 +658,9 @@ pub async fn pin_native_app(
         // because the journal refuses a late claim.
         let listed_now = dest_store.list(&namespace).await?;
         if listed_now.iter().any(|key| key == &manifest_key) {
-            let receipt = adopt_orphan_manifest(
-                &ctx,
-                &app,
-                &dest_store,
-                destination,
-                &namespace,
-                operation_id,
-                &op,
-                &claim,
-                &manifest_key,
-            )
-            .await?;
+            let receipt =
+                adopt_orphan_manifest(&ctx, &app, dest_store, destination, &namespace, &op, &claim)
+                    .await?;
             return Ok(Pinned {
                 operation_id: operation_id.to_string(),
                 receipt,
@@ -689,6 +684,11 @@ pub async fn pin_native_app(
                      a first pin must use the recorded slug",
                     app.slug, op.slug
                 ),
+            });
+        }
+        if app.platform != crate::platform::PlatformKind::Native {
+            return Err(PinError::NotNative {
+                slug: app.slug.clone(),
             });
         }
         let preflight = recorded_preflight(ctx.pool, operation_id).await?;
@@ -781,7 +781,7 @@ pub async fn pin_native_app(
         // encrypted as one object so owner/collaborator emails, access hashes,
         // domain ids and secret ciphertext never sit in a readable payload.
         let metadata_object = match existing_bytes(
-            &dest_store,
+            dest_store,
             &metadata_key,
             MAX_METADATA_BYTES.saturating_add(64),
         )
@@ -822,7 +822,7 @@ pub async fn pin_native_app(
                     .put_bytes(&metadata_key, &metadata_cipher, &metadata_headers)
                     .await?;
                 let readback = readback_bounded(
-                    &dest_store,
+                    dest_store,
                     &metadata_key,
                     MAX_METADATA_BYTES.saturating_add(64),
                     stored.size,
@@ -850,18 +850,16 @@ pub async fn pin_native_app(
         // deploy/fleet documents are protected.
         for (index, (source_key, kind)) in inventory.iter().enumerate() {
             let protected = is_protected_key(&app.slug, source_key);
-            let object = copy_or_verify_source(
-                &ctx,
-                &dest_store,
-                &app,
+            let copy = SourceCopy {
+                ctx: &ctx,
+                dest_store,
+                app: &app,
                 operation_id,
-                source_key,
-                kind,
-                &namespace,
+                namespace: &namespace,
                 protected,
                 resumed,
-            )
-            .await?;
+            };
+            let object = copy_or_verify_source(&copy, source_key, kind).await?;
             if object.protection.is_some() {
                 protected_total = protected_total.saturating_add(1);
             }
@@ -891,7 +889,7 @@ pub async fn pin_native_app(
 
         // The stored Git WAL must still name exactly the copied manifest and
         // bundles before the pin becomes publishable.
-        verify_git_wal(&dest_store, &git_view, &objects).await?;
+        verify_git_wal(dest_store, &git_view, &objects).await?;
 
         // Stability gate: re-list the source and re-read Git refs after the
         // copy. A changed key set or ref map fails before the manifest exists.
@@ -910,16 +908,7 @@ pub async fn pin_native_app(
             });
         }
         let git_after = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
-        let wal_drifted = match (git_after.as_ref(), git_view.key.as_ref()) {
-            (Some(after), _) => after != &git_view,
-            (None, Some(_)) => true,
-            (None, None) => false,
-        };
-        if wal_drifted {
-            return Err(PinError::SourceChanged {
-                detail: "the Git WAL changed while the pin ran".into(),
-            });
-        }
+        require_stable_git_wal(&git_view, git_after.as_ref())?;
         require_certified_source(ctx.pool, &app, &op).await?;
         require_zero_intents(ctx.pool, &app).await?;
         heartbeat(ctx.pool, operation_id, &claim).await?;
@@ -992,7 +981,7 @@ pub async fn pin_native_app(
             .put_bytes(&manifest_key, &manifest_bytes, &manifest_headers)
             .await?;
         let readback = readback_bounded(
-            &dest_store,
+            dest_store,
             &manifest_key,
             MAX_PIN_MANIFEST_BYTES,
             stored.size,
@@ -1008,14 +997,11 @@ pub async fn pin_native_app(
         }
         record_pin_locator(
             ctx.pool,
-            operation_id,
             &claim,
             destination,
             &namespace,
-            &manifest_key,
             &readback.sha256,
             readback.size,
-            &app,
             &op,
         )
         .await?;
@@ -1187,7 +1173,7 @@ async fn heartbeat(
     migration::heartbeat(pool, operation_id, claim, CLAIM_TTL)
         .await
         .map(|_| ())
-        .map_err(|error| internal(error))
+        .map_err(internal)
 }
 
 fn spawn_heartbeat(
@@ -1201,7 +1187,7 @@ fn spawn_heartbeat(
             tokio::time::sleep(period).await;
             migration::heartbeat(&pool, &operation_id, &claim, CLAIM_TTL)
                 .await
-                .map_err(|error| internal(error))?;
+                .map_err(internal)?;
         }
     })
 }
@@ -1346,16 +1332,19 @@ fn object_from_fetched(
 }
 
 async fn copy_or_verify_source(
-    ctx: &PinContext<'_>,
-    dest_store: &TransferStore,
-    app: &App,
-    operation_id: &str,
+    copy: &SourceCopy<'_, '_>,
     source_key: &str,
     kind: &'static str,
-    namespace: &str,
-    protected: bool,
-    resumed: bool,
 ) -> Result<PinObject, PinError> {
+    let SourceCopy {
+        ctx,
+        dest_store,
+        app,
+        operation_id,
+        namespace,
+        protected,
+        resumed,
+    } = *copy;
     if protected {
         let (source_bytes, source_fetched) = match ctx
             .source_store
@@ -1584,6 +1573,20 @@ struct WalView {
 /// Read the authoritative bucket Git WAL. The local bare mirror is only a
 /// consistency witness: a cold or absent mirror never hides the WAL, and a
 /// mirror that disagrees with the WAL fails closed.
+fn require_stable_git_wal(before: &GitView, after: Option<&GitView>) -> Result<(), PinError> {
+    let drifted = match (after, before.key.as_ref()) {
+        (Some(after), _) => after != before,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if drifted {
+        return Err(PinError::SourceChanged {
+            detail: "the Git WAL changed while the pin ran".into(),
+        });
+    }
+    Ok(())
+}
+
 async fn read_git_wal(
     source: &TransferStore,
     git: &crate::git::GitConfig,
@@ -1739,7 +1742,7 @@ async fn local_git_refs(
         Duration::from_secs(60),
     )
     .await
-    .map_err(|error| PinError::Internal(error.into()))?;
+    .map_err(PinError::Internal)?;
     let mut refs = BTreeMap::new();
     for line in out.lines() {
         if let Some((name, sha)) = line.split_once('\u{1f}') {
@@ -1870,11 +1873,6 @@ async fn source_inventory(
     }
     let fleet = format!("fleets/{slug}/");
     let keys = source.list(&fleet).await?;
-    if keys.len() as u64 > MAX_PIN_OBJECTS {
-        return Err(PinError::Bounds {
-            detail: format!("{} objects exceeds the {MAX_PIN_OBJECTS} bound", keys.len()),
-        });
-    }
     let mut wake = BTreeSet::new();
     let mut inventory = BTreeMap::new();
     for key in keys {
@@ -2159,13 +2157,13 @@ async fn adopt_orphan_manifest(
     store: &TransferStore,
     destination: &PinDestination,
     namespace: &str,
-    operation_id: &str,
     op: &migration::Operation,
     claim: &migration::Claim,
-    manifest_key: &str,
 ) -> Result<PinReceipt, PinError> {
+    let operation_id = &op.operation_id;
+    let manifest_key = destination_key(namespace, "manifest.json");
     let (bytes, fetched) = store
-        .fetch_bounded(manifest_key, MAX_PIN_MANIFEST_BYTES)
+        .fetch_bounded(&manifest_key, MAX_PIN_MANIFEST_BYTES)
         .await
         .map_err(|error| PinError::ManifestDamaged {
             key: manifest_key.to_string(),
@@ -2200,8 +2198,8 @@ async fn adopt_orphan_manifest(
         bucket: destination.bucket.clone(),
         prefix: destination.prefix.clone(),
         namespace: namespace.to_string(),
-        manifest_key: manifest_key.to_string(),
-        app_id: app.id.clone(),
+        manifest_key: manifest_key.clone(),
+        app_id: op.app_id.clone(),
         slug: op.slug.clone(),
         operation_id: operation_id.to_string(),
         manifest_sha256: fetched.sha256.clone(),
@@ -2210,14 +2208,11 @@ async fn adopt_orphan_manifest(
     let receipt = replay_pin(ctx, app, store, &locator, op).await?;
     record_pin_locator(
         ctx.pool,
-        operation_id,
         claim,
         destination,
         namespace,
-        manifest_key,
         &fetched.sha256,
         fetched.size,
-        app,
         op,
     )
     .await?;
@@ -2283,31 +2278,30 @@ async fn effect_detail(
 
 async fn record_pin_locator(
     pool: &SqlitePool,
-    operation_id: &str,
     claim: &migration::Claim,
     destination: &PinDestination,
     namespace: &str,
-    manifest_key: &str,
     manifest_sha256: &str,
     manifest_size: u64,
-    app: &App,
     op: &migration::Operation,
 ) -> Result<(), PinError> {
+    let operation_id = &op.operation_id;
+    let manifest_key = destination_key(namespace, "manifest.json");
     let locator = PinLocator {
         endpoint: destination.endpoint.clone(),
         bucket: destination.bucket.clone(),
         prefix: destination.prefix.clone(),
         namespace: namespace.to_string(),
-        manifest_key: manifest_key.to_string(),
-        app_id: app.id.clone(),
+        manifest_key: manifest_key.clone(),
+        app_id: op.app_id.clone(),
         slug: op.slug.clone(),
         operation_id: op.operation_id.clone(),
         manifest_sha256: manifest_sha256.to_string(),
         manifest_size,
     };
     if locator.namespace != namespace
-        || locator.manifest_key != destination_key(namespace, "manifest.json")
-        || locator.operation_id != operation_id
+        || locator.manifest_key != manifest_key
+        || locator.operation_id != op.operation_id
     {
         return Err(PinError::Config(
             "the pin locator does not match its namespace or operation".into(),
@@ -2425,9 +2419,9 @@ async fn replay_pin(
         entries.push(manifest.metadata.clone());
     }
     for entry in &entries {
-        verify_entry(ctx, &store, entry).await?;
+        verify_entry(ctx, store, entry).await?;
     }
-    verify_git_wal(&store, &manifest.git, &entries).await?;
+    verify_git_wal(store, &manifest.git, &entries).await?;
     Ok(receipt_from_manifest(&manifest, &manifest_key, &fetched))
 }
 
@@ -2442,7 +2436,13 @@ async fn verify_entry(
             detail: "protected object exceeds the bounded read limit".into(),
         });
     }
-    if entry.protection.is_some() {
+    if let Some(protection) = entry.protection.as_ref() {
+        if entry.size > MAX_PROTECTED_BLOB_BYTES as u64 {
+            return Err(PinError::ProtectedMismatch {
+                key: entry.key.clone(),
+                detail: "protected object exceeds the bounded read limit".into(),
+            });
+        }
         let (bytes, fetched) = store
             .fetch_bounded_memory(&entry.key, MAX_PROTECTED_BLOB_BYTES)
             .await
@@ -2462,7 +2462,6 @@ async fn verify_entry(
                 detail: "the protected object headers changed".into(),
             });
         }
-        let protection = entry.protection.as_ref().expect("checked above");
         let plaintext = crate::secrets::decrypt(
             ctx.secrets_key,
             &protection.app_id,
@@ -2903,8 +2902,7 @@ async fn build_metadata(
                     .ok_or_else(|| {
                         PinError::Internal(anyhow::anyhow!("deploy pointer has no prefix"))
                     })?;
-                crate::deploy::manifest::validate_prefix(prefix)
-                    .map_err(|error| PinError::Internal(error.into()))?;
+                crate::deploy::manifest::validate_prefix(prefix).map_err(PinError::Internal)?;
                 let manifest_key = format!("fleets/{}/{prefix}/manifest.json", app.slug);
                 let manifest = ctx
                     .source_store
@@ -2913,7 +2911,7 @@ async fn build_metadata(
                 let manifest_value: serde_json::Value = serde_json::from_slice(&manifest.0)
                     .map_err(|error| PinError::Internal(error.into()))?;
                 let dbs = crate::deploy::manifest::manifest_dbs(&manifest_value)
-                    .map_err(|error| PinError::Internal(error.into()))?;
+                    .map_err(PinError::Internal)?;
                 let d1 = dbs
                     .into_iter()
                     .map(|db| {

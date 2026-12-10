@@ -242,7 +242,7 @@ async fn seed_source(fx: &Fixture) {
         .put_bytes(
             "fleets/groceries/deploy/outer-app/v1/index.js",
             b"export default { fetch() { return new Response('ok') } }",
-            &vec![(
+            &[(
                 "content-type".to_string(),
                 "application/javascript".to_string(),
             )],
@@ -1457,12 +1457,13 @@ async fn an_orphan_manifest_that_fails_validation_is_refused() {
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
     let manifest_key = destination_key(&namespace, "manifest.json");
     let state = fx.dest.memory_state();
-    let mut state = state.lock().unwrap();
-    let headers = state.objects.get_mut(&manifest_key).unwrap().1.clone();
-    state
-        .objects
-        .insert(manifest_key, (b"not-a-manifest".to_vec(), headers));
-    drop(state);
+    {
+        let mut state = state.lock().unwrap();
+        let headers = state.objects.get_mut(&manifest_key).unwrap().1.clone();
+        state
+            .objects
+            .insert(manifest_key, (b"not-a-manifest".to_vec(), headers));
+    }
     let error = pin(&fx).await.unwrap_err();
     assert!(matches!(error, PinError::ManifestDamaged { .. }), "{error}");
 }
@@ -1474,9 +1475,10 @@ async fn a_replayed_manifest_must_keep_its_pin_headers() {
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
     let manifest_key = destination_key(&namespace, "manifest.json");
     let state = fx.dest.memory_state();
-    let mut state = state.lock().unwrap();
-    state.objects.get_mut(&manifest_key).unwrap().1.clear();
-    drop(state);
+    {
+        let mut state = state.lock().unwrap();
+        state.objects.get_mut(&manifest_key).unwrap().1.clear();
+    }
     let error = pin(&fx).await.unwrap_err();
     assert!(matches!(error, PinError::ManifestDamaged { .. }), "{error}");
 }
@@ -1654,4 +1656,96 @@ async fn an_orphan_is_adopted_after_a_rename() {
     assert!(adopted.replay);
     assert_eq!(adopted.receipt.slug, "groceries");
     assert_eq!(adopted.receipt.manifest_key, manifest_key(&fx));
+}
+
+#[tokio::test]
+async fn an_orphan_is_adopted_after_the_operation_advances() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    remove_effect_for_crash_test(&fx, MANIFEST_EFFECT).await;
+    remove_effect_for_crash_test(&fx, PREFLIGHT_EFFECT).await;
+    let claim = migration::claim(
+        &fx.pool,
+        &fx.operation.operation_id,
+        "test-advance",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    migration::transition(
+        &fx.pool,
+        &fx.operation.operation_id,
+        &claim,
+        migration::Phase::Imported,
+        Some("advanced before adoption"),
+    )
+    .await
+    .unwrap();
+    migration::release_claim(&fx.pool, &fx.operation.operation_id, &claim)
+        .await
+        .unwrap();
+
+    let imported = pin(&fx).await.unwrap();
+    assert!(imported.replay);
+
+    remove_effect_for_crash_test(&fx, MANIFEST_EFFECT).await;
+    remove_effect_for_crash_test(&fx, PREFLIGHT_EFFECT).await;
+    let claim = migration::claim(
+        &fx.pool,
+        &fx.operation.operation_id,
+        "test-advance",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    migration::transition(
+        &fx.pool,
+        &fx.operation.operation_id,
+        &claim,
+        migration::Phase::Activated,
+        Some("advanced before adoption"),
+    )
+    .await
+    .unwrap();
+    migration::release_claim(&fx.pool, &fx.operation.operation_id, &claim)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'p1' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    let activated = pin(&fx).await.unwrap();
+    assert!(activated.replay);
+    assert_eq!(
+        activated.receipt.manifest_sha256,
+        imported.receipt.manifest_sha256
+    );
+}
+
+#[tokio::test]
+async fn mid_pin_git_wal_drift_is_source_changed() {
+    let fx = fixture(true).await;
+    let inventory = source_inventory(&fx.source, "groceries").await.unwrap();
+    let before = read_git_wal(&fx.source, &fx.git, "groceries", &inventory)
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest_key = "git/groceries/MANIFEST.json";
+    let (mut bytes, _) = fx
+        .source
+        .fetch_bounded_memory(manifest_key, 1024 * 1024)
+        .await
+        .unwrap();
+    bytes.extend_from_slice(b"\n");
+    fx.source
+        .put_bytes(manifest_key, &bytes, &json_headers())
+        .await
+        .unwrap();
+    let after = read_git_wal(&fx.source, &fx.git, "groceries", &inventory)
+        .await
+        .unwrap();
+    let error = require_stable_git_wal(&before, after.as_ref()).unwrap_err();
+    assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
 }
