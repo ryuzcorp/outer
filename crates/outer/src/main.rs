@@ -37,6 +37,7 @@ const USAGE: &str = "usage:
   outer seed demo --owner EMAIL [--url URL]
   outer account pro EMAIL
   outer admin app export SLUG [--operation UUID] [--receipt FILE]
+  outer admin app pin-native [SLUG] --operation UUID [--receipt FILE]
   outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume|--rollback]
   outer admin app unfence --operation UUID
   outer admin app rollback --operation UUID
@@ -49,6 +50,29 @@ const USAGE: &str = "usage:
   outer edge-connector
   outer docs tools
   outer version";
+
+const PIN_USAGE: &str = "usage:
+  outer admin app pin-native [SLUG] --operation UUID [--receipt FILE]
+
+Pin one certified native source into the operator-only recovery namespace
+before activation. The operation must be a live journal row at stopped or
+exported, owned by the app, with a certified Preserve stop (exit 0), the
+admission fence naming that operation, no admitted write leases, no deploy or
+prefix cleanup in flight, and zero unsettled console-R2/native-Git intents.
+
+  --operation UUID   the live journal operation to pin (required)
+  --receipt FILE     also write the pin receipt JSON there, mode 0600
+
+Configuration (read at command start; never printed or journaled):
+  OUTER_PIN_ENDPOINT, OUTER_PIN_BUCKET, OUTER_PIN_PREFIX,
+  OUTER_PIN_REGION, OUTER_PIN_ACCESS_KEY_ID,
+  OUTER_PIN_SECRET_ACCESS_KEY, OUTER_PIN_SESSION_TOKEN
+  OUTER_SECRET (existing at-rest AES-256-GCM key for protected deploy/fleet
+  values; restore needs the same value)
+
+The pin namespace is operation-bound and operator-managed. This command does
+not activate, unfence, roll back, delete or overwrite source data, and it
+makes no object-lock claim.";
 
 const MOVE_USAGE: &str = "usage:
   outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume] [--rollback]
@@ -147,6 +171,18 @@ async fn main() -> ExitCode {
             let slug = slug.to_string();
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
             run(move |config| admin_app_export(config, slug, rest)).await
+        }
+        ["admin", "app", "pin-native"] => {
+            println!("{PIN_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["admin", "app", "pin-native", "--help" | "-h"] => {
+            println!("{PIN_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["admin", "app", "pin-native", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
+            run(move |config| admin_app_pin_native(config, rest)).await
         }
         ["admin", "app", "move"] => {
             println!("{MOVE_USAGE}");
@@ -999,6 +1035,131 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
     eprintln!(
         "snapshot.atomic=false: fence-bound reads, not a point-in-time snapshot; \
          re-verify the destination before cutover"
+    );
+    println!("{receipt}");
+    Ok(())
+}
+
+/// `outer admin app pin-native [SLUG] --operation UUID`: copy one certified
+/// native source into the operator-owned recovery namespace before activation
+/// (stack spec §7 phase 4, R0). Operator-only: no request path or MCP tool
+/// reaches it. The command never activates, unfences, rolls back or deletes;
+/// it prints a receipt with no credential and no plaintext secret.
+async fn admin_app_pin_native(config: Config, args: Vec<String>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut operation: Option<String> = None;
+    let mut slug: Option<String> = None;
+    let mut receipt_path: Option<std::path::PathBuf> = None;
+    let mut words = args.into_iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--operation" => {
+                operation = Some(words.next().context("--operation needs a UUID")?);
+            }
+            "--receipt" => {
+                receipt_path = Some(words.next().context("--receipt needs a file path")?.into());
+            }
+            other if !other.starts_with('-') && slug.is_none() => {
+                slug = Some(other.to_string());
+            }
+            other => anyhow::bail!("unknown argument {other:?} for `admin app pin-native`"),
+        }
+    }
+    let operation = operation
+        .context("`admin app pin-native` needs --operation UUID from the live journal operation")?;
+    let pin = outer::apps::native_pin::PinConfig::from_env()?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let spool_dir = config
+        .data_dir
+        .join("transfer")
+        .join(format!("pin-{}", std::process::id()));
+    let pool = outer::db::open(&config.db_path()).await?;
+    let result = async {
+        let op = outer::apps::migration::get(&pool, &operation)
+            .await?
+            .with_context(|| format!("no journal operation {operation:?}"))?;
+        let app = outer::apps::get_by_id(&pool, &op.app_id)
+            .await?
+            .with_context(|| format!("no app {}", op.app_id))?;
+        if let Some(expected) = slug.as_deref() {
+            anyhow::ensure!(
+                expected == app.slug,
+                "operation {operation} belongs to app {:?}, not {expected:?}",
+                app.slug
+            );
+        }
+        let source = match &config.store {
+            StoreKind::R2(r2) => outer::apps::export::from_bucket(&outer::store::S3Config {
+                endpoint: r2.endpoint.clone(),
+                region: r2.region.clone(),
+                bucket: r2.bucket.clone(),
+                access_key_id: r2.access_key_id.clone(),
+                secret_access_key: r2.secret_access_key.clone(),
+                session_token: None,
+            })?,
+            StoreKind::Memory => anyhow::bail!(
+                "OUTER_STORE=memory has no object metadata; the native pin needs OUTER_STORE=r2"
+            ),
+        };
+        let git = git_config(&config);
+        let secrets_key = outer::secrets::SecretsKey::derive(&config.outer_secret);
+        std::fs::create_dir_all(&spool_dir)?;
+        let pin_store = pin.store()?;
+        let destination = pin.view();
+        outer::apps::native_pin::pin_native_app(
+            outer::apps::native_pin::PinContext {
+                pool: &pool,
+                source_store: &source,
+                git: &git,
+                secrets_key: &secrets_key,
+                spool_dir: &spool_dir,
+            },
+            &app,
+            &destination,
+            &pin_store,
+            &operation,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+    }
+    .await;
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&spool_dir);
+    let pinned = result?;
+    let receipt = serde_json::to_string_pretty(&pinned.receipt)?;
+    if let Some(path) = receipt_path {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.write_all(receipt.as_bytes())?;
+        file.write_all(b"\n")?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        eprintln!("receipt written to {} (mode 0600)", path.display());
+    }
+    if pinned.replay {
+        eprintln!(
+            "operation {} already pinned; verified every stored object and returned its receipt",
+            pinned.operation_id
+        );
+    } else {
+        eprintln!(
+            "operation {} pinned {} objects / {} bytes ({} protected) at {}",
+            pinned.operation_id,
+            pinned.receipt.objects,
+            pinned.receipt.bytes,
+            pinned.receipt.protected,
+            pinned.receipt.destination.prefix
+        );
+    }
+    eprintln!(
+        "snapshot.atomic=false: fence-bound reads, not a point-in-time snapshot; \
+         the source stays fenced and is not activated, unfenced or deleted"
     );
     println!("{receipt}");
     Ok(())

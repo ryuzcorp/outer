@@ -1,0 +1,847 @@
+//! Focused host tests for the native recovery pin. No live store is touched:
+//! the source and pin planes are the in-memory transfer store.
+
+use std::io::Write as _;
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::json;
+
+use super::*;
+use crate::apps::export::store::StoreLocator;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    pool: sqlx::SqlitePool,
+    source: TransferStore,
+    dest: TransferStore,
+    git: crate::git::GitConfig,
+    app: crate::apps::App,
+    secrets_key: SecretsKey,
+    destination: PinDestination,
+    spool_dir: std::path::PathBuf,
+    operation: migration::Operation,
+}
+
+fn locator(bucket: &str) -> StoreLocator {
+    StoreLocator {
+        endpoint: "http://127.0.0.1:9000".to_string(),
+        bucket: bucket.to_string(),
+        region: "auto".to_string(),
+    }
+}
+
+fn destination() -> PinDestination {
+    PinDestination {
+        endpoint: "http://127.0.0.1:9000".to_string(),
+        bucket: "operator-pins".to_string(),
+        prefix: "recovery".to_string(),
+    }
+}
+
+async fn git_intent_table(pool: &sqlx::SqlitePool) {
+    sqlx::query(
+        "CREATE TABLE app_git_intent ( \
+            intent_id TEXT PRIMARY KEY, \
+            app_id TEXT NOT NULL, \
+            operation TEXT NOT NULL, \
+            slug TEXT NOT NULL, \
+            armed_at INTEGER NOT NULL \
+         )",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn fixture(exported: bool, with_git_intent_table: bool) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+        .await
+        .unwrap();
+    if with_git_intent_table {
+        git_intent_table(&pool).await;
+    }
+    let owner = crate::apps::ensure_account(&pool, "ana@example.com")
+        .await
+        .unwrap();
+    let alloc = crate::apps::Allocation {
+        uid_range: (210_000, 210_009),
+        port_range: (18_000, 18_099),
+    };
+    let app = crate::apps::create(
+        &pool,
+        &owner,
+        "groceries",
+        None,
+        &alloc,
+        crate::limits::app_limit(""),
+    )
+    .await
+    .unwrap();
+    let secrets_key = SecretsKey::derive("outer-test-pin-secret");
+    let enc = crate::secrets::encrypt(&secrets_key, &app.id, "API_KEY", b"plain-secret");
+    crate::secrets::set(&pool, &app.id, "API_KEY", &enc, 0)
+        .await
+        .unwrap();
+    let source = TransferStore::memory(locator("outer"));
+    let dest = TransferStore::memory(locator("operator-pins"));
+    let git = crate::git::GitConfig::new(dir.path().join("git"), None);
+    let spool_dir = dir.path().join("spool");
+    std::fs::create_dir_all(&spool_dir).unwrap();
+    let mut fx = Fixture {
+        _dir: dir,
+        pool,
+        source,
+        dest,
+        git,
+        app,
+        secrets_key,
+        destination: destination(),
+        spool_dir,
+        operation: migration::Operation {
+            operation_id: String::new(),
+            app_id: String::new(),
+            slug: String::new(),
+            destination: String::new(),
+            dest_project_id: None,
+            dest_labels: json!({}),
+            phase: migration::Phase::Started,
+            source_epoch: None,
+            fence_epoch: None,
+            manifest_digest: None,
+            manifest_size: None,
+            receipt_json: None,
+            stop_requested_at: None,
+            stop_exit_code: None,
+            stop_detail: None,
+            stop_completed_at: None,
+            destination_activated_at: None,
+            actor_uid: 0,
+            actor_host: String::new(),
+            last_error: None,
+            owner_instance_id: None,
+            owner_generation: 0,
+            owner_heartbeat_at: None,
+            owner_expires_at: None,
+            created_at: 0,
+            updated_at: 0,
+            import_receipt_json: None,
+            import_operation_key: None,
+            move_host: None,
+            dest_created: false,
+        },
+    };
+    seed_source(&fx).await;
+    seed_git(&fx).await;
+    fx.operation = certified_operation(&fx.pool, &fx.app.id, exported).await;
+    fx
+}
+
+async fn certified_operation(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    exported: bool,
+) -> migration::Operation {
+    let labels = json!({"endpoint": "http://127.0.0.1:9000", "bucket": "artifacts", "prefix": "x"});
+    let op = migration::create(
+        pool,
+        &migration::NewOperation {
+            app_id,
+            destination: "artifact",
+            dest_project_id: None,
+            dest_labels: &labels,
+            actor_uid: 0,
+            actor_host: "test",
+        },
+        Some(&uuid::Uuid::new_v4().to_string()),
+    )
+    .await
+    .unwrap();
+    let claim = migration::claim(
+        pool,
+        &op.operation_id,
+        "test-fixture",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    migration::set_fence(pool, &op.operation_id, &claim)
+        .await
+        .unwrap();
+    migration::request_stop(pool, &op.operation_id, &claim)
+        .await
+        .unwrap();
+    assert!(
+        migration::complete_stop(pool, &op.operation_id, Some(0), "preserve exit 0")
+            .await
+            .unwrap()
+    );
+    let op = migration::transition(
+        pool,
+        &op.operation_id,
+        &claim,
+        migration::Phase::Stopped,
+        Some("test stop"),
+    )
+    .await
+    .unwrap();
+    let op = if exported {
+        migration::transition(
+            pool,
+            &op.operation_id,
+            &claim,
+            migration::Phase::Exported,
+            Some("test export"),
+        )
+        .await
+        .unwrap()
+    } else {
+        op
+    };
+    migration::release_claim(pool, &op.operation_id, &claim)
+        .await
+        .unwrap();
+    op
+}
+
+async fn seed_source(fx: &Fixture) {
+    let json = vec![("content-type".to_string(), "application/json".to_string())];
+    let cell = vec![
+        (
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        ),
+        ("x-amz-meta-cello-kind".to_string(), "ltx".to_string()),
+    ];
+    let text = vec![("content-type".to_string(), "text/plain".to_string())];
+    fx.source
+        .put_bytes(
+            "fleets/groceries/cells/c1/own.json",
+            br#"{"node":"node-a","epoch":3}"#,
+            &json,
+        )
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/cells/c1/ltx/0001", b"cell-bytes", &cell)
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/r2/default/hello.txt", b"hello", &text)
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/kv/blobs/abc", b"blob", &text)
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/kv/blobs-v2/e3/def", b"blob2", &text)
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes(
+            "fleets/groceries/deploy/current.json",
+            br#"{"prefix":"deploy/outer-app/v1"}"#,
+            &json,
+        )
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes(
+            "fleets/groceries/deploy/outer-app/v1/manifest.json",
+            br#"{"main_module":"index.js","raw_metadata":{"bindings":[{"type":"plain_text","name":"TOP_SECRET","text":"super-plaintext"},{"type":"d1","name":"DB","database_name":"groceries-db","database_id":"db-id-1"}]}}"#,
+            &json,
+        )
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes(
+            "fleets/groceries/deploy/outer-app/v1/index.js",
+            b"export default { fetch() { return new Response('ok') } }",
+            &vec![(
+                "content-type".to_string(),
+                "application/javascript".to_string(),
+            )],
+        )
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/deploy-blobs/asset-1", b"asset", &text)
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes(
+            "fleets/groceries/wake/format.json",
+            br#"{"format":1}"#,
+            &json,
+        )
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/wake/entry/1", b"wake", &text)
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes(
+            "fleets/groceries/fleet/peer-auth.json",
+            br#"{"version":1,"key":"peer-secret"}"#,
+            &json,
+        )
+        .await
+        .unwrap();
+    // Ephemeral namespaces that the pin deliberately excludes.
+    fx.source
+        .put_bytes(
+            "fleets/groceries/nodes/node-a.json",
+            br#"{"lease":1}"#,
+            &json,
+        )
+        .await
+        .unwrap();
+    fx.source
+        .put_bytes("fleets/groceries/log/tail", b"log", &text)
+        .await
+        .unwrap();
+}
+
+async fn seed_git(fx: &Fixture) {
+    fn run(args: &[&str], stdin: Option<&[u8]>) -> String {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("git")
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(input) = stdin {
+            child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    let bare = crate::git::manifest::mirror_path(&fx.git, "groceries");
+    let bare_s = bare.to_string_lossy().into_owned();
+    run(&["init", "--bare", "-q", &bare_s], None);
+    let blob = run(
+        &["--git-dir", &bare_s, "hash-object", "-w", "--stdin"],
+        Some(b"hello"),
+    );
+    let tree = run(
+        &["--git-dir", &bare_s, "mktree"],
+        Some(format!("100644 blob {blob}\tindex.js\n").as_bytes()),
+    );
+    let commit = run(
+        &["--git-dir", &bare_s, "commit-tree", &tree, "-m", "init"],
+        None,
+    );
+    run(
+        &[
+            "--git-dir",
+            &bare_s,
+            "update-ref",
+            "refs/heads/main",
+            &commit,
+        ],
+        None,
+    );
+    run(
+        &[
+            "--git-dir",
+            &bare_s,
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/main",
+        ],
+        None,
+    );
+}
+
+async fn pin(fx: &Fixture) -> Result<Pinned, PinError> {
+    pin_native_app(
+        PinContext {
+            pool: &fx.pool,
+            source_store: &fx.source,
+            git: &fx.git,
+            secrets_key: &fx.secrets_key,
+            spool_dir: &fx.spool_dir,
+        },
+        &fx.app,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+}
+
+fn dest_bytes(fx: &Fixture, key: &str) -> Vec<u8> {
+    fx.dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .objects
+        .get(key)
+        .unwrap_or_else(|| panic!("missing dest object {key}"))
+        .0
+        .clone()
+}
+
+fn manifest(fx: &Fixture) -> PinManifest {
+    let key = destination_key(
+        &pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id),
+        "manifest.json",
+    );
+    serde_json::from_slice(&dest_bytes(fx, &key)).unwrap()
+}
+
+#[tokio::test]
+async fn pins_the_certified_source_with_restore_guarantees_and_no_plaintext() {
+    let fx = fixture(true, true).await;
+    let pinned = pin(&fx).await.unwrap();
+    assert!(!pinned.replay);
+    let receipt = &pinned.receipt;
+    assert_eq!(receipt.format, PIN_FORMAT);
+    assert_eq!(receipt.operation_id, fx.operation.operation_id);
+    assert_eq!(receipt.destination, fx.destination);
+    assert!(receipt.objects > 0);
+    assert!(receipt.bytes > 0);
+    assert!(
+        receipt.protected >= 2,
+        "deploy manifest and fleet key are protected"
+    );
+    assert!(!receipt.retention.object_lock);
+    assert!(receipt.excluded.iter().any(|line| line.contains("nodes/")));
+    assert!(receipt
+        .guaranteed
+        .iter()
+        .any(|line| line.contains("cells/")));
+
+    let manifest = manifest(&fx);
+    assert_eq!(manifest.format, PIN_FORMAT);
+    assert_eq!(manifest.operation_id, fx.operation.operation_id);
+    assert_eq!(manifest.app_id, fx.app.id);
+    assert_eq!(manifest.slug, "groceries");
+    assert_eq!(manifest.fence.phase, "exported");
+    assert_eq!(manifest.fence.stop_exit_code, Some(0));
+    assert!(!manifest.snapshot.atomic);
+    assert!(manifest.snapshot.detail.contains("fence-bound"));
+    assert!(!manifest.retention.object_lock);
+
+    // The exact own.json (not the blank destination owner record) is pinned.
+    let own = manifest
+        .objects
+        .iter()
+        .find(|object| object.source_key.as_deref() == Some("fleets/groceries/cells/c1/own.json"))
+        .expect("own.json pinned");
+    assert_eq!(dest_bytes(&fx, &own.key), br#"{"node":"node-a","epoch":3}"#);
+    assert_eq!(
+        own.headers.get("content-type").map(String::as_str),
+        Some("application/json")
+    );
+
+    // Deploy manifests are encrypted at rest, decryptable with OUTER_SECRET,
+    // and no plaintext secret reaches the pin, metadata or receipt.
+    let deploy_manifest = manifest
+        .objects
+        .iter()
+        .find(|object| {
+            object
+                .source_key
+                .as_deref()
+                .is_some_and(|key| key.ends_with("/manifest.json"))
+        })
+        .expect("deploy manifest pinned");
+    let protection = deploy_manifest.protection.as_ref().expect("protected");
+    let stored = dest_bytes(&fx, &deploy_manifest.key);
+    assert!(!String::from_utf8_lossy(&stored).contains("super-plaintext"));
+    let plaintext = crate::secrets::decrypt(
+        &fx.secrets_key,
+        &protection.app_id,
+        &protection.aad_name,
+        &stored,
+    )
+    .unwrap();
+    assert!(String::from_utf8_lossy(&plaintext).contains("super-plaintext"));
+
+    // Metadata carries the encrypted app-secret ciphertext only.
+    let metadata_bytes = dest_bytes(&fx, &manifest.metadata.key);
+    assert!(!String::from_utf8_lossy(&metadata_bytes).contains("plain-secret"));
+    let metadata: Metadata = serde_json::from_slice(&metadata_bytes).unwrap();
+    assert_eq!(metadata.format, METADATA_FORMAT);
+    assert_eq!(metadata.operation_id, fx.operation.operation_id);
+    assert_eq!(metadata.app.id, fx.app.id);
+    assert_eq!(metadata.app.migration_state, "migrating");
+    assert_eq!(
+        metadata.app.migration_operation_id.as_deref(),
+        Some(fx.operation.operation_id.as_str())
+    );
+    assert_eq!(metadata.owner.email, "ana@example.com");
+    assert_eq!(metadata.secrets.len(), 1);
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(&metadata.secrets[0].value_enc_b64)
+        .unwrap();
+    assert_eq!(
+        crate::secrets::decrypt(&fx.secrets_key, &fx.app.id, "API_KEY", &ciphertext).unwrap(),
+        b"plain-secret"
+    );
+    assert_eq!(
+        metadata.deploy.d1.first().map(|db| db.identity.as_str()),
+        Some("db-id-1")
+    );
+
+    // Wake is included only because its format marker is present; excluded
+    // ephemeral namespaces never appear.
+    assert!(manifest
+        .objects
+        .iter()
+        .any(|object| object.source_key.as_deref() == Some("fleets/groceries/wake/format.json")));
+    assert!(!manifest.objects.iter().any(|object| object
+        .source_key
+        .as_deref()
+        .is_some_and(|key| key.contains("/nodes/") || key.contains("/log/"))));
+
+    // Git WAL is a verified bundle with the exact ref map.
+    assert_eq!(manifest.git.state, "exported");
+    assert!(manifest.git.refs.contains_key("refs/heads/main"));
+    assert!(manifest.git.size.unwrap() > 0);
+
+    // The manifest is last and its immutable digest is the journal effect.
+    let recorded: String = sqlx::query_scalar(
+        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(&fx.operation.operation_id)
+    .bind(MANIFEST_EFFECT)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, format!("sha256:{}", receipt.manifest_sha256));
+
+    let receipt_json = serde_json::to_string(receipt).unwrap();
+    assert!(!receipt_json.contains("super-plaintext"));
+    assert!(!receipt_json.contains("plain-secret"));
+
+    // The source stays fenced; pinning never changes the journal phase.
+    let phase: String =
+        sqlx::query_scalar("SELECT phase FROM app_migration WHERE operation_id = ?1")
+            .bind(&fx.operation.operation_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase, "exported");
+}
+
+#[tokio::test]
+async fn replay_verifies_the_stored_pin_without_copying_again() {
+    let fx = fixture(true, true).await;
+    let first = pin(&fx).await.unwrap();
+    let puts = fx.dest.put_count();
+    let second = pin(&fx).await.unwrap();
+    assert!(second.replay);
+    assert_eq!(second.receipt, first.receipt);
+    assert_eq!(fx.dest.put_count(), puts, "a replay writes nothing");
+}
+
+#[tokio::test]
+async fn a_mismatched_operation_is_refused_before_any_write() {
+    let fx = fixture(true, true).await;
+    let owner = crate::apps::ensure_account(&fx.pool, "bo@example.com")
+        .await
+        .unwrap();
+    let other = crate::apps::create(
+        &fx.pool,
+        &owner,
+        "other",
+        None,
+        &crate::apps::Allocation {
+            uid_range: (210_010, 210_019),
+            port_range: (18_100, 18_199),
+        },
+        crate::limits::app_limit(""),
+    )
+    .await
+    .unwrap();
+    let error = pin_native_app(
+        PinContext {
+            pool: &fx.pool,
+            source_store: &fx.source,
+            git: &fx.git,
+            secrets_key: &fx.secrets_key,
+            spool_dir: &fx.spool_dir,
+        },
+        &other,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, PinError::OperationMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn a_dirty_namespace_is_refused_before_any_put() {
+    let fx = fixture(true, true).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    fx.dest
+        .put_bytes(
+            &destination_key(&namespace, "objects/foreign"),
+            b"foreign",
+            &[],
+        )
+        .await
+        .unwrap();
+    let baseline = fx.dest.put_count();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::Dirty { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), baseline);
+}
+
+#[tokio::test]
+async fn post_fence_admissibility_blocks_stop_lease_deploy_and_intents() {
+    // No certified stop.
+    let fx = fixture(true, true).await;
+    sqlx::query("UPDATE app_migration SET stop_exit_code = NULL WHERE operation_id = ?1")
+        .bind(&fx.operation.operation_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(
+        matches!(error, PinError::StopNotCertified { .. }),
+        "{error}"
+    );
+    assert_eq!(fx.dest.put_count(), 0);
+    sqlx::query("UPDATE app_migration SET stop_exit_code = 0 WHERE operation_id = ?1")
+        .bind(&fx.operation.operation_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    // A live admitted write lease.
+    let now = crate::apps::now_ms();
+    sqlx::query(
+        "INSERT INTO app_write_lease \
+         (id, app_id, operation_id, instance_id, purpose, acquired_at, heartbeat_at, expires_at) \
+         VALUES ('lease-1', ?1, NULL, 'writer', 'test', ?2, ?2, ?3)",
+    )
+    .bind(&fx.app.id)
+    .bind(now)
+    .bind(now + 60_000)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::LeaseNotDrained { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+    sqlx::query("DELETE FROM app_write_lease WHERE id = 'lease-1'")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    // An in-flight deploy.
+    sqlx::query(
+        "INSERT INTO deploy (id, app_id, sha, status, created_at) \
+         VALUES ('deploy-1', ?1, 'abc1234', 'building', ?2)",
+    )
+    .bind(&fx.app.id)
+    .bind(now)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::DeployInFlight { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+    sqlx::query("DELETE FROM deploy WHERE id = 'deploy-1'")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    // An unsettled native-Git intent is a hard block.
+    sqlx::query(
+        "INSERT INTO app_git_intent (intent_id, app_id, operation, slug, armed_at) \
+         VALUES ('git-1', ?1, 'publish_main', 'groceries', ?2)",
+    )
+    .bind(&fx.app.id)
+    .bind(now)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(
+        matches!(error, PinError::IntentsUnsettled { count: 1, .. }),
+        "{error}"
+    );
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn the_git_zero_gate_must_be_installed() {
+    let fx = fixture(true, false).await;
+    let error = pin(&fx).await.unwrap_err();
+    assert!(
+        matches!(error, PinError::BarrierUnavailable { .. }),
+        "{error}"
+    );
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
+    let fx = fixture(true, true).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let failing = destination_key(&namespace, "objects/fleets/groceries/r2/default/hello.txt");
+    fx.dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .fail_puts
+        .insert(failing.clone());
+
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::Transfer(_)), "{error}");
+    let preflight: Option<String> = sqlx::query_scalar(
+        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(&fx.operation.operation_id)
+    .bind(PREFLIGHT_EFFECT)
+    .fetch_optional(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(preflight.as_deref(), Some("pin namespace verified"));
+    let manifest_key = destination_key(&namespace, "manifest.json");
+    assert!(!fx
+        .dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key(&manifest_key));
+
+    let pinned = pin(&fx).await.unwrap();
+    assert!(!pinned.replay);
+    let manifest = manifest(&fx);
+    assert!(manifest.objects.iter().any(|object| object.key == failing));
+    let keys: BTreeSet<_> = manifest.objects.iter().map(|object| &object.key).collect();
+    assert_eq!(keys.len(), manifest.objects.len(), "no duplicate entries");
+    let recorded: String = sqlx::query_scalar(
+        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(&fx.operation.operation_id)
+    .bind(MANIFEST_EFFECT)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded,
+        format!("sha256:{}", pinned.receipt.manifest_sha256)
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_pin_still_replays_after_later_activation() {
+    let fx = fixture(true, true).await;
+    let first = pin(&fx).await.unwrap();
+    let claim = migration::claim(
+        &fx.pool,
+        &fx.operation.operation_id,
+        "test-completer",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    for phase in [
+        migration::Phase::Imported,
+        migration::Phase::Activated,
+        migration::Phase::Completed,
+    ] {
+        migration::transition(
+            &fx.pool,
+            &fx.operation.operation_id,
+            &claim,
+            phase,
+            Some("test activation"),
+        )
+        .await
+        .unwrap();
+    }
+    migration::release_claim(&fx.pool, &fx.operation.operation_id, &claim)
+        .await
+        .unwrap();
+    // The pin is immutable: it remains verifiable after the source operation
+    // completed and the app is later hosted.
+    sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'p1' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let replay = pin(&fx).await.unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.receipt, first.receipt);
+}
+
+#[test]
+fn the_operator_prefix_must_be_dedicated_and_disjoint() {
+    assert!(validate_operator_prefix("recovery").is_ok());
+    assert!(validate_operator_prefix("operator/native-pins").is_ok());
+    for tenant in [
+        "fleets",
+        "fleets/groceries",
+        "git",
+        "git/groceries",
+        "outer/exports/x",
+    ] {
+        assert!(
+            validate_operator_prefix(tenant).is_err(),
+            "{tenant:?} must be refused as a pin prefix"
+        );
+    }
+    assert!(validate_operator_separation("recovery", "exports").is_ok());
+    assert!(validate_operator_separation("recovery", "").is_err());
+    assert!(validate_operator_separation("recovery", "recovery").is_err());
+    assert!(validate_operator_separation("recovery", "recovery/artifacts").is_err());
+    assert!(validate_operator_separation("recovery/artifacts", "recovery").is_err());
+    assert!(prefixes_overlap("a", "a/b"));
+    assert!(!prefixes_overlap("a", "ab"));
+}
+
+#[tokio::test]
+async fn a_store_that_drops_metadata_fails_before_the_manifest() {
+    let fx = fixture(true, true).await;
+    fx.dest.memory_state().lock().unwrap().drop_metadata = true;
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::Transfer(_)), "{error}");
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let manifest_key = destination_key(&namespace, "manifest.json");
+    assert!(!fx
+        .dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .objects
+        .contains_key(&manifest_key));
+    let effect: Option<String> = sqlx::query_scalar(
+        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(&fx.operation.operation_id)
+    .bind(MANIFEST_EFFECT)
+    .fetch_optional(&fx.pool)
+    .await
+    .unwrap();
+    assert!(effect.is_none());
+}
