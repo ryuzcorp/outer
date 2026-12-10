@@ -791,33 +791,34 @@ async fn publish_inner(
     if !is_full_sha(new_sha) {
         anyhow::bail!("publish needs a full sha, got {new_sha:?}");
     }
-    let publication = sync
-        .begin_publication(crate::apps::data_intent::GitOperation::PublishMain, slug)
-        .await?;
     let _guard = sync.lock(slug).await;
     let bare = mirror_path(cfg, slug);
     if !bare.join("HEAD").exists() {
-        if let Err(error) = rehydrate_inner(store, cfg, sync, slug).await {
-            // No authoritative request was issued.
-            publication.settle().await;
-            return Err(error);
-        }
+        rehydrate_inner(store, cfg, sync, slug).await?;
     }
     // Read before the CAS: a failed read must leave the mirror untouched.
-    let old = match read_manifest(store, slug).await {
-        Ok(old) => old,
-        Err(error) => {
+    let old = read_manifest(store, slug).await?;
+    // A normal same-base loser sees the winner's tip here, before it arms an
+    // intent or mutates anything. The same sha published by another writer is
+    // still an expectation mismatch, never a false latch.
+    let current = head_of_ref(&bare, MAIN_REF).await?;
+    if current.as_deref() != expected_old {
+        anyhow::bail!(
+            "tip moved under this update: {MAIN_REF} is {}",
+            current.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::PublishMain, slug)
+        .await?;
+    match cas_update(&bare, MAIN_REF, expected_old, new_sha, &publication).await? {
+        CasUpdate::Applied => {}
+        CasUpdate::ExpectedMismatch => {
+            // The pre-update expectation check failed inside a serialized
+            // attempt: no authoritative effect, so this does not latch.
             publication.settle().await;
-            return Err(error);
+            anyhow::bail!("tip moved under this update: {MAIN_REF}");
         }
-    };
-    if let Err(error) = cas_update(&bare, MAIN_REF, expected_old, new_sha, &publication).await {
-        // Settle only when the local ref is still exactly the expected old
-        // value: then this publication had no authoritative effect.
-        if head_of_ref(&bare, MAIN_REF).await.ok().flatten().as_deref() == expected_old {
-            publication.settle().await;
-        }
-        return Err(error);
     }
     let bundle = bundle_key(slug, new_sha);
     let uploaded = async {
@@ -941,35 +942,30 @@ async fn publish_preview_inner(
     if !is_full_sha(new_sha) {
         anyhow::bail!("publish_preview needs a full sha, got {new_sha:?}");
     }
-    let publication = sync
-        .begin_publication(crate::apps::data_intent::GitOperation::PublishPreview, slug)
-        .await?;
     let _guard = sync.lock(slug).await;
     let bare = mirror_path(cfg, slug);
     if !bare.join("HEAD").exists() {
-        if let Err(error) = rehydrate_inner(store, cfg, sync, slug).await {
-            publication.settle().await;
-            return Err(error);
-        }
+        rehydrate_inner(store, cfg, sync, slug).await?;
     }
-    let old = match read_manifest(store, slug).await {
-        Ok(old) => old,
-        Err(error) => {
+    let old = read_manifest(store, slug).await?;
+    // A normal same-base preview loser sees the winner's preview tip here,
+    // before it arms an intent or mutates anything.
+    let current = head_of_ref(&bare, PREVIEW_REF).await?;
+    if current.as_deref() != expected_old {
+        anyhow::bail!(
+            "tip moved under this update: {PREVIEW_REF} is {}",
+            current.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::PublishPreview, slug)
+        .await?;
+    match cas_update(&bare, PREVIEW_REF, expected_old, new_sha, &publication).await? {
+        CasUpdate::Applied => {}
+        CasUpdate::ExpectedMismatch => {
             publication.settle().await;
-            return Err(error);
+            anyhow::bail!("tip moved under this update: {PREVIEW_REF}");
         }
-    };
-    if let Err(error) = cas_update(&bare, PREVIEW_REF, expected_old, new_sha, &publication).await {
-        if head_of_ref(&bare, PREVIEW_REF)
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            == expected_old
-        {
-            publication.settle().await;
-        }
-        return Err(error);
     }
     let bundle = preview_bundle_key(slug, new_sha);
     let uploaded = async {
@@ -1075,31 +1071,17 @@ async fn promote_preview_inner(
     if !is_full_sha(preview_sha) {
         anyhow::bail!("promote_preview needs a full sha, got {preview_sha:?}");
     }
-    let publication = sync
-        .begin_publication(crate::apps::data_intent::GitOperation::PromotePreview, slug)
-        .await?;
     let _guard = sync.lock(slug).await;
     let bare = mirror_path(cfg, slug);
     if !bare.join("HEAD").exists() {
-        if let Err(error) = rehydrate_inner(store, cfg, sync, slug).await {
-            publication.settle().await;
-            return Err(error);
-        }
+        rehydrate_inner(store, cfg, sync, slug).await?;
     }
-    let old = match read_manifest(store, slug).await {
-        Ok(old) => old,
-        Err(error) => {
-            publication.settle().await;
-            return Err(error);
-        }
-    };
+    let old = read_manifest(store, slug).await?;
     let preview_entry = old.as_ref().and_then(|m| m.preview.clone());
     let Some(entry) = preview_entry else {
-        publication.settle().await;
         anyhow::bail!("no preview to promote for {slug}");
     };
     if entry.sha != preview_sha {
-        publication.settle().await;
         anyhow::bail!(
             "preview moved under this promote: expected {preview_sha}, manifest has {}",
             entry.sha
@@ -1118,25 +1100,44 @@ async fn promote_preview_inner(
         .await
         .is_err()
         {
-            publication.settle().await;
             anyhow::bail!(
                 "main moved under this preview: {MAIN_REF} is {head}, not an ancestor of {preview_sha}"
             );
         }
     }
-    if let Err(error) = cas_update(
+    // Promote mutates two refs; a promote-under-lock mirror mismatch is a
+    // normal loser and must be refused before arming an intent.
+    let current_main = head_of_ref(&bare, MAIN_REF).await?;
+    if current_main.as_deref() != main_head.as_deref() {
+        anyhow::bail!(
+            "main ref moved under this promote: {MAIN_REF} is {}",
+            current_main.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let current_preview = head_of_ref(&bare, PREVIEW_REF).await?;
+    if current_preview.as_deref() != Some(preview_sha) {
+        anyhow::bail!(
+            "preview ref moved under this promote: {PREVIEW_REF} is {}",
+            current_preview.as_deref().unwrap_or("<absent>")
+        );
+    }
+    let publication = sync
+        .begin_publication(crate::apps::data_intent::GitOperation::PromotePreview, slug)
+        .await?;
+    match cas_update(
         &bare,
         MAIN_REF,
         main_head.as_deref(),
         preview_sha,
         &publication,
     )
-    .await
+    .await?
     {
-        if refs_restored(&bare, main_head.as_deref(), Some(preview_sha)).await {
+        CasUpdate::Applied => {}
+        CasUpdate::ExpectedMismatch => {
             publication.settle().await;
+            anyhow::bail!("main ref moved under this promote: {MAIN_REF}");
         }
-        return Err(error);
     }
     // The trial ref dies with the promote: delete it from the mirror before
     // the manifest flip, so no window ever shows a manifest without a
@@ -1382,15 +1383,32 @@ pub async fn purge(
     Ok(())
 }
 
-/// Compare-and-swap one ref. Distinguishes "the tip moved" from a real
-/// git failure by re-reading the ref after a failed update.
+/// The typed result of a compare-and-swap attempt. Only an expectation
+/// mismatch proven *before* `update-ref` starts is a safe no-effect outcome;
+/// any error from the update itself stays uncertain.
+enum CasUpdate {
+    Applied,
+    ExpectedMismatch,
+}
+
+/// Compare-and-swap one ref. The expectation is checked immediately before
+/// the update; a mismatch returns [`CasUpdate::ExpectedMismatch`] without
+/// attempting the update. Once `update-ref` runs, any error is uncertain:
+/// the caller leaves the publication intent armed.
 async fn cas_update(
     bare: &Path,
     refname: &str,
     expected_old: Option<&str>,
     new_sha: &str,
     _publication: &Publication,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CasUpdate> {
+    // This read is before the update: a mismatch here proves our update was
+    // never attempted, even though the caller's earlier precheck may have
+    // raced another process.
+    let current = head_of_ref(bare, refname).await?;
+    if current.as_deref() != expected_old {
+        return Ok(CasUpdate::ExpectedMismatch);
+    }
     let git_dir = format!("--git-dir={}", bare.display());
     // An empty old value is git's "the ref must not exist yet".
     let args = vec![
@@ -1400,17 +1418,10 @@ async fn cas_update(
         new_sha,
         expected_old.unwrap_or(""),
     ];
-    if let Err(e) = run_git(&args, &[], Duration::from_secs(15)).await {
-        let now = head_of_ref(bare, refname).await.unwrap_or(None);
-        if now.as_deref() != expected_old {
-            anyhow::bail!(
-                "tip moved under this update: {refname} is {}",
-                now.as_deref().unwrap_or("<absent>")
-            );
-        }
-        return Err(e.context("update-ref"));
-    }
-    Ok(())
+    run_git(&args, &[], Duration::from_secs(15))
+        .await
+        .context("update-ref")?;
+    Ok(CasUpdate::Applied)
 }
 
 async fn set_ref(bare: &Path, refname: &str, sha: Option<&str>) -> anyhow::Result<()> {
@@ -1993,5 +2004,254 @@ mod tests {
             denied,
             crate::apps::migration::WriteDenied::Internal(_)
         ));
+    }
+    /// A normal same-base main CAS loser sees the winner's ref under the slug
+    /// lock: it must refuse before arming an intent, never latch a row. The
+    /// winner's tip stays intact and a rebased retry succeeds, leaving the
+    /// aggregate intent count at zero.
+    #[tokio::test]
+    async fn sequential_same_base_main_losers_do_not_latch_intents() {
+        let (dir, pool) = admission_fixture("samebase-main").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "samebase-main", "commit")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "samebase-main")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "samebase-main");
+        let base = commit_on_empty_tree(&bare, None).await;
+        let winner = commit_on_empty_tree(&bare, Some(&base)).await;
+        let loser = commit_on_empty_tree(&bare, Some(&base)).await;
+        let retry = commit_on_empty_tree(&bare, Some(&winner)).await;
+        set_ref(&bare, MAIN_REF, Some(&base)).await.unwrap();
+
+        publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&base),
+            &winner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0
+        );
+
+        let error = publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&base),
+            &loser,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tip moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0,
+            "a pre-update expectation mismatch must not leave an intent"
+        );
+        assert_eq!(
+            head_of(&bare).await.unwrap().as_deref(),
+            Some(winner.as_str())
+        );
+        let manifest = read_manifest(&store, "samebase-main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, winner);
+        assert!(store
+            .get(&bundle_key("samebase-main", &winner))
+            .await
+            .unwrap()
+            .is_some());
+
+        // Publishing the winner's sha again is still an expectation
+        // mismatch, not a false latch.
+        let error = publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&base),
+            &winner,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tip moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A rebased retry on the winning tip succeeds and clears everything.
+        publish(
+            &store,
+            &git,
+            &admitted,
+            "samebase-main",
+            Some(&winner),
+            &retry,
+        )
+        .await
+        .unwrap();
+        let manifest = read_manifest(&store, "samebase-main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, retry);
+        assert_eq!(
+            crate::apps::data_intent::unsettled(&pool, "samebase-main")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// The preview ref has the same normal-loser rule: a stale same-base
+    /// preview publish must not arm an intent, and a rebased retry clears.
+    #[tokio::test]
+    async fn sequential_same_base_preview_losers_do_not_latch_intents() {
+        let (dir, pool) = admission_fixture("samebase-preview").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "samebase-preview", "commit-preview")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "samebase-preview")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "samebase-preview");
+        let base = commit_on_empty_tree(&bare, None).await;
+        let winner = commit_on_empty_tree(&bare, Some(&base)).await;
+        let loser = commit_on_empty_tree(&bare, Some(&base)).await;
+        let retry = commit_on_empty_tree(&bare, Some(&winner)).await;
+        set_ref(&bare, PREVIEW_REF, Some(&base)).await.unwrap();
+
+        publish_preview(
+            &store,
+            &git,
+            &admitted,
+            "samebase-preview",
+            Some(&base),
+            &winner,
+        )
+        .await
+        .unwrap();
+        let error = publish_preview(
+            &store,
+            &git,
+            &admitted,
+            "samebase-preview",
+            Some(&base),
+            &loser,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tip moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "samebase-preview")
+                .await
+                .unwrap(),
+            0,
+            "a stale preview publish must not leave an intent"
+        );
+        assert_eq!(
+            head_of_ref(&bare, PREVIEW_REF).await.unwrap().as_deref(),
+            Some(winner.as_str())
+        );
+        let manifest = read_manifest(&store, "samebase-preview")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.preview.as_ref().unwrap().sha, winner);
+
+        publish_preview(
+            &store,
+            &git,
+            &admitted,
+            "samebase-preview",
+            Some(&winner),
+            &retry,
+        )
+        .await
+        .unwrap();
+        let manifest = read_manifest(&store, "samebase-preview")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.preview.as_ref().unwrap().sha, retry);
+        assert_eq!(
+            crate::apps::data_intent::unsettled(&pool, "samebase-preview")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Promote is not waived: a mirror ref that disagrees with the manifest
+    /// under the slug lock refuses before arming, leaving both refs and the
+    /// manifest untouched.
+    #[tokio::test]
+    async fn promote_mirror_mismatch_does_not_arm_an_intent() {
+        let (dir, pool) = admission_fixture("promote-mismatch").await;
+        let store = Store::memory();
+        let git = GitConfig::new(dir.path().join("git"), None);
+        let admitted = GitSync::production()
+            .admit(&pool, "promote-mismatch", "preview-promote")
+            .await
+            .unwrap();
+        init_repo(&store, &git, &admitted, "promote-mismatch")
+            .await
+            .unwrap();
+        let bare = mirror_path(&git, "promote-mismatch");
+        let root = commit_on_empty_tree(&bare, None).await;
+        let preview = commit_on_empty_tree(&bare, Some(&root)).await;
+        let other = commit_on_empty_tree(&bare, Some(&root)).await;
+        publish(&store, &git, &admitted, "promote-mismatch", None, &root)
+            .await
+            .unwrap();
+        publish_preview(&store, &git, &admitted, "promote-mismatch", None, &preview)
+            .await
+            .unwrap();
+        // Under the slug lock the mirror main disagrees with the manifest.
+        set_ref(&bare, MAIN_REF, Some(&other)).await.unwrap();
+
+        let error = promote_preview(&store, &git, &admitted, "promote-mismatch", &preview)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("main ref moved"), "{error:#}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_git(&pool, "promote-mismatch")
+                .await
+                .unwrap(),
+            0,
+            "a mirror mismatch must refuse before arming"
+        );
+        let manifest = read_manifest(&store, "promote-mismatch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.main.as_ref().unwrap().sha, root);
+        assert_eq!(manifest.preview.as_ref().unwrap().sha, preview);
+        assert_eq!(
+            head_of(&bare).await.unwrap().as_deref(),
+            Some(other.as_str())
+        );
     }
 }
