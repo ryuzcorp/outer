@@ -1410,9 +1410,16 @@ async fn noite_stage(
             ],
         ),
     };
-    // Content base is the draft tip (first stage: the recorded main base);
-    // the commit parents (and CAS's) on the exact tip read above.
-    let content_base = tip.clone().or_else(|| base.clone());
+    // Content base names the draft REF, not its sha: a draft-only sha is
+    // not caller-visible to Noite's read resolver. First stage falls back to
+    // the recorded main base; the commit parents (and CAS's) on the exact
+    // tip read above.
+    let draft_ref = format!("refs/drafts/{draft_id}");
+    let content_base = if tip.is_some() {
+        Some(draft_ref)
+    } else {
+        base.clone()
+    };
     if let Err(err) = noite
         .commit_draft(
             project,

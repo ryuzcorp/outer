@@ -2009,19 +2009,16 @@ impl NoitePlatform {
         &self,
         project: &ProjectRef,
         label: &str,
-    ) -> Result<String, PlatformError> {
+    ) -> Result<Option<String>, PlatformError> {
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
         let targets: Vec<NoiteTarget> = self
             .get_json(&format!("/v2/projects/{id}/targets"), &[], &grant.bearer)
             .await?;
-        targets
+        Ok(targets
             .into_iter()
             .find(|target| target.kind == "production")
-            .map(|target| target.id)
-            .ok_or_else(|| {
-                PlatformError::Internal(anyhow::anyhow!("hosted project has no production target"))
-            })
+            .map(|target| target.id))
     }
 
     /// The newest deployments for one surface: `production` is the
@@ -2040,7 +2037,17 @@ impl NoitePlatform {
             // Production pages are filtered by target id at the server and
             // walked by the exact keyset cursor, so a burst of preview rows
             // can never hide an older production attempt.
-            let target = self.production_target_id(project, label).await?;
+            let Some(target) = self.production_target_id(project, label).await? else {
+                // No production target exists before the first deploy: the
+                // attempt list still names `sourceRef: production`.
+                return Ok(self
+                    .attempt_page(project, limit, label)
+                    .await?
+                    .iter()
+                    .filter(|attempt| !Self::attempt_is_preview(attempt))
+                    .map(DeploymentInfo::from_attempt)
+                    .collect());
+            };
             let mut out = Vec::new();
             let mut cursor: Option<String> = None;
             loop {

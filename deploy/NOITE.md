@@ -515,12 +515,21 @@ output keys. Verified against Noite main (`api/farol_commits.rs`,
   (falls back to the package.json range); any other truncated file fails
   loudly. A truncated listing refuses the apply: migration numbers
   cannot be proven free past the server's 5,000-file cap.
-- `create_app` for a dogfood (hosted) app pushes the template seed to the
-  hosted `main` as part of creation (batched under Noite's 100-write /
-  25 MiB cap, deterministic idempotency keys so a retry replays). The
-  hosted repo is therefore never empty: `stage` has a base and the first
-  commit cannot become a template-less root. The existing seed-failure
-  path removes the row and hosted project.
+- `create_app` for a dogfood (hosted) app builds the template seed on a
+  named draft (batched under Noite's 100-write / 25 MiB cap, text over
+  256 KiB rides base64, deterministic keys so a retry replays) and
+  promotes it ONCE, so batching never boots an intermediate seed. The
+  hosted repo is never empty, the create result/deploy join uses the
+  returned hosted seed sha (never the local mirror), and the seed
+  attempt is joined, not triggered twice. `ops::create_app` refuses
+  dogfood accounts, and `admin platform … noite` refuses a native repo
+  with commits rather than stranding its template.
+- `stage` sends only the current call's ops (the draft-tree delta)
+  against the draft ref, so cumulative delete/move/rename no longer
+  replay; the local draft keeps the cumulative list for ship's rebase.
+  A tip that moves after a dropped response is reported as ambiguous
+  instead of re-applied. The plan build-minute guard runs before hosted
+  `check`, whose 404/410 build states map to typed errors.
 - CAS mapping: a stale parent is the coded `tip_moved` 409; a stale blob
   pin is the coded `blob_conflict` 409. Plain 4xx refusals are
   genericized by Noite's response policy, so callers decide from the

@@ -10467,6 +10467,10 @@ async fn noite_mcp_stage_ship_round_trip() {
         return;
     };
     let (mut state, _) = setup().await;
+    // Hosted builds take minutes; the default 2 s test wait would turn a
+    // `ship {wait:true}` into an in-progress answer before the real deploy
+    // settles.
+    state.tool_wait = std::time::Duration::from_secs(180);
     let email = "noite-mcp@example.com";
     let token = api_key_for(&state, email).await;
     let account_id = crate::apps::ensure_account(&state.pool, email)
@@ -10478,6 +10482,7 @@ async fn noite_mcp_stage_ship_round_trip() {
         grant_file: std::path::PathBuf::from(grant_file),
         dogfood_accounts: vec![account_id.clone()],
         object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
+        cname_target: None,
     };
     state.noite = Some(NoitePlatform::new(&cfg).expect("contract grant must build a client"));
     let slug = format!(
@@ -10547,35 +10552,88 @@ async fn noite_mcp_stage_ship_round_trip() {
         1,
         "hosted create must drive exactly one production attempt for the seed"
     );
+    // The returned sha must be the hosted commit, not the local mirror.
+    let page = noite
+        .history(&project, None, None, 0, 1, "mcp:test")
+        .await
+        .expect("history failed");
+    assert_eq!(
+        page.head.as_deref(),
+        Some(seed_sha.as_str()),
+        "create_app must report the hosted seed head"
+    );
+    // The seed attempt must exist exactly once (not superseded by a
+    // second trigger), and it must settle before the next write: Noite
+    // skips a trigger for a new sha while the target is in flight.
+    let seed_attempt = seed_attempts
+        .iter()
+        .find(|info| info.sha == seed_sha)
+        .expect("the hosted seed must have a production attempt")
+        .deploy_id
+        .clone();
+    let mut seed_status = noite
+        .deployment(&project, &seed_attempt, "mcp:test")
+        .await
+        .unwrap();
+    for _ in 0..240 {
+        if crate::platform::is_terminal_deploy_status(&seed_status.status) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        seed_status = noite
+            .deployment(&project, &seed_attempt, "mcp:test")
+            .await
+            .unwrap();
+    }
+    assert!(
+        crate::platform::is_terminal_deploy_status(&seed_status.status),
+        "the seed deploy must settle before the next write"
+    );
     let draft_id = NoitePlatform::draft_id_for(&app.id, &account_id);
 
-    for (path, content) in [("note.txt", "one\n"), ("second.txt", "two\n")] {
-        let (_, body) = call(
-            &state,
-            Some(&token),
-            "stage",
-            json!({"app": slug, "writes": [{"path": path, "content": content}]}),
-        )
-        .await;
-        assert!(
-            !result(&body)["isError"].as_bool().unwrap_or(false),
-            "stage {path} failed: {body}"
-        );
-        assert!(
-            noite
-                .draft_tip(&project, &draft_id, "mcp:test")
-                .await
-                .unwrap()
-                .is_some(),
-            "the named draft ref must exist after each stage"
-        );
-    }
+    // Stage 1: a plain write. Stage 2: a delete and a rename of files the
+    // first stage never touched (the cumulative-op regression).
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": slug, "writes": [
+            {"path": "note.txt", "content": "one\n"},
+            {"path": "dist/index.html", "content": "<h1>hosted</h1>\n"}
+        ]}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "stage 1 failed: {body}"
+    );
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": slug,
+               "deletes": ["lib/moderate.ts"],
+               "moves": [{"from": "pages/index.tsx", "to": "pages/home.tsx"}]}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "stage 2 (delete+rename) failed: {body}"
+    );
+    assert!(
+        noite
+            .draft_tip(&project, &draft_id, "mcp:test")
+            .await
+            .unwrap()
+            .is_some(),
+        "the named draft ref must exist after each stage"
+    );
 
     let (_, body) = call(
         &state,
         Some(&token),
         "ship",
-        json!({"app": slug, "message": "ship it", "wait": false}),
+        json!({"app": slug, "message": "ship it", "wait": true}),
     )
     .await;
     assert!(
@@ -10586,6 +10644,11 @@ async fn noite_mcp_stage_ship_round_trip() {
         .as_str()
         .expect("ship sha")
         .to_string();
+    assert_eq!(
+        result(&body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the shipped hosted tree must serve: {body}"
+    );
     let page = noite
         .history(&project, None, None, 0, 1, "mcp:test")
         .await
@@ -10595,6 +10658,22 @@ async fn noite_mcp_stage_ship_round_trip() {
         page.commits.first().map(|c| c.message.as_str()),
         Some("ship it"),
         "the landed commit must carry the ship message, not a stage message"
+    );
+    // The staged delete and rename are in the final tree exactly once.
+    assert!(
+        noite
+            .read_file(&project, Some(&sha), "lib/moderate.ts", "mcp:test")
+            .await
+            .is_err_and(|err| err.is_not_found()),
+        "the staged delete must be in the final tree"
+    );
+    assert_eq!(
+        noite
+            .read_file(&project, Some(&sha), "pages/home.tsx", "mcp:test")
+            .await
+            .expect("renamed file read failed")
+            .bytes,
+        b"<h1>Groceries</h1>\n"
     );
     let drafts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM draft WHERE app_id = ?1")
         .bind(&app.id)
