@@ -273,8 +273,9 @@ an operator with the operation id can:
    a `completed` one, a marker owned by another operation, a still-live
    sibling operation, undrained leases, or any journal evidence that the
    destination may have written (activation attempted/recorded, `activated`,
-   or the activation effect). Clearing the fence does not delete the journal;
-   the row stays as the audit record.
+   or the activation effect). For a moved operation it additionally probes
+   Noite and refuses an `active` project or any deployment. Clearing the fence
+   does not delete the journal; the row stays as the audit record.
 
 Do not edit `app_migration` rows or `app.migration_state` by hand. The phase
 trigger refuses illegal transitions, and a manual marker flip bypasses the

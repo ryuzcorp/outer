@@ -1161,8 +1161,10 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
 /// again. Operator recovery only: the marker must name that operation, it is
 /// terminal, no other operation may hold a live fence, no write lease may be
 /// live, and the journal must hold no evidence that the destination could
-/// have written. Never used to clear a live operation (that requires its own
-/// claim) and never for a completed move.
+/// have written. A moved operation is additionally probed in Noite (an
+/// `active` project or any deployment refuses), which needs
+/// `OUTER_NOITE_GRANT_FILE`. Never used to clear a live operation (that
+/// requires its own claim) and never for a completed move.
 async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let mut operation: Option<String> = None;
