@@ -253,22 +253,41 @@ pub async fn move_app(
     request: &MoveRequest,
 ) -> Result<MoveReport, MoveError> {
     let labels = artifact_labels(ctx.destination);
-    let op = open_operation(ctx.pool, app, &labels, request.operation.as_deref()).await?;
-    if op.phase == Phase::Completed {
-        return completed_report(ctx.pool, app, &op).await;
-    }
-    if op.is_terminal() {
-        return Err(MoveError::Terminal {
-            operation_id: op.operation_id,
-            phase: op.phase,
-        });
-    }
-    if app.platform != crate::platform::PlatformKind::Native {
-        return Err(MoveError::NotNative {
-            slug: app.slug.clone(),
-            platform: app.platform.as_str(),
-        });
-    }
+    let op = match find_operation(ctx.pool, app, request.operation.as_deref()).await? {
+        Some(op) => {
+            if op.app_id != app.id {
+                return Err(MoveError::JournalRefused {
+                    detail: format!(
+                        "operation {} belongs to app {}, not {}",
+                        op.operation_id, op.app_id, app.id
+                    ),
+                });
+            }
+            if op.phase == Phase::Completed {
+                return completed_report(ctx.pool, app, &op).await;
+            }
+            if op.is_terminal() {
+                return Err(MoveError::Terminal {
+                    operation_id: op.operation_id,
+                    phase: op.phase,
+                });
+            }
+            ensure_resume_platform(app, &op)?;
+            op
+        }
+        None => {
+            // No operation exists: only a native source may start one. A
+            // hosted app with no live operation is refused before any journal
+            // row is created, so a mistyped move leaves no stray `started`.
+            if app.platform != crate::platform::PlatformKind::Native {
+                return Err(MoveError::NotNative {
+                    slug: app.slug.clone(),
+                    platform: app.platform.as_str(),
+                });
+            }
+            create_operation(ctx.pool, app, &labels, request.operation.as_deref()).await?
+        }
+    };
     let host = resolve_host(app, &op, request.expect_host.as_deref())?;
     let instance = instance_id();
     let operation_id = op.operation_id.clone();
@@ -278,6 +297,26 @@ pub async fn move_app(
         let _ = journal::release_claim(ctx.pool, &operation_id, claim).await;
     }
     result
+}
+
+/// A resume is allowed from a native source, or from the exact hosted row a
+/// previous cutover adopted before it could verify (a crash between
+/// `adopt_hosted_pointer` and `verify_serving`). Any other hosted row is
+/// refused rather than hijacked.
+fn ensure_resume_platform(app: &App, op: &Operation) -> Result<(), MoveError> {
+    if app.platform == crate::platform::PlatformKind::Native {
+        return Ok(());
+    }
+    if matches!(op.phase, Phase::Imported | Phase::Activated)
+        && op.dest_project_id.is_some()
+        && app.noite_project_id == op.dest_project_id
+    {
+        return Ok(());
+    }
+    Err(MoveError::NotNative {
+        slug: app.slug.clone(),
+        platform: app.platform.as_str(),
+    })
 }
 
 async fn run_move_claimed(
@@ -337,34 +376,30 @@ async fn run_move_claimed(
     report(ctx.pool, &op).await
 }
 
-async fn open_operation(
+async fn find_operation(
+    pool: &SqlitePool,
+    app: &App,
+    operation_id: Option<&str>,
+) -> Result<Option<Operation>, MoveError> {
+    match operation_id {
+        Some(id) => Ok(journal::get(pool, id).await?),
+        None => match journal::resume_by_app(pool, &app.id).await? {
+            Some(op) => Ok(Some(op)),
+            // A completed move has no live operation but is still the answer
+            // to a replay by slug: never create a second operation on top.
+            None => Ok(journal::latest_by_app(pool, &app.id)
+                .await?
+                .filter(|op| op.phase == Phase::Completed)),
+        },
+    }
+}
+
+async fn create_operation(
     pool: &SqlitePool,
     app: &App,
     labels: &serde_json::Value,
     operation_id: Option<&str>,
 ) -> Result<Operation, MoveError> {
-    let existing = match operation_id {
-        Some(id) => journal::get(pool, id).await?,
-        None => match journal::resume_by_app(pool, &app.id).await? {
-            Some(op) => Some(op),
-            // A completed move has no live operation but is still the answer
-            // to a replay by slug: never create a second operation on top.
-            None => journal::latest_by_app(pool, &app.id)
-                .await?
-                .filter(|op| op.phase == Phase::Completed),
-        },
-    };
-    if let Some(op) = existing {
-        if op.app_id != app.id {
-            return Err(MoveError::JournalRefused {
-                detail: format!(
-                    "operation {} belongs to app {}, not {}",
-                    op.operation_id, op.app_id, app.id
-                ),
-            });
-        }
-        return Ok(op);
-    }
     let spec = NewOperation {
         app_id: &app.id,
         destination: "artifact",
@@ -860,6 +895,19 @@ async fn run_cutover(
         .ok_or(MoveError::DestinationLost { phase: op.phase })?;
     match op.phase {
         Phase::Imported => {
+            // A crash between adoption and verification leaves Outer already
+            // pointing at this destination. Finish that adoption, but never
+            // adopt a row that names a different hosted project.
+            if app.platform == crate::platform::PlatformKind::Noite
+                && app.noite_project_id.as_deref() != Some(project_id.as_str())
+            {
+                return Err(MoveError::Verification {
+                    detail: format!(
+                        "app {} points at hosted project {:?}, not this operation's {project_id:?}",
+                        app.slug, app.noite_project_id
+                    ),
+                });
+            }
             let settings = NoiteSettings::for_project(ctx.noite, project.clone());
             let state = settings.get_state("admin:move").await?.state;
             if state != "held" && state != "active" {
@@ -873,6 +921,14 @@ async fn run_cutover(
                     });
                 }
             }
+            // Durable before anything else can fail: a later rollback must
+            // know the destination's data existed after it became active.
+            if let Err(error) =
+                journal::mark_destination_activated(ctx.pool, &op.operation_id, claim).await
+            {
+                let _ = settings.set_state("held").await;
+                return Err(MoveError::Journal(error));
+            }
             let _ = journal::record_effect(
                 ctx.pool,
                 &op.operation_id,
@@ -884,6 +940,10 @@ async fn run_cutover(
             if let Err(error) =
                 crate::platform::adopt_hosted_pointer(ctx.pool, app, &project_id).await
             {
+                // Partial adoption is recoverable: if the row now names this
+                // destination a resume finishes the syncs; if it stayed
+                // native the same resume adopts again. The destination is
+                // deactivated but not deleted.
                 let _ = settings.set_state("held").await;
                 return Err(MoveError::Internal(error));
             }
@@ -1207,6 +1267,18 @@ async fn cleanup_destination(
             {
                 activated = true;
             }
+        }
+    }
+    if activated {
+        // Persist the fact before deactivating. Without this a crash between
+        // "observed active" and "set held" would let a later terminal
+        // rollback see only a held, created project and delete it.
+        if !terminal && matches!(op.phase, Phase::Imported | Phase::Activated) {
+            if let Some(claim) = claim {
+                journal::mark_destination_activated(ctx.pool, &op.operation_id, claim).await?;
+            }
+        } else {
+            journal::mark_destination_activated_terminal(ctx.pool, &op.operation_id).await?;
         }
     }
     if state.as_deref() == Some("active") {

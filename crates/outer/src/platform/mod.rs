@@ -912,6 +912,12 @@ pub async fn restore_native_pointer(
     .rows_affected();
     if updated == 1 {
         policy::forget_app(pool, app_id).await?;
+        // The hosted usage snapshot is owned by the pointer: once the row is
+        // native again the project is no longer a billable hosted app.
+        sqlx::query("DELETE FROM noite_project_owner WHERE app_id = ?1")
+            .bind(app_id)
+            .execute(pool)
+            .await?;
     }
     Ok(updated == 1)
 }

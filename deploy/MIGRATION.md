@@ -174,7 +174,9 @@ and preview lifecycle writers are not yet wired to `require_writable`/leases
 (the journal slice's "later slice"). Until they are, the certificate relies on
 the Preserve stop plus the deploy lease and the gated wakes; do not treat an
 export as a point-in-time snapshot. The artifact says so itself
-(`snapshot.atomic=false`, and the CLI prints the caveat).
+(`snapshot.atomic=false`, and the CLI prints the caveat). `admin app move`
+inherits that non-atomic artifact and verifies the import receipt against it;
+it does not turn the copy into a point-in-time snapshot.
 
 ## Inspect (read-only)
 
@@ -291,6 +293,9 @@ Every phase re-enters from `app_migration`:
 - `exported`: use the stored certified receipt, import once.
 - `imported`: use the stored import receipt (or replay the same import key if
   the crash was before the receipt was journaled), then activate and verify.
+  A crash between Outer's pointer flip and verification resumes here: a
+  hosted row that already names this operation's destination is allowed and
+  finishes the adoption, while any other hosted row is refused.
 - `activated`: verify again and complete; a failed re-verification
   deactivates the destination and fails the operation.
 - `completed`: print the stored report without touching Noite.
@@ -306,17 +311,31 @@ defaults to the app's latest operation):
 
 - refuses `completed` (the source was moved);
 - deactivates the destination if it is active;
-- deletes the destination only when this operation created it, it never
-  reached `activated`, and it is held/empty. A destination that reached
-  `activated` is kept `held` for the owner's decision;
+- deletes the destination only when this operation created it and it never
+  reached `activated`. Such a held destination may already contain an
+  imported copy; the source is still intact, so this removes only the
+  destination-side copy. Once the destination reached `activated`, it is
+  kept `held` for the owner's decision even on a repeated rollback;
 - restores Outer's row to native when it still points at this destination;
 - moves the journal to `rolled_back` and clears the admission fence, so the
   source serves again.
 
 A failed move (`failed`) is returned to service the same way, using the
-terminal unfence path. Source data is never deleted. If Noite is unavailable,
-rollback refuses instead of clearing the fence while the destination may
-still be serving; retry once Noite is reachable.
+terminal unfence path. Activation is persisted in `destination_activated_at`
+before verification, so a crash between activation and verification cannot
+make a later rollback treat the destination as never-activated.
+
+A **terminal import refusal** (`transfer_import_failed`, a destination that
+is no longer held, a receipt/manifest mismatch, or the import deadline) cannot
+reuse the same operation key. Recover by running `--rollback` for that
+operation (it deletes a created destination that never reached activation and
+clears the fence), clear or abandon the artifact prefix with the usual store
+tools, then start a **new** move operation. Never hand-edit the failed journal
+row or reuse its operation id/key.
+
+Source data is never deleted. If Noite is unavailable, rollback refuses
+instead of clearing the fence while the destination may still be serving;
+retry once Noite is reachable.
 
 ### Assumptions and open contract points
 

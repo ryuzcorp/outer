@@ -1848,6 +1848,72 @@ pub async fn set_import_receipt(
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
 }
 
+/// Record that the destination was actually activated, while the operation is
+/// still `imported`. This is the durable fact rollback consults: a crash or a
+/// failed verification after activation must never let a later rollback
+/// delete the destination's data. The `activated` transition writes the same
+/// column again; this only needs to be first.
+pub async fn mark_destination_activated(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+) -> Result<Operation, TransitionError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if !matches!(op.phase, Phase::Imported | Phase::Activated) {
+        return Err(TransitionError::PhaseMismatch {
+            expected: Phase::Imported,
+            actual: op.phase,
+        });
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET destination_activated_at = \
+         COALESCE(destination_activated_at, ?1), updated_at = ?1 \
+         WHERE operation_id = ?2 AND owner_instance_id = ?3 AND owner_generation = ?4 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?1",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "activation marker CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Persist the activation marker on a terminal row. Only called after the
+/// destination itself was observed `active`, so the journal records a fact
+/// that already happened; it never advances a phase. This is what makes a
+/// repeated rollback safe after a crash before the marker was written.
+pub async fn mark_destination_activated_terminal(
+    pool: &SqlitePool,
+    operation_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_ms();
+    sqlx::query(
+        "UPDATE app_migration SET destination_activated_at = \
+         COALESCE(destination_activated_at, ?1) WHERE operation_id = ?2",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// One external effect, recorded at most once per operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectOutcome {

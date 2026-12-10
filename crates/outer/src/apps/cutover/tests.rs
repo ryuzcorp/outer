@@ -872,6 +872,7 @@ async fn resume_from_exported_imports_once_into_the_journaled_destination() {
         latest_operation(&fx).await
     };
     assert_eq!(op.phase, Phase::Exported);
+    let foreign = fx.server.fake.seed_project("some-other-app", "held").await;
     let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
         .await
         .unwrap()
@@ -893,6 +894,10 @@ async fn resume_from_exported_imports_once_into_the_journaled_destination() {
         snap.import_paths[0],
         report.destination_project_id.clone().unwrap(),
         "import must target the destination the journal recorded"
+    );
+    assert_ne!(
+        snap.import_paths[0], foreign,
+        "import must never target an unrelated held project"
     );
     let stored = latest_operation(&fx).await;
     assert_eq!(stored.dest_project_id, report.destination_project_id);
@@ -1018,4 +1023,210 @@ async fn always_timing_out_import_never_mints_a_second_key() {
         snap.import_keys[0],
         format!("outer-import-{}", op.operation_id)
     );
+}
+
+#[tokio::test]
+async fn resume_after_pointer_flip_before_verification_completes() {
+    let fx = fixture().await;
+    fx.server.fake.set_route(false).await;
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::Verification { .. }), "{error}");
+    let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Imported);
+    let dest = op.dest_project_id.clone().unwrap();
+    // Simulate the crash window: the pointer flip committed, verification did
+    // not. The destination is still held.
+    sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ?1 WHERE id = ?2")
+        .bind(&dest)
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    fx.server.fake.set_route(true).await;
+    let mut hosted = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = move_app(
+        context(&fx),
+        &mut hosted,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::Completed);
+    let after = fx.server.fake.snapshot().await;
+    assert_eq!(after.import_calls, 1, "the stored import receipt is reused");
+    assert_eq!(after.create_calls, 1, "no second destination is created");
+    assert_eq!(
+        after.projects.get(&dest).unwrap().state,
+        "active",
+        "the already-adopted destination is activated, not hijacked"
+    );
+}
+
+#[tokio::test]
+async fn hosted_app_without_operation_is_refused_before_creating_a_journal_row() {
+    let fx = fixture().await;
+    sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'p-foreign' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = move_app(context(&fx), &mut app, &request())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, MoveError::NotNative { .. }), "{error}");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_migration WHERE app_id = ?1")
+        .bind(&fx.app.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "a hosted app must not leave a stray started operation"
+    );
+}
+
+#[tokio::test]
+async fn resume_with_a_conflicting_expect_host_is_refused() {
+    let fx = fixture().await;
+    fx.server.fake.set_route(false).await;
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::Verification { .. }), "{error}");
+    let op = latest_operation(&fx).await;
+    let mut current = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = move_app(
+        context(&fx),
+        &mut current,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some("other.noite.test".to_string()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, MoveError::JournalRefused { .. }), "{error}");
+    let stored = latest_operation(&fx).await;
+    assert_eq!(stored.phase, Phase::Imported);
+    assert_eq!(stored.move_host.as_deref(), Some(HOST));
+}
+
+#[tokio::test]
+async fn failed_operation_rollback_deletes_only_the_held_destination_and_unfences() {
+    let fx = fixture().await;
+    let labels = artifact_labels(&fx.cfg);
+    let spec = NewOperation {
+        app_id: &fx.app.id,
+        destination: "artifact",
+        dest_project_id: None,
+        dest_labels: &labels,
+        actor_uid: 1000,
+        actor_host: "test",
+    };
+    let op = journal::create(&fx.pool, &spec, None).await.unwrap();
+    let dest = fx.server.fake.seed_project(SLUG, "held").await;
+    sqlx::query(
+        "UPDATE app_migration SET phase = 'failed', fence_epoch = 1, dest_project_id = ?1, \
+         dest_created = 1, move_host = ?2 WHERE operation_id = ?3",
+    )
+    .bind(&dest)
+    .bind(HOST)
+    .bind(&op.operation_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE app SET migration_state = 'failed', migration_operation_id = ?1 WHERE id = ?2",
+    )
+    .bind(&op.operation_id)
+    .bind(&fx.app.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = rollback_move(
+        RollbackContext {
+            pool: &fx.pool,
+            noite: &fx.noite,
+        },
+        &app,
+        Some(&op.operation_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::Failed);
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.delete_calls, 1);
+    assert!(!snap.projects.contains_key(&dest));
+}
+
+#[tokio::test]
+async fn repeated_rollback_after_activation_keeps_the_destination() {
+    let fx = fixture().await;
+    fx.server.fake.set_route(false).await;
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::Verification { .. }), "{error}");
+    let op = latest_operation(&fx).await;
+    let dest = op.dest_project_id.clone().unwrap();
+    // The failed verification deactivated the destination, but activation was
+    // durable, so even the first rollback must keep it.
+    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = rollback_move(
+        RollbackContext {
+            pool: &fx.pool,
+            noite: &fx.noite,
+        },
+        &current,
+        Some(&op.operation_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.phase, Phase::RolledBack);
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.delete_calls, 0);
+    assert_eq!(snap.projects.get(&dest).unwrap().state, "held");
+    // A crash/retry after the rollback must not delete the data either.
+    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let second = rollback_move(
+        RollbackContext {
+            pool: &fx.pool,
+            noite: &fx.noite,
+        },
+        &current,
+        Some(&op.operation_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.phase, Phase::RolledBack);
+    let after = fx.server.fake.snapshot().await;
+    assert_eq!(
+        after.delete_calls, 0,
+        "repeat rollback kept the activated data"
+    );
+    assert_eq!(after.projects.get(&dest).unwrap().state, "held");
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
 }

@@ -49,6 +49,32 @@ const USAGE: &str = "usage:
   outer docs tools
   outer version";
 
+const MOVE_USAGE: &str = "usage:
+  outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume] [--rollback]
+
+Move one native app through the migration journal to a held Noite project:
+create/adopt the destination, run the certified export, import under a stable
+key, then activate, verify and point Outer's hosted fields at it.
+
+  --operation UUID   resume/target one journal operation
+  --expect-host HOST public host the destination must serve; required on a
+                     fresh move, read from the journal on a resume
+  --resume           resume the app's live operation (a rerun already resumes)
+  --rollback         deactivate/clean the destination and return the source
+                     to service; completed moves are refused
+
+Configuration (read at command start; never printed or journaled):
+  OUTER_NOITE_API, OUTER_NOITE_GRANT_FILE, OUTER_NOITE_EDGE
+  OUTER_EXPORT_ENDPOINT, OUTER_EXPORT_BUCKET, OUTER_EXPORT_PREFIX,
+  OUTER_EXPORT_REGION, OUTER_EXPORT_ACCESS_KEY_ID,
+  OUTER_EXPORT_SECRET_ACCESS_KEY, OUTER_EXPORT_SESSION_TOKEN
+  OUTER_MOVE_IMPORT_DEADLINE_SECS, OUTER_MOVE_ROUTE_DEADLINE_SECS
+
+The source answers 503 from the fence until the move completes or is rolled
+back. The import leaves the destination held with no deployment: an external
+deploy and re-set of secret values are required before edge verification can
+pass; rerun the same operation afterwards.";
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -116,6 +142,14 @@ async fn main() -> ExitCode {
             let slug = slug.to_string();
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
             run(move |config| admin_app_export(config, slug, rest)).await
+        }
+        ["admin", "app", "move"] => {
+            println!("{MOVE_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["admin", "app", "move", "--help" | "-h"] => {
+            println!("{MOVE_USAGE}");
+            ExitCode::SUCCESS
         }
         ["admin", "app", "move", slug, rest @ ..] => {
             let slug = slug.to_string();
@@ -987,11 +1021,23 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
             }
             "--resume" => {}
             "--rollback" => rollback = true,
+            "--help" | "-h" => {
+                println!("{MOVE_USAGE}");
+                return Ok(());
+            }
             other => anyhow::bail!("unknown flag {other:?} for `admin app move`"),
         }
     }
     if rollback && expect_host.is_some() {
         anyhow::bail!("--rollback does not take --expect-host");
+    }
+    if !rollback {
+        eprintln!(
+            "warning: the source answers 503 from the fence until the move \
+             completes or is rolled back, and the destination needs an external \
+             deploy plus a re-set of its secret values before activation can be \
+             verified"
+        );
     }
     let noite_cfg = config
         .noite
