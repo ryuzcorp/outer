@@ -246,34 +246,131 @@ struct ProjectGuard {
     _file: std::fs::File,
 }
 
+/// A contended lock is waited for without blocking a runtime worker. A
+/// hosted tenant can create contention by patching limits; a bound keeps
+/// that from pinning the process (the caller gets a retryable error).
 #[cfg(unix)]
-fn lock_file(file: &std::fs::File) -> std::io::Result<()> {
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(unix)]
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Private directory for the cross-process project locks: owned by this
+/// process's uid, mode 0700, and refused if a foreign owner or symlink got
+/// there first. The old predictable `/tmp/outer-noite-<hash>.lock` let any
+/// local user pre-create or hold the file.
+#[cfg(unix)]
+fn lock_dir() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = unsafe { libc::geteuid() };
+    let dir = std::env::temp_dir().join(format!("outer-noite-locks-{uid}"));
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{dir:?} must be a real directory"
+        )));
+    }
+    if meta.uid() != uid {
+        return Err(std::io::Error::other(format!(
+            "{dir:?} is owned by uid {}, not {uid}",
+            meta.uid()
+        )));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
+/// Try `flock` without blocking. `WouldBlock` is the normal contended case.
+#[cfg(unix)]
+fn try_lock(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::unix::io::AsRawFd;
-    // `flock` is released when the descriptor closes (the `File` drop).
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
-        Ok(())
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN) {
+        Ok(false)
     } else {
-        Err(std::io::Error::last_os_error())
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+async fn lock_file(file: &std::fs::File) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        if try_lock(file)? {
+            return Ok(());
+        }
+        if started.elapsed() >= LOCK_WAIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the project settings lock",
+            ));
+        }
+        tokio::time::sleep(LOCK_POLL).await;
     }
 }
 
 #[cfg(not(unix))]
-fn lock_file(_file: &std::fs::File) -> std::io::Result<()> {
+async fn lock_file(_file: &std::fs::File) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let uid = unsafe { libc::geteuid() };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid {
+        return Err(std::io::Error::other(format!(
+            "{path:?} must be a regular file owned by uid {uid}"
+        )));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
 }
 
 async fn project_guard(id: &str) -> Result<ProjectGuard, PlatformError> {
     let process = project_lock(id).await.lock_owned().await;
     let digest = hex::encode(&Sha256::digest(id.as_bytes())[..8]);
+    #[cfg(unix)]
+    let path = lock_dir()
+        .map_err(|err| PlatformError::Internal(anyhow::anyhow!("project lock directory: {err}")))?
+        .join(format!("{digest}.lock"));
+    #[cfg(not(unix))]
     let path = std::env::temp_dir().join(format!("outer-noite-{digest}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
+    let file = open_lock_file(&path)
         .map_err(|err| PlatformError::Internal(anyhow::anyhow!("opening {path:?}: {err}")))?;
     lock_file(&file)
+        .await
         .map_err(|err| PlatformError::Internal(anyhow::anyhow!("locking {path:?}: {err}")))?;
     Ok(ProjectGuard {
         _process: process,
@@ -294,6 +391,11 @@ impl NoiteSettings {
 
     pub fn project(&self) -> &ProjectRef {
         &self.project
+    }
+
+    /// The shared client for a follow-up policy reconcile (same app).
+    pub(crate) fn platform(&self) -> &NoitePlatform {
+        &self.client
     }
 
     /// The visible CNAME target for a pending claim; empty when the
@@ -508,6 +610,68 @@ impl NoiteSettings {
         Ok(rows.into_iter().map(DomainWire::into_claim).collect())
     }
 
+    /// A tracked claim change: bump the edge-visible generation *before*
+    /// Noite is mutated, then reconcile immediately so the new verified set
+    /// and `ready_generation` land together. A failed reconcile leaves the
+    /// row pending and the edge keeps denying the host; the sweep retries.
+    async fn begin_claim_change(&self, pool: &sqlx::SqlitePool) -> Result<(), PlatformError> {
+        if self.project.app_id.is_empty() {
+            return Ok(());
+        }
+        let now = crate::apps::now_ms();
+        super::policy::begin_claim_change(pool, &self.project.app_id, now)
+            .await
+            .map_err(|err| {
+                PlatformError::Internal(anyhow::anyhow!("starting a hosted domain change: {err:#}"))
+            })?;
+        Ok(())
+    }
+
+    async fn finish_claim_change(&self, pool: &sqlx::SqlitePool) {
+        if self.project.app_id.is_empty() {
+            return;
+        }
+        let now = crate::apps::now_ms();
+        super::policy::sync_app(pool, Some(&self.client), &self.project.app_id, now).await;
+    }
+
+    /// `POST .../domains` with the edge policy generation protocol.
+    pub async fn add_domain_tracked(
+        &self,
+        pool: &sqlx::SqlitePool,
+        hostname: &str,
+    ) -> Result<Vec<DomainClaim>, PlatformError> {
+        self.begin_claim_change(pool).await?;
+        let out = self.add_domain(hostname).await;
+        self.finish_claim_change(pool).await;
+        out
+    }
+
+    /// `POST .../domains/verify` with the edge policy generation protocol.
+    pub async fn verify_domain_tracked(
+        &self,
+        pool: &sqlx::SqlitePool,
+        hostname: &str,
+    ) -> Result<Vec<DomainClaim>, PlatformError> {
+        self.begin_claim_change(pool).await?;
+        let out = self.verify_domain(hostname).await;
+        self.finish_claim_change(pool).await;
+        out
+    }
+
+    /// `DELETE .../domains/{hostname}` with the edge policy generation
+    /// protocol.
+    pub async fn remove_domain_tracked(
+        &self,
+        pool: &sqlx::SqlitePool,
+        hostname: &str,
+    ) -> Result<Vec<DomainClaim>, PlatformError> {
+        self.begin_claim_change(pool).await?;
+        let out = self.remove_domain(hostname).await;
+        self.finish_claim_change(pool).await;
+        out
+    }
+
     /// `DELETE .../domains/{hostname}`: removes the claim (and the CF
     /// custom hostname Noite owns).
     pub async fn remove_domain(&self, hostname: &str) -> Result<Vec<DomainClaim>, PlatformError> {
@@ -705,6 +869,17 @@ pub async fn apply_visibility(
         return Err(ApplyError::Refused(VisibilityError::ProOnly));
     }
     if let Some(hosted) = hosted {
+        // Indexing is edge-visible policy: make the change pending before
+        // Noite is touched so the edge denies until the new policy is
+        // acknowledged, then reconcile the applied index in the same action.
+        let now = crate::apps::now_ms();
+        crate::platform::policy::mark_pool(pool, &app.id, false, now)
+            .await
+            .map_err(|err| {
+                ApplyError::Platform(PlatformError::Internal(anyhow::anyhow!(
+                    "marking the hosted visibility change: {err:#}"
+                )))
+            })?;
         hosted
             .set_visibility(visibility, label)
             .await
@@ -720,8 +895,10 @@ pub async fn apply_visibility(
                     "could not restore Noite indexing after a local visibility write failed"
                 );
             }
+            crate::platform::policy::sync_app(pool, Some(hosted.platform()), &app.id, now).await;
             return Err(ApplyError::Refused(err));
         }
+        crate::platform::policy::sync_app(pool, Some(hosted.platform()), &app.id, now).await;
         return Ok(());
     }
     crate::apps::set_visibility(pool, &app.id, visibility, plan)
@@ -1547,6 +1724,24 @@ mod tests {
             .count();
         assert_eq!(puts, 2, "both attempts reached the failing Noite write");
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_lock_directory_and_file_are_private_to_this_uid() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let id = format!("policy-lock-test-{}", std::process::id());
+        let guard = project_guard(&id).await.unwrap();
+        let digest = hex::encode(&Sha256::digest(id.as_bytes())[..8]);
+        let dir = lock_dir().unwrap();
+        let dir_meta = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(dir_meta.is_dir() && !dir_meta.file_type().is_symlink());
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        assert_eq!(dir_meta.uid(), unsafe { libc::geteuid() });
+        let file_meta = std::fs::symlink_metadata(dir.join(format!("{digest}.lock"))).unwrap();
+        assert!(file_meta.is_file() && !file_meta.file_type().is_symlink());
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        drop(guard);
     }
 
     #[tokio::test]

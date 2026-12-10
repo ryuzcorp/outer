@@ -1079,6 +1079,8 @@ async fn set_pro(
     .bind(account_id)
     .execute(&mut *conn)
     .await?;
+    crate::platform::policy::mark_owner(&mut *conn, account_id, false, crate::apps::now_ms())
+        .await?;
     Ok(())
 }
 
@@ -1716,6 +1718,7 @@ async fn plan_downgrade(
         id: String,
         slug: String,
         visibility: String,
+        platform: String,
     }
     #[derive(sqlx::FromRow)]
     struct StoredDomain {
@@ -1726,7 +1729,7 @@ async fn plan_downgrade(
     // millisecond apps tie on both — `rowid` breaks the tie by insertion
     // order, keeping the kept/stopped split stable.
     let apps: Vec<ProApp> = sqlx::query_as(
-        "SELECT id, slug, visibility FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC, rowid ASC",
+        "SELECT id, slug, visibility, platform FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC, rowid ASC",
     )
     .bind(account_id)
     .fetch_all(&mut *conn)
@@ -1739,16 +1742,20 @@ async fn plan_downgrade(
         .fetch_all(&mut *conn)
         .await?;
         for domain in &domains {
-            if let Some(cf_id) = domain.cf_custom_hostname_id.as_deref() {
-                pending
-                    .cf_deletes
-                    .push((cf_id.to_string(), domain.hostname.clone()));
+            // A hosted app's claims live in Noite; its local table is empty.
+            // Never reach Cloudflare for a hosted row.
+            if app.platform == "native" {
+                if let Some(cf_id) = domain.cf_custom_hostname_id.as_deref() {
+                    pending
+                        .cf_deletes
+                        .push((cf_id.to_string(), domain.hostname.clone()));
+                }
+                pending.purges.push(domain.hostname.clone());
             }
             sqlx::query("DELETE FROM app_domain WHERE hostname = ?1")
                 .bind(&domain.hostname)
                 .execute(&mut *conn)
                 .await?;
-            pending.purges.push(domain.hostname.clone());
         }
         if app.visibility == crate::apps::Visibility::Public.as_str() {
             // `unlisted` is never gated, so the plan argument is inert.
@@ -1756,7 +1763,9 @@ async fn plan_downgrade(
                 .bind(&app.id)
                 .execute(&mut *conn)
                 .await?;
-            pending.purges.push(format!("{}.{}", app.slug, apps_domain));
+            if app.platform == "native" {
+                pending.purges.push(format!("{}.{}", app.slug, apps_domain));
+            }
         }
     }
     #[derive(sqlx::FromRow)]
@@ -1764,9 +1773,10 @@ async fn plan_downgrade(
         id: String,
         slug: String,
         desired_state: String,
+        platform: String,
     }
     let apps: Vec<AppRow> = sqlx::query_as(
-        "SELECT id, slug, desired_state FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC, rowid ASC",
+        "SELECT id, slug, desired_state, platform FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC, rowid ASC",
     )
     .bind(account_id)
     .fetch_all(&mut *conn)
@@ -1815,11 +1825,16 @@ async fn plan_downgrade(
         // app's cached content: purge its host (a public app's host was
         // already queued above; keep one per host).
         let host = format!("{}.{}", app.slug, apps_domain);
-        if !pending.purges.contains(&host) {
+        if app.platform == "native" && !pending.purges.contains(&host) {
             pending.purges.push(host);
         }
-        stopped.push(app.slug.clone());
+        // Only a native app has a local fleet to stop. A hosted app's state
+        // is pushed by the hosted policy reconcile below.
+        if app.platform == "native" {
+            stopped.push(app.slug.clone());
+        }
     }
+    crate::platform::policy::mark_owner(&mut *conn, account_id, true, now_ms).await?;
     Ok(stopped)
 }
 
@@ -3353,6 +3368,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(domains, 0, "the downgrade deletes the custom hostname");
+    }
+
+    #[tokio::test]
+    async fn downgrade_marks_a_hosted_policy_and_never_stops_a_native_fleet_for_it() {
+        let pool = pool().await;
+        let (sender, _) = capture();
+        let billing = enabled_billing();
+        seed_pro_with_apps(&pool).await;
+        // The over-cap third app is hosted: it must not enter the native
+        // fleet-stop list, but its durable policy row must ask for domains
+        // to be demoted and the effective state to be pushed.
+        sqlx::query(
+            "UPDATE app SET platform = 'noite', noite_project_id = 'hosted-app3' WHERE id = 'app3'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let object = serde_json::json!({"id": "sub_1", "customer": "cus_1", "status": "canceled"});
+        let outcome = apply(
+            &pool,
+            &sender,
+            &billing,
+            "evt_hosted_downgrade",
+            "customer.subscription.deleted",
+            object,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { ref stopped, .. } if stopped.is_empty()),
+            "a hosted app has no native fleet to stop"
+        );
+        let (generation, ready, demote): (i64, i64, i64) = sqlx::query_as(
+            "SELECT generation, ready_generation, demote_domains FROM app_hosted_policy WHERE app_id = 'app3'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(generation > ready, "the downgrade is pending reconcile");
+        assert_eq!(demote, 1, "the downgrade demotes hosted custom domains");
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app_hosted_policy WHERE app_id != 'app3'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "native apps get no hosted policy row");
     }
 
     #[tokio::test]

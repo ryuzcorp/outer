@@ -161,6 +161,8 @@ pub struct LimitsSweep {
     pub issuer: String,
     pub unsub_key: Vec<u8>,
     pub billing: BillingState,
+    /// Hosted backend for the storage measurements and the usage feed.
+    pub noite: Option<crate::platform::NoitePlatform>,
 }
 
 /// Roll `metric_minute` request counts into `usage_month` (per owner,
@@ -319,10 +321,11 @@ pub async fn check_storage(deps: &LimitsSweep, now_ms: i64) -> anyhow::Result<(u
         owner_id: String,
         plan: String,
         storage_frozen_at: Option<i64>,
+        platform: String,
     }
     let apps: Vec<AppRow> = sqlx::query_as(
         "SELECT a.id AS id, a.slug AS slug, a.owner_id AS owner_id, u.plan AS plan, \
-         a.storage_frozen_at AS storage_frozen_at \
+         a.storage_frozen_at AS storage_frozen_at, a.platform AS platform \
          FROM app AS a JOIN user AS u ON u.id = a.owner_id",
     )
     .fetch_all(&deps.pool)
@@ -331,6 +334,71 @@ pub async fn check_storage(deps: &LimitsSweep, now_ms: i64) -> anyhow::Result<(u
     let mut frozen = 0usize;
     let mut unfrozen = 0usize;
     for app in &apps {
+        let d1_cap = d1_cap_bytes(&app.plan);
+        let r2_cap = r2_cap_bytes(&app.plan);
+        if app.platform == "noite" {
+            // Hosted data lives in Noite: never size the local backup rows
+            // or the native R2 prefix, and never let a local "zero" clear a
+            // hosted freeze. Only a complete authoritative sample clears it.
+            let d1 = crate::platform::usage::latest_gauge(&deps.pool, &app.id, "d1_bytes").await?;
+            let r2 = crate::platform::usage::latest_gauge(&deps.pool, &app.id, "r2_bytes").await?;
+            if d1.is_none() && r2.is_none() {
+                // Nothing measured yet: preserve the current decision.
+                continue;
+            }
+            let d1_over = d1.is_some_and(|bytes| bytes > d1_cap);
+            let r2_over = r2.is_some_and(|bytes| bytes > r2_cap);
+            if !d1_over && !r2_over {
+                // Both caps need a real sample before a hosted freeze can be
+                // cleared; a missing D1 meter (Noite has no d1_bytes kind yet)
+                // keeps it in place.
+                if d1.is_some()
+                    && r2.is_some()
+                    && app.storage_frozen_at.is_some()
+                    && unfreeze_storage(&deps.pool, &app.id).await?
+                {
+                    unfrozen += 1;
+                }
+                continue;
+            }
+            let mut over = Vec::new();
+            if let Some(bytes) = d1.filter(|_| d1_over) {
+                over.push(format!(
+                    "D1 {} MB over the {} MB cap",
+                    bytes / 1_048_576,
+                    d1_cap / 1_048_576
+                ));
+            }
+            if let Some(bytes) = r2.filter(|_| r2_over) {
+                over.push(format!(
+                    "R2 {} MB over the {} MB cap",
+                    bytes / 1_048_576,
+                    r2_cap / 1_048_576
+                ));
+            }
+            let detail = over.join("; ");
+            if app.storage_frozen_at.is_none()
+                && freeze_storage(&deps.pool, &app.id, &detail, now_ms).await?
+            {
+                frozen += 1;
+                let ctx = crate::alerts::Ctx {
+                    pool: &deps.pool,
+                    sender: &deps.sender,
+                    issuer: &deps.issuer,
+                    key: &deps.unsub_key,
+                };
+                crate::alerts::notify_storage_frozen(
+                    &ctx,
+                    &app.owner_id,
+                    &app.slug,
+                    &detail,
+                    &deps.billing.upgrade_url(&app.owner_id, now_secs),
+                    now_ms,
+                )
+                .await;
+            }
+            continue;
+        }
         let d1 = match d1_bytes_used(&deps.pool, &app.id).await {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -346,8 +414,6 @@ pub async fn check_storage(deps: &LimitsSweep, now_ms: i64) -> anyhow::Result<(u
                 continue;
             }
         };
-        let d1_cap = d1_cap_bytes(&app.plan);
-        let r2_cap = r2_cap_bytes(&app.plan);
         // Record the sweep's R2 measurement when none is stored yet (fresh
         // app, or a database created before the column existed): the Console
         // upload gate reads this number prospectively. A stored value is
@@ -437,6 +503,19 @@ pub fn spawn_limits_sweep(deps: LimitsSweep) -> tokio::task::JoinHandle<()> {
         loop {
             timer.tick().await;
             let now_ms = chrono::Utc::now().timestamp_millis();
+            // Hosted metering first: the storage pass below reads the rows
+            // this tick applied. A missed feed tick only delays a gauge; the
+            // cursor makes the next tick resume without double-charging.
+            match crate::platform::usage::consume(&deps.pool, deps.noite.as_ref(), now_ms).await {
+                Ok(counts) if counts.records > 0 => tracing::info!(
+                    records = counts.records,
+                    mapped = counts.mapped,
+                    unknown = counts.unknown_project,
+                    "limits sweep: applied hosted usage records"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!("limits sweep: hosted usage feed failed: {err:#}"),
+            }
             let month = current_month();
             match rollup_requests(&deps.pool, &month).await {
                 Ok(0) => {}
@@ -546,6 +625,7 @@ mod tests {
             billing: crate::billing::BillingState::Disabled {
                 platform_base: "https://outer.now".to_string(),
             },
+            noite: None,
         }
     }
 
@@ -787,7 +867,7 @@ mod tests {
         assert!(!storage_frozen(&pool, "app1").await.unwrap());
     }
 
-    fn capture_sender() -> (
+    pub(crate) fn capture_sender() -> (
         crate::auth::EmailSender,
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     ) {
@@ -798,5 +878,106 @@ mod tests {
             },
             codes,
         )
+    }
+}
+
+#[cfg(test)]
+mod hosted_storage_tests {
+    use super::*;
+
+    async fn pool() -> sqlx::SqlitePool {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("hosted-limits.sqlite"))
+            .await
+            .unwrap();
+        std::mem::forget(dir);
+        pool
+    }
+
+    async fn seed(pool: &sqlx::SqlitePool, frozen: bool) {
+        sqlx::query(
+            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('a1','a1@example.com','free',0,0,0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
+             last_activity_at, created_at, platform, noite_project_id) \
+             VALUES ('app1','shop','a1',300001,20001,20002,0,0,'noite','hosted-app1')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        if frozen {
+            freeze_storage(pool, "app1", "prior hosted measurement", 1)
+                .await
+                .unwrap();
+        }
+    }
+
+    fn deps(pool: sqlx::SqlitePool) -> LimitsSweep {
+        let (sender, _) = super::tests::capture_sender();
+        LimitsSweep {
+            pool,
+            store: crate::store::Store::memory(),
+            sender,
+            issuer: "https://outer.now".to_string(),
+            unsub_key: vec![0u8; 32],
+            billing: crate::billing::BillingState::Disabled {
+                platform_base: "https://outer.now".to_string(),
+            },
+            noite: None,
+        }
+    }
+
+    async fn gauge(pool: &sqlx::SqlitePool, kind: &str, window: &str, value: i64) {
+        sqlx::query(
+            "INSERT INTO app_usage_window (app_id, project_id, kind, window, value, updated_at) \
+             VALUES ('app1','hosted-app1',?1,?2,?3,1)",
+        )
+        .bind(kind)
+        .bind(window)
+        .bind(value)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hosted_freeze_is_preserved_without_an_authoritative_sample() {
+        let pool = pool().await;
+        seed(&pool, true).await;
+        let d = deps(pool.clone());
+        assert_eq!(check_storage(&d, 1_700_000_000_000).await.unwrap(), (0, 0));
+        assert!(storage_frozen(&pool, "app1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn real_r2_can_freeze_but_missing_d1_never_unfreezes() {
+        let pool = pool().await;
+        seed(&pool, false).await;
+        let d = deps(pool.clone());
+        gauge(
+            &pool,
+            "r2_bytes",
+            "2026-12-10T00:00:00Z",
+            r2_cap_bytes("free") as i64 + 1,
+        )
+        .await;
+        assert_eq!(check_storage(&d, 1_700_000_000_000).await.unwrap(), (1, 0));
+        assert!(storage_frozen(&pool, "app1").await.unwrap());
+
+        gauge(&pool, "r2_bytes", "2026-12-10T01:00:00Z", 1).await;
+        assert_eq!(check_storage(&d, 1_700_000_001_000).await.unwrap(), (0, 0));
+        assert!(
+            storage_frozen(&pool, "app1").await.unwrap(),
+            "a missing D1 meter keeps the freeze in place"
+        );
+
+        gauge(&pool, "d1_bytes", "2026-12-10T01:00:00Z", 1).await;
+        assert_eq!(check_storage(&d, 1_700_000_002_000).await.unwrap(), (0, 1));
+        assert!(!storage_frozen(&pool, "app1").await.unwrap());
     }
 }

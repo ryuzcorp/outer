@@ -542,6 +542,9 @@ async fn transfer_app_to_heir(
             .bind(app_id)
             .execute(&mut *conn)
             .await?;
+        // A new owner is a policy generation: the hosted reconcile updates
+        // outer.owner, applies the heir's plan and records its hosts.
+        crate::platform::policy::mark_app(&mut conn, app_id, false, now * 1000).await?;
         Ok::<bool, sqlx::Error>(true)
     }
     .await;
@@ -591,10 +594,17 @@ async fn transfer_app_to_heir(
         .await?
         .flatten();
     let plan = plan.unwrap_or_else(|| "free".to_string());
-    let mut stopped = false;
-    if owned.max(0) as u64 > crate::limits::app_limit(&plan) {
-        let now_secs = chrono::Utc::now().timestamp();
-        let now_ms = now_secs * 1000;
+    let now_secs = chrono::Utc::now().timestamp();
+    let now_ms = now_secs * 1000;
+    let over = owned.max(0) as u64 > crate::limits::app_limit(&plan);
+    let free = plan != "pro";
+    let (visibility, platform): (Option<String>, String) =
+        sqlx::query_as("SELECT visibility, platform FROM app WHERE id = ?1")
+            .bind(app_id)
+            .fetch_optional(deps.pool)
+            .await?
+            .unwrap_or((None, "native".to_string()));
+    if over {
         sqlx::query(
             "UPDATE app SET desired_state = 'stopped', \
               downgraded_stopped_at = CASE WHEN desired_state = 'running' THEN ?1 \
@@ -608,21 +618,8 @@ async fn transfer_app_to_heir(
         .bind(app_id)
         .execute(deps.pool)
         .await?;
-        let custom =
-            crate::cloudflare::CustomHostnames::from_purge(deps.delete_cfg.cache_purge.as_ref());
-        crate::apps::domains::remove_all_for_app(
-            deps.pool,
-            custom.as_ref(),
-            deps.delete_cfg.cache_purge.as_ref(),
-            app_id,
-        )
-        .await;
-        let visibility: Option<String> =
-            sqlx::query_scalar("SELECT visibility FROM app WHERE id = ?1")
-                .bind(app_id)
-                .fetch_optional(deps.pool)
-                .await?
-                .flatten();
+    }
+    if free {
         if visibility.as_deref() == Some(crate::apps::Visibility::Public.as_str()) {
             let _ = crate::apps::set_visibility(
                 deps.pool,
@@ -632,17 +629,39 @@ async fn transfer_app_to_heir(
             )
             .await;
         }
+        if platform == "native" {
+            let custom = crate::cloudflare::CustomHostnames::from_purge(
+                deps.delete_cfg.cache_purge.as_ref(),
+            );
+            crate::apps::domains::remove_all_for_app(
+                deps.pool,
+                custom.as_ref(),
+                deps.delete_cfg.cache_purge.as_ref(),
+                app_id,
+            )
+            .await;
+        }
+    }
+    if platform == "noite" {
+        // No local fleet, cache or Cloudflare claim exists for a hosted
+        // app: only the durable policy intent (domains demoted when the new
+        // owner is Free, Free limits, suspended state when over the cap)
+        // travels, and the edge denies while it is pending.
+        crate::platform::policy::mark_pool(deps.pool, app_id, free, now_ms).await?;
+    } else if over || free {
         crate::cloudflare::purge_host_cache(
             deps.delete_cfg.cache_purge.as_ref(),
             &format!("{slug}.{}", deps.delete_cfg.apps_domain),
         )
         .await;
+    }
+    if over && platform == "native" {
         // `stop_tracked`: the caller holds the slug's wake lock across the
         // transfer (like `delete_app` does across a deletion), so the
         // lock-taking `stop_app` would deadlock on it.
         deps.fleets.stop_tracked(slug).await;
-        stopped = true;
     }
+    let stopped = over;
     let subject = format!("You now own {slug} on Outer");
     let text = if stopped {
         format!(

@@ -265,6 +265,20 @@ async fn api_webhook(
             for slug in &stopped {
                 mcp.fleets.stop_app(slug).await;
             }
+            if let Some(account_id) = account_id.as_deref() {
+                let pool = mcp.pool.clone();
+                let noite = mcp.noite.clone();
+                let owner = account_id.to_string();
+                tokio::spawn(async move {
+                    crate::platform::policy::sync_owner(
+                        &pool,
+                        noite.as_ref(),
+                        &owner,
+                        crate::apps::now_ms(),
+                    )
+                    .await;
+                });
+            }
             tracing::info!(event = %id, kind = %kind, account = ?account_id, stopped = ?stopped, "stripe webhook applied");
             ok_json(json!({"received": true}))
         }

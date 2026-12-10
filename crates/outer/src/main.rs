@@ -1312,7 +1312,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 issuer: sweep_issuer.clone(),
                 unsub_key: sweep_unsub.clone(),
                 billing: sweep_billing.clone(),
+                noite: sweep_noite.clone(),
             });
+            // Hosted lifecycle policy (stack spec §4.5): one owner applies
+            // pending plan/moderation/expiry/transfer/domain intents to
+            // Noite. Inside the handoff-delayed writers so a release never
+            // double-applies.
+            outer::platform::policy::spawn(sweep_pool.clone(), sweep_noite.clone());
             outer::moderation::crawl::spawn_sweep(outer::moderation::crawl::SweepDeps {
                 pool: sweep_pool.clone(),
                 cfg: sweep_crawl.clone(),

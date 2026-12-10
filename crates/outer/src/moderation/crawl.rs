@@ -929,6 +929,8 @@ async fn hold_lift(pool: &SqlitePool, app: &App) -> anyhow::Result<CrawlEffects>
     if done.rows_affected() == 0 {
         return Ok(CrawlEffects::default());
     }
+    crate::platform::policy::mark_pool_best_effort(pool, &app.id, false, crate::apps::now_ms())
+        .await;
     let mut effects = CrawlEffects {
         purge_host: true,
         ..CrawlEffects::default()
@@ -973,6 +975,8 @@ async fn escalate(
     if done.rows_affected() == 0 {
         return Ok(CrawlEffects::default());
     }
+    crate::platform::policy::mark_pool_best_effort(pool, &app.id, false, crate::apps::now_ms())
+        .await;
     let owner_email: Option<String> = sqlx::query_scalar("SELECT email FROM user WHERE id = ?1")
         .bind(&app.owner_id)
         .fetch_optional(pool)
@@ -1046,7 +1050,7 @@ pub async fn due_apps(pool: &SqlitePool, cfg: &CrawlConfig, now: i64) -> anyhow:
     let public_due = now.saturating_sub(cfg.public_interval.as_millis() as i64);
     let unlisted_due = now.saturating_sub(cfg.unlisted_interval.as_millis() as i64);
     let ids: Vec<(String,)> = sqlx::query_as(concat!(
-        "SELECT a.id FROM app AS a WHERE ",
+        "SELECT a.id FROM app AS a WHERE a.platform = 'native' AND ",
         crate::apps::serving::serving_sql!(),
         " AND a.asleep_since IS NULL \
          AND a.last_deploy_sha IS NOT NULL \
@@ -1104,12 +1108,18 @@ pub async fn sweep_once(deps: &SweepDeps) -> anyhow::Result<Vec<(String, CrawlVe
 }
 
 pub async fn apply_effects(deps: &EffectDeps, app: &App, effects: &CrawlEffects) {
-    if effects.stop_fleet {
-        deps.fleets.stop_app(&app.slug).await;
-    }
-    if effects.purge_host {
-        let host = format!("{}.{}", app.slug, deps.apps_domain);
-        crate::cloudflare::purge_host_cache(deps.purge.as_ref(), &host).await;
+    // A hosted app has no native fleet and no native edge cache. Its
+    // effective state travels through the hosted policy reconcile; reaching
+    // Cloudflare or a local fleet here would be a side effect on the wrong
+    // platform.
+    if app.platform == crate::platform::PlatformKind::Native {
+        if effects.stop_fleet {
+            deps.fleets.stop_app(&app.slug).await;
+        }
+        if effects.purge_host {
+            let host = format!("{}.{}", app.slug, deps.apps_domain);
+            crate::cloudflare::purge_host_cache(deps.purge.as_ref(), &host).await;
+        }
     }
     if let (Some(to), Some(subject), Some(body)) = (
         &effects.email_to,

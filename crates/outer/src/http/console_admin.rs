@@ -253,8 +253,30 @@ async fn api_suspend(
             Ok(pair) => pair,
             Err(err) => return tool_response(&err),
         };
-    mcp.fleets.stop_app(&slug).await;
-    purge_host_cache(mcp, &slug).await;
+    match crate::apps::get_by_id(&mcp.pool, &app_id).await {
+        Ok(Some(app)) if app.platform == crate::platform::PlatformKind::Native => {
+            mcp.fleets.stop_app(&slug).await;
+            purge_host_cache(mcp, &slug).await;
+        }
+        Ok(Some(app)) => {
+            let pool = mcp.pool.clone();
+            let noite = mcp.noite.clone();
+            let app_id = app.id.clone();
+            tokio::spawn(async move {
+                crate::platform::policy::sync_app(
+                    &pool,
+                    noite.as_ref(),
+                    &app_id,
+                    crate::apps::now_ms(),
+                )
+                .await;
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(slug = %slug, error = %format!("{err:#}"), "admin suspend: app lookup failed")
+        }
+    }
     let summary = if reason.is_empty() {
         format!("admin_suspend_app {slug}")
     } else {
@@ -295,6 +317,22 @@ async fn api_restore(
         Ok(pair) => pair,
         Err(err) => return tool_response(&err),
     };
+    if let Ok(Some(app)) = crate::apps::get_by_id(&mcp.pool, &app_id).await {
+        if app.platform == crate::platform::PlatformKind::Noite {
+            let pool = mcp.pool.clone();
+            let noite = mcp.noite.clone();
+            let app_id = app.id.clone();
+            tokio::spawn(async move {
+                crate::platform::policy::sync_app(
+                    &pool,
+                    noite.as_ref(),
+                    &app_id,
+                    crate::apps::now_ms(),
+                )
+                .await;
+            });
+        }
+    }
     if let Err(res) = audit_mutation(
         &mcp.pool,
         &app_id,
@@ -560,18 +598,44 @@ async fn api_ban(
             "could not record the admin action right now",
         );
     }
-    for slug in &outcome.app_slugs {
+    let native: Result<Vec<(String,)>, _> =
+        sqlx::query_as("SELECT slug FROM app WHERE owner_id = ?1 AND platform = 'native'")
+            .bind(&outcome.user_id)
+            .fetch_all(&mcp.pool)
+            .await;
+    let native_slugs: Vec<String> = match native {
+        Ok(rows) => rows.into_iter().map(|(slug,)| slug).collect(),
+        Err(err) => {
+            tracing::warn!(user = %outcome.user_id, error = %format!("{err:#}"), "admin ban: native app lookup failed");
+            Vec::new()
+        }
+    };
+    for slug in &native_slugs {
         mcp.fleets.stop_app(slug).await;
     }
+    // Push the effective state/limits/labels for any hosted app now; the
+    // durable policy row is the retry if Noite is unavailable.
+    let sync_pool = mcp.pool.clone();
+    let sync_noite = mcp.noite.clone();
+    let sync_user = outcome.user_id.clone();
+    tokio::spawn(async move {
+        crate::platform::policy::sync_owner(
+            &sync_pool,
+            sync_noite.as_ref(),
+            &sync_user,
+            crate::apps::now_ms(),
+        )
+        .await;
+    });
     // The stopped page is `no-store`, but the edge may still serve cached
-    // app content: purge every app host and custom hostname the banned
-    // owner's apps carried. Best-effort and detached, so a slow Cloudflare
-    // call never delays or cancels the answer.
+    // app content: purge every native app host and custom hostname the
+    // banned owner's apps carried. Best-effort and detached, so a slow
+    // Cloudflare call never delays or cancels the answer.
     let purge_cfg = mcp.delete_cfg.cache_purge.clone();
     let apps_domain = mcp.delete_cfg.apps_domain.clone();
     let pool = mcp.pool.clone();
     let user_id = outcome.user_id.clone();
-    let app_slugs = outcome.app_slugs.clone();
+    let app_slugs = native_slugs;
     tokio::spawn(async move {
         for slug in &app_slugs {
             let host = format!("{}.{}", slug, apps_domain);
@@ -579,7 +643,7 @@ async fn api_ban(
         }
         let domains: Result<Vec<(String,)>, _> = sqlx::query_as(
             "SELECT d.hostname FROM app_domain AS d JOIN app AS a ON a.id = d.app_id \
-             WHERE a.owner_id = ?1",
+             WHERE a.owner_id = ?1 AND a.platform = 'native'",
         )
         .bind(&user_id)
         .fetch_all(&pool)
