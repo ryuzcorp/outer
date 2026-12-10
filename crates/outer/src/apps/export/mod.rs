@@ -20,8 +20,9 @@
 //!   operation may find only objects this operation planned, verifies each
 //!   before reusing it, and never re-uploads an object that still matches.
 //! - Secret values are never read, copied or logged. Only names travel.
-//! - A terminal receipt is returned verbatim on replay; a replayed export
-//!   performs no store I/O against the source or destination.
+//! - A terminal receipt is returned verbatim on replay after the destination
+//!   manifest is fetched and verified against it; a replay reads no source
+//!   object and uploads nothing.
 
 pub mod agent;
 pub mod artifact;
@@ -194,7 +195,8 @@ pub async fn export_native_app(
     let operation = open_operation(ctx.pool, app, &labels, operation_id).await?;
     let op_id = operation.operation_id.clone();
 
-    // A replay is answered from the journal before any store I/O.
+    // A replay is answered from the journal, with one destination GET to
+    // verify the recorded manifest still matches its receipt.
     if operation.phase == crate::apps::migration::Phase::Completed
         || operation.phase == crate::apps::migration::Phase::Exported
     {
@@ -297,7 +299,7 @@ async fn run(
         {
             return Ok(receipt);
         }
-        certify_drain(ctx.pool, app, claim).await?;
+        certify_drain(ctx.pool, app, op_id).await?;
         let receipt = copy_artifact(
             ctx,
             app,
@@ -580,7 +582,7 @@ async fn wait_for_preserve_stop(
 async fn certify_drain(
     pool: &sqlx::SqlitePool,
     app: &crate::apps::App,
-    claim: &crate::apps::migration::Claim,
+    op_id: &str,
 ) -> Result<(), ArtifactError> {
     let drained = crate::apps::migration::wait_for_drain(pool, &app.id, DRAIN_WAIT)
         .await
@@ -598,7 +600,30 @@ async fn certify_drain(
     // journal's lease drain cannot see it (the deploy pipeline gates on the
     // fence now), so re-check after the drain too.
     refuse_in_flight_deploy(pool, app).await?;
-    let _ = claim;
+    // Re-certify the stop on the far side of the drain: every wake path is
+    // gated while the fence is set (proxy, cron, always-on warm, the deploy
+    // migrate step; the stop permit is the only exception), so the certified
+    // stop must still be the journal's last word. A raced rewrite or an
+    // operator edit fails the export before the first PUT rather than
+    // copying under a process the exporter believes is stopped.
+    let current = crate::apps::migration::get(pool, op_id)
+        .await
+        .map_err(ArtifactError::Internal)?
+        .ok_or_else(|| ArtifactError::Journal {
+            detail: format!("operation {op_id} vanished during the drain"),
+        })?;
+    if current.phase != crate::apps::migration::Phase::Stopped
+        || current.stop_exit_code != Some(0)
+        || current.stop_completed_at.is_none()
+    {
+        return Err(ArtifactError::StopNotCertified {
+            detail: format!(
+                "the stopped source lost its certified stop during the drain \
+                 (phase {}, exit {:?})",
+                current.phase, current.stop_exit_code
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -660,6 +685,18 @@ async fn copy_artifact(
     )
     .await?;
     let planned = source::planned_keys(&plan);
+    // Bound the inventory before the first PUT: the count is fixed by the
+    // plan, so an oversized export is refused while the destination is still
+    // untouched instead of after a partial copy.
+    let planned_objects = plan.objects.len() as u64
+        + plan.owner_objects.len() as u64
+        + u64::from(plan.git.exported())
+        + 1; // project.json
+    if planned_objects > MAX_OBJECTS {
+        return Err(ArtifactError::TooLarge {
+            detail: format!("{planned_objects} objects exceeds the {MAX_OBJECTS} bound"),
+        });
+    }
 
     // A fresh operation writes into an empty prefix; a resumed one may only
     // find objects this operation planned. Both checks happen before a PUT.
@@ -727,7 +764,7 @@ async fn copy_artifact(
             sha256: fetched.sha256.clone(),
             headers: fetched.header_map(),
         };
-        bytes_total = bytes_total.saturating_add(entry.size);
+        bytes_total = checked_bytes(bytes_total, entry.size)?;
         objects.push(entry);
         let _ = crate::apps::migration::record_effect(
             ctx.pool,
@@ -753,7 +790,7 @@ async fn copy_artifact(
         let headers = generated_headers("application/json", &[]);
         let fetched = dest_store.put_bytes(&key, &bytes, &headers).await?;
         let source_key = format!("{}cells/{cell}/own.json", plan.source.fleet_prefix);
-        bytes_total = bytes_total.saturating_add(fetched.size);
+        bytes_total = checked_bytes(bytes_total, fetched.size)?;
         objects.push(ObjectEntry {
             kind: "owner".to_string(),
             source_key: Some(source_key),
@@ -795,7 +832,7 @@ async fn copy_artifact(
     };
     if let (Some(key), Some(size), Some(sha256)) = (git.key.clone(), git.size, git.sha256.clone()) {
         let headers = git_headers(&plan.git, &sha256);
-        bytes_total = bytes_total.saturating_add(size);
+        bytes_total = checked_bytes(bytes_total, size)?;
         objects.push(ObjectEntry {
             kind: "git".to_string(),
             source_key: None,
@@ -813,7 +850,7 @@ async fn copy_artifact(
     let project = dest_store
         .put_bytes(&project_key, &plan.project_doc_bytes, &project_headers)
         .await?;
-    bytes_total = bytes_total.saturating_add(project.size);
+    bytes_total = checked_bytes(bytes_total, project.size)?;
     objects.push(ObjectEntry {
         kind: "project".to_string(),
         source_key: None,
@@ -825,16 +862,6 @@ async fn copy_artifact(
 
     objects.sort_by(|a, b| a.key.cmp(&b.key));
     let objects_count = objects.len() as u64;
-    if objects_count > MAX_OBJECTS {
-        return Err(ArtifactError::TooLarge {
-            detail: format!("{objects_count} objects exceeds the {MAX_OBJECTS} bound"),
-        });
-    }
-    if bytes_total != objects.iter().map(|entry| entry.size).sum::<u64>() {
-        return Err(ArtifactError::SourceChanged {
-            detail: "object byte total changed while copying".into(),
-        });
-    }
 
     let manifest = Manifest {
         format: artifact::MANIFEST_FORMAT.to_string(),
@@ -998,6 +1025,17 @@ async fn export_git(
         size: Some(size),
         sha256: Some(sha256),
     })
+}
+
+/// Add one object's size to the artifact total, refusing an overflow instead
+/// of wrapping (the manifest `counts.bytes` and the receipt must agree
+/// exactly).
+fn checked_bytes(total: u64, size: u64) -> Result<u64, ArtifactError> {
+    total
+        .checked_add(size)
+        .ok_or_else(|| ArtifactError::TooLarge {
+            detail: "the artifact byte total overflows u64".into(),
+        })
 }
 
 fn git_meta(head: &Option<String>, sha256: &str) -> Vec<(String, String)> {
