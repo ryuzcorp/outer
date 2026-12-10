@@ -6297,7 +6297,7 @@ exit 0
             let capped = crate::secrets::set(&pool, &app.id, name, &blob, 1)
                 .await
                 .unwrap();
-            assert!(!capped, "{name} fits");
+            assert_eq!(capped, crate::secrets::SetOutcome::Stored, "{name} fits");
         }
         let state = tempfile::tempdir().unwrap();
         let script = install_fake_cello(state.path());

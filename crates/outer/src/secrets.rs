@@ -20,6 +20,8 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use sqlx::SqlitePool;
 
+use crate::apps::migration::WriteDenied;
+
 /// HKDF `info`: the distinct label separating the app-secret key from any
 /// other key derived from `OUTER_SECRET`.
 pub const KEY_INFO: &[u8] = b"outer app-secret v1";
@@ -231,7 +233,10 @@ pub async fn ensure_auth_secret(
         _ => hex::encode(rand::random::<[u8; 32]>()).into_bytes(),
     };
     let blob = encrypt(key, app_id, AUTH_SECRET_NAME, &plain);
-    let capped = set(pool, app_id, AUTH_SECRET_NAME, &blob, now_ms).await?;
+    let capped = matches!(
+        set(pool, app_id, AUTH_SECRET_NAME, &blob, now_ms).await?,
+        SetOutcome::Capped
+    );
     if capped {
         anyhow::bail!(
             "app already holds {MAX_SECRETS_PER_APP} secrets, so {AUTH_SECRET_NAME} was not stored: \
@@ -288,17 +293,42 @@ pub async fn list(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Vec<SecretM
         .collect())
 }
 
+/// Outcome of [`set`] when the app admits the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOutcome {
+    /// A new name was stored or an existing name's sealed value replaced.
+    Stored,
+    /// The per-app distinct-name cap refused the write; nothing changed.
+    Capped,
+}
+
+/// Outcome of [`unset`] when the app admits the write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsetOutcome {
+    Removed,
+    Absent,
+}
+
 /// Insert or replace (`app_id`, `name`), refusing past [`MAX_SECRETS_PER_APP`]
-/// distinct names. The `WHERE` guard is part of the single statement, so two
-/// racing inserts cannot both pass the cap; updates to an existing name
-/// always pass. Returns `true` when the cap refused the write.
+/// distinct names. The cap and the app's migration admission are checked in
+/// the same immediate transaction as the write, so a concurrent
+/// [`crate::apps::migration::set_fence`] either commits first (this write is
+/// refused) or waits for this commit; the export then reads the committed
+/// name set, while the sealed value stays local for the operator's reseal and
+/// is never part of the export. There is no window where a fenced app still
+/// adds or replaces an exported secret name.
+///
+/// Updates to an existing name always pass the cap. The caller encrypts
+/// before this call, so no cipher work happens under the transaction.
 pub async fn set(
     pool: &SqlitePool,
     app_id: &str,
     name: &str,
     value_enc: &[u8],
     now_ms: i64,
-) -> anyhow::Result<bool> {
+) -> Result<SetOutcome, WriteDenied> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    admit(&mut tx, app_id).await?;
     let done = sqlx::query(
          "INSERT INTO app_secret (app_id, name, value_enc, updated_at) \
           SELECT ?1, ?2, ?3, ?4 \
@@ -311,19 +341,64 @@ pub async fn set(
      .bind(value_enc)
      .bind(now_ms)
      .bind(MAX_SECRETS_PER_APP as i64)
-     .execute(pool)
+     .execute(&mut *tx)
      .await?;
-    Ok(done.rows_affected() == 0)
+    tx.commit().await?;
+    Ok(if done.rows_affected() == 0 {
+        SetOutcome::Capped
+    } else {
+        SetOutcome::Stored
+    })
 }
 
-/// Delete (`app_id`, `name`): `true` when a row existed.
-pub async fn unset(pool: &SqlitePool, app_id: &str, name: &str) -> anyhow::Result<bool> {
+/// Delete (`app_id`, `name`). The admission check and the delete share one
+/// immediate transaction, so a fence either wins before the delete (and the
+/// name is still exported) or waits for this delete to commit; a failed
+/// delete leaves the sealed row untouched.
+pub async fn unset(
+    pool: &SqlitePool,
+    app_id: &str,
+    name: &str,
+) -> Result<UnsetOutcome, WriteDenied> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    admit(&mut tx, app_id).await?;
     let done = sqlx::query("DELETE FROM app_secret WHERE app_id = ?1 AND name = ?2")
         .bind(app_id)
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(done.rows_affected() > 0)
+    tx.commit().await?;
+    Ok(if done.rows_affected() > 0 {
+        UnsetOutcome::Removed
+    } else {
+        UnsetOutcome::Absent
+    })
+}
+
+/// The fence half of a secret write: one immediate transaction re-reads the
+/// app's durable marker. Any state other than `none` (including a malformed
+/// value) refuses the write with the same typed [`WriteDenied`] every other
+/// native writer uses. A rollback or unfence that restores `none` admits the
+/// next write normally.
+async fn admit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    app_id: &str,
+) -> Result<(), WriteDenied> {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
+            .bind(app_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some((state, operation_id)) = row else {
+        return Err(WriteDenied::UnknownApp(app_id.to_string()));
+    };
+    if state == "none" {
+        return Ok(());
+    }
+    Err(WriteDenied::Migrating {
+        app_id: app_id.to_string(),
+        operation_id,
+    })
 }
 
 /// Every secret for a deploy: decrypted (`name`, plaintext) pairs, ordered
@@ -600,8 +675,9 @@ mod tests {
         assert!(list(&pool, "app1").await.unwrap().is_empty());
 
         let blob = encrypt(&key, "app1", "K", b"v");
-        assert!(
-            !set(&pool, "app1", "K", &blob, 7).await.unwrap(),
+        assert_eq!(
+            set(&pool, "app1", "K", &blob, 7).await.unwrap(),
+            SetOutcome::Stored,
             "first write fits"
         );
         let metas = list(&pool, "app1").await.unwrap();
@@ -615,16 +691,23 @@ mod tests {
 
         // Replace: same name updates the value and the timestamp.
         let blob2 = encrypt(&key, "app1", "K", b"v2");
-        assert!(!set(&pool, "app1", "K", &blob2, 9).await.unwrap());
+        assert_eq!(
+            set(&pool, "app1", "K", &blob2, 9).await.unwrap(),
+            SetOutcome::Stored
+        );
         let metas = list(&pool, "app1").await.unwrap();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].updated_at, 9);
         let all = decrypt_all(&pool, "app1", &key).await.unwrap();
         assert_eq!(all, vec![("K".to_string(), b"v2".to_vec())]);
 
-        assert!(unset(&pool, "app1", "K").await.unwrap());
-        assert!(
-            !unset(&pool, "app1", "K").await.unwrap(),
+        assert_eq!(
+            unset(&pool, "app1", "K").await.unwrap(),
+            UnsetOutcome::Removed
+        );
+        assert_eq!(
+            unset(&pool, "app1", "K").await.unwrap(),
+            UnsetOutcome::Absent,
             "second unset finds nothing"
         );
         assert!(list(&pool, "app1").await.unwrap().is_empty());
@@ -638,17 +721,24 @@ mod tests {
         for n in 0..MAX_SECRETS_PER_APP {
             let name = format!("K{n:02}");
             let blob = encrypt(&key, "app1", &name, b"v");
-            assert!(
-                !set(&pool, "app1", &name, &blob, 1).await.unwrap(),
+            assert_eq!(
+                set(&pool, "app1", &name, &blob, 1).await.unwrap(),
+                SetOutcome::Stored,
                 "{name} fits"
             );
         }
         // The 51st distinct name is refused…
         let blob = encrypt(&key, "app1", "ONE_TOO_MANY", b"v");
-        assert!(set(&pool, "app1", "ONE_TOO_MANY", &blob, 1).await.unwrap());
+        assert_eq!(
+            set(&pool, "app1", "ONE_TOO_MANY", &blob, 1).await.unwrap(),
+            SetOutcome::Capped
+        );
         // …while replacing an existing name still passes.
         let blob = encrypt(&key, "app1", "K00", b"new");
-        assert!(!set(&pool, "app1", "K00", &blob, 2).await.unwrap());
+        assert_eq!(
+            set(&pool, "app1", "K00", &blob, 2).await.unwrap(),
+            SetOutcome::Stored
+        );
         let all = decrypt_all(&pool, "app1", &key).await.unwrap();
         assert_eq!(all.len(), MAX_SECRETS_PER_APP as usize);
     }
@@ -669,5 +759,210 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(msg.contains("\"K\""), "names the row: {msg}");
         assert!(!msg.contains('v'), "never echoes plaintext: {msg}");
+    }
+
+    #[tokio::test]
+    async fn an_open_app_admits_set_and_reports_unset_absence() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        let blob = encrypt(&key, "app1", "K", b"v");
+        assert_eq!(
+            set(&pool, "app1", "K", &blob, 1).await.unwrap(),
+            SetOutcome::Stored
+        );
+        assert_eq!(
+            unset(&pool, "app1", "K").await.unwrap(),
+            UnsetOutcome::Removed
+        );
+        assert_eq!(
+            unset(&pool, "app1", "K").await.unwrap(),
+            UnsetOutcome::Absent,
+            "a second delete is a typed no-op, not a fence refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_committed_before_the_fence_keeps_the_name_and_reseal_value() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        let before = encrypt(&key, "app1", "API_KEY", b"before");
+        set(&pool, "app1", "API_KEY", &before, 11).await.unwrap();
+
+        fence(&pool, "app1").await;
+
+        // The export-visible name is retained; the sealed value is retained
+        // locally for the operator's reseal and never exported.
+        let meta = list(&pool, "app1").await.unwrap();
+        assert_eq!(
+            meta,
+            vec![SecretMeta {
+                name: "API_KEY".to_string(),
+                updated_at: 11
+            }]
+        );
+        assert_eq!(
+            decrypt_all(&pool, "app1", &key).await.unwrap(),
+            vec![("API_KEY".to_string(), b"before".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_committed_before_the_fence_stays_deleted() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        for name in ["KEEP", "DROP"] {
+            let blob = encrypt(&key, "app1", name, b"v");
+            set(&pool, "app1", name, &blob, 1).await.unwrap();
+        }
+        assert_eq!(
+            unset(&pool, "app1", "DROP").await.unwrap(),
+            UnsetOutcome::Removed
+        );
+
+        fence(&pool, "app1").await;
+
+        // The pre-fence delete is final: the export sees only the kept name,
+        // and cannot resurrect the deleted one or drop the kept one.
+        let names: Vec<String> = list(&pool, "app1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|meta| meta.name)
+            .collect();
+        assert_eq!(names, vec!["KEEP".to_string()]);
+        assert!(matches!(
+            unset(&pool, "app1", "KEEP").await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fenced_app_refuses_set_and_leaves_the_sealed_value_and_name_set() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        let before = encrypt(&key, "app1", "API_KEY", b"before");
+        set(&pool, "app1", "API_KEY", &before, 11).await.unwrap();
+        let row_before: (Vec<u8>, i64) =
+            sqlx::query_as("SELECT value_enc, updated_at FROM app_secret WHERE app_id = 'app1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        fence(&pool, "app1").await;
+
+        // Replacing an existing name is refused with the shared typed denial.
+        let after = encrypt(&key, "app1", "API_KEY", b"after");
+        let denied = set(&pool, "app1", "API_KEY", &after, 99).await.unwrap_err();
+        assert!(
+            matches!(denied, WriteDenied::Migrating { .. }),
+            "{denied:?}"
+        );
+        // Adding a new exported name is refused too.
+        let new = encrypt(&key, "app1", "NEW_KEY", b"new");
+        assert!(matches!(
+            set(&pool, "app1", "NEW_KEY", &new, 99).await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+
+        // The failed writes changed neither the sealed value nor the name set.
+        let row_after: (Vec<u8>, i64) =
+            sqlx::query_as("SELECT value_enc, updated_at FROM app_secret WHERE app_id = 'app1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row_after, row_before);
+        assert_eq!(list(&pool, "app1").await.unwrap().len(), 1);
+        assert_eq!(
+            decrypt_all(&pool, "app1", &key).await.unwrap(),
+            vec![("API_KEY".to_string(), b"before".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fenced_app_refuses_deletion_even_when_the_row_exists_or_not() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        let blob = encrypt(&key, "app1", "API_KEY", b"v");
+        set(&pool, "app1", "API_KEY", &blob, 1).await.unwrap();
+        fence(&pool, "app1").await;
+
+        // A delete that would have succeeded is refused before the DELETE.
+        assert!(matches!(
+            unset(&pool, "app1", "API_KEY").await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+        assert_eq!(list(&pool, "app1").await.unwrap().len(), 1);
+        assert_eq!(decrypt_all(&pool, "app1", &key).await.unwrap()[0].1, b"v");
+
+        // A delete that would have reported "absent" is the same fence
+        // refusal: the marker is checked before the row is looked up, so a
+        // fenced response never leaks whether the name existed.
+        assert!(matches!(
+            unset(&pool, "app1", "MISSING").await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn clearing_the_marker_after_a_rollback_reopens_writes() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        let blob = encrypt(&key, "app1", "K", b"v");
+        set(&pool, "app1", "K", &blob, 1).await.unwrap();
+        fence(&pool, "app1").await;
+        assert!(matches!(
+            set(&pool, "app1", "K", &blob, 2).await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+
+        clear_fence_marker(&pool, "app1").await;
+        assert_eq!(
+            set(&pool, "app1", "K", &blob, 3).await.unwrap(),
+            SetOutcome::Stored,
+            "the same write succeeds once the move ends"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_app_is_a_typed_refusal_for_both_verbs() {
+        let (_dir, pool) = pool().await;
+        let key = SecretsKey::test_key();
+        let blob = encrypt(&key, "gone", "K", b"v");
+        assert!(matches!(
+            set(&pool, "gone", "K", &blob, 1).await.unwrap_err(),
+            WriteDenied::UnknownApp(_)
+        ));
+        assert!(matches!(
+            unset(&pool, "gone", "K").await.unwrap_err(),
+            WriteDenied::UnknownApp(_)
+        ));
+    }
+
+    async fn fence(pool: &SqlitePool, app_id: &str) {
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', \
+             migration_operation_id = 'op-test' WHERE id = ?1",
+        )
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn clear_fence_marker(pool: &SqlitePool, app_id: &str) {
+        sqlx::query(
+            "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
+             WHERE id = ?1",
+        )
+        .bind(app_id)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 }
