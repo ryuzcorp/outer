@@ -10,6 +10,7 @@
 
 pub mod data;
 pub mod edge;
+pub mod ingress;
 pub mod native;
 pub mod noite;
 pub mod policy;

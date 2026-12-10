@@ -5,18 +5,22 @@
 #   e2e/noite-edge-fixture.sh down <state-dir>
 #
 # `up` starts a disposable Noite stack (unique compose project, ports and
-# volume), bootstraps a service grant, deploys e2e/noite-data-fixture, creates
-# a preview target and a custom domain, then writes <state-dir>/fixture.env:
+# volume) in the production profile (hosted tenancy, external ingress with the
+# strict loopback owner allowlist), bootstraps a service grant, deploys
+# e2e/noite-data-fixture, creates a preview target, asserts the live
+# `/ready` ingress proof, then writes <state-dir>/fixture.env:
 #
 #   OUTER_NOITE_EDGE_FIXTURE=1
 #   OUTER_EDGE_AUTH_SOCKET=<state-dir>/edge.sock
 #   OUTER_EDGE_AUTH_SECRET=...
-#   OUTER_NOITE_EDGE_BASE_DOMAIN / _HTTP / _PROJECT / _SLUG /
-#   _PREVIEW_HOST / _CUSTOM_HOST
+#   OUTER_NOITE_EDGE_READY=<api>/ready
+#   OUTER_NOITE_EDGE_EXPECT_BIND / _EXPECT_UID
+#   OUTER_NOITE_EDGE_BASE_DOMAIN / _HTTP / _PROJECT / _SLUG / _PREVIEW_HOST
 #
-# The Rust contract test binds the socket and drives the probes. Nothing here
-# touches prod: the compose file has no shared project name, port or volume,
-# and the image is supplied, never defaulted or re-pinned.
+# The Rust contract test binds the socket, attests the real `/ready` proof
+# and drives the probes. Nothing here touches prod: the compose file has no
+# shared project name, port or volume, and the image is supplied, never
+# defaulted or re-pinned.
 set -euo pipefail
 
 usage() { echo "usage: $0 up|down [state-dir]" >&2; exit 1; }
@@ -61,6 +65,7 @@ case "$cmd" in
     export OUTER_EDGE_AUTH_SECRET="$secret"
     export OUTER_EDGE_AUTH_OWNER="$owner"
     export NOITE_EDGE_PORT="$edge_port"
+    export NOITE_EDGE_TRUSTED_UID="$owner"
     export OUTER_NOITE_EDGE_STORE_PORT="$store_port"
     export NOITE_EDGE_BASE_DOMAIN="$base_domain"
     compose=(docker compose -p "$project" -f "$compose_file")
@@ -111,10 +116,9 @@ case "$cmd" in
       exit 1
     fi
 
-    custom_host="outer-edge-$(date +%s).example"
-    preview_host=$(python3 - "$api_port" "$grant_file" "$project_id" "$custom_host" <<'PY'
+    preview_host=$(python3 - "$api_port" "$grant_file" "$project_id" <<'PY'
 import json, sys, time, urllib.error, urllib.request
-api_port, grant_file, project_id, custom_host = sys.argv[1:]
+api_port, grant_file, project_id = sys.argv[1:]
 api = f"http://127.0.0.1:{api_port}"
 service = open(grant_file, encoding="utf-8").read().strip()
 
@@ -129,11 +133,22 @@ def call(method, path, token, body=None):
     except urllib.error.HTTPError as err:
         sys.exit(f"{method} {path} -> {err.code}: {err.read().decode(errors='replace')[:800]}")
 
+# Production owns refs/heads/main, so a preview needs its own branch. One
+# small commit creates it; the preview build carries main's tree plus this
+# marker, and the flat canonical host is the current contract (SPEC-V2
+# §5.3).
 _, grant = call("POST", "/v2/grants", service, {
-    "projectId": project_id, "scopes": ["project:preview", "project:read"],
+    "projectId": project_id,
+    "scopes": ["project:deploy", "project:preview", "project:read"],
     "ttlSecs": 900, "label": "ci:edge-preview"})
+call("POST", f"/v2/projects/{project_id}/commits", grant["bearer"], {
+    "message": "outside preview branch",
+    "author": {"name": "Outer CI", "email": "ci@outer.test"},
+    "ref": "refs/heads/preview",
+    "puts": [{"path": "preview.txt", "content": "edge preview\n"}],
+    "idempotencyKey": "edge-preview-branch"})
 preview = call("POST", f"/v2/projects/{project_id}/previews", grant["bearer"],
-               {"sourceRef": "main"})
+               {"sourceRef": "refs/heads/preview"})
 url = preview["url"]
 host = url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
 # The challenge path runs after the non-active state page, so wait until the
@@ -156,28 +171,64 @@ while time.time() < deadline:
     time.sleep(5)
 else:
     sys.exit("edge-fixture: preview never became active")
-call("POST", f"/v2/projects/{project_id}/domains", service,
-     {"hostname": custom_host})
 print(host)
 PY
     )
     [ -n "$preview_host" ] || { echo "no preview host" >&2; exit 1; }
+    # SPEC-V2 §5.3: the canonical preview host is one flat label
+    # `<slug-prefix>-p-<hash8>`, so Cloudflare's one-label wildcard covers
+    # it. A two-level host here means the image under test predates flat
+    # previews and cannot exercise the current contract.
+    case "$preview_host" in
+      *.*.*) echo "preview host $preview_host is not the flat canonical label" >&2; exit 1 ;;
+    esac
+    case "$preview_host" in
+      *-p-*) : ;;
+      *) echo "preview host $preview_host has no flat -p- label" >&2; exit 1 ;;
+    esac
 
-    # Route readiness: with the hook armed but no authority socket yet, a
-    # routed host answers 503 (fail closed); an unknown host answers 404.
-    for host in "$custom_host" "$preview_host"; do
-      routed=0
-      for _ in $(seq 1 60); do
-        code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" "http://127.0.0.1:${edge_port}/" || true)
-        if [ "$code" = 503 ]; then routed=1; break; fi
-        sleep 2
-      done
-      if [ "$routed" != 1 ]; then
-        echo "host $host never routed through the edge (last $code)" >&2
-        "${compose[@]}" logs noite | tail -80 >&2
-        exit 1
-      fi
+    # The activation proof: `/ready` must publish the live external-ingress
+    # owner match in the same network namespace as this host. The contract
+    # test re-attests this itself; failing here names the blocker before the
+    # Rust run.
+    python3 - "$api_port" "$edge_port" "$owner" <<'PY'
+import json, os, sys, urllib.request
+api_port, edge_port, owner = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/ready", timeout=10) as res:
+    body = json.load(res)
+if not body.get("ok"):
+    sys.exit(f"noite /ready is not ok: {body.get('failing')}")
+if body.get("tenancy") != "hosted":
+    sys.exit(f"noite tenancy is {body.get('tenancy')!r}, not hosted")
+proof = body.get("edge_ingress") or {}
+if proof.get("mode") != "external" or proof.get("policy") != "owner-match":
+    sys.exit(f"noite edge_ingress is not the external owner match: {proof}")
+if proof.get("trusted_uid") != owner:
+    sys.exit(f"noite trusted_uid {proof.get('trusted_uid')} != authority uid {owner}")
+expected = f"127.0.0.1:{edge_port}"
+if proof.get("bind") != expected:
+    sys.exit(f"noite edge bind {proof.get('bind')!r} != {expected!r}")
+host_netns = str(os.stat("/proc/self/ns/net").st_ino)
+if proof.get("netns") != host_netns:
+    sys.exit(f"noite edge netns {proof.get('netns')!r} != authority netns {host_netns!r}")
+print(f"edge-fixture: ingress proof OK ({expected}, uid {owner}, netns {host_netns})", file=sys.stderr)
+PY
+
+    # Route readiness: with the hook armed but no authority socket yet, the
+    # routed preview host answers 503 (fail closed); an unknown host answers
+    # 404.
+    host="$preview_host"
+    routed=0
+    for _ in $(seq 1 60); do
+      code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $host" "http://127.0.0.1:${edge_port}/" || true)
+      if [ "$code" = 503 ]; then routed=1; break; fi
+      sleep 2
     done
+    if [ "$routed" != 1 ]; then
+      echo "host $host never routed through the edge (last $code)" >&2
+      "${compose[@]}" logs noite | tail -80 >&2
+      exit 1
+    fi
 
     cat > "$state_dir/fixture.env" <<ENV
 OUTER_NOITE_EDGE_FIXTURE=1
@@ -186,10 +237,12 @@ OUTER_EDGE_AUTH_SOCKET=$state_dir/edge.sock
 OUTER_EDGE_AUTH_SECRET=$secret
 OUTER_NOITE_EDGE_BASE_DOMAIN=$base_domain
 OUTER_NOITE_EDGE_HTTP=http://127.0.0.1:$edge_port
+OUTER_NOITE_EDGE_READY=http://127.0.0.1:${api_port}/ready
+OUTER_NOITE_EDGE_EXPECT_BIND=127.0.0.1:$edge_port
+OUTER_NOITE_EDGE_EXPECT_UID=$owner
 OUTER_NOITE_EDGE_PROJECT=$project_id
 OUTER_NOITE_EDGE_SLUG=$slug
 OUTER_NOITE_EDGE_PREVIEW_HOST=$preview_host
-OUTER_NOITE_EDGE_CUSTOM_HOST=$custom_host
 ENV
     chmod 600 "$state_dir/fixture.env"
     trap - EXIT
@@ -209,6 +262,7 @@ ENV
     # touching the real image selection (the stack is identified by project).
     COMPOSE_PROJECT_NAME="$project" \
       OUTER_NOITE_EDGE_IMAGE="${OUTER_NOITE_EDGE_IMAGE:-ghcr.io/ryuzcorp/noite:unused}" \
+      NOITE_EDGE_TRUSTED_UID="$(id -u)" \
       OUTER_EDGE_AUTH_DIR="$state_dir" \
       OUTER_EDGE_AUTH_SECRET="$(sed -n 's/^OUTER_EDGE_AUTH_SECRET=//p' "$state_dir/fixture.env")" \
       OUTER_EDGE_AUTH_OWNER="$(id -u)" \

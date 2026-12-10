@@ -28,6 +28,7 @@ use outer::access::AccessKey;
 use outer::age::AgeKey;
 use outer::config::EdgeAuthConfig;
 use outer::platform::edge;
+use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -40,7 +41,8 @@ struct Fixture {
     edge_http: String,
     host: String,
     preview_host: String,
-    custom_host: String,
+    expected_bind: String,
+    trusted_uid: u32,
     _socket: tokio::task::JoinHandle<()>,
 }
 
@@ -62,8 +64,48 @@ async fn setup() -> Option<Fixture> {
     let project_id = env("OUTER_NOITE_EDGE_PROJECT");
     let slug = env("OUTER_NOITE_EDGE_SLUG");
     let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
-    let custom_host = env("OUTER_NOITE_EDGE_CUSTOM_HOST");
+    let ready_url = env("OUTER_NOITE_EDGE_READY");
+    let expected_bind = env("OUTER_NOITE_EDGE_EXPECT_BIND");
+    let trusted_uid: u32 = env("OUTER_NOITE_EDGE_EXPECT_UID")
+        .parse()
+        .expect("fixture authority uid");
     let host = format!("{slug}.{base_domain}");
+
+    // The real proof against the real Noite image: the live `/ready` body
+    // must attest the external owner match for this exact bind/uid/netns.
+    let ingress = EdgeIngress::new(EdgeIngressConfig {
+        ready_url: ready_url.clone(),
+        expected_bind: expected_bind.clone(),
+        trusted_uid,
+    });
+    let proof = ingress
+        .probe()
+        .await
+        .expect("Noite /ready must attest the external ingress");
+    assert_eq!(proof.bind(), expected_bind);
+    assert_eq!(proof.trusted_uid(), trusted_uid);
+    assert!(ingress.is_ready().is_ok());
+    // A mismatched expectation must never be accepted from the same live
+    // proof: this is the fail-closed half of the attestation.
+    let wrong_bind = EdgeIngress::new(EdgeIngressConfig {
+        ready_url,
+        expected_bind: "127.0.0.1:1".to_string(),
+        trusted_uid,
+    });
+    assert!(
+        wrong_bind.probe().await.is_err(),
+        "a proof for another bind must be refused"
+    );
+    assert!(wrong_bind.is_ready().is_err());
+    // SPEC-V2 §5.3: the fixture must hand out the flat canonical host.
+    assert!(
+        outer::platform::policy::flat_preview_matches(
+            &slug,
+            &preview_host,
+            &[base_domain.clone(), base_domain.clone()]
+        ),
+        "preview {preview_host} is not the flat canonical host for {slug}"
+    );
 
     let db = tempfile::tempdir().expect("tempdir");
     let pool = outer::db::open(&db.path().join("outer.sqlite"))
@@ -97,22 +139,6 @@ async fn setup() -> Option<Fixture> {
     .await
     .unwrap();
     seed_hosted_policy(&pool).await;
-    sqlx::query(
-        "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
-         VALUES (?, 'app-edge', 'fixture', 'active', 0)",
-    )
-    .bind(&custom_host)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES ('app-edge', ?, 1)",
-    )
-    .bind(&custom_host)
-    .execute(&pool)
-    .await
-    .expect("seed app_hosted_domain");
-
     let handle = edge::spawn(
         &EdgeAuthConfig {
             socket: socket.clone(),
@@ -123,6 +149,7 @@ async fn setup() -> Option<Fixture> {
         base_domain,
         Some(AccessKey::derive("outer-edge-contract-access")),
         Some(AgeKey::derive("outer-edge-contract-age")),
+        Some(ingress.clone()),
     )
     .await
     .expect("bind the edge decision socket");
@@ -145,7 +172,8 @@ async fn setup() -> Option<Fixture> {
         edge_http,
         host,
         preview_host,
-        custom_host,
+        expected_bind,
+        trusted_uid,
         _socket: handle,
     })
 }
@@ -415,12 +443,7 @@ async fn real_wire_edge_auth_contract() {
     assert_eq!(status, reqwest::StatusCode::OK);
     f.set_gate("open", None, false).await;
 
-    // 5. Custom host routes through the same hook and app.
-    let (status, _, body) = f.get(&f.custom_host, "/").await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
-    assert!(body_text(&body).contains("outer data fixture"));
-
-    // 6. Preview host: the hook's surface is preview (a live-surface answer
+    // 5. Preview host: the hook's surface is preview (a live-surface answer
     //    would be a signed 403 host mismatch), and the challenge path works
     //    before any preview wake.
     f.set_gate("pin", Some(PIN), false).await;
@@ -464,8 +487,8 @@ async fn real_wire_edge_auth_contract() {
     assert!(ws_status, "WebSocket upgrade/echo failed");
 
     println!(
-        "edge-auth contract: public/held, PIN+age, custom={} preview={}, canonical, bounded, trusted IP, WS, private cache OK",
-        f.custom_host, f.preview_host
+        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache OK",
+        f.expected_bind, f.trusted_uid, f.preview_host
     );
 }
 

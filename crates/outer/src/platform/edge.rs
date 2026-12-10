@@ -45,6 +45,7 @@ use crate::access::{
 use crate::age::{AgeKey, COOKIE_NAME as AGE_COOKIE, COOKIE_TTL_MS as AGE_TTL_MS};
 use crate::apps::{self, App};
 use crate::config::EdgeAuthConfig;
+use crate::platform::ingress::EdgeIngress;
 use crate::platform::PlatformKind;
 
 /// The one canonical challenge path the edge routes here (Noite's
@@ -126,6 +127,7 @@ pub async fn spawn(
     domain: String,
     access_key: Option<AccessKey>,
     age_key: Option<AgeKey>,
+    ingress: Option<Arc<EdgeIngress>>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     validate_socket_parent(&config.socket).map_err(anyhow::Error::msg)?;
     match std::fs::symlink_metadata(&config.socket) {
@@ -156,6 +158,7 @@ pub async fn spawn(
         domain,
         access_key,
         age_key,
+        ingress,
         verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
         replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
     });
@@ -261,6 +264,11 @@ struct EdgeState {
     domain: String,
     access_key: Option<AccessKey>,
     age_key: Option<AgeKey>,
+    /// Hosted ingress attestation (`OUTER_NOITE_EDGE` only). While the
+    /// proven `/ready` proof is missing, stale or mismatched, every decision
+    /// denies: an unproven loopback allowlist means a tenant uid could have
+    /// spoofed the forwarding headers the request was gated on.
+    ingress: Option<Arc<EdgeIngress>>,
     verify_permits: tokio::sync::Semaphore,
     replay: Mutex<ReplayCache>,
 }
@@ -499,6 +507,12 @@ fn header<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
 }
 
 async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
+    if let Some(ingress) = state.ingress.as_ref() {
+        if let Err(reason) = ingress.is_ready() {
+            tracing::warn!(reason = %reason, "edge-auth denied: hosted ingress not proven");
+            return Answer::text(StatusCode::SERVICE_UNAVAILABLE, "This app is unavailable.");
+        }
+    }
     let app = match apps::get_by_noite_project_id(&state.pool, &payload.project_id).await {
         Ok(Some(app)) => app,
         Ok(None) => {
@@ -998,6 +1012,10 @@ mod tests {
     }
 
     fn state(pool: SqlitePool) -> Arc<EdgeState> {
+        state_with_ingress(pool, None)
+    }
+
+    fn state_with_ingress(pool: SqlitePool, ingress: Option<Arc<EdgeIngress>>) -> Arc<EdgeState> {
         Arc::new(EdgeState {
             pool,
             secret: SECRET.to_string(),
@@ -1005,6 +1023,7 @@ mod tests {
             domain: "outer.test".to_string(),
             access_key: Some(AccessKey::test_key()),
             age_key: Some(AgeKey::test_key()),
+            ingress,
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
         })
@@ -1148,6 +1167,32 @@ mod tests {
             let (got, value) = head.split_once('=')?;
             (got == name).then(|| value.to_string())
         })
+    }
+
+    #[tokio::test]
+    async fn unproven_hosted_ingress_denies_every_decision() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        // A handle that was never probed cannot attest the loopback guard;
+        // the decision must deny before any policy/app lookup, even for an
+        // otherwise public, live, correctly-owned request.
+        let ingress = crate::platform::ingress::EdgeIngress::new(
+            crate::platform::ingress::EdgeIngressConfig {
+                ready_url: "http://127.0.0.1:9/ready".to_string(),
+                expected_bind: "127.0.0.1:8091".to_string(),
+                trusted_uid: unsafe { libc::geteuid() },
+            },
+        );
+        let state = state_with_ingress(fix.pool.clone(), Some(ingress));
+        let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
+        let (status, headers, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "unproven ingress");
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
     }
 
     #[tokio::test]
@@ -1687,6 +1732,7 @@ mod tests {
             "outer.test".to_string(),
             Some(AccessKey::test_key()),
             Some(AgeKey::test_key()),
+            None,
         )
         .await
         .unwrap();
@@ -1745,6 +1791,7 @@ mod tests {
             fix.pool,
             "outer.test".to_string(),
             "outer.test".to_string(),
+            None,
             None,
             None,
         )
@@ -1874,6 +1921,7 @@ mod tests {
             domain: "outer.test".to_string(),
             access_key: Some(AccessKey::test_key()),
             age_key: Some(AgeKey::test_key()),
+            ingress: None,
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
         });
