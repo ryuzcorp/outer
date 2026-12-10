@@ -204,12 +204,14 @@ async fn seed_hosted_policy(pool: &SqlitePool) {
     // must be `index` (not the empty string the generic filler would use).
     let applied = outer::platform::settings::index_policy(outer::apps::Visibility::Public);
     for (name, kind, notnull, default) in columns {
-        if names.contains(&name) || notnull == 0 || default.is_some() {
-            continue;
-        }
+        // `applied_index` is nullable, so the generic filler below skips it;
+        // it is still the pending predicate `authorize_host` reads.
         if name == "applied_index" {
             names.push(name);
             values.push(format!("'{applied}'"));
+            continue;
+        }
+        if names.contains(&name) || notnull == 0 || default.is_some() {
             continue;
         }
         let value = if kind.to_ascii_uppercase().contains("TEXT") {
