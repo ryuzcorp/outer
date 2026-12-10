@@ -39,29 +39,11 @@ fn destination() -> PinDestination {
     }
 }
 
-async fn git_intent_table(pool: &sqlx::SqlitePool) {
-    sqlx::query(
-        "CREATE TABLE app_git_intent ( \
-            intent_id TEXT PRIMARY KEY, \
-            app_id TEXT NOT NULL, \
-            operation TEXT NOT NULL, \
-            slug TEXT NOT NULL, \
-            armed_at INTEGER NOT NULL \
-         )",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn fixture(exported: bool, with_git_intent_table: bool) -> Fixture {
+async fn fixture(exported: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let pool = crate::db::open(&dir.path().join("outer.sqlite"))
         .await
         .unwrap();
-    if with_git_intent_table {
-        git_intent_table(&pool).await;
-    }
     let owner = crate::apps::ensure_account(&pool, "ana@example.com")
         .await
         .unwrap();
@@ -117,6 +99,7 @@ async fn fixture(exported: bool, with_git_intent_table: bool) -> Fixture {
             stop_detail: None,
             stop_completed_at: None,
             destination_activated_at: None,
+            destination_write_uncertain_at: None,
             actor_uid: 0,
             actor_host: String::new(),
             last_error: None,
@@ -408,7 +391,7 @@ fn manifest(fx: &Fixture) -> PinManifest {
 
 #[tokio::test]
 async fn pins_the_certified_source_with_restore_guarantees_and_no_plaintext() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     let pinned = pin(&fx).await.unwrap();
     assert!(!pinned.replay);
     let receipt = &pinned.receipt;
@@ -544,7 +527,7 @@ async fn pins_the_certified_source_with_restore_guarantees_and_no_plaintext() {
 
 #[tokio::test]
 async fn replay_verifies_the_stored_pin_without_copying_again() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     let first = pin(&fx).await.unwrap();
     let puts = fx.dest.put_count();
     let second = pin(&fx).await.unwrap();
@@ -555,7 +538,7 @@ async fn replay_verifies_the_stored_pin_without_copying_again() {
 
 #[tokio::test]
 async fn a_mismatched_operation_is_refused_before_any_write() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     let owner = crate::apps::ensure_account(&fx.pool, "bo@example.com")
         .await
         .unwrap();
@@ -596,7 +579,7 @@ async fn a_mismatched_operation_is_refused_before_any_write() {
 
 #[tokio::test]
 async fn a_dirty_namespace_is_refused_before_any_put() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
     fx.dest
         .put_bytes(
@@ -615,7 +598,7 @@ async fn a_dirty_namespace_is_refused_before_any_put() {
 #[tokio::test]
 async fn post_fence_admissibility_blocks_stop_lease_deploy_and_intents() {
     // No certified stop.
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     sqlx::query("UPDATE app_migration SET stop_exit_code = NULL WHERE operation_id = ?1")
         .bind(&fx.operation.operation_id)
         .execute(&fx.pool)
@@ -691,11 +674,21 @@ async fn post_fence_admissibility_blocks_stop_lease_deploy_and_intents() {
 }
 
 #[tokio::test]
-async fn the_git_zero_gate_must_be_installed() {
-    let fx = fixture(true, false).await;
+async fn an_unsettled_native_git_intent_blocks_the_pin() {
+    let fx = fixture(true).await;
+    let now = crate::apps::now_ms();
+    sqlx::query(
+        "INSERT INTO app_git_intent (intent_id, app_id, operation, slug, armed_at) \
+         VALUES ('git-block', ?1, 'publish_main', 'groceries', ?2)",
+    )
+    .bind(&fx.app.id)
+    .bind(now)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
     let error = pin(&fx).await.unwrap_err();
     assert!(
-        matches!(error, PinError::BarrierUnavailable { .. }),
+        matches!(error, PinError::IntentsUnsettled { count: 1, .. }),
         "{error}"
     );
     assert_eq!(fx.dest.put_count(), 0);
@@ -703,7 +696,7 @@ async fn the_git_zero_gate_must_be_installed() {
 
 #[tokio::test]
 async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
     let failing = destination_key(&namespace, "objects/fleets/groceries/r2/default/hello.txt");
     fx.dest
@@ -755,7 +748,7 @@ async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
 
 #[tokio::test]
 async fn a_recorded_pin_still_replays_after_later_activation() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     let first = pin(&fx).await.unwrap();
     let claim = migration::claim(
         &fx.pool,
@@ -822,7 +815,7 @@ fn the_operator_prefix_must_be_dedicated_and_disjoint() {
 
 #[tokio::test]
 async fn a_store_that_drops_metadata_fails_before_the_manifest() {
-    let fx = fixture(true, true).await;
+    let fx = fixture(true).await;
     fx.dest.memory_state().lock().unwrap().drop_metadata = true;
     let error = pin(&fx).await.unwrap_err();
     assert!(matches!(error, PinError::Transfer(_)), "{error}");
