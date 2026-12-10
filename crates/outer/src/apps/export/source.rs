@@ -521,21 +521,34 @@ async fn git_head(bare: &std::path::Path) -> Result<Option<String>, ArtifactErro
     }
 }
 
+/// The content type the artifact records for a source object that carries
+/// none. Cello's LTX replicas store only `litestream-timestamp`, but the
+/// manifest and the destination copy still need an object content type, so
+/// both sides agree on this documented default; any content type the source
+/// does carry is preserved unchanged.
+pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
+
 /// Read one planned source object to a spool file.
+///
+/// The returned headers are exactly the set the manifest records and the
+/// destination PUT sends, so a source object without a content type gains the
+/// one documented default and nothing else is synthesized. Resume compares
+/// the destination against this same set.
 pub async fn fetch(
     source: &TransferStore,
     object: &PlannedObject,
     spool: &std::path::Path,
 ) -> Result<Fetched, ArtifactError> {
-    let fetched = source.fetch_to_file(&object.source_key, spool).await?;
+    let mut fetched = source.fetch_to_file(&object.source_key, spool).await?;
     if !fetched
         .headers
         .iter()
-        .any(|(name, _)| name == "content-type")
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
     {
-        return Err(ArtifactError::ObjectWithoutContentType {
-            key: object.source_key.clone(),
-        });
+        fetched
+            .headers
+            .push(("content-type".to_string(), DEFAULT_CONTENT_TYPE.to_string()));
+        fetched.headers.sort_by(|a, b| a.0.cmp(&b.0));
     }
     Ok(fetched)
 }
