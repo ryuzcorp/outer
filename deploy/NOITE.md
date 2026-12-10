@@ -22,6 +22,8 @@ behaviour change.
 | `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Must equal Outer's euid and be outside `OUTER_APP_UID_RANGE`; Outer refuses to boot otherwise. No tenant/build uid may reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
 | `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |
+| `OUTER_PUBLISH_GATE_LISTEN` | The publish-gate hook's loopback HTTP address, e.g. `127.0.0.1:8788` (loopback IP and explicit port only). Paired with `OUTER_PUBLISH_GATE_SECRET`; one without the other refuses to boot. |
+| `OUTER_PUBLISH_GATE_SECRET` | HMAC-SHA256 secret shared with Noite's `NOITE_PUBLISH_GATE_SECRET` (32-512 bytes, no whitespace). Never logged. |
 
 Setting `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD`,
 `OUTER_NOITE_OBJECT_ENDPOINT` or `OUTER_NOITE_CNAME_TARGET` without the
@@ -116,6 +118,43 @@ transition or any DB error denies. Apply the policy migration before
 restarting Outer; a missing table denies every decision. This swap is what
 arms edge attestation; the activation gate below stays closed until it is
 proven.
+
+## Publish gate (moderation before activation)
+
+Noite consults the publish gate synchronously after a build and before it
+stages or activates anything, as the instance-configured hook from stack
+spec §4.6. With `OUTER_PUBLISH_GATE_LISTEN` + `OUTER_PUBLISH_GATE_SECRET`
+set in Outer and `NOITE_PUBLISH_GATE_URL=http://<listen>/v1/publish-gate`
+plus the same `NOITE_PUBLISH_GATE_SECRET` in Noite, every hosted deploy
+carries its `{deploy_id, project_id, slug, sha, target, files, text}`
+manifest to Outer first.
+
+Outer answers from the local database, never from a client header:
+
+- **Signature**: `X-Noite-Gate-Timestamp` (RFC 3339, ±60 s) and
+  `X-Noite-Gate-Signature: sha256=HMAC(timestamp + "." + body)`. Unsigned,
+  stale, replayed or malformed requests get a `503` with no decision, and
+  Noite's default `NOITE_PUBLISH_GATE_ON_ERROR=deny` fails the deploy.
+- **Identity**: the signed `project_id` must resolve to that exact hosted
+  row (`platform='noite'`, matching `noite_project_id` and `slug`), and the
+  app's `app_hosted_policy` generation must equal its ready generation. An
+  unknown project, a native row, a stale slug or an in-flight reconcile is
+  a generic `deny`.
+- **Decision**: the manifest's excerpts go through the same extraction and
+  Jev predicates as a native pre-live gate (`moderation::gate`), adding the
+  app slug/name chunks. Clean answers `allow`; profanity, harmful content,
+  over-caps and a Jev outage answer `deny` with the same owner-facing
+  sentence a native block writes. A denial writes the durable
+  `moderation_check` row (stage `gate`, deploy id and sha) and leaves the
+  previous version serving; no fleet or Cloudflare effect runs on this path.
+- **Never emitted yet**: the wire also defines `hold`; Outer's moderation
+  predicates only block activation (`deny`) or let it proceed (`allow`), so
+  a held/suspended app keeps its state and a clean crawl or admin action
+  lifts it, exactly like native.
+
+Unset on either side means no hook: Noite deploys exactly as before. The
+listener is not part of the public router and must stay on loopback, so no
+tenant request can reach it.
 
 ## Real-wire fixture (held until the exact image is green)
 

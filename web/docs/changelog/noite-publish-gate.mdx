@@ -1,0 +1,9 @@
+---
+title: Publish gate for hosted apps
+type: changelog
+date: 2026-12-10
+changelog:
+  category: Features
+---
+
+Outer can now review hosted Noite deploys before they go live. With `OUTER_PUBLISH_GATE_LISTEN` and `OUTER_PUBLISH_GATE_SECRET` configured (and Noite's `NOITE_PUBLISH_GATE_URL` pointing at the loopback hook), Noite sends each build's deploy id, project, sha and extracted text manifest to Outer after the build and before activation. Outer verifies the HMAC signature and a fresh timestamp, resolves the signed project id to the exact hosted app and rejects a stale slug or an in-flight policy generation, then runs the same Jev moderation predicates as a native pre-live gate. A clean manifest is allowed; flagged content, an over-caps manifest or a classifier outage is denied with the same owner-facing sentence a native block uses, the durable moderation row is recorded, and the previous version keeps serving. The hook is off unless both variables are set, listens only on loopback, and never touches a fleet or Cloudflare.

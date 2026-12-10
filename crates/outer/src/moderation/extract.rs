@@ -117,6 +117,46 @@ pub fn collect(work: &Path, slug: &str, name: Option<&str>) -> Result<Vec<Chunk>
     Ok(chunks)
 }
 
+/// Extract from Noite's publish-gate text manifest (`path → excerpt`, stack
+/// spec §4.6) with the same classifiers, extractors and caps as a deploy
+/// tree. The manifest carries bounded excerpts (Noite caps each file at
+/// 4 KiB), so a path that is not reviewable here is skipped exactly like it
+/// would be on a native deploy; the caps still bound a hostile/buggy
+/// manifest. Deterministic: the caller passes a path-ordered map.
+pub fn from_text_manifest(
+    text: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<Chunk>, TooLarge> {
+    let mut chunks = Vec::new();
+    let mut bytes: u64 = 0;
+    let mut files = 0usize;
+    for (path, content) in text {
+        if files >= MAX_FILES {
+            return Err(TooLarge { files, bytes });
+        }
+        let display = path.replace('\\', "/");
+        let Some(kind) = classify(&display) else {
+            continue;
+        };
+        files += 1;
+        let size = content.len() as u64;
+        if size > MAX_FILE_BYTES {
+            return Err(TooLarge { files, bytes });
+        }
+        if content.contains('\0') {
+            continue;
+        }
+        let mut file_chunks = extract_file(&display, kind, content);
+        for c in &file_chunks {
+            bytes += c.text.len() as u64;
+            if bytes > MAX_TEXT_BYTES {
+                return Err(TooLarge { files, bytes });
+            }
+        }
+        chunks.append(&mut file_chunks);
+    }
+    Ok(chunks)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Script,

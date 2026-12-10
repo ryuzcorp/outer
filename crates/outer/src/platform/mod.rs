@@ -13,6 +13,7 @@ pub mod edge;
 pub mod native;
 pub mod noite;
 pub mod policy;
+pub mod publish_gate;
 pub mod settings;
 pub mod usage;
 use sqlx::SqlitePool;

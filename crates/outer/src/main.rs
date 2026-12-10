@@ -1379,6 +1379,16 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         ),
         None => None,
     };
+    // Publish-gate hook (stack spec §4.6): Noite's synchronous post-build
+    // moderation callback. Unconfigured means no listener and no change to
+    // any deploy; a bind failure refuses boot instead of failing every
+    // hosted deploy closed later.
+    let publish_gate_task = match &config.publish_gate {
+        Some(gate) => {
+            Some(outer::platform::publish_gate::spawn(gate, pool.clone(), mcp.jev.clone()).await?)
+        }
+        None => None,
+    };
     let app = http::app(
         http::AppState {
             pool: pool.clone(),
@@ -1426,6 +1436,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     .with_graceful_shutdown(drain_and_wait(shutdown_pool, drain))
     .await;
     if let Some(task) = edge_task {
+        task.abort();
+    }
+    if let Some(task) = publish_gate_task {
         task.abort();
     }
     served?;
