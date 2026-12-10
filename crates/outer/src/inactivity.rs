@@ -765,6 +765,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_source_is_skipped_by_the_inactivity_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool().await;
+        seed_user(&pool, "a1", "ana@example.com", "free").await;
+        seed_app(&pool, "app1", "groceries", "a1", T0).await;
+        sqlx::query("UPDATE app SET inactivity_notices = ?1 WHERE id = 'app1'")
+            .bind(NOTICE_30D)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app_migration \
+             (operation_id, app_id, slug, destination, dest_project_id, phase, actor_uid, \
+              actor_host, created_at, updated_at, destination_activated_at) \
+             VALUES ('op-done', 'app1', 'groceries', 'noite', 'h-1', 'completed', 1, 'test', 1, 1, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE app SET migration_state = 'complete', migration_operation_id = 'op-done' \
+             WHERE id = 'app1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (sender, _) = capture();
+        let deps = sweep_deps(dir.path(), sender);
+        deps.retention
+            .store
+            .put("fleets/groceries/deploy/current.json", b"x".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            run_sweep(&pool, &deps, T0 + 97 * DAY_MS).await.unwrap(),
+            Counts::default(),
+            "a globally retained source is not this sweep's to purge"
+        );
+        assert!(
+            sqlx::query_scalar::<_, String>("SELECT id FROM app WHERE id = 'app1'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(!deps
+            .retention
+            .store
+            .list("fleets/groceries/")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn far_past_grace_purges_on_the_catch_up_pass() {
         let dir = tempfile::tempdir().unwrap();
         let pool = pool().await;

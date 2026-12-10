@@ -130,20 +130,22 @@ async fn arm_for(
     operation: Operation,
 ) -> Result<Intent, WriteDenied> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
-            .bind(app_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((state, migration_operation_id)) = row else {
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT migration_state, migration_operation_id, lifecycle_operation_id \
+         FROM app WHERE id = ?1",
+    )
+    .bind(app_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((state, migration_operation_id, lifecycle_operation_id)) = row else {
         tx.rollback().await?;
         return Err(WriteDenied::UnknownApp(app_id.to_string()));
     };
-    if state != "none" {
+    if state != "none" || lifecycle_operation_id.is_some() {
         tx.rollback().await?;
         return Err(WriteDenied::Migrating {
             app_id: app_id.to_string(),
-            operation_id: migration_operation_id,
+            operation_id: lifecycle_operation_id.or(migration_operation_id),
         });
     }
     let intent_id = uuid::Uuid::new_v4().to_string();
@@ -232,13 +234,14 @@ pub async fn arm_git(
     slug: &str,
 ) -> Result<GitIntent, WriteDenied> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT slug, migration_state, migration_operation_id FROM app WHERE id = ?1",
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT slug, migration_state, migration_operation_id, lifecycle_operation_id \
+         FROM app WHERE id = ?1",
     )
     .bind(app_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((app_slug, state, migration_operation_id)) = row else {
+    let Some((app_slug, state, migration_operation_id, lifecycle_operation_id)) = row else {
         tx.rollback().await?;
         return Err(WriteDenied::UnknownApp(app_id.to_string()));
     };
@@ -248,11 +251,11 @@ pub async fn arm_git(
             "git intent app {app_id:?} has slug {app_slug:?}, not {slug:?}"
         )));
     }
-    if state != "none" {
+    if state != "none" || lifecycle_operation_id.is_some() {
         tx.rollback().await?;
         return Err(WriteDenied::Migrating {
             app_id: app_id.to_string(),
-            operation_id: migration_operation_id,
+            operation_id: lifecycle_operation_id.or(migration_operation_id),
         });
     }
     let intent_id = uuid::Uuid::new_v4().to_string();

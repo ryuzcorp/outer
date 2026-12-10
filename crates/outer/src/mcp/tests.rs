@@ -5264,12 +5264,18 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     assert_eq!(jobs, 3, "the target rows block the slug until drained");
     let (_, blocked) = call(&state, Some(&ana), "open_app", json!({"app": "pantry"})).await;
     assert_eq!(is_error(&blocked)["error"], "not_found");
-    // The maintenance pass drains the abandoned copy; retry converges.
+    // A suspended rename owns its target rows: the generic drain must not
+    // delete the abandoned copy out from under the exact-key retry.
     let drained =
         crate::apps::rename::drain_prefix_cleanup(&state.pool, &state.store, Some(&state.fleets))
             .await
             .unwrap();
-    assert_eq!(drained, 3);
+    assert_eq!(drained, 0, "the suspended rename keeps its target claim");
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prefix_cleanup")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 3);
     let (_, again) = call(
         &state,
         Some(&ana),
@@ -5280,6 +5286,14 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     assert_eq!(
         result(&again)["structuredContent"]["results"]["rename"]["slug"],
         "pantry"
+    );
+    let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prefix_cleanup")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs, 0,
+        "the successful exact-key retry cleans its own rows"
     );
 }
 #[tokio::test]

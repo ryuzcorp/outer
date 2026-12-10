@@ -855,7 +855,13 @@ async fn admin_platform(config: Config, slug: String, direction: String) -> anyh
         }
         outer::platform::PlatformKind::Native => {
             let cfg_noite = build_noite(&config)?;
-            outer::platform::switch_to_native(&pool, cfg_noite.as_ref(), &mut app).await?;
+            outer::platform::switch_to_native(
+                &pool,
+                cfg_noite.as_ref(),
+                &config.data_dir,
+                &mut app,
+            )
+            .await?;
         }
     }
     println!(

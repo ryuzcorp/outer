@@ -350,6 +350,11 @@ pub(crate) async fn delete_retained(
     match crate::apps::delete::delete_app(&delete_deps, &deps.delete_cfg, slug, slug, locks).await {
         Ok(_) => Ok(true),
         Err(crate::apps::delete::DeleteError::NotFound(_)) => Ok(false),
+        // A moved source under the global retention lock, a live move or an
+        // open incident is not this sweep's to force. Leave the stamps and
+        // row alone; the next tick retries after the operator finalizes or
+        // clears the incident.
+        Err(crate::apps::delete::DeleteError::Refused(_)) => Ok(false),
         Err(crate::apps::delete::DeleteError::ConfirmMismatch(_, _)) => {
             // `confirm` is the slug by construction: unreachable.
             anyhow::bail!("retention confirm mismatch for {slug:?}")

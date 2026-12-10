@@ -376,28 +376,32 @@ pub async fn unset(
 }
 
 /// The fence half of a secret write: one immediate transaction re-reads the
-/// app's durable marker. Any state other than `none` (including a malformed
-/// value) refuses the write with the same typed [`WriteDenied`] every other
-/// native writer uses. A rollback or unfence that restores `none` admits the
-/// next write normally.
+/// app's durable migration marker and lifecycle admission. Either a move
+/// marker other than `none` (including a malformed value) or a suspended
+/// destructive operation refuses the write with the same typed
+/// [`WriteDenied`] every other native writer uses. A rollback, unfence or
+/// completed lifecycle operation that restores `none` admits the next write
+/// normally.
 async fn admit(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     app_id: &str,
 ) -> Result<(), WriteDenied> {
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
-            .bind(app_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-    let Some((state, operation_id)) = row else {
+    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT migration_state, migration_operation_id, lifecycle_operation_id \
+         FROM app WHERE id = ?1",
+    )
+    .bind(app_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((state, migration_operation_id, lifecycle_operation_id)) = row else {
         return Err(WriteDenied::UnknownApp(app_id.to_string()));
     };
-    if state == "none" {
+    if state == "none" && lifecycle_operation_id.is_none() {
         return Ok(());
     }
     Err(WriteDenied::Migrating {
         app_id: app_id.to_string(),
-        operation_id,
+        operation_id: lifecycle_operation_id.or(migration_operation_id),
     })
 }
 
@@ -879,6 +883,44 @@ mod tests {
         assert_eq!(
             decrypt_all(&pool, "app1", &key).await.unwrap(),
             vec![("API_KEY".to_string(), b"before".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_suspended_lifecycle_operation_refuses_secret_writes() {
+        let (_dir, pool) = pool().await;
+        app(&pool, "app1").await;
+        let key = SecretsKey::test_key();
+        let blob = encrypt(&key, "app1", "API_KEY", b"v");
+        let op = crate::apps::lifecycle::admit(
+            &pool,
+            "app1",
+            "app1",
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            set(&pool, "app1", "API_KEY", &blob, 1).await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+        assert!(matches!(
+            unset(&pool, "app1", "API_KEY").await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+        assert!(list(&pool, "app1").await.unwrap().is_empty());
+
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        crate::apps::lifecycle::finish_conn(&mut tx, &op.operation_id, "app1")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            set(&pool, "app1", "API_KEY", &blob, 2).await.unwrap(),
+            SetOutcome::Stored,
+            "the normal secret write resumes once the lifecycle op finishes"
         );
     }
 

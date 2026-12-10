@@ -1,0 +1,9 @@
+---
+title: Moves lock out destructive app changes
+type: changelog
+date: 2026-12-10
+changelog:
+  category: Fixes
+---
+
+Deleting, renaming or switching platform for an app that is being moved, or whose moved source is still retained, is refused instead of racing the move. A suspended rename keeps its target slug reserved, and retrying the same rename finishes it.

@@ -470,6 +470,7 @@ async fn api_delete(
             let code = match &err {
                 crate::apps::delete::DeleteError::ConfirmMismatch(_, _) => "invalid_argument",
                 crate::apps::delete::DeleteError::NotFound(_) => "not_found",
+                crate::apps::delete::DeleteError::Refused(_) => "conflict",
                 crate::apps::delete::DeleteError::Internal(_) => "internal",
             };
             if let Err(audit_err) = crate::accounts::try_record_account_action(
@@ -493,6 +494,9 @@ async fn api_delete(
                 }
                 crate::apps::delete::DeleteError::NotFound(slug) => {
                     ToolError::not_found(format!("no app named {slug:?}"))
+                }
+                crate::apps::delete::DeleteError::Refused(err) => {
+                    ToolError::new("conflict", format!("{err}"))
                 }
                 crate::apps::delete::DeleteError::Internal(err) => {
                     crate::mcp::tools::internal(err)

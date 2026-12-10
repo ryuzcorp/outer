@@ -258,6 +258,7 @@ impl ToolError {
             E::PreviewActive(slug) => Self::invalid_argument(format!(
                 "discard the preview of {slug:?} before renaming it: trial state does not move"
             )),
+            E::Refused(err) => Self::new("conflict", format!("{err}")),
             E::Internal(e) => {
                 tracing::warn!("rename_app internal: {e:#}");
                 Self::internal("renaming the app failed on our side; try again in a minute")

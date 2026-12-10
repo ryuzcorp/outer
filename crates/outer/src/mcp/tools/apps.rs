@@ -225,18 +225,21 @@ async fn seed_app(
     let hosted_sha = match seeded {
         Ok(hosted_sha) => hosted_sha,
         Err(err) => {
-            crate::platform::cleanup_hosted_project(ctx.state.noite.as_ref(), &app).await;
-            let _ = crate::git::manifest::purge(
+            if let Err(cleanup) = crate::apps::delete::cleanup_failed_create(
+                &ctx.state.pool,
                 &ctx.state.store,
                 &ctx.state.git,
                 &ctx.state.sync,
-                slug,
+                &ctx.state.delete_cfg.data_dir,
+                ctx.state.noite.as_ref(),
+                &app,
             )
-            .await;
-            let _ = sqlx::query("DELETE FROM app WHERE id = ?1")
-                .bind(&app.id)
-                .execute(&ctx.state.pool)
-                .await;
+            .await
+            {
+                return Err(internal(err.context(format!(
+                    "seeding {slug} from the template; create cleanup refused: {cleanup:#}"
+                ))));
+            }
             return Err(internal(
                 err.context(format!("seeding {slug} from the template")),
             ));
@@ -1009,6 +1012,9 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
         }
         crate::apps::delete::DeleteError::NotFound(slug) => {
             ToolError::not_found(format!("no app named {slug:?}"))
+        }
+        crate::apps::delete::DeleteError::Refused(err) => {
+            ToolError::new("conflict", format!("{err}"))
         }
         crate::apps::delete::DeleteError::Internal(err) => internal(err),
     })?;
