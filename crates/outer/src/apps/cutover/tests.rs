@@ -474,7 +474,6 @@ struct Fixture {
     spool: std::path::PathBuf,
     server: FakeServer,
     noite: NoitePlatform,
-    probe: reqwest::Client,
 }
 
 fn destination_config(prefix: &str) -> DestinationConfig {
@@ -576,11 +575,6 @@ async fn fixture() -> Fixture {
     std::fs::create_dir_all(&spool).unwrap();
     let server = start_fake().await;
     let noite = NoitePlatform::for_tests(&server.base);
-    let probe = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
     Fixture {
         _dir: dir,
         pool,
@@ -593,7 +587,6 @@ async fn fixture() -> Fixture {
         spool,
         server,
         noite,
-        probe,
     }
 }
 
@@ -624,9 +617,8 @@ fn context(fx: &Fixture) -> MoveContext<'_> {
         spool_dir: &fx.spool,
         noite: &fx.noite,
         destination: &fx.cfg,
-        edge_base: Some(&fx.server.base),
         settings: settings(),
-        probe: fx.probe.clone(),
+        edge_client: EdgeHttpClient::new(&fx.server.base).ok(),
     }
 }
 

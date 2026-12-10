@@ -1103,10 +1103,12 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
         .join("transfer")
         .join(format!("move-{}", std::process::id()));
     std::fs::create_dir_all(&spool_dir)?;
-    let probe = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let move_edge_client = match noite_cfg.edge_base.as_deref() {
+        Some(base) => Some(
+            outer::platform::edge_client::EdgeHttpClient::new(base).map_err(anyhow::Error::msg)?,
+        ),
+        None => None,
+    };
     // A fresh move must state the route it will verify; there is no safe
     // default because the Noite edge may serve the Noite base, the Outer app
     // host, or both. A resume reads the host recorded in the journal.
@@ -1127,9 +1129,8 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
                 spool_dir: &spool_dir,
                 noite: &noite,
                 destination: &destination,
-                edge_base: noite_cfg.edge_base.as_deref(),
                 settings: outer::apps::cutover::MoveSettings::from_env()?,
-                probe,
+                edge_client: move_edge_client,
             },
             &mut app,
             &outer::apps::cutover::MoveRequest {
@@ -1565,6 +1566,16 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // and the console stay up, and the background prober keeps retiring and
     // re-establishing the proof. Built before the crawl wiring so the crawl
     // holds the same handle by identity.
+    let edge_client = match config
+        .noite
+        .as_ref()
+        .and_then(|noite| noite.edge_base.as_deref())
+    {
+        Some(base) => Some(
+            outer::platform::edge_client::EdgeHttpClient::new(base).map_err(anyhow::Error::msg)?,
+        ),
+        None => None,
+    };
     let edge_spec = config.noite.as_ref().and_then(|noite| {
         let edge = noite.edge_base.clone()?;
         Some((
@@ -1603,8 +1614,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // fetch, and a hosted app never falls back to a native loopback port.
     let hosted_crawl = if config.crawl.hosted {
         match config.noite.as_ref().and_then(|n| n.edge_base.clone()) {
-            Some(edge_base) => Some(outer::moderation::crawl::HostedCrawl {
-                edge_base,
+            Some(_) => Some(outer::moderation::crawl::HostedCrawl {
+                edge_client: edge_client.clone(),
                 apps_domain: rt.apps_domain.clone(),
                 edge_ready: edge_ready.clone(),
             }),
@@ -1921,7 +1932,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_platform_domain(config.domain.clone())
         .with_edge_policy(config.edge_auth.is_some())
         .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone()))
-        .with_edge_ready(edge_ready.clone()),
+        .with_edge_ready(edge_ready.clone())
+        .with_edge_client(edge_client),
         config.domain.clone(),
     );
     tracing::info!(

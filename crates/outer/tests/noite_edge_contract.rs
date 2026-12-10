@@ -31,6 +31,7 @@ use outer::config::{CrawlConfig, EdgeAuthConfig};
 use outer::moderation::crawl::{self, HostedCrawl};
 use outer::moderation::jev::{JevClient, JevConfig};
 use outer::platform::edge;
+use outer::platform::edge_client::EdgeHttpClient;
 use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -431,7 +432,7 @@ impl Fixture {
     /// edge origin and the app's public domain.
     fn hosted(&self) -> HostedCrawl {
         HostedCrawl {
-            edge_base: self.edge_http.clone(),
+            edge_client: EdgeHttpClient::new(&self.edge_http).ok(),
             apps_domain: self.base_domain.clone(),
             edge_ready: Some(self.ingress.clone()),
         }
@@ -870,7 +871,7 @@ async fn real_wire_edge_auth_contract() {
         "Noite's live proof cannot attest a different bind"
     );
     let unproven = HostedCrawl {
-        edge_base: dead_base.clone(),
+        edge_client: EdgeHttpClient::new(&dead_base).ok(),
         apps_domain: f.base_domain.clone(),
         edge_ready: Some(wrong_bind),
     };
@@ -879,7 +880,7 @@ async fn real_wire_edge_auth_contract() {
         "an unproven ingress must select no fetcher"
     );
     let no_handle = HostedCrawl {
-        edge_base: dead_base,
+        edge_client: EdgeHttpClient::new(&dead_base).ok(),
         apps_domain: f.base_domain.clone(),
         edge_ready: None,
     };

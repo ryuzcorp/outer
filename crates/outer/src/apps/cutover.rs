@@ -52,6 +52,7 @@ use crate::apps::migration::{
 };
 use crate::apps::App;
 use crate::git::GitConfig;
+use crate::platform::edge_client::EdgeHttpClient;
 use crate::platform::settings::NoiteSettings;
 use crate::platform::{NoitePlatform, Platform, PlatformError, ProjectRef};
 use crate::store::Store;
@@ -132,13 +133,11 @@ pub struct MoveContext<'a> {
     pub spool_dir: &'a Path,
     pub noite: &'a NoitePlatform,
     pub destination: &'a DestinationConfig,
-    /// Noite's loopback edge origin (`OUTER_NOITE_EDGE`). The route probe
-    /// dials it directly with the expected Host, so it proves the edge rather
-    /// than Outer's own response.
-    pub edge_base: Option<&'a str>,
     pub settings: MoveSettings,
-    /// Small client for the edge probe: no redirects, short timeout.
-    pub probe: reqwest::Client,
+    /// Shared centralized edge transport (direct TCP or the verified Unix
+    /// connector). `None` refuses the route probe rather than dialing its own
+    /// transport with different semantics.
+    pub edge_client: Option<EdgeHttpClient>,
 }
 
 /// CLI options for one move.
@@ -1102,7 +1101,7 @@ async fn run_cutover(
 /// route. The route probe dials the loopback edge with the required Host, so
 /// it proves the hosted edge, not Outer's own proxy.
 async fn verify_serving(ctx: &MoveContext<'_>, op: &Operation) -> Result<(), String> {
-    let Some(edge) = ctx.edge_base else {
+    let Some(edge_client) = ctx.edge_client.as_ref() else {
         return Err(
             "OUTER_NOITE_EDGE is not configured; refusing to claim the destination serves"
                 .to_string(),
@@ -1113,11 +1112,11 @@ async fn verify_serving(ctx: &MoveContext<'_>, op: &Operation) -> Result<(), Str
         .clone()
         .ok_or_else(|| "no journaled route host".to_string())?;
     let deadline = Instant::now() + ctx.settings.route_deadline;
-    let url = format!("{}/", edge.trim_end_matches('/'));
+    let url = format!("{}/", edge_client.base());
     let mut last: Option<String>;
     loop {
         let health = ctx.noite.ready().await;
-        let route = probe_edge(&ctx.probe, &url, &host).await;
+        let route = probe_edge(edge_client, &url, &host).await;
         let health_ok = health.is_ok();
         let route_ok = route.as_ref().is_ok_and(|status| *status < 400);
         if health_ok && route_ok {
@@ -1140,17 +1139,21 @@ async fn verify_serving(ctx: &MoveContext<'_>, op: &Operation) -> Result<(), Str
     }
 }
 
-async fn probe_edge(client: &reqwest::Client, url: &str, host: &str) -> Result<u16, String> {
-    let res = client
-        .get(url)
-        .header(reqwest::header::HOST, host)
-        .send()
+async fn probe_edge(client: &EdgeHttpClient, url: &str, host: &str) -> Result<u16, String> {
+    let request = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri(url)
+        .header(hyper::header::HOST, host)
+        .header(hyper::header::ACCEPT, "*/*")
+        .body(axum::body::Body::empty())
+        .map_err(|error| format!("edge request build failed: {error}"))?;
+    let res = tokio::time::timeout(Duration::from_secs(5), client.request(request))
         .await
+        .map_err(|_| "edge request timed out".to_string())?
         .map_err(|error| {
-            let message = error.to_string();
             format!(
                 "edge request failed: {}",
-                message.lines().next().unwrap_or("")
+                error.lines().next().unwrap_or("")
             )
         })?;
     Ok(res.status().as_u16())
