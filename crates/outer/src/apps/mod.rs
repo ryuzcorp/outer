@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 
 pub mod always_on;
 pub mod cutover;
+pub(crate) mod data_intent;
 pub mod delete;
 pub mod domains;
 pub mod export;

@@ -447,6 +447,10 @@ pub enum ArtifactError {
     CleanupInFlight { slug: String },
     #[error("app {slug:?} has {count} unsurrendered write lease(s); the source did not drain")]
     LeaseNotDrained { slug: String, count: u64 },
+    #[error(
+        "app {slug:?} has {count} unsettled console R2 mutation(s); their remote outcome must be resolved before certification"
+    )]
+    DataIntentUnsettled { slug: String, count: u64 },
     #[error("the source fleet was not certified stopped: {detail}")]
     StopNotCertified { detail: String },
     #[error("the export destination is not empty; use a fresh prefix")]

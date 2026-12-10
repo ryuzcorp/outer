@@ -258,6 +258,32 @@ pub(crate) async fn scoped_creds(
         .await
 }
 
+/// A `cello` child that never started: no request left this process, so an
+/// armed R2 mutation intent may be cleared.
+#[derive(Debug)]
+pub(crate) struct CelloNotStarted(std::io::Error);
+
+impl std::fmt::Display for CelloNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cello did not start: {}", self.0)
+    }
+}
+
+impl std::error::Error for CelloNotStarted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// True only for the one backend failure that proves nothing was sent: the
+/// child could not be spawned. A timeout, signal, non-zero exit, cancellation,
+/// lost response or restart all stay ambiguous.
+pub(crate) fn provably_not_started(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<CelloNotStarted>().is_some())
+}
+
 /// Run one `cello` storage subcommand against the fleet's own bucket.
 /// `args` after the binary; `env` carries the scoped grant. Request-scoped
 /// with a short timeout — no fleet wake, no sandboxing: the credential
@@ -280,7 +306,13 @@ pub(crate) async fn run_cello(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(timeout, cmd.output())
+    // Spawn outside the timeout so a failure here is provably "not started";
+    // an error from `wait_with_output` happens after the child existed and is
+    // therefore ambiguous.
+    let child = cmd
+        .spawn()
+        .map_err(|error| anyhow::Error::new(CelloNotStarted(error)))?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| {
             anyhow::anyhow!(
@@ -288,7 +320,7 @@ pub(crate) async fn run_cello(
                 args.first().map(String::as_str).unwrap_or("?")
             )
         })?
-        .map_err(|e| anyhow::anyhow!("running cello: {e:#}"))?;
+        .map_err(|e| anyhow::anyhow!("waiting for cello: {e:#}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
@@ -345,6 +377,13 @@ pub(crate) fn too_large(message: impl Into<String>) -> Response {
         message.into(),
         None,
     )
+}
+
+/// A 409 for a write the migration fence refused before any backend call.
+/// The typed [`crate::apps::migration::WriteDenied`] stays distinct from a
+/// store failure: retrying the same request cannot help until the move ends.
+pub(crate) fn conflict(message: impl Into<String>) -> Response {
+    data_error(StatusCode::CONFLICT, "conflict", message.into(), None)
 }
 
 /// A 200 JSON answer with the console's `no-store` rules.
@@ -494,12 +533,16 @@ mod tests {
     }
 
     fn fake_cello(exit: i32) -> std::path::PathBuf {
+        fake_cello_script(&format!("#!/bin/sh\nexit {exit}\n"))
+    }
+
+    fn fake_cello_script(script: &str) -> std::path::PathBuf {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("cello");
         // Atomic install (write tmp, chmod, rename): an exec racing a direct
         // write fails ETXTBSY under the parallel suite.
         let tmp = bin.with_extension("tmp");
-        std::fs::write(&tmp, format!("#!/bin/sh\nexit {exit}\n")).unwrap();
+        std::fs::write(&tmp, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -815,6 +858,193 @@ mod tests {
         assert_eq!(rows[0].1, "ok");
         assert_eq!(rows[1].0, "r2_delete");
         assert!(rows.iter().all(|r| r.2.is_none() && r.3.is_none()));
+    }
+
+    /// A fenced app is refused at the choke point before any `cello r2` child
+    /// exists; the typed `WriteDenied` becomes a 409, not a store failure.
+    #[tokio::test]
+    async fn fenced_app_refuses_native_r2_mutations_before_spawning_cello() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let bin = fake_cello_script(&format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+            marker.display()
+        ));
+        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-r2' \
+             WHERE id = 'app-groceries'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (status, _, body) = send(
+            &app,
+            Request::put("/api/console/apps/groceries/data/r2/object?bucket=files&key=a%2Fb.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "put: {body}");
+        let body: serde_json::Value = body.parse().unwrap();
+        assert_eq!(body["error"], "conflict");
+
+        let (status, _, body) = send(
+            &app,
+            Request::post("/api/console/apps/groceries/data/r2/delete")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"bucket":"files","keys":["a/b.txt"]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "delete: {body}");
+        assert!(
+            !marker.exists(),
+            "a fenced mutation must never start the cello child"
+        );
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(intents, 0, "a refused arm writes no intent");
+    }
+
+    /// A successful child clears the intent; a non-zero exit leaves it armed.
+    #[tokio::test]
+    async fn native_r2_intents_clear_only_on_a_definitive_success() {
+        let (app, pool, _, store) = test_state(fake_cello(0).to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+        let (status, _, body) = send(
+            &app,
+            Request::put("/api/console/apps/groceries/data/r2/object?bucket=files&key=ok.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "put: {body}");
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(intents, 0, "a definitive success releases the intent");
+
+        let (app, pool, _, store) = test_state(fake_cello(1).to_str().unwrap()).await;
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+        let (status, _, _) = send(
+            &app,
+            Request::post("/api/console/apps/groceries/data/r2/delete")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"bucket":"files","keys":["a/b.txt"]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            intents, 1,
+            "a non-zero exit may still have reached the store; the intent stays armed"
+        );
+    }
+
+    /// A missing `cello` binary proves nothing was sent: the intent is cleared.
+    #[tokio::test]
+    async fn native_r2_intent_clears_when_cello_never_starts() {
+        let (app, pool, _, store) = test_state("/nonexistent/cello-r2-drain").await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+        let (status, _, body) = send(
+            &app,
+            Request::put("/api/console/apps/groceries/data/r2/object?bucket=files&key=a.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(intents, 0, "a spawn failure cannot have sent a request");
+    }
+
+    /// Dropping the HTTP request after admission must not forget the write:
+    /// the child is killed, the outcome is unknown, and the intent stays armed.
+    #[tokio::test]
+    async fn a_dropped_native_r2_request_keeps_its_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let bin = fake_cello_script(&format!("#!/bin/sh\n: > {}\nsleep 30\n", marker.display()));
+        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+
+        let request = peer(
+            Request::post("/api/console/apps/groceries/data/r2/delete")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"bucket":"files","keys":["a/b.txt"]}"#))
+                .unwrap(),
+        );
+        let app_clone = app.clone();
+        let handle = tokio::spawn(async move { app_clone.oneshot(request).await });
+        for _ in 0..600 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(marker.exists(), "the fake cello child must have started");
+        handle.abort();
+        let _ = handle.await;
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            intents, 1,
+            "a dropped request leaves the admitted write armed"
+        );
     }
 
     #[tokio::test]

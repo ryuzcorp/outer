@@ -1,0 +1,20 @@
+---
+title: Console R2 writes drain before export certification
+type: changelog
+date: 2026-12-10
+changelog:
+  category: Fixes
+---
+
+The native console's R2 upload and batch delete now arm a durable
+`app_data_intent` row before the `cello r2 put` / `cello r2 delete` child
+starts. The row is written only while the app's migration marker is `none`, in
+the same immediate transaction, so a fenced app answers a typed `409 conflict`
+without touching the store, and an already-admitted write is durable across a
+dropped request, timeout, killed process or restart. It is cleared only by a
+definitive acknowledgement or a spawn failure that proves nothing was sent.
+`outer admin app export` refuses certification before its first destination
+PUT while any such intent remains: because the fence is durable before that
+read and no new intent can be armed afterwards, an unsettled remote write is a
+hard cutover block with no TTL or force-forget. Hosted Noite data paths are
+unchanged.

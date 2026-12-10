@@ -428,6 +428,66 @@ async fn an_in_flight_deploy_refuses_before_the_fence() {
 }
 
 #[tokio::test]
+async fn an_unsettled_console_r2_mutation_refuses_before_the_first_put() {
+    let fx = fixture().await;
+    seed_source(&fx).await;
+    // An admitted console upload whose `cello r2 put` outcome is unknown: the
+    // durable intent is armed and never cleared. The fence is set by the
+    // export itself; because `arm` admits only a `none` marker, this row can
+    // only have been armed before the fence.
+    let intent = crate::apps::data_intent::arm(
+        &fx.pool,
+        &fx.app.id,
+        crate::apps::data_intent::Operation::Put,
+    )
+    .await
+    .unwrap();
+
+    let err = export_with_certified_stop(&fx, None).await.unwrap_err();
+    assert!(
+        matches!(err, ArtifactError::DataIntentUnsettled { count: 1, .. }),
+        "{err}"
+    );
+    // Fail-before: nothing reached the artifact destination.
+    assert!(
+        fx.dest.memory_state().lock().unwrap().objects.is_empty(),
+        "certification refused before the first destination PUT"
+    );
+    // The failed operation keeps the fence and the armed intent.
+    let (phase, state): (String, String) = sqlx::query_as(
+        "SELECT m.phase, a.migration_state FROM app_migration m \
+         JOIN app a ON a.id = m.app_id WHERE m.app_id = ?1",
+    )
+    .bind(&fx.app.id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "failed");
+    assert_eq!(state, "failed");
+    assert_eq!(
+        crate::apps::data_intent::unsettled(&fx.pool, &fx.app.id)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // A definitive backend success is the only thing that releases it, after
+    // which a fresh export is no longer blocked by this gate.
+    crate::apps::data_intent::clear(&fx.pool, &intent)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::apps::data_intent::unsettled(&fx.pool, &fx.app.id)
+            .await
+            .unwrap(),
+        0
+    );
+    // The failed operation stays terminal; the helper itself is what a resumed
+    // non-terminal operation consults.
+    assert!(super::certify_data_intents(&fx.pool, &fx.app).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_uncertified_stop_fails_the_operation_and_keeps_the_fence() {
     let fx = fixture().await;
     seed_source(&fx).await;
