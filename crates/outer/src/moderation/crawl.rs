@@ -119,6 +119,132 @@ impl PageFetch for LoopbackFetch {
     }
 }
 
+/// Fetch a hosted app's pages through Noite's loopback edge with the app's
+/// public Host, exactly like the phase-3 proxy hop. Only same-origin paths
+/// derived from the fetched pages reach it; the base and host are operator
+/// config (the configured edge origin and the app's slug), never crawled
+/// content, so a page cannot redirect the crawl to an arbitrary destination.
+pub struct EdgeFetch {
+    client: reqwest::Client,
+    base: String,
+    host: String,
+    max_bytes: usize,
+}
+
+impl EdgeFetch {
+    pub fn new(edge_base: &str, host: &str, timeout: Duration) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| anyhow::anyhow!("building the hosted crawl client: {e:#}"))?;
+        Ok(Self {
+            client,
+            base: edge_base.trim_end_matches('/').to_string(),
+            host: host.to_string(),
+            max_bytes: MAX_PAGE_BYTES,
+        })
+    }
+}
+
+impl PageFetch for EdgeFetch {
+    async fn fetch(&self, path: &str) -> Result<FetchedPage, String> {
+        let url = format!("{}{path}", self.base);
+        // External-ingress Noite trusts the co-located product's forwarded
+        // headers; the loopback source address is the only admitted peer.
+        let res = self
+            .client
+            .get(&url)
+            .header(reqwest::header::HOST, &self.host)
+            .header("x-forwarded-host", &self.host)
+            .header("x-forwarded-for", "127.0.0.1")
+            .header("cf-connecting-ip", "127.0.0.1")
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status().as_u16();
+        let content_type = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = res.bytes().await.map_err(|e| e.to_string())?;
+        let mut body = bytes.to_vec();
+        body.truncate(self.max_bytes);
+        Ok(FetchedPage {
+            path: path.to_string(),
+            status,
+            content_type,
+            body,
+        })
+    }
+}
+
+/// Which platform's fetcher one crawl uses. The sweep and the report path
+/// select it per app so a hosted app never falls back to a native loopback
+/// port (which would scan nothing and silently skip moderation).
+pub enum CrawlFetch {
+    Native(LoopbackFetch),
+    Hosted(EdgeFetch),
+}
+
+impl PageFetch for CrawlFetch {
+    async fn fetch(&self, path: &str) -> Result<FetchedPage, String> {
+        match self {
+            CrawlFetch::Native(fetch) => fetch.fetch(path).await,
+            CrawlFetch::Hosted(fetch) => fetch.fetch(path).await,
+        }
+    }
+}
+
+/// Everything the hosted crawl needs to reach one app's pages: the
+/// configured loopback Noite edge and the domain the app host sits under.
+/// `OUTER_CRAWL_HOSTED` (default off) is the switch; without it hosted apps
+/// stay out of the scheduled sweep exactly as before.
+#[derive(Clone)]
+pub struct HostedCrawl {
+    pub edge_base: String,
+    pub apps_domain: String,
+}
+
+impl HostedCrawl {
+    /// The public host one hosted app serves at.
+    pub fn host(&self, app: &App) -> String {
+        format!("{}.{}", app.slug, self.apps_domain)
+    }
+
+    fn fetch(&self, app: &App, timeout: Duration) -> anyhow::Result<(CrawlFetch, String)> {
+        let host = self.host(app);
+        let fetch = EdgeFetch::new(&self.edge_base, &host, timeout)?;
+        Ok((CrawlFetch::Hosted(fetch), format!("https://{host}/")))
+    }
+}
+
+/// The fetcher and page root for one app, or `None` when this process cannot
+/// crawl it (native port unavailable, or a hosted app with hosted crawling
+/// unconfigured). The report path and the sweep share this one selection.
+pub fn fetch_for(
+    app: &App,
+    hosted: Option<&HostedCrawl>,
+    timeout: Duration,
+) -> Option<(CrawlFetch, String)> {
+    match app.platform {
+        crate::platform::PlatformKind::Native => {
+            LoopbackFetch::new(app.port, timeout).ok().map(|fetch| {
+                (
+                    CrawlFetch::Native(fetch),
+                    format!("https://{}.outer.now/", app.slug),
+                )
+            })
+        }
+        crate::platform::PlatformKind::Noite => {
+            hosted.and_then(|hosted| hosted.fetch(app, timeout).ok())
+        }
+    }
+}
+
 /// What extraction found on one rendered page.
 #[derive(Debug, Clone, Default)]
 pub struct PageReport {
@@ -623,8 +749,32 @@ pub async fn crawl_app<F: PageFetch>(
     cfg: &CrawlConfig,
     now: i64,
 ) -> anyhow::Result<(CrawlResult, CrawlEffects)> {
-    let app_url = format!("https://{}.outer.now/", app.slug);
-    let page_url = url::Url::parse(&app_url)?;
+    crawl_app_at(
+        pool,
+        app,
+        fetch,
+        jev,
+        cfg,
+        now,
+        &format!("https://{}.outer.now/", app.slug),
+    )
+    .await
+}
+
+/// [`crawl_app`] with an explicit page root: the native fleet serves
+/// `<slug>.outer.now`, while a hosted app serves under the configured
+/// domain through Noite's edge. The root is operator config, never a URL a
+/// crawled page chose.
+pub async fn crawl_app_at<F: PageFetch>(
+    pool: &SqlitePool,
+    app: &App,
+    fetch: &F,
+    jev: Option<&JevClient>,
+    cfg: &CrawlConfig,
+    now: i64,
+    page_root: &str,
+) -> anyhow::Result<(CrawlResult, CrawlEffects)> {
+    let page_url = url::Url::parse(page_root)?;
     let root = match fetch.fetch("/").await {
         Ok(page) => page,
         Err(err) => {
@@ -1049,11 +1199,20 @@ async fn touch_crawl_unless_error(
 pub async fn due_apps(pool: &SqlitePool, cfg: &CrawlConfig, now: i64) -> anyhow::Result<Vec<App>> {
     let public_due = now.saturating_sub(cfg.public_interval.as_millis() as i64);
     let unlisted_due = now.saturating_sub(cfg.unlisted_interval.as_millis() as i64);
-    let ids: Vec<(String,)> = sqlx::query_as(concat!(
-        "SELECT a.id FROM app AS a WHERE a.platform = 'native' AND ",
-        crate::apps::serving::serving_sql!(),
-        " AND a.asleep_since IS NULL \
-         AND a.last_deploy_sha IS NOT NULL \
+    // Hosted apps are opt-in (`OUTER_CRAWL_HOSTED`): their pages are fetched
+    // through Noite's edge, which can wake a sleeping project, so the sweep
+    // never includes them by default. A hosted app has no local
+    // `last_deploy_sha` (Noite owns the deploy), so readiness is the hosted
+    // row itself: the edge answers for it or the fetch fails open.
+    let platform = if cfg.hosted {
+        "(a.platform = 'native' OR a.platform = 'noite') AND \
+         (a.platform = 'noite' OR a.last_deploy_sha IS NOT NULL)"
+    } else {
+        "a.platform = 'native' AND a.last_deploy_sha IS NOT NULL"
+    };
+    let sql = format!(
+        "SELECT a.id FROM app AS a WHERE {platform} AND {} \
+         AND a.asleep_since IS NULL \
          AND (a.last_crawl_at IS NULL \
               OR (a.visibility = 'public' AND a.last_crawl_at <= ?1) \
               OR (a.visibility = 'unlisted' AND a.last_crawl_at <= ?2) \
@@ -1061,12 +1220,14 @@ pub async fn due_apps(pool: &SqlitePool, cfg: &CrawlConfig, now: i64) -> anyhow:
                          AND c.stage = 'report' AND c.reviewed_by IS NULL \
                          AND c.created_at > COALESCE(a.last_crawl_at, 0))) \
          ORDER BY a.last_crawl_at ASC LIMIT ?3",
-    ))
-    .bind(public_due)
-    .bind(unlisted_due)
-    .bind(SWEEP_BATCH)
-    .fetch_all(pool)
-    .await?;
+        crate::apps::serving::serving_sql!(),
+    );
+    let ids: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(public_due)
+        .bind(unlisted_due)
+        .bind(SWEEP_BATCH)
+        .fetch_all(pool)
+        .await?;
     let mut apps = Vec::with_capacity(ids.len());
     for (id,) in ids {
         if let Some(app) = crate::apps::get_by_id(pool, &id).await? {
@@ -1087,14 +1248,22 @@ pub async fn sweep_once(deps: &SweepDeps) -> anyhow::Result<Vec<(String, CrawlVe
         if app.asleep_since.is_some() {
             continue;
         }
-        let fetch = match LoopbackFetch::new(app.port, deps.cfg.page_timeout) {
-            Ok(fetch) => fetch,
-            Err(err) => {
-                tracing::warn!(slug = %app.slug, error = %err, "crawl sweep: no loopback client");
-                continue;
-            }
+        let Some((fetch, page_root)) = fetch_for(&app, deps.hosted.as_ref(), deps.cfg.page_timeout)
+        else {
+            tracing::warn!(slug = %app.slug, "crawl sweep: no fetcher for this app");
+            continue;
         };
-        match crawl_app(&deps.pool, &app, &fetch, deps.jev.as_ref(), &deps.cfg, now).await {
+        match crawl_app_at(
+            &deps.pool,
+            &app,
+            &fetch,
+            deps.jev.as_ref(),
+            &deps.cfg,
+            now,
+            &page_root,
+        )
+        .await
+        {
             Ok((result, effects)) => {
                 apply_effects(&deps.effects, &app, &effects).await;
                 done.push((app.slug.clone(), result.verdict));
@@ -1181,6 +1350,9 @@ pub struct SweepDeps {
     pub cfg: CrawlConfig,
     pub jev: Option<JevClient>,
     pub effects: EffectDeps,
+    /// Hosted crawl path (`OUTER_CRAWL_HOSTED` + a configured Noite edge).
+    /// `None` leaves hosted apps out of the sweep.
+    pub hosted: Option<HostedCrawl>,
 }
 
 /// The periodic re-crawl loop (spec §15.2: public apps daily while awake).
@@ -2179,5 +2351,241 @@ mod tests {
             Some("fake login <page>")
         );
         assert_eq!(url_decode("a%2Fb+c"), "a/b c");
+    }
+    async fn insert_hosted_app(pool: &SqlitePool, id: &str, slug: &str, project: &str) {
+        let n = APP_NO.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, \
+             created_at, platform, noite_project_id, visibility) \
+             VALUES (?1, ?2, 'o', ?3, ?4, ?5, 0, 0, 'noite', ?6, 'public')",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(40_000 + n)
+        .bind(20_000 + n * 2)
+        .bind(20_001 + n * 2)
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_hosted_policy (app_id, generation, ready_generation, applied_index, \
+             demote_domains, updated_at) VALUES (?1, 1, 1, 'index', 0, 0)",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The hosted path is one explicit hop to Noite's edge with the app's
+    /// public Host and the trusted forwarded address; nothing from a crawled
+    /// page can pick that destination.
+    #[tokio::test]
+    async fn hosted_fetch_is_the_edge_hop_with_the_app_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 2048];
+            let read = sock.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase());
+            let body = "<html><body>hosted page</body></html>";
+            let _ = sock
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+        let fetch = EdgeFetch::new(
+            &format!("http://{addr}"),
+            "shop.outer.test",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let page = fetch.fetch("/about").await.unwrap();
+        assert_eq!(page.status, 200);
+        assert!(page.body.windows(11).any(|w| w == b"hosted page"));
+        let request = rx.await.unwrap();
+        assert!(request.starts_with("get /about"), "{request}");
+        assert!(request.contains("host: shop.outer.test"), "{request}");
+        assert!(request.contains("x-forwarded-for: 127.0.0.1"), "{request}");
+        assert!(
+            request.contains("x-forwarded-host: shop.outer.test"),
+            "{request}"
+        );
+    }
+
+    /// Hosted apps join the scheduled sweep only with the explicit opt-in;
+    /// their readiness is the hosted row, not a local deploy sha.
+    #[tokio::test]
+    async fn hosted_apps_are_due_only_when_enabled() {
+        let (_dir, pool) = test_pool().await;
+        insert_app(&pool, "native-1", "native-one").await;
+        insert_hosted_app(&pool, "hosted-1", "hosted-one", "proj-1").await;
+        let now = crate::apps::now_ms();
+
+        let due = due_apps(&pool, &test_cfg(), now).await.unwrap();
+        let slugs: HashSet<String> = due.into_iter().map(|a| a.slug).collect();
+        assert!(slugs.contains("native-one"), "{slugs:?}");
+        assert!(!slugs.contains("hosted-one"), "hosted is opt-in: {slugs:?}");
+
+        let mut cfg = test_cfg();
+        cfg.hosted = true;
+        let due = due_apps(&pool, &cfg, now).await.unwrap();
+        let slugs: HashSet<String> = due.into_iter().map(|a| a.slug).collect();
+        assert!(slugs.contains("hosted-one"), "{slugs:?}");
+    }
+
+    /// The crawl predicates are the same ones native deploys use, and a
+    /// hosted hold writes the durable local state plus the existing policy
+    /// generation the reconcile sweep applies to Noite.
+    #[tokio::test]
+    async fn hosted_crawl_holds_and_bumps_the_policy_generation() {
+        let (_dir, pool) = test_pool().await;
+        insert_hosted_app(&pool, "hosted-1", "hosted-one", "proj-1").await;
+        let app = load_app(&pool, "hosted-1").await;
+        let (_fake, jev) = profane_jev().await;
+        let fetch = MapFetch {
+            pages: HashMap::from([(
+                "/".to_string(),
+                MapFetch::page("/", "<html><body><p>PROFANE WORD</p></body></html>"),
+            )]),
+        };
+        let now = crate::apps::now_ms();
+        let (result, _effects) = crawl_app_at(
+            &pool,
+            &app,
+            &fetch,
+            Some(&jev),
+            &test_cfg(),
+            now,
+            "https://hosted-one.outer.test/",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.verdict, CrawlVerdict::Hold);
+        let state: String =
+            sqlx::query_scalar("SELECT moderation_state FROM app WHERE id = 'hosted-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "held");
+        let (generation, ready): (i64, i64) = sqlx::query_as(
+            "SELECT generation, ready_generation FROM app_hosted_policy WHERE app_id = 'hosted-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (generation, ready),
+            (2, 1),
+            "the hold is a pending generation"
+        );
+    }
+
+    /// A hosted fetch failure fails open like a native one: no state change,
+    /// no generation bump, and the watermark stays so the next sweep retries.
+    #[tokio::test]
+    async fn hosted_fetch_failure_fails_open() {
+        let (_dir, pool) = test_pool().await;
+        insert_hosted_app(&pool, "hosted-1", "hosted-one", "proj-1").await;
+        let app = load_app(&pool, "hosted-1").await;
+        let (_fake, jev) = profane_jev().await;
+        let fetch = MapFetch {
+            pages: HashMap::new(),
+        };
+        let now = crate::apps::now_ms();
+        let (result, _) = crawl_app_at(
+            &pool,
+            &app,
+            &fetch,
+            Some(&jev),
+            &test_cfg(),
+            now,
+            "https://hosted-one.outer.test/",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.verdict, CrawlVerdict::Error);
+        let state: String =
+            sqlx::query_scalar("SELECT moderation_state FROM app WHERE id = 'hosted-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "ok");
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT generation FROM app_hosted_policy WHERE app_id = 'hosted-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(generation, 1);
+        let crawled: Option<i64> =
+            sqlx::query_scalar("SELECT last_crawl_at FROM app WHERE id = 'hosted-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(crawled.is_none(), "an error leaves the watermark alone");
+    }
+
+    /// A hosted app never falls back to a native loopback port: without the
+    /// hosted crawl path it is simply not fetched.
+    #[test]
+    fn hosted_apps_need_the_hosted_crawl_path() {
+        let mut app = crate::apps::App {
+            id: "h".to_string(),
+            slug: "hosted".to_string(),
+            owner_id: "o".to_string(),
+            name: None,
+            uid: 1,
+            port: 19000,
+            internal_port: 19001,
+            visibility: crate::apps::Visibility::Public,
+            moderation_state: ModerationState::Ok,
+            desired_state: crate::apps::serving::DesiredState::Running,
+            paused_reason: None,
+            asleep_since: None,
+            last_request_at: None,
+            last_deploy_sha: None,
+            last_activity_at: 0,
+            expired_at: None,
+            downgraded_stopped_at: None,
+            created_at: 0,
+            always_on: false,
+            access_mode: crate::access::AccessMode::Open,
+            access_hash: None,
+            access_version: 0,
+            adults_only: false,
+            notify_owner: true,
+            notify_token_gen: 0,
+            browser_telemetry: false,
+            platform: crate::platform::PlatformKind::Noite,
+            noite_project_id: Some("p".to_string()),
+            preview_sha: None,
+            preview_updated_at: None,
+            preview_port: None,
+            preview_internal_port: None,
+        };
+        assert!(fetch_for(&app, None, Duration::from_secs(5)).is_none());
+        let hosted = HostedCrawl {
+            edge_base: "http://127.0.0.1:9".to_string(),
+            apps_domain: "outer.test".to_string(),
+        };
+        let (fetch, root) = fetch_for(&app, Some(&hosted), Duration::from_secs(5)).unwrap();
+        assert!(matches!(fetch, CrawlFetch::Hosted(_)));
+        assert_eq!(root, "https://hosted.outer.test/");
+        app.platform = crate::platform::PlatformKind::Native;
+        let (fetch, root) = fetch_for(&app, Some(&hosted), Duration::from_secs(5)).unwrap();
+        assert!(matches!(fetch, CrawlFetch::Native(_)));
+        assert_eq!(root, "https://hosted.outer.now/");
     }
 }

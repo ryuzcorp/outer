@@ -156,6 +156,25 @@ Unset on either side means no hook: Noite deploys exactly as before. The
 listener is not part of the public router and must stay on loopback, so no
 tenant request can reach it.
 
+### Hosted after-live crawl
+
+`OUTER_CRAWL_HOSTED=1` also puts hosted apps into the periodic after-live
+crawl and the report-triggered crawl. Their `/` plus same-origin links are
+fetched through `OUTER_NOITE_EDGE` with the app's public Host and the
+trusted loopback forwarding headers, then run through the same extraction,
+Jev predicates and `moderation_check` rows as native. A hold or suspension
+writes the local `moderation_state` and bumps the `app_hosted_policy`
+generation, so the existing reconcile applies the effective Noite state;
+fleet stops and Cloudflare purges are skipped for hosted rows. Default 0:
+the edge request can wake a sleeping project, and without a configured edge
+hosted apps are simply not crawled (never a native loopback port). A
+PIN/password or adults-only gate answers the crawl with its own challenge
+page, so hosted review covers what an anonymous visitor sees (native reads
+the fleet directly and is not gated). A hosted deploy also runs no
+post-deploy crawl: the publish gate reviews the new content before
+activation, and the periodic sweep or an abuse report lifts a hold after a
+clean re-crawl.
+
 ## Real-wire fixture (held until the exact image is green)
 
 `e2e/noite-edge.compose.yml` + `e2e/noite-edge-fixture.sh` +

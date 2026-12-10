@@ -1178,10 +1178,30 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         fleets: fleets.clone(),
         purge: cache_purge(&config),
     };
+    // Hosted apps join the crawl only by explicit opt-in, and only through
+    // the configured loopback Noite edge; without the edge they stay out
+    // (a native loopback port would scan nothing and silently skip them).
+    let hosted_crawl = if config.crawl.hosted {
+        match config.noite.as_ref().and_then(|n| n.edge_base.clone()) {
+            Some(edge_base) => Some(outer::moderation::crawl::HostedCrawl {
+                edge_base,
+                apps_domain: rt.apps_domain.clone(),
+            }),
+            None => {
+                tracing::warn!(
+                    "OUTER_CRAWL_HOSTED is set but OUTER_NOITE_EDGE is not: hosted apps stay out of the crawl"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let crawl_hooks = http::proxy::CrawlHooks {
         jev: mcp.jev.clone(),
         cfg: config.crawl.clone(),
         effects: crawl_effects.clone(),
+        hosted: hosted_crawl.clone(),
     };
     // Background writers wait out a release handoff: while the flag file is
     // fresh the old process still owns its fleets and runs its own sweeps,
@@ -1209,6 +1229,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         let sweep_jev = mcp.jev.clone();
         let sweep_crawl = config.crawl.clone();
         let sweep_effects = crawl_effects.clone();
+        let sweep_hosted = hosted_crawl.clone();
         // Operator alerting (L-24): the sweep mails OUTER_ADMIN_EMAILS when
         // the platform itself needs attention. Inside the handoff-delayed
         // writers block, so a release never double-pages.
@@ -1336,6 +1357,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 cfg: sweep_crawl.clone(),
                 jev: sweep_jev.clone(),
                 effects: sweep_effects,
+                hosted: sweep_hosted,
             });
             // Operator alerts (L-24): snapshot failures, low disk, email
             // outages (429 included), Jev outages, suspensions and deep
