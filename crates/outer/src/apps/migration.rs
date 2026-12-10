@@ -38,13 +38,15 @@ const OPERATION_COLS: &str = "operation_id, app_id, slug, destination, dest_proj
     dest_labels, phase, source_epoch, fence_epoch, manifest_digest, manifest_size, \
     receipt_json, stop_requested_at, stop_exit_code, stop_detail, stop_completed_at, \
     destination_activated_at, actor_uid, actor_host, last_error, owner_instance_id, \
-    owner_generation, owner_heartbeat_at, owner_expires_at, created_at, updated_at";
+    owner_generation, owner_heartbeat_at, owner_expires_at, created_at, updated_at, \
+    import_receipt_json, import_operation_key, move_host, dest_created";
 
 const TERMINAL_PHASES: &str = "'completed', 'rolled_back', 'failed'";
 
 /// Where one operation is in the move. `started`..`activated` are active;
 /// `completed`, `rolled_back` and `failed` are terminal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     Started,
     Fenced,
@@ -158,6 +160,16 @@ pub struct Operation {
     pub owner_expires_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The exact `ImportReceipt` JSON Noite returned, once verified. Only
+    /// identifiers, counts and hashes; never an artifact credential.
+    pub import_receipt_json: Option<String>,
+    /// The stable import operation key (`outer-import-<operation uuid>`).
+    pub import_operation_key: Option<String>,
+    /// The host the destination must serve on, probed through Noite's edge.
+    pub move_host: Option<String>,
+    /// True when this operation's create produced the destination. A rollback
+    /// never deletes an adopted project.
+    pub dest_created: bool,
 }
 
 impl Operation {
@@ -194,6 +206,10 @@ struct OperationRow {
     owner_expires_at: Option<i64>,
     created_at: i64,
     updated_at: i64,
+    import_receipt_json: Option<String>,
+    import_operation_key: Option<String>,
+    move_host: Option<String>,
+    dest_created: bool,
 }
 
 impl OperationRow {
@@ -225,6 +241,10 @@ impl OperationRow {
             owner_expires_at: self.owner_expires_at,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            import_receipt_json: self.import_receipt_json,
+            import_operation_key: self.import_operation_key,
+            move_host: self.move_host,
+            dest_created: self.dest_created,
         })
     }
 }
@@ -793,6 +813,14 @@ pub enum TransitionError {
     FenceSuperseded,
     #[error("manifest digest must be 64 hex characters")]
     InvalidDigest,
+    #[error("destination project is already {current:?}, not the requested {requested:?}")]
+    DestinationMismatch { current: String, requested: String },
+    #[error("expected route is already {current:?}, not the requested {requested:?}")]
+    MoveHostMismatch { current: String, requested: String },
+    #[error("import operation key is already {current:?}, not the requested {requested:?}")]
+    ImportKeyMismatch { current: String, requested: String },
+    #[error("the journal already holds a different import receipt")]
+    ImportReceiptConflict,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -1600,6 +1628,290 @@ pub async fn set_receipt(
     get(pool, operation_id)
         .await?
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+fn valid_journal_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(|ch| ch.is_control())
+}
+
+/// Record the destination project once. A resume may repeat the same id (and
+/// a later `created = true` upgrades an earlier adoption marker), but it can
+/// never point the operation at a second project.
+pub async fn set_destination(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+    dest_project_id: &str,
+    created: bool,
+) -> Result<Operation, TransitionError> {
+    if !valid_journal_text(dest_project_id, 128) {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "destination project id must be 1..=128 printable bytes"
+        )));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if let Some(current) = op.dest_project_id.as_deref() {
+        if current != dest_project_id {
+            return Err(TransitionError::DestinationMismatch {
+                current: current.to_string(),
+                requested: dest_project_id.to_string(),
+            });
+        }
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET dest_project_id = ?1, \
+         dest_created = MAX(dest_created, ?2), updated_at = ?3 \
+         WHERE operation_id = ?4 AND owner_instance_id = ?5 AND owner_generation = ?6 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?3",
+    )
+    .bind(dest_project_id)
+    .bind(i64::from(created))
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "destination CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Record the expected public host once, so a resume verifies the same route
+/// that was journaled before activation.
+pub async fn set_move_host(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+    host: &str,
+) -> Result<Operation, TransitionError> {
+    if !valid_journal_text(host, 253) {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "expected route host must be 1..=253 printable bytes"
+        )));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if let Some(current) = op.move_host.as_deref() {
+        if current != host {
+            return Err(TransitionError::MoveHostMismatch {
+                current: current.to_string(),
+                requested: host.to_string(),
+            });
+        }
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET move_host = ?1, updated_at = ?2 \
+         WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?2",
+    )
+    .bind(host)
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "move host CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Record the one stable import key. A resume with another key is refused
+/// instead of silently importing the same source twice.
+pub async fn set_import_key(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+    key: &str,
+) -> Result<Operation, TransitionError> {
+    if !valid_journal_text(key, 128) {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "import operation key must be 1..=128 printable bytes"
+        )));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if let Some(current) = op.import_operation_key.as_deref() {
+        if current != key {
+            return Err(TransitionError::ImportKeyMismatch {
+                current: current.to_string(),
+                requested: key.to_string(),
+            });
+        }
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET import_operation_key = ?1, updated_at = ?2 \
+         WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?2",
+    )
+    .bind(key)
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "import key CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Record the verified `ImportReceipt` JSON. The same receipt may be written
+/// again on a replay; a different one is never accepted on the same
+/// operation, because it would silently move the destination identity.
+pub async fn set_import_receipt(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+    receipt_json: &str,
+) -> Result<Operation, TransitionError> {
+    if receipt_json.is_empty() || receipt_json.len() > 1024 * 1024 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "import receipt must be 1..=1 MiB"
+        )));
+    }
+    if !matches!(
+        serde_json::from_str::<Value>(receipt_json),
+        Ok(Value::Object(_))
+    ) {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "import receipt is not a JSON object"
+        )));
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if let Some(current) = op.import_receipt_json.as_deref() {
+        if current != receipt_json {
+            return Err(TransitionError::ImportReceiptConflict);
+        }
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET import_receipt_json = ?1, updated_at = ?2 \
+         WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?2",
+    )
+    .bind(receipt_json)
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "import receipt CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Record that the destination was actually activated, while the operation is
+/// still `imported`. This is the durable fact rollback consults: a crash or a
+/// failed verification after activation must never let a later rollback
+/// delete the destination's data. The `activated` transition writes the same
+/// column again; this only needs to be first.
+pub async fn mark_destination_activated(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+) -> Result<Operation, TransitionError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if !matches!(op.phase, Phase::Imported | Phase::Activated) {
+        return Err(TransitionError::PhaseMismatch {
+            expected: Phase::Imported,
+            actual: op.phase,
+        });
+    }
+    let updated = sqlx::query(
+        "UPDATE app_migration SET destination_activated_at = \
+         COALESCE(destination_activated_at, ?1), updated_at = ?1 \
+         WHERE operation_id = ?2 AND owner_instance_id = ?3 AND owner_generation = ?4 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') AND owner_expires_at > ?1",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "activation marker CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// Persist the activation marker on a terminal row. Only called after the
+/// destination itself was observed `active`, so the journal records a fact
+/// that already happened; it never advances a phase. This is what makes a
+/// repeated rollback safe after a crash before the marker was written.
+pub async fn mark_destination_activated_terminal(
+    pool: &SqlitePool,
+    operation_id: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_ms();
+    sqlx::query(
+        "UPDATE app_migration SET destination_activated_at = \
+         COALESCE(destination_activated_at, ?1) WHERE operation_id = ?2",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// One external effect, recorded at most once per operation.

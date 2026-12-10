@@ -1,11 +1,13 @@
 # App migration journal and fence (stack spec §7 phase 4)
 
-**Status: journal + native source export.** The journal is the durable state
-the per-app move uses. `outer admin app export SLUG` is the first operator
-command: it certifies one app's native source and writes a
-`noite-transfer-manifest-v1` artifact for Noite's importer. There is still no
-import, cutover, route or MCP tool; no app has been moved. Nothing runs unless
-an operator invokes the command for one slug.
+**Status: journal + native export + operator move/cutover.** The journal is
+the durable state the per-app move uses. `outer admin app export SLUG`
+certifies one app's native source and writes a
+`noite-transfer-manifest-v1` artifact; `outer admin app move SLUG` creates a
+held Noite destination, imports that artifact under a stable operation key,
+then activates and verifies the destination before pointing Outer's row at it.
+There is no MCP tool or console route. Nothing runs unless an operator invokes
+a command for one slug, and source data is never deleted.
 
 Migration `0014_app_migration_journal.sql` adds:
 
@@ -172,7 +174,9 @@ and preview lifecycle writers are not yet wired to `require_writable`/leases
 (the journal slice's "later slice"). Until they are, the certificate relies on
 the Preserve stop plus the deploy lease and the gated wakes; do not treat an
 export as a point-in-time snapshot. The artifact says so itself
-(`snapshot.atomic=false`, and the CLI prints the caveat).
+(`snapshot.atomic=false`, and the CLI prints the caveat). `admin app move`
+inherits that non-atomic artifact and verifies the import receipt against it;
+it does not turn the copy into a point-in-time snapshot.
 
 ## Inspect (read-only)
 
@@ -217,3 +221,135 @@ an operator with the operation id can:
 Do not edit `app_migration` rows or `app.migration_state` by hand. The phase
 trigger refuses illegal transitions, and a manual marker flip bypasses the
 lease drain and the event log.
+
+## Operator move and cutover (`outer admin app move SLUG`)
+
+**Status: move + import + cutover slice.** This command drives one native app
+through the journal to a hosted Noite destination. It still never deletes the
+source; `completed` leaves the source fenced and retained. The destination
+deployment is not performed by this command (see *Assumptions*).
+
+```sh
+outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume|--rollback]
+```
+
+Configuration:
+
+| Variable | Meaning |
+|---|---|
+| `OUTER_NOITE_API` / `OUTER_NOITE_GRANT_FILE` | The existing Noite client; the file holds only the bearer (mode 0600). Never read from argv or journaled. |
+| `OUTER_NOITE_EDGE` | Noite's loopback edge origin. Required to verify the destination route; without it the cutover refuses instead of claiming success. |
+| `OUTER_EXPORT_*` | The same artifact destination and credentials as `admin app export`. Request-only; never journaled or printed. |
+| `OUTER_MOVE_IMPORT_DEADLINE_SECS` | Bounded replay budget for one import (default 1800, 60–3300). |
+| `OUTER_MOVE_ROUTE_DEADLINE_SECS` | Bounded edge/`/ready` verification window (default 90, 10–900). |
+
+Flags: `--operation UUID` resumes one journal operation (default: the app's
+live operation, else a new one; a completed move replays idempotently).
+`--expect-host HOST` is the public host the destination must serve; it is
+required on a fresh move (there is no safe default: the edge may carry the
+Noite base, the Outer app host, or both) and is recorded in the journal. A
+resume reads that host and refuses a conflicting value. Use the host Noite's
+edge actually carries, for example `<slug>.noite.now` on the reference
+install. `--rollback` returns the
+source to service instead of moving.
+
+### Flow
+
+1. **Destination.** Create a Noite project with the source slug already
+   `held`, labelled `outer.owner`, `outer.app` and `outer.move=<operation>`.
+   The create is idempotent on the operation id. A crash after create but
+   before the id reaches the journal is recovered by the `outer.move` label;
+   a matching held project is adopted, never a second one. The journal stores
+   the destination id once and refuses any other.
+2. **Export.** The existing certified export runs unchanged (same code path
+   as `admin app export`): fence, Preserve stop, drain, artifact, receipt.
+   The source is 503 from the fence onward.
+3. **Import.** `POST /v2/projects/{id}/transfer/import` with the exact stored
+   receipt and the artifact credentials from `OUTER_EXPORT_*`. The operation
+   key is `outer-import-<operation uuid>`, written to the journal before the
+   first POST and never changed. A 504, gateway error or transport timeout is
+   replayed with the same key and body until Noite returns the stored receipt
+   or the deadline expires. The receipt is checked for operation key,
+   destination, source id/slug, fence, manifest digest/size, held state,
+   installed object count, git (sha/refs), cells, D1 declarations and secret
+   names. Only then is it journaled and the phase moved to `imported`.
+4. **Cutover.** Activate the destination (`PUT .../state active`), flip Outer's
+   row with the existing hosted fields (`platform=noite`,
+   `noite_project_id=<id>`) and the hosted policy row, then verify Noite's
+   `/ready` and the expected host through Noite's loopback edge. Only a 2xx/3xx
+   route and a 200 `/ready` complete the move. On any failure the destination
+   is set back to `held`, Outer's pointer is restored to native, and the source
+   stays fenced; a resume retries the same operation.
+5. **Completion.** `activated` then `completed`; the source remains fenced
+   and its data remains. Deleting the source after the seven-day gate is out
+   of this command's scope.
+
+### Crash and resume
+
+Every phase re-enters from `app_migration`:
+
+- `started`/`fenced`/`stopped`: create/adopt the destination, then rerun the
+  export from its recorded phase.
+- `exported`: use the stored certified receipt, import once.
+- `imported`: use the stored import receipt (or replay the same import key if
+  the crash was before the receipt was journaled), then activate and verify.
+  A crash between Outer's pointer flip and verification resumes here: a
+  hosted row that already names this operation's destination is allowed and
+  finishes the adoption, while any other hosted row is refused.
+- `activated`: verify again and complete; a failed re-verification
+  deactivates the destination and fails the operation.
+- `completed`: print the stored report without touching Noite.
+
+The destination id, expected host, import key and import receipt are journaled
+facts; a resume cannot create a second destination, import into another one,
+mint a second import key or activate twice.
+
+### Rollback
+
+`outer admin app move SLUG --rollback [--operation UUID]` (`--operation`
+defaults to the app's latest operation):
+
+- refuses `completed` (the source was moved);
+- deactivates the destination if it is active;
+- deletes the destination only when this operation created it and it never
+  reached `activated`. Such a held destination may already contain an
+  imported copy; the source is still intact, so this removes only the
+  destination-side copy. Once the destination reached `activated`, it is
+  kept `held` for the owner's decision even on a repeated rollback;
+- restores Outer's row to native when it still points at this destination;
+- moves the journal to `rolled_back` and clears the admission fence, so the
+  source serves again.
+
+A failed move (`failed`) is returned to service the same way, using the
+terminal unfence path. Activation is persisted in `destination_activated_at`
+before verification, so a crash between activation and verification cannot
+make a later rollback treat the destination as never-activated.
+
+A **terminal import refusal** (`transfer_import_failed`, a destination that
+is no longer held, a receipt/manifest mismatch, or the import deadline) cannot
+reuse the same operation key. Recover by running `--rollback` for that
+operation (it deletes a created destination that never reached activation and
+clears the fence), clear or abandon the artifact prefix with the usual store
+tools, then start a **new** move operation. Never hand-edit the failed journal
+row or reuse its operation id/key.
+
+Source data is never deleted. If Noite is unavailable, rollback refuses
+instead of clearing the fence while the destination may still be serving;
+retry once Noite is reachable.
+
+### Assumptions and open contract points
+
+- Noite main `ac7ced6d` provides create-with-initial-state, the transfer
+  import/replay route, `GET`/`PUT .../state`, project labels and delete. No
+  route-preview API exists, so the expected host is an operator input
+  (`--expect-host`) and the route is probed directly against
+  `OUTER_NOITE_EDGE` with that `Host`.
+- Import leaves the destination `held` with no deployment; the importer
+  requires the owner to re-set secret values and deploy before activation.
+  That deployment/secrets step is **outside this command**. Until it runs,
+  the edge route answers "not deployed", verification fails, and the
+  destination is left held with the source fenced. Deploy externally, then
+  rerun the same operation (it continues at `imported`).
+- The audit trail prints the operation id, destination id, host, phases and
+  counts only. Bearers and artifact credentials never appear in the journal,
+  a receipt, the report or a log line.

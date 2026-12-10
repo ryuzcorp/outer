@@ -37,6 +37,7 @@ const USAGE: &str = "usage:
   outer seed demo --owner EMAIL [--url URL]
   outer account pro EMAIL
   outer admin app export SLUG [--operation UUID] [--receipt FILE]
+  outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume|--rollback]
   outer admin app unfence --operation UUID
   outer admin app rollback --operation UUID
   outer admin platform SLUG native|noite
@@ -47,6 +48,32 @@ const USAGE: &str = "usage:
   outer hash-password
   outer docs tools
   outer version";
+
+const MOVE_USAGE: &str = "usage:
+  outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume] [--rollback]
+
+Move one native app through the migration journal to a held Noite project:
+create/adopt the destination, run the certified export, import under a stable
+key, then activate, verify and point Outer's hosted fields at it.
+
+  --operation UUID   resume/target one journal operation
+  --expect-host HOST public host the destination must serve; required on a
+                     fresh move, read from the journal on a resume
+  --resume           resume the app's live operation (a rerun already resumes)
+  --rollback         deactivate/clean the destination and return the source
+                     to service; completed moves are refused
+
+Configuration (read at command start; never printed or journaled):
+  OUTER_NOITE_API, OUTER_NOITE_GRANT_FILE, OUTER_NOITE_EDGE
+  OUTER_EXPORT_ENDPOINT, OUTER_EXPORT_BUCKET, OUTER_EXPORT_PREFIX,
+  OUTER_EXPORT_REGION, OUTER_EXPORT_ACCESS_KEY_ID,
+  OUTER_EXPORT_SECRET_ACCESS_KEY, OUTER_EXPORT_SESSION_TOKEN
+  OUTER_MOVE_IMPORT_DEADLINE_SECS, OUTER_MOVE_ROUTE_DEADLINE_SECS
+
+The source answers 503 from the fence until the move completes or is rolled
+back. The import leaves the destination held with no deployment: an external
+deploy and re-set of secret values are required before edge verification can
+pass; rerun the same operation afterwards.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -115,6 +142,19 @@ async fn main() -> ExitCode {
             let slug = slug.to_string();
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
             run(move |config| admin_app_export(config, slug, rest)).await
+        }
+        ["admin", "app", "move"] => {
+            println!("{MOVE_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["admin", "app", "move", "--help" | "-h"] => {
+            println!("{MOVE_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["admin", "app", "move", slug, rest @ ..] => {
+            let slug = slug.to_string();
+            let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
+            run(move |config| admin_app_move(config, slug, rest)).await
         }
         ["admin", "app", "unfence", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
@@ -949,6 +989,163 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
          re-verify the destination before cutover"
     );
     println!("{receipt}");
+    Ok(())
+}
+
+/// `outer admin app move SLUG`: drive one native app through the whole move
+/// journal: create/adopt a held Noite destination, run the certified export,
+/// import it with a stable key, then activate, verify and point Outer at it.
+/// Operator-only; the source stays fenced from the export fence until the
+/// move completes or is rolled back.
+///
+/// Options:
+///   --operation UUID   resume one journal operation (default: the app's live
+///                      operation, else a new one)
+///   --expect-host HOST public host the destination must serve (required on a
+///                      fresh move; a resume reads the journaled host)
+///   --resume           accepted for symmetry; a rerun already resumes
+///   --rollback         roll the move back and return the source to service
+async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut operation: Option<String> = None;
+    let mut expect_host: Option<String> = None;
+    let mut rollback = false;
+    let mut words = args.into_iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--operation" => {
+                operation = Some(words.next().context("--operation needs a UUID")?);
+            }
+            "--expect-host" => {
+                expect_host = Some(words.next().context("--expect-host needs a host")?);
+            }
+            "--resume" => {}
+            "--rollback" => rollback = true,
+            "--help" | "-h" => {
+                println!("{MOVE_USAGE}");
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown flag {other:?} for `admin app move`"),
+        }
+    }
+    if rollback && expect_host.is_some() {
+        anyhow::bail!("--rollback does not take --expect-host");
+    }
+    if !rollback {
+        eprintln!(
+            "warning: the source answers 503 from the fence until the move \
+             completes or is rolled back, and the destination needs an external \
+             deploy plus a re-set of its secret values before activation can be \
+             verified"
+        );
+    }
+    let noite_cfg = config
+        .noite
+        .as_ref()
+        .context("`admin app move` requires the Noite client (OUTER_NOITE_GRANT_FILE)")?;
+    let noite = outer::platform::NoitePlatform::new(noite_cfg)?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let pool = outer::db::open(&config.db_path()).await?;
+    let app = outer::apps::get_by_slug(&pool, &slug)
+        .await?
+        .with_context(|| format!("no app {slug:?}"))?;
+
+    if rollback {
+        let result = outer::apps::cutover::rollback_move(
+            outer::apps::cutover::RollbackContext {
+                pool: &pool,
+                noite: &noite,
+            },
+            &app,
+            operation.as_deref(),
+        )
+        .await;
+        pool.close().await;
+        let report = result?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        eprintln!(
+            "rolled back operation {}: the source serves again; its data was never deleted",
+            report.operation_id
+        );
+        return Ok(());
+    }
+
+    let destination = outer::apps::export::DestinationConfig::from_env()?;
+    let store = build_store(&config)?;
+    let git = git_config(&config);
+    let source = match &config.store {
+        StoreKind::R2(r2) => outer::apps::export::from_bucket(&outer::store::S3Config {
+            endpoint: r2.endpoint.clone(),
+            region: r2.region.clone(),
+            bucket: r2.bucket.clone(),
+            access_key_id: r2.access_key_id.clone(),
+            secret_access_key: r2.secret_access_key.clone(),
+            session_token: None,
+        })?,
+        StoreKind::Memory => anyhow::bail!(
+            "OUTER_STORE=memory has no object metadata; the operator move needs OUTER_STORE=r2"
+        ),
+    };
+    let dest_store = destination.store()?;
+    let spool_dir = config
+        .data_dir
+        .join("transfer")
+        .join(format!("move-{}", std::process::id()));
+    std::fs::create_dir_all(&spool_dir)?;
+    let probe = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    // A fresh move must state the route it will verify; there is no safe
+    // default because the Noite edge may serve the Noite base, the Outer app
+    // host, or both. A resume reads the host recorded in the journal.
+    let result = async {
+        let mut app = app;
+        outer::apps::cutover::move_app(
+            outer::apps::cutover::MoveContext {
+                pool: &pool,
+                deploy_store: &store,
+                source_store: &source,
+                dest_store: &dest_store,
+                git: &git,
+                limits: outer::apps::export::source::RuntimeLimits {
+                    memory_mb: config.runtime.fleet_memory_mb,
+                    cpu_max: &config.runtime.fleet_cpu_max,
+                    sleep_after_secs: config.runtime.sleep_after_secs,
+                },
+                spool_dir: &spool_dir,
+                noite: &noite,
+                destination: &destination,
+                edge_base: noite_cfg.edge_base.as_deref(),
+                settings: outer::apps::cutover::MoveSettings::from_env()?,
+                probe,
+            },
+            &mut app,
+            &outer::apps::cutover::MoveRequest {
+                operation,
+                expect_host,
+            },
+        )
+        .await
+    }
+    .await;
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&spool_dir);
+    let report = result?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if report.phase == outer::apps::migration::Phase::Completed {
+        eprintln!(
+            "moved {} to Noite project {}; the source stays fenced and its data is retained",
+            report.slug,
+            report.destination_project_id.as_deref().unwrap_or("?")
+        );
+        eprintln!("the 7-day source-retention and deletion window is out of this command's scope");
+    } else {
+        eprintln!(
+            "operation {} is {}; the source answers 503 until it is rolled back",
+            report.operation_id, report.phase
+        );
+    }
     Ok(())
 }
 

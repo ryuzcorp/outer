@@ -1134,7 +1134,7 @@ fn instance_id() -> String {
     format!("export-{}-{}", actor_host(), std::process::id())
 }
 
-fn actor_host() -> String {
+pub(crate) fn actor_host() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|host| host.trim().to_string())
         .ok()
@@ -1142,7 +1142,7 @@ fn actor_host() -> String {
         .unwrap_or_else(|| "outer-operator".to_string())
 }
 
-fn actor_uid() -> i64 {
+pub(crate) fn actor_uid() -> i64 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() as i64 }
 }

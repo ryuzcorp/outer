@@ -86,6 +86,20 @@ impl Keys {
             session_token,
         }
     }
+
+    /// The credential fields an importer receives in its request body. They
+    /// never enter the journal, a receipt or a log line.
+    pub fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    pub fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
+
+    pub fn session_token(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
 }
 
 impl std::fmt::Debug for Keys {
