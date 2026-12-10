@@ -1513,6 +1513,7 @@ mod tests {
             object_endpoint: None,
             cname_target: None,
             edge_base: None,
+            edge_trusted_uid: None,
         };
         let platform = NoitePlatform::new(&cfg).expect("build production client");
         let res = platform

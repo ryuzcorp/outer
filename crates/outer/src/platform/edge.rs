@@ -23,7 +23,7 @@
 //!     HTML-escaped; hashes, secrets, cookies and arbitrary page bytes never
 //!     leave this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
 
@@ -119,7 +119,7 @@ fn current_uid() -> u32 {
 /// Bind the hook socket and serve it on the current runtime. Returns the
 /// task handle; the caller aborts it on shutdown. Binding is synchronous so
 /// a bad path refuses the boot instead of failing every request later.
-pub fn spawn(
+pub async fn spawn(
     config: &EdgeAuthConfig,
     pool: SqlitePool,
     apps_domain: String,
@@ -149,6 +149,12 @@ pub fn spawn(
             anyhow::bail!("bound edge-auth endpoint is not a Unix socket");
         }
     }
+    let policy = PolicyTables::detect(&pool).await;
+    if !policy.policy {
+        tracing::error!(
+            "app_hosted_policy is missing: every edge decision will be denied until the policy migration is applied"
+        );
+    }
     let state = Arc::new(EdgeState {
         pool,
         secret: config.secret.clone(),
@@ -157,7 +163,8 @@ pub fn spawn(
         access_key,
         age_key,
         verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
-        seen: Mutex::new(HashMap::new()),
+        replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
+        policy,
     });
     let app = Router::new()
         .route(AUTH_RESOURCE, post(handle))
@@ -256,6 +263,78 @@ pub async fn resolve_preview_host(
     Ok(found)
 }
 
+/// Which durable policy tables the policy slice created. Detected once at
+/// bind time (the migration set is fixed for the process lifetime); absence
+/// is a deny, never an allow.
+#[derive(Clone, Copy, Debug)]
+struct PolicyTables {
+    policy: bool,
+    domains: bool,
+}
+
+impl PolicyTables {
+    async fn detect(pool: &SqlitePool) -> Self {
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('app_hosted_policy', 'app_hosted_domain')",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        Self {
+            policy: names.iter().any(|name| name == "app_hosted_policy"),
+            domains: names.iter().any(|name| name == "app_hosted_domain"),
+        }
+    }
+}
+
+/// Bounded replay window: insertion-ordered ids with timestamps. At
+/// capacity the oldest id is evicted (and may then be replayed once), never
+/// a global deny: the hook must not fail every request under load. Only
+/// signed requests enter, so an attacker cannot pressure the map, and each
+/// operation stays O(1) amortized with a hard capacity bound.
+struct ReplayCache {
+    entries: HashMap<String, i64>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl ReplayCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity.min(1024)),
+            order: VecDeque::with_capacity(capacity.min(1024)),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn remember(&mut self, request_id: &str, now: i64) -> bool {
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .entries
+                .get(front)
+                .is_none_or(|at| now.saturating_sub(*at) >= REPLAY_WINDOW_SECS);
+            if !expired {
+                break;
+            }
+            let front = self.order.pop_front().expect("front exists");
+            self.entries.remove(&front);
+        }
+        if self.entries.contains_key(request_id) {
+            return false;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(request_id.to_string(), now);
+        self.order.push_back(request_id.to_string());
+        true
+    }
+}
+
 struct EdgeState {
     pool: SqlitePool,
     secret: String,
@@ -264,7 +343,8 @@ struct EdgeState {
     access_key: Option<AccessKey>,
     age_key: Option<AgeKey>,
     verify_permits: tokio::sync::Semaphore,
-    seen: Mutex<HashMap<String, i64>>,
+    replay: Mutex<ReplayCache>,
+    policy: PolicyTables,
 }
 
 impl EdgeState {
@@ -272,21 +352,8 @@ impl EdgeState {
         host_bases(&self.apps_domain, &self.domain)
     }
 
-    /// Record one request id; `false` on a replay. Only signed requests get
-    /// here, so the map stays bounded by Noite's own request rate.
     fn remember(&self, request_id: &str, now: i64) -> bool {
-        let mut seen = self.seen.lock().unwrap();
-        if seen.contains_key(request_id) {
-            return false;
-        }
-        if seen.len() >= REPLAY_MAX {
-            seen.retain(|_, at| now.saturating_sub(*at) < REPLAY_WINDOW_SECS);
-            if seen.len() >= REPLAY_MAX {
-                return false;
-            }
-        }
-        seen.insert(request_id.to_string(), now);
-        true
+        self.replay.lock().unwrap().remember(request_id, now)
     }
 }
 
@@ -531,16 +598,30 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
         tracing::warn!(project = %payload.project_id, app = %app.slug, "edge-auth for a stale or native app row");
         return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
     }
-    if !host_belongs(state, &app, payload).await {
+    // Hook-armed attestation: a durable hosted-policy row at the ready
+    // generation is required. Absence, a pending transition or a database
+    // error is a deny, never an allow.
+    let ready_generation = match ready_policy_generation(state, &app).await {
+        Ok(Some(generation)) => generation,
+        Ok(None) => {
+            tracing::warn!(project = %payload.project_id, app = %app.slug, "edge-auth without a ready hosted policy");
+            return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
+        }
+        Err(err) => {
+            tracing::warn!(project = %payload.project_id, app = %app.slug, error = %format!("{err:#}"), "edge-auth policy lookup failed");
+            return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
+        }
+    };
+    if crate::apps::serving::decide(&app) != crate::apps::serving::Serving::Live {
+        return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
+    }
+    if !host_belongs(state, &app, payload, ready_generation).await {
         tracing::warn!(
             project = %payload.project_id,
             host = %payload.host,
             surface = %payload.surface,
             "edge-auth host does not belong to the project"
         );
-        return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
-    }
-    if crate::apps::serving::decide(&app) != crate::apps::serving::Serving::Live {
         return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
     }
     let now_ms = apps::now_ms();
@@ -592,7 +673,31 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     Answer::allow()
 }
 
-async fn host_belongs(state: &EdgeState, app: &App, payload: &Payload) -> bool {
+/// The row's ready generation, or `None` while the policy tables are
+/// missing, the row is absent, or a transition is pending
+/// (`generation != ready_generation`). Callers deny on `None`.
+async fn ready_policy_generation(state: &EdgeState, app: &App) -> anyhow::Result<Option<i64>> {
+    if !state.policy.policy {
+        return Ok(None);
+    }
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT generation, ready_generation FROM app_hosted_policy WHERE app_id = ?1",
+    )
+    .bind(&app.id)
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(match row {
+        Some((generation, ready)) if generation == ready => Some(ready),
+        _ => None,
+    })
+}
+
+async fn host_belongs(
+    state: &EdgeState,
+    app: &App,
+    payload: &Payload,
+    ready_generation: i64,
+) -> bool {
     let bases = state.bases();
     match payload.surface.as_str() {
         "live" => {
@@ -602,12 +707,33 @@ async fn host_belongs(state: &EdgeState, app: &App, payload: &Payload) -> bool {
             {
                 return true;
             }
-            // A verified custom hostname belongs to exactly one app. The
-            // lookup is the same trusted table the native proxy uses; a
-            // pending or foreign host is not a match.
+            // A custom host is authorized only by the durable hosted policy:
+            // the host must be recorded for this app at the ready generation
+            // and the owner must currently be Pro. `app_domain.status` alone
+            // is not authorization (a pending transfer/downgrade must deny
+            // before Noite's claim is removed).
+            if !state.policy.domains {
+                return false;
+            }
+            let recorded: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM app_hosted_domain WHERE app_id = ?1 AND hostname = ?2 AND generation = ?3",
+            )
+            .bind(&app.id)
+            .bind(&payload.host)
+            .bind(ready_generation)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+            if recorded.is_none() {
+                return false;
+            }
             matches!(
-                crate::apps::domains::resolve_active(&state.pool, &payload.host).await,
-                Ok(Some(owner)) if owner.id == app.id
+                sqlx::query_scalar::<_, String>("SELECT plan FROM user WHERE id = ?1")
+                    .bind(&app.owner_id)
+                    .fetch_optional(&state.pool)
+                    .await,
+                Ok(Some(plan)) if plan == "pro"
             )
         }
         "preview" => preview_host_matches(&app.slug, &payload.host, &bases),
@@ -924,6 +1050,14 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        // The policy slice's durable tables (same shape as its migration);
+        // the edge requires a ready row, so fixtures seed one per app.
+        for sql in [
+            "CREATE TABLE app_hosted_policy (app_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, ready_generation INTEGER NOT NULL DEFAULT 1, demote_domains INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER, last_error TEXT, updated_at INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE app_hosted_domain (app_id TEXT NOT NULL, hostname TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (app_id, hostname))",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
         Fixture { pool, _dir: dir }
     }
 
@@ -945,6 +1079,14 @@ mod tests {
         .bind(slug)
         .bind(platform)
         .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_hosted_policy (app_id, generation, ready_generation, demote_domains, updated_at) \
+             VALUES (?, 1, 1, 0, 0)",
+        )
+        .bind(id)
         .execute(pool)
         .await
         .unwrap();
@@ -973,7 +1115,11 @@ mod tests {
             access_key: Some(AccessKey::test_key()),
             age_key: Some(AgeKey::test_key()),
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
-            seen: Mutex::new(HashMap::new()),
+            replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
+            policy: PolicyTables {
+                policy: true,
+                domains: true,
+            },
         })
     }
 
@@ -1052,6 +1198,17 @@ mod tests {
         let raw = serde_json::to_vec(payload).unwrap();
         let (headers, body) = sign(&raw, unix_seconds());
         call_raw(state, headers, body).await
+    }
+
+    /// Like [`call`], with a fresh request id: for multi-step probes whose
+    /// assertions do not pin the id.
+    async fn call_fresh(
+        state: &Arc<EdgeState>,
+        payload: &serde_json::Value,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut payload = payload.clone();
+        payload["request_id"] = json!(new_request_id());
+        call(state, &payload).await
     }
 
     fn expected_signature(
@@ -1624,6 +1781,7 @@ mod tests {
             Some(AccessKey::test_key()),
             Some(AgeKey::test_key()),
         )
+        .await
         .unwrap();
         let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
         let raw = serde_json::to_vec(&payload).unwrap();
@@ -1683,7 +1841,112 @@ mod tests {
             None,
             None,
         )
+        .await
         .unwrap_err();
         assert!(format!("{err:#}").contains("not a Unix socket"), "{err:#}");
+    }
+    #[tokio::test]
+    async fn policy_absence_or_pending_generation_denies() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let state = state(fix.pool.clone());
+
+        let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "ready row allows");
+
+        sqlx::query("DELETE FROM app_hosted_policy WHERE app_id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "absent policy denies");
+
+        sqlx::query(
+            "INSERT INTO app_hosted_policy (app_id, generation, ready_generation, demote_domains, updated_at) \
+             VALUES ('app-1', 2, 1, 0, 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "pending transition denies");
+
+        sqlx::query("UPDATE app_hosted_policy SET ready_generation = 2 WHERE app_id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "new ready generation allows"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_hosts_need_a_hosted_domain_row_and_pro_plan() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let state = state(fix.pool.clone());
+        let payload = req_payload("h-1", "shop.example", "live", "GET", "/", &[], None);
+
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unrecorded custom host");
+
+        sqlx::query(
+            "INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES ('app-1', 'shop.example', 1)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "Free owner cannot keep a custom host"
+        );
+
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'a1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "recorded host + Pro allows");
+
+        sqlx::query(
+            "UPDATE app_hosted_policy SET generation = 2, ready_generation = 1 WHERE app_id = 'app-1'",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "pending transition denies custom host"
+        );
+    }
+
+    #[test]
+    fn replay_cache_evicts_oldest_instead_of_denying_under_load() {
+        let mut cache = ReplayCache::new(2);
+        assert!(cache.remember("a", 100));
+        assert!(cache.remember("b", 100));
+        assert!(cache.remember("c", 100), "a full cache still admits");
+        assert!(
+            cache.remember("a", 100),
+            "the oldest id was evicted, not a global deny"
+        );
+        assert!(!cache.remember("c", 100), "a live id is still a replay");
+        assert_eq!(cache.entries.len(), 2, "capacity is a hard bound");
+        assert_eq!(cache.order.len(), 2);
+
+        let mut expiring = ReplayCache::new(4);
+        assert!(expiring.remember("x", 0));
+        assert!(
+            expiring.remember("x", REPLAY_WINDOW_SECS),
+            "expired ids leave the window"
+        );
     }
 }

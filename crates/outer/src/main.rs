@@ -1348,14 +1348,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let access_key = outer::access::AccessKey::derive(&config.outer_secret);
     let age_key = outer::age::AgeKey::derive(&config.outer_secret);
     let edge_task = match &config.edge_auth {
-        Some(edge) => Some(outer::platform::edge::spawn(
-            edge,
-            pool.clone(),
-            rt.apps_domain.clone(),
-            config.domain.clone(),
-            Some(access_key.clone()),
-            Some(age_key.clone()),
-        )?),
+        Some(edge) => Some(
+            outer::platform::edge::spawn(
+                edge,
+                pool.clone(),
+                rt.apps_domain.clone(),
+                config.domain.clone(),
+                Some(access_key.clone()),
+                Some(age_key.clone()),
+            )
+            .await?,
+        ),
         None => None,
     };
     let app = http::app(

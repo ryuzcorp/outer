@@ -69,9 +69,18 @@ async fn setup() -> Option<Fixture> {
     let pool = outer::db::open(&db.path().join("outer.sqlite"))
         .await
         .expect("open Outer db");
+    // The policy slice's durable tables (same shape as its migration). The
+    // edge denies on absence, so the fixture provisions a ready row; after
+    // the real 0011 lands these IF NOT EXISTS statements are no-ops.
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS app_hosted_policy (app_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, ready_generation INTEGER NOT NULL DEFAULT 1, demote_domains INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER, last_error TEXT, updated_at INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS app_hosted_domain (app_id TEXT NOT NULL, hostname TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (app_id, hostname))",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
     sqlx::query(
-        "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) \
-         VALUES ('a1', 'edge@example.com', 0, 0, 0)",
+        "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+         VALUES ('a1', 'edge@example.com', 'pro', 0, 0, 0)",
     )
     .execute(&pool)
     .await
@@ -87,12 +96,7 @@ async fn setup() -> Option<Fixture> {
     .execute(&pool)
     .await
     .unwrap();
-    // A durable hosted policy row is owned by the policy slice; seed it only
-    // when that table exists so this fixture works before and after it
-    // lands, without compiling against it.
-    if table_exists(&pool, "app_hosted_policy").await {
-        seed_hosted_policy(&pool).await;
-    }
+    seed_hosted_policy(&pool).await;
     sqlx::query(
         "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
          VALUES (?, 'app-edge', 'fixture', 'active', 0)",
@@ -101,15 +105,13 @@ async fn setup() -> Option<Fixture> {
     .execute(&pool)
     .await
     .unwrap();
-    if table_exists(&pool, "app_hosted_domain").await {
-        sqlx::query(
-            "INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES ('app-edge', ?, 1)",
-        )
-        .bind(&custom_host)
-        .execute(&pool)
-        .await
-        .expect("seed app_hosted_domain");
-    }
+    sqlx::query(
+        "INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES ('app-edge', ?, 1)",
+    )
+    .bind(&custom_host)
+    .execute(&pool)
+    .await
+    .expect("seed app_hosted_domain");
 
     let handle = edge::spawn(
         &EdgeAuthConfig {
@@ -122,6 +124,7 @@ async fn setup() -> Option<Fixture> {
         Some(AccessKey::derive("outer-edge-contract-access")),
         Some(AgeKey::derive("outer-edge-contract-age")),
     )
+    .await
     .expect("bind the edge decision socket");
     for _ in 0..100 {
         if socket.exists() {
@@ -184,17 +187,6 @@ async fn seed_hosted_policy(pool: &SqlitePool) {
         .execute(pool)
         .await
         .expect("seed app_hosted_policy");
-}
-
-async fn table_exists(pool: &SqlitePool, name: &str) -> bool {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-    )
-    .bind(name)
-    .fetch_one(pool)
-    .await
-    .unwrap()
-        > 0
 }
 
 impl Fixture {

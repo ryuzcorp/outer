@@ -19,6 +19,7 @@ behaviour change.
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8081`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
+| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Must equal Outer's euid and be outside `OUTER_APP_UID_RANGE`; Outer refuses to boot otherwise. No tenant/build uid may reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
 | `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |
 
@@ -84,6 +85,19 @@ file.
 
 **Never expose this socket through the tunnel, a port publish or a
 network filesystem.** It is a local authority endpoint.
+
+**Forwarding hop guard (activation blocking).** The external-ingress edge
+listens on loopback and trusts `X-Forwarded-For`/`CF-Connecting-IP` from that
+peer set. Every tenant/build uid in the Noite container shares loopback, so
+without a guard any tenant process could dial the edge directly and spoof
+the visitor address. The shared deployment mechanism is a strict nft OUTPUT
+owner allowlist on the exact edge `ip:port` (trusted uid accept, then reject
+all other uids, v4 and v6) or an equivalent private namespace/socket hop;
+Noite `/ready` must prove it and Outer must verify the reported bind/uid
+before activation. Outer enforces the local half now: with `OUTER_NOITE_EDGE`
+set, `OUTER_NOITE_EDGE_TRUSTED_UID` must equal its euid and be outside the
+tenant uid range, or the boot fails. Do not activate the forward or the hook
+until the ingress owner lands the rule and the readiness proof.
 
 ## Real-wire fixture (held until the exact image is green)
 
