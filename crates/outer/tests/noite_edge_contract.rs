@@ -141,6 +141,7 @@ async fn setup() -> Option<Fixture> {
         ready_url: ready_url.clone(),
         expected_bind: expected_bind.clone(),
         trusted_uid,
+        socket: None,
     });
     let proof = ingress
         .probe()
@@ -158,6 +159,7 @@ async fn setup() -> Option<Fixture> {
         ready_url: ready_url.clone(),
         expected_bind: "127.0.0.1:1".to_string(),
         trusted_uid,
+        socket: None,
     });
     assert!(
         wrong_bind.probe().await.is_err(),
@@ -865,6 +867,7 @@ async fn real_wire_edge_auth_contract() {
         ready_url: f.ready_url.clone(),
         expected_bind: "127.0.0.1:1".to_string(),
         trusted_uid: f.trusted_uid,
+        socket: None,
     });
     assert!(
         wrong_bind.probe().await.is_err(),

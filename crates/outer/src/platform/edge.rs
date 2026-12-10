@@ -1181,6 +1181,7 @@ mod tests {
                 ready_url: "http://127.0.0.1:9/ready".to_string(),
                 expected_bind: "127.0.0.1:8091".to_string(),
                 trusted_uid: unsafe { libc::geteuid() },
+                socket: None,
             },
         );
         let state = state_with_ingress(fix.pool.clone(), Some(ingress));

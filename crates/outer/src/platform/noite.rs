@@ -2691,6 +2691,7 @@ mod tests {
             cname_target: None,
             edge_base: None,
             edge_trusted_uid: None,
+            edge_socket: None,
         };
         let err = NoitePlatform::new(&cfg).unwrap_err();
         assert!(

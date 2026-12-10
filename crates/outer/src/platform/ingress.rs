@@ -35,6 +35,10 @@ pub const PROOF_MAX_AGE: Duration = Duration::from_secs(15);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `/ready` is a JSON status document; anything larger is not it.
 const MAX_READY_BODY: usize = 64 * 1024;
+/// The connector's own upstream connect deadline is 5 s; the proof waits just
+/// past it so a dead endpoint is reported, not mistaken for an unresponsive
+/// probe.
+const CONNECTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// The exact authority (`host:port`) Outer forwards to. Noite reports the
 /// same canonical form.
@@ -44,22 +48,45 @@ pub struct EdgeIngressConfig {
     pub ready_url: String,
     /// Canonical `host:port` of `OUTER_NOITE_EDGE`.
     pub expected_bind: String,
-    /// `OUTER_NOITE_EDGE_TRUSTED_UID` (the forwarded euid).
+    /// `OUTER_NOITE_EDGE_TRUSTED_UID` (the forwarded euid, or the connector
+    /// uid when [`Self::socket`] is set).
     pub trusted_uid: u32,
+    /// `OUTER_NOITE_EDGE_SOCKET`: root Outer reaches the edge through the
+    /// verified connector socket instead of dialing TCP itself. Every probe
+    /// re-dials it, so a fresh kernel peer check backs the proof.
+    pub socket: Option<crate::platform::edge_client::EdgeSocket>,
 }
 
 impl EdgeIngressConfig {
     /// Build the preflight from the configured loopback API base and edge
     /// origin. Both are validated at config parse time, so a failure here
     /// is a programming error and refuses the boot.
-    pub fn from_noite(api_base: &str, edge_base: &str, trusted_uid: u32) -> Result<Self, String> {
-        let expected_bind = canonical_authority(edge_base).ok_or_else(|| {
-            format!("OUTER_NOITE_EDGE={edge_base:?} is not a canonical authority")
-        })?;
+    pub fn from_noite(
+        api_base: &str,
+        edge_base: &str,
+        trusted_uid: u32,
+        socket: Option<crate::platform::edge_client::EdgeSocket>,
+    ) -> Result<Self, String> {
+        let origin = crate::platform::edge_client::parse_edge_origin(edge_base)?;
+        if let Some(socket) = &socket {
+            if socket.peer_uid != trusted_uid {
+                return Err(format!(
+                    "OUTER_NOITE_EDGE_SOCKET peer uid {} must equal OUTER_NOITE_EDGE_TRUSTED_UID {trusted_uid}",
+                    socket.peer_uid
+                ));
+            }
+            if socket.expected != origin.addr {
+                return Err(format!(
+                    "OUTER_NOITE_EDGE_SOCKET expected endpoint {} does not match OUTER_NOITE_EDGE {}",
+                    socket.expected, origin.addr
+                ));
+            }
+        }
         Ok(Self {
             ready_url: format!("{}/ready", api_base.trim_end_matches('/')),
-            expected_bind,
+            expected_bind: origin.authority,
             trusted_uid,
+            socket,
         })
     }
 }
@@ -73,6 +100,7 @@ impl EdgeIngress {
             ready_url: "http://127.0.0.1:9/ready".to_string(),
             expected_bind: bind.to_string(),
             trusted_uid,
+            socket: None,
         });
         *ingress.proof.write().unwrap() = Some(IngressProof {
             bind: bind.to_string(),
@@ -227,6 +255,14 @@ impl EdgeIngress {
     }
 
     async fn fetch(&self) -> Result<IngressProof, String> {
+        self.check_authority()?;
+        self.fetch_ready().await
+    }
+
+    /// The uid/root rules only. The socket handshake lives in
+    /// [`Self::fetch_ready`] so tests can exercise an endpoint mismatch
+    /// without pretending this process is root.
+    fn check_authority(&self) -> Result<(), String> {
         if self.config.trusted_uid == 0 {
             return Err("configured ingress trusted uid is root".to_string());
         }
@@ -234,12 +270,48 @@ impl EdgeIngress {
         {
             // SAFETY: geteuid has no preconditions and cannot fail.
             let euid = unsafe { libc::geteuid() };
-            if euid != self.config.trusted_uid {
-                return Err(format!(
-                    "this process runs as uid {euid}, not the configured ingress uid {}",
-                    self.config.trusted_uid
-                ));
+            match &self.config.socket {
+                Some(socket) => {
+                    // The connector admits only root; a non-root authority
+                    // could never complete a forward, so keep hosted routes
+                    // closed rather than vouch for a hop it cannot use.
+                    if euid != 0 {
+                        return Err(format!(
+                            "OUTER_NOITE_EDGE_SOCKET requires the root Outer authority, not uid {euid}"
+                        ));
+                    }
+                    if socket.peer_uid != self.config.trusted_uid {
+                        return Err(format!(
+                            "edge connector peer uid {} does not match the configured {}",
+                            socket.peer_uid, self.config.trusted_uid
+                        ));
+                    }
+                }
+                None => {
+                    if euid != self.config.trusted_uid {
+                        return Err(format!(
+                            "this process runs as uid {euid}, not the configured ingress uid {}",
+                            self.config.trusted_uid
+                        ));
+                    }
+                }
             }
+        }
+        Ok(())
+    }
+
+    /// A fresh connector bind handshake (when a socket is configured) plus the
+    /// loopback `/ready` fetch. The handshake proves the connector's own
+    /// configured endpoint and its live peer before any proof is cached.
+    async fn fetch_ready(&self) -> Result<IngressProof, String> {
+        if let Some(socket) = &self.config.socket {
+            // Fresh dial and upstream connect on every probe: the kernel peer
+            // credential, private parent, 0600 socket and endpoint
+            // reachability are re-checked, never cached.
+            tokio::time::timeout(CONNECTOR_PROBE_TIMEOUT, socket.probe())
+                .await
+                .map_err(|_| "hosted-edge connector probe timed out".to_string())?
+                .map_err(|err| format!("hosted-edge connector probe failed: {err}"))?;
         }
         let res = self
             .client
@@ -336,6 +408,16 @@ impl EdgeIngress {
     }
 }
 
+#[cfg(test)]
+impl EdgeIngress {
+    /// Test hook: the same connector handshake and `/ready` cross-check
+    /// without the root-authority gate, for endpoint-mismatch tests that
+    /// cannot run as uid 0.
+    pub(crate) async fn fetch_without_authority_gate(&self) -> Result<IngressProof, String> {
+        self.fetch_ready().await
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ReadyBody {
     ok: bool,
@@ -389,12 +471,9 @@ fn canonical_authority(raw: &str) -> Option<String> {
 /// This process's network-namespace inode, the identity Noite publishes in
 /// its `/ready` proof. `unknown` is compared as a failure, never accepted.
 fn netns_inode() -> String {
-    std::fs::metadata("/proc/self/ns/net")
-        .map(|meta| {
-            use std::os::unix::fs::MetadataExt;
-            meta.ino().to_string()
-        })
-        .unwrap_or_else(|_| "unknown".to_string())
+    crate::platform::edge_client::netns_inode()
+        .map(|inode| inode.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[cfg(all(test, unix))]
@@ -426,15 +505,47 @@ mod tests {
 
     #[test]
     fn config_derives_ready_url_and_exact_bind() {
-        let cfg =
-            EdgeIngressConfig::from_noite("http://127.0.0.1:8080", "http://localhost:18091", 1000)
-                .unwrap();
+        let cfg = EdgeIngressConfig::from_noite(
+            "http://127.0.0.1:8080",
+            "http://localhost:18091",
+            1000,
+            None,
+        )
+        .unwrap();
         assert_eq!(cfg.ready_url, "http://127.0.0.1:8080/ready");
         assert_eq!(cfg.expected_bind, "127.0.0.1:18091");
-        assert!(
-            EdgeIngressConfig::from_noite("http://127.0.0.1:8080", "http://127.0.0.1", 1000)
-                .is_err()
-        );
+        assert!(EdgeIngressConfig::from_noite(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1",
+            1000,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn socket_peer_must_match_the_proof_uid() {
+        let socket = crate::platform::edge_client::EdgeSocket {
+            path: std::path::PathBuf::from("/run/outer-edge/edge.sock"),
+            peer_uid: 1001,
+            expected: "127.0.0.1:8091".parse().unwrap(),
+        };
+        let cfg = EdgeIngressConfig::from_noite(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8091",
+            1001,
+            Some(socket.clone()),
+        )
+        .unwrap();
+        assert_eq!(cfg.socket.as_ref().map(|s| s.peer_uid), Some(1001));
+        let err = EdgeIngressConfig::from_noite(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8091",
+            1002,
+            Some(socket),
+        )
+        .unwrap_err();
+        assert!(err.contains("must equal"), "{err}");
     }
 
     fn proof_at(checked_at: Instant) -> IngressProof {
@@ -449,8 +560,13 @@ mod tests {
     #[test]
     fn missing_proof_fails_closed() {
         let ingress = EdgeIngress::new(
-            EdgeIngressConfig::from_noite("http://127.0.0.1:8080", "http://127.0.0.1:8091", 1000)
-                .unwrap(),
+            EdgeIngressConfig::from_noite(
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8091",
+                1000,
+                None,
+            )
+            .unwrap(),
         );
         assert!(ingress.is_ready().is_err());
     }
@@ -458,8 +574,13 @@ mod tests {
     #[test]
     fn proof_is_fresh_only_inside_the_bound() {
         let ingress = EdgeIngress::new(
-            EdgeIngressConfig::from_noite("http://127.0.0.1:8080", "http://127.0.0.1:8091", 1000)
-                .unwrap(),
+            EdgeIngressConfig::from_noite(
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8091",
+                1000,
+                None,
+            )
+            .unwrap(),
         );
         let now = Instant::now();
         *ingress.proof.write().unwrap() = Some(proof_at(now));
@@ -526,6 +647,7 @@ mod tests {
             ready_url: url.to_string(),
             expected_bind: "127.0.0.1:8091".to_string(),
             trusted_uid: unsafe { libc::geteuid() },
+            socket: None,
         }
     }
 
@@ -617,6 +739,26 @@ mod tests {
             server.set(200, ready_json(|_| {}));
             ingress.probe().await.expect("re-seed");
         }
+    }
+
+    #[tokio::test]
+    async fn socket_mode_never_vouches_for_a_non_root_authority() {
+        if euid() == 0 {
+            return; // root is the covered production case
+        }
+        let ingress = EdgeIngress::new(EdgeIngressConfig {
+            ready_url: "http://127.0.0.1:9/ready".to_string(),
+            expected_bind: "127.0.0.1:8091".to_string(),
+            trusted_uid: euid(),
+            socket: Some(crate::platform::edge_client::EdgeSocket {
+                path: std::path::PathBuf::from("/run/outer-edge/edge.sock"),
+                peer_uid: euid(),
+                expected: "127.0.0.1:8091".parse().unwrap(),
+            }),
+        });
+        let err = ingress.probe().await.unwrap_err();
+        assert!(err.contains("root Outer authority"), "{err}");
+        assert!(ingress.is_ready().is_err());
     }
 
     #[tokio::test]

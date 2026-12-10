@@ -3023,6 +3023,7 @@ mod tests {
             ready_url: "http://127.0.0.1:9/ready".to_string(),
             expected_bind: "127.0.0.1:9".to_string(),
             trusted_uid: 1,
+            socket: None,
         })
     }
 
@@ -3573,5 +3574,141 @@ mod tests {
         let (fetch, root) = fetch_for(&app, Some(&hosted), Duration::from_secs(5)).unwrap();
         assert!(matches!(fetch, CrawlFetch::Native(_)));
         assert_eq!(root, "https://hosted.outer.now/");
+    }
+
+    #[tokio::test]
+    async fn hosted_crawl_socket_error_never_dials_the_tcp_edge() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ingress = crawl_ingress();
+        ingress.attest_for_tests();
+        let client = EdgeHttpClient::with_socket(
+            &base,
+            crate::platform::edge_client::EdgeSocket {
+                path: dir.path().join("missing.sock"),
+                peer_uid: unsafe { libc::geteuid() },
+                expected: addr,
+            },
+        )
+        .unwrap();
+        let fetch =
+            EdgeFetch::with_client(client, "shop.outer.test", ingress, Duration::from_secs(2));
+        assert!(fetch.fetch("/").await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "a socket failure never falls back to the configured TCP edge"
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_crawl_wrong_endpoint_receives_no_http() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let wrong = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wrong_addr = wrong.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("edge.sock");
+        let path = socket.clone();
+        let config = crate::platform::edge_connector::ConnectorConfig {
+            socket: path,
+            upstream: wrong_addr,
+            allowed_peer_uid: unsafe { libc::geteuid() },
+            max_connections: crate::platform::edge_connector::MAX_CONNECTIONS,
+        };
+        let task = tokio::spawn(async move {
+            let _ = crate::platform::edge_connector::serve(config).await;
+        });
+        for _ in 0..200 {
+            if std::fs::symlink_metadata(&socket).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let expected: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let base = format!("http://{expected}");
+        let ingress = crawl_ingress();
+        ingress.attest_for_tests();
+        let client = EdgeHttpClient::with_socket(
+            &base,
+            crate::platform::edge_client::EdgeSocket {
+                path: socket,
+                peer_uid: unsafe { libc::geteuid() },
+                expected,
+            },
+        )
+        .unwrap();
+        let fetch =
+            EdgeFetch::with_client(client, "shop.outer.test", ingress, Duration::from_secs(2));
+        assert!(fetch.fetch("/").await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), wrong.accept())
+                .await
+                .is_err(),
+            "a mismatched connector endpoint receives no connection at all"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn hosted_crawl_transits_the_verified_socket() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello",
+            )
+            .await;
+            let _ = sock.shutdown().await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("edge.sock");
+        let path = socket.clone();
+        let config = crate::platform::edge_connector::ConnectorConfig {
+            socket: path,
+            upstream: addr,
+            allowed_peer_uid: unsafe { libc::geteuid() },
+            max_connections: crate::platform::edge_connector::MAX_CONNECTIONS,
+        };
+        let task = tokio::spawn(async move {
+            let _ = crate::platform::edge_connector::serve(config).await;
+        });
+        for _ in 0..200 {
+            if std::fs::symlink_metadata(&socket).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let base = format!("http://{addr}");
+        let client = EdgeHttpClient::with_socket(
+            &base,
+            crate::platform::edge_client::EdgeSocket {
+                path: socket,
+                peer_uid: unsafe { libc::geteuid() },
+                expected: addr,
+            },
+        )
+        .unwrap();
+        let ingress = crawl_ingress();
+        ingress.attest_for_tests();
+        let fetch =
+            EdgeFetch::with_client(client, "shop.outer.test", ingress, Duration::from_secs(2));
+        let page = fetch.fetch("/").await.expect("verified socket transit");
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type, "text/html");
+        assert_eq!(page.body, b"hello");
+        task.abort();
     }
 }
