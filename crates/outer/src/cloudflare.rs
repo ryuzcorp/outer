@@ -161,20 +161,35 @@ impl CustomHostnames {
     pub async fn create(&self, hostname: &str, app_id: &str) -> Result<CustomHostname, CfError> {
         let client = Self::client()?;
         let url = format!("{}/zones/{}/custom_hostnames", self.api_base, self.zone_id);
-        let response = client
-            .post(&url)
-            .bearer_auth(&self.api_token)
-            .json(&serde_json::json!({
+        // `custom_metadata` is opt-in on a token. Cloudflare answers 1413
+        // when it is unavailable; retry the POST once without the tag and
+        // proceed untagged. Every other refusal is surfaced unchanged.
+        let mut include_metadata = true;
+        loop {
+            let mut body = serde_json::json!({
                 "hostname": hostname,
                 "ssl": {"method": "http", "type": "dv"},
+            });
+            if include_metadata {
                 // The claim carries its owner so a resumed or teardown
                 // lookup can adopt/delete only this app's hostname.
-                "custom_metadata": {"outer_app": app_id},
-            }))
-            .send()
-            .await
-            .map_err(|e| CfError::Transport(format!("{e:#}")))?;
-        Self::parse(url, response).await
+                body["custom_metadata"] = serde_json::json!({"outer_app": app_id});
+            }
+            let response = client
+                .post(&url)
+                .bearer_auth(&self.api_token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| CfError::Transport(format!("{e:#}")))?;
+            match Self::parse(url.clone(), response).await {
+                Err(CfError::MetadataDenied) if include_metadata => {
+                    include_metadata = false;
+                    continue;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// `GET /zones/{zone}/custom_hostnames/{id}`: the source of truth for
@@ -324,6 +339,16 @@ impl CustomHostnames {
                     .join("; ")
             })
             .unwrap_or_default();
+        let metadata_denied = body
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .is_some_and(|es| {
+                es.iter()
+                    .any(|e| e.get("code").and_then(|v| v.as_i64()) == Some(1413))
+            });
+        if metadata_denied {
+            return CfError::MetadataDenied;
+        }
         match status {
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => CfError::Auth(
                 format!("Cloudflare refused the request ({status}): {errors}"),
@@ -392,6 +417,10 @@ pub enum CfError {
     /// Bad token or missing permission.
     #[error("Cloudflare auth failed: {0}")]
     Auth(String),
+    /// The token cannot write `custom_metadata` (Cloudflare error 1413).
+    /// The add path retries once without the tag and proceeds untagged.
+    #[error("Cloudflare custom metadata access is not enabled")]
+    MetadataDenied,
     /// Slow down and retry.
     #[error("Cloudflare rate limited the request")]
     RateLimited,
@@ -741,6 +770,8 @@ pub(crate) mod fake_saas {
         pub outer_app: HashMap<String, String>,
         /// Return two entries from the list endpoint for the same hostname.
         pub duplicate_matches: bool,
+        /// Refuse a POST carrying `custom_metadata` with Cloudflare 1413.
+        pub metadata_denied: bool,
         /// Next-call failures per method: `{"POST": (409, body)}`.
         pub fail_with: HashMap<String, (u16, serde_json::Value)>,
         pub calls: Vec<(String, String, serde_json::Value)>,
@@ -887,6 +918,15 @@ pub(crate) mod fake_saas {
             value
         }
         if method == "POST" && path == "/zones/zone-1/custom_hostnames" {
+            if s.metadata_denied && body.get("custom_metadata").is_some() {
+                return (
+                    403,
+                    serde_json::json!({
+                        "success": false,
+                        "errors": [{"code": 1413, "message": "no custom metadata access"}],
+                    }),
+                );
+            }
             let hostname = body.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
             let id = format!("cf-{hostname}");
             // Remember the accepted hostname even if the test discards the

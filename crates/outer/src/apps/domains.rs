@@ -307,6 +307,16 @@ pub async fn add_domain(
                         existing.hostname
                     )));
                 }
+                if matches!(
+                    existing.outer_app.as_deref(),
+                    Some(owner) if owner != app.id
+                ) {
+                    // The claim is another app's: this add had no effect.
+                    // Release our own intent and report the same conflict a
+                    // fresh 409 would, without touching the foreign claim.
+                    release_intent(pool, &intent).await;
+                    return Err(DomainError::Conflict(hostname));
+                }
                 claim_adoption_allowed(pool, &app.id, &hostname, &existing).await?;
                 (existing, CreateOrigin::Adopted)
             }
@@ -410,40 +420,12 @@ async fn claim_adoption_allowed(
 ) -> Result<(), DomainError> {
     match existing.outer_app.as_deref() {
         Some(owner) if owner == app_id => Ok(()),
-        Some(owner) => {
-            tracing::warn!(
-                hostname = %hostname,
-                intent_app = %app_id,
-                claim_app = %owner,
-                "custom-domain resume found another app's tagged claim; intent stays armed"
-            );
-            Err(DomainError::Busy(format!(
-                "the existing custom hostname for {hostname:?} belongs to another app; an operator must resolve it"
-            )))
-        }
+        Some(_) => Err(DomainError::Conflict(hostname.to_string())),
         None => {
-            let other_row: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM app_domain WHERE hostname = ?1 AND app_id <> ?2 LIMIT 1",
-            )
-            .bind(hostname)
-            .bind(app_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(internal)?;
-            let other_intent: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM app_domain_intent                  WHERE hostname = ?1 AND app_id <> ?2 AND operation = 'add' LIMIT 1",
-            )
-            .bind(hostname)
-            .bind(app_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(internal)?;
-            if other_row.is_some() || other_intent.is_some() {
+            if legacy_claim_is_ambiguous(pool, app_id, hostname).await? {
                 tracing::warn!(
                     hostname = %hostname,
                     intent_app = %app_id,
-                    other_row = other_row.is_some(),
-                    other_intent = other_intent.is_some(),
                     "legacy untagged claim is ambiguous; intent stays armed"
                 );
                 return Err(DomainError::Busy(format!(
@@ -453,6 +435,33 @@ async fn claim_adoption_allowed(
             Ok(())
         }
     }
+}
+
+/// A legacy untagged claim may be an earlier attempt of ours, but only when
+/// no other app already holds a settled row or another armed add for the
+/// same hostname. The answer is used by adoption and by purge teardown.
+async fn legacy_claim_is_ambiguous(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    hostname: &str,
+) -> Result<bool, DomainError> {
+    let other_row: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM app_domain WHERE hostname = ?1 AND app_id <> ?2 LIMIT 1")
+            .bind(hostname)
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    let other_intent: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM app_domain_intent \
+         WHERE hostname = ?1 AND app_id <> ?2 AND operation = 'add' LIMIT 1",
+    )
+    .bind(hostname)
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    Ok(other_row.is_some() || other_intent.is_some())
 }
 
 /// Whether the Cloudflare claim behind a settlement was created by this
@@ -911,22 +920,34 @@ pub async fn remove_all_for_app(
             .await
             .map_err(|err| arm_error_id(app_id, err, None))?;
         match cf.find_by_hostname(&hostname).await {
-            Ok(Some(claim)) => {
-                if claim.outer_app.as_deref() != Some(app_id) {
-                    tracing::warn!(
-                        hostname = %hostname,
-                        app = %app_id,
-                        claim_app = ?claim.outer_app,
-                        "purge found an add intent whose Cloudflare claim is not tagged to this app; intent stays armed"
-                    );
-                    return Err(DomainError::Busy(format!(
-                        "the custom hostname {hostname:?} is not tagged to this app; an operator must resolve it before the purge"
-                    )));
+            Ok(Some(claim)) => match claim.outer_app.as_deref() {
+                Some(owner) if owner != app_id => {
+                    // The claim is another app's, so this add had no effect.
+                    // Release our own intent and leave the foreign claim.
+                    settle_add_intent_purge(pool, &intent, operation_id).await?;
+                    continue;
                 }
-                if let Err(err) = cf.delete(&claim.id).await {
-                    return Err(map_cf(err));
+                Some(_) => {
+                    if let Err(err) = cf.delete(&claim.id).await {
+                        return Err(map_cf(err));
+                    }
                 }
-            }
+                None => {
+                    if legacy_claim_is_ambiguous(pool, app_id, &hostname).await? {
+                        tracing::warn!(
+                            hostname = %hostname,
+                            app = %app_id,
+                            "purge found an ambiguous untagged claim; intent stays armed"
+                        );
+                        return Err(DomainError::Busy(format!(
+                            "the custom hostname {hostname:?} is ambiguous; an operator must resolve it before the purge"
+                        )));
+                    }
+                    if let Err(err) = cf.delete(&claim.id).await {
+                        return Err(map_cf(err));
+                    }
+                }
+            },
             Ok(None) => {}
             Err(err) => {
                 tracing::warn!(
@@ -980,7 +1001,9 @@ pub async fn remove_all_for_app(
 /// transfer. This is not a purge: it uses the normal per-domain intent
 /// admission, so an app under a migration or lifecycle operation refuses
 /// before any Cloudflare call and leaves every row and claim intact. The
-/// caller logs a failure and defers; a later retry removes the set.
+/// caller logs a failure and defers; a later downgrade/transfer retry
+/// removes the set. Row-only by design: an armed add with no row is not
+/// resolved here; the purge path (or an operator) owns that claim.
 pub async fn strip_domains_for_demotion(
     pool: &sqlx::SqlitePool,
     cf: Option<&CustomHostnames>,
@@ -1199,6 +1222,10 @@ fn map_cf(err: crate::cloudflare::CfError) -> DomainError {
         E::Auth(detail) => DomainError::Unavailable(format!(
             "Cloudflare refused the custom-hostname request (check the API token permissions): {detail}"
         )),
+        E::MetadataDenied => DomainError::Unavailable(
+            "Cloudflare custom metadata is not enabled for this API token; a tagged claim cannot be written"
+                .to_string(),
+        ),
         E::RateLimited => {
             DomainError::Unavailable("Cloudflare rate-limited the request; try again in a bit".to_string())
         }
@@ -1825,7 +1852,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_app_tagged_claim_is_not_adopted() {
+    async fn cross_app_tagged_claim_releases_as_conflict() {
         let (_dir, pool) = pool().await;
         let a = app(&pool, "app-a", "groceries", "ana").await;
         let b = second_app(&pool, "app-b", "deli").await;
@@ -1841,7 +1868,7 @@ mod tests {
         .await
         .unwrap();
         cf.create("shop.example.com", &a.id).await.unwrap();
-        let b_intent = crate::apps::data_intent::arm_domain(
+        let _b_intent = crate::apps::data_intent::arm_domain(
             &pool,
             &b.id,
             DomainOperation::Add,
@@ -1862,14 +1889,14 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, DomainError::Busy(_)), "{err}");
+        assert!(matches!(err, DomainError::Conflict(_)), "{err}");
         assert!(stored_for_app(&pool, &b.id).await.unwrap().is_none());
         assert_eq!(
             crate::apps::data_intent::unsettled_domain(&pool, &b.id)
                 .await
                 .unwrap(),
-            1,
-            "B's intent stays armed"
+            0,
+            "a foreign tag proves B's add had no effect, so its intent is released"
         );
         assert_eq!(
             fake.calls("POST").len(),
@@ -1893,9 +1920,11 @@ mod tests {
         assert_eq!(fake.calls("POST").len(), 1);
         let row = stored_for_app(&pool, &a.id).await.unwrap().unwrap();
         assert_eq!(row.cf_custom_hostname_id, "cf-shop.example.com");
-        crate::apps::data_intent::clear_domain(&pool, &b_intent)
+        assert!(cf
+            .find_by_hostname("shop.example.com")
             .await
-            .unwrap();
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
@@ -2328,6 +2357,188 @@ mod tests {
                 .unwrap()
                 .status,
             "pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_1413_retries_once_untagged() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        fake.state.lock().unwrap().metadata_denied = true;
+        let cf = fake.cf();
+        let view = add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.hostname, "shop.example.com");
+        assert_eq!(
+            fake.calls("POST").len(),
+            2,
+            "the tagged POST is refused with 1413 and retried once without metadata"
+        );
+        let row = stored_for_app(&pool, &app.id).await.unwrap().unwrap();
+        assert_eq!(row.cf_custom_hostname_id, "cf-shop.example.com");
+        assert!(
+            fake.state
+                .lock()
+                .unwrap()
+                .outer_app
+                .get("cf-shop.example.com")
+                .is_none(),
+            "the successful retry is untagged"
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_releases_a_foreign_tagged_claim_intent() {
+        let (_dir, pool) = pool().await;
+        let a = app(&pool, "app-a", "groceries", "ana").await;
+        let b = second_app(&pool, "app-b", "deli").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        cf.create("shop.example.com", &a.id).await.unwrap();
+        let _b_intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &b.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let operation = crate::apps::lifecycle::admit(
+            &pool,
+            &b.id,
+            &b.slug,
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let removed = remove_all_for_app(&pool, Some(&cf), None, &b.id, &operation.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(fake.calls("DELETE").len(), 0, "A's claim is untouched");
+        assert!(cf
+            .find_by_hostname("shop.example.com")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &b.id)
+                .await
+                .unwrap(),
+            0,
+            "B's own intent is released"
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_an_unambiguous_untagged_claim() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        fake.state.lock().unwrap().created.insert(
+            "shop.example.com".to_string(),
+            "cf-shop.example.com".to_string(),
+        );
+        let _intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &app.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let operation = crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            &app.slug,
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let removed = remove_all_for_app(&pool, Some(&cf), None, &app.id, &operation.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(fake.calls("DELETE").len(), 1);
+        assert!(cf
+            .find_by_hostname("shop.example.com")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_an_ambiguous_untagged_claim() {
+        let (_dir, pool) = pool().await;
+        let a = app(&pool, "app-a", "groceries", "ana").await;
+        let b = second_app(&pool, "app-b", "deli").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        fake.state.lock().unwrap().created.insert(
+            "shop.example.com".to_string(),
+            "cf-shop.example.com".to_string(),
+        );
+        let _a_intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &a.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let _b_intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &b.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let operation = crate::apps::lifecycle::admit(
+            &pool,
+            &b.id,
+            &b.slug,
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let err = remove_all_for_app(&pool, Some(&cf), None, &b.id, &operation.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Busy(_)), "{err}");
+        assert_eq!(fake.calls("DELETE").len(), 0);
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &b.id)
+                .await
+                .unwrap(),
+            1
         );
     }
 }

@@ -1,21 +1,18 @@
-//! Downgrade extras and stopped-app retention (spec §3, §7.7).
+//! Stopped-app retention (spec §3, §7.7).
 //!
 //! `downgrade_account` (in `super`) owns the `user`-row transition; this
-//! module owns everything around the owner's apps: stripping Pro extras
-//! through the same shared paths the tools use, and the 30-day
-//! stopped-app retention with its day-23 warning mail.
+//! module owns the 30-day stopped-app retention with its day-23 warning
+//! mail. Custom-domain stripping is not done here: the plan downgrade keeps
+//! every `app_domain` row in its transaction and runs the per-domain
+//! `strip_domains_for_demotion` after the commit (warn-only), so a
+//! Cloudflare or fence failure leaves the row and claim for a later retry
+//! instead of an unledgered remote delete.
 //!
-//! Spec choices, one place: a downgrade deletes every custom hostname on
-//! every owned app (the same `remove_all_for_app` `delete_app` uses:
-//! best-effort Cloudflare SaaS delete, row drop, edge purge of the host),
-//! and forces every public app back to `unlisted` through the shared
-//! `set_visibility` plus the same app-host edge purge the MCP tool and the
-//! console do — the stored visibility must not stay `public` on a Free
-//! account. The visitor gate (`access_mode`) is deliberately untouched:
-//! removing it would expose a private app, so a gated app stays gated and
-//! the owner can only turn it off, never set a new one. Re-upgrading
-//! cancels a pending purge (the stamps clear) and restarts the apps the
-//! downgrade stopped; apps an operator stopped (a ban) stay stopped.
+//! The visitor gate (`access_mode`) is deliberately untouched: removing it
+//! would expose a private app, so a gated app stays gated and the owner can
+//! only turn it off, never set a new one. Re-upgrading cancels a pending
+//! purge (the stamps clear) and restarts the apps the downgrade stopped;
+//! apps an operator stopped (a ban) stay stopped.
 
 use sqlx::SqlitePool;
 

@@ -580,7 +580,8 @@ pub async fn resume_domain_add_purge(
         )));
     }
     let existing: Option<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT intent_id, operation, cf_custom_hostname_id          FROM app_domain_intent WHERE app_id = ?1 AND hostname = ?2",
+        "SELECT intent_id, operation, cf_custom_hostname_id \
+         FROM app_domain_intent WHERE app_id = ?1 AND hostname = ?2",
     )
     .bind(app_id)
     .bind(hostname)
