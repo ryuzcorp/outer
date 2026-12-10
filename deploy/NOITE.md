@@ -156,11 +156,11 @@ offline, so the lane proves the flat preview surface; Outer's custom-domain
 decision path is covered by unit tests and its table, not floated here.
 
 The image is supplied and must be the **exact tag+digest** of a green Noite
-main image carrying the v2 edge-auth wire and the ingress owner match. The
-current green pin:
+main image carrying the v2 edge-auth wire, the ingress owner match and canonical flat
+previews (#439) plus the fleet startup fix (#440). The current green pin:
 
 ```sh
-OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:4d47fb6@sha256:b9c55ad2f08989a8dbe002e4850eb2b25a6840133c376b741b61a6c904e215f9 \
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:efce304@sha256:b673e0df2c9aa430e968f2922344ce00062f34a5a75d6862cd670cddea2043ab \
   e2e/noite-edge-fixture.sh up
 source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
 cargo test --locked --test noite_edge_contract -- --ignored --nocapture
