@@ -392,15 +392,19 @@ fn json_headers() -> Vec<(String, String)> {
     vec![("content-type".to_string(), "application/json".to_string())]
 }
 
+fn ctx(fx: &Fixture) -> PinContext<'_> {
+    PinContext {
+        pool: &fx.pool,
+        source_store: &fx.source,
+        git: &fx.git,
+        secrets_key: &fx.secrets_key,
+        spool_dir: &fx.spool_dir,
+    }
+}
+
 async fn pin(fx: &Fixture) -> Result<Pinned, PinError> {
     pin_native_app(
-        PinContext {
-            pool: &fx.pool,
-            source_store: &fx.source,
-            git: &fx.git,
-            secrets_key: &fx.secrets_key,
-            spool_dir: &fx.spool_dir,
-        },
+        ctx(fx),
         &fx.app,
         &fx.destination,
         &fx.dest,
@@ -448,6 +452,25 @@ fn manifest(fx: &Fixture) -> PinManifest {
         "manifest.json",
     );
     serde_json::from_slice(&dest_bytes(fx, &key)).unwrap()
+}
+
+fn manifest_key(fx: &Fixture) -> String {
+    destination_key(
+        &pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id),
+        "manifest.json",
+    )
+}
+
+async fn recorded_locator(fx: &Fixture) -> PinLocator {
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(&fx.operation.operation_id)
+    .bind(MANIFEST_EFFECT)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    serde_json::from_str(&detail).unwrap()
 }
 
 #[tokio::test]
@@ -563,15 +586,10 @@ async fn pins_the_certified_source_with_restore_guarantees_and_no_plaintext() {
     assert!(manifest.git.size.unwrap() > 0);
 
     // The manifest is last and its immutable digest is the journal effect.
-    let recorded: String = sqlx::query_scalar(
-        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
-    )
-    .bind(&fx.operation.operation_id)
-    .bind(MANIFEST_EFFECT)
-    .fetch_one(&fx.pool)
-    .await
-    .unwrap();
-    assert_eq!(recorded, format!("sha256:{}", receipt.manifest_sha256));
+    let recorded = recorded_locator(&fx).await;
+    assert_eq!(recorded.manifest_sha256, receipt.manifest_sha256);
+    assert_eq!(recorded.manifest_size, receipt.manifest_size);
+    assert_eq!(recorded.manifest_key, receipt.manifest_key);
 
     let receipt_json = serde_json::to_string(receipt).unwrap();
     assert!(!receipt_json.contains("super-plaintext"));
@@ -778,7 +796,12 @@ async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
     .fetch_optional(&fx.pool)
     .await
     .unwrap();
-    assert_eq!(preflight.as_deref(), Some("pin namespace verified"));
+    let preflight: PinPreflight = serde_json::from_str(preflight.as_deref().unwrap()).unwrap();
+    assert_eq!(preflight.endpoint, fx.destination.endpoint);
+    assert_eq!(preflight.bucket, fx.destination.bucket);
+    assert_eq!(preflight.prefix, fx.destination.prefix);
+    assert_eq!(preflight.app_id, fx.app.id);
+    assert_eq!(preflight.operation_id, fx.operation.operation_id);
     let manifest_key = destination_key(&namespace, "manifest.json");
     assert!(!fx
         .dest
@@ -794,18 +817,9 @@ async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
     assert!(manifest.objects.iter().any(|object| object.key == failing));
     let keys: BTreeSet<_> = manifest.objects.iter().map(|object| &object.key).collect();
     assert_eq!(keys.len(), manifest.objects.len(), "no duplicate entries");
-    let recorded: String = sqlx::query_scalar(
-        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
-    )
-    .bind(&fx.operation.operation_id)
-    .bind(MANIFEST_EFFECT)
-    .fetch_one(&fx.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        recorded,
-        format!("sha256:{}", pinned.receipt.manifest_sha256)
-    );
+    let recorded = recorded_locator(&fx).await;
+    assert_eq!(recorded.manifest_sha256, pinned.receipt.manifest_sha256);
+    assert_eq!(recorded.manifest_key, pinned.receipt.manifest_key);
 }
 
 #[tokio::test]
@@ -866,13 +880,10 @@ fn the_operator_prefix_must_be_dedicated_and_disjoint() {
             "{tenant:?} must be refused as a pin prefix"
         );
     }
-    assert!(validate_operator_separation("recovery", "exports").is_ok());
-    assert!(validate_operator_separation("recovery", "").is_err());
-    assert!(validate_operator_separation("recovery", "recovery").is_err());
-    assert!(validate_operator_separation("recovery", "recovery/artifacts").is_err());
-    assert!(validate_operator_separation("recovery/artifacts", "recovery").is_err());
-    assert!(prefixes_overlap("a", "a/b"));
-    assert!(!prefixes_overlap("a", "ab"));
+    assert!(validate_authority_separation("http://a", "pins", "http://a", "artifacts").is_ok());
+    assert!(validate_authority_separation("http://a", "pins", "http://b", "artifacts").is_ok());
+    assert!(validate_authority_separation("http://a", "pins", "http://a", "pins").is_err());
+    assert!(validate_authority_separation("http://a", "shared", "http://a", "shared").is_err());
 }
 
 #[tokio::test]
@@ -1152,4 +1163,117 @@ async fn copied_bytes_must_match_the_metadata_snapshot() {
     pointer.sha256 = "0".repeat(64);
     let error = bind_copied_bytes(&metadata, &objects).unwrap_err();
     assert!(matches!(error, PinError::ByteMismatch { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_pin_on_the_artifact_bucket_is_refused_before_any_write() {
+    let fx = fixture(true).await;
+    let destination = PinDestination {
+        endpoint: fx.destination.endpoint.clone(),
+        bucket: "artifacts".into(),
+        prefix: "recovery".into(),
+    };
+    let error = pin_native_app(
+        ctx(&fx),
+        &fx.app,
+        &destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PinError::ArtifactOverlap { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn missing_journal_artifact_labels_are_refused() {
+    let fx = fixture(true).await;
+    sqlx::query("UPDATE app_migration SET dest_labels = '{}' WHERE operation_id = ?1")
+        .bind(&fx.operation.operation_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::ArtifactUnknown { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn a_recorded_pin_replays_only_under_its_original_location() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    let puts = fx.dest.put_count();
+    let moved = PinDestination {
+        prefix: "recovery-2".into(),
+        ..fx.destination.clone()
+    };
+    let error = pin_native_app(
+        ctx(&fx),
+        &fx.app,
+        &moved,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PinError::LocationChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), puts);
+}
+
+#[tokio::test]
+async fn a_partial_pin_cannot_resume_under_a_different_location() {
+    let fx = fixture(true).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let failing = destination_key(&namespace, "objects/fleets/groceries/r2/default/hello.txt");
+    fx.dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .fail_puts
+        .insert(failing);
+    assert!(pin(&fx).await.is_err());
+    let puts = fx.dest.put_count();
+    let moved = PinDestination {
+        prefix: "recovery-2".into(),
+        ..fx.destination.clone()
+    };
+    let error = pin_native_app(
+        ctx(&fx),
+        &fx.app,
+        &moved,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PinError::LocationChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), puts);
+}
+
+#[tokio::test]
+async fn replay_uses_the_recorded_locator_after_a_tenant_rename() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    sqlx::query("UPDATE app SET slug = 'pantry' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let renamed = crate::apps::get_by_id(&fx.pool, &fx.app.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let replay = pin_native_app(
+        ctx(&fx),
+        &renamed,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.receipt.slug, "groceries");
+    assert_eq!(replay.receipt.manifest_key, manifest_key(&fx));
 }

@@ -125,29 +125,31 @@ impl PinConfig {
         let secret_access_key = get("OUTER_PIN_SECRET_ACCESS_KEY")
             .ok_or_else(|| missing("OUTER_PIN_SECRET_ACCESS_KEY"))?;
 
-        // If the operator also configured the artifact destination, the pin
-        // must be provably separate. A root export prefix cannot be separated.
-        let export_endpoint =
-            get("OUTER_EXPORT_ENDPOINT").and_then(|raw| canonical_endpoint(&raw).ok());
+        // The journal's artifact labels are the primary identity check in
+        // `pin_native_app`. If the operator also configured the artifact
+        // destination here, its endpoint/bucket must parse and be disjoint
+        // from the pin's authority/bucket. Never trust a shared prefix.
+        let export_endpoint = get("OUTER_EXPORT_ENDPOINT")
+            .map(|raw| {
+                canonical_endpoint(&raw)
+                    .map_err(|detail| anyhow::anyhow!("OUTER_EXPORT_ENDPOINT {detail}"))
+            })
+            .transpose()?;
         let export_bucket = get("OUTER_EXPORT_BUCKET");
-        if let (Some(export_endpoint), Some(export_bucket)) = (export_endpoint, export_bucket) {
-            if export_endpoint == endpoint && export_bucket == bucket {
-                let export_prefix = normalize_prefix(get("OUTER_EXPORT_PREFIX").as_deref())
-                    .map_err(|detail| anyhow::anyhow!("OUTER_EXPORT_PREFIX {detail}"))?;
-                validate_operator_separation(&prefix, &export_prefix).map_err(|detail| {
-                    anyhow::anyhow!(
-                        "OUTER_PIN_PREFIX {prefix:?} cannot separate from the artifact reader: {detail}"
-                    )
-                })?;
+        match (export_endpoint, export_bucket) {
+            (Some(export_endpoint), Some(export_bucket)) => {
+                validate_authority_separation(&endpoint, &bucket, &export_endpoint, &export_bucket)
+                    .map_err(|detail| anyhow::anyhow!("OUTER_PIN_BUCKET/ENDPOINT {detail}"))?;
                 if get("OUTER_PIN_ACCESS_KEY_ID") == get("OUTER_EXPORT_ACCESS_KEY_ID") {
-                    // Not a hard error (one key can legitimately carry both
-                    // grants), but make the operator acknowledge it rather
-                    // than assuming separate credentials.
                     tracing::warn!(
                         "OUTER_PIN_ACCESS_KEY_ID equals OUTER_EXPORT_ACCESS_KEY_ID; \
                          the pin namespace must be protected by its bucket policy"
                     );
                 }
+            }
+            (None, None) => {}
+            _ => {
+                anyhow::bail!("OUTER_EXPORT_ENDPOINT and OUTER_EXPORT_BUCKET must be set together")
             }
         }
 
@@ -195,27 +197,19 @@ fn validate_operator_prefix(prefix: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_operator_separation(prefix: &str, export_prefix: &str) -> Result<(), String> {
-    if export_prefix.is_empty() {
-        return Err(
-            "the artifact reader is at the bucket root; set OUTER_EXPORT_PREFIX or give the \
-             pin its own bucket"
-                .to_string(),
-        );
-    }
-    if prefixes_overlap(prefix, export_prefix) {
+fn validate_authority_separation(
+    endpoint: &str,
+    bucket: &str,
+    artifact_endpoint: &str,
+    artifact_bucket: &str,
+) -> Result<(), String> {
+    if endpoint == artifact_endpoint && bucket == artifact_bucket {
         return Err(format!(
-            "{prefix:?} overlaps OUTER_EXPORT_PREFIX {export_prefix:?}; the pin must be a \
-             separate operator namespace"
+            "the pin destination {endpoint}/{bucket} is the artifact reader; choose a \
+             distinct bucket or authority"
         ));
     }
     Ok(())
-}
-
-fn prefixes_overlap(a: &str, b: &str) -> bool {
-    a == b
-        || (a.len() < b.len() && b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b'/'))
-        || (b.len() < a.len() && a.starts_with(b) && a.as_bytes().get(b.len()) == Some(&b'/'))
 }
 
 /// The source/deployment handles one pin needs.
@@ -235,6 +229,32 @@ pub struct Pinned {
     pub operation_id: String,
     pub receipt: PinReceipt,
     pub replay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PinPreflight {
+    endpoint: String,
+    bucket: String,
+    prefix: String,
+    app_id: String,
+    slug: String,
+    operation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PinLocator {
+    endpoint: String,
+    bucket: String,
+    prefix: String,
+    namespace: String,
+    manifest_key: String,
+    app_id: String,
+    slug: String,
+    operation_id: String,
+    manifest_sha256: String,
+    manifest_size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +433,16 @@ pub enum PinError {
     BarrierUnavailable { detail: String },
     #[error("{count} unsettled source mutation intent(s) remain for {slug:?}")]
     IntentsUnsettled { slug: String, count: u64 },
+    #[error("the operation has no usable artifact destination: {detail}")]
+    ArtifactUnknown { detail: String },
+    #[error(
+        "the pin destination {endpoint}/{bucket} is the artifact reader; choose a distinct bucket or authority"
+    )]
+    ArtifactOverlap { endpoint: String, bucket: String },
+    #[error(
+        "the pin location changed from {expected} to {actual}; resume under the original locator"
+    )]
+    LocationChanged { expected: String, actual: String },
     #[error("pin namespace {namespace:?} is dirty: {detail}")]
     Dirty { namespace: String, detail: String },
     #[error("the pin exceeds a bound: {detail}")]
@@ -541,33 +571,27 @@ pub async fn pin_native_app(
             actual: op.app_id,
         });
     }
-    let namespace = pin_namespace(destination, &app.slug, operation_id);
     if !valid_slug(&app.slug) {
         return Err(PinError::Config(format!("invalid slug {:?}", app.slug)));
     }
 
     // A recorded manifest is an immutable pin. Replaying it only reads the
-    // operator namespace; it does not need the source, the fence or a claim,
-    // so the pin stays verifiable after the operation moves on or the app is
-    // later hosted.
-    if let Some(digest) = recorded_manifest_digest(ctx.pool, operation_id).await? {
-        let receipt = replay_pin(
-            &ctx,
-            app,
-            dest_store,
-            destination,
-            &namespace,
-            operation_id,
-            &op,
-            &digest,
-        )
-        .await?;
+    // operator namespace at its recorded locator; it does not need the source,
+    // the fence or a claim, so the pin stays verifiable after the operation
+    // moves on or the app is later hosted.
+    if let Some(locator) = recorded_pin(ctx.pool, operation_id).await? {
+        require_same_location(destination, &locator)?;
+        let receipt = replay_pin(&ctx, app, dest_store, &locator, &op).await?;
         return Ok(Pinned {
             operation_id: operation_id.to_string(),
             receipt,
             replay: true,
         });
     }
+
+    let artifact = artifact_destination(&op)?;
+    validate_pin_separation(destination, &artifact)?;
+    let namespace = pin_namespace(destination, &app.slug, operation_id);
 
     if !matches!(
         op.phase,
@@ -606,6 +630,22 @@ pub async fn pin_native_app(
                 operation_id: operation_id.to_string(),
                 phase: op.phase.as_str().to_string(),
             });
+        }
+        let preflight = recorded_preflight(ctx.pool, operation_id).await?;
+        if let Some(preflight) = preflight.as_ref() {
+            require_same_location(destination, preflight)?;
+            if preflight.app_id != app.id
+                || preflight.slug != app.slug
+                || preflight.operation_id != op.operation_id
+            {
+                return Err(PinError::LocationChanged {
+                    expected: format!(
+                        "{}:{}:{}",
+                        preflight.operation_id, preflight.slug, preflight.app_id
+                    ),
+                    actual: format!("{}:{}:{}", op.operation_id, app.slug, app.id),
+                });
+            }
         }
         require_certified_source(ctx.pool, &app, &op).await?;
         require_zero_intents(ctx.pool, &app).await?;
@@ -648,9 +688,7 @@ pub async fn pin_native_app(
             ensure_pin_key(key)?;
         }
         let listed = dest_store.list(&namespace).await?;
-        let resumed = migration::has_effect(ctx.pool, operation_id, &claim, PREFLIGHT_EFFECT)
-            .await
-            .map_err(internal)?;
+        let resumed = preflight.is_some();
         if !listed.is_empty() && !resumed {
             return Err(PinError::Dirty {
                 namespace: namespace.clone(),
@@ -666,12 +704,22 @@ pub async fn pin_native_app(
             }
         }
         if !resumed {
+            let preflight = PinPreflight {
+                endpoint: destination.endpoint.clone(),
+                bucket: destination.bucket.clone(),
+                prefix: destination.prefix.clone(),
+                app_id: app.id.clone(),
+                slug: app.slug.clone(),
+                operation_id: op.operation_id.clone(),
+            };
+            let detail = serde_json::to_string(&preflight)
+                .map_err(|error| PinError::Internal(error.into()))?;
             migration::record_effect(
                 ctx.pool,
                 operation_id,
                 &claim,
                 PREFLIGHT_EFFECT,
-                Some("pin namespace verified"),
+                Some(&detail),
             )
             .await
             .map_err(internal)?;
@@ -891,7 +939,19 @@ pub async fn pin_native_app(
                 detail: "the manifest readback does not match the write".into(),
             });
         }
-        record_manifest_digest(ctx.pool, operation_id, &claim, &readback.sha256).await?;
+        record_pin_locator(
+            ctx.pool,
+            operation_id,
+            &claim,
+            destination,
+            &namespace,
+            &manifest_key,
+            &readback.sha256,
+            readback.size,
+            &app,
+            &op,
+        )
+        .await?;
         Ok(Pinned {
             operation_id: operation_id.to_string(),
             receipt: receipt_from_manifest(&manifest, &manifest_key, &readback),
@@ -908,6 +968,114 @@ fn checked_bytes(total: u64, size: u64) -> Result<u64, PinError> {
     total.checked_add(size).ok_or_else(|| PinError::Bounds {
         detail: "the pin byte total overflows u64".into(),
     })
+}
+
+fn artifact_destination(
+    op: &migration::Operation,
+) -> Result<super::export::artifact::DestinationView, PinError> {
+    if op.destination != "artifact" {
+        return Err(PinError::ArtifactUnknown {
+            detail: format!(
+                "the operation destination is {:?}, not artifact",
+                op.destination
+            ),
+        });
+    }
+    let raw: super::export::artifact::DestinationView =
+        serde_json::from_value(op.dest_labels.clone()).map_err(|error| {
+            PinError::ArtifactUnknown {
+                detail: format!("the journal artifact labels do not parse: {error}"),
+            }
+        })?;
+    let endpoint =
+        canonical_endpoint(&raw.endpoint).map_err(|detail| PinError::ArtifactUnknown { detail })?;
+    if raw.bucket.trim().is_empty()
+        || raw.bucket.contains('/')
+        || raw.bucket.chars().any(char::is_control)
+    {
+        return Err(PinError::ArtifactUnknown {
+            detail: "the journal artifact bucket is not a bucket name".into(),
+        });
+    }
+    let prefix =
+        normalize_prefix(Some(&raw.prefix)).map_err(|detail| PinError::ArtifactUnknown {
+            detail: format!("journal artifact prefix {detail}"),
+        })?;
+    Ok(super::export::artifact::DestinationView {
+        endpoint,
+        bucket: raw.bucket,
+        prefix,
+    })
+}
+
+fn validate_pin_separation(
+    destination: &PinDestination,
+    artifact: &super::export::artifact::DestinationView,
+) -> Result<(), PinError> {
+    validate_authority_separation(
+        &destination.endpoint,
+        &destination.bucket,
+        &artifact.endpoint,
+        &artifact.bucket,
+    )
+    .map_err(|_| PinError::ArtifactOverlap {
+        endpoint: destination.endpoint.clone(),
+        bucket: destination.bucket.clone(),
+    })
+}
+
+fn require_same_location<T: LocationView>(
+    destination: &PinDestination,
+    recorded: &T,
+) -> Result<(), PinError> {
+    if destination.endpoint != recorded.endpoint()
+        || destination.bucket != recorded.bucket()
+        || destination.prefix != recorded.prefix()
+    {
+        return Err(PinError::LocationChanged {
+            expected: format!(
+                "{}/{}/{}",
+                recorded.endpoint(),
+                recorded.bucket(),
+                recorded.prefix()
+            ),
+            actual: format!(
+                "{}/{}/{}",
+                destination.endpoint, destination.bucket, destination.prefix
+            ),
+        });
+    }
+    Ok(())
+}
+
+trait LocationView {
+    fn endpoint(&self) -> &str;
+    fn bucket(&self) -> &str;
+    fn prefix(&self) -> &str;
+}
+
+impl LocationView for PinLocator {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    fn bucket(&self) -> &str {
+        &self.bucket
+    }
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+}
+
+impl LocationView for PinPreflight {
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    fn bucket(&self) -> &str {
+        &self.bucket
+    }
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
 }
 
 fn pin_namespace(destination: &PinDestination, slug: &str, operation_id: &str) -> String {
@@ -1794,53 +1962,107 @@ async fn require_zero_intents(pool: &SqlitePool, app: &App) -> Result<(), PinErr
     Ok(())
 }
 
-async fn recorded_manifest_digest(
+async fn recorded_pin(
     pool: &SqlitePool,
     operation_id: &str,
+) -> Result<Option<PinLocator>, PinError> {
+    let Some(detail) = effect_detail(pool, operation_id, MANIFEST_EFFECT).await? else {
+        return Ok(None);
+    };
+    let locator: PinLocator =
+        serde_json::from_str(&detail).map_err(|error| PinError::ManifestDamaged {
+            key: MANIFEST_EFFECT.to_string(),
+            detail: format!("the recorded pin locator does not parse: {error}"),
+        })?;
+    if locator.operation_id != operation_id {
+        return Err(PinError::ManifestDamaged {
+            key: MANIFEST_EFFECT.to_string(),
+            detail: "the recorded pin locator names a different operation".into(),
+        });
+    }
+    Ok(Some(locator))
+}
+
+async fn recorded_preflight(
+    pool: &SqlitePool,
+    operation_id: &str,
+) -> Result<Option<PinPreflight>, PinError> {
+    let Some(detail) = effect_detail(pool, operation_id, PREFLIGHT_EFFECT).await? else {
+        return Ok(None);
+    };
+    let locator: PinPreflight =
+        serde_json::from_str(&detail).map_err(|error| PinError::ManifestDamaged {
+            key: PREFLIGHT_EFFECT.to_string(),
+            detail: format!("the recorded pin preflight does not parse: {error}"),
+        })?;
+    if locator.operation_id != operation_id {
+        return Err(PinError::ManifestDamaged {
+            key: PREFLIGHT_EFFECT.to_string(),
+            detail: "the recorded pin preflight names a different operation".into(),
+        });
+    }
+    Ok(Some(locator))
+}
+
+async fn effect_detail(
+    pool: &SqlitePool,
+    operation_id: &str,
+    effect_key: &str,
 ) -> Result<Option<String>, PinError> {
-    let detail: Option<String> = sqlx::query_scalar(
+    Ok(sqlx::query_scalar(
         "SELECT detail FROM app_migration_effect \
          WHERE operation_id = ?1 AND effect_key = ?2",
     )
     .bind(operation_id)
-    .bind(MANIFEST_EFFECT)
+    .bind(effect_key)
     .fetch_optional(pool)
-    .await?;
-    match detail {
-        None => Ok(None),
-        Some(detail) => {
-            let digest = detail
-                .strip_prefix("sha256:")
-                .or_else(|| Some(detail.as_str()))
-                .filter(|digest| {
-                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                .ok_or_else(|| PinError::ManifestDamaged {
-                    key: MANIFEST_EFFECT.to_string(),
-                    detail: "the recorded pin digest is not a SHA-256".into(),
-                })?;
-            Ok(Some(digest.to_string()))
-        }
-    }
+    .await?)
 }
 
-async fn record_manifest_digest(
+async fn record_pin_locator(
     pool: &SqlitePool,
     operation_id: &str,
     claim: &migration::Claim,
-    digest: &str,
+    destination: &PinDestination,
+    namespace: &str,
+    manifest_key: &str,
+    manifest_sha256: &str,
+    manifest_size: u64,
+    app: &App,
+    op: &migration::Operation,
 ) -> Result<(), PinError> {
-    let detail = format!("sha256:{digest}");
+    let locator = PinLocator {
+        endpoint: destination.endpoint.clone(),
+        bucket: destination.bucket.clone(),
+        prefix: destination.prefix.clone(),
+        namespace: namespace.to_string(),
+        manifest_key: manifest_key.to_string(),
+        app_id: app.id.clone(),
+        slug: app.slug.clone(),
+        operation_id: op.operation_id.clone(),
+        manifest_sha256: manifest_sha256.to_string(),
+        manifest_size,
+    };
+    if locator.namespace != namespace
+        || locator.manifest_key != destination_key(namespace, "manifest.json")
+        || locator.operation_id != operation_id
+    {
+        return Err(PinError::Config(
+            "the pin locator does not match its namespace or operation".into(),
+        ));
+    }
+    let detail =
+        serde_json::to_string(&locator).map_err(|error| PinError::Internal(error.into()))?;
     let outcome =
         migration::record_effect(pool, operation_id, claim, MANIFEST_EFFECT, Some(&detail))
             .await
             .map_err(internal)?;
     if outcome == migration::EffectOutcome::AlreadyRecorded {
-        let recorded = recorded_manifest_digest(pool, operation_id).await?;
-        if recorded.as_deref() != Some(digest) {
+        let recorded = recorded_pin(pool, operation_id).await?;
+        if recorded.as_ref() != Some(&locator) {
             return Err(PinError::ManifestDamaged {
                 key: MANIFEST_EFFECT.to_string(),
-                detail: "the journal already records a different pin manifest".into(),
+                detail: "the journal already records a different pin locator".into(),
             });
         }
     }
@@ -1851,13 +2073,16 @@ async fn replay_pin(
     ctx: &PinContext<'_>,
     app: &App,
     store: &TransferStore,
-    destination: &PinDestination,
-    namespace: &str,
-    operation_id: &str,
+    locator: &PinLocator,
     op: &migration::Operation,
-    recorded_digest: &str,
 ) -> Result<PinReceipt, PinError> {
-    let manifest_key = destination_key(namespace, "manifest.json");
+    let manifest_key = locator.manifest_key.clone();
+    if manifest_key != destination_key(&locator.namespace, "manifest.json") {
+        return Err(PinError::ManifestDamaged {
+            key: manifest_key,
+            detail: "the recorded locator names an inconsistent manifest key".into(),
+        });
+    }
     let (bytes, fetched) = store
         .fetch_bounded(&manifest_key, MAX_PIN_MANIFEST_BYTES)
         .await
@@ -1865,10 +2090,10 @@ async fn replay_pin(
             key: manifest_key.clone(),
             detail: format!("recorded pin manifest is unreadable: {error}"),
         })?;
-    if fetched.sha256 != recorded_digest {
+    if fetched.sha256 != locator.manifest_sha256 || fetched.size != locator.manifest_size {
         return Err(PinError::ManifestDamaged {
             key: manifest_key,
-            detail: "the stored manifest no longer matches the journal effect digest".into(),
+            detail: "the stored manifest no longer matches the journal locator".into(),
         });
     }
     let manifest: PinManifest =
@@ -1877,18 +2102,21 @@ async fn replay_pin(
             detail: format!("stored manifest does not parse: {error}"),
         })?;
     if manifest.format != PIN_FORMAT
-        || manifest.operation_id != operation_id
+        || manifest.operation_id != locator.operation_id
+        || manifest.app_id != locator.app_id
         || manifest.app_id != app.id
-        || manifest.slug != app.slug
-        || manifest.destination != *destination
-        || manifest.metadata.key != destination_key(namespace, "metadata.json.enc")
+        || manifest.slug != op.slug
+        || manifest.destination.endpoint != locator.endpoint
+        || manifest.destination.bucket != locator.bucket
+        || manifest.destination.prefix != locator.prefix
+        || manifest.metadata.key != destination_key(&locator.namespace, "metadata.json.enc")
     {
         return Err(PinError::ManifestDamaged {
             key: manifest_key,
             detail: "the stored pin names a different format, operation, app or namespace".into(),
         });
     }
-    if manifest.fence.admission_operation_id != operation_id
+    if manifest.fence.admission_operation_id != locator.operation_id
         || manifest.fence.stop_exit_code != op.stop_exit_code
         || manifest.fence.stop_completed_at != op.stop_completed_at
     {
