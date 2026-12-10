@@ -701,6 +701,39 @@ impl FleetManager {
         self.inner.storage.forget_fleet_grants(slug);
     }
 
+    /// Migration Preserve stop: ask the live node to drain and stop with
+    /// Cello's strict contract, and report the child's exit code. This is
+    /// the only fleet stop a migration certificate accepts, so it takes the
+    /// wake lock and removes the fleet from tracking before waiting. A
+    /// request that never reached the node puts the fleet back untouched;
+    /// once the node accepted it, the child is gone (drained or killed) and
+    /// its cached credentials are forgotten.
+    pub async fn preserve_stop(&self, slug: &str) -> crate::fleet::supervisor::PreserveStop {
+        let key = self.wake_lock(slug).await;
+        let _wake = key.lock_owned().await;
+        let live = self.inner.fleets.lock().await.remove(slug);
+        let Some(mut live) = live else {
+            return crate::fleet::supervisor::PreserveStop::NotRequested {
+                detail: "no running fleet to certify (an absent child is not a drain proof)"
+                    .to_string(),
+            };
+        };
+        let outcome = live.fleet.preserve_stop(StopGrace::NORMAL).await;
+        if matches!(
+            outcome,
+            crate::fleet::supervisor::PreserveStop::NotRequested { .. }
+        ) {
+            self.inner
+                .fleets
+                .lock()
+                .await
+                .insert(slug.to_string(), live);
+            return outcome;
+        }
+        self.inner.storage.forget_fleet_grants(slug);
+        outcome
+    }
+
     /// Stop the fleet for `slug` (no-op when asleep or missing) and drop its
     /// cached scoped credentials. Takes the slug's wake lock; callers that
     /// already hold it use [`Self::stop_tracked`].

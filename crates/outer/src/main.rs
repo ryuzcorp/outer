@@ -36,6 +36,7 @@ const USAGE: &str = "usage:
   outer oauth-client add --name NAME --redirect-uri URI [--redirect-uri URI…] [--auth client_secret_basic|client_secret_post]
   outer seed demo --owner EMAIL [--url URL]
   outer account pro EMAIL
+  outer admin app export SLUG [--operation UUID] [--receipt FILE]
   outer admin platform SLUG native|noite
   outer state adopt-lineage --expect-instance ID
   outer state release-backup --sha SHA
@@ -107,6 +108,11 @@ async fn main() -> ExitCode {
         ["account", "pro", email] => {
             let email = email.to_string();
             run(move |config| account_pro(config, email)).await
+        }
+        ["admin", "app", "export", slug, rest @ ..] => {
+            let slug = slug.to_string();
+            let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
+            run(move |config| admin_app_export(config, slug, rest)).await
         }
         ["admin", "platform", slug, direction] => {
             let (slug, direction) = (slug.to_string(), direction.to_string());
@@ -810,6 +816,119 @@ async fn admin_platform(config: Config, slug: String, direction: String) -> anyh
     Ok(())
 }
 
+/// `outer admin app export SLUG`: certify one native app's source and copy
+/// its portable state into a `noite-transfer-manifest-v1` artifact (stack
+/// spec §7 phase 4, native source). Operator-only: no request path or MCP
+/// tool reaches it. The command never imports, activates or deletes the
+/// source; it prints the `ExportReceipt` the Noite importer consumes.
+///
+/// Options:
+///   --operation UUID   resume/target one journal operation (default: the
+///                      app's live operation, else a new one)
+///   --receipt FILE     also write the receipt JSON there, mode 0600
+async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut operation: Option<String> = None;
+    let mut receipt_path: Option<std::path::PathBuf> = None;
+    let mut words = args.into_iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--operation" => {
+                operation = Some(words.next().context("--operation needs a UUID")?);
+            }
+            "--receipt" => {
+                receipt_path = Some(words.next().context("--receipt needs a file path")?.into());
+            }
+            other => anyhow::bail!("unknown flag {other:?} for `admin app export`"),
+        }
+    }
+    let destination = outer::apps::export::DestinationConfig::from_env()?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let pool = outer::db::open(&config.db_path()).await?;
+    let result = async {
+        let app = outer::apps::get_by_slug(&pool, &slug)
+            .await?
+            .with_context(|| format!("no app {slug:?}"))?;
+        let store = build_store(&config)?;
+        let git = git_config(&config);
+        let source = match &config.store {
+            StoreKind::R2(r2) => outer::apps::export::from_bucket(&outer::store::S3Config {
+                endpoint: r2.endpoint.clone(),
+                region: r2.region.clone(),
+                bucket: r2.bucket.clone(),
+                access_key_id: r2.access_key_id.clone(),
+                secret_access_key: r2.secret_access_key.clone(),
+                session_token: None,
+            })?,
+            StoreKind::Memory => anyhow::bail!(
+                "OUTER_STORE=memory has no object metadata; the native export needs OUTER_STORE=r2"
+            ),
+        };
+        let dest_store = destination.store()?;
+        let spool_dir = config
+            .data_dir
+            .join("transfer")
+            .join(format!("export-{}", std::process::id()));
+        std::fs::create_dir_all(&spool_dir)?;
+        let exported = outer::apps::export::export_native_app(
+            outer::apps::export::ExportContext {
+                pool: &pool,
+                deploy_store: &store,
+                source_store: &source,
+                dest_store: &dest_store,
+                git: &git,
+                limits: outer::apps::export::source::RuntimeLimits {
+                    memory_mb: config.runtime.fleet_memory_mb,
+                    cpu_max: &config.runtime.fleet_cpu_max,
+                    sleep_after_secs: config.runtime.sleep_after_secs,
+                },
+                spool_dir: &spool_dir,
+            },
+            &app,
+            &destination,
+            operation.as_deref(),
+        )
+        .await?;
+        let _ = std::fs::remove_dir_all(&spool_dir);
+        Ok::<_, anyhow::Error>(exported)
+    }
+    .await;
+    pool.close().await;
+    let exported = result?;
+    let receipt = serde_json::to_string_pretty(&exported.receipt)?;
+    if let Some(path) = receipt_path {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.write_all(receipt.as_bytes())?;
+        file.write_all(b"\n")?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        eprintln!("receipt written to {} (mode 0600)", path.display());
+    }
+    if exported.replay {
+        eprintln!(
+            "operation {} already exported; verified the stored manifest and returned its receipt",
+            exported.operation_id
+        );
+    } else {
+        eprintln!(
+            "operation {} exported {} objects / {} bytes to {}",
+            exported.operation_id,
+            exported.receipt.objects,
+            exported.receipt.bytes,
+            exported.receipt.destination.prefix
+        );
+    }
+    println!("{receipt}");
+    Ok(())
+}
+
 /// `outer hash-password`: read the password from stdin (never argv) and
 /// print its Argon2id PHC for `OUTER_REVIEW_LOGINS_FILE`.
 async fn hash_password() -> ExitCode {
@@ -1395,6 +1514,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             // Noite. Inside the handoff-delayed writers so a release never
             // double-applies.
             outer::platform::policy::spawn(sweep_pool.clone(), sweep_noite.clone());
+            // Migration Preserve stops: the CLI can only request one; this
+            // process owns the fleet child and records the exit code that
+            // certifies (or refuses) the source stop.
+            outer::apps::export::agent::spawn(sweep_pool.clone(), sweep_fleets.clone());
             outer::moderation::crawl::spawn_sweep(outer::moderation::crawl::SweepDeps {
                 pool: sweep_pool.clone(),
                 cfg: sweep_crawl.clone(),

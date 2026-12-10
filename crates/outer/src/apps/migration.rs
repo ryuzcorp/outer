@@ -35,7 +35,8 @@ use sqlx::SqlitePool;
 use super::now_ms;
 
 const OPERATION_COLS: &str = "operation_id, app_id, slug, destination, dest_project_id, \
-    dest_labels, phase, source_epoch, fence_epoch, manifest_digest, \
+    dest_labels, phase, source_epoch, fence_epoch, manifest_digest, manifest_size, \
+    receipt_json, stop_requested_at, stop_exit_code, stop_detail, stop_completed_at, \
     destination_activated_at, actor_uid, actor_host, last_error, owner_instance_id, \
     owner_generation, owner_heartbeat_at, owner_expires_at, created_at, updated_at";
 
@@ -138,6 +139,15 @@ pub struct Operation {
     pub source_epoch: Option<i64>,
     pub fence_epoch: Option<i64>,
     pub manifest_digest: Option<String>,
+    pub manifest_size: Option<i64>,
+    /// The exact export receipt a destination importer consumes. Never a
+    /// credential: identifiers, counts and hashes only.
+    pub receipt_json: Option<String>,
+    pub stop_requested_at: Option<i64>,
+    /// The source child's exit code; only 0 certifies a Preserve stop.
+    pub stop_exit_code: Option<i64>,
+    pub stop_detail: Option<String>,
+    pub stop_completed_at: Option<i64>,
     pub destination_activated_at: Option<i64>,
     pub actor_uid: i64,
     pub actor_host: String,
@@ -168,6 +178,12 @@ struct OperationRow {
     source_epoch: Option<i64>,
     fence_epoch: Option<i64>,
     manifest_digest: Option<String>,
+    manifest_size: Option<i64>,
+    receipt_json: Option<String>,
+    stop_requested_at: Option<i64>,
+    stop_exit_code: Option<i64>,
+    stop_detail: Option<String>,
+    stop_completed_at: Option<i64>,
     destination_activated_at: Option<i64>,
     actor_uid: i64,
     actor_host: String,
@@ -193,6 +209,12 @@ impl OperationRow {
             source_epoch: self.source_epoch,
             fence_epoch: self.fence_epoch,
             manifest_digest: self.manifest_digest,
+            manifest_size: self.manifest_size,
+            receipt_json: self.receipt_json,
+            stop_requested_at: self.stop_requested_at,
+            stop_exit_code: self.stop_exit_code,
+            stop_detail: self.stop_detail,
+            stop_completed_at: self.stop_completed_at,
             destination_activated_at: self.destination_activated_at,
             actor_uid: self.actor_uid,
             actor_host: self.actor_host,
@@ -1066,6 +1088,181 @@ pub async fn set_manifest_digest(
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
 }
 
+/// Ask the serving process (the only owner of a fleet child) to stop this
+/// app's source with Cello's Preserve drain. Idempotent: a second request
+/// leaves the first timestamp alone. Refused unless the operation is
+/// `fenced` and this claim is still live.
+pub async fn request_stop(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+) -> Result<Operation, TransitionError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    if op.phase != Phase::Fenced {
+        return Err(TransitionError::PhaseMismatch {
+            expected: Phase::Fenced,
+            actual: op.phase,
+        });
+    }
+    if op.stop_requested_at.is_none() {
+        let updated = sqlx::query(
+            "UPDATE app_migration SET stop_requested_at = ?1, updated_at = ?1 \
+             WHERE operation_id = ?2 AND phase = 'fenced' \
+             AND stop_requested_at IS NULL AND stop_completed_at IS NULL \
+             AND owner_instance_id = ?3 AND owner_generation = ?4 \
+             AND owner_expires_at > ?1",
+        )
+        .bind(now)
+        .bind(operation_id)
+        .bind(&claim.instance_id)
+        .bind(claim.generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(TransitionError::Internal(anyhow::anyhow!(
+                "stop request CAS lost for {operation_id}"
+            )));
+        }
+        insert_event(
+            &mut *tx,
+            operation_id,
+            Phase::Fenced,
+            now,
+            Some("fleet Preserve stop requested"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
+/// One source stop the serving process must perform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStop {
+    pub operation_id: String,
+    pub app_id: String,
+    pub slug: String,
+}
+
+/// Every fenced operation that asked for a Preserve stop and has not
+/// received its result yet. The serving process polls this; it never
+/// transitions the journal row.
+pub async fn pending_stops(pool: &SqlitePool) -> anyhow::Result<Vec<PendingStop>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT operation_id, app_id, slug FROM app_migration \
+         WHERE phase = 'fenced' AND stop_requested_at IS NOT NULL \
+         AND stop_completed_at IS NULL ORDER BY stop_requested_at LIMIT 16",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(operation_id, app_id, slug)| PendingStop {
+            operation_id,
+            app_id,
+            slug,
+        })
+        .collect())
+}
+
+/// Record the source stop's outcome. Only the serving process calls this:
+/// it is the fleet child's owner. It never advances the phase and only
+/// writes a request that is still `fenced`, so a `failed`/`rolled_back` row
+/// is left alone. Returns whether the result was written.
+pub async fn complete_stop(
+    pool: &SqlitePool,
+    operation_id: &str,
+    exit_code: Option<i32>,
+    detail: &str,
+) -> anyhow::Result<bool> {
+    let detail: String = detail.chars().take(300).collect();
+    let now = now_ms();
+    let updated = sqlx::query(
+        "UPDATE app_migration SET stop_exit_code = ?1, stop_detail = ?2, \
+         stop_completed_at = ?3, updated_at = ?3 \
+         WHERE operation_id = ?4 AND phase = 'fenced' \
+         AND stop_requested_at IS NOT NULL AND stop_completed_at IS NULL",
+    )
+    .bind(exit_code.map(i64::from))
+    .bind(&detail)
+    .bind(now)
+    .bind(operation_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Record the certified artifact receipt. `receipt_json` is the exact
+/// `ExportReceipt` a Noite importer consumes; it is bounded and never
+/// carries a credential. Refused on terminal rows or without the owner.
+pub async fn set_receipt(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+    manifest_size: i64,
+    receipt_json: &str,
+) -> Result<Operation, TransitionError> {
+    if manifest_size <= 0 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "manifest size must be positive"
+        )));
+    }
+    if receipt_json.is_empty() || receipt_json.len() > 1024 * 1024 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "receipt must be 1..=1 MiB"
+        )));
+    }
+    // It must parse as a JSON object; a receipt is an authenticated document,
+    // never free text.
+    match serde_json::from_str::<Value>(receipt_json) {
+        Ok(Value::Object(_)) => {}
+        _ => {
+            return Err(TransitionError::Internal(anyhow::anyhow!(
+                "receipt is not a JSON object"
+            )))
+        }
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
+    let now = now_ms();
+    ensure_claim(&op, claim, now)?;
+    let updated = sqlx::query(
+        "UPDATE app_migration SET manifest_size = ?1, receipt_json = ?2, updated_at = ?3 \
+         WHERE operation_id = ?4 AND owner_instance_id = ?5 AND owner_generation = ?6 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') \
+         AND owner_expires_at > ?3",
+    )
+    .bind(manifest_size)
+    .bind(receipt_json)
+    .bind(now)
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Err(TransitionError::Internal(anyhow::anyhow!(
+            "receipt CAS lost for {operation_id}"
+        )));
+    }
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
+}
+
 /// One external effect, recorded at most once per operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectOutcome {
@@ -1276,6 +1473,69 @@ pub async fn acquire_write_lease(
             app_id: app_id.to_string(),
             operation_id,
         }),
+    }
+}
+
+/// An admitted writer's lease, refreshed in the background and released on
+/// drop. The deploy pipeline holds one for its whole build/deploy, so a fence
+/// either denies its admission or drains after it finishes — never copies
+/// under a live writer. The heartbeat keeps the lease alive through long
+/// builds; a crashed process stops heartbeating and the lease expires.
+#[derive(Debug)]
+pub struct WriteLeaseGuard {
+    lease_id: String,
+    pool: SqlitePool,
+    heartbeat: tokio::task::JoinHandle<()>,
+}
+
+impl WriteLeaseGuard {
+    /// Take a lease for `app_id`, or a typed refusal once the app is fenced.
+    pub async fn acquire(
+        pool: &SqlitePool,
+        app_id: &str,
+        instance_id: &str,
+        purpose: &str,
+        ttl: Duration,
+    ) -> Result<Self, WriteDenied> {
+        let lease = acquire_write_lease(pool, app_id, None, instance_id, purpose, ttl).await?;
+        let lease_id = lease.id.clone();
+        let beat_pool = pool.clone();
+        let beat_id = lease_id.clone();
+        let every = (ttl / 3).max(Duration::from_secs(1));
+        let heartbeat = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                match heartbeat_write_lease(&beat_pool, &beat_id, ttl).await {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        });
+        Ok(Self {
+            lease_id,
+            pool: pool.clone(),
+            heartbeat,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.lease_id
+    }
+}
+
+impl Drop for WriteLeaseGuard {
+    fn drop(&mut self) {
+        self.heartbeat.abort();
+        let pool = self.pool.clone();
+        let id = std::mem::take(&mut self.lease_id);
+        // Release off the caller's path: a dropped future (cancelled deploy)
+        // must still free admission. A shutdown that beats this task leaves
+        // the lease to expire, which the drain tolerates.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = release_write_lease(&pool, &id).await;
+            });
+        }
     }
 }
 
@@ -2390,5 +2650,139 @@ mod tests {
                 .unwrap_err(),
             WriteDenied::UnknownApp(_)
         ));
+    }
+    #[tokio::test]
+    async fn stop_request_and_result_are_idempotent_and_fenced_only() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = owned(&fx.pool, "app1").await;
+        let id = op.operation_id.clone();
+
+        // A stop cannot be requested before the fence.
+        assert!(matches!(
+            request_stop(&fx.pool, &id, &claim).await.unwrap_err(),
+            TransitionError::PhaseMismatch { .. }
+        ));
+        set_fence(&fx.pool, &id, &claim).await.unwrap();
+
+        let first = request_stop(&fx.pool, &id, &claim).await.unwrap();
+        assert!(first.stop_requested_at.is_some());
+        let second = request_stop(&fx.pool, &id, &claim).await.unwrap();
+        assert_eq!(second.stop_requested_at, first.stop_requested_at);
+
+        let pending = pending_stops(&fx.pool).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].operation_id, id);
+        assert_eq!(pending[0].slug, "app1");
+
+        // Only exit 0 certifies; the result never advances the phase.
+        assert!(
+            complete_stop(&fx.pool, &id, Some(4), "Handoff, not a Preserve drain")
+                .await
+                .unwrap()
+        );
+        let done = get(&fx.pool, &id).await.unwrap().unwrap();
+        assert_eq!(done.phase, Phase::Fenced);
+        assert_eq!(done.stop_exit_code, Some(4));
+        assert!(done.stop_completed_at.is_some());
+        assert!(pending_stops(&fx.pool).await.unwrap().is_empty());
+        // A second result is refused rather than overwriting the evidence.
+        assert!(!complete_stop(&fx.pool, &id, Some(0), "late").await.unwrap());
+
+        // A failed operation is not stamped by a late stop result.
+        let (op2, claim2) = {
+            let _ = fail(&fx.pool, &id, &claim, "rollback").await.unwrap();
+            clear_fence(&fx.pool, &id, &claim).await.unwrap();
+            owned(&fx.pool, "app1").await
+        };
+        set_fence(&fx.pool, &op2.operation_id, &claim2)
+            .await
+            .unwrap();
+        request_stop(&fx.pool, &op2.operation_id, &claim2)
+            .await
+            .unwrap();
+        fail(&fx.pool, &op2.operation_id, &claim2, "abort")
+            .await
+            .unwrap();
+        assert!(!complete_stop(&fx.pool, &op2.operation_id, Some(0), "late")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn receipt_is_bounded_and_carries_no_credentials() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = owned(&fx.pool, "app1").await;
+        let id = op.operation_id.clone();
+        set_fence(&fx.pool, &id, &claim).await.unwrap();
+
+        assert!(set_receipt(&fx.pool, &id, &claim, 0, "{}").await.is_err());
+        assert!(set_receipt(&fx.pool, &id, &claim, 10, "not json")
+            .await
+            .is_err());
+        assert!(set_receipt(&fx.pool, &id, &claim, 10, "[]").await.is_err());
+        let receipt = serde_json::json!({
+            "operationKey": "op-1",
+            "projectId": "app1",
+            "manifestKey": "exports/app1/manifest.json",
+            "manifestSha256": "a".repeat(64),
+            "objects": 1,
+            "bytes": 10,
+        });
+        let stored = set_receipt(
+            &fx.pool,
+            &id,
+            &claim,
+            10,
+            &serde_json::to_string(&receipt).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored.manifest_size, Some(10));
+        assert!(stored.receipt_json.is_some());
+    }
+    #[tokio::test]
+    async fn a_writer_lease_guard_drains_the_fence_on_drop() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let guard = WriteLeaseGuard::acquire(
+            &fx.pool,
+            "app1",
+            "deploy-test",
+            "deploy",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(!guard.id().is_empty());
+        let (op, claim) = owned(&fx.pool, "app1").await;
+        set_fence(&fx.pool, &op.operation_id, &claim).await.unwrap();
+        assert_eq!(active_lease_count(&fx.pool, "app1").await.unwrap(), 1);
+        assert!(
+            !wait_for_drain(&fx.pool, "app1", Duration::from_millis(50))
+                .await
+                .unwrap(),
+            "the fence must wait for the admitted deploy"
+        );
+        assert!(matches!(
+            WriteLeaseGuard::acquire(&fx.pool, "app1", "late", "deploy", Duration::from_secs(60))
+                .await
+                .unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+        drop(guard);
+        for _ in 0..50 {
+            if active_lease_count(&fx.pool, "app1").await.unwrap() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            wait_for_drain(&fx.pool, "app1", Duration::from_secs(1))
+                .await
+                .unwrap(),
+            "dropping the deploy lease must drain the fence"
+        );
     }
 }

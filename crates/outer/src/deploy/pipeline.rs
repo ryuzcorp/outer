@@ -833,6 +833,23 @@ impl Deployer {
         if self.is_draining() {
             return Err(DrainRefused.into());
         }
+        // A migration fence refuses a new deploy at admission. A deploy
+        // admitted before the fence keeps running; the mover's in-flight
+        // check fails the export rather than copying under a live build.
+        crate::apps::migration::require_writable(pool, &app.id)
+            .await
+            .map_err(|denied| anyhow::anyhow!("{denied}"))?;
+        // The lease is the barrier, not the advisory read above: a fence
+        // committed first denies it, and one committed later waits for it.
+        let _writer = crate::apps::migration::WriteLeaseGuard::acquire(
+            pool,
+            &app.id,
+            &format!("deploy-{}", std::process::id()),
+            "deploy",
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .map_err(|denied| anyhow::anyhow!("{denied}"))?;
         // Fail closed: no build runs as the app uid while the required
         // policy is missing.
         self.egress()
@@ -860,6 +877,18 @@ impl Deployer {
         if self.is_draining() {
             return Err(DrainRefused.into());
         }
+        crate::apps::migration::require_writable(pool, &app.id)
+            .await
+            .map_err(|denied| anyhow::anyhow!("{denied}"))?;
+        let _writer = crate::apps::migration::WriteLeaseGuard::acquire(
+            pool,
+            &app.id,
+            &format!("deploy-preview-{}", std::process::id()),
+            "deploy-preview",
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .map_err(|denied| anyhow::anyhow!("{denied}"))?;
         // Fail closed: no build runs as the app uid while the required
         // policy is missing.
         self.egress()

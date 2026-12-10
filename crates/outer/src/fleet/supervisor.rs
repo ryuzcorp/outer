@@ -127,6 +127,12 @@ pub fn fleet_command(
         internal.clone(),
         "--advertise".to_string(),
         internal,
+        // A migration consumer may trust exit 0 only from the strict stop
+        // contract (Cello 0.3.9, the Dockerfile pin): without this flag a
+        // graceful stop exits 0 even when its deadline cut the drain. A
+        // plain sleep/rename stop is a Handoff and exits 4; nothing in outer
+        // reads that status as a failure.
+        "--require-drain-proof".to_string(),
     ];
     let state_dir = opts.state_dir.to_string_lossy().into_owned();
     let mut env = vec![
@@ -617,6 +623,136 @@ impl RunningFleet {
     }
 }
 
+/// The outcome of one migration Preserve stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreserveStop {
+    /// The node received the stop request and the child exited.
+    Exited {
+        /// Process exit code; `None` when a signal terminated it.
+        exit_code: Option<i32>,
+        detail: String,
+    },
+    /// The stop request never reached the live child; it is still serving.
+    NotRequested { detail: String },
+}
+
+impl PreserveStop {
+    /// Only a Preserve stop that exited 0 proves the drain, the durability
+    /// quiesce and the node-log seal together (`--require-drain-proof`).
+    pub fn certified(&self) -> bool {
+        matches!(
+            self,
+            PreserveStop::Exited {
+                exit_code: Some(0),
+                ..
+            }
+        )
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            PreserveStop::Exited { detail, .. } | PreserveStop::NotRequested { detail } => detail,
+        }
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            PreserveStop::Exited { exit_code, .. } => *exit_code,
+            PreserveStop::NotRequested { .. } => None,
+        }
+    }
+}
+
+impl RunningFleet {
+    /// Ask this fleet's node for a Preserve stop
+    /// (`POST /shutdown?handoff=preserve`) and wait for the child. This is
+    /// the only stop a migration certificate accepts: a SIGTERM is a
+    /// Handoff and exits 4, and process absence is never evidence.
+    ///
+    /// On a request that never reached the node the child is left running
+    /// ([`PreserveStop::NotRequested`]); after a delivered request the wait
+    /// is bounded by the stop budget and a missed deadline is SIGKILLed, so
+    /// the caller never leaves an untracked orphan. Either way the caller
+    /// removes the fleet from its map.
+    pub async fn preserve_stop(&mut self, grace: StopGrace) -> PreserveStop {
+        let url = format!(
+            "http://127.0.0.1:{}/shutdown?handoff=preserve",
+            self.internal_port
+        );
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return PreserveStop::NotRequested {
+                    detail: format!("building the stop request failed: {error}"),
+                }
+            }
+        };
+        let mut request = client.post(&url);
+        if let Some(token) = &self.operator_token {
+            request = request.bearer_auth(token);
+        }
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                return PreserveStop::NotRequested {
+                    detail: format!("the node refused the Preserve stop ({})", response.status()),
+                }
+            }
+            Err(error) => {
+                return PreserveStop::NotRequested {
+                    detail: format!(
+                        "the Preserve stop request did not reach the node: {}",
+                        error.without_url()
+                    ),
+                }
+            }
+        }
+        let budget = grace.term.saturating_add(grace.kill);
+        let status = match tokio::time::timeout(budget, self.child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                return PreserveStop::Exited {
+                    exit_code: None,
+                    detail: format!("waiting for the stopped child failed: {error}"),
+                }
+            }
+            Err(_) => {
+                let pid = self.pgid;
+                // SAFETY: signals only the process group this supervisor
+                // created; a drained node should already have exited.
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+                let status = tokio::time::timeout(grace.kill, self.child.wait()).await;
+                let exit_code = status.ok().and_then(Result::ok).and_then(|s| s.code());
+                return PreserveStop::Exited {
+                    exit_code,
+                    detail: format!(
+                        "the node did not exit within {}s of the Preserve stop; killed",
+                        budget.as_secs()
+                    ),
+                };
+            }
+        };
+        let code = status.code();
+        let detail = match code {
+            Some(0) => "Preserve stop certified (exit 0)".to_string(),
+            Some(code) => format!(
+                "the node exited {code} without a Preserve drain certificate (4 is a Handoff)"
+            ),
+            None => "the node was terminated by a signal; no certificate".to_string(),
+        };
+        tracing::info!(slug = %self.slug, exit_code = ?code, "preserve stop finished");
+        PreserveStop::Exited {
+            exit_code: code,
+            detail,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,6 +816,10 @@ mod tests {
         assert!(argv.contains("--listen 127.0.0.1:22001"), "{argv}");
         assert!(argv.contains("--internal-listen 127.0.0.1:23001"), "{argv}");
         assert!(argv.contains("--advertise 127.0.0.1:23001"), "{argv}");
+        assert!(
+            argv.contains("--require-drain-proof"),
+            "a migration consumer trusts exit 0 only: {argv}"
+        );
         let env: std::collections::HashMap<_, _> = env.into_iter().collect();
         assert_eq!(env["CELLO_DURABILITY"], "bucket");
         assert_eq!(env["CELLO_SHUTDOWN_TOTAL_MS"], "8000");
@@ -928,6 +1068,93 @@ mod tests {
     /// flips `child.id()` to `None`) must still have its group killed on
     /// stop: the orphaned sleeper keeps the group — and the fleet's port —
     /// alive, and the old early return left it running.
+    /// A fake node whose HTTP listener answers `/shutdown?handoff=preserve`
+    /// and whose script exits with `code`. Returns the bound internal port.
+    async fn fake_preserve_node(dir: &tempfile::TempDir, code: i32) -> (String, u16) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 1024];
+            loop {
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&head);
+            assert!(
+                request.starts_with("POST /shutdown?handoff=preserve"),
+                "{request}"
+            );
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}",
+                )
+                .await;
+        });
+        let script = format!("#!/bin/sh\nsleep 0.2\nexit {code}\n");
+        let bin = fake_cello(dir, &script);
+        (bin, port)
+    }
+
+    #[tokio::test]
+    async fn preserve_stop_certifies_only_exit_zero() {
+        for (code, certified) in [(0, true), (4, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (bin, port) = fake_preserve_node(&dir, code).await;
+            let (mut spec, mut opts) = test_spec(dir.path());
+            spec.internal_port = port;
+            spec.public_port = port;
+            opts.cello_bin = bin;
+            let mut fleet = start(&spec, &opts, 0).await.unwrap();
+            let outcome = fleet
+                .preserve_stop(StopGrace {
+                    term: Duration::from_secs(2),
+                    kill: Duration::from_secs(1),
+                })
+                .await;
+            assert_eq!(outcome.certified(), certified, "exit {code}: {outcome:?}");
+            assert_eq!(outcome.exit_code(), Some(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_stop_leaves_a_node_it_could_not_reach_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_cello(&dir, "#!/bin/sh\nsleep 30\n");
+        let (mut spec, mut opts) = test_spec(dir.path());
+        // No listener: the request cannot reach a node.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        spec.internal_port = port;
+        spec.public_port = port;
+        opts.cello_bin = bin;
+        let mut fleet = start(&spec, &opts, 0).await.unwrap();
+        let outcome = fleet
+            .preserve_stop(StopGrace {
+                term: Duration::from_secs(2),
+                kill: Duration::from_secs(1),
+            })
+            .await;
+        assert!(
+            matches!(outcome, PreserveStop::NotRequested { .. }),
+            "{outcome:?}"
+        );
+        fleet.stop(StopGrace::NORMAL).await;
+    }
+
     #[tokio::test]
     async fn stop_after_reap_still_kills_the_group() {
         // A sleep duration no other process on the machine can plausibly

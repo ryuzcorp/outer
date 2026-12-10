@@ -1,10 +1,11 @@
 # App migration journal and fence (stack spec §7 phase 4)
 
-**Status: primitives only.** This is the durable state a per-app move will
-use. There is no `outer admin migrate-app` command, no route, no MCP tool, no
-proxy or fleet-stop change, and no export/import/cutover code yet. Nothing
-here runs unless an operator creates a journal row, and every new table starts
-empty.
+**Status: journal + native source export.** The journal is the durable state
+the per-app move uses. `outer admin app export SLUG` is the first operator
+command: it certifies one app's native source and writes a
+`noite-transfer-manifest-v1` artifact for Noite's importer. There is still no
+import, cutover, route or MCP tool; no app has been moved. Nothing runs unless
+an operator invokes the command for one slug.
 
 Migration `0014_app_migration_journal.sql` adds:
 
@@ -41,6 +42,94 @@ Migration `0014_app_migration_journal.sql` adds:
   it. A live draft that has not fenced yet does not block the clear.
   `completed` keeps the source fenced.
 
+## Native source export (`outer admin app export SLUG`)
+
+This command produces the artifact Noite's verified importer (#450/#452)
+consumes. It never imports, activates or deletes the source.
+
+Configuration (env only; no value is logged or stored):
+
+| Variable | Meaning |
+|---|---|
+| `OUTER_EXPORT_ENDPOINT` | Artifact store origin (bare `scheme://host[:port]`). |
+| `OUTER_EXPORT_BUCKET` | Artifact bucket. |
+| `OUTER_EXPORT_PREFIX` | Artifact root prefix (`exports/<slug>`; normalized, no `.`/`..`). |
+| `OUTER_EXPORT_REGION` | Signing region (default `auto`). |
+| `OUTER_EXPORT_ACCESS_KEY_ID` / `OUTER_EXPORT_SECRET_ACCESS_KEY` / `OUTER_EXPORT_SESSION_TOKEN` | Credentials scoped to the artifact root. |
+
+Flags: `--operation UUID` targets/resumes one journal operation (default: the
+app's live operation, else a new one); `--receipt FILE` also writes the
+receipt JSON with mode 0600. The receipt also prints to stdout.
+
+Phases and gates, in order:
+
+1. `started`: refuse an in-flight deploy (`deploy.status` not terminal) or a
+   pending `prefix_cleanup`; refuse a non-empty artifact prefix **before**
+   fencing the source; then set the durable fence (`started -> fenced`).
+2. `fenced`: write a stop request into the journal. The serving process (the
+   only owner of the fleet child) wakes the source if needed, posts Cello's
+   Preserve stop (`/shutdown?handoff=preserve`) and records the exit code.
+   Every fleet runs with `--require-drain-proof` (Cello 0.3.9, the image pin):
+   only exit 0 certifies; exit 4 is a Handoff and fails the operation. The
+   fence and the operation stay in place on failure.
+3. `stopped`: wait for every admitted write lease to drain (deploys take one
+   for their whole run), refuse an in-flight deploy, then copy.
+4. Copy: `fleets/{slug}/cells/**` (blank `own.json` per materialized cell at
+   the source epoch), `r2/**`, `kv/blobs/**`, `kv/blobs-v2/**`, a
+   `git bundle --all`, `project.json` (limits, state, plaintext env — Outer has
+   none — and secret **names only**) and `manifest.json` last. Every object is
+   hashed, uploaded with its preserved headers, and read back before it is
+   recorded. A source object without `content-type`, an unreadable owner
+   record, an unsupported D1 declaration or a lossy metadata round-trip is a
+   typed refusal: nothing is silently dropped.
+5. Receipt: the manifest SHA-256 and size go to `app_migration`, the exact
+   `ExportReceipt` JSON is stored too, and the operation reaches `exported`.
+   A replay verifies the manifest in the artifact store and returns that
+   receipt without copying anything.
+
+D1 declarations come from the live deployed manifest's
+`raw_metadata.bindings` (the same reader the migrate order uses). Each
+declaration maps to Cello's `__D1Database:<hex>` cell by canonical identity
+(`database_id` when set, else `database_name`); the bytes are the exported cell
+objects, and the importer performs the detached `cello d1 export` +
+`integrity_check` at cutover.
+
+The certificate is per operation and is bound to the artifact
+endpoint/bucket/prefix in `app_migration.dest_labels`; a resume with a
+different destination is refused. The receipt's `fenceId` is
+`outer:<operation uuid>` and its `operationKey` is
+`outer-export-<operation uuid>`; an importer must be given those exact values.
+
+### Crash and resume
+
+- A crash before the fence leaves the source writable; rerun with the same
+  `--operation`.
+- A crash after the fence keeps the source fenced. Rerun with the same
+  `--operation`; an expired owner lease is taken over by the explicit CAS and
+  the run continues from the recorded phase.
+- A crash during the copy leaves planned objects in the prefix. A resume
+  verifies every object against the source, reuses matching ones (no second
+  copy) and repairs only missing or mismatched ones.
+- A recorded manifest that no longer matches its receipt fails the replay; it
+  never hands out a stale receipt.
+
+### Rollback
+
+Rollback means leaving the source serving: do **not** delete source data. The
+source stays fenced/stopped until an operator clears it with the journal's
+explicit CAS after deciding not to continue. `completed` never reopens the
+source; a terminal `failed`/`rolled_back` still needs an explicit clear
+(see below). There is no automatic replay and no silent promotion back.
+
+### Known seam before a real move
+
+The fence is checked by deploy admission and deploy builds hold a write lease.
+Git pushes, console settings, secret/domain writes and preview lifecycle
+writers are not yet wired to `require_writable`/leases (the journal slice's
+"later slice"). Until they are, the certificate relies on the Preserve stop
+plus the deploy lease; do not treat an export as a point-in-time snapshot.
+The artifact says so itself (`snapshot.atomic=false`).
+
 ## Inspect (read-only)
 
 The container has no `sqlite3`; query from the host:
@@ -65,8 +154,8 @@ sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" \
 
 ## Manual recovery (only with an operation owner)
 
-There is no operator command yet. If a future server-side operation crashes
-and is not resumed automatically, an operator with the operation id can:
+The export command resumes its own operation. For any other stuck operation,
+an operator with the operation id can:
 
 1. Inspect the phase and the last events; never guess a phase.
 2. Take the operation over with the module's explicit CAS (`takeover` with the
