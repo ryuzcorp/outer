@@ -15,6 +15,11 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        // `INSERT OR REPLACE` deletes the conflicting row only when recursive
+        // triggers are on; without this a REPLACE could bypass the append-only
+        // `BEFORE DELETE` guards on the migration journal. Set it on every
+        // pooled connection, not just the first.
+        .pragma("recursive_triggers", "ON")
         .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
         .max_connections(8)

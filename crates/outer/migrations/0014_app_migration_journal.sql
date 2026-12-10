@@ -17,6 +17,10 @@
 -- is the source of truth; this column is the cheap cross-process read.
 ALTER TABLE app ADD COLUMN migration_state TEXT NOT NULL DEFAULT 'none'
   CHECK (migration_state IN ('none', 'migrating', 'complete', 'failed'));
+-- The operation that set the current marker. Clearing the fence CASes on this
+-- id, so a retried clear from an older operation cannot reopen an app whose
+-- fence now belongs to a newer one.
+ALTER TABLE app ADD COLUMN migration_operation_id TEXT;
 
 CREATE TABLE app_migration (
   operation_id TEXT PRIMARY KEY,

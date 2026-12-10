@@ -34,7 +34,10 @@ Migration `0014_app_migration_journal.sql` adds:
   takeover, and takeover never advances a phase. A restarted server drops its
   predecessor's leases but keeps the fence and journal.
 - Clearing the fence is an explicit operator action, allowed only from
-  `rolled_back` or `failed`. `completed` keeps the source fenced.
+  `rolled_back` or `failed`. It is one CAS on the exact
+  `app.migration_operation_id`, so a retried clear cannot reopen an app whose
+  fence now belongs to a newer operation; another live operation also blocks
+  it. `completed` keeps the source fenced.
 
 ## Inspect (read-only)
 
@@ -46,7 +49,8 @@ sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" \
      FROM app_migration ORDER BY created_at DESC LIMIT 20;"
 
 sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" \
-  "SELECT id, slug, migration_state FROM app WHERE migration_state <> 'none';"
+  "SELECT id, slug, migration_state, migration_operation_id
+     FROM app WHERE migration_state <> 'none';"
 
 sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" \
   "SELECT phase, at_ms, detail FROM app_migration_event

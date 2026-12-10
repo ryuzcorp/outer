@@ -405,7 +405,7 @@ pub async fn resume_by_app(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Op
     let row: Option<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {OPERATION_COLS} FROM app_migration \
          WHERE app_id = ?1 AND phase NOT IN ({TERMINAL_PHASES}) \
-         ORDER BY created_at DESC LIMIT 1"
+         ORDER BY created_at DESC, rowid DESC LIMIT 1"
     )))
     .bind(app_id)
     .fetch_optional(pool)
@@ -417,7 +417,7 @@ pub async fn resume_by_app(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Op
 pub async fn latest_by_app(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option<Operation>> {
     let row: Option<OperationRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {OPERATION_COLS} FROM app_migration \
-         WHERE app_id = ?1 ORDER BY created_at DESC LIMIT 1"
+         WHERE app_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
     )))
     .bind(app_id)
     .fetch_optional(pool)
@@ -438,23 +438,30 @@ pub enum Admission {
 
 /// Read the durable marker. `Ok(None)` means the app does not exist.
 pub async fn admission(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option<Admission>> {
-    let state: Option<String> = sqlx::query_scalar("SELECT migration_state FROM app WHERE id = ?1")
-        .bind(app_id)
-        .fetch_optional(pool)
-        .await?;
-    let Some(state) = state else {
+    let marker: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some((state, marker_operation)) = marker else {
         return Ok(None);
     };
     if state == "none" {
         return Ok(Some(Admission::Open));
     }
-    let operation_id: Option<String> = sqlx::query_scalar(
-        "SELECT operation_id FROM app_migration WHERE app_id = ?1 \
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(app_id)
-    .fetch_optional(pool)
-    .await?;
+    let operation_id = match marker_operation {
+        Some(id) => Some(id),
+        // Defensive fallback for a marker written outside this module.
+        None => {
+            sqlx::query_scalar(
+                "SELECT operation_id FROM app_migration WHERE app_id = ?1 \
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?
+        }
+    };
     Ok(Some(Admission::Fenced { operation_id }))
 }
 
@@ -479,7 +486,11 @@ impl From<sqlx::Error> for WriteDenied {
 }
 
 /// The cheap admission check every short mutation calls before touching an
-/// app. Returns a typed refusal once a fence is set.
+/// app. It is advisory: it reads the marker once and is not a lease, so a
+/// fence committed immediately after the read admits that one write. Long
+/// writes call [`acquire_write_lease`], whose insert and marker read are one
+/// statement, or use a caller-side lock. Returns a typed refusal once a fence
+/// is set.
 pub async fn require_writable(pool: &SqlitePool, app_id: &str) -> Result<(), WriteDenied> {
     match admission(pool, app_id).await? {
         None => Err(WriteDenied::UnknownApp(app_id.to_string())),
@@ -574,7 +585,8 @@ pub async fn claim(
     let update = if owned {
         sqlx::query(
             "UPDATE app_migration SET owner_heartbeat_at = ?1, owner_expires_at = ?2 \
-             WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5",
+             WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5 \
+             AND phase NOT IN ('completed', 'rolled_back', 'failed')",
         )
         .bind(now)
         .bind(expires_at)
@@ -587,7 +599,8 @@ pub async fn claim(
         sqlx::query(
             "UPDATE app_migration SET owner_instance_id = ?1, owner_generation = 1, \
              owner_heartbeat_at = ?2, owner_expires_at = ?3 \
-             WHERE operation_id = ?4 AND owner_instance_id IS NULL",
+             WHERE operation_id = ?4 AND owner_instance_id IS NULL \
+             AND phase NOT IN ('completed', 'rolled_back', 'failed')",
         )
         .bind(instance_id)
         .bind(now)
@@ -641,6 +654,7 @@ pub async fn takeover(
         "UPDATE app_migration SET owner_instance_id = ?1, owner_generation = ?2, \
          owner_heartbeat_at = ?3, owner_expires_at = ?4 \
          WHERE operation_id = ?5 AND owner_generation = ?6 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') \
          AND (owner_instance_id IS NULL OR owner_expires_at <= ?3)",
     )
     .bind(instance_id)
@@ -683,6 +697,7 @@ pub async fn heartbeat(
     let updated = sqlx::query(
         "UPDATE app_migration SET owner_heartbeat_at = ?1, owner_expires_at = ?2 \
          WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') \
          AND owner_expires_at > ?1",
     )
     .bind(now)
@@ -733,6 +748,8 @@ pub enum TransitionError {
     InvalidTransition { from: Phase, to: Phase },
     #[error("the fence can only be cleared from rolled_back or failed (phase {phase})")]
     FenceNotClearable { phase: Phase },
+    #[error("the app fence now belongs to another operation or is already open")]
+    FenceSuperseded,
     #[error("manifest digest must be 64 hex characters")]
     InvalidDigest,
     #[error(transparent)]
@@ -771,7 +788,7 @@ pub async fn transition(
     next: Phase,
     detail: Option<&str>,
 ) -> Result<Operation, TransitionError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let op = fetch_operation(&mut *tx, operation_id)
         .await?
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
@@ -849,7 +866,7 @@ pub async fn set_fence(
     operation_id: &str,
     claim: &Claim,
 ) -> Result<Operation, TransitionError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let op = fetch_operation(&mut *tx, operation_id)
         .await?
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
@@ -886,8 +903,10 @@ pub async fn set_fence(
         )));
     }
     let marked = sqlx::query(
-        "UPDATE app SET migration_state = 'migrating' WHERE id = ?1 AND migration_state = 'none'",
+        "UPDATE app SET migration_state = 'migrating', migration_operation_id = ?1 \
+         WHERE id = ?2 AND migration_state = 'none'",
     )
+    .bind(operation_id)
     .bind(&op.app_id)
     .execute(&mut *tx)
     .await?
@@ -920,7 +939,7 @@ pub async fn clear_fence(
     operation_id: &str,
     claim: &Claim,
 ) -> Result<Operation, TransitionError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let op = fetch_operation(&mut *tx, operation_id)
         .await?
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
@@ -936,10 +955,26 @@ pub async fn clear_fence(
     if !matches!(op.phase, Phase::RolledBack | Phase::Failed) {
         return Err(TransitionError::FenceNotClearable { phase: op.phase });
     }
-    sqlx::query("UPDATE app SET migration_state = 'none' WHERE id = ?1")
-        .bind(&op.app_id)
-        .execute(&mut *tx)
-        .await?;
+    // One compare-and-swap on the exact operation that owns the marker. A
+    // retried clear from an older operation fails here once a newer operation
+    // has fenced the app, so it can never reopen admission.
+    let cleared = sqlx::query(
+        "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
+         WHERE id = ?1 AND migration_state <> 'none' \
+         AND migration_operation_id = ?2 \
+         AND EXISTS (SELECT 1 FROM app_migration m WHERE m.operation_id = ?2 \
+                     AND m.app_id = app.id AND m.phase IN ('rolled_back', 'failed')) \
+         AND NOT EXISTS (SELECT 1 FROM app_migration other WHERE other.app_id = app.id \
+                         AND other.phase NOT IN ('completed', 'rolled_back', 'failed'))",
+    )
+    .bind(&op.app_id)
+    .bind(operation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if cleared != 1 {
+        return Err(TransitionError::FenceSuperseded);
+    }
     insert_event(
         &mut *tx,
         operation_id,
@@ -965,7 +1000,8 @@ pub async fn set_manifest_digest(
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(TransitionError::InvalidDigest);
     }
-    let op = get(pool, operation_id)
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
         .await?
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))?;
     let now = now_ms();
@@ -973,14 +1009,15 @@ pub async fn set_manifest_digest(
     let updated = sqlx::query(
         "UPDATE app_migration SET manifest_digest = ?1, updated_at = ?2 \
          WHERE operation_id = ?3 AND owner_instance_id = ?4 AND owner_generation = ?5 \
-         AND phase NOT IN ('completed', 'rolled_back', 'failed')",
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') \
+         AND owner_expires_at > ?2",
     )
     .bind(digest)
     .bind(now)
     .bind(operation_id)
     .bind(&claim.instance_id)
     .bind(claim.generation)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if updated != 1 {
@@ -988,6 +1025,7 @@ pub async fn set_manifest_digest(
             "manifest digest CAS lost for {operation_id}"
         )));
     }
+    tx.commit().await?;
     get(pool, operation_id)
         .await?
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
@@ -1000,37 +1038,115 @@ pub enum EffectOutcome {
     AlreadyRecorded,
 }
 
+/// Why an effect read/write was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum EffectError {
+    #[error("operation {0:?} does not exist")]
+    NotFound(String),
+    #[error("operation is terminal ({phase})")]
+    Terminal { phase: Phase },
+    #[error("the claim does not own this operation")]
+    NotOwner,
+    #[error("the owner lease expired; take the operation over first")]
+    LeaseExpired,
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl From<sqlx::Error> for EffectError {
+    fn from(err: sqlx::Error) -> Self {
+        EffectError::Internal(err.into())
+    }
+}
+
+fn ensure_effect_claim(op: &Operation, claim: &Claim, now: i64) -> Result<(), EffectError> {
+    if op.phase.is_terminal() {
+        return Err(EffectError::Terminal { phase: op.phase });
+    }
+    if op.owner_instance_id.as_deref() != Some(claim.instance_id.as_str())
+        || op.owner_generation != claim.generation
+    {
+        return Err(EffectError::NotOwner);
+    }
+    if op.owner_expires_at.is_none_or(|expires| expires <= now) {
+        return Err(EffectError::LeaseExpired);
+    }
+    Ok(())
+}
+
 /// Record an external effect before or after performing it. The key is the
 /// idempotency key a resumed operation checks; it is opaque (`stage:<path>`,
-/// `import:<name>`), never a secret or an object body.
+/// `import:<name>`), never a secret or an object body. Only the live owner may
+/// write the ledger: a stale claim cannot poison a resumed operation.
 pub async fn record_effect(
     pool: &SqlitePool,
     operation_id: &str,
+    claim: &Claim,
     key: &str,
     detail: Option<&str>,
-) -> anyhow::Result<EffectOutcome> {
-    anyhow::ensure!(!key.is_empty(), "effect key is empty");
-    anyhow::ensure!(key.len() <= 512, "effect key is too long");
+) -> Result<EffectOutcome, EffectError> {
+    if key.is_empty() || key.len() > 512 {
+        return Err(EffectError::Internal(anyhow::anyhow!(
+            "effect key must be 1..=512 bytes"
+        )));
+    }
+    let now = now_ms();
     let recorded = sqlx::query(
         "INSERT INTO app_migration_effect (operation_id, effect_key, recorded_at, detail) \
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (operation_id, effect_key) DO NOTHING",
+         SELECT ?1, ?2, ?3, ?4 \
+         WHERE EXISTS (SELECT 1 FROM app_migration m WHERE m.operation_id = ?1 \
+                       AND m.owner_instance_id = ?5 AND m.owner_generation = ?6 \
+                       AND m.phase NOT IN ('completed', 'rolled_back', 'failed') \
+                       AND m.owner_expires_at > ?3) \
+         ON CONFLICT (operation_id, effect_key) DO NOTHING",
     )
     .bind(operation_id)
     .bind(key)
-    .bind(now_ms())
+    .bind(now)
     .bind(detail)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
     .execute(pool)
     .await?
     .rows_affected();
-    Ok(if recorded == 1 {
-        EffectOutcome::Recorded
+    if recorded == 1 {
+        return Ok(EffectOutcome::Recorded);
+    }
+    // Either the key already exists or the claim lost its lease. Classify;
+    // an idempotent replay is only valid for a live owner.
+    let op = get(pool, operation_id)
+        .await?
+        .ok_or_else(|| EffectError::NotFound(operation_id.to_string()))?;
+    ensure_effect_claim(&op, claim, now)?;
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(operation_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_some() {
+        Ok(EffectOutcome::AlreadyRecorded)
     } else {
-        EffectOutcome::AlreadyRecorded
-    })
+        Err(EffectError::Internal(anyhow::anyhow!(
+            "effect insert lost with a live claim"
+        )))
+    }
 }
 
-/// Whether an operation already recorded `key`.
-pub async fn has_effect(pool: &SqlitePool, operation_id: &str, key: &str) -> anyhow::Result<bool> {
+/// Whether the live owner already recorded `key`. A stale owner reads nothing;
+/// it gets a typed refusal instead of a misleading false.
+pub async fn has_effect(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+    key: &str,
+) -> Result<bool, EffectError> {
+    let now = now_ms();
+    let op = get(pool, operation_id)
+        .await?
+        .ok_or_else(|| EffectError::NotFound(operation_id.to_string()))?;
+    ensure_effect_claim(&op, claim, now)?;
     let found: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
     )
@@ -1074,6 +1190,7 @@ pub async fn events(pool: &SqlitePool, operation_id: &str) -> anyhow::Result<Vec
 pub struct WriteLease {
     pub id: String,
     pub app_id: String,
+    pub operation_id: Option<String>,
     pub expires_at: i64,
 }
 
@@ -1083,6 +1200,7 @@ pub struct WriteLease {
 pub async fn acquire_write_lease(
     pool: &SqlitePool,
     app_id: &str,
+    operation_id: Option<&str>,
     instance_id: &str,
     purpose: &str,
     ttl: Duration,
@@ -1093,11 +1211,12 @@ pub async fn acquire_write_lease(
     let inserted = sqlx::query(
         "INSERT INTO app_write_lease \
          (id, app_id, operation_id, instance_id, purpose, acquired_at, heartbeat_at, expires_at) \
-         SELECT ?1, ?2, NULL, ?3, ?4, ?5, ?5, ?6 \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7 \
          WHERE EXISTS (SELECT 1 FROM app WHERE id = ?2 AND migration_state = 'none')",
     )
     .bind(&id)
     .bind(app_id)
+    .bind(operation_id)
     .bind(instance_id)
     .bind(purpose)
     .bind(now)
@@ -1109,6 +1228,7 @@ pub async fn acquire_write_lease(
         return Ok(WriteLease {
             id,
             app_id: app_id.to_string(),
+            operation_id: operation_id.map(str::to_string),
             expires_at,
         });
     }
@@ -1202,6 +1322,7 @@ pub async fn release_instance_leases(pool: &SqlitePool, instance_id: &str) -> an
 mod tests {
     use super::*;
     use serde_json::json;
+    use sqlx::Connection as _;
 
     const LEASE: Duration = Duration::from_secs(60);
 
@@ -1356,7 +1477,7 @@ mod tests {
             Some(Admission::Open)
         );
         // An admitted writer before the fence keeps its lease and must drain.
-        let lease = acquire_write_lease(&fx.pool, "app1", "writer-a", "deploy", LEASE)
+        let lease = acquire_write_lease(&fx.pool, "app1", None, "writer-a", "deploy", LEASE)
             .await
             .unwrap();
         assert_eq!(active_lease_count(&fx.pool, "app1").await.unwrap(), 1);
@@ -1376,7 +1497,7 @@ mod tests {
             WriteDenied::Migrating { .. }
         ));
         assert!(matches!(
-            acquire_write_lease(&fx.pool, "app1", "writer-b", "deploy", LEASE)
+            acquire_write_lease(&fx.pool, "app1", None, "writer-b", "deploy", LEASE)
                 .await
                 .unwrap_err(),
             WriteDenied::Migrating { .. }
@@ -1413,10 +1534,65 @@ mod tests {
             Some(Admission::Open)
         );
         assert!(
-            acquire_write_lease(&fx.pool, "app1", "writer-b", "deploy", LEASE)
+            acquire_write_lease(&fx.pool, "app1", None, "writer-b", "deploy", LEASE)
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn clearing_an_old_fence_cannot_reopen_a_newer_operation() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+
+        let (op1, claim1) = owned(&fx.pool, "app1").await;
+        set_fence(&fx.pool, &op1.operation_id, &claim1)
+            .await
+            .unwrap();
+        transition(
+            &fx.pool,
+            &op1.operation_id,
+            &claim1,
+            Phase::RolledBack,
+            None,
+        )
+        .await
+        .unwrap();
+        clear_fence(&fx.pool, &op1.operation_id, &claim1)
+            .await
+            .unwrap();
+        assert_eq!(
+            admission(&fx.pool, "app1").await.unwrap(),
+            Some(Admission::Open)
+        );
+
+        // A newer operation fences the same app.
+        let (op2, claim2) = owned(&fx.pool, "app1").await;
+        set_fence(&fx.pool, &op2.operation_id, &claim2)
+            .await
+            .unwrap();
+
+        // Retrying the old clear must not flip the marker back to `none`.
+        let err = clear_fence(&fx.pool, &op1.operation_id, &claim1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransitionError::FenceSuperseded), "{err:?}");
+        assert_eq!(
+            admission(&fx.pool, "app1").await.unwrap(),
+            Some(Admission::Fenced {
+                operation_id: Some(op2.operation_id.clone())
+            })
+        );
+        assert!(matches!(
+            require_writable(&fx.pool, "app1").await.unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
+        assert!(matches!(
+            acquire_write_lease(&fx.pool, "app1", None, "writer-c", "deploy", LEASE)
+                .await
+                .unwrap_err(),
+            WriteDenied::Migrating { .. }
+        ));
     }
 
     #[tokio::test]
@@ -1566,6 +1742,29 @@ mod tests {
                 phase: Phase::Completed
             }
         ));
+        // A terminal row's owner lease can neither be refreshed nor taken.
+        assert!(matches!(
+            heartbeat(&fx.pool, &id, &claim, LEASE).await.unwrap_err(),
+            ClaimError::Terminal {
+                phase: Phase::Completed
+            }
+        ));
+        assert!(matches!(
+            super::claim(&fx.pool, &id, "server-c", LEASE)
+                .await
+                .unwrap_err(),
+            ClaimError::Terminal {
+                phase: Phase::Completed
+            }
+        ));
+        assert!(matches!(
+            takeover(&fx.pool, &id, "server-c", claim.generation, LEASE)
+                .await
+                .unwrap_err(),
+            ClaimError::Terminal {
+                phase: Phase::Completed
+            }
+        ));
 
         // The database trigger refuses a phase the Rust machine would never
         // write, even for a caller bypassing this module.
@@ -1643,21 +1842,26 @@ mod tests {
         seed_app(&fx.pool, "app1", 10001).await;
         let op = start(&fx.pool, "app1").await;
         let id = op.operation_id.clone();
+        let claim = claim(&fx.pool, &id, "server-a", LEASE).await.unwrap();
 
         assert_eq!(
-            record_effect(&fx.pool, &id, "stage:cells/one", Some("12 bytes"))
+            record_effect(&fx.pool, &id, &claim, "stage:cells/one", Some("12 bytes"))
                 .await
                 .unwrap(),
             EffectOutcome::Recorded
         );
         assert_eq!(
-            record_effect(&fx.pool, &id, "stage:cells/one", None)
+            record_effect(&fx.pool, &id, &claim, "stage:cells/one", None)
                 .await
                 .unwrap(),
             EffectOutcome::AlreadyRecorded
         );
-        assert!(has_effect(&fx.pool, &id, "stage:cells/one").await.unwrap());
-        assert!(!has_effect(&fx.pool, &id, "stage:cells/two").await.unwrap());
+        assert!(has_effect(&fx.pool, &id, &claim, "stage:cells/one")
+            .await
+            .unwrap());
+        assert!(!has_effect(&fx.pool, &id, &claim, "stage:cells/two")
+            .await
+            .unwrap());
 
         let raw = sqlx::query(
             "UPDATE app_migration_effect SET detail = 'changed' \
@@ -1693,7 +1897,7 @@ mod tests {
         let op = start(&pool, "app1").await;
         let id = op.operation_id.clone();
         // Admitted before the fence, so its lease is the restart cleanup case.
-        let lease = acquire_write_lease(&pool, "app1", "dead-server", "cron", LEASE)
+        let lease = acquire_write_lease(&pool, "app1", None, "dead-server", "cron", LEASE)
             .await
             .unwrap();
         assert_eq!(lease.app_id, "app1");
@@ -1704,7 +1908,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            record_effect(&pool, &id, "export:object-1", None)
+            record_effect(&pool, &id, &claim, "export:object-1", None)
                 .await
                 .unwrap(),
             EffectOutcome::Recorded
@@ -1719,13 +1923,6 @@ mod tests {
         assert_eq!(resumed.phase, Phase::Fenced);
         assert_eq!(resumed.fence_epoch, Some(1));
         assert_eq!(resumed.manifest_digest.as_deref(), Some(digest.as_str()));
-        assert!(has_effect(&pool, &id, "export:object-1").await.unwrap());
-        assert_eq!(
-            record_effect(&pool, &id, "export:object-1", None)
-                .await
-                .unwrap(),
-            EffectOutcome::AlreadyRecorded
-        );
 
         // The prior instance's leases do not outlive a restart; the fence does.
         assert_eq!(
@@ -1738,7 +1935,25 @@ mod tests {
                 .unwrap_err(),
             ClaimError::StaleOwner { generation: 1 }
         ));
+        // A stale owner cannot read or poison the effect ledger.
+        assert!(matches!(
+            has_effect(&pool, &id, &claim, "export:object-1").await,
+            Err(EffectError::LeaseExpired)
+        ));
+        assert!(matches!(
+            record_effect(&pool, &id, &claim, "export:object-2", None).await,
+            Err(EffectError::LeaseExpired)
+        ));
         let claim = takeover(&pool, &id, "server-b", 1, LEASE).await.unwrap();
+        assert!(has_effect(&pool, &id, &claim, "export:object-1")
+            .await
+            .unwrap());
+        assert_eq!(
+            record_effect(&pool, &id, &claim, "export:object-1", None)
+                .await
+                .unwrap(),
+            EffectOutcome::AlreadyRecorded
+        );
         let stopped = transition(&pool, &id, &claim, Phase::Stopped, None)
             .await
             .unwrap();
@@ -1747,6 +1962,112 @@ mod tests {
             require_writable(&pool, "app1").await.unwrap_err(),
             WriteDenied::Migrating { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn replace_cannot_bypass_append_only_triggers() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        seed_app(&fx.pool, "app2", 10002).await;
+        let recursive: i64 = sqlx::query_scalar("PRAGMA recursive_triggers")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+        assert_eq!(recursive, 1, "every pooled connection must enable it");
+
+        // A bare journal row with no children: only the delete trigger can
+        // refuse the REPLACE.
+        let raw_id = "00000000-0000-4000-8000-0000000000aa";
+        sqlx::query(
+            "INSERT INTO app_migration (operation_id, app_id, slug, destination, \
+             dest_labels, phase, actor_uid, actor_host, created_at, updated_at) \
+             VALUES (?1, 'app2', 'app2', 'noite', '{}', 'started', 0, 'raw', 0, 0)",
+        )
+        .bind(raw_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = sqlx::query(
+            "INSERT OR REPLACE INTO app_migration (operation_id, app_id, slug, destination, \
+             dest_labels, phase, actor_uid, actor_host, created_at, updated_at) \
+             VALUES (?1, 'app2', 'app2', 'noite', '{}', 'started', 0, 'raw', 0, 0)",
+        )
+        .bind(raw_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{err}");
+
+        let op = start(&fx.pool, "app1").await;
+        let id = op.operation_id.clone();
+        let claim = claim(&fx.pool, &id, "server-a", LEASE).await.unwrap();
+        record_effect(&fx.pool, &id, &claim, "stage:one", None)
+            .await
+            .unwrap();
+
+        let event_id: i64 = sqlx::query_scalar(
+            "SELECT id FROM app_migration_event WHERE operation_id = ?1 ORDER BY id LIMIT 1",
+        )
+        .bind(&id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let err = sqlx::query(
+            "INSERT OR REPLACE INTO app_migration_event (id, operation_id, phase, at_ms, detail) \
+             VALUES (?1, ?2, 'started', 0, NULL)",
+        )
+        .bind(event_id)
+        .bind(&id)
+        .execute(&fx.pool)
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{err}");
+
+        let err = sqlx::query(
+            "INSERT OR REPLACE INTO app_migration_effect \
+             (operation_id, effect_key, recorded_at, detail) VALUES (?1, 'stage:one', 0, NULL)",
+        )
+        .bind(&id)
+        .execute(&fx.pool)
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn transition_waits_for_a_concurrent_writer_instead_of_busy_snapshot() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = owned(&fx.pool, "app1").await;
+        let id = op.operation_id.clone();
+
+        // Hold the single SQLite writer with an uncommitted lease insert, then
+        // let the transition try to start. An IMMEDIATE transaction waits on
+        // busy_timeout; a deferred read-then-write would fail with
+        // SQLITE_BUSY_SNAPSHOT once the blocker commits.
+        let mut blocker = fx.pool.acquire().await.unwrap();
+        let mut tx = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query(
+            "INSERT INTO app_write_lease (id, app_id, instance_id, purpose, \
+             acquired_at, heartbeat_at, expires_at) \
+             VALUES ('blocker', 'app1', 'locker', 'test', 0, 0, ?1)",
+        )
+        .bind(now_ms() + 60_000)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let pool = fx.pool.clone();
+        let move_id = id.clone();
+        let move_claim = claim.clone();
+        let handle = tokio::spawn(async move {
+            transition(&pool, &move_id, &move_claim, Phase::Fenced, None).await
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        tx.commit().await.unwrap();
+
+        let fenced = handle.await.unwrap().unwrap();
+        assert_eq!(fenced.phase, Phase::Fenced);
     }
 
     #[tokio::test]
@@ -1808,7 +2129,7 @@ mod tests {
         let fx = fixture().await;
         seed_app(&fx.pool, "app1", 10001).await;
 
-        let lease = acquire_write_lease(&fx.pool, "app1", "server-a", "deploy", LEASE)
+        let lease = acquire_write_lease(&fx.pool, "app1", None, "server-a", "deploy", LEASE)
             .await
             .unwrap();
         assert_eq!(active_lease_count(&fx.pool, "app1").await.unwrap(), 1);
@@ -1818,9 +2139,10 @@ mod tests {
         assert!(release_write_lease(&fx.pool, &lease.id).await.unwrap());
         assert!(!release_write_lease(&fx.pool, &lease.id).await.unwrap());
 
-        let expired = acquire_write_lease(&fx.pool, "app1", "server-a", "cron", Duration::ZERO)
-            .await
-            .unwrap();
+        let expired =
+            acquire_write_lease(&fx.pool, "app1", None, "server-a", "cron", Duration::ZERO)
+                .await
+                .unwrap();
         assert_eq!(active_lease_count(&fx.pool, "app1").await.unwrap(), 0);
         assert!(!heartbeat_write_lease(&fx.pool, &expired.id, LEASE)
             .await
@@ -1846,7 +2168,7 @@ mod tests {
 
         // An app that does not exist is a typed refusal, not a lease.
         assert!(matches!(
-            acquire_write_lease(&fx.pool, "missing", "server-a", "deploy", LEASE)
+            acquire_write_lease(&fx.pool, "missing", None, "server-a", "deploy", LEASE)
                 .await
                 .unwrap_err(),
             WriteDenied::UnknownApp(_)
