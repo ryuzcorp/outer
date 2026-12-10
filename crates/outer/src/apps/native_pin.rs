@@ -2032,36 +2032,11 @@ async fn require_certified_source(
 }
 
 async fn require_zero_intents(pool: &SqlitePool, app: &App) -> Result<(), PinError> {
-    // Read the two durable ledgers directly: the console-R2 table from 0017
-    // and the native-Git table from the #280 stack. The pin needs an exact
-    // zero over both, independent of which helper names that stack exports.
-    let (r2,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
-        .bind(&app.id)
-        .fetch_one(pool)
-        .await?;
-    let git_exists: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_git_intent'",
-    )
-    .fetch_optional(pool)
-    .await?;
-    let git = match git_exists {
-        Some(_) => {
-            let (count,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM app_git_intent WHERE app_id = ?1")
-                    .bind(&app.id)
-                    .fetch_one(pool)
-                    .await?;
-            count.max(0) as u64
-        }
-        None => {
-            return Err(PinError::BarrierUnavailable {
-                detail: "app_git_intent (the #280 native-Git intent migration) is not installed; \
-                         refusing to pin the Git WAL without the native-Git zero-intent gate"
-                    .into(),
-            })
-        }
-    };
-    let total = (r2.max(0) as u64).saturating_add(git);
+    // The shared durable-intent read covers console R2/D1 and native Git.
+    // The pin needs an exact zero over both before reading source bytes.
+    let total = super::data_intent::unsettled(pool, &app.id)
+        .await
+        .map_err(internal)?;
     if total > 0 {
         return Err(PinError::IntentsUnsettled {
             slug: app.slug.clone(),
