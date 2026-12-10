@@ -75,8 +75,11 @@ const MAX_SOURCE_KEY_BYTES: usize = 4096;
 /// Tenant and artifact namespaces that can never be an operator pin prefix.
 const TENANT_OBJECT_PREFIXES: &[&str] = &["fleets/", "git/", "outer/"];
 
-/// Where the operator-owned pin goes. Read only from `OUTER_PIN_*`; never
-/// journaled, printed or included in a receipt.
+/// Where the operator-owned pin goes. The endpoint, bucket, prefix and keys
+/// come from `OUTER_PIN_*`; `from_env` also reads `OUTER_EXPORT_ENDPOINT` and
+/// `OUTER_EXPORT_BUCKET` to refuse a shared authority. Credentials are never
+/// printed, journaled or included in a receipt; only the destination identity
+/// appears in the locator/receipt.
 #[derive(Clone)]
 pub struct PinConfig {
     pub endpoint: String,
@@ -599,12 +602,19 @@ pub async fn pin_native_app(
 
     let artifact = artifact_destination(&op)?;
     validate_pin_separation(destination, &artifact)?;
-    let namespace = pin_namespace(destination, &app.slug, operation_id);
+    // The namespace is journal-owned, so an orphan manifest stays findable
+    // even if the app row was renamed before the retry.
+    let namespace = pin_namespace(destination, &op.slug, operation_id);
+    let manifest_key = destination_key(&namespace, "manifest.json");
+    let pre_listed = dest_store.list(&namespace).await?;
+    let has_orphan = pre_listed.iter().any(|key| key == &manifest_key);
 
-    if !matches!(
-        op.phase,
-        migration::Phase::Stopped | migration::Phase::Exported
-    ) {
+    if !has_orphan
+        && !matches!(
+            op.phase,
+            migration::Phase::Stopped | migration::Phase::Exported
+        )
+    {
         return Err(PinError::Phase {
             operation_id: operation_id.to_string(),
             phase: op.phase.as_str().to_string(),
@@ -635,6 +645,34 @@ pub async fn pin_native_app(
         op = migration::get(ctx.pool, operation_id)
             .await?
             .ok_or_else(|| PinError::OperationNotFound(operation_id.to_string()))?;
+
+        // A crash can leave a complete manifest before its journal locator.
+        // Validate it exactly like a replay, then record the locator from the
+        // readback instead of copying the source again. This is verification
+        // plus one append-only effect, so it needs a claimable non-terminal
+        // operation; a terminal operation without a locator cannot be adopted
+        // because the journal refuses a late claim.
+        let listed_now = dest_store.list(&namespace).await?;
+        if listed_now.iter().any(|key| key == &manifest_key) {
+            let receipt = adopt_orphan_manifest(
+                &ctx,
+                &app,
+                &dest_store,
+                destination,
+                &namespace,
+                operation_id,
+                &op,
+                &claim,
+                &manifest_key,
+            )
+            .await?;
+            return Ok(Pinned {
+                operation_id: operation_id.to_string(),
+                receipt,
+                replay: true,
+            });
+        }
+
         if !matches!(
             op.phase,
             migration::Phase::Stopped | migration::Phase::Exported
@@ -671,31 +709,6 @@ pub async fn pin_native_app(
         }
         require_certified_source(ctx.pool, &app, &op).await?;
         require_zero_intents(ctx.pool, &app).await?;
-
-        // A crash can leave a complete manifest before its journal locator.
-        // Validate it exactly like a replay, then record the locator from the
-        // readback instead of copying the source again.
-        let manifest_key = destination_key(&namespace, "manifest.json");
-        let pre_listed = dest_store.list(&namespace).await?;
-        if pre_listed.iter().any(|key| key == &manifest_key) {
-            let receipt = adopt_orphan_manifest(
-                &ctx,
-                &app,
-                &dest_store,
-                destination,
-                &namespace,
-                operation_id,
-                &op,
-                &claim,
-                &manifest_key,
-            )
-            .await?;
-            return Ok(Pinned {
-                operation_id: operation_id.to_string(),
-                receipt,
-                replay: true,
-            });
-        }
 
         let inventory = source_inventory(ctx.source_store, &app.slug).await?;
         let git = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
@@ -894,6 +907,17 @@ pub async fn pin_native_app(
         if metadata_after_bytes != metadata_bytes {
             return Err(PinError::SourceChanged {
                 detail: "the logical metadata snapshot changed while the pin ran".into(),
+            });
+        }
+        let git_after = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
+        let wal_drifted = match (git_after.as_ref(), git_view.key.as_ref()) {
+            (Some(after), _) => after != &git_view,
+            (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if wal_drifted {
+            return Err(PinError::SourceChanged {
+                detail: "the Git WAL changed while the pin ran".into(),
             });
         }
         require_certified_source(ctx.pool, &app, &op).await?;

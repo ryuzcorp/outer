@@ -1626,3 +1626,32 @@ fn the_whole_outer_root_is_reserved() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_orphan_is_adopted_after_a_rename() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    remove_effect_for_crash_test(&fx, MANIFEST_EFFECT).await;
+    remove_effect_for_crash_test(&fx, PREFLIGHT_EFFECT).await;
+    sqlx::query("UPDATE app SET slug = 'pantry' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let renamed = crate::apps::get_by_id(&fx.pool, &fx.app.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let adopted = pin_native_app(
+        ctx(&fx),
+        &renamed,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap();
+    assert!(adopted.replay);
+    assert_eq!(adopted.receipt.slug, "groceries");
+    assert_eq!(adopted.receipt.manifest_key, manifest_key(&fx));
+}
