@@ -1086,3 +1086,70 @@ async fn the_memory_fetch_honours_its_hard_limit() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn a_durable_cell_without_an_owner_fails_closed() {
+    let fx = fixture(true).await;
+    fx.source
+        .memory_state()
+        .lock()
+        .unwrap()
+        .objects
+        .remove("fleets/groceries/cells/c1/own.json");
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::OwnerMissing { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn an_invalid_owner_record_fails_closed() {
+    let fx = fixture(true).await;
+    fx.source
+        .put_bytes(
+            "fleets/groceries/cells/c1/own.json",
+            b"not-json",
+            &json_headers(),
+        )
+        .await
+        .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::OwnerInvalid { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn declared_but_unmaterialized_d1_is_valid_and_owner_epochs_are_recorded() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    let metadata = decrypted_metadata(&fx, &manifest(&fx));
+    let cell = metadata
+        .cells
+        .iter()
+        .find(|cell| cell.cell == "c1")
+        .unwrap();
+    assert_eq!(cell.node, "node-a");
+    assert_eq!(cell.epoch, 3);
+    assert_eq!(cell.data_objects, 1);
+    let d1 = metadata.deploy.d1.first().unwrap();
+    assert!(d1.identity == "db-id-1");
+    assert!(
+        !metadata.cells.iter().any(|cell| cell.cell == d1.cell),
+        "the declared D1 cell was never materialized"
+    );
+}
+
+#[tokio::test]
+async fn copied_bytes_must_match_the_metadata_snapshot() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    let manifest = manifest(&fx);
+    let metadata = decrypted_metadata(&fx, &manifest);
+    let mut objects = manifest.objects.clone();
+    let pointer = objects
+        .iter_mut()
+        .find(|object| object.source_key.as_deref() == Some("fleets/groceries/deploy/current.json"))
+        .unwrap();
+    pointer.sha256 = "0".repeat(64);
+    let error = bind_copied_bytes(&metadata, &objects).unwrap_err();
+    assert!(matches!(error, PinError::ByteMismatch { .. }), "{error}");
+}

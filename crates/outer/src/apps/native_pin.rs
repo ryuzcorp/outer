@@ -421,6 +421,12 @@ pub enum PinError {
     SourceChanged { detail: String },
     #[error("app secret {name:?} cannot be decrypted with the current OUTER_SECRET/AAD")]
     SecretUnreadable { name: String },
+    #[error("cell {cell:?} has durable objects but no own.json owner record")]
+    OwnerMissing { cell: String },
+    #[error("cell {cell:?} has an invalid own.json: {detail}")]
+    OwnerInvalid { cell: String, detail: String },
+    #[error("the copied {what:?} bytes do not match the metadata snapshot")]
+    ByteMismatch { what: String },
     #[error("protected pin object {key:?} failed verification: {detail}")]
     ProtectedMismatch { key: String, detail: String },
     #[error("pin manifest {key:?} is unreadable or inconsistent: {detail}")]
@@ -606,7 +612,7 @@ pub async fn pin_native_app(
 
         let inventory = source_inventory(ctx.source_store, &app.slug).await?;
         let git = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
-        let metadata = build_metadata(&ctx, &app.id, &op).await?;
+        let metadata = build_metadata(&ctx, &app.id, &op, &inventory).await?;
         let metadata_bytes = serde_json::to_vec_pretty(&metadata)
             .map_err(|error| PinError::Internal(error.into()))?;
         if metadata_bytes.len() > MAX_METADATA_BYTES {
@@ -786,6 +792,8 @@ pub async fn pin_native_app(
             heartbeat(ctx.pool, operation_id, &claim).await?;
         }
 
+        bind_copied_bytes(&metadata, &objects)?;
+
         // Stability gate: re-list the source and re-read Git refs after the
         // copy. A changed key set or ref map fails before the manifest exists.
         let after = source_inventory(ctx.source_store, &app.slug).await?;
@@ -794,7 +802,7 @@ pub async fn pin_native_app(
                 detail: "the source object inventory changed while the pin ran".into(),
             });
         }
-        let metadata_after = build_metadata(&ctx, &app.id, &op).await?;
+        let metadata_after = build_metadata(&ctx, &app.id, &op, &inventory).await?;
         let metadata_after_bytes = serde_json::to_vec_pretty(&metadata_after)
             .map_err(|error| PinError::Internal(error.into()))?;
         if metadata_after_bytes != metadata_bytes {
@@ -2014,6 +2022,7 @@ struct Metadata {
     collaborators: Vec<CollaboratorRecord>,
     domains: Vec<DomainRecord>,
     secrets: Vec<SecretRecord>,
+    cells: Vec<CellRecord>,
     deploy: DeployRecord,
 }
 
@@ -2096,11 +2105,25 @@ struct SecretRecord {
 struct DeployRecord {
     pointer_key: String,
     pointer_sha256: Option<String>,
+    pointer_size: Option<u64>,
     pointer_prefix: Option<String>,
     manifest_key: Option<String>,
     manifest_sha256: Option<String>,
+    manifest_size: Option<u64>,
     last_successful_deploy_sha: Option<String>,
     d1: Vec<D1Record>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CellRecord {
+    cell: String,
+    own_key: String,
+    node: String,
+    epoch: u64,
+    own_size: u64,
+    own_sha256: String,
+    data_objects: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2110,6 +2133,75 @@ struct D1Record {
     database: String,
     identity: String,
     cell: String,
+}
+
+fn bind_copied_bytes(metadata: &Metadata, objects: &[PinObject]) -> Result<(), PinError> {
+    fn entry<'a>(objects: &'a [PinObject], source_key: &str) -> Option<&'a PinObject> {
+        objects
+            .iter()
+            .find(|object| object.source_key.as_deref() == Some(source_key))
+    }
+    if let Some(sha) = metadata.deploy.pointer_sha256.as_deref() {
+        let object =
+            entry(objects, &metadata.deploy.pointer_key).ok_or_else(|| PinError::ByteMismatch {
+                what: metadata.deploy.pointer_key.clone(),
+            })?;
+        if object.protection.is_some() || object.sha256 != sha {
+            return Err(PinError::ByteMismatch {
+                what: metadata.deploy.pointer_key.clone(),
+            });
+        }
+        if let Some(size) = metadata.deploy.pointer_size {
+            if object.size != size {
+                return Err(PinError::ByteMismatch {
+                    what: metadata.deploy.pointer_key.clone(),
+                });
+            }
+        }
+    }
+    if let (Some(key), Some(sha)) = (
+        metadata.deploy.manifest_key.as_deref(),
+        metadata.deploy.manifest_sha256.as_deref(),
+    ) {
+        let object = entry(objects, key).ok_or_else(|| PinError::ByteMismatch {
+            what: key.to_string(),
+        })?;
+        let copied_sha = object
+            .protection
+            .as_ref()
+            .map(|protection| protection.plaintext_sha256.as_str())
+            .unwrap_or(object.sha256.as_str());
+        if copied_sha != sha {
+            return Err(PinError::ByteMismatch {
+                what: key.to_string(),
+            });
+        }
+        let copied_size = object
+            .protection
+            .as_ref()
+            .map(|protection| protection.plaintext_size)
+            .unwrap_or(object.size);
+        if metadata
+            .deploy
+            .manifest_size
+            .is_some_and(|size| copied_size != size)
+        {
+            return Err(PinError::ByteMismatch {
+                what: key.to_string(),
+            });
+        }
+    }
+    for cell in &metadata.cells {
+        let object = entry(objects, &cell.own_key).ok_or_else(|| PinError::ByteMismatch {
+            what: cell.own_key.clone(),
+        })?;
+        if object.sha256 != cell.own_sha256 || object.size != cell.own_size {
+            return Err(PinError::ByteMismatch {
+                what: cell.own_key.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -2155,6 +2247,7 @@ async fn build_metadata(
     ctx: &PinContext<'_>,
     app_id: &str,
     op: &migration::Operation,
+    inventory: &BTreeMap<String, &'static str>,
 ) -> Result<Metadata, PinError> {
     // Read the whole app row at metadata-build time. The caller's `App` is a
     // pre-claim snapshot and must never be the source of recovery truth.
@@ -2275,55 +2368,129 @@ async fn build_metadata(
         .source_store
         .fetch_bounded_memory(&pointer_key, 1024 * 1024)
         .await;
-    let (pointer_sha, pointer_prefix, manifest_key, manifest_sha, d1) = match pointer {
-        Ok((bytes, fetched)) => {
-            let value: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|error| PinError::Internal(error.into()))?;
-            let prefix = value
-                .get("prefix")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| {
-                    PinError::Internal(anyhow::anyhow!("deploy pointer has no prefix"))
-                })?;
-            crate::deploy::manifest::validate_prefix(prefix)
-                .map_err(|error| PinError::Internal(error.into()))?;
-            let manifest_key = format!("fleets/{}/{prefix}/manifest.json", app.slug);
-            let manifest = ctx
-                .source_store
-                .fetch_bounded_memory(&manifest_key, 16 * 1024 * 1024)
-                .await?;
-            let manifest_value: serde_json::Value = serde_json::from_slice(&manifest.0)
-                .map_err(|error| PinError::Internal(error.into()))?;
-            let dbs = crate::deploy::manifest::manifest_dbs(&manifest_value)
-                .map_err(|error| PinError::Internal(error.into()))?;
-            let d1 = dbs
-                .into_iter()
-                .map(|db| {
-                    let identity = db
-                        .database_id
-                        .clone()
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or_else(|| db.database_name.clone());
-                    let cell = super::export::artifact::d1_cell_scope(&identity);
-                    D1Record {
-                        binding: db.binding,
-                        database: db.database_name,
-                        identity,
-                        cell,
-                    }
-                })
-                .collect();
-            (
-                Some(fetched.sha256),
-                Some(prefix.to_string()),
-                Some(manifest_key),
-                Some(manifest.1.sha256),
-                d1,
-            )
+    let (pointer_sha, pointer_size, pointer_prefix, manifest_key, manifest_sha, manifest_size, d1) =
+        match pointer {
+            Ok((bytes, fetched)) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| PinError::Internal(error.into()))?;
+                let prefix = value
+                    .get("prefix")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| {
+                        PinError::Internal(anyhow::anyhow!("deploy pointer has no prefix"))
+                    })?;
+                crate::deploy::manifest::validate_prefix(prefix)
+                    .map_err(|error| PinError::Internal(error.into()))?;
+                let manifest_key = format!("fleets/{}/{prefix}/manifest.json", app.slug);
+                let manifest = ctx
+                    .source_store
+                    .fetch_bounded_memory(&manifest_key, 16 * 1024 * 1024)
+                    .await?;
+                let manifest_value: serde_json::Value = serde_json::from_slice(&manifest.0)
+                    .map_err(|error| PinError::Internal(error.into()))?;
+                let dbs = crate::deploy::manifest::manifest_dbs(&manifest_value)
+                    .map_err(|error| PinError::Internal(error.into()))?;
+                let d1 = dbs
+                    .into_iter()
+                    .map(|db| {
+                        let identity = db
+                            .database_id
+                            .clone()
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| db.database_name.clone());
+                        let cell = super::export::artifact::d1_cell_scope(&identity);
+                        D1Record {
+                            binding: db.binding,
+                            database: db.database_name,
+                            identity,
+                            cell,
+                        }
+                    })
+                    .collect();
+                (
+                    Some(fetched.sha256),
+                    Some(fetched.size),
+                    Some(prefix.to_string()),
+                    Some(manifest_key),
+                    Some(manifest.1.sha256),
+                    Some(manifest.1.size),
+                    d1,
+                )
+            }
+            Err(TransferError::MissingSource { .. }) => {
+                (None, None, None, None, None, None, Vec::new())
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+    let fleet_prefix = format!("fleets/{}/", app.slug);
+    let cells_prefix = format!("{fleet_prefix}cells/");
+    let mut by_cell: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for key in inventory.keys() {
+        if let Some(rest) = key.strip_prefix(&cells_prefix) {
+            if let Some((cell, _)) = rest.split_once('/') {
+                by_cell.entry(cell.to_string()).or_default().push(key);
+            }
         }
-        Err(TransferError::MissingSource { .. }) => (None, None, None, None, Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    }
+    let mut cells = Vec::new();
+    for (cell, keys) in by_cell {
+        let own_key = format!("{cells_prefix}{cell}/own.json");
+        let data_objects = keys.iter().filter(|key| ***key != own_key).count() as u64;
+        let own = ctx
+            .source_store
+            .fetch_bounded_memory(&own_key, 64 * 1024)
+            .await;
+        match own {
+            Ok((bytes, fetched)) => {
+                #[derive(serde::Deserialize)]
+                struct OwnerWire {
+                    #[serde(default)]
+                    node: String,
+                    epoch: u64,
+                }
+                let owner: OwnerWire =
+                    serde_json::from_slice(&bytes).map_err(|error| PinError::OwnerInvalid {
+                        cell: cell.clone(),
+                        detail: error.to_string(),
+                    })?;
+                if owner.node.len() > 256 || owner.node.contains(char::is_control) {
+                    return Err(PinError::OwnerInvalid {
+                        cell: cell.clone(),
+                        detail: "the owner node is not a bounded string".into(),
+                    });
+                }
+                cells.push(CellRecord {
+                    cell,
+                    own_key,
+                    node: owner.node,
+                    epoch: owner.epoch,
+                    own_size: fetched.size,
+                    own_sha256: fetched.sha256,
+                    data_objects,
+                });
+            }
+            Err(TransferError::MissingSource { .. }) if data_objects == 0 => {}
+            Err(TransferError::MissingSource { .. }) => {
+                return Err(PinError::OwnerMissing { cell });
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // A declared D1 identity with no cell is valid: it was never materialized.
+    // If any bytes/owner exist for its derived cell, the owner rules above
+    // already required a valid own.json; this check makes the correspondence
+    // explicit.
+    for db in &d1 {
+        let prefix = format!("{cells_prefix}{}/", db.cell);
+        let durable = inventory.keys().any(|key| key.starts_with(&prefix));
+        if durable && !cells.iter().any(|cell| cell.cell == db.cell) {
+            return Err(PinError::OwnerMissing {
+                cell: db.cell.clone(),
+            });
+        }
+    }
+    cells.sort_by(|a, b| a.cell.cmp(&b.cell));
 
     Ok(Metadata {
         format: METADATA_FORMAT.to_string(),
@@ -2366,12 +2533,15 @@ async fn build_metadata(
                 updated_at,
             })
             .collect(),
+        cells,
         deploy: DeployRecord {
             pointer_key,
             pointer_sha256: pointer_sha,
+            pointer_size,
             pointer_prefix,
             manifest_key,
             manifest_sha256: manifest_sha,
+            manifest_size,
             last_successful_deploy_sha: last_success,
             d1,
         },
