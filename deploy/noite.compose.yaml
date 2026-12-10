@@ -1,0 +1,205 @@
+# Headless hosted Noite on outer-vps (stack spec §4.1 boot/canary slice).
+#
+# Reviewed loopback pin: upstream main a6418803 (#458, independently reviewed
+# at 421a423c) binds every tenant fleet app listener to 127.0.0.1:<port>, not
+# 0.0.0.0. The digest below is the exact multi-arch index for that tag. This
+# is still a boot/canary slice: after the host-mode and control-listener
+# checks, permit exactly one isolated disposable synthetic canary through the
+# normal app path, inspect its real serving/control binds and scoped-key
+# proof, then delete it. No real tenant move, public route or unverified
+# production action. Do not reproduce hostile reachability or add host
+# firewall rules.
+#
+# One independent stack: the real Noite runner plus the bundled RustFS
+# store, pinned by tag *and* digest. It boots offline as far as Outer is
+# concerned: no public control-plane listener, no tunnel, no dashboard, no
+# Docker socket, no tenant app, no Outer volume and no Outer env. Outer's
+# existing compose project is `outer`; this one is `outer-noite` and shares
+# nothing with it.
+#
+#   install -d -m 0700 /srv/outer-noite
+#   install -m 0600 deploy/noite.env.example /srv/outer-noite/noite.env
+#   "${EDITOR:-vi}" /srv/outer-noite/noite.env
+#   docker compose --env-file /srv/outer-noite/noite.env \
+#     -f /srv/outer-noite/noite.compose.yaml pull
+#   docker compose --env-file /srv/outer-noite/noite.env \
+#     -f /srv/outer-noite/noite.compose.yaml up -d
+#
+# See deploy/NOITE-HEADLESS.md for the exact checks, the readiness/proof
+# boundary and rollback. This file is not used by deploy/release.sh.
+#
+# Host networking is deliberate: the edge and RustFS must be reachable on
+# Outer's loopback in the same network namespace. Consequently there must be
+# exactly one Noite per host network namespace — Noite installs the fixed nft
+# table `inet noite`, so a second copy would fight over the same chain.
+# Never add `ports:`, a Cloudflare tunnel, the dashboard, or the host Docker
+# socket here. `NOITE_INGRESS=external` renders no :80/:443 site.
+name: outer-noite
+
+services:
+  noite:
+    # Reviewed loopback-listener pin: ryuzcorp/noite a6418803 (#458),
+    # reviewed at 421a423c; images.yml run 48648594048 is green. Never float
+    # the tag. Canary-only until the host checks and disposable canary pass.
+    image: ghcr.io/ryuzcorp/noite:a641880@sha256:a7456bdf89c513677c17893c967af4bc0054cfd39bf9a6a0507292d6047b7c65
+    restart: unless-stopped
+    # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
+    # every fleet, then Caddy, then writes the final state snapshot.
+    stop_grace_period: 35s
+    # Host netns is needed for the loopback edge/store and the reviewed fleet
+    # listeners; verify NetworkMode=host and the host/Outer netns match before
+    # admitting even the disposable canary.
+    network_mode: host
+    # Per-fleet cgroups need a writable cgroupfs mount. A private cgroup
+    # namespace (Docker's default, pinned here) plus SYS_ADMIN lets the
+    # runner remount only its own subtree; AppArmor's docker-default profile
+    # denies mount(2), so it must be lifted exactly as for Outer and the
+    # hosted fixtures. This grants no extra devices and leaves seccomp on;
+    # it is not `privileged`.
+    cgroup: private
+    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
+    security_opt: [apparmor:unconfined]
+    environment:
+      RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
+      # Host shape, not a public control-plane site: no public :80/:443 is
+      # rendered in external mode. HTTPS_PORT only shapes the app URLs the API
+      # returns (a dev default would produce unreachable :9443 links); auto_https is
+      # left on so those URLs stay https while Caddy still renders only the
+      # loopback edge.
+      BASE_DOMAIN: ${NOITE_BASE_DOMAIN:?set NOITE_BASE_DOMAIN in /srv/outer-noite/noite.env (e.g. outer.now)}
+      HTTP_PORT: "80"
+      HTTPS_PORT: "443"
+      # Loopback-only control API. Caddy's own API is fixed at
+      # 127.0.0.1:2019 by the render; nothing here publishes a port.
+      RUNNER_BIND: 127.0.0.1:8080
+      GIT_PUBLIC_BASE: http://127.0.0.1:8080/v1/git
+      NOITE_DASHBOARD_ORIGINS: ""
+      # External ingress: the edge serves the loopback bind only, supervises
+      # no cloudflared, and renders no public :80/:443 site. The reviewed
+      # pin binds tenant fleet listeners on 127.0.0.1 as well. The one local
+      # uid that may dial the edge is the future non-root Outer euid; it is
+      # deliberately inert until the connector lands. The nft OUTPUT allowlist
+      # accepts exactly this uid on 127.0.0.1:8091 and rejects every other uid.
+      NOITE_INGRESS: external
+      NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
+      NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
+      # Stack contract tenancy: hostile strangers get one uid per project
+      # for fleets AND builds, scoped store keys and cookie isolation.
+      NOITE_TENANCY: hosted
+      NOITE_SANDBOX: "0"
+      NOITE_COOKIE_ISOLATION: "1"
+      # Matches Outer's app-cookie prefix; the reserved state prefix matches
+      # Outer's `/.outer/*` pages. Both are inert until forwarding is armed.
+      NOITE_COOKIE_PREFIX: __Host-o.
+      NOITE_STATE_PATH_PREFIX: /.outer
+      # Disjoint from Outer on outer-vps: Outer uses 200000-201023 for app
+      # uids and 20000-29999 for fleet ports. Hosted projects use one project
+      # uid for fleets AND builds; the baked 10030-11053 build range and 10020
+      # shared fleet uid are multi/single defaults, not hosted tenant ids.
+      # 30000-32767 stays below the host ephemeral range (32768+), and the
+      # reviewed pin binds every fleet listener on 127.0.0.1; the host
+      # checklist still inspects the canary's actual binds before admitting
+      # anything else.
+      RUNNER_APP_UID_BASE: "300000"
+      RUNNER_APP_UID_RANGE: "1024"
+      RUNNER_BUILD_UID_BASE: "10030"
+      RUNNER_BUILD_UID_RANGE: "1024"
+      RUNNER_FLEET_UID: "10020"
+      RUNNER_FLEET_GID: "10020"
+      NOITE_FLEET_PORTS: 30000-32767
+      # 1024 allocatable project uids is the effective capacity; the port
+      # range fits them at two ports per app. Per-app CPU/memory/pids limits
+      # and the platform defaults stay in force (nothing here copies the CI
+      # fixtures' rate-limit bypasses).
+      RUNNER_MAX_APPS_PER_USER: "1024"
+      RUNNER_FLEET_MEMORY_MB: "512"
+      NOITE_TELEMETRY: "0"
+      NOITE_UPDATE_CHECK: "0"
+      # Loopback-only store, same host namespace as the runner. Presigned
+      # snapshot URLs therefore work only for a host-local consumer (Outer
+      # during phase 3), never for a remote browser.
+      S3_ENDPOINT: http://127.0.0.1:9000
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:9000
+      NOITE_S3_BUCKET: outer-noite
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      # Hosted refuses root bucket credentials. `rustfs` selects the scoped
+      # RustFS policy; the runner mints one key per project/scope (the /ready
+      # label is not a mint proof; see deploy/NOITE-HEADLESS.md). It gets
+      # the store's root pair under the AWS names because that is exactly
+      # what the S3 client reads; the store's own service gets RUSTFS_*.
+      NOITE_CREDENTIAL_PROVIDER: rustfs
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in /srv/outer-noite/noite.env}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in /srv/outer-noite/noite.env}
+      AWS_EC2_METADATA_DISABLED: "true"
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?set RUNNER_TOKEN in /srv/outer-noite/noite.env}
+    volumes:
+      # Runner SQLite, git mirrors, builds, fleet working dirs, Caddy state.
+      # A named volume keeps the project prefix (`outer-noite_`); nothing
+      # under /srv/outer is mounted.
+      - noite-data:/data
+    depends_on:
+      rustfs:
+        condition: service_healthy
+        required: true
+    healthcheck:
+      # 200 only when reconcile ran, the bucket answers, isolation and live
+      # cgroups hold, Caddy loaded, and (external mode) the nft owner-match
+      # chain is still exact. The body names what is failing.
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8080/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 180s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  rustfs:
+    # Same store pin as Noite's docker/compose.yaml: tag plus multi-arch
+    # index digest.
+    image: docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74
+    restart: unless-stopped
+    command: ["/data"]
+    network_mode: host
+    environment:
+      # Store-only secrets: they are interpolated into this service, never
+      # into the runner. Generate both with `openssl rand -hex 32`.
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in /srv/outer-noite/noite.env}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in /srv/outer-noite/noite.env}
+      # Base compose's ":9000" would bind every host interface; pin the
+      # store to loopback on the shared host namespace.
+      RUSTFS_ADDRESS: 127.0.0.1:9000
+      # The embedded console is admin UI, not storage: off.
+      RUSTFS_CONSOLE_ENABLE: "false"
+      # The image defaults this on, but forcing the periodic collect bounds
+      # RSS instead of letting it ratchet with every deploy.
+      RUSTFS_ALLOCATOR_RECLAIM_ENABLED: "true"
+      RUSTFS_ALLOCATOR_RECLAIM_FORCE: "true"
+      # Keep the background scanner/healer out of tenant builds.
+      RUSTFS_SCANNER_SPEED: "slowest"
+      RUSTFS_SCANNER_CYCLE: "86400"
+      RUSTFS_SCANNER_MAX_CONCURRENT_SET_SCANS: "1"
+      RUSTFS_SCANNER_MAX_CONCURRENT_DISK_SCANS: "1"
+      RUSTFS_HEAL_MAX_CONCURRENT_HEALS: "1"
+      RUSTFS_OBS_LOGGER_LEVEL: error
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      # Root GET / answers 403 without credentials: connection, not auth, is
+      # the readiness signal.
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1:9000/"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  noite-data:
+  rustfs-data:
