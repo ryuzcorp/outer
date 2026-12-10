@@ -448,6 +448,7 @@ impl Platform for NativePlatform {
             sha: row.sha,
             status: row.status,
             error: row.error,
+            platform_status: None,
         })
     }
 

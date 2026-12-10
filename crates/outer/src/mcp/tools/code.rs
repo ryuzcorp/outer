@@ -2040,7 +2040,15 @@ async fn noite_rollback_to(
     let prefix = sha.to_ascii_lowercase();
     let mut matches = attempts
         .iter()
-        .filter(|info| info.status == "success" && info.sha.starts_with(&prefix))
+        .filter(|info| {
+            // A superseded attempt DID serve its sha before the next
+            // generation closed it; a host-interrupted `stalled` run did
+            // not, and a preview build never serves.
+            (info.status == "success"
+                || (info.status == "stalled"
+                    && info.platform_status.as_deref() == Some("superseded")))
+                && info.sha.starts_with(&prefix)
+        })
         .map(|info| info.sha.clone());
     let target = match (matches.next(), matches.next()) {
         (Some(one), None) => one,

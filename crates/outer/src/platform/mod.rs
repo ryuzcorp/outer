@@ -275,6 +275,10 @@ pub struct DeploymentInfo {
     pub sha: String,
     pub status: String,
     pub error: Option<String>,
+    /// The backend's raw status word when it has one (Noite sends
+    /// `superseded` for an older attempt a newer target generation closed;
+    /// that is a successfully served deploy, not a stalled run).
+    pub(crate) platform_status: Option<String>,
 }
 
 /// What a rollback produced: the restore commit sha and, when the backend
@@ -326,6 +330,7 @@ impl DeploymentInfo {
             } else {
                 None
             },
+            platform_status: Some(attempt.status.clone()),
         }
     }
 }

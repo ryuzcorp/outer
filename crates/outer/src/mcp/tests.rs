@@ -10632,6 +10632,22 @@ async fn noite_mcp_stage_ship_round_trip() {
             .is_some(),
         "the named draft ref must exist after each stage"
     );
+    // Live hosted check through the approved non-serving build API: the
+    // draft is built in place, nothing is published.
+    let (_, check_body) = call(&state, Some(&token), "check", json!({"app": slug})).await;
+    assert!(
+        !result(&check_body)["isError"].as_bool().unwrap_or(false),
+        "hosted check failed: {check_body}"
+    );
+    let check = result(&check_body)["structuredContent"]["check"].clone();
+    assert_eq!(
+        check["status"], "pass",
+        "hosted check did not pass: {check}"
+    );
+    assert!(
+        check["build_id"].as_str().is_some(),
+        "check must name its build"
+    );
 
     let (_, body) = call(
         &state,
@@ -10678,6 +10694,82 @@ async fn noite_mcp_stage_ship_round_trip() {
             .expect("renamed file read failed")
             .bytes,
         b"<h1>Groceries</h1>\n"
+    );
+    // A second successful production deploy, then rollback to the first:
+    // proves the MCP rollback path against real production attempts.
+    let (_, commit_body) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": slug,
+               "message": "second hosted deploy",
+               "writes": [{"path": "dist/index.html", "content": "<h1>second</h1>\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&commit_body)["isError"].as_bool().unwrap_or(false),
+        "second hosted commit failed: {commit_body}"
+    );
+    assert_eq!(
+        result(&commit_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the second hosted deploy must serve: {commit_body}"
+    );
+    let second_sha = result(&commit_body)["structuredContent"]["commit"]["sha"]
+        .as_str()
+        .expect("second commit sha")
+        .to_string();
+    // Let the just-served deploy fully settle before superseding it; the
+    // stall sweep otherwise closes it under the next deploy.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    // One more successful deploy, so the rollback target is strictly older
+    // than the serving tip.
+    let (_, third_body) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": slug,
+               "message": "third hosted deploy",
+               "writes": [{"path": "dist/index.html", "content": "<h1>third</h1>\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&third_body)["isError"].as_bool().unwrap_or(false),
+        "third hosted commit failed: {third_body}"
+    );
+    assert_eq!(
+        result(&third_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the third hosted deploy must serve: {third_body}"
+    );
+    let attempts = noite
+        .deployments_for(&project, false, 100, "mcp:test")
+        .await
+        .unwrap();
+    assert!(
+        attempts.iter().any(|info| info.sha == second_sha
+            && (info.status == "success" || info.platform_status.as_deref() == Some("superseded"))),
+        "rollback target {second_sha} must be a successful production attempt: {:?}",
+        attempts
+            .iter()
+            .map(|info| (&info.sha, &info.status))
+            .collect::<Vec<_>>()
+    );
+    let (_, rollback_body) = call(
+        &state,
+        Some(&token),
+        "rollback",
+        json!({"app": slug, "sha": second_sha, "wait": true}),
+    )
+    .await;
+    assert!(
+        !result(&rollback_body)["isError"].as_bool().unwrap_or(false),
+        "hosted MCP rollback failed: {rollback_body}"
+    );
+    assert_eq!(
+        result(&rollback_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the rollback deploy must serve: {rollback_body}"
     );
     let drafts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM draft WHERE app_id = ?1")
         .bind(&app.id)

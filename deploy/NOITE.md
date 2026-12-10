@@ -502,14 +502,18 @@ output keys. Verified against Noite main (`api/farol_commits.rs`,
   everything else) and writes `recent` into `structuredContent`, like
   the native branch. An attempt id is refused when its `sourceRef` is on
   the other surface.
-- `rollback_to` matches the target by sha prefix over the recent hundred
-  *production* attempts only: a preview build can neither block the
-  rollback ("a deploy is already running") nor supply an undeployable
-  preview-only sha. "Already serves"/"nothing serving" is decided from
-  those attempts, because Noite's response policy genericizes plain-text
-  4xx reasons. The server pins the rejected tip and drives the restore
-  through the deploy path, so the answer carries the deployment to poll —
-  decoded from the attempt `id` (the wire has no `deployId`).
+- `rollback_to` matches the target by sha prefix over the *production*
+  attempts (server-filtered by target id, walked by the exact keyset
+  cursor; a preview build can neither block the rollback nor supply an
+  undeployable preview-only sha). A target qualifies when its attempt is
+  `success` **or** was `superseded`: Noite closes the previous generation
+  as `superseded` when a newer deploy advances the target, and that
+  attempt did serve its sha — mapping it to Outer `stalled` must not hide
+  a valid rollback target. A host-interrupted `stalled` run still does
+  not qualify. "Already serves" is decided from the production attempts,
+  because Noite's response policy genericizes plain-text 4xx reasons. The
+  server pins the rejected tip and drives the restore through the deploy
+  path, so the answer carries the deployment to poll (`id`).
 - `add_example` plans from backend reads (one listing plus one read per
   touched file). `bun.lock` over the hosted read cap reads as missing
   (falls back to the package.json range); any other truncated file fails
