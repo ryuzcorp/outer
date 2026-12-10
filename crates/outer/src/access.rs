@@ -543,6 +543,21 @@ pub fn render_lock_page(
     next: &str,
     error: Option<&str>,
 ) -> String {
+    render_lock_page_at("/.outer/unlock", None, app_name, mode, next, error)
+}
+
+/// [`render_lock_page`] with the form target and an optional hidden
+/// `kind` field. The edge decision server owns one canonical challenge
+/// path (`/.outer/access`) for both gates, so its pages post there with
+/// `kind=unlock`/`kind=age`; native pages keep their two paths.
+pub fn render_lock_page_at(
+    action: &str,
+    kind: Option<&str>,
+    app_name: &str,
+    mode: AccessMode,
+    next: &str,
+    error: Option<&str>,
+) -> String {
     let (input, wrong) = match mode {
         AccessMode::Pin => (
             "<p><label>PIN<br><input name=\"secret\" inputmode=\"numeric\" \
@@ -559,17 +574,22 @@ pub fn render_lock_page(
         Some(_) => format!("<p><strong>{wrong}</strong></p>"),
         None => String::new(),
     };
+    let kind_html = kind
+        .map(|kind| format!("<input type=\"hidden\" name=\"kind\" value=\"{kind}\">"))
+        .unwrap_or_default();
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title></head>\
          <body><main><h1>{title}</h1><p>This app is private.</p>{error_html}\
-         <form method=\"post\" action=\"/.outer/unlock\">\
-         <input type=\"hidden\" name=\"next\" value=\"{next}\">{input}\
+         <form method=\"post\" action=\"{action}\">\
+         <input type=\"hidden\" name=\"next\" value=\"{next}\">{kind_html}{input}\
          <p><button type=\"submit\">Unlock</button></p></form></main></body></html>",
         title = html_escape(app_name),
+        action = html_escape(action),
         next = html_escape(next),
         error_html = error_html,
+        kind_html = kind_html,
         input = input,
     )
 }

@@ -76,6 +76,22 @@ pub struct ProxyState {
     /// burst of unlocks never stacks blocking-pool threads. From state, never
     /// global, so tests scope their own budget.
     pub verify_permits: Arc<tokio::sync::Semaphore>,
+    /// Noite edge origin for phase-3 forwarding
+    /// (`OUTER_NOITE_EDGE`, loopback HTTP only): a noite-flagged app's live
+    /// requests are forwarded here with the app's Host preserved. `None`
+    /// fails closed (503), never falling back to a native fleet.
+    pub noite_edge: Option<String>,
+    /// Platform domain (`OUTER_DOMAIN`), when it differs from the apps
+    /// domain: the second base a Noite flat preview host may use.
+    pub platform_domain: String,
+    /// Time to wait for the Noite edge's response headers (the body keeps
+    /// streaming after). Production 10 s; tests shorten it.
+    pub edge_headers_timeout: Duration,
+    /// True when Outer itself serves the edge decision socket
+    /// (`OUTER_EDGE_AUTH_*`). A visitor-gated noite app is never forwarded
+    /// without it: an unarmed hook on Noite would otherwise serve a private
+    /// app ungated.
+    pub edge_policy: bool,
 }
 impl ProxyState {
     /// Build the per-state upstream client and the per-state touch-throttle
@@ -95,7 +111,7 @@ impl ProxyState {
         Self {
             pool,
             fleets,
-            apps_domain,
+            apps_domain: apps_domain.clone(),
             behind_tunnel,
             client,
             last_touch_ms: Arc::new(Mutex::new(HashMap::new())),
@@ -105,7 +121,39 @@ impl ProxyState {
             access_key: None,
             age_key: None,
             verify_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            noite_edge: None,
+            platform_domain: apps_domain,
+            edge_headers_timeout: Duration::from_secs(10),
+            edge_policy: false,
         }
+    }
+
+    /// Record whether the decision socket is armed for this process.
+    pub fn with_edge_policy(mut self, armed: bool) -> Self {
+        self.edge_policy = armed;
+        self
+    }
+
+    /// Shorten the edge header timeout (tests only).
+    pub fn with_edge_headers_timeout(mut self, timeout: Duration) -> Self {
+        self.edge_headers_timeout = timeout;
+        self
+    }
+
+    /// Wire the platform domain when it differs from the apps domain (the
+    /// integration owner passes `OUTER_DOMAIN`). Tests keep the apps domain.
+    pub fn with_platform_domain(mut self, domain: String) -> Self {
+        self.platform_domain = domain;
+        self
+    }
+
+    /// Wire the phase-3 Noite edge origin (loopback HTTP origin, already
+    /// validated by config). No call site switches an app to it: the app's
+    /// own `platform` flag decides, and a noite app without this origin
+    /// fails closed with 503.
+    pub fn with_noite_edge(mut self, edge: Option<String>) -> Self {
+        self.noite_edge = edge;
+        self
     }
 
     /// Wire the access-gate cookie key (the integration owner derives it
@@ -389,6 +437,179 @@ fn from_upstream(
         out = out
             .header("cache-control", "private, no-store")
             .header("vary", vary.join(", "));
+    }
+    out.body(Body::new(body)).unwrap()
+}
+
+/// Largest body Outer will stream to Noite's edge. A larger upload is cut
+/// mid-stream and the edge sees an aborted request; nothing is buffered.
+const MAX_EDGE_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// Phase 3: forward one live noite-flagged app request to the configured
+/// Noite edge, preserving the original `Host` so Noite's route table picks
+/// the same app. The body streams both ways and WebSocket upgrades splice.
+///
+/// The client address is overwritten, never passed through: both
+/// `CF-Connecting-IP` and `X-Forwarded-For` carry the attested address from
+/// this hop, and every inbound forwarding/spoof header is dropped. The
+/// gate cookies travel untouched — Noite's hook needs the reserved pair —
+/// and Noite's own cookie isolation handles the app jar.
+async fn forward_to_edge(
+    state: &ProxyState,
+    app: &apps::App,
+    mut req: Request,
+    raw_host: &str,
+    _bare: &str,
+) -> Response {
+    if app.noite_project_id.is_none() {
+        tracing::warn!(slug = %app.slug, "noite app has no hosted project id; refusing to forward");
+        return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
+    }
+    let Some(edge) = state.noite_edge.as_deref() else {
+        tracing::warn!(slug = %app.slug, "noite app has no configured edge origin; refusing to forward");
+        return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
+    };
+    let gated = app.access_mode != crate::access::AccessMode::Open || app.adults_only;
+    if gated && !state.edge_policy {
+        tracing::warn!(
+            slug = %app.slug,
+            "visitor-gated noite app cannot be forwarded without the edge decision socket"
+        );
+        return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
+    }
+    if header_bytes(req.headers()) > MAX_HEADER_BYTES {
+        return text(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "headers too large",
+        );
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
+    let Some(ip) = client_ip(req.headers(), state.behind_tunnel, peer) else {
+        return text(StatusCode::BAD_REQUEST, "no client address");
+    };
+    let upgrade = wants_upgrade(req.headers());
+    let server_upgrade = if upgrade {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
+    let (parts, body) = req.into_parts();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let uri = format!("{edge}{path}");
+    let mut outbound = hyper::Request::builder()
+        .method(parts.method)
+        .uri(uri)
+        .version(axum::http::Version::HTTP_11)
+        .header(axum::http::header::HOST, raw_host);
+    let nominated = connection_tokens(&parts.headers);
+    for (name, value) in parts.headers.iter() {
+        if *name == axum::http::header::HOST {
+            continue;
+        }
+        if is_forwarded_spoof(name) {
+            continue;
+        }
+        if matches!(name.as_str(), "cf-connecting-ip" | "x-real-ip") {
+            continue;
+        }
+        if name.as_str() == LOOK_HEADER {
+            continue;
+        }
+        if (is_hop_by_hop(name.as_str()) || nominated.iter().any(|t| t == name.as_str()))
+            && !(upgrade
+                && (*name == axum::http::header::UPGRADE
+                    || *name == axum::http::header::CONNECTION))
+        {
+            continue;
+        }
+        outbound = outbound.header(name, value);
+    }
+    outbound = outbound
+        .header("x-forwarded-for", &ip)
+        .header("cf-connecting-ip", &ip)
+        .header("x-forwarded-host", raw_host)
+        .header(
+            "x-forwarded-proto",
+            if state.behind_tunnel { "https" } else { "http" },
+        );
+    let limited = http_body_util::Limited::new(body, MAX_EDGE_REQUEST_BYTES);
+    let outbound = match outbound.body(Body::new(limited)) {
+        Ok(req) => req,
+        Err(_) => return text(StatusCode::BAD_GATEWAY, "edge unavailable"),
+    };
+    let mut upstream = match tokio::time::timeout(
+        state.edge_headers_timeout,
+        state.client.request(outbound),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            tracing::warn!(slug = %app.slug, error = %err, "noite edge connect failed");
+            return text(StatusCode::BAD_GATEWAY, "edge unavailable");
+        }
+        Err(_) => {
+            tracing::warn!(slug = %app.slug, "noite edge response timed out");
+            return text(StatusCode::GATEWAY_TIMEOUT, "edge unavailable");
+        }
+    };
+    if upgrade && upstream.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(server_upgrade) = server_upgrade {
+            let client_upgrade = hyper::upgrade::on(&mut upstream);
+            tokio::spawn(async move {
+                let (server, client) = tokio::join!(server_upgrade, client_upgrade);
+                let (Ok(server), Ok(client)) = (server, client) else {
+                    return;
+                };
+                let mut server = hyper_util::rt::TokioIo::new(server);
+                let mut client = hyper_util::rt::TokioIo::new(client);
+                let _ = tokio::io::copy_bidirectional(&mut server, &mut client).await;
+            });
+        }
+    }
+    let is_unlisted = app.visibility == apps::Visibility::Unlisted;
+    from_edge_upstream(upstream, is_unlisted, gated)
+}
+
+/// Map a Noite edge response downstream: status, end-to-end headers and a
+/// streaming body. Outer does not rewrite Noite's cookies (Noite owns its
+/// host-prefix isolation), and a gated app's response is forced
+/// `private, no-store` here as a second line of defence behind the edge.
+fn from_edge_upstream(
+    res: hyper::Response<hyper::body::Incoming>,
+    is_unlisted: bool,
+    gated: bool,
+) -> Response {
+    let keep_upgrade = res.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let (parts, body) = res.into_parts();
+    let nominated = connection_tokens(&parts.headers);
+    let mut out = Response::builder().status(parts.status);
+    for (name, value) in parts.headers {
+        let Some(name) = name else {
+            continue;
+        };
+        if (is_hop_by_hop(name.as_str()) || nominated.iter().any(|t| t == name.as_str()))
+            && !(keep_upgrade
+                && (name == axum::http::header::UPGRADE || name == axum::http::header::CONNECTION))
+        {
+            continue;
+        }
+        out = out.header(name, value);
+    }
+    if is_unlisted || gated {
+        out = out.header("x-robots-tag", "noindex, nofollow");
+    }
+    if gated {
+        out = out
+            .header("cache-control", "private, no-store")
+            .header("vary", "Cookie");
     }
     out.body(Body::new(body)).unwrap()
 }
@@ -2343,18 +2564,36 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             // falling through to the rename redirect below.
             Ok(None) => match resolve_preview(&state.pool, &slug).await {
                 Ok(Some(preview)) => (preview, true),
-                Ok(None) => match apps::redirect_lookup(&state.pool, &slug).await {
-                    // A renamed-away slug redirects to its new host; a
-                    // plain-deleted (or never-existing) slug 404s.
-                    Ok(Some(target)) => {
-                        return redirect_to_slug(&state, &raw_host, &target, &req);
+                Ok(None) => {
+                    // A Noite flat preview host (`<slug-prefix>-p-<hash8>`)
+                    // maps through the trusted noite-flagged app lookup,
+                    // never a native fleet and never an open proxy.
+                    let bases = crate::platform::edge::host_bases(
+                        &state.apps_domain,
+                        &state.platform_domain,
+                    );
+                    match crate::platform::edge::resolve_preview_host(&state.pool, bare, &bases)
+                        .await
+                    {
+                        Ok(Some(preview)) => (preview, true),
+                        Ok(None) => match apps::redirect_lookup(&state.pool, &slug).await {
+                            // A renamed-away slug redirects to its new host;
+                            // a plain-deleted (or never-existing) slug 404s.
+                            Ok(Some(target)) => {
+                                return redirect_to_slug(&state, &raw_host, &target, &req);
+                            }
+                            Ok(None) => return text(StatusCode::NOT_FOUND, "no such app"),
+                            Err(err) => {
+                                tracing::warn!(slug = %slug, error = %err, "redirect lookup failed");
+                                return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(slug = %slug, error = %err, "noite preview lookup failed");
+                            return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+                        }
                     }
-                    Ok(None) => return text(StatusCode::NOT_FOUND, "no such app"),
-                    Err(err) => {
-                        tracing::warn!(slug = %slug, error = %err, "redirect lookup failed");
-                        return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-                    }
-                },
+                }
                 Err(err) => {
                     tracing::warn!(slug = %slug, error = %err, "preview lookup failed");
                     return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
@@ -2407,6 +2646,17 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             .header("content-type", "text/plain; charset=utf-8")
             .body(Body::from("This app was removed for inactivity"))
             .unwrap();
+    }
+    // Phase 3: a noite-flagged app's live host forwards to Noite's edge,
+    // before any Outer-owned page or visitor gate runs, so the edge's hook
+    // (which calls this process's decision server) sees the original
+    // cookie/path. Outer's own serving state stays authoritative: a
+    // non-live app falls through to the state pages below and never reaches
+    // the edge. A noite app with no configured edge fails closed.
+    if app.platform == crate::platform::PlatformKind::Noite
+        && serving == crate::apps::serving::Serving::Live
+    {
+        return forward_to_edge(&state, &app, req, &raw_host, bare).await;
     }
     // Proxy-owned pages (spec §4.2, §15.2): the abuse report form and the
     // moderation state pages. They never reach the fleet — apps cannot serve
@@ -7331,5 +7581,503 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0, "dropped beacons record no budget");
+    }
+
+    struct FakeEdge {
+        addr: SocketAddr,
+        hits: Arc<AtomicUsize>,
+    }
+
+    /// Fake Noite edge: reads the whole body (bounded generously), echoes
+    /// method/path/query/headers/size as JSON.
+    async fn start_fake_edge() -> FakeEdge {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let (parts, body) = req.into_parts();
+                let bytes = to_bytes(body, 128 * 1024 * 1024).await.unwrap();
+                let headers: serde_json::Map<String, serde_json::Value> = parts
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.to_string(),
+                            serde_json::json!(value.to_str().unwrap_or("")),
+                        )
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "method": parts.method.to_string(),
+                    "path": parts.uri.path(),
+                    "query": parts.uri.query().unwrap_or(""),
+                    "headers": headers,
+                    "body_len": bytes.len(),
+                    "body": String::from_utf8_lossy(&bytes),
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        FakeEdge { addr, hits }
+    }
+
+    async fn insert_noite_app(
+        pool: &sqlx::SqlitePool,
+        id: &str,
+        slug: &str,
+        project: &str,
+        port: u16,
+    ) {
+        insert_app(pool, id, slug, port, "public").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ? WHERE id = ?")
+            .bind(project)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    fn edge_state(
+        pool: sqlx::SqlitePool,
+        dir: &std::path::Path,
+        edge: Option<String>,
+        behind_tunnel: bool,
+        timeout: Duration,
+    ) -> ProxyState {
+        ProxyState::new(
+            pool,
+            manager(dir),
+            "outer.test".to_string(),
+            behind_tunnel,
+            MetricsAgg::new(),
+        )
+        .with_noite_edge(edge)
+        .with_edge_headers_timeout(timeout)
+    }
+
+    fn edge_request(
+        method: &str,
+        uri: &str,
+        host: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+        peer: &str,
+    ) -> Request {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", host);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(Body::from(body)).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+        req
+    }
+
+    #[tokio::test]
+    async fn noite_edge_forward_preserves_host_overwrites_client_ip_and_streams() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9701).await;
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            true,
+            Duration::from_secs(5),
+        );
+        let payload = vec![b'x'; 512 * 1024];
+        let req = edge_request(
+            "POST",
+            "http://shop.outer.test/upload?q=1",
+            "shop.outer.test",
+            &[
+                ("cf-connecting-ip", "6.6.6.6"),
+                ("x-forwarded-for", "7.7.7.7"),
+                ("x-real-ip", "8.8.8.8"),
+                ("cookie", "session=app; __Host-outer-access=v1"),
+                (LOOK_HEADER, "console-token"),
+            ],
+            payload.clone(),
+            "198.51.100.7:5555",
+        );
+        let res = handle(state, req).await;
+        let (status, _, text) = body_text(res).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let echo = echo(&text);
+        assert_eq!(echo["method"], "POST");
+        assert_eq!(echo["path"], "/upload");
+        assert_eq!(echo["query"], "q=1");
+        assert_eq!(echo["headers"]["host"], "shop.outer.test");
+        assert_eq!(
+            echo["headers"]["cf-connecting-ip"], "6.6.6.6",
+            "the attested header is forwarded, the inbound spoof dropped"
+        );
+        assert_eq!(echo["headers"]["x-forwarded-for"], "6.6.6.6");
+        assert!(
+            echo["headers"].get("x-real-ip").is_none(),
+            "no foreign forwarding header survives"
+        );
+        assert!(
+            echo["headers"].get(LOOK_HEADER).is_none(),
+            "the console token never reaches the edge"
+        );
+        assert_eq!(
+            echo["headers"]["cookie"], "session=app; __Host-outer-access=v1",
+            "both the app jar and the reserved gate cookie reach the edge"
+        );
+        assert_eq!(echo["body_len"], 512 * 1024, "the body streams through");
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn noite_edge_forward_never_trusts_inbound_forwarding_headers() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9702).await;
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            false,
+            Duration::from_secs(5),
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[
+                ("cf-connecting-ip", "6.6.6.6"),
+                ("x-forwarded-for", "7.7.7.7"),
+            ],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::OK);
+        let echo = echo(&text);
+        assert_eq!(echo["headers"]["cf-connecting-ip"], "198.51.100.7");
+        assert_eq!(echo["headers"]["x-forwarded-for"], "198.51.100.7");
+    }
+
+    #[tokio::test]
+    async fn noite_app_without_an_edge_fails_closed() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9703).await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            None,
+            false,
+            Duration::from_secs(1),
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    }
+
+    #[tokio::test]
+    async fn noite_edge_unreachable_and_header_timeout_are_bounded() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9704).await;
+        let unreachable = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some("http://127.0.0.1:1".to_string()),
+            false,
+            Duration::from_millis(500),
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(unreachable, req).await).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // A peer that accepts and never answers is a 504 at the header
+        // budget, never an unbounded wait.
+        let hang = Router::new().fallback(|| async { std::future::pending::<Response>().await });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, hang).await.unwrap();
+        });
+        let timeout = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{addr}")),
+            false,
+            Duration::from_millis(150),
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(timeout, req).await).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn native_apps_keep_the_local_fleet_when_an_edge_is_configured() {
+        let fix = fixture().await;
+        let fleet = start_fake_fleet().await;
+        insert_app(&fix.pool, "app-native", "shop", fleet.addr.port(), "public").await;
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            false,
+            Duration::from_secs(1),
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fleet.hits.load(Ordering::SeqCst), 1, "native fleet serves");
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 0, "native never forwards");
+    }
+
+    #[tokio::test]
+    async fn noite_preview_and_verified_custom_hosts_forward() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-pizza", "pizza", "h-1", 9705).await;
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            false,
+            Duration::from_secs(2),
+        );
+        let req = edge_request(
+            "GET",
+            "http://pizza-p-deadbeef.outer.test/menu",
+            "pizza-p-deadbeef.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state.clone(), req).await).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let seen = echo(&text);
+        assert_eq!(seen["headers"]["host"], "pizza-p-deadbeef.outer.test");
+
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('pizza.example', 'app-pizza', 'cf-1', 'active', 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let req = edge_request(
+            "GET",
+            "http://pizza.example/menu",
+            "pizza.example",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state.clone(), req).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(echo(&text)["headers"]["host"], "pizza.example");
+
+        // A pending custom host still gets the setup page, never the edge.
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('pending.example', 'app-pizza', 'cf-2', 'pending', 0)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let req = edge_request(
+            "GET",
+            "http://pending.example/",
+            "pending.example",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(state, req).await).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the domain setup page, not a forward"
+        );
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_is_spliced_to_the_edge() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9706).await;
+        // Raw edge: answer the handshake, then echo every byte.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let edge_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(head.contains("upgrade: websocket"), "{head}");
+            assert!(head.contains("host: shop.outer.test"), "{head}");
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut chunk = [0u8; 4];
+            loop {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        sock.write_all(&chunk[..n]).await.unwrap();
+                    }
+                }
+            }
+        });
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{edge_addr}")),
+            false,
+            Duration::from_secs(2),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /socket HTTP/1.1\r\nHost: shop.outer.test\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let mut byte = [0u8; 1];
+        while !response.ends_with(b"\r\n\r\n") {
+            let n = client.read(&mut byte).await.unwrap();
+            assert_eq!(n, 1, "connection closed during handshake");
+            response.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&response);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping", "the upgraded socket is spliced");
+    }
+
+    #[tokio::test]
+    async fn noite_forward_without_a_peer_address_fails_closed() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9707).await;
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            false,
+            Duration::from_secs(1),
+        );
+        // No ConnectInfo extension and no trusted CF header: nothing
+        // attested to overwrite the forwarding headers with.
+        let req = Request::builder()
+            .method("GET")
+            .uri("http://shop.outer.test/")
+            .header("host", "shop.outer.test")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn gated_noite_app_never_forwards_without_the_decision_socket() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9708).await;
+        sqlx::query("UPDATE app SET access_mode = 'pin', access_hash = 'x' WHERE id = 'app-shop'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            false,
+            Duration::from_secs(1),
+        );
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(state.clone(), req).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 0);
+
+        // With the decision socket armed the request reaches Noite's edge,
+        // whose hook applies the Outer policy.
+        let state = state.with_edge_policy(true);
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, _) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 1);
     }
 }

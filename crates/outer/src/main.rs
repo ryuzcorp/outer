@@ -1345,6 +1345,22 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // sets it on the first signal and waits out the in-flight ones before
     // stopping fleets, so a release handoff never kills an agent deploy.
     let drain = mcp.deploys.drain_handle();
+    let access_key = outer::access::AccessKey::derive(&config.outer_secret);
+    let age_key = outer::age::AgeKey::derive(&config.outer_secret);
+    let edge_task = match &config.edge_auth {
+        Some(edge) => Some(
+            outer::platform::edge::spawn(
+                edge,
+                pool.clone(),
+                rt.apps_domain.clone(),
+                config.domain.clone(),
+                Some(access_key.clone()),
+                Some(age_key.clone()),
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let app = http::app(
         http::AppState {
             pool: pool.clone(),
@@ -1368,8 +1384,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         )
         .with_look_tokens(look_tokens)
         .with_crawl_hooks(crawl_hooks)
-        .with_access_key(outer::access::AccessKey::derive(&config.outer_secret))
-        .with_age_key(outer::age::AgeKey::derive(&config.outer_secret)),
+        .with_access_key(access_key)
+        .with_age_key(age_key)
+        .with_platform_domain(config.domain.clone())
+        .with_edge_policy(config.edge_auth.is_some())
+        .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone())),
         config.domain.clone(),
     );
     tracing::info!(
@@ -1382,12 +1401,16 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // Plain HTTP on the loopback listener: TLS terminates at Cloudflare and
     // cloudflared on the host forwards to us.
     let shutdown_pool = pool.clone();
-    axum::serve(
+    let served = axum::serve(
         tokio::net::TcpListener::from_std(listener)?,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(drain_and_wait(shutdown_pool, drain))
-    .await?;
+    .await;
+    if let Some(task) = edge_task {
+        task.abort();
+    }
+    served?;
 
     tracing::info!("shutting down: stopping fleets, then writing the final state snapshot");
     // The sweep may be mid-flush; aborting it is safe (its transaction

@@ -9,6 +9,7 @@
 //! the Noite client.
 
 pub mod data;
+pub mod edge;
 pub mod native;
 pub mod noite;
 pub mod settings;

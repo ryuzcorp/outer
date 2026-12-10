@@ -52,6 +52,11 @@ services:
       # Legal pages (OUTER_LEGAL_DIR). Host-only files, never committed:
       # read per request, so host edits go live without a rollout.
       - /srv/outer/legal:/legal:ro
+      # Edge decision server (stack spec §4.5). Uncomment only after
+      # `install -d -m 0700 -o outer -g outer /run/edge-auth` and setting
+      # OUTER_EDGE_AUTH_SOCKET=/run/edge-auth/edge.sock + SECRET. The same
+      # host dir must be mounted into Noite's runner (deploy/NOITE.md).
+      # - /run/edge-auth:/run/edge-auth
     # L-24: bound the container log on disk. The json-file driver keeps at
     # most 5 × 50 MiB; older segments rotate away instead of filling
     # /var/lib/docker on the VPS.
