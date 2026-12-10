@@ -456,27 +456,95 @@ async fn an_uncertified_stop_fails_the_operation_and_keeps_the_fence() {
 }
 
 #[tokio::test]
-async fn a_source_object_without_content_type_is_a_typed_refusal() {
+async fn a_headerless_ltx_object_is_copied_with_the_default_content_type() {
     let fx = fixture().await;
     seed_source(&fx).await;
-    // An object the store returns without content-type: the artifact cannot
-    // represent it, so the export must refuse by key, never drop metadata.
+    // A real-shaped Cello LTX replica: only `litestream-timestamp` metadata,
+    // no content type. The export must synthesize the documented default
+    // instead of refusing, and every later step must use that same set.
+    let ltx_key = "fleets/groceries/cells/c1/ltx/0002";
+    let body = b"LTX header and wal pages".to_vec();
     fx.source.memory_state().lock().unwrap().objects.insert(
-        "fleets/groceries/r2/default/no-type".to_string(),
-        (b"x".to_vec(), Default::default()),
+        ltx_key.to_string(),
+        (
+            body.clone(),
+            BTreeMap::from([(
+                "x-amz-meta-litestream-timestamp".to_string(),
+                "0000000000000001".to_string(),
+            )]),
+        ),
     );
-    let limits = RuntimeLimits {
-        memory_mb: 1024,
-        cpu_max: "50000 100000",
-        sleep_after_secs: 900,
+
+    let exported = export_with_certified_stop(&fx, None).await.unwrap();
+    assert_artifact_valid(&fx, "exports/groceries", &exported.receipt).await;
+
+    let (manifest_bytes, _) = fx
+        .dest
+        .fetch_bounded(&exported.receipt.manifest_key, MAX_MANIFEST_BYTES)
+        .await
+        .unwrap();
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let entry = manifest
+        .objects
+        .iter()
+        .find(|object| object.source_key.as_deref() == Some(ltx_key))
+        .expect("the LTX object is in the manifest");
+    assert_eq!(
+        entry.headers.get("content-type").map(String::as_str),
+        Some(super::source::DEFAULT_CONTENT_TYPE)
+    );
+    assert_eq!(
+        entry
+            .headers
+            .get("x-amz-meta-litestream-timestamp")
+            .map(String::as_str),
+        Some("0000000000000001")
+    );
+    assert_eq!(
+        entry.headers.len(),
+        2,
+        "no other header may be synthesized: {:?}",
+        entry.headers
+    );
+    assert_eq!(entry.size, body.len() as u64);
+    assert_eq!(entry.sha256, super::store::sha256_hex(&body));
+
+    // The copied object is byte-identical and carries the recorded header set.
+    let dest_key = format!("exports/groceries/{ltx_key}");
+    assert_eq!(entry.key, dest_key);
+    let (copied, copied_headers) = {
+        let state = fx.dest.memory_state();
+        let state = state.lock().unwrap();
+        let (bytes, headers) = state
+            .objects
+            .get(&dest_key)
+            .expect("the LTX object was copied")
+            .clone();
+        (bytes, headers)
     };
-    let future = export_native_app(ctx(&fx, &limits), &fx.app, &fx.cfg, None);
-    let (result, ()) = tokio::join!(future, complete_stop(&fx.pool, &fx.app.id, Some(0)));
-    let err = result.unwrap_err();
-    assert!(
-        matches!(&err, ArtifactError::ObjectWithoutContentType { key } if key.contains("no-type")),
-        "{err}"
-    );
+    assert_eq!(copied, body);
+    assert_eq!(copied_headers, entry.headers);
+
+    // A replay returns the same receipt without writing anything.
+    let puts = fx.dest.put_count();
+    let replay = export_native_app(
+        ctx(
+            &fx,
+            &RuntimeLimits {
+                memory_mb: 1024,
+                cpu_max: "50000 100000",
+                sleep_after_secs: 900,
+            },
+        ),
+        &fx.app,
+        &fx.cfg,
+        Some(&exported.operation_id),
+    )
+    .await
+    .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.receipt, exported.receipt);
+    assert_eq!(fx.dest.put_count(), puts, "a replay copied again");
 }
 
 #[tokio::test]
@@ -540,6 +608,19 @@ async fn a_different_destination_cannot_resume_the_operation() {
 async fn a_crashed_copy_resumes_without_recopying_finished_objects() {
     let fx = fixture().await;
     seed_source(&fx).await;
+    // A headerless LTX replica sorts before the failing object, so the resume
+    // must verify it against the same synthesized header set it recorded.
+    let ltx_key = "fleets/groceries/cells/c1/ltx/0002";
+    fx.source.memory_state().lock().unwrap().objects.insert(
+        ltx_key.to_string(),
+        (
+            b"LTX header and wal pages".to_vec(),
+            BTreeMap::from([(
+                "x-amz-meta-litestream-timestamp".to_string(),
+                "0000000000000001".to_string(),
+            )]),
+        ),
+    );
     let labels = serde_json::json!({
         "endpoint": fx.cfg.endpoint,
         "bucket": fx.cfg.bucket,
@@ -628,6 +709,21 @@ async fn a_crashed_copy_resumes_without_recopying_finished_objects() {
         .unwrap();
     assert!(!resumed.replay);
     assert_artifact_valid(&fx, "exports/groceries", &resumed.receipt).await;
+    let (manifest_bytes, _) = fx
+        .dest
+        .fetch_bounded(&resumed.receipt.manifest_key, MAX_MANIFEST_BYTES)
+        .await
+        .unwrap();
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let entry = manifest
+        .objects
+        .iter()
+        .find(|object| object.source_key.as_deref() == Some(ltx_key))
+        .expect("the resumed manifest keeps the headerless object");
+    assert_eq!(
+        entry.headers.get("content-type").map(String::as_str),
+        Some(super::source::DEFAULT_CONTENT_TYPE)
+    );
     let total_puts = fx.dest.put_count();
     assert!(
         total_puts - partial_puts < 7,

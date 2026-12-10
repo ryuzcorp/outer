@@ -386,8 +386,6 @@ pub enum ArtifactError {
     D1DuplicateBinding { binding: String },
     #[error("D1 cells map inconsistently: cell {cell:?} is claimed by two identities")]
     D1CellConflict { cell: String },
-    #[error("the source object {key:?} has no content-type; the artifact cannot represent it")]
-    ObjectWithoutContentType { key: String },
     #[error("the export would write {key:?}, which is not a bounded S3 key")]
     UnsafeKey { key: String },
     #[error("the app field {field:?} cannot be represented in the artifact")]

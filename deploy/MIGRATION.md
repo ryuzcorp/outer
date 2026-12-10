@@ -96,9 +96,13 @@ Phases and gates, in order:
    `git bundle --all`, `project.json` (limits, state, plaintext env — Outer has
    none — and secret **names only**) and `manifest.json` last. Every object is
    hashed, uploaded with its preserved headers, and read back before it is
-   recorded. A source object without `content-type`, an unreadable owner
-   record, an unsupported D1 declaration or a lossy metadata round-trip is a
-   typed refusal: nothing is silently dropped.
+   recorded. A source object without `content-type` (a Cello LTX replica
+   carrying only `litestream-timestamp`) is recorded, uploaded and verified
+   with the documented `application/octet-stream` default; a content type the
+   source does carry is preserved unchanged and no other header is
+   synthesized. An unreadable owner record, an unsupported D1 declaration or
+   a lossy metadata round-trip is a typed refusal: nothing is silently
+   dropped.
 5. Receipt: the manifest SHA-256 and size go to `app_migration`, the exact
    `ExportReceipt` JSON is stored too, and the operation reaches `exported`.
    A replay verifies the manifest in the artifact store and returns that
