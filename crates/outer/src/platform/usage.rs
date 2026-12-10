@@ -12,10 +12,15 @@
 //!   `build_ms:deploy:<id>` / `build_ms:build:<id>` record id. A v1 page
 //!   (no `feedVersion: 2`, no per-attempt id) leaves those rows unbilled: the
 //!   old `(app, kind, window)` MAX would silently drop builds, and a guess is
-//!   worse than an honest gap. The value is admission-to-terminal wall clock
+//!   worse than an honest gap. `value` stays admission-to-terminal wall clock
 //!   (queue and deploy included), so it is NOT the native install+build
-//!   counter: it is recorded for observability and a future true engine
-//!   measurement, never used for build-minutes admission or billing.
+//!   counter: it is recorded for observability, never used for build-minutes
+//!   admission or billing.
+//! - `builderMs` (`feedVersion: 3`) is the optional measured tenant
+//!   builder-stage time on the same stable `build_ms` attempt. `0` is a real
+//!   measurement, an absent field is unknown, and it is stored beside `value`
+//!   (never derived from it). It is observational: build-minutes admission
+//!   and billing still use native install+build time only.
 //! - counters (`requests`, `cpu_ms`, `log_bytes`) are stable per key; a
 //!   duplicate keeps the larger value, so a current-period total is the
 //!   monotone `SUM` of window values.
@@ -36,6 +41,12 @@
 //! `resumeCursor` (the last emitted row, present on every non-empty page
 //! including the final one) is the only cursor the consumer synthesizes
 //! from: v1 `nextCursor` is used when present, never a locally rebuilt key.
+//!
+//! A first page at a newer feed capability replays once from the source's
+//! default bounded lookback (Noite uses 24 h), so v2 per-attempt ids and v3
+//! measurements behind an already committed cursor are re-read. An empty
+//! replay still persists the capability, and the ids/cursor make repeats
+//! idempotent. Older history is not claimed.
 
 use std::collections::HashMap;
 
@@ -55,9 +66,11 @@ const RETAIN_DAYS: i64 = 35;
 /// complete sample while a project sleeps, so any sample older than this is
 /// unknown (it may describe bytes that have since changed).
 const FRESH_MS: i64 = 2 * 3_600_000;
-/// The newest page marker that certifies per-attempt record ids and
+/// The page marker that first certifies per-attempt record ids and
 /// `resumeCursor`. Absent marker = v1.
 const FEED_VERSION_V2: i64 = 2;
+/// Additive on v2: the optional measured `builderMs` on `build_ms` attempts.
+const FEED_VERSION_V3: i64 = 3;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +98,10 @@ struct UsageRecord {
     /// Exact sample time for `d1_bytes`; absent (stale) means unknown.
     #[serde(default)]
     sampled_at: Option<String>,
+    /// `build_ms` only (`feedVersion: 3`): persisted measured builder-stage
+    /// time. Absent = unknown, `0` = a real measurement.
+    #[serde(default)]
+    builder_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,12 +150,14 @@ pub async fn consume(
 
     for _ in 0..MAX_PAGES_PER_TICK {
         let mut page = fetch_page(noite, cursor.as_deref(), None).await?;
-        // First v2 page after a v1 life: replay once from the default window
-        // so builds completed before the cursor are re-read with ids.
-        if page.feed_version.unwrap_or(1) >= FEED_VERSION_V2
-            && stored_version.unwrap_or(0) < FEED_VERSION_V2
-            && cursor.is_some()
-        {
+        // First page at a newer capability after a committed cursor: replay
+        // once from the source's default lookback so records already behind
+        // the old cursor (v2 ids, then v3 builder measurements) are re-read.
+        if needs_upgrade_replay(
+            page.feed_version.unwrap_or(1),
+            stored_version.unwrap_or(0),
+            cursor.is_some(),
+        ) {
             cursor = None;
             page = fetch_page(noite, None, None).await?;
         }
@@ -236,12 +255,33 @@ fn merge_counts(into: &mut Counts, from: Counts) {
     into.ambiguous_builds += from.ambiguous_builds;
 }
 
+/// One cursor-less replay is due when the first page proves a newer
+/// capability than the last one persisted and a cursor already skips rows.
+/// v2 added per-attempt ids; v3 adds measured `builderMs`. The replay uses
+/// the source's default lookback (Noite: 24 h), so older history is not
+/// recovered and no month-scale backfill is claimed.
+fn needs_upgrade_replay(observed: i64, stored: i64, has_cursor: bool) -> bool {
+    has_cursor
+        && ((observed >= FEED_VERSION_V2 && stored < FEED_VERSION_V2)
+            || (observed >= FEED_VERSION_V3 && stored < FEED_VERSION_V3))
+}
+
 /// A v2 page must be internally complete before any row or checkpoint is
 /// committed: every record carries a stable id, `build_ms` ids name the
-/// attempt, and a non-empty page carries `resumeCursor`. A malformed page is
+/// attempt, and a non-empty page carries `resumeCursor`. v3 adds an optional
+/// nonnegative `builderMs`, only on a `build_ms` attempt. A malformed page is
 /// retried, never partially applied or certified fresh.
 fn validate_page(page: &UsagePage, version: i64) -> anyhow::Result<()> {
+    // A page that cannot certify v2 ids cannot carry v3's measured field
+    // either; accepting it would store a measurement without an attempt.
     if version < FEED_VERSION_V2 {
+        if page
+            .records
+            .iter()
+            .any(|record| record.builder_ms.is_some())
+        {
+            anyhow::bail!("usage feed v1 page carries builderMs without per-attempt ids");
+        }
         return Ok(());
     }
     for record in &page.records {
@@ -260,6 +300,19 @@ fn validate_page(page: &UsagePage, version: i64) -> anyhow::Result<()> {
         }
         if record.kind == "build_ms" && !record_id.starts_with("build_ms:") {
             anyhow::bail!("usage feed v2 build record {record_id} is not a build_ms id");
+        }
+        if let Some(builder_ms) = record.builder_ms {
+            if version < FEED_VERSION_V3 {
+                anyhow::bail!(
+                    "usage feed v{version} record {record_id} carries builderMs before v3"
+                );
+            }
+            if record.kind != "build_ms" {
+                anyhow::bail!("usage feed record {record_id} carries builderMs outside build_ms");
+            }
+            if builder_ms < 0 {
+                anyhow::bail!("usage feed build record {record_id} has a negative builderMs");
+            }
         }
     }
     if !page.records.is_empty() && page.resume_cursor.as_deref().is_none_or(str::is_empty) {
@@ -392,11 +445,14 @@ async fn apply_page(
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| format!("{}:{}:{}", record.kind, record.project, record.window)),
         };
+        let builder_ms = record
+            .builder_ms
+            .filter(|_| record.kind == "build_ms" && record_version >= FEED_VERSION_V3);
         sqlx::query(
             "INSERT INTO app_usage_record \
                (app_id, owner_id, project_id, kind, window, record_id, value, sampled_at, \
-                updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                builder_ms, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT(app_id, kind, window, record_id) DO UPDATE SET \
                value = CASE WHEN excluded.kind IN ('requests','cpu_ms','log_bytes','build_ms') \
                             THEN MAX(app_usage_record.value, excluded.value) \
@@ -404,6 +460,7 @@ async fn apply_page(
                sampled_at = CASE WHEN excluded.kind = 'd1_bytes' \
                                  THEN excluded.sampled_at \
                                  ELSE app_usage_record.sampled_at END, \
+               builder_ms = COALESCE(app_usage_record.builder_ms, excluded.builder_ms), \
                project_id = excluded.project_id, \
                updated_at = excluded.updated_at",
         )
@@ -415,6 +472,7 @@ async fn apply_page(
         .bind(&record_id)
         .bind(value)
         .bind(record.sampled_at.as_deref())
+        .bind(builder_ms)
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
@@ -696,6 +754,7 @@ mod tests {
             value,
             record_id: id.map(str::to_string),
             sampled_at: None,
+            builder_ms: None,
         }
     }
 
@@ -736,6 +795,374 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    async fn attempt(pool: &SqlitePool, record_id: &str) -> (i64, Option<i64>) {
+        sqlx::query_as("SELECT value, builder_ms FROM app_usage_record WHERE record_id = ?1")
+            .bind(record_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// `builderMs` rides a stable attempt: absent stays unknown, a measured
+    /// zero is real, a replay may fill an unknown value, and the first
+    /// measurement is immutable. The attempt's `value` keeps its wall-clock
+    /// meaning and is never derived from or replaced by `builderMs`.
+    #[tokio::test]
+    async fn builder_measurement_is_optional_zero_is_real_and_first_wins() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let window = "2026-12-10T01:00:00Z";
+        let id = "build_ms:deploy:d1";
+
+        // A v2 attempt carries only the wall value; the measurement is
+        // unknown, not zero.
+        apply(
+            &pool,
+            &[record("hosted-a1", "build_ms", window, 500, Some(id))],
+            1,
+            2,
+            None,
+        )
+        .await;
+        assert_eq!(attempt(&pool, id).await, (500, None));
+
+        // The first v3 replay fills the measurement beside the same value.
+        let mut measured = record("hosted-a1", "build_ms", window, 500, Some(id));
+        measured.builder_ms = Some(120);
+        apply(&pool, &[measured], 2, 3, None).await;
+        assert_eq!(attempt(&pool, id).await, (500, Some(120)));
+
+        // An older feed or an absent field replay cannot erase it.
+        apply(
+            &pool,
+            &[record("hosted-a1", "build_ms", window, 500, Some(id))],
+            3,
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(attempt(&pool, id).await, (500, Some(120)));
+        apply(
+            &pool,
+            &[record("hosted-a1", "build_ms", window, 500, Some(id))],
+            4,
+            2,
+            None,
+        )
+        .await;
+        assert_eq!(attempt(&pool, id).await, (500, Some(120)));
+
+        // A measured sub-millisecond stage is a real 0, distinct from an
+        // attempt with no measurement.
+        let mut zero = record(
+            "hosted-a1",
+            "build_ms",
+            window,
+            100,
+            Some("build_ms:build:b1"),
+        );
+        zero.builder_ms = Some(0);
+        apply(
+            &pool,
+            &[
+                zero,
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    window,
+                    90,
+                    Some("build_ms:build:b2"),
+                ),
+            ],
+            4,
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(attempt(&pool, "build_ms:build:b1").await, (100, Some(0)));
+        assert_eq!(
+            attempt(&pool, "build_ms:build:b2").await,
+            (90, None),
+            "an absent measurement is unknown, not zero"
+        );
+
+        // A contradictory measurement keeps the immutable first value; the
+        // wall value is untouched and sums stay exact.
+        let mut contradiction = record("hosted-a1", "build_ms", window, 500, Some(id));
+        contradiction.builder_ms = Some(999);
+        apply(&pool, &[contradiction], 5, 3, None).await;
+        assert_eq!(attempt(&pool, id).await, (500, Some(120)));
+        assert_eq!(build_total(&pool).await, 690);
+    }
+
+    #[test]
+    fn v3_builder_field_is_rejected_outside_a_stable_build_attempt() {
+        let mut outside = page(
+            vec![record(
+                "hosted-a1",
+                "requests",
+                "2026-12-10T01:00:00Z",
+                1,
+                Some("requests:hosted-a1:2026-12-10T01:00:00Z"),
+            )],
+            Some(3),
+        );
+        outside.resume_cursor = Some("pos".to_string());
+        outside.records[0].builder_ms = Some(5);
+        assert!(
+            validate_page(&outside, 3).is_err(),
+            "builderMs outside build_ms"
+        );
+
+        let mut negative = page(
+            vec![record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T01:00:00Z",
+                1,
+                Some("build_ms:deploy:d1"),
+            )],
+            Some(3),
+        );
+        negative.resume_cursor = Some("pos".to_string());
+        negative.records[0].builder_ms = Some(-1);
+        assert!(validate_page(&negative, 3).is_err(), "negative builderMs");
+
+        // The field is certified only by v3; v2/v1 pages carrying it are
+        // malformed instead of being silently read as measurements.
+        let mut v2 = negative.clone();
+        v2.records[0].builder_ms = Some(0);
+        assert!(validate_page(&v2, 2).is_err(), "builderMs before v3");
+        assert!(validate_page(&v2, 1).is_err(), "builderMs without ids");
+
+        // A measured zero on a v3 build attempt is valid.
+        let mut zero = v2;
+        zero.records[0].builder_ms = Some(0);
+        assert!(validate_page(&zero, 3).is_ok());
+    }
+
+    #[test]
+    fn capability_upgrades_replay_once_from_a_lookback() {
+        assert!(needs_upgrade_replay(2, 1, true), "v1 -> v2");
+        assert!(needs_upgrade_replay(3, 2, true), "v2 -> v3");
+        assert!(needs_upgrade_replay(3, 0, true), "v1 -> v3");
+        assert!(!needs_upgrade_replay(3, 3, true), "already v3");
+        assert!(!needs_upgrade_replay(2, 2, true), "already v2");
+        assert!(
+            !needs_upgrade_replay(3, 2, false),
+            "no committed cursor means no replay"
+        );
+        assert!(
+            !needs_upgrade_replay(4, 3, true),
+            "a newer unknown capability does not replay"
+        );
+    }
+
+    /// A local `/v2/usage` stub: records every query string, answers the
+    /// configured page for keyset requests and an empty page for `since`
+    /// (tail) requests.
+    async fn spawn_usage_stub(
+        page: serde_json::Value,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state_seen = seen.clone();
+        let app = axum::Router::new().route(
+            "/v2/usage",
+            axum::routing::get(move |uri: axum::http::Uri| {
+                let seen = state_seen.clone();
+                let page = page.clone();
+                async move {
+                    let query = uri.query().unwrap_or_default().to_string();
+                    let empty = query.contains("since=");
+                    seen.lock().expect("queries").push(query);
+                    if empty {
+                        axum::Json(serde_json::json!({"feedVersion": 3, "records": []}))
+                    } else {
+                        axum::Json(page)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind usage stub");
+        let addr = listener.local_addr().expect("usage stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn replay_requests(queries: &[String]) -> usize {
+        queries
+            .iter()
+            .filter(|query| !query.contains("cursor=") && !query.contains("since="))
+            .count()
+    }
+
+    /// The first v3 page after a committed v2 cursor replays once from the
+    /// source's default lookback, so an attempt already recorded by v2 picks
+    /// up its measurement. The replay is one-time across ticks and neither
+    /// the wall value nor the cursor is distorted.
+    #[tokio::test]
+    async fn v2_to_v3_replays_once_and_recovers_builder_measurements() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let window = "2026-12-10T01:00:00Z";
+        let id = "build_ms:deploy:d1";
+        apply(
+            &pool,
+            &[record("hosted-a1", "build_ms", window, 500, Some(id))],
+            1,
+            2,
+            None,
+        )
+        .await;
+        assert_eq!(attempt(&pool, id).await, (500, None));
+        sqlx::query("UPDATE noite_usage_cursor SET cursor = 'v2-cursor' WHERE id = 'noite'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let page = serde_json::json!({
+            "feedVersion": 3,
+            "records": [{
+                "project": "hosted-a1",
+                "kind": "build_ms",
+                "window": window,
+                "value": 500,
+                "recordId": id,
+                "builderMs": 120
+            }],
+            "resumeCursor": "v3-cursor"
+        });
+        let (base, seen) = spawn_usage_stub(page).await;
+        let noite = NoitePlatform::for_tests(&base);
+        let counts = consume(&pool, Some(&noite), 5).await.unwrap();
+        assert!(counts.records > 0);
+        assert_eq!(attempt(&pool, id).await, (500, Some(120)));
+        let checkpoint = load_checkpoint(&pool).await.unwrap();
+        assert_eq!(checkpoint.cursor.as_deref(), Some("v3-cursor"));
+        assert_eq!(checkpoint.feed_version, Some(3));
+
+        let queries = seen.lock().expect("queries").clone();
+        assert!(
+            queries[0].contains("cursor=v2"),
+            "the old committed cursor is tried first: {queries:?}"
+        );
+        assert_eq!(
+            replay_requests(&queries),
+            1,
+            "exactly one cursor-less replay: {queries:?}"
+        );
+        assert!(
+            queries[2].contains("since="),
+            "the tail follows the replay: {queries:?}"
+        );
+
+        // The next tick starts at the new cursor and must not replay again;
+        // the page is still at-least-once but the row is idempotent.
+        let counts = consume(&pool, Some(&noite), 6).await.unwrap();
+        assert!(counts.records > 0);
+        assert_eq!(attempt(&pool, id).await, (500, Some(120)));
+        assert_eq!(build_total(&pool).await, 500);
+        assert_eq!(
+            load_checkpoint(&pool).await.unwrap().cursor.as_deref(),
+            Some("v3-cursor")
+        );
+        let queries = seen.lock().expect("queries").clone();
+        assert_eq!(
+            replay_requests(&queries),
+            1,
+            "no second capability replay: {queries:?}"
+        );
+    }
+
+    /// An empty upgrade replay still persists the capability and keeps the
+    /// old cursor; a crash/restart that reruns the empty page does not loop
+    /// or invent rows.
+    #[tokio::test]
+    async fn empty_v3_replay_persists_capability_and_restart_does_not_replay() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        sqlx::query(
+            "INSERT INTO noite_usage_cursor (id, cursor, updated_at, feed_version) \
+             VALUES ('noite', 'old-cursor', 0, 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let empty = serde_json::json!({"feedVersion": 3, "records": []});
+        let (base, seen) = spawn_usage_stub(empty).await;
+        let noite = NoitePlatform::for_tests(&base);
+        consume(&pool, Some(&noite), 10).await.unwrap();
+        let checkpoint = load_checkpoint(&pool).await.unwrap();
+        assert_eq!(checkpoint.cursor.as_deref(), Some("old-cursor"));
+        assert_eq!(checkpoint.feed_version, Some(3));
+        assert_eq!(replay_requests(&seen.lock().expect("queries")), 1);
+
+        // Restart: the marker is now v3, so the same empty page is not
+        // replayed and nothing is fabricated.
+        consume(&pool, Some(&noite), 11).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        let checkpoint = load_checkpoint(&pool).await.unwrap();
+        assert_eq!(checkpoint.cursor.as_deref(), Some("old-cursor"));
+        assert_eq!(checkpoint.feed_version, Some(3));
+        assert_eq!(replay_requests(&seen.lock().expect("queries")), 1);
+    }
+
+    /// A page with a valid record and an invalid `builderMs` is refused
+    /// whole: no record, page audit row or cursor checkpoint commits.
+    #[tokio::test]
+    async fn invalid_builder_field_commits_no_partial_page_or_cursor() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let page = serde_json::json!({
+            "feedVersion": 3,
+            "records": [
+                {
+                    "project": "hosted-a1",
+                    "kind": "build_ms",
+                    "window": "2026-12-10T01:00:00Z",
+                    "value": 500,
+                    "recordId": "build_ms:deploy:ok",
+                    "builderMs": 120
+                },
+                {
+                    "project": "hosted-a1",
+                    "kind": "requests",
+                    "window": "2026-12-10T01:00:00Z",
+                    "value": 1,
+                    "recordId": "requests:hosted-a1:2026-12-10T01:00:00Z",
+                    "builderMs": 9
+                }
+            ],
+            "resumeCursor": "bad-page"
+        });
+        let (base, _seen) = spawn_usage_stub(page).await;
+        let noite = NoitePlatform::for_tests(&base);
+        let err = consume(&pool, Some(&noite), 20).await.unwrap_err();
+        assert!(err.to_string().contains("outside build_ms"), "{err}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        let pages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM noite_usage_page")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(pages, 0);
+        let checkpoint = load_checkpoint(&pool).await.unwrap();
+        assert_eq!(checkpoint.cursor, None);
+        assert_eq!(checkpoint.feed_version, None);
     }
 
     #[tokio::test]
