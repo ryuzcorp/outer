@@ -22,11 +22,14 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use outer::access::AccessKey;
 use outer::age::AgeKey;
-use outer::config::EdgeAuthConfig;
+use outer::config::{CrawlConfig, EdgeAuthConfig};
+use outer::moderation::crawl::{self, HostedCrawl};
+use outer::moderation::jev::{JevClient, JevConfig};
 use outer::platform::edge;
 use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
 use sqlx::SqlitePool;
@@ -41,10 +44,67 @@ struct Fixture {
     edge_http: String,
     host: String,
     preview_host: String,
+    base_domain: String,
+    slug: String,
+    project_id: String,
+    ready_url: String,
+    noite_api: String,
+    grant_file: PathBuf,
     expected_bind: String,
     trusted_uid: u32,
+    ingress: Arc<EdgeIngress>,
+    jev: JevClient,
+    _jev: JevStandIn,
     _socket: tokio::task::JoinHandle<()>,
     _ingress: tokio::task::JoinHandle<()>,
+}
+
+/// A local Cloudflare AI Gateway stand-in that answers every question clean.
+/// The edge, the crawler and the database are real; only the classifier's
+/// network endpoint is local, as in the publish-gate lane.
+struct JevStandIn {
+    base_url: String,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+async fn start_jev() -> JevStandIn {
+    use axum::body::Bytes;
+    use axum::routing::post;
+    use axum::Router;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/{*rest}",
+        post(|body: Bytes| async move {
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let questions = value
+                .pointer("/input/questions")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let mut answers = serde_json::Map::new();
+            for (qid, question) in &questions {
+                let value = if question.get("type").and_then(|t| t.as_str()) == Some("score") {
+                    serde_json::json!({"type": "score", "score": 0.0})
+                } else {
+                    serde_json::json!({"type": "noul", "noul": 0.01})
+                };
+                answers.insert(qid.clone(), value);
+            }
+            axum::Json(serde_json::json!({
+                "success": true,
+                "errors": [],
+                "result": {"answers": answers, "usage": {}},
+            }))
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    JevStandIn {
+        base_url: format!("http://{addr}"),
+        _task: task,
+    }
 }
 
 fn env(name: &str) -> String {
@@ -66,6 +126,8 @@ async fn setup() -> Option<Fixture> {
     let slug = env("OUTER_NOITE_EDGE_SLUG");
     let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
     let ready_url = env("OUTER_NOITE_EDGE_READY");
+    let noite_api = env("OUTER_NOITE_EDGE_API");
+    let grant_file = PathBuf::from(env("OUTER_NOITE_EDGE_GRANT_FILE"));
     let expected_bind = env("OUTER_NOITE_EDGE_EXPECT_BIND");
     let trusted_uid: u32 = env("OUTER_NOITE_EDGE_EXPECT_UID")
         .parse()
@@ -92,7 +154,7 @@ async fn setup() -> Option<Fixture> {
     // A mismatched expectation must never be accepted from the same live
     // proof: this is the fail-closed half of the attestation.
     let wrong_bind = EdgeIngress::new(EdgeIngressConfig {
-        ready_url,
+        ready_url: ready_url.clone(),
         expected_bind: "127.0.0.1:1".to_string(),
         trusted_uid,
     });
@@ -150,7 +212,7 @@ async fn setup() -> Option<Fixture> {
         },
         pool.clone(),
         base_domain.clone(),
-        base_domain,
+        base_domain.clone(),
         Some(AccessKey::derive("outer-edge-contract-access")),
         Some(AgeKey::derive("outer-edge-contract-age")),
         Some(ingress.clone()),
@@ -169,6 +231,15 @@ async fn setup() -> Option<Fixture> {
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
+    let jev_stand_in = start_jev().await;
+    let mut jev_config = JevConfig::new(
+        "edge-crawl".to_string(),
+        "edge-crawl-token".to_string(),
+        "outer".to_string(),
+    );
+    jev_config.api_base = jev_stand_in.base_url.clone();
+    jev_config.timeout = Duration::from_millis(500);
+    let jev = JevClient::new(jev_config).expect("crawl classifier client");
     Some(Fixture {
         pool,
         _db: db,
@@ -176,8 +247,17 @@ async fn setup() -> Option<Fixture> {
         edge_http,
         host,
         preview_host,
+        base_domain,
+        slug,
+        project_id,
+        ready_url,
+        noite_api,
+        grant_file,
         expected_bind,
         trusted_uid,
+        ingress,
+        jev,
+        _jev: jev_stand_in,
         _socket: handle,
         _ingress: ingress_task,
     })
@@ -280,7 +360,15 @@ impl Fixture {
         let res = req.send().await.expect("edge request");
         let status = res.status();
         let headers = res.headers().clone();
-        let body = res.bytes().await.expect("edge body").to_vec();
+        let body = match res.bytes().await {
+            Ok(body) => body.to_vec(),
+            Err(err) => panic!(
+                "edge body for {path} failed: {err}; status={status}, \
+                 content-type={:?}, content-length={:?}",
+                bounded_header(&headers, "content-type"),
+                bounded_header(&headers, "content-length"),
+            ),
+        };
         (status, headers, body)
     }
 
@@ -291,6 +379,175 @@ impl Fixture {
     ) -> (reqwest::StatusCode, reqwest::header::HeaderMap, Vec<u8>) {
         self.request(reqwest::Method::GET, host, path, &[], None)
             .await
+    }
+
+    async fn app(&self, id: &str) -> outer::apps::App {
+        outer::apps::get_by_id(&self.pool, id)
+            .await
+            .expect("read app row")
+            .expect("app row exists")
+    }
+
+    async fn set_moderation(&self, state: &str) {
+        sqlx::query("UPDATE app SET moderation_state = ? WHERE id = 'app-edge'")
+            .bind(state)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn moderation_state(&self, id: &str) -> String {
+        sqlx::query_scalar("SELECT moderation_state FROM app WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// `(verdict, findings, scores)` for the app's crawl check rows, oldest
+    /// first. The crawl owns these rows; the surrounding edge decisions do
+    /// not write any.
+    async fn crawl_rows(&self, id: &str) -> Vec<(String, Option<String>, Option<String>)> {
+        sqlx::query_as(
+            "SELECT verdict, findings, scores FROM moderation_check \
+             WHERE app_id = ?1 AND stage = 'crawl' ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn last_crawl_at(&self, id: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT last_crawl_at FROM app WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// The production hosted crawl wiring: the same live `Arc<EdgeIngress>`
+    /// the edge decision server was started with, the fixture's loopback
+    /// edge origin and the app's public domain.
+    fn hosted(&self) -> HostedCrawl {
+        HostedCrawl {
+            edge_base: self.edge_http.clone(),
+            apps_domain: self.base_domain.clone(),
+            edge_ready: Some(self.ingress.clone()),
+        }
+    }
+
+    /// Run the production public crawl path (`fetch_for` selection plus
+    /// `crawl_app_at`) for one hosted app.
+    async fn crawl_hosted(
+        &self,
+        app: &outer::apps::App,
+        now: i64,
+    ) -> (crawl::CrawlResult, crawl::CrawlEffects) {
+        assert_eq!(
+            app.platform,
+            outer::platform::PlatformKind::Noite,
+            "hosted crawl fixture app must be a hosted row"
+        );
+        let hosted = self.hosted();
+        let cfg = CrawlConfig {
+            hosted: true,
+            ..CrawlConfig::default()
+        };
+        let (fetch, root) = crawl::fetch_for(app, Some(&hosted), cfg.page_timeout)
+            .expect("a proven ingress must select the hosted fetcher");
+        assert_eq!(
+            root,
+            format!("https://{}.{}/", app.slug, self.base_domain),
+            "the crawl root is the app's public host"
+        );
+        crawl::crawl_app_at(&self.pool, app, &fetch, Some(&self.jev), &cfg, now, &root)
+            .await
+            .expect("hosted crawl")
+    }
+
+    /// A non-app route (gate, state page, refusal or unknown host) must be a
+    /// definite no-evidence answer: `Error`, no fetched pages, no check row,
+    /// no watermark move and no moderation transition.
+    async fn assert_no_crawl_evidence(&self, id: &str, now: i64, expected_state: &str) {
+        let rows_before = self.crawl_rows(id).await.len();
+        let at_before = self.last_crawl_at(id).await;
+        let app = self.app(id).await;
+        let (result, effects) = self.crawl_hosted(&app, now).await;
+        assert_eq!(
+            result.verdict,
+            crawl::CrawlVerdict::Error,
+            "{id} answered with non-app content; a crawl must not read it as clean"
+        );
+        assert_eq!(result.pages_crawled, 0);
+        assert!(result.findings.is_empty());
+        assert!(!result.skipped_unchanged);
+        assert!(effects.email_to.is_none(), "no evidence, no owner mail");
+        assert!(!effects.stop_fleet);
+        assert!(!effects.purge_host);
+        assert_eq!(
+            self.crawl_rows(id).await.len(),
+            rows_before,
+            "{id} must not gain a crawl check row from non-app content"
+        );
+        assert_eq!(
+            self.last_crawl_at(id).await,
+            at_before,
+            "{id}'s crawl watermark must not advance on non-app content"
+        );
+        assert_eq!(
+            self.moderation_state(id).await,
+            expected_state,
+            "{id} must not lift or change moderation state from non-app content"
+        );
+    }
+
+    /// PUT one Noite project state through the real API with the fixture's
+    /// service grant (`instance:state`). Returns once accepted.
+    async fn noite_set_state(&self, state: &str) {
+        let bearer = std::fs::read_to_string(&self.grant_file).expect("grant file");
+        let res = self
+            .client
+            .put(format!(
+                "{}/v2/projects/{}/state",
+                self.noite_api.trim_end_matches('/'),
+                self.project_id
+            ))
+            .bearer_auth(bearer.trim())
+            .header("idempotency-key", format!("outer-edge-crawl-state-{state}"))
+            .json(&serde_json::json!({ "state": state }))
+            .send()
+            .await
+            .expect("noite state write");
+        let status = res.status();
+        // The state view carries no credential, but keep the diagnostic
+        // bounded: this helper never prints the grant or the full body.
+        let body: String = res
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(256)
+            .collect();
+        assert!(
+            status.is_success(),
+            "noite state {state} was refused: {status} {body}"
+        );
+    }
+
+    /// Poll the public host until the edge serves `want`, so a state change
+    /// is observed on the wire rather than assumed from the API reply.
+    async fn wait_edge_status(&self, host: &str, want: reqwest::StatusCode) -> String {
+        let mut last = String::new();
+        for _ in 0..120 {
+            let (status, _, body) = self.get(host, "/").await;
+            if status == want {
+                return body_text(&body);
+            }
+            last = format!("{status} {}", body_text(&body));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("host {host} never answered {want}; last {last}");
     }
 }
 
@@ -305,6 +562,16 @@ fn set_cookie(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
 
 fn body_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// One response header value for diagnostics, bounded. The request helper
+/// deliberately never prints the full header map: unlock responses carry
+/// fixture cookies and auth material.
+fn bounded_header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(120).collect())
 }
 
 #[tokio::test]
@@ -508,8 +775,203 @@ async fn real_wire_edge_auth_contract() {
     let ws_status = websocket_echo(&f.edge_http, &f.host, "/ws").await;
     assert!(ws_status, "WebSocket upgrade/echo failed");
 
+    // 9. After-live hosted crawl over the same real wire. The crawler uses
+    //    the production `fetch_for`/`crawl_app_at` path with the same live
+    //    `Arc<EdgeIngress>` the decision server above was started with.
+    f.set_gate("open", None, false).await;
+    f.set_state("running").await;
+    f.set_moderation("ok").await;
+    let app = f.app("app-edge").await;
+    assert!(
+        f.crawl_rows("app-edge").await.is_empty(),
+        "no crawl may have run before the crawl contract"
+    );
+    assert_eq!(f.last_crawl_at("app-edge").await, None);
+
+    // 9a. The deployed worker is real app content: HTML with visible text
+    //     and exactly one crawlable same-origin link. The cross-origin link
+    //     is present but must never become a fetch target.
+    let (status, headers, body) = f.get(&f.host, "/").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/html"),
+        "the crawl's evidence must be app HTML, got {content_type:?}"
+    );
+    let html = body_text(&body);
+    assert!(html.contains("outer data fixture"), "{html}");
+    assert!(html.contains("https://cross-origin.invalid/away"), "{html}");
+    let page_url = url::Url::parse(&format!("https://{}/", f.host)).unwrap();
+    let report = crawl::extract_page(&html, &page_url, &[]);
+    assert_eq!(
+        report.links,
+        vec!["/about".to_string()],
+        "only same-origin links are crawl targets"
+    );
+    assert!(report
+        .texts
+        .iter()
+        .any(|line| line.contains("outer data fixture")));
+    assert!(!report.has_credential_field);
+
+    // 9b. Ungated live app: the production crawl follows the link, classifies
+    //     both real pages, and records clean evidence plus a watermark.
+    let (result, effects) = f.crawl_hosted(&app, 10_000).await;
+    assert_eq!(result.verdict, crawl::CrawlVerdict::Pass);
+    assert_eq!(result.pages_crawled, 2, "root plus /about");
+    assert!(result.findings.is_empty());
+    assert!(!result.skipped_unchanged);
+    assert!(effects.email_to.is_none());
+    assert!(!effects.stop_fleet);
+    assert!(!effects.purge_host);
+    let rows = f.crawl_rows("app-edge").await;
+    assert_eq!(rows.len(), 1, "one crawl check row");
+    assert_eq!(rows[0].0, "pass");
+    assert_eq!(
+        rows[0].1.as_deref(),
+        Some("[]"),
+        "a clean crawl has no findings"
+    );
+    let scores: serde_json::Value =
+        serde_json::from_str(rows[0].2.as_deref().expect("crawl scores")).unwrap();
+    assert_eq!(scores["pages"], serde_json::json!(["/", "/about"]));
+    assert!(
+        scores["pages_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64),
+        "the crawl records a page-set hash: {scores}"
+    );
+    assert_eq!(f.last_crawl_at("app-edge").await, Some(10_000));
+    assert_eq!(f.moderation_state("app-edge").await, "ok");
+
+    // 9c. The identical page set only advances the watermark: no second
+    //     check row and no classifier re-run.
+    let (result, _) = f.crawl_hosted(&app, 11_000).await;
+    assert_eq!(result.verdict, crawl::CrawlVerdict::Pass);
+    assert!(result.skipped_unchanged);
+    assert_eq!(result.pages_crawled, 2);
+    assert_eq!(f.crawl_rows("app-edge").await.len(), 1);
+    assert_eq!(f.last_crawl_at("app-edge").await, Some(11_000));
+
+    // 9d. A real unproven ingress handle refuses the crawl before any dial.
+    //     The wire is a loopback listener that would count a connection.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_base = format!("http://{}", listener.local_addr().unwrap());
+    let wrong_bind = EdgeIngress::new(EdgeIngressConfig {
+        ready_url: f.ready_url.clone(),
+        expected_bind: "127.0.0.1:1".to_string(),
+        trusted_uid: f.trusted_uid,
+    });
+    assert!(
+        wrong_bind.probe().await.is_err(),
+        "Noite's live proof cannot attest a different bind"
+    );
+    let unproven = HostedCrawl {
+        edge_base: dead_base.clone(),
+        apps_domain: f.base_domain.clone(),
+        edge_ready: Some(wrong_bind),
+    };
+    assert!(
+        crawl::fetch_for(&app, Some(&unproven), Duration::from_secs(5)).is_none(),
+        "an unproven ingress must select no fetcher"
+    );
+    let no_handle = HostedCrawl {
+        edge_base: dead_base,
+        apps_domain: f.base_domain.clone(),
+        edge_ready: None,
+    };
+    assert!(
+        crawl::fetch_for(&app, Some(&no_handle), Duration::from_secs(5)).is_none(),
+        "a missing handle must select no fetcher"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err(),
+        "a crawl without a live proof must not open a connection"
+    );
+
+    // 9e. Outer's held row is a real refusal, not app content. A held app
+    //     never lifts by crawl and its watermark does not move.
+    f.set_moderation("held").await;
+    let (status, _, body) = f.get(&f.host, "/").await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        body_text(&body).contains("This app is unavailable"),
+        "{}",
+        body_text(&body)
+    );
+    f.assert_no_crawl_evidence("app-edge", 12_000, "held").await;
+    f.set_moderation("ok").await;
+
+    // 9f. A Noite-held route answers its state page before any fleet content;
+    //     the crawl must not read it as clean evidence either.
+    f.noite_set_state("held").await;
+    let state_body = f
+        .wait_edge_status(&f.host, reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        .await;
+    assert!(
+        !state_body.contains("outer data fixture"),
+        "a Noite state page is not app content: {state_body}"
+    );
+    f.assert_no_crawl_evidence("app-edge", 13_000, "ok").await;
+    f.noite_set_state("active").await;
+    f.wait_edge_status(&f.host, reqwest::StatusCode::OK).await;
+
+    // 9g. The two visitor gates are separate crawl cases. The crawl carries
+    //     no cookie, so it meets the real challenge on the unauthenticated
+    //     route and must record nothing for either.
+    f.set_gate("pin", Some(PIN), false).await;
+    let (status, _, body) = f.get(&f.host, "/").await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    assert!(body_text(&body).contains("This app is private"));
+    f.assert_no_crawl_evidence("app-edge", 14_000, "ok").await;
+
+    // Adults-only with the PIN off: the crawl's own unauthenticated request
+    // answers the real 451 interstitial (the signed policy in this row), not
+    // a fabricated response, and the production crawl still sees no app
+    // evidence, check row, watermark move or lift.
+    f.set_gate("open", None, true).await;
+    let (status, _, body) = f.get(&f.host, "/").await;
+    assert_eq!(status, reqwest::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert!(
+        body_text(&body).contains("This app is for adults (18+)"),
+        "{}",
+        body_text(&body)
+    );
+    f.assert_no_crawl_evidence("app-edge", 15_000, "ok").await;
+    f.set_gate("open", None, false).await;
+
+    // 9h. An unknown host is a definite 404 fallback, not a clean page. A
+    //     200 fallback here would fail this assertion instead of passing the
+    //     crawl, which is exactly the defect the test must catch.
+    sqlx::query(
+        "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, visibility, \
+         last_activity_at, created_at, last_deploy_sha, platform) \
+         VALUES ('app-absent', ?, 'a1', 200002, 39002, 49002, 'public', 0, 1000, \
+         '0123456789abcdef0123456789abcdef01234567', 'noite')",
+    )
+    .bind(format!("{}-absent", f.slug))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let absent = f.app("app-absent").await;
+    let absent_host = format!("{}.{}", absent.slug, f.base_domain);
+    let (status, _, body) = f.get(&absent_host, "/").await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::NOT_FOUND,
+        "an unrecognized hosted route must not answer 200: {}",
+        body_text(&body)
+    );
+    assert!(!body_text(&body).contains("outer data fixture"));
+    f.assert_no_crawl_evidence("app-absent", 16_000, "ok").await;
+
     println!(
-        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache OK",
+        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache, hosted crawl pass/no-evidence OK",
         f.expected_bind, f.trusted_uid, f.preview_host
     );
 }

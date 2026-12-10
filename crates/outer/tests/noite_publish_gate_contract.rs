@@ -339,8 +339,10 @@ fn fixture_source(marker: &str) -> String {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../e2e/noite-data-fixture/index.ts"),
     )
     .expect("read fixture index.ts");
+    // The fixture's default route is now the crawl's HTML evidence; swap
+    // its final response for the marker page this test deploys.
     original.replace(
-        "return new Response(\"outer data fixture\\n\");",
+        "return html(homePage());",
         &format!("return new Response(\"{marker}\\n\");"),
     )
 }

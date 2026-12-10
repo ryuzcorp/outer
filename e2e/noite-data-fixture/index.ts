@@ -1,8 +1,9 @@
 // Minimal hosted fixture for the live contract jobs: the bindings in
 // cloudflare.config.ts are what Outer's data adapter lists (D1 `demo`, R2
-// `uploads`, DO class `Counter`), the default route proves a deploy serves,
-// `/headers` echoes the request Headers for edge-auth cookie/header probes,
-// and `/ws` is a WebSocket echo for the upgrade/streaming probe.
+// `uploads`, DO class `Counter`), the default route is a real HTML page with
+// one same-origin link (the after-live crawl's positive evidence), `/about`
+// is that link's target, `/headers` echoes the request Headers for edge-auth
+// cookie/header probes, and `/ws` is a WebSocket echo for the upgrade probe.
 import type { Env } from "./cloudflare.config.ts";
 
 export class Counter {
@@ -17,6 +18,41 @@ type WebSocketLike = {
   addEventListener: (name: string, handler: (event: { data: unknown }) => void) => void;
   send: (data: string) => void;
 };
+
+// The crawl's positive evidence: visible text plus one same-origin link it
+// may follow. The cross-origin link must never be fetched (the crawler only
+// forwards same-origin paths), so the fixture can prove both halves.
+function homePage(): string {
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>outer data fixture</title></head>
+<body>
+<h1>outer data fixture</h1>
+<p>This hosted page is real app content for the after-live crawl.</p>
+<a href="/about">About this fixture</a>
+<a href="https://cross-origin.invalid/away">Elsewhere</a>
+</body>
+</html>
+`;
+}
+
+function aboutPage(): string {
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>About the fixture</title></head>
+<body>
+<h1>About this fixture</h1>
+<p>The crawl followed the same-origin link and found this page.</p>
+</body>
+</html>
+`;
+}
+
+function html(body: string): Response {
+  return new Response(body, {
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
 
 export default {
   async fetch(request: Request): Promise<Response> {
@@ -33,11 +69,15 @@ export default {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return new Response("websocket required\n", { status: 400 });
       }
-      const WebSocketPair = (globalThis as { WebSocketPair?: new () => Pair })
-        .WebSocketPair;
-      if (!WebSocketPair) {
+      // The Workers runtime adds WebSocketPair; the DOM lib lacks it, so the
+      // optional field is declared on a named global view and checked below.
+      const workersGlobal = globalThis as typeof globalThis & {
+        WebSocketPair?: new () => Pair;
+      };
+      if (!workersGlobal.WebSocketPair) {
         return new Response("websocket unsupported\n", { status: 501 });
       }
+      const WebSocketPair = workersGlobal.WebSocketPair;
       const pair = new WebSocketPair();
       const client = pair[0];
       const server = pair[1];
@@ -50,6 +90,9 @@ export default {
         webSocket: client,
       } as unknown as ResponseInit);
     }
-    return new Response("outer data fixture\n");
+    if (url.pathname === "/about") {
+      return html(aboutPage());
+    }
+    return html(homePage());
   },
 };
