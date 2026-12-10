@@ -180,9 +180,11 @@ PY
     # it. A two-level host here means the image under test predates flat
     # previews and cannot exercise the current contract.
     case "$preview_host" in
-      *.*.*) echo "preview host $preview_host is not the flat canonical label" >&2; exit 1 ;;
+      *."$base_domain") label="${preview_host%."$base_domain"}" ;;
+      *) echo "preview host $preview_host is not under $base_domain" >&2; exit 1 ;;
     esac
-    case "$preview_host" in
+    case "$label" in
+      *.*|"") echo "preview host $preview_host is not one flat label" >&2; exit 1 ;;
       *-p-*) : ;;
       *) echo "preview host $preview_host has no flat -p- label" >&2; exit 1 ;;
     esac
