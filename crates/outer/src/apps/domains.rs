@@ -246,7 +246,8 @@ pub async fn stored_for_app(
     app_id: &str,
 ) -> Result<Option<StoredDomain>, DomainError> {
     sqlx::query_as::<_, StoredDomain>(
-        "SELECT hostname, app_id, cf_custom_hostname_id, status, created_at FROM app_domain WHERE app_id = ?1",
+        "SELECT hostname, app_id, cf_custom_hostname_id, status, created_at \
+         FROM app_domain WHERE app_id = ?1 ORDER BY created_at, rowid LIMIT 1",
     )
     .bind(app_id)
     .fetch_optional(pool)
@@ -306,6 +307,7 @@ pub async fn add_domain(
                         existing.hostname
                     )));
                 }
+                claim_adoption_allowed(pool, &app.id, &hostname, &existing).await?;
                 (existing, CreateOrigin::Adopted)
             }
             Ok(None) => (
@@ -394,6 +396,65 @@ pub async fn add_domain(
     ))
 }
 
+/// Decide whether a found Cloudflare claim may be adopted by this app.
+///
+/// A tagged claim is only adoptable by the app it names. A legacy untagged
+/// claim may be an earlier attempt of ours, but only when no other app
+/// already holds a settled row or another armed add for the same hostname;
+/// anything ambiguous stays `Busy` with the intent armed.
+async fn claim_adoption_allowed(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    hostname: &str,
+    existing: &CustomHostname,
+) -> Result<(), DomainError> {
+    match existing.outer_app.as_deref() {
+        Some(owner) if owner == app_id => Ok(()),
+        Some(owner) => {
+            tracing::warn!(
+                hostname = %hostname,
+                intent_app = %app_id,
+                claim_app = %owner,
+                "custom-domain resume found another app's tagged claim; intent stays armed"
+            );
+            Err(DomainError::Busy(format!(
+                "the existing custom hostname for {hostname:?} belongs to another app; an operator must resolve it"
+            )))
+        }
+        None => {
+            let other_row: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM app_domain WHERE hostname = ?1 AND app_id <> ?2 LIMIT 1",
+            )
+            .bind(hostname)
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+            let other_intent: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM app_domain_intent                  WHERE hostname = ?1 AND app_id <> ?2 AND operation = 'add' LIMIT 1",
+            )
+            .bind(hostname)
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+            if other_row.is_some() || other_intent.is_some() {
+                tracing::warn!(
+                    hostname = %hostname,
+                    intent_app = %app_id,
+                    other_row = other_row.is_some(),
+                    other_intent = other_intent.is_some(),
+                    "legacy untagged claim is ambiguous; intent stays armed"
+                );
+                return Err(DomainError::Busy(format!(
+                    "the existing custom hostname for {hostname:?} is ambiguous; an operator must resolve it"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Whether the Cloudflare claim behind a settlement was created by this
 /// attempt or adopted from an earlier lost acknowledgement. Only our own
 /// create may be compensated with a delete.
@@ -423,7 +484,7 @@ async fn create_or_release(
     intent: &DomainIntent,
     hostname: &str,
 ) -> Result<CustomHostname, DomainError> {
-    match cf.create(hostname).await {
+    match cf.create(hostname, intent.app_id()).await {
         Ok(created) => Ok(created),
         Err(err) => {
             let no_effect = cf_proven_no_effect(&err);
@@ -827,8 +888,63 @@ pub async fn remove_all_for_app(
     operation_id: &str,
 ) -> Result<u64, DomainError> {
     verify_purge_admission(pool, app_id, operation_id).await?;
+    // An add whose acknowledgement was lost has an armed intent but no
+    // app_domain row. Resolve it under the same purge before the row pass:
+    // adopt/delete only a claim tagged to this app, and clear the intent
+    // only after a definite lookup and (when present) an acknowledged
+    // delete.
+    let add_intents: Vec<String> = sqlx::query_scalar(
+        "SELECT hostname FROM app_domain_intent          WHERE app_id = ?1 AND operation = 'add' ORDER BY armed_at, rowid",
+    )
+    .bind(app_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    for hostname in add_intents {
+        let Some(cf) = cf else {
+            return Err(DomainError::Unavailable(
+                "an armed custom-domain add cannot be resolved without a Cloudflare zone"
+                    .to_string(),
+            ));
+        };
+        let intent = data_intent::resume_domain_add_purge(pool, app_id, &hostname, operation_id)
+            .await
+            .map_err(|err| arm_error_id(app_id, err, None))?;
+        match cf.find_by_hostname(&hostname).await {
+            Ok(Some(claim)) => {
+                if claim.outer_app.as_deref() != Some(app_id) {
+                    tracing::warn!(
+                        hostname = %hostname,
+                        app = %app_id,
+                        claim_app = ?claim.outer_app,
+                        "purge found an add intent whose Cloudflare claim is not tagged to this app; intent stays armed"
+                    );
+                    return Err(DomainError::Busy(format!(
+                        "the custom hostname {hostname:?} is not tagged to this app; an operator must resolve it before the purge"
+                    )));
+                }
+                if let Err(err) = cf.delete(&claim.id).await {
+                    return Err(map_cf(err));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    hostname = %hostname,
+                    app = %app_id,
+                    error = %format!("{err:#}"),
+                    "purge add-intent lookup failed; intent stays armed"
+                );
+                return Err(DomainError::Busy(format!(
+                    "could not verify the pending custom hostname {hostname:?} at Cloudflare; retry the purge"
+                )));
+            }
+        }
+        settle_add_intent_purge(pool, &intent, operation_id).await?;
+    }
     let rows: Vec<StoredDomain> = sqlx::query_as::<_, StoredDomain>(
-        "SELECT hostname, app_id, cf_custom_hostname_id, status, created_at FROM app_domain WHERE app_id = ?1",
+        "SELECT hostname, app_id, cf_custom_hostname_id, status, created_at \
+         FROM app_domain WHERE app_id = ?1 ORDER BY created_at, rowid",
     )
     .bind(app_id)
     .fetch_all(pool)
@@ -872,7 +988,8 @@ pub async fn strip_domains_for_demotion(
     app_id: &str,
 ) -> Result<u64, DomainError> {
     let rows: Vec<StoredDomain> = sqlx::query_as::<_, StoredDomain>(
-        "SELECT hostname, app_id, cf_custom_hostname_id, status, created_at FROM app_domain WHERE app_id = ?1",
+        "SELECT hostname, app_id, cf_custom_hostname_id, status, created_at \
+         FROM app_domain WHERE app_id = ?1 ORDER BY created_at, rowid",
     )
     .bind(app_id)
     .fetch_all(pool)
@@ -905,6 +1022,39 @@ pub async fn strip_domains_for_demotion(
         removed += 1;
     }
     Ok(removed)
+}
+
+/// Clear one armed add intent after its purge lookup/deletion settled.
+/// No `app_domain` row exists for an unsettled add; the intent itself is
+/// the only identity to clear, under the same purge marker check.
+async fn settle_add_intent_purge(
+    pool: &sqlx::SqlitePool,
+    intent: &DomainIntent,
+    operation_id: &str,
+) -> Result<(), DomainError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(internal)?;
+    if !purge_markers(&mut tx, intent.app_id(), operation_id)
+        .await
+        .map_err(internal)?
+    {
+        tx.rollback().await.map_err(internal)?;
+        return Err(DomainError::Busy(format!(
+            "app {:?} changed while its pending custom-domain add was being resolved; retry the purge",
+            intent.app_id()
+        )));
+    }
+    if !data_intent::clear_domain_conn(&mut tx, intent)
+        .await
+        .map_err(internal)?
+    {
+        tx.rollback().await.map_err(internal)?;
+        return Err(internal(anyhow::anyhow!(
+            "domain add intent {:?} vanished while settling a purge",
+            intent.intent_id()
+        )));
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(())
 }
 
 async fn verify_purge_admission(
@@ -1062,6 +1212,7 @@ fn map_cf(err: crate::cloudflare::CfError) -> DomainError {
 mod tests {
     use super::*;
     use crate::cloudflare::fake_saas::FakeSaaS;
+    use serde_json::json;
 
     /// Cloudflare's own refusal of a hostname (HTTP 400, e.g. a reserved
     /// domain) is the caller's input problem: `invalid_argument` with
@@ -1456,7 +1607,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cf.create("shop.example.com").await.unwrap();
+        cf.create("shop.example.com", &app.id).await.unwrap();
         assert_eq!(fake.calls("POST").len(), 1);
 
         let view = add_domain(
@@ -1618,7 +1769,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cf.create("shop.example.com").await.unwrap();
+        cf.create("shop.example.com", &app.id).await.unwrap();
         crate::apps::lifecycle::admit(
             &pool,
             &app.id,
@@ -1647,6 +1798,536 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+    }
+
+    async fn second_app(pool: &sqlx::SqlitePool, id: &str, slug: &str) -> crate::apps::App {
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, visibility, \
+             last_activity_at, created_at) \
+             VALUES (?1, ?2, 'u-ana', 200002, 21002, 31002, 'unlisted', 0, 0)",
+        )
+        .bind(id)
+        .bind(slug)
+        .execute(pool)
+        .await
+        .unwrap();
+        crate::apps::get_by_slug(pool, slug).await.unwrap().unwrap()
+    }
+
+    async fn untagged_claim(fake: &FakeSaaS, hostname: &str) -> CustomHostname {
+        fake.state
+            .lock()
+            .unwrap()
+            .created
+            .insert(hostname.to_string(), format!("cf-{hostname}"));
+        fake.cf().find_by_hostname(hostname).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cross_app_tagged_claim_is_not_adopted() {
+        let (_dir, pool) = pool().await;
+        let a = app(&pool, "app-a", "groceries", "ana").await;
+        let b = second_app(&pool, "app-b", "deli").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        let _a_intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &a.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        cf.create("shop.example.com", &a.id).await.unwrap();
+        let b_intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &b.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let err = add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &b,
+            "shop.example.com",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Busy(_)), "{err}");
+        assert!(stored_for_app(&pool, &b.id).await.unwrap().is_none());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &b.id)
+                .await
+                .unwrap(),
+            1,
+            "B's intent stays armed"
+        );
+        assert_eq!(
+            fake.calls("POST").len(),
+            1,
+            "B never issued a second create"
+        );
+
+        // A tagged claim is adoptable by A and settles without a POST.
+        let view = add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &a,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.hostname, "shop.example.com");
+        assert_eq!(fake.calls("POST").len(), 1);
+        let row = stored_for_app(&pool, &a.id).await.unwrap().unwrap();
+        assert_eq!(row.cf_custom_hostname_id, "cf-shop.example.com");
+        crate::apps::data_intent::clear_domain(&pool, &b_intent)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_untagged_claim_is_ambiguous_with_another_settled_row() {
+        let (_dir, pool) = pool().await;
+        let a = app(&pool, "app-a", "groceries", "ana").await;
+        let b = second_app(&pool, "app-b", "deli").await;
+        let fake = FakeSaaS::start().await;
+        let claim = untagged_claim(&fake, "shop.example.com").await;
+        assert!(claim.outer_app.is_none());
+        sqlx::query(
+            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+             VALUES ('shop.example.com', ?1, 'cf-shop.example.com', 'active', 0)",
+        )
+        .bind(&a.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = claim_adoption_allowed(&pool, &b.id, "shop.example.com", &claim)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Busy(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_untagged_claim_is_ambiguous_with_another_armed_add() {
+        let (_dir, pool) = pool().await;
+        let a = app(&pool, "app-a", "groceries", "ana").await;
+        let b = second_app(&pool, "app-b", "deli").await;
+        let fake = FakeSaaS::start().await;
+        let claim = untagged_claim(&fake, "shop.example.com").await;
+        let _a_intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &a.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let err = claim_adoption_allowed(&pool, &b.id, "shop.example.com", &claim)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Busy(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn legacy_untagged_claim_adopts_only_when_unambiguous() {
+        let (_dir, pool) = pool().await;
+        let b = app(&pool, "app-b", "deli", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        let claim = untagged_claim(&fake, "shop.example.com").await;
+        claim_adoption_allowed(&pool, &b.id, "shop.example.com", &claim)
+            .await
+            .unwrap();
+        let _intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &b.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        let view = add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &b,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.hostname, "shop.example.com");
+        assert_eq!(
+            stored_for_app(&pool, &b.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .cf_custom_hostname_id,
+            "cf-shop.example.com"
+        );
+        assert_eq!(fake.calls("POST").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn lookup_failure_holds_the_add_intent() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        let _intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &app.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        cf.create("shop.example.com", &app.id).await.unwrap();
+        fake.state.lock().unwrap().fail_with.insert(
+            "GET".to_string(),
+            (500, json!({"success": false, "errors": []})),
+        );
+        let err = add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Unavailable(_)), "{err}");
+        assert!(stored_for_app(&pool, &app.id).await.unwrap().is_none());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            fake.calls("POST").len(),
+            1,
+            "no second create on a failed lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_match_lookup_is_an_error_and_holds_the_intent() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        let _intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &app.id,
+            DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        cf.create("shop.example.com", &app.id).await.unwrap();
+        fake.state.lock().unwrap().duplicate_matches = true;
+        let err = add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DomainError::Unavailable(_)), "{err}");
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_write_under_a_fence() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        fake.state.lock().unwrap().status.insert(
+            "cf-shop.example.com".to_string(),
+            ("active".to_string(), "active".to_string()),
+        );
+        sqlx::query("UPDATE app SET migration_state = 'migrating' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let view = refresh_domain(&pool, Some(&cf), "outer.now", &app)
+            .await
+            .unwrap();
+        assert_eq!(view.status, "active");
+        let stored = stored_for_app(&pool, &app.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.status, "pending",
+            "a fenced refresh reports live state but writes no cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_for_app_is_deterministic() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        for (hostname, created_at) in [("later.example.com", 10), ("older.example.com", 5)] {
+            sqlx::query(
+                "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+                 VALUES (?1, ?2, ?3, 'pending', ?4)",
+            )
+            .bind(hostname)
+            .bind(&app.id)
+            .bind(format!("cf-{hostname}"))
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let row = stored_for_app(&pool, &app.id).await.unwrap().unwrap();
+        assert_eq!(row.hostname, "older.example.com");
+    }
+
+    #[tokio::test]
+    async fn purge_partial_set_resumes_under_the_same_operation() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        for (hostname, created_at) in [("one.example.com", 0), ("two.example.com", 1)] {
+            sqlx::query(
+                "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
+                 VALUES (?1, ?2, ?3, 'active', ?4)",
+            )
+            .bind(hostname)
+            .bind(&app.id)
+            .bind(format!("cf-{hostname}"))
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let operation = crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            &app.slug,
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        fake.state.lock().unwrap().fail_with.insert(
+            "DELETE".to_string(),
+            (500, json!({"success": false, "errors": []})),
+        );
+        let err = remove_all_for_app(&pool, Some(&cf), None, &app.id, &operation.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Unavailable(_)), "{err}");
+        let (rows, intents): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM app_domain WHERE app_id = ?1), \
+                    (SELECT COUNT(*) FROM app_domain_intent WHERE app_id = ?1)",
+        )
+        .bind(&app.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (rows, intents),
+            (2, 1),
+            "the failed row and its intent stay"
+        );
+
+        let removed = remove_all_for_app(&pool, Some(&cf), None, &app.id, &operation.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        let (rows, intents): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM app_domain WHERE app_id = ?1), \
+                    (SELECT COUNT(*) FROM app_domain_intent WHERE app_id = ?1)",
+        )
+        .bind(&app.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((rows, intents), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn demotion_strips_domains() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        let removed = strip_domains_for_demotion(&pool, Some(&cf), None, &app.id)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(stored_for_app(&pool, &app.id).await.unwrap().is_none());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn demotion_defers_under_a_fence_without_touching_the_row() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE app SET migration_state = 'migrating' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = strip_domains_for_demotion(&pool, Some(&cf), None, &app.id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Busy(_)), "{err}");
+        assert!(stored_for_app(&pool, &app.id).await.unwrap().is_some());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn config_error_404_is_not_a_successful_delete() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        fake.state.lock().unwrap().fail_with.insert(
+            "DELETE".to_string(),
+            (
+                404,
+                json!({"success": false, "errors": [{"code": 7003, "message": "unknown"}]}),
+            ),
+        );
+        let err = remove_domain(&pool, Some(&cf), None, &app, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Unavailable(_)), "{err}");
+        assert!(stored_for_app(&pool, &app.id).await.unwrap().is_some());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn config_error_404_on_get_is_unavailable() {
+        let (_dir, pool) = pool().await;
+        let app = app(&pool, "app-1", "grocery", "ana").await;
+        let fake = FakeSaaS::start().await;
+        let cf = fake.cf();
+        add_domain(
+            &pool,
+            Some(&cf),
+            "outer.now",
+            "outer.localhost",
+            "pro",
+            &app,
+            "shop.example.com",
+        )
+        .await
+        .unwrap();
+        fake.state.lock().unwrap().fail_with.insert(
+            "GET".to_string(),
+            (
+                404,
+                json!({"success": false, "errors": [{"code": 7003, "message": "unknown"}]}),
+            ),
+        );
+        let err = refresh_domain(&pool, Some(&cf), "outer.now", &app)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::Unavailable(_)), "{err}");
+        assert_eq!(
+            stored_for_app(&pool, &app.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
         );
     }
 }

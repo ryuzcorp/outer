@@ -20,10 +20,8 @@
 use sqlx::SqlitePool;
 
 use crate::apps::delete::{DeleteConfig, DeleteDeps, DeleteLocks};
-use crate::apps::{domains::strip_domains_for_demotion, set_visibility, Visibility};
 use crate::auth::EmailSender;
 use crate::billing::BillingState;
-use crate::cloudflare::{purge_host_cache, CachePurge, CustomHostnames};
 use crate::fleet::manager::FleetManager;
 use crate::git::{GitConfig, GitSync};
 use crate::mcp::{Deploys, RollbackLocks};
@@ -57,51 +55,6 @@ pub enum Retention {
     /// Downgrade purge: the stop stamp still set, the owner still Free, the
     /// warning old enough that the purge date holds, same slug.
     Downgraded { now_secs: i64 },
-}
-
-/// Strip Pro extras from every app `owner_id` owns: custom hostnames go
-/// (spec §7.7: a downgrade deletes the custom hostname) and public apps go
-/// back to unlisted (public is Pro-only, so a stored `public` on a Free
-/// account must not survive). Same shared paths as the tools: SaaS delete
-/// best-effort, rows dropped, edge caches purged. Every app host is purged
-/// too: a downgrade stops all but the two oldest, and the edge may still
-/// hold the stopped apps' cached content even though the stopped page is
-/// `no-store`.
-pub async fn strip_pro_extras(
-    pool: &SqlitePool,
-    cf: Option<&CustomHostnames>,
-    purge: Option<&CachePurge>,
-    apps_domain: &str,
-    owner_id: &str,
-) -> anyhow::Result<()> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: String,
-        slug: String,
-        visibility: String,
-    }
-    let apps: Vec<Row> = sqlx::query_as(
-        "SELECT id, slug, visibility FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC",
-    )
-    .bind(owner_id)
-    .fetch_all(pool)
-    .await?;
-    for app in &apps {
-        if let Err(err) = strip_domains_for_demotion(pool, cf, purge, &app.id).await {
-            tracing::warn!(
-                app = %app.id,
-                error = %format!("{err:#}"),
-                "custom-domain downgrade deferred; row and claim retained"
-            );
-        }
-        if app.visibility == Visibility::Public.as_str() {
-            // `unlisted` is never gated, so the plan argument is inert;
-            // this is the same function the MCP tool and console call.
-            set_visibility(pool, &app.id, Visibility::Unlisted, "free").await?;
-        }
-        purge_host_cache(purge, &format!("{}.{}", app.slug, apps_domain)).await;
-    }
-    Ok(())
 }
 
 /// What the stopped-app retention pass needs beyond the pool and the

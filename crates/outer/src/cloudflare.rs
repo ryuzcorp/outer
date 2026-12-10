@@ -158,7 +158,7 @@ impl CustomHostnames {
     /// points at us. The POST response may omit `validation_records`, so
     /// callers must GET the hostname for the DNS records to show the user
     /// (see [`CustomHostnames::get`]).
-    pub async fn create(&self, hostname: &str) -> Result<CustomHostname, CfError> {
+    pub async fn create(&self, hostname: &str, app_id: &str) -> Result<CustomHostname, CfError> {
         let client = Self::client()?;
         let url = format!("{}/zones/{}/custom_hostnames", self.api_base, self.zone_id);
         let response = client
@@ -167,6 +167,9 @@ impl CustomHostnames {
             .json(&serde_json::json!({
                 "hostname": hostname,
                 "ssl": {"method": "http", "type": "dv"},
+                // The claim carries its owner so a resumed or teardown
+                // lookup can adopt/delete only this app's hostname.
+                "custom_metadata": {"outer_app": app_id},
             }))
             .send()
             .await
@@ -218,6 +221,11 @@ impl CustomHostnames {
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
+            if request_config_error(&body) {
+                return Err(CfError::Api(format!(
+                    "custom hostname list request is misconfigured: {url}"
+                )));
+            }
             return Err(CfError::NotFound);
         }
         if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
@@ -227,11 +235,17 @@ impl CustomHostnames {
             .get("result")
             .and_then(|v| v.as_array())
             .ok_or_else(|| CfError::Api(format!("custom hostname list had no array: {url}")))?;
-        let mut matches: Vec<CustomHostname> = result
-            .iter()
-            .filter_map(CustomHostname::decode)
-            .filter(|c| c.hostname == hostname)
-            .collect();
+        let mut matches: Vec<CustomHostname> = Vec::new();
+        for entry in result {
+            let decoded = CustomHostname::decode(entry).ok_or_else(|| {
+                CfError::Api(format!(
+                    "custom hostname list had an undecodable entry: {url}"
+                ))
+            })?;
+            if decoded.hostname == hostname {
+                matches.push(decoded);
+            }
+        }
         match matches.len() {
             0 => Ok(None),
             1 => Ok(matches.pop()),
@@ -256,10 +270,15 @@ impl CustomHostnames {
             .await
             .map_err(|e| CfError::Transport(format!("{e:#}")))?;
         let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
+            if request_config_error(&body) {
+                return Err(CfError::Api(format!(
+                    "custom hostname delete request is misconfigured: {url}"
+                )));
+            }
             return Ok(());
         }
-        let body: serde_json::Value = response.json().await.unwrap_or_default();
         if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
             return Err(Self::refused(status, &body));
         }
@@ -270,6 +289,11 @@ impl CustomHostnames {
         let status = response.status();
         let body: serde_json::Value = response.json().await.unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
+            if request_config_error(&body) {
+                return Err(CfError::Api(format!(
+                    "custom hostname request is misconfigured: {url}"
+                )));
+            }
             return Err(CfError::NotFound);
         }
         if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
@@ -403,6 +427,9 @@ pub struct CustomHostname {
     /// Certificate issuance: issued and deployed when `active`.
     pub ssl_status: String,
     pub ssl_method: String,
+    /// `custom_metadata.outer_app`: the app this claim belongs to, when the
+    /// claim was created with the current tag. Legacy claims are untagged.
+    pub outer_app: Option<String>,
     /// TXT DCV record (`ssl.validation_records`), if returned yet.
     pub dcv_txt: Option<DnsRecord>,
     /// Hostname-ownership TXT (`ownership_verification`), if returned yet.
@@ -492,6 +519,11 @@ impl CustomHostname {
                 .and_then(|v| v.as_str())
                 .unwrap_or("http")
                 .to_string(),
+            outer_app: result
+                .get("custom_metadata")
+                .and_then(|m| m.get("outer_app"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
             dcv_txt,
             ownership_txt,
             ownership_http_url,
@@ -705,6 +737,10 @@ pub(crate) mod fake_saas {
         /// Hostnames the fake has accepted a POST for, even when the test
         /// discards the response (hostname -> id).
         pub created: HashMap<String, String>,
+        /// `outer_app` metadata by custom-hostname id (absent = legacy).
+        pub outer_app: HashMap<String, String>,
+        /// Return two entries from the list endpoint for the same hostname.
+        pub duplicate_matches: bool,
         /// Next-call failures per method: `{"POST": (409, body)}`.
         pub fail_with: HashMap<String, (u16, serde_json::Value)>,
         pub calls: Vec<(String, String, serde_json::Value)>,
@@ -819,8 +855,14 @@ pub(crate) mod fake_saas {
                 serde_json::json!({"success": true, "errors": [], "result": result}),
             )
         };
-        fn record(id: &str, hostname: &str, status: &str, ssl: &str) -> serde_json::Value {
-            serde_json::json!({
+        fn record(
+            id: &str,
+            hostname: &str,
+            status: &str,
+            ssl: &str,
+            outer_app: Option<&str>,
+        ) -> serde_json::Value {
+            let mut value = serde_json::json!({
                 "id": id,
                 "hostname": hostname,
                 "status": status,
@@ -838,7 +880,11 @@ pub(crate) mod fake_saas {
                     "name": "_cf-custom-hostname.x",
                     "value": "ownership-token",
                 },
-            })
+            });
+            if let Some(app_id) = outer_app {
+                value["custom_metadata"] = serde_json::json!({"outer_app": app_id});
+            }
+            value
         }
         if method == "POST" && path == "/zones/zone-1/custom_hostnames" {
             let hostname = body.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
@@ -846,6 +892,13 @@ pub(crate) mod fake_saas {
             // Remember the accepted hostname even if the test discards the
             // response: a resume must find it by name instead of POSTing.
             s.created.insert(hostname.to_string(), id.clone());
+            if let Some(app_id) = body
+                .get("custom_metadata")
+                .and_then(|m| m.get("outer_app"))
+                .and_then(|v| v.as_str())
+            {
+                s.outer_app.insert(id.clone(), app_id.to_string());
+            }
             // The POST omits validation records (per the docs): only the
             // follow-up GET carries them.
             return ok(serde_json::json!({
@@ -871,7 +924,13 @@ pub(crate) mod fake_saas {
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| ("pending".to_string(), "pending".to_string()));
-                return ok(serde_json::json!([record(id, &wanted, &status, &ssl)]));
+                let outer_app = s.outer_app.get(id).map(String::as_str);
+                let first = record(id, &wanted, &status, &ssl, outer_app);
+                if s.duplicate_matches {
+                    let second = record(&format!("{id}-dup"), &wanted, &status, &ssl, outer_app);
+                    return ok(serde_json::json!([first, second]));
+                }
+                return ok(serde_json::json!([first]));
             }
             return ok(serde_json::json!([]));
         }
@@ -887,6 +946,7 @@ pub(crate) mod fake_saas {
                     id.strip_prefix("cf-").unwrap_or(id),
                     &status,
                     &ssl,
+                    s.outer_app.get(id).map(String::as_str),
                 ));
             }
             if method == "DELETE" {

@@ -11,10 +11,12 @@
 //! bucket and local step, and every earlier step is idempotent — a failure
 //! keeps the row, so a retried `delete_app` finishes the job.
 //!
-//! Custom domains delete best-effort at Cloudflare (a failure warns and the
-//! row drops anyway — a dangling hostname can never serve, since the proxy
-//! only routes rows, and re-adding surfaces the conflict); collaborator
-//! notices (Pro, M2) don't exist yet: there is nothing to notify.
+//! Custom domains delete through the durable per-domain intent: each
+//! Cloudflare delete must be acknowledged (a 404 is success) and its exact
+//! row plus intent settle together. A failure keeps the row and intent and
+//! fails the delete, so the same purge resumes instead of orphaning a claim;
+//! collaborator notices (Pro, M2) don't exist yet: there is nothing to
+//! notify.
 
 use std::path::PathBuf;
 
@@ -105,6 +107,9 @@ const CHILD_TABLES: &[&str] = &[
     "agent_action",
     "app_export",
     "d1_backup",
+    // RESTRICT on the app row: every live claim intent goes through the
+    // explicit scrub, never a silent FK cascade.
+    "app_domain_intent",
 ];
 
 /// The live handles deletion touches: the row, the bucket, the repo mirror
@@ -772,5 +777,69 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// A delete with an armed add intent resolves the tagged claim and
+    /// clears the intent before the app row (and the explicit child scrub)
+    /// goes away.
+    #[tokio::test]
+    async fn delete_resolves_an_armed_add_intent_and_its_tagged_claim() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
+        let purge = CachePurge::new("zone-1".to_string(), "token-1".to_string())
+            .with_api_base(fake.base_url.clone());
+        let cf = fake.cf();
+        let _intent = crate::apps::data_intent::arm_domain(
+            &pool,
+            &app.id,
+            crate::apps::data_intent::DomainOperation::Add,
+            "shop.example.com",
+            None,
+        )
+        .await
+        .unwrap();
+        cf.create("shop.example.com", &app.id).await.unwrap();
+        let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
+            .lock_owned()
+            .await;
+        let deps = DeleteDeps {
+            pool: &pool,
+            store: &store,
+            git: &git,
+            sync: &sync,
+            fleets: None,
+            noite: None,
+        };
+        let cfg = DeleteConfig {
+            data_dir: dir.path().to_path_buf(),
+            cgroups: None,
+            apps_domain: "outer.localhost".to_string(),
+            cache_purge: Some(purge),
+        };
+        delete_app(
+            &deps,
+            &cfg,
+            "groceries",
+            "groceries",
+            DeleteLocks {
+                deploy: &deploy,
+                rollback: None,
+                wake: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(fake.calls("DELETE").len(), 1);
     }
 }

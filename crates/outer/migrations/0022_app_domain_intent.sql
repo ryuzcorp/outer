@@ -26,7 +26,7 @@
 
 CREATE TABLE app_domain_intent (
   intent_id TEXT PRIMARY KEY,
-  app_id TEXT NOT NULL REFERENCES app (id) ON DELETE CASCADE,
+  app_id TEXT NOT NULL REFERENCES app (id) ON DELETE RESTRICT,
   operation TEXT NOT NULL CHECK (operation IN ('add', 'remove')),
   hostname TEXT NOT NULL,
   -- The exact Cloudflare custom-hostname id a remove must delete; NULL for

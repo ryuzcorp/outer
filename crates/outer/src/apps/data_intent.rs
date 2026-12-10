@@ -538,6 +538,76 @@ pub async fn arm_domain_purge(
     Ok(intent)
 }
 
+/// Resume one existing purge-batch add intent so the teardown can resolve
+/// its Cloudflare claim. No row is inserted: an add intent is only cleared
+/// after the claim lookup/deletion settles.
+pub async fn resume_domain_add_purge(
+    pool: &SqlitePool,
+    app_id: &str,
+    hostname: &str,
+    operation_id: &str,
+) -> Result<DomainIntent, DomainArmError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT migration_state, lifecycle_operation_id FROM app WHERE id = ?1")
+            .bind(app_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((state, lifecycle_operation_id)) = row else {
+        tx.rollback().await?;
+        return Err(DomainArmError::Denied(WriteDenied::UnknownApp(
+            app_id.to_string(),
+        )));
+    };
+    if state != "none" || lifecycle_operation_id.as_deref() != Some(operation_id) {
+        tx.rollback().await?;
+        return Err(DomainArmError::Denied(WriteDenied::Migrating {
+            app_id: app_id.to_string(),
+            operation_id: lifecycle_operation_id,
+        }));
+    }
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM app_lifecycle_op WHERE operation_id = ?1 AND app_id = ?2",
+    )
+    .bind(operation_id)
+    .bind(app_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if kind.as_deref() != Some("purge") {
+        tx.rollback().await?;
+        return Err(DomainArmError::Internal(anyhow::anyhow!(
+            "app {app_id:?} lifecycle operation {operation_id:?} is {kind:?}, not a purge"
+        )));
+    }
+    let existing: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT intent_id, operation, cf_custom_hostname_id          FROM app_domain_intent WHERE app_id = ?1 AND hostname = ?2",
+    )
+    .bind(app_id)
+    .bind(hostname)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((intent_id, operation, cf_custom_hostname_id)) = existing else {
+        tx.rollback().await?;
+        return Err(DomainArmError::Internal(anyhow::anyhow!(
+            "app {app_id:?} has no armed add intent for {hostname:?}"
+        )));
+    };
+    if operation != DomainOperation::Add.as_str() || cf_custom_hostname_id.is_some() {
+        tx.rollback().await?;
+        return Err(DomainArmError::Internal(anyhow::anyhow!(
+            "app {app_id:?} intent for {hostname:?} is {operation:?}, not an add"
+        )));
+    }
+    tx.commit().await?;
+    Ok(DomainIntent {
+        app_id: app_id.to_string(),
+        intent_id,
+        hostname: hostname.to_string(),
+        cf_custom_hostname_id: None,
+        resumed: true,
+    })
+}
+
 fn check_domain_shape(
     operation: DomainOperation,
     cf_custom_hostname_id: Option<&str>,
@@ -959,9 +1029,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn domain_intent_cascades_with_the_app_row() {
+    async fn domain_intent_restricts_the_app_row() {
         let fx = fixture().await;
-        let _intent = arm_domain(
+        let intent = arm_domain(
             &fx.pool,
             "app1",
             DomainOperation::Add,
@@ -970,15 +1040,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let refused = sqlx::query("DELETE FROM app WHERE id = 'app1'")
+            .execute(&fx.pool)
+            .await;
+        assert!(
+            refused.is_err(),
+            "a live claim intent must fail loudly, not cascade away"
+        );
+        clear_domain(&fx.pool, &intent).await.unwrap();
         sqlx::query("DELETE FROM app WHERE id = 'app1'")
             .execute(&fx.pool)
             .await
             .unwrap();
-        let (remaining,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM app_domain_intent WHERE app_id = 'app1'")
-                .fetch_one(&fx.pool)
-                .await
-                .unwrap();
-        assert_eq!(remaining, 0, "the intent follows its app row");
     }
 }
