@@ -6,19 +6,23 @@
 //! the configured loopback `OUTER_NOITE_EDGE`; the Unix connector will add its
 //! verified variant here without changing callers.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
 use hyper::body::Incoming;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
+use tower::Service;
 
 /// The exact loopback destination of `OUTER_NOITE_EDGE`. `authority` is
 /// Noite's canonical `host:port` proof form; `addr` is the loopback socket
@@ -404,24 +408,62 @@ pub(crate) fn verify_private_dir(dir: &Path, uid: u32) -> io::Result<()> {
 }
 
 type TcpEdgeClient = Client<HttpConnector, Body>;
+type SocketEdgeClient = Client<UnixEdgeConnector, Body>;
+
+/// Hyper connector for the socket transport: it ignores the request URI and
+/// dials the one verified connector socket. The forward still builds the URI
+/// from `OUTER_NOITE_EDGE`, so a request cannot choose an authority.
+#[derive(Clone)]
+pub struct UnixEdgeConnector {
+    socket: EdgeSocket,
+}
+
+impl UnixEdgeConnector {
+    pub fn new(socket: EdgeSocket) -> Self {
+        Self { socket }
+    }
+}
+
+impl Service<http::Uri> for UnixEdgeConnector {
+    type Response = TokioIo<UnixStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, io::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _dst: http::Uri) -> Self::Future {
+        let socket = self.socket.clone();
+        Box::pin(async move { socket.bind().await.map(TokioIo::new) })
+    }
+}
 
 /// Shared, cheap-to-clone edge HTTP client. Its requests must address the
 /// configured authority, so no caller can choose a different destination.
+/// TCP and socket are mutually exclusive; selecting a socket never falls back
+/// to TCP on a dial, handshake or endpoint error.
 #[derive(Clone)]
 pub struct EdgeHttpClient {
     authority: String,
-    tcp: TcpEdgeClient,
+    tcp: Option<TcpEdgeClient>,
+    socket: Option<SocketEdgeClient>,
 }
 
 impl std::fmt::Debug for EdgeHttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EdgeHttpClient")
             .field("authority", &self.authority)
+            .field(
+                "transport",
+                &if self.socket.is_some() { "unix" } else { "tcp" },
+            )
             .finish()
     }
 }
 
 impl EdgeHttpClient {
+    /// Direct TCP to the configured loopback origin.
     pub fn new(edge_base: &str) -> Result<Self, String> {
         let origin = parse_edge_origin(edge_base)?;
         let mut connector = HttpConnector::new();
@@ -431,7 +473,29 @@ impl EdgeHttpClient {
             .build(connector);
         Ok(Self {
             authority: origin.authority,
-            tcp,
+            tcp: Some(tcp),
+            socket: None,
+        })
+    }
+
+    /// The verified Unix connector transport. This is an explicit choice:
+    /// a mismatched target or any dial/handshake error is returned, never
+    /// translated into a direct TCP client.
+    pub fn with_socket(edge_base: &str, socket: EdgeSocket) -> Result<Self, String> {
+        let origin = parse_edge_origin(edge_base)?;
+        if socket.expected != origin.addr {
+            return Err(format!(
+                "edge socket expects {}, not {}",
+                socket.expected, origin.addr
+            ));
+        }
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build(UnixEdgeConnector::new(socket));
+        Ok(Self {
+            authority: origin.authority,
+            tcp: None,
+            socket: Some(client),
         })
     }
 
@@ -458,10 +522,11 @@ impl EdgeHttpClient {
                 self.authority
             ));
         }
-        self.tcp
-            .request(request)
-            .await
-            .map_err(|err| err.to_string())
+        match (&self.tcp, &self.socket) {
+            (Some(client), None) => client.request(request).await.map_err(|err| err.to_string()),
+            (None, Some(client)) => client.request(request).await.map_err(|err| err.to_string()),
+            _ => Err("edge client has no single transport".to_string()),
+        }
     }
 }
 

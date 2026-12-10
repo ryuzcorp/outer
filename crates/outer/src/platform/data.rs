@@ -1514,6 +1514,7 @@ mod tests {
             cname_target: None,
             edge_base: None,
             edge_trusted_uid: None,
+            edge_socket: None,
         };
         let platform = NoitePlatform::new(&cfg).expect("build production client");
         let res = platform

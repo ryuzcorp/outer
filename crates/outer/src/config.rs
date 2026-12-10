@@ -496,8 +496,31 @@ pub struct NoiteConfig {
     /// outside the tenant app uid range. The shared deployment guard (a
     /// netfilter owner allowlist or a private namespace) must enforce it;
     /// a tenant uid that reaches the edge could spoof the trusted
-    /// forwarding headers.
+    /// forwarding headers. With [`Self::edge_socket`] this is the dedicated
+    /// connector uid and its kernel peer credential, not Outer's euid.
     pub edge_trusted_uid: Option<u32>,
+    /// Dedicated Unix connector socket (`OUTER_NOITE_EDGE_SOCKET`, optional):
+    /// root Outer forwards through a non-root connector that alone dials the
+    /// loopback edge. When set, the forward never falls back to TCP.
+    pub edge_socket: Option<std::path::PathBuf>,
+}
+
+impl NoiteConfig {
+    /// The configured socket transport with the endpoint Outer expects the
+    /// connector to reach. `None` keeps direct TCP. Config validation has
+    /// already checked the path and origin, so a parse failure here means the
+    /// caller bypassed `from_vars`; refuse the transport rather than guess.
+    pub fn edge_socket_target(&self) -> Option<crate::platform::edge_client::EdgeSocket> {
+        let path = self.edge_socket.clone()?;
+        let peer_uid = self.edge_trusted_uid?;
+        let origin =
+            crate::platform::edge_client::parse_edge_origin(self.edge_base.as_deref()?).ok()?;
+        Some(crate::platform::edge_client::EdgeSocket {
+            path,
+            peer_uid,
+            expected: origin.addr,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,15 +581,25 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 
 /// One guard for the phase-3 forwarder uid: it is the only uid Noite's
 /// external-ingress allowlist accepts on the loopback edge, so it must be
-/// this process, non-root (Noite refuses root) and outside the tenant range.
-fn edge_trusted_uid_problem(uid: u32, euid: u32, (low, high): (u32, u32)) -> Option<String> {
+/// non-root (Noite refuses root) and outside the tenant range. Direct TCP is
+/// dialed by this process, so it must also equal the euid; the Unix connector
+/// mode names the dedicated connector uid instead.
+fn edge_trusted_uid_problem(
+    uid: u32,
+    euid: u32,
+    (low, high): (u32, u32),
+    socket_mode: bool,
+) -> Option<String> {
     if uid == 0 {
         return Some(
             "OUTER_NOITE_EDGE_TRUSTED_UID must be a non-root uid: Noite's external-ingress owner allowlist refuses root, and a root forwarder could impersonate any tenant"
                 .to_string(),
         );
     }
-    if uid != euid {
+    // Direct TCP is dialed by this process, so the admitted uid must be the
+    // euid. With the Unix connector, Outer stays root and this is the
+    // connector's non-root uid, proven by every socket dial's SO_PEERCRED.
+    if !socket_mode && uid != euid {
         return Some(format!(
             "OUTER_NOITE_EDGE_TRUSTED_UID={uid} must equal this process's euid {euid} (the forwarder is the only admitted edge dialer)"
         ));
@@ -1044,32 +1077,20 @@ impl Config {
                     }
                 }
                 let edge_base = get("OUTER_NOITE_EDGE").map(str::trim).map(str::to_string);
-                if let Some(edge) = &edge_base {
-                    let valid = url::Url::parse(edge).ok().is_some_and(|url| {
-                        let host = url.host_str().map(|h| {
-                            h.trim_start_matches('[')
-                                .trim_end_matches(']')
-                                .to_lowercase()
-                        });
-                        url.scheme() == "http"
-                            && url.port().is_some()
-                            && url.username().is_empty()
-                            && url.password().is_none()
-                            && url.query().is_none()
-                            && url.fragment().is_none()
-                            && matches!(url.path(), "" | "/")
-                            && matches!(host.as_deref(), Some("127.0.0.1" | "::1" | "localhost"))
-                    });
-                    if !valid {
-                        problems.push(format!(
-                            "OUTER_NOITE_EDGE={edge:?} must be an http:// origin with an explicit port on loopback (127.0.0.1, ::1 or localhost), e.g. http://127.0.0.1:8081"
-                        ));
-                    }
-                }
-                let edge_base = edge_base.map(|edge| {
-                    // Normalize once so the proxy can concatenate a path.
-                    edge.trim_end_matches('/').to_string()
-                });
+                let edge_base = match &edge_base {
+                    Some(edge) => match crate::platform::edge_client::parse_edge_origin(edge) {
+                        // Normalize once (loopback IP literal, no DNS) so the
+                        // proxy can concatenate a path.
+                        Ok(origin) => Some(origin.base),
+                        Err(reason) => {
+                            problems.push(format!(
+                                "OUTER_NOITE_EDGE={edge:?} must be an http:// origin with an explicit port on loopback (127.0.0.1, ::1 or localhost), e.g. http://127.0.0.1:8081: {reason}"
+                            ));
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 let edge_trusted_uid = match get("OUTER_NOITE_EDGE_TRUSTED_UID") {
                     None => {
                         if edge_base.is_some() {
@@ -1098,6 +1119,33 @@ impl Config {
                         }
                     },
                 };
+                let edge_socket = match get("OUTER_NOITE_EDGE_SOCKET") {
+                    None => None,
+                    Some(raw) => {
+                        let path = PathBuf::from(raw);
+                        match crate::platform::edge_client::validate_socket_path(&path) {
+                            Ok(()) => Some(path),
+                            Err(reason) => {
+                                problems.push(format!("OUTER_NOITE_EDGE_SOCKET={raw:?} {reason}"));
+                                None
+                            }
+                        }
+                    }
+                };
+                if edge_socket.is_some() {
+                    if edge_base.is_none() {
+                        problems.push(
+                            "OUTER_NOITE_EDGE_SOCKET requires OUTER_NOITE_EDGE: the connector has no edge destination"
+                                .to_string(),
+                        );
+                    }
+                    if edge_trusted_uid.is_none() {
+                        problems.push(
+                            "OUTER_NOITE_EDGE_SOCKET requires OUTER_NOITE_EDGE_TRUSTED_UID: the connector uid is the only admitted socket peer"
+                                .to_string(),
+                        );
+                    }
+                }
                 Some(NoiteConfig {
                     api_base,
                     grant_file: PathBuf::from(path),
@@ -1111,6 +1159,7 @@ impl Config {
                         .unwrap_or_default(),
                     object_endpoint,
                     edge_trusted_uid,
+                    edge_socket,
                     cname_target: match get("OUTER_NOITE_CNAME_TARGET") {
                         None => None,
                         Some(raw) => match crate::apps::domains::normalize_hostname(raw) {
@@ -1279,7 +1328,10 @@ impl Config {
                                 .to_string(),
                         ),
                         Some(uid) => {
-                            if let Some(problem) = edge_trusted_uid_problem(uid, euid, range) {
+                            let socket_mode = noite.edge_socket.is_some();
+                            if let Some(problem) =
+                                edge_trusted_uid_problem(uid, euid, range, socket_mode)
+                            {
                                 problems.push(problem);
                             }
                         }
@@ -1999,10 +2051,14 @@ mod tests {
         let err = Config::from_vars(&root).unwrap_err();
         assert!(err.iter().any(|p| p.contains("non-root")), "{err:?}");
         assert_eq!(
-            edge_trusted_uid_problem(0, 0, (200000, 200999)).as_deref(),
+            edge_trusted_uid_problem(0, 0, (200000, 200999), false).as_deref(),
             Some("OUTER_NOITE_EDGE_TRUSTED_UID must be a non-root uid: Noite's external-ingress owner allowlist refuses root, and a root forwarder could impersonate any tenant")
         );
-        assert!(edge_trusted_uid_problem(1000, 1000, (200000, 200999)).is_none());
+        assert!(edge_trusted_uid_problem(1000, 1000, (200000, 200999), false).is_none());
+        // The Unix connector mode is dialed by the dedicated uid, not Outer
+        // root: that is the one allowed difference from the TCP rule.
+        assert!(edge_trusted_uid_problem(1001, 0, (200000, 200999), true).is_none());
+        assert!(edge_trusted_uid_problem(1001, 0, (200000, 200999), false).is_some());
 
         let err = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
@@ -2011,6 +2067,72 @@ mod tests {
         .unwrap_err();
         assert!(
             err.iter().any(|p| p.contains("OUTER_NOITE_GRANT_FILE")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn noite_edge_socket_is_an_absolute_connector_uid_transport() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        let connector_uid = if euid == u32::MAX { 1 } else { euid + 1 };
+        let base = |socket: Option<&str>, edge: &str, uid: Option<u32>| {
+            let mut vars = vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_GRANT_FILE", "/tmp/noite-grant"),
+                ("OUTER_NOITE_EDGE", edge),
+            ]);
+            if let Some(uid) = uid {
+                vars.insert("OUTER_NOITE_EDGE_TRUSTED_UID".to_string(), uid.to_string());
+            }
+            if let Some(socket) = socket {
+                vars.insert("OUTER_NOITE_EDGE_SOCKET".to_string(), socket.to_string());
+            }
+            vars
+        };
+        let cfg = Config::from_vars(&base(
+            Some("/run/outer-edge/edge.sock"),
+            "http://localhost:8081",
+            Some(connector_uid),
+        ))
+        .expect("connector socket config");
+        let noite = cfg.noite.unwrap();
+        assert_eq!(
+            noite.edge_socket.as_deref(),
+            Some(std::path::Path::new("/run/outer-edge/edge.sock"))
+        );
+        assert_eq!(noite.edge_base.as_deref(), Some("http://127.0.0.1:8081"));
+        assert_eq!(noite.edge_trusted_uid, Some(connector_uid));
+
+        let err = Config::from_vars(&base(
+            Some("relative/edge.sock"),
+            "http://127.0.0.1:8081",
+            Some(connector_uid),
+        ))
+        .unwrap_err();
+        assert!(err.iter().any(|p| p.contains("absolute path")), "{err:?}");
+        let err = Config::from_vars(&base(
+            Some("/run/outer-edge/edge.sock"),
+            "http://127.0.0.1:8081",
+            None,
+        ))
+        .unwrap_err();
+        assert!(
+            err.iter()
+                .any(|p| p.contains("OUTER_NOITE_EDGE_TRUSTED_UID")),
+            "{err:?}"
+        );
+        let mut no_edge = base(
+            Some("/run/outer-edge/edge.sock"),
+            "http://127.0.0.1:8081",
+            Some(connector_uid),
+        );
+        no_edge.remove("OUTER_NOITE_EDGE");
+        no_edge.remove("OUTER_NOITE_EDGE_TRUSTED_UID");
+        let err = Config::from_vars(&no_edge).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|p| p.contains("OUTER_NOITE_EDGE_SOCKET requires")),
             "{err:?}"
         );
     }

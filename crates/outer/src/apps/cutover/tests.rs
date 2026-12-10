@@ -1525,3 +1525,72 @@ async fn exported_with_a_stored_import_receipt_finishes_instead_of_refusing() {
     );
     assert_eq!(snap.projects.get(&dest).unwrap().state, "active");
 }
+
+#[tokio::test]
+async fn move_probe_transits_the_verified_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let server = start_fake().await;
+    let addr: std::net::SocketAddr = server.base.trim_start_matches("http://").parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("edge.sock");
+    let path = socket.clone();
+    let config = crate::platform::edge_connector::ConnectorConfig {
+        socket: path,
+        upstream: addr,
+        allowed_peer_uid: unsafe { libc::geteuid() },
+        max_connections: crate::platform::edge_connector::MAX_CONNECTIONS,
+    };
+    let task = tokio::spawn(async move {
+        let _ = crate::platform::edge_connector::serve(config).await;
+    });
+    for _ in 0..200 {
+        if std::fs::symlink_metadata(&socket).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let client = EdgeHttpClient::with_socket(
+        &server.base,
+        crate::platform::edge_client::EdgeSocket {
+            path: socket,
+            peer_uid: unsafe { libc::geteuid() },
+            expected: addr,
+        },
+    )
+    .expect("socket edge client");
+    let status = probe_edge(&client, &format!("{}/", server.base), HOST)
+        .await
+        .expect("verified socket transit");
+    assert_eq!(status, 200);
+    task.abort();
+}
+
+#[tokio::test]
+async fn move_probe_never_falls_back_to_tcp_when_the_socket_fails() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let dir = tempfile::tempdir().unwrap();
+    let client = EdgeHttpClient::with_socket(
+        &base,
+        crate::platform::edge_client::EdgeSocket {
+            path: dir.path().join("missing.sock"),
+            peer_uid: unsafe { libc::geteuid() },
+            expected: addr,
+        },
+    )
+    .expect("socket edge client");
+    assert!(
+        probe_edge(&client, &format!("{base}/"), HOST)
+            .await
+            .is_err(),
+        "a missing socket must fail the probe"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "the configured TCP origin is never dialed once a socket is set"
+    );
+}
