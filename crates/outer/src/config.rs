@@ -405,6 +405,9 @@ pub struct Config {
     /// Edge decision-server socket (`OUTER_EDGE_AUTH_*`); `None` leaves the
     /// hook off, and noite-flagged apps that reach the proxy fail closed.
     pub edge_auth: Option<EdgeAuthConfig>,
+    /// Publish-gate hook (`OUTER_PUBLISH_GATE_LISTEN` + secret, absent =
+    /// no hook): Noite's synchronous post-build moderation callback.
+    pub publish_gate: Option<PublishGateConfig>,
 }
 
 /// The protected Unix socket Noite's edge calls for an allow/deny answer
@@ -428,6 +431,28 @@ pub struct EdgeAuthConfig {
 /// the Noite `/v2` API it provisions dogfood apps on. `None` (no
 /// `OUTER_NOITE_GRANT_FILE`) means native-only: every app stays on the
 /// local fleet/git/store and nothing dials Noite.
+/// The publish-gate hook (stack spec §4.6): the loopback HTTP endpoint
+/// Noite calls synchronously after a build and before activation, with the
+/// deploy coordinates and the extracted text manifest. Outer runs the native
+/// pre-live moderation predicates over that manifest and answers
+/// `allow | deny | hold`.
+///
+/// `OUTER_PUBLISH_GATE_LISTEN` and `OUTER_PUBLISH_GATE_SECRET` are a pair:
+/// one without the other refuses boot. The listener must be a loopback
+/// address with an explicit port, so tenant traffic can never reach it and
+/// Noite's `NOITE_PUBLISH_GATE_URL` can only be the co-located hook. Absent
+/// means no gate: Noite's consultation is unconfigured and deploys proceed
+/// exactly as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishGateConfig {
+    /// The loopback TCP address Outer binds (`OUTER_PUBLISH_GATE_LISTEN`);
+    /// Noite posts to `http://<listen>/v1/publish-gate`.
+    pub listen: SocketAddr,
+    /// HMAC-SHA256 secret shared with Noite (`OUTER_PUBLISH_GATE_SECRET`):
+    /// never logged, never in a URL.
+    pub secret: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoiteConfig {
     /// Hosted Noite API base (`OUTER_NOITE_API`, default
@@ -1123,6 +1148,53 @@ impl Config {
                 })
             }
         };
+        // The publish gate is opt-in by the loopback listen+secret pair:
+        // one without the other is a half-armed hook, and a non-loopback
+        // listen would put an operator surface on tenant-reachable traffic.
+        let publish_gate = match (
+            get("OUTER_PUBLISH_GATE_LISTEN"),
+            get("OUTER_PUBLISH_GATE_SECRET"),
+        ) {
+            (None, None) => None,
+            (Some(_), None) => {
+                problems.push(
+                    "OUTER_PUBLISH_GATE_LISTEN is set but OUTER_PUBLISH_GATE_SECRET is not: unsigned hook requests are refused"
+                        .to_string(),
+                );
+                None
+            }
+            (None, Some(_)) => {
+                problems.push(
+                    "OUTER_PUBLISH_GATE_SECRET is set but OUTER_PUBLISH_GATE_LISTEN is not: the secret has no endpoint"
+                        .to_string(),
+                );
+                None
+            }
+            (Some(listen), Some(secret)) => {
+                let listen = match listen.trim().parse::<SocketAddr>() {
+                    Ok(addr) if addr.ip().is_loopback() && addr.port() != 0 => Some(addr),
+                    _ => {
+                        problems.push(format!(
+                            "OUTER_PUBLISH_GATE_LISTEN={listen:?} must be a loopback IP with an explicit port, e.g. 127.0.0.1:8788"
+                        ));
+                        None
+                    }
+                };
+                if secret.len() < 32
+                    || secret.len() > 512
+                    || secret.chars().any(char::is_whitespace)
+                {
+                    problems.push(
+                        "OUTER_PUBLISH_GATE_SECRET must be 32-512 non-whitespace bytes (a random HMAC key shared with Noite)"
+                            .to_string(),
+                    );
+                }
+                listen.map(|listen| PublishGateConfig {
+                    listen,
+                    secret: secret.to_string(),
+                })
+            }
+        };
         let config = Config {
             domain,
             data_dir,
@@ -1158,6 +1230,7 @@ impl Config {
             ops,
             noite,
             edge_auth,
+            publish_gate,
         };
         problems.extend(config.validate());
         if problems.is_empty() {
@@ -1778,6 +1851,69 @@ mod tests {
             ("OUTER_STORE", "memory"),
             ("OUTER_EDGE_AUTH_SOCKET", socket),
             ("OUTER_EDGE_AUTH_SECRET", "short"),
+        ]))
+        .unwrap_err();
+        assert!(err.iter().any(|p| p.contains("32-512")), "{err:?}");
+    }
+
+    #[test]
+    fn publish_gate_listen_and_secret_are_a_loopback_pair() {
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_PUBLISH_GATE_LISTEN", "127.0.0.1:8788"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_PUBLISH_GATE_SECRET")),
+            "{err:?}"
+        );
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_PUBLISH_GATE_SECRET", secret),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.iter().any(|p| p.contains("OUTER_PUBLISH_GATE_LISTEN")),
+            "{err:?}"
+        );
+
+        // Only a loopback address with an explicit port may carry the hook.
+        for listen in [
+            "0.0.0.0:8788",
+            "10.0.0.1:8788",
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "http://127.0.0.1:8788",
+        ] {
+            let err = Config::from_vars(&vars(&[
+                ("OUTER_STORE", "memory"),
+                ("OUTER_PUBLISH_GATE_LISTEN", listen),
+                ("OUTER_PUBLISH_GATE_SECRET", secret),
+            ]))
+            .unwrap_err();
+            assert!(
+                err.iter().any(|p| p.contains("OUTER_PUBLISH_GATE_LISTEN")),
+                "{listen}: {err:?}"
+            );
+        }
+
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_PUBLISH_GATE_LISTEN", "127.0.0.1:8788"),
+            ("OUTER_PUBLISH_GATE_SECRET", secret),
+        ]))
+        .unwrap();
+        let gate = cfg.publish_gate.unwrap();
+        assert_eq!(gate.listen.to_string(), "127.0.0.1:8788");
+        assert_eq!(gate.secret, secret);
+
+        let err = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            ("OUTER_PUBLISH_GATE_LISTEN", "127.0.0.1:8788"),
+            ("OUTER_PUBLISH_GATE_SECRET", "short"),
         ]))
         .unwrap_err();
         assert!(err.iter().any(|p| p.contains("32-512")), "{err:?}");

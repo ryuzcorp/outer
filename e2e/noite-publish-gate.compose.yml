@@ -1,0 +1,94 @@
+# Real-wire Outer <-> Noite publish-gate fixture (moderation hook lane).
+#
+# Sibling of e2e/noite-edge.compose.yml, deliberately separate: this lane
+# proves the post-build publish gate, not edge auth. `e2e/noite-publish-gate-
+# fixture.sh` supplies every value and tears it down. Host networking mirrors
+# the co-located topology (the gate sees the container as 127.0.0.1); unique
+# ports keep it disposable and mutually exclusive with the edge fixture.
+#
+# The fixture starts Noite WITHOUT the hook for the seeded v1 (empty URL),
+# then recreates the same container/volumes with the hook configured and
+# ON_ERROR=deny. Every gated deploy therefore fails closed on transport,
+# auth or parse errors; no allow-on-error mode is used.
+
+name: ${COMPOSE_PROJECT_NAME:?set a unique COMPOSE_PROJECT_NAME for this fixture}
+
+services:
+  noite:
+    image: ${OUTER_NOITE_PUBLISH_GATE_IMAGE:?set the exact pin of OUTER_NOITE_PUBLISH_GATE_IMAGE}
+    environment:
+      RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
+      BASE_DOMAIN: ${NOITE_PUBLISH_BASE_DOMAIN:-noite.localhost}
+      NOITE_TENANCY: ${NOITE_PUBLISH_TENANCY:-hosted}
+      NOITE_INGRESS: external
+      NOITE_COOKIE_PREFIX: __Host-n.
+      NOITE_EXTERNAL_INGRESS_UID: ${NOITE_PUBLISH_TRUSTED_UID:?set the host uid that owns the authority}
+      HTTP_PORT: "9080"
+      HTTPS_PORT: "9443"
+      GIT_PUBLIC_BASE: http://localhost:8080/v1/git
+      NOITE_SANDBOX: "0"
+      NOITE_TELEMETRY: "0"
+      NOITE_UPDATE_CHECK: "0"
+      RUNNER_BIND: 127.0.0.1:8080
+      NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:${NOITE_PUBLISH_EDGE_PORT:-19081}
+      RUNNER_TOKEN: ${NOITE_PUBLISH_RUNNER_TOKEN:-outer-ci-runner-token}
+      S3_ENDPOINT: http://127.0.0.1:${NOITE_PUBLISH_STORE_PORT:-19001}
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:${NOITE_PUBLISH_STORE_PORT:-19001}
+      NOITE_S3_BUCKET: outer-publish-gate-ci
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: outerciaccess
+      AWS_SECRET_ACCESS_KEY: outercisecretoutercisecretouterci12
+      AWS_EC2_METADATA_DISABLED: "true"
+      NOITE_RATE_LIMIT_RPM: "100000"
+      NOITE_AUTH_RATE_LIMIT: "100000"
+      NOITE_EDGE_RPM: "0"
+      NOITE_EDGE_GIT_RPM: "0"
+      NOITE_EDGE_APP_RPM: "0"
+      RUNNER_APP_UID_BASE: "200000"
+      RUNNER_APP_UID_RANGE: "1000"
+      RUNNER_BUILD_UID_BASE: "10030"
+      RUNNER_BUILD_UID_RANGE: "1024"
+      RUNNER_MAX_APPS_PER_USER: "32"
+      # The hook. The seed deploy runs before the test binds the gate, so its
+      # transport failure is allowed once; the test's later deploys are
+      # authenticated and answer allow/deny explicitly.
+      # Empty on the first start (seed without the hook); the fixture
+      # recreates the container with these set for the gated deploys.
+      NOITE_PUBLISH_GATE_URL: ${NOITE_PUBLISH_GATE_URL:-}
+      NOITE_PUBLISH_GATE_SECRET: ${NOITE_PUBLISH_GATE_SECRET:-}
+      NOITE_PUBLISH_GATE_ON_ERROR: deny
+      NOITE_PUBLISH_GATE_TIMEOUT_SECS: "10"
+    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
+    security_opt: [apparmor:unconfined]
+    network_mode: host
+    volumes:
+      - noite-data:/data
+    depends_on:
+      rustfs:
+        condition: service_healthy
+        required: true
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8080/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 180s
+
+  rustfs:
+    image: docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: outerciaccess
+      RUSTFS_SECRET_KEY: outercisecretoutercisecretouterci12
+      RUSTFS_ADDRESS: 127.0.0.1:${NOITE_PUBLISH_STORE_PORT:-19001}
+      RUSTFS_CONSOLE_ENABLE: "false"
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1:${NOITE_PUBLISH_STORE_PORT:-19001}/"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  noite-data:
