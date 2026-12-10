@@ -388,8 +388,13 @@ Everything in this section exists in slice 1:
   noite-flagged app hosts (HTTP streaming, WebSocket upgrades, Host
   preserved, attested client IP). Both stay behind the cache/exposure gate
   above.
-- Still planned: deploy/commit/data/observe through the adapter, console
-  rewiring, Noite usage-feed quota inputs, and moving the ingress rule.
+- Implemented across the read/write slices: code reads (slice 2) and the
+  write tools (commit, stage, check, ship, deploy_status, rollback,
+  add_example) route through the platform, and data/config/observe have
+  their own adapter slices (see the deltas below).
+- Still planned: console rewiring, Noite usage-feed quota inputs, moving
+  the ingress rule, and proxy-forwarded Outer gates (visitor-gate/password,
+  adults-only, private/locked, storage freeze) until forwarding lands.
 
 ## Read deltas (slice 2)
 
@@ -434,6 +439,117 @@ Same output shapes, thinner data — all verified against Noite main
    or a `..` spelling alongside `...`) would let the shared diff/compare
    match native verbatim for divergent bases.
 
+
+## Write deltas (slice 3)
+
+`check`, `ship` (+ `discard`), `deploy_status`, `rollback_to` and
+`add_example` route through the platform for Noite apps with identical
+output keys. Verified against Noite main (`api/farol_commits.rs`,
+`api/farol_projects.rs`, `api/farol_ops.rs`, `host/forge.rs`,
+`host/loop.rs`, `deployment_target/store.rs`):
+
+- `ship` lands ONE `main` commit whose tree is the draft's tree and whose
+  message is the ship message (`copyTreeFrom`, CAS'd on the main tip the
+  call read). No draft ref is force-moved, so the landed message is the
+  agent's, not `stage: N file(s)`, and a retry after a lost response
+  cannot rewrite the tip. The commit deploys on its own through the
+  notify path; `ship` then joins the production attempt for that sha and
+  triggers only when none exists, so there is exactly one deploy. An
+  empty diff between main and the draft means a previous ship already
+  landed: `ship` finishes without a second commit.
+- A main that moved under the draft rebuilds the full local op list on
+  the fresh tip under a NEW draft id and ships that tree; the stale
+  draft is deleted only after the ship commit succeeds. Ops that no
+  longer apply answer `conflict` with the current sha and keep the local
+  draft. The local draft is cleared before the deploy wait, so a deploy
+  error never strands a draft that a retry would rebuild.
+- `stage` stores cumulative ops locally from the recorded main base and
+  commits content computed from that base while parenting (and CASing)
+  on the exact draft tip it read. The local draft is saved only after
+  the server accepts the commit. This needs Noite's atomic draft advance
+  (assigned separately); on a pin without it, a second stage is refused
+  `tip_moved` instead of silently rebasing. A brand-new local draft
+  first deletes a leftover server ref so it can never parent on ops the
+  local draft no longer tracks.
+- Idempotency keys are derived from the request (app, caller, base,
+  parent, changes; stage/ship/rebuild/deploy), not random: a client retry
+  after a dropped response replays the same commit/attempt instead of
+  reporting a false `tip_moved` or creating a second deploy.
+- `commit`, `add_example` and a rollback's restore commit use the same
+  join (publishing main notifies the tip), so every write path answers
+  with the one production deployment of its sha.
+- A draft-only sha is invisible to sha-based tree/file reads
+  (`resolve_user_ref` allows only commits a branch or tag reaches), so
+  `check {diff: true}` names `refs/drafts/<id>` for the head.
+- `patch` commits fetch the old-side blobs the patch reads (modify,
+  delete, rename source) through the shared commit parser; adds fetch
+  none. Unified and Codex `*** Begin Patch` blocks both work. The
+  materializer refuses a tree cut by the server's 5,000-file listing cap
+  instead of silently materializing a partial tree.
+- `check` uses the approved non-serving build operation
+  (`POST …/builds`, `GET …/builds/{id}`, `GET …/builds/{id}/log?offset=N`):
+  a real install/build/typecheck/test run that never creates a preview
+  target and never moves the serving tip. Status is
+  `queued|running|success|failed|stale`; `stale` re-runs, an expired
+  receipt (410 `build_receipt_expired`) is a typed conflict. On a pinned
+  image without the route (404/405), `check` answers a typed
+  `unsupported` and never falls back to publishing a preview;
+  `check {diff: true}` still returns the staged diff with
+  `check.status = "unsupported"`. `build_ms_charged` is 0 (Noite meters
+  the build) and `lockfile_refreshed` is false.
+- `deploy_status` scopes both the no-id latest and the recent five to the
+  requested surface (`preview: false` = `sourceRef: production`, `true` =
+  everything else) and writes `recent` into `structuredContent`, like
+  the native branch. An attempt id is refused when its `sourceRef` is on
+  the other surface.
+- `rollback_to` matches the target by sha prefix over the *production*
+  attempts (server-filtered by target id, walked by the exact keyset
+  cursor; a preview build can neither block the rollback nor supply an
+  undeployable preview-only sha). A target qualifies when its attempt is
+  `success` **or** was `superseded`: Noite closes an older target
+  generation as `superseded` when a newer deploy advances it. That may be
+  a previously served deploy OR an unserved queued attempt closed by the
+  advance — Noite does not expose a served flag on the attempt, so
+  `superseded` is accepted as a candidate and the restore deploy still
+  builds that commit's tree. A host-interrupted `stalled` run does not
+  qualify, and matching dedupes to distinct commit shas so a second
+  rollback to the same sha is unambiguous. "Already serves" is decided from the production attempts,
+  because Noite's response policy genericizes plain-text 4xx reasons. The
+  server pins the rejected tip and drives the restore through the deploy
+  path, so the answer carries the deployment to poll (`id`).
+- `add_example` plans from backend reads (one listing plus one read per
+  touched file). `bun.lock` over the hosted read cap reads as missing
+  (falls back to the package.json range); any other truncated file fails
+  loudly. A truncated listing refuses the apply: migration numbers
+  cannot be proven free past the server's 5,000-file cap.
+- `create_app` for a dogfood (hosted) app builds the template seed on a
+  named draft (batched under Noite's 100-write / 25 MiB cap, text over
+  256 KiB rides base64, deterministic keys so a retry replays) and
+  promotes it ONCE, so batching never boots an intermediate seed. The
+  hosted repo is never empty, the create result/deploy join uses the
+  returned hosted seed sha (never the local mirror), and the seed
+  attempt is joined, not triggered twice. `ops::create_app` refuses
+  dogfood accounts, and `admin platform … noite` refuses a native repo
+  with commits rather than stranding its template.
+- `stage` sends only the current call's ops (the draft-tree delta)
+  against the draft ref, so cumulative delete/move/rename no longer
+  replay; the local draft keeps the cumulative list for ship's rebase.
+  A tip that moves after a dropped response is reported as ambiguous
+  instead of re-applied. The plan build-minute guard runs before hosted
+  `check`, whose 404/410 build states map to typed errors.
+- CAS mapping: a stale parent is the coded `tip_moved` 409; a stale blob
+  pin is the coded `blob_conflict` 409. Plain 4xx refusals are
+  genericized by Noite's response policy, so callers decide from the
+  status plus the attempts they already read, never from message text.
+- `commit {preview: true}` keeps its Pro gate on both backends and uses
+  ONE stable preview draft ref per (app, account), so Noite reuses one
+  preview environment instead of leaking one per call (the 5-per-app
+  cap). Each commit replaces the tree (content from main base, parented
+  on the preview tip), so a refresh shows the new change only. The ref is
+  account-owned and is never deleted to free a slot; the current Noite
+  contract exposes no preview expiry/cancel endpoint, so Outer does not
+  destroy a live draft or preview out of band. `check` no longer creates
+  or deletes preview targets at all.
 
 ## Troubleshoot
 

@@ -1294,3 +1294,479 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
     }
     cleanup.expect("delete_project failed");
 }
+
+/// How long one build poll may run: hosted builds (install, bundle, stage)
+/// take minutes, and the probe drives four of them.
+const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// Poll one deployment to a terminal status (or the deadline): the
+/// writes below drive real builds on hosted Noite, which take minutes.
+async fn poll_attempt(
+    client: &NoitePlatform,
+    project: &ProjectRef,
+    deploy_id: &str,
+    timeout: std::time::Duration,
+) -> outer::platform::DeploymentInfo {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let info = client
+            .deployment(project, deploy_id, "contract:poll")
+            .await
+            .unwrap_or_else(|err| panic!("status of {deploy_id} failed: {err}"));
+        if outer::platform::is_terminal_deploy_status(&info.status)
+            || tokio::time::Instant::now() >= deadline
+        {
+            return info;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+/// Wait for the production attempt that Noite's own tip deploy queued for
+/// `sha` (the promote path publishes main, which auto-deploys). A missing
+/// attempt past the deadline is a contract failure: the ship path would
+/// then trigger a deploy of its own, and this probe could no longer prove
+/// the join.
+async fn wait_for_production_attempt(
+    client: &NoitePlatform,
+    project: &ProjectRef,
+    sha: &str,
+) -> outer::platform::DeploymentInfo {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    loop {
+        let found = client
+            .production_attempt_for(project, sha, "contract:await")
+            .await
+            .expect("production attempt read failed");
+        if let Some(info) = found {
+            return info;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "promote must auto-deploy the moved main tip: no production attempt for {sha} \
+             appeared in 180s"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+/// Slice-3 write round trip through the platform: direct commit (CAS) →
+/// identical-request replay → preview build → delete → promote → deploy →
+/// terminal status → latest/list → rollback, with the CAS conflict codes
+/// and the single-deploy invariant: a deploy that starts after Noite's own
+/// tip deploy already finished still joins that attempt instead of queueing
+/// a second build of the sha (in-flight coalescing alone cannot do that).
+#[tokio::test]
+#[ignore]
+async fn writes_commit_preview_promote_ship_rollback_round_trip() {
+    use outer::git::commit::{CommitChanges, FileWrite, WriteBody};
+    use outer::platform::{PendingCommit, Platform as _};
+
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let owner = "outer-ci-owner-writes";
+    let slug = unique_slug("write");
+    let project = create(&client, owner, &slug).await;
+    let writes = |text: &str| CommitChanges {
+        writes: vec![FileWrite {
+            path: "dist/index.html".to_string(),
+            body: WriteBody::Text(text.to_string()),
+            expect_blob: None,
+        }],
+        ..Default::default()
+    };
+    let commit_req = |message: &str, base: Option<String>, text: &str, key: &str| PendingCommit {
+        message: message.to_string(),
+        base,
+        author_name: "contract".to_string(),
+        author_email: "contract@outer.now".to_string(),
+        changes: writes(text),
+        idempotency_key: key.to_string(),
+    };
+
+    // A servable static tree through the adapter's own commit path.
+    let seeded = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "seed static site",
+                None,
+                "<h1>hi</h1>\n",
+                &format!("outer-ci-seed-{slug}"),
+            ),
+            "contract:seed",
+        )
+        .await
+        .expect("seed commit failed")
+        .sha;
+    // `commit_direct` publishes main, which Noite auto-deploys; the commit
+    // path joins that attempt and only triggers when there is none.
+    let attempt = client
+        .ensure_production_deploy(
+            &project,
+            &seeded,
+            &format!("outer-ci-deploy-{slug}"),
+            "contract:deploy",
+        )
+        .await
+        .expect("seed deploy failed");
+    let terminal = poll_attempt(&client, &project, &attempt.deploy_id, BUILD_TIMEOUT).await;
+    assert!(
+        outer::platform::is_terminal_deploy_status(&terminal.status),
+        "seed deploy never settled: {}",
+        terminal.status
+    );
+    // Asking again once the deploy finished must join the finished attempt:
+    // Noite coalesces triggers only while one is in flight, so this is the
+    // case a bare repeated trigger would double-deploy.
+    let rejoined = client
+        .ensure_production_deploy(
+            &project,
+            &seeded,
+            &format!("outer-ci-deploy-again-{slug}"),
+            "contract:deploy",
+        )
+        .await
+        .expect("seed re-deploy failed");
+    assert_eq!(
+        rejoined.deploy_id, attempt.deploy_id,
+        "a deploy asked for after the first finished must join it, not queue another"
+    );
+
+    // Latest and list see the one deploy of the seed sha.
+    let latest = client
+        .latest_deployment(&project, "contract:latest")
+        .await
+        .expect("latest failed")
+        .expect("no latest after the seed trigger");
+    assert_eq!(latest.sha, seeded);
+    let listed = client
+        .list_deployments(&project, 100, "contract:list")
+        .await
+        .expect("list failed");
+    assert_eq!(
+        listed.iter().filter(|info| info.sha == seeded).count(),
+        1,
+        "exactly one attempt must drive the seed sha"
+    );
+
+    // Advance main, then replay a stale base: a coded tip_moved conflict.
+    let advanced = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "second page",
+                Some(seeded.clone()),
+                "<h1>hi again</h1>\n",
+                &format!("outer-ci-advance-{slug}"),
+            ),
+            "contract:second",
+        )
+        .await
+        .expect("second commit failed")
+        .sha;
+    let conflict = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "stale page",
+                Some(seeded.clone()),
+                "<h1>stale</h1>\n",
+                &format!("outer-ci-stale-{slug}"),
+            ),
+            "contract:stale",
+        )
+        .await
+        .expect_err("a stale CAS base must conflict");
+    assert!(
+        matches!(&conflict, PlatformError::Conflict { code, .. } if code == "tip_moved"),
+        "a stale base must answer tip_moved, got: {conflict}"
+    );
+
+    // A stale blob pin is a coded blob_conflict (raw POST: the adapter's
+    // materializer would refuse it locally first).
+    let grant = client
+        .mint_grant(&project, &["project:deploy"], "contract:pin")
+        .await
+        .expect("pin mint failed");
+    let res = reqwest::Client::new()
+        .post(format!(
+            "{}/v2/projects/{}/commits",
+            api_base(),
+            project_id(&project)
+        ))
+        .bearer_auth(grant.bearer)
+        .json(&serde_json::json!({
+            "message": "stale pin",
+            "author": {"name": "contract", "email": "contract@outer.now"},
+            "parent": advanced,
+            "puts": [{"path": "index.html", "content": "<h1>x</h1>\n",
+                      "expectBlob": "0".repeat(40)}],
+            "idempotencyKey": format!("outer-ci-pin-{slug}"),
+        }))
+        .send()
+        .await
+        .expect("stale pin commit failed to send");
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::CONFLICT,
+        "a stale blob pin must 409"
+    );
+    let body: serde_json::Value = res.json().await.expect("conflict body");
+    assert_eq!(
+        body.get("code").and_then(serde_json::Value::as_str),
+        Some("blob_conflict"),
+        "a stale blob pin must code blob_conflict: {body}"
+    );
+
+    // Idempotency replays an identical request: the same direct commit
+    // body under the same key returns the first sha instead of committing
+    // again. (A draft commit's parent is the moving draft tip, so a draft
+    // retry names a different request and Noite answers
+    // `idempotency_key_mismatch` — the key's receipt hashes the body.)
+    let replayed = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "second page",
+                Some(seeded.clone()),
+                "<h1>hi again</h1>\n",
+                &format!("outer-ci-advance-{slug}"),
+            ),
+            "contract:second",
+        )
+        .await
+        .expect("identical request must replay")
+        .sha;
+    assert_eq!(
+        replayed, advanced,
+        "an identical request under the same key must replay the first sha"
+    );
+
+    // Patch commits fetch the old-side blobs the shared parser names: add,
+    // rename-with-hunks and delete all land through the commits API.
+    let patch_commit = |message: &str, base: String, patch: &str, key: &str| PendingCommit {
+        message: message.to_string(),
+        base: Some(base),
+        author_name: "contract".to_string(),
+        author_email: "contract@outer.now".to_string(),
+        changes: CommitChanges {
+            patch: Some(patch.to_string()),
+            ..Default::default()
+        },
+        idempotency_key: key.to_string(),
+    };
+    let mut patch_base = advanced.clone();
+    for (message, patch, key) in [
+        (
+            "patch add",
+            "--- /dev/null\n+++ b/dist/new.txt\n@@ -0,0 +1 @@\n+hello\n",
+            "patch-add",
+        ),
+        (
+            "patch rename with hunks",
+            "diff --git a/dist/new.txt b/dist/moved.txt\nrename from dist/new.txt\nrename to dist/moved.txt\n--- a/dist/new.txt\n+++ b/dist/moved.txt\n@@ -1 +1 @@\n-hello\n+hello world\n",
+            "patch-move",
+        ),
+        (
+            "patch delete",
+            "--- a/dist/moved.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-hello world\n",
+            "patch-del",
+        ),
+    ] {
+        patch_base = client
+            .commit_direct(
+                &project,
+                patch_commit(message, patch_base, patch, &format!("outer-ci-{key}-{slug}")),
+                "contract:patch",
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{message} failed: {err}"))
+            .sha;
+    }
+    // The rename moved content and the delete removed it; the original
+    // page is untouched.
+    assert!(client
+        .read_file(
+            &project,
+            Some(&patch_base),
+            "dist/moved.txt",
+            "contract:patch"
+        )
+        .await
+        .is_err_and(|err| err.is_not_found()));
+    assert_eq!(
+        client
+            .read_file(
+                &project,
+                Some(&patch_base),
+                "dist/index.html",
+                "contract:patch"
+            )
+            .await
+            .expect("index.html read failed")
+            .bytes,
+        b"<h1>hi again</h1>\n"
+    );
+
+    // Fresh server draft per stage; each stage replays the full local op
+    // list onto the draft tip.
+    let draft = format!("d-{slug}");
+    let draft = draft
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect::<String>();
+    let draft_sha = client
+        .commit_draft(
+            &project,
+            &draft,
+            &commit_req(
+                "draft page",
+                Some(patch_base.clone()),
+                "<h1>draft</h1>\n",
+                &format!("outer-ci-draft-{slug}"),
+            ),
+            Some(&patch_base),
+            Some(&patch_base),
+            "contract:draft",
+        )
+        .await
+        .expect("draft commit failed")
+        .sha;
+    // Preview the draft tip, poll it to terminal, delete the target (twice:
+    // a repeat delete reads as done).
+    let launch = client
+        .preview_create(
+            &project,
+            &format!("refs/drafts/{draft}"),
+            "contract:preview",
+        )
+        .await
+        .expect("preview create failed");
+    let preview = poll_attempt(&client, &project, &launch.deploy_id, BUILD_TIMEOUT).await;
+    assert!(
+        outer::platform::is_terminal_deploy_status(&preview.status),
+        "preview deploy never settled: {}",
+        preview.status
+    );
+    // Production and preview are separate surfaces: the draft sha appears
+    // only in the preview list, and the live latest is never that build.
+    let preview_attempts = client
+        .deployments_for(&project, true, 100, "contract:surface")
+        .await
+        .expect("preview deployments failed");
+    assert!(
+        preview_attempts.iter().any(|info| info.sha == draft_sha),
+        "the preview attempt for {draft_sha} must list on the preview surface"
+    );
+    let live_attempts = client
+        .deployments_for(&project, false, 100, "contract:surface")
+        .await
+        .expect("live deployments failed");
+    assert!(
+        live_attempts.iter().all(|info| info.sha != draft_sha),
+        "a preview sha must never list as a live deploy"
+    );
+    assert_ne!(
+        client
+            .latest_deployment_for(&project, false, "contract:surface")
+            .await
+            .expect("live latest failed")
+            .map(|info| info.sha),
+        Some(draft_sha),
+        "a preview build must not become the app's live latest"
+    );
+    client
+        .preview_delete(&project, &launch.target_id, "contract:preview")
+        .await
+        .expect("preview delete failed");
+    client
+        .preview_delete(&project, &launch.target_id, "contract:preview")
+        .await
+        .expect("a repeat preview delete must read as done");
+
+    // Promote moves main, and Noite's normal deploy path deploys the moved
+    // tip by itself: wait for that automatic attempt and let it settle.
+    // The ship path must then join that finished attempt — that is the
+    // ordering a trigger alone gets wrong, because `advance_desired`
+    // coalesces only while an attempt is in flight.
+    let promoted = client
+        .promote(
+            &project,
+            &draft,
+            Some(&patch_base),
+            &format!("outer-ci-promote-{slug}"),
+            "contract:ship",
+        )
+        .await
+        .expect("promote failed");
+    let auto = wait_for_production_attempt(&client, &project, &promoted).await;
+    let auto = poll_attempt(&client, &project, &auto.deploy_id, BUILD_TIMEOUT).await;
+    assert_eq!(
+        auto.status, "success",
+        "the promote's automatic deploy must serve the static site: {}",
+        auto.status
+    );
+    let ship = client
+        .ensure_production_deploy(
+            &project,
+            &promoted,
+            &format!("outer-ci-ship-{slug}"),
+            "contract:ship",
+        )
+        .await
+        .expect("ship deploy failed");
+    assert_eq!(
+        ship.deploy_id, auto.deploy_id,
+        "ship must join the finished automatic deploy instead of queueing a second one"
+    );
+    let settled = poll_attempt(&client, &project, &ship.deploy_id, BUILD_TIMEOUT).await;
+    assert_eq!(
+        settled.status, "success",
+        "the ship's deploy must serve the static site: {}",
+        settled.status
+    );
+    let listed = client
+        .list_deployments(&project, 100, "contract:ship-list")
+        .await
+        .expect("ship list failed");
+    assert_eq!(
+        listed.iter().filter(|info| info.sha == promoted).count(),
+        1,
+        "promote plus ship must drive exactly one production deployment"
+    );
+
+    // Roll back to the seed once the ship serves; without a serving deploy
+    // there is nothing to roll back from.
+    if settled.status == "success" {
+        let restored = client
+            .rollback(
+                &project,
+                &seeded,
+                "contract",
+                "contract@outer.now",
+                "contract:rollback",
+            )
+            .await
+            .expect("rollback failed");
+        let deploy_id = restored
+            .deploy_id
+            .clone()
+            .expect("a rollback must drive a deployment");
+        let done = poll_attempt(&client, &project, &deploy_id, BUILD_TIMEOUT).await;
+        assert!(
+            outer::platform::is_terminal_deploy_status(&done.status),
+            "rollback deploy never settled: {}",
+            done.status
+        );
+    }
+
+    client.delete_project(&project).await.ok();
+}

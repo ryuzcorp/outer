@@ -7,8 +7,9 @@
 use sqlx::SqlitePool;
 
 use super::{
-    ArchiveInfo, ChangedFile, CommitDetail, CommitSummary, CreateProject, DiffResult, FileContent,
-    HistoryPage, Platform, PlatformError, ProjectGrant, ProjectRef, SearchHit, SearchOptions,
+    ArchiveInfo, ChangedFile, CommitDetail, CommitResult, CommitSummary, CreateProject,
+    DeploymentInfo, DiffResult, FileContent, FormatSkipped, HistoryPage, PendingCommit, Platform,
+    PlatformError, ProjectGrant, ProjectRef, RollbackResult, SearchHit, SearchOptions,
     SearchResults, TreeEntry, TreeListing,
 };
 
@@ -48,6 +49,24 @@ impl NativePlatform {
         crate::git::manifest::ensure_synced(&self.store, &self.git, &self.sync, slug)
             .await
             .map_err(PlatformError::Internal)
+    }
+
+    /// One deploy row for `app`, the same read `deploy_status` serves.
+    /// `None` when the id names no run of that kind.
+    pub(crate) async fn deploy_row(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        preview: bool,
+    ) -> Result<Option<crate::mcp::tools::DeployRow>, PlatformError> {
+        let kind = if preview {
+            crate::deploy::DeployKind::Preview
+        } else {
+            crate::deploy::DeployKind::Main
+        };
+        crate::mcp::tools::deploy_by(&self.pool, &project.app_id, Some(deploy_id), kind)
+            .await
+            .map_err(|err| PlatformError::Internal(err.into()))
     }
 }
 
@@ -369,6 +388,112 @@ impl Platform for NativePlatform {
             url: outcome.url,
             size_bytes: outcome.bytes,
             expires_at: outcome.expires_at,
+        })
+    }
+
+    async fn commit_direct(
+        &self,
+        project: &ProjectRef,
+        req: PendingCommit,
+        _label: &str,
+    ) -> Result<CommitResult, PlatformError> {
+        // Today's commit path, moved verbatim: validate, apply, format and
+        // publish through the manifest WAL. Failures travel as the commit
+        // error itself, so callers map both backends with `from_commit`.
+        let outcome = crate::git::commit::commit_with_outcome(
+            &self.store,
+            &self.git,
+            &self.sync,
+            &project.slug,
+            crate::git::commit::CommitRequest {
+                message: req.message,
+                base: req.base,
+                changes: req.changes,
+                author: crate::git::commit::Author {
+                    name: req.author_name,
+                    email: req.author_email,
+                },
+            },
+        )
+        .await
+        .map_err(|err| PlatformError::Commit(Box::new(err)))?;
+        Ok(CommitResult {
+            sha: outcome.sha,
+            formatted: outcome.formatted,
+            format_skipped: outcome
+                .format_skipped
+                .into_iter()
+                .map(|s| FormatSkipped {
+                    path: s.path,
+                    reason: s.reason,
+                })
+                .collect(),
+        })
+    }
+
+    async fn deployment_status(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        preview: bool,
+        _label: &str,
+    ) -> Result<DeploymentInfo, PlatformError> {
+        // Today's deploy-row read: the same row `deploy_status` serves.
+        let row = self
+            .deploy_row(project, deploy_id, preview)
+            .await?
+            .ok_or_else(|| PlatformError::Invalid(format!("no deploy {deploy_id:?}")))?;
+        Ok(DeploymentInfo {
+            deploy_id: row.deploy_id,
+            sha: row.sha,
+            status: row.status,
+            error: row.error,
+            platform_status: None,
+        })
+    }
+
+    async fn deployment_log(
+        &self,
+        project: &ProjectRef,
+        deploy_id: &str,
+        preview: bool,
+        _label: &str,
+    ) -> Result<String, PlatformError> {
+        // The stored build tail, exactly what `deploy_status {log: true}`
+        // merges into its answer.
+        let row = self
+            .deploy_row(project, deploy_id, preview)
+            .await?
+            .ok_or_else(|| PlatformError::Invalid(format!("no deploy {deploy_id:?}")))?;
+        Ok(row.log_tail.unwrap_or_default())
+    }
+
+    async fn rollback(
+        &self,
+        project: &ProjectRef,
+        sha: &str,
+        author_name: &str,
+        author_email: &str,
+        _label: &str,
+    ) -> Result<RollbackResult, PlatformError> {
+        // Today's rollback commit (a new commit restoring the target tree);
+        // the caller triggers the deploy itself, so no deployment yet.
+        let restored = crate::git::commit::rollback(
+            &self.store,
+            &self.git,
+            &self.sync,
+            &project.slug,
+            sha,
+            &crate::git::commit::Author {
+                name: author_name.to_string(),
+                email: author_email.to_string(),
+            },
+        )
+        .await
+        .map_err(|err| PlatformError::Commit(Box::new(err)))?;
+        Ok(RollbackResult {
+            sha: restored,
+            deploy_id: None,
         })
     }
 }

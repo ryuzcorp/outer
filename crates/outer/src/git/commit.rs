@@ -1522,6 +1522,39 @@ enum PatchKind {
     Rename { from: String, to: String },
 }
 
+/// Parse a unified diff, or a Codex `*** Begin Patch` block when it starts
+/// with that marker, into its file blocks.
+fn parse_patch(patch: &str) -> Result<Vec<PatchFile>, CommitError> {
+    if patch.trim_start().starts_with("*** Begin Patch") {
+        parse_codex_patch(patch)
+    } else {
+        parse_unified_patch(patch)
+    }
+}
+
+/// Every base-tree path a patch will read: the old side of a modify, a
+/// delete, or a rename (adds read nothing). The hosted materializer fetches
+/// exactly these blobs before applying the patch, so a delete or a rename
+/// never reaches a `cat-file` on an unfetched object and an add never
+/// demands a base file that does not exist.
+pub(crate) fn patch_base_paths(patch: &str) -> Result<Vec<String>, CommitError> {
+    let parsed = parse_patch(patch)?;
+    if parsed.is_empty() {
+        return Err(CommitError::BadPatch("patch touches no files".to_string()));
+    }
+    let mut paths = Vec::new();
+    for file in &parsed {
+        match patch_kind(file)? {
+            PatchKind::Add(_) => {}
+            PatchKind::Delete(path) | PatchKind::Modify(path) => paths.push(path),
+            PatchKind::Rename { from, .. } => paths.push(from),
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
 /// Parse `patch` (unified diff, or Codex `*** Begin Patch` when it starts
 /// with that marker) and apply every file against the base commit `parent`,
 /// appending results to `files` and patch deletes/renames to
@@ -1536,11 +1569,7 @@ async fn apply_patch(
     moves: &mut Vec<Move>,
     total: &mut usize,
 ) -> Result<(), CommitError> {
-    let parsed = if patch.trim_start().starts_with("*** Begin Patch") {
-        parse_codex_patch(patch)?
-    } else {
-        parse_unified_patch(patch)?
-    };
+    let parsed = parse_patch(patch)?;
     if parsed.is_empty() {
         return Err(CommitError::BadPatch("patch touches no files".to_string()));
     }
@@ -2406,7 +2435,7 @@ fn flush_file(
 /// Deletes and move sources must name a file in the base tree. Without this
 /// check git's index update drops a missing path silently and the agent never
 /// learns its delete did nothing.
-async fn require_existing(
+pub(crate) async fn require_existing(
     bare: &Path,
     parent: Option<&str>,
     deletes: &[String],
@@ -2658,7 +2687,7 @@ async fn resolve_commit(bare: &Path, rev: &str) -> anyhow::Result<String> {
 
 /// Collect a directory tree into files with `/`-separated relative paths,
 /// skipping `.git` anywhere and anything that is not a regular file.
-fn collect_dir(dir: &Path) -> anyhow::Result<Vec<RawFile>> {
+pub(crate) fn collect_dir(dir: &Path) -> anyhow::Result<Vec<RawFile>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<RawFile>) -> anyhow::Result<()> {
         let mut entries: Vec<PathBuf> = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -4781,5 +4810,33 @@ mod tests {
             Err(CommitError::InvalidEdit { path, .. }) => assert_eq!(path, "f.txt"),
             other => panic!("a malformed blob must be invalid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn patch_base_paths_names_the_old_side_only() {
+        // Add (no base), delete (needs the old blob), and a rename with hunks
+        // (needs the source blob) in one unified patch.
+        let unified = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n\
+                        --- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n\
+                        diff --git a/mv.txt b/moved.txt\nrename from mv.txt\nrename to moved.txt\n\
+                        --- a/mv.txt\n+++ b/moved.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(
+            patch_base_paths(unified).unwrap(),
+            vec!["mv.txt".to_string(), "old.txt".to_string()]
+        );
+        // A Codex block has no `+++` lines: update/delete need the base,
+        // add does not.
+        let codex = "*** Begin Patch\n*** Update File: f.txt\n@@\n-a\n+b\n\
+                     *** Add File: added.txt\n+new\n*** Delete File: gone.txt\n*** End Patch\n";
+        assert_eq!(
+            patch_base_paths(codex).unwrap(),
+            vec!["f.txt".to_string(), "gone.txt".to_string()]
+        );
+        // An add-only patch fetches nothing (the old bug 404ed here).
+        assert!(
+            patch_base_paths("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

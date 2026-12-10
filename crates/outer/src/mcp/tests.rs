@@ -10454,3 +10454,368 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         "an ok app keeps today's behavior"
     );
 }
+
+/// Hosted MCP workflow against a live Noite (`OUTER_NOITE_*`, ignored by
+/// default): create_app (hosted seed) → stage ×2 (named draft, atomic
+/// advance) → ship → history carries the ship message. Runs in the
+/// `noite-contract` CI job with the pinned image.
+#[tokio::test]
+#[ignore]
+async fn noite_mcp_stage_ship_round_trip() {
+    use crate::platform::{NoitePlatform, Platform as _, ProjectRef};
+    let Ok(grant_file) = std::env::var("OUTER_NOITE_GRANT_FILE") else {
+        return;
+    };
+    let (mut state, _) = setup().await;
+    // Hosted builds take minutes; the default 2 s test wait would turn a
+    // `ship {wait:true}` into an in-progress answer before the real deploy
+    // settles.
+    state.tool_wait = std::time::Duration::from_secs(180);
+    let email = "noite-mcp@example.com";
+    let token = api_key_for(&state, email).await;
+    let account_id = crate::apps::ensure_account(&state.pool, email)
+        .await
+        .unwrap();
+    let cfg = crate::config::NoiteConfig {
+        api_base: std::env::var("OUTER_NOITE_API")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
+        grant_file: std::path::PathBuf::from(grant_file),
+        dogfood_accounts: vec![account_id.clone()],
+        object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
+        cname_target: None,
+        edge_base: std::env::var("OUTER_NOITE_EDGE").ok(),
+        edge_trusted_uid: std::env::var("OUTER_NOITE_EDGE_TRUSTED_UID")
+            .ok()
+            .and_then(|raw| raw.parse().ok()),
+    };
+    state.noite = Some(NoitePlatform::new(&cfg).expect("contract grant must build a client"));
+    let slug = format!(
+        "noite-mcp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    // `wait: false` keeps the hosted create fast: creation must join
+    // Noite's production attempt, never block on the real template build.
+    let (_, created_body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": slug, "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&created_body)["isError"].as_bool().unwrap_or(false),
+        "hosted create failed: {created_body}"
+    );
+    let created = result(&created_body)["structuredContent"].clone();
+    let seed_sha = created["deploy"]["sha"]
+        .as_str()
+        .expect("hosted create must report the deploy sha")
+        .to_string();
+    let app = crate::apps::get_by_slug(&state.pool, &slug)
+        .await
+        .unwrap()
+        .expect("created app row");
+    assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
+    // The native deploy pipeline (process/Cloudflare/store) must never run
+    // for a hosted create: no local deploy row, and exactly one production
+    // attempt drives the seed sha (the auto deploy is joined, not doubled).
+    let local_deploys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = ?1")
+        .bind(&app.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        local_deploys, 0,
+        "hosted create_app must not invoke the native deploy pipeline"
+    );
+    let project = ProjectRef {
+        app_id: app.id.clone(),
+        slug: slug.clone(),
+        noite_project_id: app.noite_project_id.clone(),
+    };
+    let noite = state.noite.as_ref().expect("noite client").clone();
+    let mut seed_attempts = Vec::new();
+    for _ in 0..20 {
+        seed_attempts = noite
+            .deployments_for(&project, false, 100, "mcp:test")
+            .await
+            .unwrap();
+        if seed_attempts.iter().any(|info| info.sha == seed_sha) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        seed_attempts
+            .iter()
+            .filter(|info| info.sha == seed_sha)
+            .count(),
+        1,
+        "hosted create must drive exactly one production attempt for the seed"
+    );
+    // The returned sha must be the hosted commit, not the local mirror.
+    let page = noite
+        .history(&project, None, None, 0, 1, "mcp:test")
+        .await
+        .expect("history failed");
+    assert_eq!(
+        page.head.as_deref(),
+        Some(seed_sha.as_str()),
+        "create_app must report the hosted seed head"
+    );
+    // The seed attempt must exist exactly once (not superseded by a
+    // second trigger), and it must settle before the next write: Noite
+    // skips a trigger for a new sha while the target is in flight.
+    let seed_attempt = seed_attempts
+        .iter()
+        .find(|info| info.sha == seed_sha)
+        .expect("the hosted seed must have a production attempt")
+        .deploy_id
+        .clone();
+    let mut seed_status = noite
+        .deployment(&project, &seed_attempt, "mcp:test")
+        .await
+        .unwrap();
+    for _ in 0..240 {
+        if crate::platform::is_terminal_deploy_status(&seed_status.status) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        seed_status = noite
+            .deployment(&project, &seed_attempt, "mcp:test")
+            .await
+            .unwrap();
+    }
+    assert!(
+        crate::platform::is_terminal_deploy_status(&seed_status.status),
+        "the seed deploy must settle before the next write"
+    );
+    let draft_id = NoitePlatform::draft_id_for(&app.id, &account_id);
+
+    // Stage 1 proves the delta path itself: a delete and a rename of base
+    // files (plus the static deploy root). Stage 2 adds an unrelated file
+    // on top of the moved draft, which only works if stage 1 sent the
+    // delta rather than replaying the cumulative op list.
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": slug,
+               "writes": [{"path": "dist/index.html", "content": "<h1>hosted</h1>\n"}],
+               "deletes": ["lib/moderate.ts"],
+               "moves": [{"from": "pages/index.tsx", "to": "pages/home.tsx"}]}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "stage 1 (delete+rename) failed: {body}"
+    );
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": slug, "writes": [{"path": "note.txt", "content": "one\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "stage 2 failed: {body}"
+    );
+    assert!(
+        noite
+            .draft_tip(&project, &draft_id, "mcp:test")
+            .await
+            .unwrap()
+            .is_some(),
+        "the named draft ref must exist after each stage"
+    );
+    // Live hosted check through the approved non-serving build API: the
+    // draft is built in place, nothing is published.
+    let (_, check_body) = call(&state, Some(&token), "check", json!({"app": slug})).await;
+    assert!(
+        !result(&check_body)["isError"].as_bool().unwrap_or(false),
+        "hosted check failed: {check_body}"
+    );
+    let check = result(&check_body)["structuredContent"]["check"].clone();
+    assert_eq!(
+        check["status"], "pass",
+        "hosted check did not pass: {check}"
+    );
+    assert!(
+        check["build_id"].as_str().is_some(),
+        "check must name its build"
+    );
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "ship",
+        json!({"app": slug, "message": "ship it", "wait": true}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "ship failed: {body}"
+    );
+    let sha = result(&body)["structuredContent"]["commit"]["sha"]
+        .as_str()
+        .expect("ship sha")
+        .to_string();
+    assert_eq!(
+        result(&body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the shipped hosted tree must serve: {body}"
+    );
+    let page = noite
+        .history(&project, None, None, 0, 1, "mcp:test")
+        .await
+        .expect("history failed");
+    assert_eq!(page.head.as_deref(), Some(sha.as_str()));
+    assert_eq!(
+        page.commits.first().map(|c| c.message.as_str()),
+        Some("ship it"),
+        "the landed commit must carry the ship message, not a stage message"
+    );
+    // The staged delete and rename are in the final tree exactly once.
+    assert!(
+        noite
+            .read_file(&project, Some(&sha), "lib/moderate.ts", "mcp:test")
+            .await
+            .is_err_and(|err| err.is_not_found()),
+        "the staged delete must be in the final tree"
+    );
+    assert_eq!(
+        noite
+            .read_file(&project, Some(&sha), "pages/home.tsx", "mcp:test")
+            .await
+            .expect("renamed file read failed")
+            .bytes,
+        b"<h1>Groceries</h1>\n"
+    );
+    // A second successful production deploy, then rollback to the first:
+    // proves the MCP rollback path against real production attempts.
+    let (_, commit_body) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": slug,
+               "message": "second hosted deploy",
+               "writes": [{"path": "dist/index.html", "content": "<h1>second</h1>\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&commit_body)["isError"].as_bool().unwrap_or(false),
+        "second hosted commit failed: {commit_body}"
+    );
+    assert_eq!(
+        result(&commit_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the second hosted deploy must serve: {commit_body}"
+    );
+    let second_sha = result(&commit_body)["structuredContent"]["commit"]["sha"]
+        .as_str()
+        .expect("second commit sha")
+        .to_string();
+    // Let the just-served deploy fully settle before superseding it; the
+    // stall sweep otherwise closes it under the next deploy.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    // One more successful deploy, so the rollback target is strictly older
+    // than the serving tip.
+    let (_, third_body) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": slug,
+               "message": "third hosted deploy",
+               "writes": [{"path": "dist/index.html", "content": "<h1>third</h1>\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&third_body)["isError"].as_bool().unwrap_or(false),
+        "third hosted commit failed: {third_body}"
+    );
+    assert_eq!(
+        result(&third_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the third hosted deploy must serve: {third_body}"
+    );
+    let attempts = noite
+        .deployments_for(&project, false, 100, "mcp:test")
+        .await
+        .unwrap();
+    assert!(
+        attempts.iter().any(|info| info.sha == second_sha
+            && (info.status == "success" || info.platform_status.as_deref() == Some("superseded"))),
+        "rollback target {second_sha} must be a successful production attempt: {:?}",
+        attempts
+            .iter()
+            .map(|info| (&info.sha, &info.status))
+            .collect::<Vec<_>>()
+    );
+    let (_, rollback_body) = call(
+        &state,
+        Some(&token),
+        "rollback",
+        json!({"app": slug, "sha": second_sha, "wait": true}),
+    )
+    .await;
+    assert!(
+        !result(&rollback_body)["isError"].as_bool().unwrap_or(false),
+        "hosted MCP rollback failed: {rollback_body}"
+    );
+    assert_eq!(
+        result(&rollback_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the rollback deploy must serve: {rollback_body}"
+    );
+    // A rollback to A creates another qualifying attempt for A. One more
+    // deploy, then roll back to the SAME full sha: matching must dedupe to
+    // distinct commits, not count attempts.
+    let (_, fourth_body) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": slug,
+               "message": "fourth hosted deploy",
+               "writes": [{"path": "dist/index.html", "content": "<h1>fourth</h1>\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&fourth_body)["isError"].as_bool().unwrap_or(false),
+        "fourth hosted commit failed: {fourth_body}"
+    );
+    assert_eq!(
+        result(&fourth_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the fourth hosted deploy must serve: {fourth_body}"
+    );
+    let (_, again_body) = call(
+        &state,
+        Some(&token),
+        "rollback",
+        json!({"app": slug, "sha": second_sha, "wait": true}),
+    )
+    .await;
+    assert!(
+        !result(&again_body)["isError"].as_bool().unwrap_or(false),
+        "a second rollback to the same full sha must work: {again_body}"
+    );
+    assert_eq!(
+        result(&again_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the second rollback deploy must serve: {again_body}"
+    );
+    let drafts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM draft WHERE app_id = ?1")
+        .bind(&app.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(drafts, 0, "ship must clear the local draft");
+    noite
+        .delete_project(&project)
+        .await
+        .expect("hosted project cleanup failed");
+}

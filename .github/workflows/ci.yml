@@ -183,6 +183,11 @@ jobs:
         run: |
           OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
             cargo test --locked --test noite_contract -- --ignored --nocapture
+          # The MCP tool path, not only the raw client: create_app (hosted
+          # seed) -> stage x2 (named draft, atomic advance) -> ship ->
+          # history carries the ship message.
+          OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
+            cargo test --locked --lib noite_mcp_stage_ship_round_trip -- --ignored
       - name: Tear down Noite
         if: always()
         run: |

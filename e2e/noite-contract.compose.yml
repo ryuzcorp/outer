@@ -8,18 +8,21 @@
 # The image is pinned by tag *and* digest: the tag alone lets a re-push
 # change what CI probes without a commit here. Both come from the latest
 # green `images.yml` main push in ryuzcorp/noite (2026-12-09: main
-# 57885a4). Bump them together; never float the tag.
+# 3e7c266, build checks + edge/policy, Cello 0.3.9). Bump them together; never float the tag.
 
 name: outer-noite-contract
 
 services:
   noite:
-    image: ghcr.io/ryuzcorp/noite:57885a4@sha256:38d88c82108efcbfb6f6fab12bf9d4c15ca365836e25513f939ed8129725bd72
+    image: ghcr.io/ryuzcorp/noite:3e7c266@sha256:f441a947351864ccced588063f1e5519a9eb53b80bfdd6bb4fe468cfa239b80e
     environment:
       RUST_LOG: noite_runner=info,tower_http=info
       BASE_DOMAIN: noite.localhost
       NOITE_TENANCY: hosted
       NOITE_INGRESS: external
+      # The new external-ingress policy requires the co-located authority
+      # uid allowed to dial the loopback edge; the contract runner is root.
+      NOITE_EXTERNAL_INGRESS_UID: "1000"
       # No engine socket in CI: sandboxes off, so deploys declaring
       # `containers` fail and nothing else needs the daemon.
       NOITE_SANDBOX: "0"
