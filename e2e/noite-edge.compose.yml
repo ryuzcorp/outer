@@ -20,12 +20,19 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
       BASE_DOMAIN: ${NOITE_EDGE_BASE_DOMAIN:-noite.localhost}
-      # Single tenancy makes the fixture's custom domain verified without a
-      # Cloudflare zone (hosted custom claims stay pending offline). The hook
-      # is tenancy-independent; hosted isolation is covered by the pinned
-      # contract lane.
-      NOITE_TENANCY: ${NOITE_EDGE_TENANCY:-single}
+      # The production profile: external ingress is only allowed with
+      # multi/hosted tenancy, and hosted is the stack contract. Custom
+      # domains stay pending offline, so this lane proves the flat canonical
+      # preview host instead (SPEC-V2 §5.3).
+      NOITE_TENANCY: ${NOITE_EDGE_TENANCY:-hosted}
       NOITE_INGRESS: external
+      # Hosted isolation rewrites app cookies to this host-locked prefix; pin
+      # it so the contract's cookie round-trip is deterministic.
+      NOITE_COOKIE_PREFIX: __Host-n.
+      # The one uid allowed to dial the loopback edge (the authority on the
+      # host). Noite refuses root and tenant/build/fleet ranges; the nft
+      # OUTPUT allowlist accepts exactly this uid on the edge ip:port.
+      NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EDGE_TRUSTED_UID:?set the host uid that owns the authority}
       HTTP_PORT: "9080"
       HTTPS_PORT: "9443"
       GIT_PUBLIC_BASE: http://localhost:8080/v1/git
@@ -56,6 +63,8 @@ services:
       NOITE_EDGE_APP_RPM: "0"
       RUNNER_APP_UID_BASE: "200000"
       RUNNER_APP_UID_RANGE: "1000"
+      RUNNER_BUILD_UID_BASE: "10030"
+      RUNNER_BUILD_UID_RANGE: "1024"
       RUNNER_MAX_APPS_PER_USER: "32"
       # The real hook. The socket parent is a dedicated 0700 host mount; the
       # contract test owns the socket and the secret comes from the

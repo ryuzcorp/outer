@@ -1365,6 +1365,48 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let drain = mcp.deploys.drain_handle();
     let access_key = outer::access::AccessKey::derive(&config.outer_secret);
     let age_key = outer::age::AgeKey::derive(&config.outer_secret);
+    // Hosted ingress attestation (stack spec §4.1/§4.5): with the phase-3
+    // edge origin configured, no hosted route is forwarded and no hosted
+    // decision is allowed until Noite's live `/ready` proof matches the
+    // configured bind, uid and netns. The boot probe never fails the native
+    // process: an unproven edge serves 503 for noite apps while native apps
+    // and the console stay up, and the background prober keeps retiring and
+    // re-establishing the proof.
+    let edge_spec = config.noite.as_ref().and_then(|noite| {
+        let edge = noite.edge_base.clone()?;
+        Some((
+            noite.api_base.clone(),
+            edge,
+            noite.edge_trusted_uid.unwrap_or(0),
+        ))
+    });
+    let edge_ready = match edge_spec {
+        Some((api_base, edge_base, trusted_uid)) => {
+            let ingress_cfg = outer::platform::ingress::EdgeIngressConfig::from_noite(
+                &api_base,
+                &edge_base,
+                trusted_uid,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let ingress = outer::platform::ingress::EdgeIngress::new(ingress_cfg);
+            match ingress.probe().await {
+                Ok(proof) => tracing::info!(
+                    bind = %proof.bind(),
+                    uid = proof.trusted_uid(),
+                    "hosted ingress attested from Noite /ready"
+                ),
+                Err(reason) => tracing::error!(
+                    reason = %reason,
+                    "hosted ingress not proven at boot; noite apps stay 503 until it is"
+                ),
+            }
+            Some(ingress)
+        }
+        None => None,
+    };
+    // Refresh the proof every few seconds; a failed refresh clears it at
+    // once, so a hosted route never outlives the guard it trusts.
+    let ingress_task = edge_ready.as_ref().map(|ingress| ingress.spawn());
     let edge_task = match &config.edge_auth {
         Some(edge) => Some(
             outer::platform::edge::spawn(
@@ -1374,6 +1416,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 config.domain.clone(),
                 Some(access_key.clone()),
                 Some(age_key.clone()),
+                edge_ready.clone(),
             )
             .await?,
         ),
@@ -1406,7 +1449,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_age_key(age_key)
         .with_platform_domain(config.domain.clone())
         .with_edge_policy(config.edge_auth.is_some())
-        .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone())),
+        .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone()))
+        .with_edge_ready(edge_ready.clone()),
         config.domain.clone(),
     );
     tracing::info!(
@@ -1426,6 +1470,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     .with_graceful_shutdown(drain_and_wait(shutdown_pool, drain))
     .await;
     if let Some(task) = edge_task {
+        task.abort();
+    }
+    if let Some(task) = ingress_task {
         task.abort();
     }
     served?;

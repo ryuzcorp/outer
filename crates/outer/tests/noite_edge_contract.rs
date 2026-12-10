@@ -28,6 +28,7 @@ use outer::access::AccessKey;
 use outer::age::AgeKey;
 use outer::config::EdgeAuthConfig;
 use outer::platform::edge;
+use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -40,8 +41,10 @@ struct Fixture {
     edge_http: String,
     host: String,
     preview_host: String,
-    custom_host: String,
+    expected_bind: String,
+    trusted_uid: u32,
     _socket: tokio::task::JoinHandle<()>,
+    _ingress: tokio::task::JoinHandle<()>,
 }
 
 fn env(name: &str) -> String {
@@ -62,8 +65,51 @@ async fn setup() -> Option<Fixture> {
     let project_id = env("OUTER_NOITE_EDGE_PROJECT");
     let slug = env("OUTER_NOITE_EDGE_SLUG");
     let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
-    let custom_host = env("OUTER_NOITE_EDGE_CUSTOM_HOST");
+    let ready_url = env("OUTER_NOITE_EDGE_READY");
+    let expected_bind = env("OUTER_NOITE_EDGE_EXPECT_BIND");
+    let trusted_uid: u32 = env("OUTER_NOITE_EDGE_EXPECT_UID")
+        .parse()
+        .expect("fixture authority uid");
     let host = format!("{slug}.{base_domain}");
+
+    // The real proof against the real Noite image: the live `/ready` body
+    // must attest the external owner match for this exact bind/uid/netns.
+    let ingress = EdgeIngress::new(EdgeIngressConfig {
+        ready_url: ready_url.clone(),
+        expected_bind: expected_bind.clone(),
+        trusted_uid,
+    });
+    let proof = ingress
+        .probe()
+        .await
+        .expect("Noite /ready must attest the external ingress");
+    // Keep the proof fresh for the whole run: the edge decision denies once
+    // it is older than the production 15 s bound.
+    let ingress_task = ingress.spawn();
+    assert_eq!(proof.bind(), expected_bind);
+    assert_eq!(proof.trusted_uid(), trusted_uid);
+    assert!(ingress.is_ready().is_ok());
+    // A mismatched expectation must never be accepted from the same live
+    // proof: this is the fail-closed half of the attestation.
+    let wrong_bind = EdgeIngress::new(EdgeIngressConfig {
+        ready_url,
+        expected_bind: "127.0.0.1:1".to_string(),
+        trusted_uid,
+    });
+    assert!(
+        wrong_bind.probe().await.is_err(),
+        "a proof for another bind must be refused"
+    );
+    assert!(wrong_bind.is_ready().is_err());
+    // SPEC-V2 §5.3: the fixture must hand out the flat canonical host.
+    assert!(
+        outer::platform::policy::flat_preview_matches(
+            &slug,
+            &preview_host,
+            &[base_domain.clone(), base_domain.clone()]
+        ),
+        "preview {preview_host} is not the flat canonical host for {slug}"
+    );
 
     let db = tempfile::tempdir().expect("tempdir");
     let pool = outer::db::open(&db.path().join("outer.sqlite"))
@@ -97,22 +143,6 @@ async fn setup() -> Option<Fixture> {
     .await
     .unwrap();
     seed_hosted_policy(&pool).await;
-    sqlx::query(
-        "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
-         VALUES (?, 'app-edge', 'fixture', 'active', 0)",
-    )
-    .bind(&custom_host)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES ('app-edge', ?, 1)",
-    )
-    .bind(&custom_host)
-    .execute(&pool)
-    .await
-    .expect("seed app_hosted_domain");
-
     let handle = edge::spawn(
         &EdgeAuthConfig {
             socket: socket.clone(),
@@ -123,6 +153,7 @@ async fn setup() -> Option<Fixture> {
         base_domain,
         Some(AccessKey::derive("outer-edge-contract-access")),
         Some(AgeKey::derive("outer-edge-contract-age")),
+        Some(ingress.clone()),
     )
     .await
     .expect("bind the edge decision socket");
@@ -145,8 +176,10 @@ async fn setup() -> Option<Fixture> {
         edge_http,
         host,
         preview_host,
-        custom_host,
+        expected_bind,
+        trusted_uid,
         _socket: handle,
+        _ingress: ingress_task,
     })
 }
 
@@ -166,7 +199,18 @@ async fn seed_hosted_policy(pool: &SqlitePool) {
         "ready_generation".to_string(),
     ];
     let mut values = vec!["'app-edge'".to_string(), "1".to_string(), "1".to_string()];
+    // `authorize_host` denies a policy whose `applied_index` does not match
+    // the app's visibility; the seeded app is public, so the applied index
+    // must be `index` (not the empty string the generic filler would use).
+    let applied = outer::platform::settings::index_policy(outer::apps::Visibility::Public);
     for (name, kind, notnull, default) in columns {
+        // `applied_index` is nullable, so the generic filler below skips it;
+        // it is still the pending predicate `authorize_host` reads.
+        if name == "applied_index" {
+            names.push(name);
+            values.push(format!("'{applied}'"));
+            continue;
+        }
         if names.contains(&name) || notnull == 0 || default.is_some() {
             continue;
         }
@@ -272,10 +316,13 @@ async fn real_wire_edge_auth_contract() {
     let (status, headers, body) = f.get(&f.host, "/").await;
     assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
     assert!(body_text(&body).contains("outer data fixture"));
+    // The edge forces every hook-authorized app response private/no-store
+    // before it leaves the origin (SPEC-V2 §4.5), open apps included, so a
+    // shared cache can never hold one visitor's response.
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),
-        None,
-        "an open app keeps its upstream cache headers"
+        Some("private, no-store"),
+        "hook-authorized origin responses are not cacheable"
     );
 
     // 2. Outer's held state is authoritative even though Noite is active.
@@ -346,12 +393,15 @@ async fn real_wire_edge_auth_contract() {
     assert_eq!(status, reqwest::StatusCode::SEE_OTHER);
     assert_eq!(headers.get("location").unwrap(), "/headers");
     let access_cookie = set_cookie(&headers, "__Host-outer-access").expect("access cookie");
+    // Hosted cookie isolation: the browser holds the app cookie under the
+    // host-locked prefix (`__Host-n.session`); the edge maps it back to
+    // `session` for the fleet and drops the reserved gate cookie.
     let (status, headers, body) = f
         .request(
             reqwest::Method::GET,
             &f.host,
             "/headers",
-            &[("cookie", &format!("session=app; {access_cookie}"))],
+            &[("cookie", &format!("__Host-n.session=app; {access_cookie}"))],
             None,
         )
         .await;
@@ -359,7 +409,7 @@ async fn real_wire_edge_auth_contract() {
     let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         echoed["cookie"], "session=app",
-        "Noite strips the reserved gate cookie before the fleet; the app jar survives"
+        "Noite strips the reserved gate cookie and un-prefixes the app jar before the fleet"
     );
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),
@@ -415,12 +465,7 @@ async fn real_wire_edge_auth_contract() {
     assert_eq!(status, reqwest::StatusCode::OK);
     f.set_gate("open", None, false).await;
 
-    // 5. Custom host routes through the same hook and app.
-    let (status, _, body) = f.get(&f.custom_host, "/").await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
-    assert!(body_text(&body).contains("outer data fixture"));
-
-    // 6. Preview host: the hook's surface is preview (a live-surface answer
+    // 5. Preview host: the hook's surface is preview (a live-surface answer
     //    would be a signed 403 host mismatch), and the challenge path works
     //    before any preview wake.
     f.set_gate("pin", Some(PIN), false).await;
@@ -464,8 +509,8 @@ async fn real_wire_edge_auth_contract() {
     assert!(ws_status, "WebSocket upgrade/echo failed");
 
     println!(
-        "edge-auth contract: public/held, PIN+age, custom={} preview={}, canonical, bounded, trusted IP, WS, private cache OK",
-        f.custom_host, f.preview_host
+        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache OK",
+        f.expected_bind, f.trusted_uid, f.preview_host
     );
 }
 

@@ -524,6 +524,29 @@ pub struct RuntimeConfig {
 const DEFAULT_DOMAIN: &str = "outer.localhost";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 
+/// One guard for the phase-3 forwarder uid: it is the only uid Noite's
+/// external-ingress allowlist accepts on the loopback edge, so it must be
+/// this process, non-root (Noite refuses root) and outside the tenant range.
+fn edge_trusted_uid_problem(uid: u32, euid: u32, (low, high): (u32, u32)) -> Option<String> {
+    if uid == 0 {
+        return Some(
+            "OUTER_NOITE_EDGE_TRUSTED_UID must be a non-root uid: Noite's external-ingress owner allowlist refuses root, and a root forwarder could impersonate any tenant"
+                .to_string(),
+        );
+    }
+    if uid != euid {
+        return Some(format!(
+            "OUTER_NOITE_EDGE_TRUSTED_UID={uid} must equal this process's euid {euid} (the forwarder is the only admitted edge dialer)"
+        ));
+    }
+    if (low..=high).contains(&uid) {
+        return Some(format!(
+            "OUTER_NOITE_EDGE_TRUSTED_UID={uid} is inside OUTER_APP_UID_RANGE {low}-{high}: a tenant uid must never be trusted to dial the loopback edge"
+        ));
+    }
+    None
+}
+
 impl Config {
     pub fn from_env() -> Result<Config, Vec<String>> {
         let vars: BTreeMap<String, String> = std::env::vars().collect();
@@ -1159,19 +1182,17 @@ impl Config {
                 {
                     // SAFETY: geteuid has no preconditions and cannot fail.
                     let euid = unsafe { libc::geteuid() };
-                    let (low, high) = self.runtime.app_uid_range;
+                    let range = self.runtime.app_uid_range;
                     match noite.edge_trusted_uid {
                         None => problems.push(
                             "OUTER_NOITE_EDGE is set without OUTER_NOITE_EDGE_TRUSTED_UID"
                                 .to_string(),
                         ),
-                        Some(uid) if uid != euid => problems.push(format!(
-                            "OUTER_NOITE_EDGE_TRUSTED_UID={uid} must equal this process's euid {euid} (the forwarder is the only admitted edge dialer)"
-                        )),
-                        Some(uid) if (low..=high).contains(&uid) => problems.push(format!(
-                            "OUTER_NOITE_EDGE_TRUSTED_UID={uid} is inside OUTER_APP_UID_RANGE {low}-{high}: a tenant uid must never be trusted to dial the loopback edge"
-                        )),
-                        Some(_) => {}
+                        Some(uid) => {
+                            if let Some(problem) = edge_trusted_uid_problem(uid, euid, range) {
+                                problems.push(problem);
+                            }
+                        }
                     }
                 }
             } else if noite.edge_trusted_uid.is_some() {
@@ -1816,6 +1837,19 @@ mod tests {
             err.iter().any(|p| p.contains("inside OUTER_APP_UID_RANGE")),
             "{err:?}"
         );
+
+        // Root is refused even when it is the process euid: Noite's
+        // allowlist refuses root and a root forwarder can impersonate any
+        // tenant.
+        let mut root = base("http://127.0.0.1:8081");
+        root.insert("OUTER_NOITE_EDGE_TRUSTED_UID".to_string(), "0".to_string());
+        let err = Config::from_vars(&root).unwrap_err();
+        assert!(err.iter().any(|p| p.contains("non-root")), "{err:?}");
+        assert_eq!(
+            edge_trusted_uid_problem(0, 0, (200000, 200999)).as_deref(),
+            Some("OUTER_NOITE_EDGE_TRUSTED_UID must be a non-root uid: Noite's external-ingress owner allowlist refuses root, and a root forwarder could impersonate any tenant")
+        );
+        assert!(edge_trusted_uid_problem(1000, 1000, (200000, 200999)).is_none());
 
         let err = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),

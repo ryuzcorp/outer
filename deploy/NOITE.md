@@ -19,7 +19,7 @@ behaviour change.
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8081`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
-| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Must equal Outer's euid and be outside `OUTER_APP_UID_RANGE`; Outer refuses to boot otherwise. No tenant/build uid may reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. |
+| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Must equal Outer's euid, be non-root (Noite's allowlist refuses root) and be outside `OUTER_APP_UID_RANGE`; Outer refuses to boot otherwise. No tenant/build uid may reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
 | `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |
 
@@ -53,10 +53,12 @@ Create the shared directory on the host and mount it read-write into both
 containers (Outer binds the socket; Noite's runner dials it):
 
 ```sh
-# The shipped Outer image runs as root (no USER), so root owns the socket
-# parent. A non-root image/process must own it instead (never `outer` by
-# habit: validate_socket_parent accepts root or the process euid only).
-install -d -m 0700 -o root -g root /run/edge-auth
+# The native-only image may run as root, but the phase-3 forward cannot:
+# Noite refuses a root NOITE_EXTERNAL_INGRESS_UID, and Outer refuses a root
+# OUTER_NOITE_EDGE_TRUSTED_UID. Run Outer as one dedicated non-root uid and
+# own the 0700 parent with it (validate_socket_parent accepts root or the
+# process euid only; Noite's 0700 mount check accepts the named owner).
+install -d -m 0700 -o <outer-uid> -g <outer-uid> /run/edge-auth
 ```
 
 ```yaml
@@ -91,18 +93,38 @@ file.
 **Never expose this socket through the tunnel, a port publish or a
 network filesystem.** It is a local authority endpoint.
 
-**Forwarding hop guard (activation blocking).** The external-ingress edge
+**Forwarding hop guard (attested, fail closed).** The external-ingress edge
 listens on loopback and trusts `X-Forwarded-For`/`CF-Connecting-IP` from that
 peer set. Every tenant/build uid in the Noite container shares loopback, so
 without a guard any tenant process could dial the edge directly and spoof
-the visitor address. The shared deployment mechanism is a strict nft OUTPUT
-owner allowlist on the exact edge `ip:port` (trusted uid accept, then reject
-all other uids, v4 and v6) or an equivalent private namespace/socket hop;
-Noite `/ready` must prove it and Outer must verify the reported bind/uid
-before activation. Outer enforces the local half now: with `OUTER_NOITE_EDGE`
-set, `OUTER_NOITE_EDGE_TRUSTED_UID` must equal its euid and be outside the
-tenant uid range, or the boot fails. Do not activate the forward or the hook
-until the ingress owner lands the rule and the readiness proof.
+the visitor address. Noite installs a strict nft OUTPUT owner allowlist on
+the exact edge `ip:port` (trusted uid accept, then a global reject, v4 and
+v6) and its `/ready` live-reads that chain, publishing
+`edge_ingress{mode, bind, trusted_uid, policy, netns}`.
+
+Outer consumes that proof, not the environment:
+- At boot with `OUTER_NOITE_EDGE` set it probes `{OUTER_NOITE_API}/ready`
+  once and logs the outcome. A failure never takes native apps or the
+  console down: noite routes simply serve 503.
+- A background probe refreshes every 5 s; a proof is trusted for at most
+  15 s, and **every** failed probe (transport, non-200, `ok:false`, a body
+  mismatch) clears the cache before returning, so a hosted request never
+  outlives the guard it trusts. `/ready` is never fetched per visitor.
+- The match is exact: `mode=external`, `policy=owner-match`, Noite
+  `tenancy=hosted`, `bind` equal to `OUTER_NOITE_EDGE`'s canonical
+  `host:port`, `trusted_uid` equal to `OUTER_NOITE_EDGE_TRUSTED_UID` (and to
+  Outer's non-root euid), and `netns` equal to this process's own
+  `/proc/self/ns/net` inode. A different namespace cannot be reached over
+  one loopback hop, so a mismatch means it is not the same host stack.
+- While the proof is missing, false, mismatched, unreachable or stale, the
+  phase-3 forward answers 503 and the edge decision server (when armed)
+  denies every request. Native apps never consult this state.
+- The two containers must share the network namespace
+  (`network_mode: host`) and Noite must run with `NOITE_INGRESS=external`
+  and `NOITE_EXTERNAL_INGRESS_UID` equal to Outer's non-root euid.
+
+Activation still needs the external gate below; readiness proves the hop,
+not edge caching or the public CDN.
 
 **Policy gate.** The edge decision server now calls
 `platform::policy::authorize_host` (the interim table-reading predicate is
@@ -117,21 +139,28 @@ restarting Outer; a missing table denies every decision. This swap is what
 arms edge attestation; the activation gate below stays closed until it is
 proven.
 
-## Real-wire fixture (held until the exact image is green)
+## Real-wire fixture
 
 `e2e/noite-edge.compose.yml` + `e2e/noite-edge-fixture.sh` +
 `crates/outer/tests/noite_edge_contract.rs` run the real wire end to end:
-the real Noite image (real Caddy `edge_routes` module), the real protected
-Unix socket, and Outer's real decision server bound by the test. Nothing is
-fake — not Caddy, not the HMAC, not the socket.
+the real Noite image (real Caddy `edge_routes` module, hosted tenancy and
+external ingress with the live nft allowlist), the real protected Unix
+socket, and Outer's real decision server bound by the test. Nothing is
+fake — not Caddy, not the HMAC, not the socket, not `/ready`.
 
-The fixture is deliberately unpinned here. The image is supplied and must
-be the **exact tag+digest** of the first green Noite image carrying the v2
-edge-auth wire (the current `e2e/noite-contract.compose.yml` pin predates
-it and must not be floated):
+The fixture runs the production profile (`NOITE_TENANCY=hosted`,
+`NOITE_INGRESS=external`, `NOITE_EXTERNAL_INGRESS_UID` = the authority uid)
+and hands out Noite's flat canonical preview host
+(`<slug-prefix>-p-<hash8>.<base>`, SPEC-V2 §5.3). Custom claims stay pending
+offline, so the lane proves the flat preview surface; Outer's custom-domain
+decision path is covered by unit tests and its table, not floated here.
+
+The image is supplied and must be the **exact tag+digest** of a green Noite
+main image carrying the v2 edge-auth wire, the ingress owner match and canonical flat
+previews (#439) plus the fleet startup fix (#440). The current green pin:
 
 ```sh
-OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:<sha>@sha256:<digest> \
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:efce304@sha256:b673e0df2c9aa430e968f2922344ce00062f34a5a75d6862cd670cddea2043ab \
   e2e/noite-edge-fixture.sh up
 source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
 cargo test --locked --test noite_edge_contract -- --ignored --nocapture
@@ -142,26 +171,28 @@ The script uses a unique compose project name, edge/store ports, volume and
 a 0700 state dir (the runner API stays on loopback 8080 because Noite's
 Caddy API upstream is fixed there; the script refuses a busy port), writes
 the generated hook secret only to that dir's 0600 `fixture.env`, deploys
-`e2e/noite-data-fixture`, creates a preview
-target and a custom domain, and polls those hosts until the edge answers
-503 (route present, hook socket not yet bound). It uses `NOITE_TENANCY=single`
-only so the offline fixture can get a verified custom domain without a
-Cloudflare zone; the hook itself is tenancy-independent.
+`e2e/noite-data-fixture`, creates a preview branch commit and a preview
+target, and **asserts the live `/ready` proof** (bind, uid, netns, hosted
+owner match) before the Rust run. It then polls the flat host until the
+edge answers 503 (route present, hook socket not yet bound).
 
 Probes: public live → 200 through the fleet; Outer `held` → 403; PIN wrong
 and correct (303 + `__Host-outer-access`, then 200 with `private, no-store`
 / `Vary: Cookie`); app cookie survives while the reserved gate cookie is
-stripped before the fleet; adults-only 451 + `__Host-outer-age`; verified
-custom host; preview host challenge (proves `surface=preview`); canonical
-`/.outer/access` vs reserved aliases; >8 KiB form → 413 before the hook;
-the wrong-PIN ledger keys on the trusted `CF-Connecting-IP`, not a plain
-XFF; WebSocket 101 + echo through the same authorized path. It does not
-require the production CDN: cache assertions are origin headers.
+stripped before the fleet; adults-only 451 + `__Host-outer-age`; flat
+preview host challenge (proves `surface=preview` and the canonical label);
+canonical `/.outer/access` vs reserved aliases; >8 KiB form → 413 before
+the hook; the wrong-PIN ledger keys on the trusted `CF-Connecting-IP`, not
+a plain XFF; WebSocket 101 + echo through the same authorized path. The
+test also attests the real `/ready` proof itself and proves a mismatched
+bind is refused. It does not require the production CDN: cache assertions
+are origin headers only.
 
 CI: `.github/workflows/ci.yml` has a `noite-edge-contract` job gated on the
-repository variable `OUTER_NOITE_EDGE_IMAGE`. Leave that variable unset (job
-skipped) until the image is green; then set it to the exact tag+digest and
-keep the existing pinned contract lane unchanged.
+repository variable `OUTER_NOITE_EDGE_IMAGE`. Set that variable to the exact
+tag+digest above for the activation run; the job is skipped while unset. On
+a workstation the fixture needs host networking, rootless nft privileges
+and the fixed loopback 8080, so CI is the real-wire lane of record.
 
 ## Cache and exposure gate (blocks deployment)
 

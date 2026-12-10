@@ -81,6 +81,11 @@ pub struct ProxyState {
     /// requests are forwarded here with the app's Host preserved. `None`
     /// fails closed (503), never falling back to a native fleet.
     pub noite_edge: Option<String>,
+    /// Live Noite external-ingress proof (`OUTER_NOITE_EDGE` only): the
+    /// forward refuses until the edge's owner allowlist, bind, uid and
+    /// netns are attested. `None` on native installs and on a noite app
+    /// without the edge origin (already 503 above).
+    pub edge_ready: Option<std::sync::Arc<crate::platform::ingress::EdgeIngress>>,
     /// Platform domain (`OUTER_DOMAIN`), when it differs from the apps
     /// domain: the second base a Noite flat preview host may use.
     pub platform_domain: String,
@@ -122,6 +127,7 @@ impl ProxyState {
             age_key: None,
             verify_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             noite_edge: None,
+            edge_ready: None,
             platform_domain: apps_domain,
             edge_headers_timeout: Duration::from_secs(10),
             edge_policy: false,
@@ -153,6 +159,18 @@ impl ProxyState {
     /// fails closed with 503.
     pub fn with_noite_edge(mut self, edge: Option<String>) -> Self {
         self.noite_edge = edge;
+        self
+    }
+
+    /// Wire the hosted-ingress proof handle (present exactly when the
+    /// phase-3 edge origin is configured). A missing or stale proof makes
+    /// every noite forward fail closed, so a tenant uid that could reach the
+    /// loopback edge can never be trusted with forged forwarding headers.
+    pub fn with_edge_ready(
+        mut self,
+        ready: Option<std::sync::Arc<crate::platform::ingress::EdgeIngress>>,
+    ) -> Self {
+        self.edge_ready = ready;
         self
     }
 
@@ -469,6 +487,25 @@ async fn forward_to_edge(
         tracing::warn!(slug = %app.slug, "noite app has no configured edge origin; refusing to forward");
         return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
     };
+    match state.edge_ready.as_ref() {
+        Some(ready) => {
+            if let Err(reason) = ready.is_ready() {
+                tracing::warn!(slug = %app.slug, reason = %reason, "noite edge ingress not proven; refusing to forward");
+                return Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("cache-control", "no-store")
+                    .header("content-type", "text/plain; charset=utf-8")
+                    .body(Body::from("this app is unavailable"))
+                    .unwrap();
+            }
+        }
+        None => {
+            // Wiring a noite edge without its proof handle is a boot bug;
+            // fail closed rather than forward on an unattested hop.
+            tracing::warn!(slug = %app.slug, "noite edge origin has no ingress proof handle; refusing to forward");
+            return text(StatusCode::SERVICE_UNAVAILABLE, "this app is unavailable");
+        }
+    }
     let gated = app.access_mode != crate::access::AccessMode::Open || app.adults_only;
     if gated && !state.edge_policy {
         tracing::warn!(
@@ -7655,6 +7692,14 @@ mod tests {
         behind_tunnel: bool,
         timeout: Duration,
     ) -> ProxyState {
+        let ready = edge.as_ref().map(|edge| {
+            // Unit tests do not run Noite: record the proof the live probe
+            // would have produced for this exact origin.
+            crate::platform::ingress::EdgeIngress::attested_for_tests(
+                edge.trim_start_matches("http://"),
+                unsafe { libc::geteuid() },
+            )
+        });
         ProxyState::new(
             pool,
             manager(dir),
@@ -7663,6 +7708,7 @@ mod tests {
             MetricsAgg::new(),
         )
         .with_noite_edge(edge)
+        .with_edge_ready(ready)
         .with_edge_headers_timeout(timeout)
     }
 
@@ -7794,6 +7840,64 @@ mod tests {
         );
         let (status, _, text) = body_text(handle(state, req).await).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    }
+
+    #[tokio::test]
+    async fn noite_forward_requires_a_live_ingress_proof() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9709).await;
+        let req = || {
+            edge_request(
+                "GET",
+                "http://shop.outer.test/",
+                "shop.outer.test",
+                &[],
+                Vec::new(),
+                "198.51.100.7:5555",
+            )
+        };
+        // No proof handle at all: a wired edge without attestation is a boot
+        // bug and must not forward.
+        let unarmed = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        )
+        .with_noite_edge(Some("http://127.0.0.1:9701".to_string()));
+        let (status, headers, text) = body_text(handle(unarmed, req()).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            None,
+            "the missing-handle refusal is a plain 503"
+        );
+
+        // A handle that has never seen a successful `/ready` probe cannot
+        // vouch for the loopback guard either.
+        let unprobed = crate::platform::ingress::EdgeIngress::new(
+            crate::platform::ingress::EdgeIngressConfig {
+                ready_url: "http://127.0.0.1:9/ready".to_string(),
+                expected_bind: "127.0.0.1:9701".to_string(),
+                trusted_uid: unsafe { libc::geteuid() },
+            },
+        );
+        let unproven = ProxyState::new(
+            fix.pool.clone(),
+            manager(fix._dir.path()),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        )
+        .with_noite_edge(Some("http://127.0.0.1:9701".to_string()))
+        .with_edge_ready(Some(unprobed));
+        let (status, headers, text) = body_text(handle(unproven, req()).await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
     }
 
     #[tokio::test]
