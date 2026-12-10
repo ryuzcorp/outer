@@ -404,6 +404,7 @@ mod tests {
     use axum::body::Body;
     use axum::extract::ConnectInfo;
     use axum::http::Request;
+    use futures::StreamExt as _;
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
@@ -1004,7 +1005,8 @@ mod tests {
     }
 
     /// Dropping the HTTP request after admission must not forget the write:
-    /// the child is killed, the outcome is unknown, and the intent stays armed.
+    /// the detached worker keeps running, its result is still unknown here,
+    /// and the intent stays armed while the child is pending.
     #[tokio::test]
     async fn a_dropped_native_r2_request_keeps_its_intent() {
         let dir = tempfile::tempdir().unwrap();
@@ -1043,7 +1045,113 @@ mod tests {
         .unwrap();
         assert_eq!(
             intents, 1,
-            "a dropped request leaves the admitted write armed"
+            "a dropped request leaves the admitted write armed while the child is pending"
+        );
+    }
+
+    /// A request dropped before admission (while the body is still arriving)
+    /// never arms an intent and never starts a child.
+    #[tokio::test]
+    async fn a_disconnect_before_admission_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let bin = fake_cello_script(&format!("#!/bin/sh\n: > {}\nexit 0\n", marker.display()));
+        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+
+        // One chunk, then no EOF: the handler is still reading the body and
+        // has not reached admission when the request is dropped.
+        let body = Body::from_stream(
+            futures::stream::once(async { Ok::<_, std::io::Error>(b"hello".to_vec()) })
+                .chain(futures::stream::pending::<Result<Vec<u8>, std::io::Error>>()),
+        );
+        let request = peer(
+            Request::put("/api/console/apps/groceries/data/r2/object?bucket=files&key=a.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(body)
+                .unwrap(),
+        );
+        let app_clone = app.clone();
+        let handle = tokio::spawn(async move { app_clone.oneshot(request).await });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            !marker.exists(),
+            "a pre-admission disconnect must not start cello"
+        );
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(intents, 0, "nothing was admitted, so nothing is armed");
+    }
+
+    /// After a disconnect the detached worker still finishes the child and
+    /// writes its success audit and intent clear; the request being gone must
+    /// not turn a definitive success into a latched row.
+    #[tokio::test]
+    async fn a_dropped_request_still_finishes_cleanup_and_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let bin = fake_cello_script(&format!(
+            "#!/bin/sh\n: > {}\nsleep 0.3\nexit 0\n",
+            started.display()
+        ));
+        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "groceries").await;
+
+        let request = peer(
+            Request::put("/api/console/apps/groceries/data/r2/object?bucket=files&key=a.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        );
+        let app_clone = app.clone();
+        let handle = tokio::spawn(async move { app_clone.oneshot(request).await });
+        for _ in 0..600 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started.exists(), "the fake cello child must have started");
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+
+        let intents: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            intents, 0,
+            "the detached worker's definitive success cleared the intent"
+        );
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT tool, outcome FROM agent_action WHERE app_id = 'app-groceries' ORDER BY created_at",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![("r2_put".to_string(), "ok".to_string())],
+            "success audit is written even though the request was dropped"
         );
     }
 

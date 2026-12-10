@@ -1,0 +1,18 @@
+---
+title: Console R2 writes survive a browser disconnect
+type: changelog
+date: 2026-12-10
+changelog:
+  category: Fixes
+---
+
+Native console R2 uploads and batch deletes now hand their already-spooled
+work to a bounded detached task after admission. That task owns the armed
+`app_data_intent`, the upload spool or delete argv, the child deadline and the
+cleanup, so closing the browser no longer kills a running `cello r2` child and
+latches an intent that would block a later app move. A request dropped before
+admission still starts nothing. A definitive success clears the intent and
+writes the normal audit and measurement row even when the caller is gone; a
+real timeout, non-zero exit or process death still leaves the row armed. The
+lane is capped, so disconnected clients cannot leave unbounded children
+behind. Hosted Noite data paths are unchanged.
