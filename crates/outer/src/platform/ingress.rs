@@ -245,12 +245,17 @@ impl EdgeIngress {
                 return Err(format!("Noite /ready body is {len} bytes"));
             }
         }
-        let bytes = res
-            .bytes()
-            .await
-            .map_err(|err| format!("Noite /ready body unreadable: {err}"))?;
-        if bytes.len() > MAX_READY_BODY {
-            return Err(format!("Noite /ready body is {} bytes", bytes.len()));
+        // Stream with a hard cap: a chunked body without Content-Length must
+        // not buffer past the bound either.
+        use futures::StreamExt;
+        let mut bytes = Vec::new();
+        let mut stream = res.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|err| format!("Noite /ready body unreadable: {err}"))?;
+            if bytes.len() + chunk.len() > MAX_READY_BODY {
+                return Err(format!("Noite /ready body exceeds {MAX_READY_BODY} bytes"));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let body: ReadyBody = serde_json::from_slice(&bytes)
             .map_err(|err| format!("Noite /ready is not the expected JSON: {err}"))?;
