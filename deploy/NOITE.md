@@ -19,7 +19,8 @@ behaviour change.
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8081`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
-| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Must equal Outer's euid, be non-root (Noite's allowlist refuses root) and be outside `OUTER_APP_UID_RANGE`; Outer refuses to boot otherwise. No tenant/build uid may reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. |
+| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and outside `OUTER_APP_UID_RANGE`; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
+| `OUTER_NOITE_EDGE_SOCKET` | Optional root-Outer transport: the dedicated non-root connector's Unix socket (absolute, mode 0600 in a 0700 parent the connector owns). Requires `OUTER_NOITE_EDGE` and `OUTER_NOITE_EDGE_TRUSTED_UID` (the connector uid). Once set, every edge dial uses the verified socket and never retries TCP. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
 | `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |
 | `OUTER_PUBLISH_GATE_LISTEN` | The publish-gate hook's loopback HTTP address, e.g. `127.0.0.1:8788` (loopback IP and explicit port only). Paired with `OUTER_PUBLISH_GATE_SECRET`; one without the other refuses to boot. |
@@ -55,11 +56,13 @@ Create the shared directory on the host and mount it read-write into both
 containers (Outer binds the socket; Noite's runner dials it):
 
 ```sh
-# The native-only image may run as root, but the phase-3 forward cannot:
-# Noite refuses a root NOITE_EXTERNAL_INGRESS_UID, and Outer refuses a root
-# OUTER_NOITE_EDGE_TRUSTED_UID. Run Outer as one dedicated non-root uid and
-# own the 0700 parent with it (validate_socket_parent accepts root or the
-# process euid only; Noite's 0700 mount check accepts the named owner).
+# The native-only image may run as root. Noite refuses a root
+# NOITE_EXTERNAL_INGRESS_UID, so the phase-3 edge hop needs a non-root uid:
+# either run Outer itself as one dedicated non-root uid, or keep Outer root
+# and use OUTER_NOITE_EDGE_SOCKET (see "Root Outer" below). Either way own
+# the 0700 parent with the connecting uid (validate_socket_parent accepts
+# root or the process euid only; Noite's 0700 mount check accepts the named
+# owner).
 install -d -m 0700 -o <outer-uid> -g <outer-uid> /run/edge-auth
 ```
 
@@ -114,19 +117,128 @@ Outer consumes that proof, not the environment:
   outlives the guard it trusts. `/ready` is never fetched per visitor.
 - The match is exact: `mode=external`, `policy=owner-match`, Noite
   `tenancy=hosted`, `bind` equal to `OUTER_NOITE_EDGE`'s canonical
-  `host:port`, `trusted_uid` equal to `OUTER_NOITE_EDGE_TRUSTED_UID` (and to
-  Outer's non-root euid), and `netns` equal to this process's own
-  `/proc/self/ns/net` inode. A different namespace cannot be reached over
-  one loopback hop, so a mismatch means it is not the same host stack.
+  `host:port`, `trusted_uid` equal to `OUTER_NOITE_EDGE_TRUSTED_UID` (Outer's
+  non-root euid in direct TCP, the connector uid with a socket), and
+  `netns` equal to this process's own `/proc/self/ns/net` inode. The socket
+  handshake also requires the connector's netns to equal Outer's, so the
+  connector, Outer and Noite must all be in one namespace. A different
+  namespace cannot be reached over one loopback hop, so a mismatch means it
+  is not the same host stack.
 - While the proof is missing, false, mismatched, unreachable or stale, the
   phase-3 forward answers 503 and the edge decision server (when armed)
   denies every request. Native apps never consult this state.
 - The two containers must share the network namespace
   (`network_mode: host`) and Noite must run with `NOITE_INGRESS=external`
-  and `NOITE_EXTERNAL_INGRESS_UID` equal to Outer's non-root euid.
+  and `NOITE_EXTERNAL_INGRESS_UID` equal to the non-root forwarder uid:
+  Outer's euid in direct TCP, or the connector uid with
+  `OUTER_NOITE_EDGE_SOCKET`.
 
 Activation still needs the external gate below; readiness proves the hop,
 not edge caching or the public CDN.
+
+### Root Outer: the edge connector socket
+
+The native platform authority must stay root (uid demotion, cgroups and nft
+are root-only), but Noite's `owner-match` edge accepts only a non-root uid.
+`OUTER_NOITE_EDGE_SOCKET` is the opt-in seam: `outer edge-connector` runs as
+one dedicated non-root, no-capability uid, owns a Unix listener and pipes
+every accepted connection to the exact `OUTER_NOITE_EDGE` loopback socket.
+It reads requests never: no request byte, `Host`, DNS name or CONNECT target
+can change the destination.
+
+**Per-connection bind handshake.** Every new pooled HTTP connection starts
+with a fixed, versioned frame before any HTTP byte. Outer sends its expected
+loopback `SocketAddr` and its `/proc/self/ns/net` inode; the connector:
+
+1. requires the accepted peer's kernel uid to be 0 and the request netns to
+   equal its own;
+2. requires the expected address to equal its own configured
+   `OUTER_NOITE_EDGE` (the caller cannot make it dial anything else);
+3. connects that one address under the 5 s deadline and takes the kernel
+   `TcpStream::peer_addr()`;
+4. replies only if that live peer equals the configured address, including
+   its own netns inode.
+
+Outer accepts the stream only when the reply is OK, the reported peer equals
+its expected address, and the reported netns equals Outer's own. Hyper never
+sees the connection on any mismatch, so no HTTP byte or trusted forwarding
+header reaches a wrong endpoint. The same handshake runs on every fresh
+dial, and the readiness probe runs it afresh too; nothing is cached. The
+`/ready` proof is still exact (`mode/tenancy/bind/trusted_uid/netns`), and a
+failed handshake clears it, keeping hosted routes at 503.
+
+The proxy, the hosted crawl and the move route probe all use this one
+centralized edge client. In direct TCP mode it dials the configured loopback
+origin; with a socket it uses only the verified connector. There is no
+separate reqwest Unix path, no safe-mode TCP fallback after a socket error,
+and no caller-chosen authority. Ordinary bodies, half-close and WebSocket
+upgrades are preserved by the relay and by the shared client.
+
+**Sockets are never replaced blindly.** Startup takes an exclusive `flock`
+on a sibling `.lock` file (0600, O_NOFOLLOW) held for the listener lifetime.
+Under that lock, an existing self-owned socket is live-probed with a 250 ms
+connect: success or timeout refuses startup, only `ECONNREFUSED`/`ENOENT`
+allows stale cleanup, the inode is compared again immediately before unlink,
+and the new socket is bound at a short temporary path, chmodded 0600, and
+published with `RENAME_NOREPLACE`. No process-wide umask is changed after
+workers start, and a live server is never unlinked, replaced or moved.
+
+**Overload is fail-fast.** At most 512 relays are in flight. A connection
+accepted at the cap is closed immediately instead of blocking the accept
+loop; the proxy sees a transport error (502) and existing streams keep
+flowing. Fair admission/queueing per tenant is a separate policy; this
+connector only prevents a global stall.
+
+Provision as the connector uid (the parent must be 0700 and owned by it; the
+connector creates it if missing, and refuses a link, a foreign owner or any
+group/other bit on the parent or socket):
+
+```sh
+install -d -m 0700 -o <connector-uid> -g <connector-gid> /run/outer-edge
+OUTER_NOITE_EDGE=http://127.0.0.1:8081 \
+OUTER_NOITE_EDGE_SOCKET=/run/outer-edge/edge.sock \
+OUTER_NOITE_EDGE_TRUSTED_UID=<connector-uid> \
+  setpriv --reuid <connector-uid> --regid <connector-gid> --clear-groups \
+  --bounding-set=-all --inh-caps=-all --ambient-caps=-all \
+  outer edge-connector
+```
+
+The connector is a dedicated non-login UID with no capabilities, no
+`NoNewPrivileges` exemption, no app secrets and no inherited environment
+beyond the three `OUTER_NOITE_EDGE*` values. A systemd unit equivalent:
+
+```ini
+[Service]
+User=<connector-uid>
+Group=<connector-gid>
+RuntimeDirectory=outer-edge
+RuntimeDirectoryMode=0700
+Environment=OUTER_NOITE_EDGE=http://127.0.0.1:8081
+Environment=OUTER_NOITE_EDGE_SOCKET=/run/outer-edge/edge.sock
+Environment=OUTER_NOITE_EDGE_TRUSTED_UID=<connector-uid>
+ExecStart=/usr/local/bin/outer edge-connector
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/run/outer-edge
+```
+
+Mount the runtime directory only into root Outer and the connector. Do not
+mount it into Noite, tenant containers or any other service: Noite reaches
+the edge over its own loopback TCP port and never needs this socket. Set the
+same three variables in root Outer's env. On every new pooled dial Outer
+re-checks the path (not a link, a socket, owned by the connector uid, mode
+0600, private parent), then `SO_PEERCRED` and the handshake netns/peer checks
+above; a stale stat or an earlier probe never waives them. The connector
+symmetrically requires kernel uid 0, so only root Outer can use it. No
+privileged helper, capability or credential mount is added.
+
+With the variable unset, the direct euid-attested TCP mode described above is
+unchanged; no native path consults either mode. Do not enable this on
+production until the activation gate below passes.
 
 **Policy gate.** The edge decision server now calls
 `platform::policy::authorize_host` (the interim table-reading predicate is
