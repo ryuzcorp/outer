@@ -1176,6 +1176,40 @@ async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<
     let operation = operation.context("`admin app unfence` requires --operation UUID")?;
     std::fs::create_dir_all(&config.data_dir)?;
     let pool = outer::db::open(&config.db_path()).await?;
+    let op = outer::apps::migration::get(&pool, &operation)
+        .await?
+        .with_context(|| format!("no migration operation {operation:?}"))?;
+    // The common unfence CAS refuses durable write evidence on its own; this
+    // preflight adds the external evidence a standalone unfence would
+    // otherwise miss (an active project or an external deployment) before
+    // touching the marker.
+    if let Some(detail) = outer::apps::migration::destination_write_evidence_db(&pool, &op).await? {
+        pool.close().await;
+        anyhow::bail!(
+            "refusing to unfence: {detail}; {}",
+            outer::apps::migration::NATIVE_RESTORE_GATE
+        );
+    }
+    if matches!(
+        op.phase,
+        outer::apps::migration::Phase::Failed | outer::apps::migration::Phase::RolledBack
+    ) && op.dest_project_id.is_some()
+    {
+        let noite_cfg = config.noite.as_ref().context(
+            "`admin app unfence` needs the Noite client (OUTER_NOITE_GRANT_FILE) to \
+             prove the destination was never writable",
+        )?;
+        let noite = outer::platform::NoitePlatform::new(noite_cfg)?;
+        if let Some(detail) =
+            outer::apps::cutover::native_restore_refusal(&pool, &noite, &op).await?
+        {
+            pool.close().await;
+            anyhow::bail!(
+                "refusing to unfence: {detail}; {}",
+                outer::apps::migration::NATIVE_RESTORE_GATE
+            );
+        }
+    }
     let result = outer::apps::migration::unfence_terminal(&pool, &operation).await;
     pool.close().await;
     let op = result?;

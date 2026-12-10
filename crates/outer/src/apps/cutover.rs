@@ -1183,35 +1183,38 @@ pub struct RollbackContext<'a> {
     pub noite: &'a NoitePlatform,
 }
 
-/// Refuse a native restore while the destination could already accept
-/// writes. The common fence-clear CAS enforces the durable half; this
-/// preflight adds the external observations (an `active` project or any
-/// deployment) before the rollback mutates the destination or Outer's row.
+/// Why a native restore must not proceed, or `None` when the destination is
+/// provably pre-write. The common fence-clear CAS enforces the durable half;
+/// this preflight adds the external observations (an `active` project or any
+/// deployment) before a rollback or unfence mutates anything. External
+/// evidence is persisted before returning it, so a retry is refused even if
+/// Noite later reports something else.
 ///
 /// `held` is an edge-serving state, not a write fence: Noite's deploy,
 /// migration and data APIs do not consult it. A held destination that was
 /// externally deployed may already have written (D1 migrations run in the
 /// deploy path), so it is treated exactly like an active one.
-async fn refuse_unsafe_native_restore(
-    ctx: &RollbackContext<'_>,
+pub async fn native_restore_refusal(
+    pool: &SqlitePool,
+    noite: &NoitePlatform,
     op: &Operation,
-) -> Result<(), MoveError> {
-    if let Some(detail) = journal::destination_write_evidence_db(ctx.pool, op).await? {
-        return Err(MoveError::DestinationMayWrite { detail });
+) -> Result<Option<String>, MoveError> {
+    if let Some(detail) = journal::destination_write_evidence_db(pool, op).await? {
+        return Ok(Some(detail));
     }
     let Some(project_id) = op.dest_project_id.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     let project = ProjectRef {
         app_id: op.app_id.clone(),
         slug: op.slug.clone(),
         noite_project_id: Some(project_id.to_string()),
     };
-    let settings = NoiteSettings::for_project(ctx.noite, project.clone());
-    let state = match settings.get_state("admin:rollback").await {
+    let settings = NoiteSettings::for_project(noite, project.clone());
+    let state = match settings.get_state("admin:restore-guard").await {
         Ok(state) => state.state,
         // The destination is gone: nothing there can accept writes.
-        Err(error) if error.is_not_found() => return Ok(()),
+        Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => {
             return Err(MoveError::RollbackRefused {
                 detail: format!(
@@ -1222,15 +1225,14 @@ async fn refuse_unsafe_native_restore(
         }
     };
     if state == "active" {
-        journal::mark_destination_activated_terminal(ctx.pool, &op.operation_id).await?;
-        journal::mark_destination_write_uncertain_terminal(ctx.pool, &op.operation_id).await?;
-        return Err(MoveError::DestinationMayWrite {
-            detail: format!("Noite reports destination {project_id:?} active"),
-        });
+        journal::mark_destination_activated_terminal(pool, &op.operation_id).await?;
+        journal::mark_destination_write_uncertain_terminal(pool, &op.operation_id).await?;
+        return Ok(Some(format!(
+            "Noite reports destination {project_id:?} active"
+        )));
     }
-    let deployments = ctx
-        .noite
-        .list_deployments(&project, 1, "admin:rollback")
+    let deployments = noite
+        .list_deployments(&project, 1, "admin:restore-guard")
         .await
         .map_err(|error| MoveError::RollbackRefused {
             detail: format!(
@@ -1239,15 +1241,13 @@ async fn refuse_unsafe_native_restore(
             ),
         })?;
     if !deployments.is_empty() {
-        journal::mark_destination_write_uncertain_terminal(ctx.pool, &op.operation_id).await?;
-        return Err(MoveError::DestinationMayWrite {
-            detail: format!(
-                "held destination {project_id:?} has a deployment; deploy/migration writes \
-                 are not gated by `held`"
-            ),
-        });
+        journal::mark_destination_write_uncertain_terminal(pool, &op.operation_id).await?;
+        return Ok(Some(format!(
+            "held destination {project_id:?} has a deployment; deploy/migration writes \
+             are not gated by `held`"
+        )));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub async fn rollback_move(
@@ -1273,7 +1273,9 @@ pub async fn rollback_move(
         });
     }
     if op.phase != Phase::Completed {
-        refuse_unsafe_native_restore(&ctx, &op).await?;
+        if let Some(detail) = native_restore_refusal(ctx.pool, ctx.noite, &op).await? {
+            return Err(MoveError::DestinationMayWrite { detail });
+        }
     }
     match op.phase {
         Phase::Completed => Err(MoveError::SourceMoved(op.operation_id)),

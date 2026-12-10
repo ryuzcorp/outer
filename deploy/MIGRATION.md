@@ -67,10 +67,13 @@ activation effect is present.
   UUID` (one-step transition to `rolled_back`, then the same clear CAS). A
   terminal operation with no live claim (the export process is gone) is
   cleared with `outer admin app unfence --operation UUID`, which re-checks
-  the marker identity, the absence of another live fenced operation and a
-  drained `app_write_lease` table, abandons an uncompleted stop request and
-  writes a journal event. It never clears a live operation or a `completed`
-  one.
+  the marker identity, the absence of another live fenced operation, a
+  drained `app_write_lease` table and the destination write evidence above.
+  For a moved operation it also probes Noite for an `active` project or any
+  deployment before unfencing, so it needs `OUTER_NOITE_GRANT_FILE`; an
+  unreachable Noite or unknown destination state is refused. It abandons an
+  uncompleted stop request and writes a journal event. It never clears a live
+  operation or a `completed` one.
 - Every serving wake is refused while the marker is not `none`: the request
   path (503 "being moved to another instance"), cron ticks (rows stay due),
   the always-on warm sweep and the deploy migrate step all go through
