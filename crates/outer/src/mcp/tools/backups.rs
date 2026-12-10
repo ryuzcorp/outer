@@ -5,7 +5,7 @@
 use serde_json::json;
 
 use super::{owner_app, Ctx};
-use crate::http::console_data::d1::{D1Ctx, D1Error};
+use crate::http::console_data::d1::{spawn_owned, D1Ctx, D1Error, OwnedD1Failure};
 use crate::mcp::error::ToolError;
 
 /// `list_backups` arguments: the app, and optionally its D1 binding.
@@ -105,9 +105,15 @@ fn tool_error(err: D1Error) -> ToolError {
         D1Error::Cello(detail) => ToolError::internal(format!("cello d1 failed: {detail}")),
         D1Error::Timeout => ToolError::internal("cello d1 timed out"),
         D1Error::TooLarge(detail) => ToolError::internal(format!("backup too large: {detail}")),
-        D1Error::Unavailable(_) => {
+        D1Error::Unavailable(_) | D1Error::NotStarted(_) => {
             ToolError::internal("couldn't reach the database right now; try again in a minute")
         }
+        D1Error::Migrating { .. } => ToolError::new(
+            "conflict",
+            "this app is being moved; database mutations are refused until the operation ends",
+        )
+        .with_user("This app is being moved. Database changes are paused until the move finishes."),
+        D1Error::UnknownApp(app_id) => ToolError::not_found(format!("app {app_id:?} does not exist")),
     }
 }
 
@@ -301,23 +307,39 @@ pub async fn restore_backup(
         ));
     }
     let binding = resolve_binding(ctx, &app.slug, input.binding.as_deref()).await?;
+    let slug = app.slug.clone();
+    let backup_id = input.backup_id.clone();
+    let message_backup_id = backup_id.clone();
     let d1 = backup_ctx(ctx);
-    let (fresh, report) = crate::d1_backup::restore_binding(
-        &ctx.state.pool,
-        &ctx.state.store,
-        &d1,
-        &app,
-        &binding,
-        &input.backup_id,
-        crate::apps::now_ms(),
-    )
+    // The detached task owns the durable intent, the child and the settlement,
+    // so an MCP client disconnect cannot abandon an admitted restore.
+    let (fresh, report) = spawn_owned(async move {
+        crate::d1_backup::restore_binding(
+            &d1.pool,
+            &d1.store,
+            &d1,
+            &app,
+            &binding,
+            &backup_id,
+            crate::apps::now_ms(),
+        )
+        .await
+        .map_err(OwnedD1Failure::D1)
+    })
     .await
-    .map_err(tool_error)?;
+    .map_err(|failure| match failure {
+        OwnedD1Failure::D1(error) => tool_error(error),
+        // This path writes no console audit row, so it cannot produce the
+        // response variant; answer an internal failure if it ever does.
+        OwnedD1Failure::Response(_) => {
+            ToolError::internal("the restore finished but its audit could not be written")
+        }
+    })?;
     Ok(super::ok(
         format!(
             "restored {:?} from backup {} (fresh backup {} taken first, {} tables dropped, {} statements applied)",
-            app.slug,
-            input.backup_id,
+            slug,
+            message_backup_id,
             fresh.id,
             report.tables_dropped,
             report.statements_applied,

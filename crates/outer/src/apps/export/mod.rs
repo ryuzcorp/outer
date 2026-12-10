@@ -13,7 +13,7 @@
 //!   from the recorded phase, and a resumed run continues from that phase.
 //! - Before the first destination PUT the source is fenced, its fleet has
 //!   exited 0 from Cello's Preserve stop (`--require-drain-proof`), every
-//!   admitted write lease has drained, every console R2 mutation intent has a
+//!   admitted write lease has drained, every source data/Git intent has a
 //!   definitive outcome (a `cello r2 put|delete` whose result was uncertain
 //!   stays armed and blocks certification), and no deploy or prefix cleanup is
 //!   in flight. Any failed gate fails the journal; the fence stays until an
@@ -308,7 +308,7 @@ async fn run(
     // 3. Stopped: certify the drain and gates, then copy.
     if op.phase == crate::apps::migration::Phase::Stopped {
         // The fence is durable before this read, and `data_intent::arm` admits
-        // only a `none` marker, so no new console R2 intent can appear after
+        // only a `none` marker, so no new source data/Git intent can appear after
         // this zero. An armed row means an admitted `cello r2 put|delete` may
         // still settle remotely; refuse before the receipt path and before
         // the first destination PUT.
@@ -598,8 +598,8 @@ async fn wait_for_preserve_stop(
     .map_err(journal)
 }
 
-/// Refuse certification while any source mutation (console R2 or native Git
-/// publication) still has an unsettled remote outcome.
+/// Refuse certification while any source mutation (console R2/D1 or native
+/// Git publication) still has an unsettled remote outcome.
 ///
 /// The durable fence (`app.migration_state` != `none`) was committed before
 /// this phase, and the intent arm functions (`data_intent::arm` /

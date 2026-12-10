@@ -10819,3 +10819,56 @@ async fn noite_mcp_stage_ship_round_trip() {
         .await
         .expect("hosted project cleanup failed");
 }
+
+/// The MCP restore tool shares the native console's durable admission:
+/// a fenced app is refused before any restore child exists, with the
+/// conflict code, and no intent is armed.
+#[tokio::test]
+async fn restore_backup_refuses_a_fenced_native_app_before_the_child() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    let (_, created) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "groceries"}),
+    )
+    .await;
+    assert_ne!(result(&created)["isError"], json!(true), "{created}");
+    let app_id: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'groceries'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-mcp' \
+         WHERE id = ?1",
+    )
+    .bind(&app_id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "restore_backup",
+        json!({
+            "app": "groceries",
+            "backup_id": "b1",
+            "confirm": "b1",
+            "binding": "DB",
+        }),
+    )
+    .await;
+    assert_eq!(
+        is_error(&body)["error"],
+        "conflict",
+        "a fenced restore must be a typed conflict: {body}"
+    );
+    let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
+        .bind(&app_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(intents, 0, "a refused arm writes no intent");
+}

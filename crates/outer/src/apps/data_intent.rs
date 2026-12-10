@@ -1,11 +1,15 @@
-//! Durable per-app console R2 mutation intents (stack spec §7 phase 4).
+//! Durable per-app console mutation intents (stack spec §7 phase 4).
 //!
 //! The console R2 panel mutates app data through bucket-direct `cello r2 put`
-//! / `cello r2 delete` calls. Neither the migration fence's admission check
-//! nor a stopped fleet settles a request that was already admitted: a client
-//! disconnect, a timed-out child, a killed server or a lost acknowledgement
-//! can still let that remote write settle after an export certified the
-//! source snapshot.
+//! / `cello r2 delete` calls, and the D1 panel mutates it through `cello d1
+//! execute`, which sends the SQL to a live fleet node. Neither the migration
+//! fence's admission check nor a stopped fleet settles a request that was
+//! already admitted: a client disconnect, a timed-out child, a killed server
+//! or a lost acknowledgement can still let that remote write settle after an
+//! export certified the source snapshot. A Certifed Preserve stop drains the
+//! requests a node already accepted, but Outer never learns whether its child
+//! request was accepted, so it is not a positive settlement of an admitted
+//! child on its own.
 //!
 //! The same seam exists for native Git publication: a commit, preview
 //! publish, promote, preview clear or repo init can issue an authoritative
@@ -39,7 +43,28 @@ use sqlx::SqlitePool;
 use super::migration::WriteDenied;
 use super::now_ms;
 
-/// The two R2 backend verbs the console can launch against app data.
+/// The backend resource an admitted mutation writes.
+///
+/// `put` always means "apply/overwrite" and `delete` means "remove", whether
+/// the resource is an R2 object or D1 rows. `asset` names which one, so an
+/// operator reading unresolved rows can tell what still has to be settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asset {
+    R2,
+    D1,
+}
+
+impl Asset {
+    fn as_str(self) -> &'static str {
+        match self {
+            Asset::R2 => "r2",
+            Asset::D1 => "d1",
+        }
+    }
+}
+
+/// The two mutation verbs the console can launch against app data. A D1
+/// restore is a `Put`: it rewrites the visible tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Put,
@@ -82,6 +107,28 @@ pub async fn arm(
     app_id: &str,
     operation: Operation,
 ) -> Result<Intent, WriteDenied> {
+    arm_for(pool, app_id, Asset::R2, operation).await
+}
+
+/// Arm one native console D1 mutation under the same durable fence ordering.
+///
+/// The caller must not start the `cello d1 execute` child before this
+/// returns. A missing app or a committed fence refuses without a child, so a
+/// fenced database mutation has no side effect at all.
+pub async fn arm_d1(
+    pool: &SqlitePool,
+    app_id: &str,
+    operation: Operation,
+) -> Result<Intent, WriteDenied> {
+    arm_for(pool, app_id, Asset::D1, operation).await
+}
+
+async fn arm_for(
+    pool: &SqlitePool,
+    app_id: &str,
+    asset: Asset,
+    operation: Operation,
+) -> Result<Intent, WriteDenied> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
@@ -101,11 +148,12 @@ pub async fn arm(
     }
     let intent_id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO app_data_intent (intent_id, app_id, operation, armed_at) \
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO app_data_intent (intent_id, app_id, asset, operation, armed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )
     .bind(&intent_id)
     .bind(app_id)
+    .bind(asset.as_str())
     .bind(operation.as_str())
     .bind(now_ms())
     .execute(&mut *tx)
@@ -250,15 +298,16 @@ pub async fn unsettled_git(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u6
     Ok(count.max(0) as u64)
 }
 
-/// All durable source-mutation intents for this app (console R2 + native Git).
-/// This is the one zero read export certification uses.
+/// All durable source-mutation intents for this app (console R2/D1 + native
+/// Git). This is the one zero read export certification uses.
 pub async fn unsettled(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
-    Ok(unsettled_git(pool, app_id).await? + unsettled_r2(pool, app_id).await?)
+    Ok(unsettled_git(pool, app_id).await? + unsettled_data(pool, app_id).await?)
 }
 
-/// How many console R2 mutations for this app still have an unsettled
-/// outcome. Only a count is returned; no key, bucket or body is exposed.
-pub async fn unsettled_r2(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
+/// How many console mutations (R2 objects or D1 writes/restores) for this app
+/// still have an unsettled outcome. Only a count is returned; no key, bucket,
+/// SQL or body is exposed.
+pub async fn unsettled_data(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
         .bind(app_id)
         .fetch_one(pool)
@@ -391,7 +440,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unsettled_git(&fx.pool, "app1").await.unwrap(), 1);
-        assert_eq!(unsettled_r2(&fx.pool, "app1").await.unwrap(), 0);
+        assert_eq!(unsettled_data(&fx.pool, "app1").await.unwrap(), 0);
         assert_eq!(
             unsettled(&fx.pool, "app1").await.unwrap(),
             1,
@@ -445,5 +494,33 @@ mod tests {
             "the app/slug binding must be checked before a row is armed: {error:?}"
         );
         assert_eq!(unsettled_git(&fx.pool, "app1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn d1_and_r2_intents_are_counted_together_and_name_their_asset() {
+        let fx = fixture().await;
+        let r2 = arm(&fx.pool, "app1", Operation::Put).await.unwrap();
+        let d1 = arm_d1(&fx.pool, "app1", Operation::Delete).await.unwrap();
+        assert_eq!(
+            unsettled(&fx.pool, "app1").await.unwrap(),
+            2,
+            "certification counts every resource on the app"
+        );
+        let assets: Vec<(String, String)> = sqlx::query_as(
+            "SELECT asset, operation FROM app_data_intent WHERE app_id = 'app1' ORDER BY asset",
+        )
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            assets,
+            vec![
+                ("d1".to_string(), "delete".to_string()),
+                ("r2".to_string(), "put".to_string()),
+            ]
+        );
+        clear(&fx.pool, &r2).await.unwrap();
+        clear(&fx.pool, &d1).await.unwrap();
+        assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
     }
 }

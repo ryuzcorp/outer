@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use sqlx::SqlitePool;
 
+use crate::apps::data_intent;
 use crate::apps::App;
 use crate::fleet::manager::FleetManager;
 use crate::http::console_data::d1::{self, D1Ctx, D1Error};
@@ -538,13 +539,31 @@ pub async fn restore_database(
     binding: &str,
     sql: &str,
 ) -> Result<RestoreReport, D1Error> {
-    let (identity, project) = d1::ready_backup(ctx, app, binding).await?;
+    match restore_database_attempt(ctx, app, binding, sql).await {
+        d1::Attempt::Done(report) => Ok(report),
+        d1::Attempt::NeverSent(error) | d1::Attempt::Uncertain(error) => Err(error),
+    }
+}
+
+/// The admitted half of [`restore_database`]: reads are `NeverSent`, and the
+/// first mutating exec starts the `Uncertain` window, because a killed child
+/// or a lost answer can still leave a drop or batch applying remotely.
+async fn restore_database_attempt(
+    ctx: &D1Ctx,
+    app: &App,
+    binding: &str,
+    sql: &str,
+) -> d1::Attempt<RestoreReport> {
+    let (identity, project) = match d1::ready_backup(ctx, app, binding).await {
+        Ok(state) => state,
+        Err(error) => return d1::Attempt::NeverSent(error),
+    };
     let statements = split_sql(sql);
 
     // Validate before anything is dropped: an unrestorable statement must
     // fail here, with the live tables still in place — not after the drops.
     if let Some(oversized) = statements.iter().find(|s| s.len() > D1_STATEMENT_LIMIT) {
-        return Err(D1Error::TooLarge(format!(
+        return d1::Attempt::NeverSent(D1Error::TooLarge(format!(
             "a restore statement exceeds the D1 statement limit ({} bytes)",
             oversized.len()
         )));
@@ -553,15 +572,22 @@ pub async fn restore_database(
     // Views first (they may name tables about to go), then the tables the
     // panel itself shows — which already hides `d1_migrations`, so the
     // bookkeeping survives the restore.
-    let (_identity, tables) = d1::list_tables(ctx, app, binding).await?;
-    let views_out = exec_one(
+    let tables = match d1::list_tables(ctx, app, binding).await {
+        Ok((_identity, tables)) => tables,
+        Err(error) => return d1::Attempt::NeverSent(error),
+    };
+    let views_out = match exec_one(
         ctx,
         &app.slug,
         &identity,
         project.path(),
         "SELECT name FROM sqlite_master WHERE type = 'view' AND name NOT LIKE 'sqlite_%'",
     )
-    .await?;
+    .await
+    {
+        Ok(output) => output,
+        Err(error) => return d1::Attempt::NeverSent(error),
+    };
     let mut drops = Vec::new();
     for row in d1::parse_json_rows(&views_out) {
         if let Some(name) = row.get("name").and_then(|v| v.as_str()) {
@@ -579,6 +605,9 @@ pub async fn restore_database(
             d1::quote_ident(&table.name)
         ));
     }
+    // True once a mutating exec returned success: any later failure then
+    // leaves the database partly rewritten, which no local check can undo.
+    let mut applied = false;
     if !drops.is_empty() {
         // D1 enforces foreign keys by default, so dropping a populated
         // parent before its child fails. `PRAGMA defer_foreign_keys` cannot
@@ -587,7 +616,20 @@ pub async fn restore_database(
         // in its own transaction, so deferring at its start covers every
         // drop in the batch (<https://developers.cloudflare.com/d1/sql-api/foreign-keys/>).
         let drop_sql = format!("PRAGMA defer_foreign_keys = ON;\n{}", drops.join(";\n"));
-        exec_one(ctx, &app.slug, &identity, project.path(), &drop_sql).await?;
+        match exec_mutation(
+            ctx,
+            &app.slug,
+            &identity,
+            project.path(),
+            &drop_sql,
+            &mut applied,
+        )
+        .await
+        {
+            MutationOutcome::Applied => {}
+            MutationOutcome::NeverSent(error) => return d1::Attempt::NeverSent(error),
+            MutationOutcome::Uncertain(error) => return d1::Attempt::Uncertain(error),
+        }
     }
 
     // Statements rejoin with `;` on its own line (matching the dump
@@ -607,30 +649,76 @@ pub async fn restore_database(
             batch.join("\n;\n") + "\n;"
         )
     };
+    // One replay batch: run it, then account for it only after success.
+    macro_rules! flush_batch {
+        () => {{
+            let sql = replay(&batch);
+            match exec_mutation(
+                ctx,
+                &app.slug,
+                &identity,
+                project.path(),
+                &sql,
+                &mut applied,
+            )
+            .await
+            {
+                MutationOutcome::Applied => {
+                    statements_applied += batch.len();
+                    bytes_applied += sql.len();
+                    batch.clear();
+                }
+                MutationOutcome::NeverSent(error) => return d1::Attempt::NeverSent(error),
+                MutationOutcome::Uncertain(error) => return d1::Attempt::Uncertain(error),
+            }
+        }};
+    }
     for stmt in statements {
         if !batch.is_empty() && batch_bytes + stmt.len() + 3 > RESTORE_BATCH_BYTES {
-            let sql = replay(&batch);
-            exec_one(ctx, &app.slug, &identity, project.path(), &sql).await?;
-            statements_applied += batch.len();
-            bytes_applied += sql.len();
-            batch.clear();
+            flush_batch!();
             batch_bytes = 0;
         }
         batch_bytes += stmt.len() + 3;
         batch.push(stmt);
     }
     if !batch.is_empty() {
-        let sql = replay(&batch);
-        exec_one(ctx, &app.slug, &identity, project.path(), &sql).await?;
-        statements_applied += batch.len();
-        bytes_applied += sql.len();
+        flush_batch!();
     }
-    Ok(RestoreReport {
+    d1::Attempt::Done(RestoreReport {
         fresh_backup_id: String::new(),
         tables_dropped: tables.len(),
         statements_applied,
         bytes_applied,
     })
+}
+
+/// One mutating restore exec, classified against the runs before it.
+enum MutationOutcome {
+    Applied,
+    NeverSent(D1Error),
+    Uncertain(D1Error),
+}
+
+async fn exec_mutation(
+    ctx: &D1Ctx,
+    slug: &str,
+    identity: &str,
+    project: &std::path::Path,
+    sql: &str,
+    applied: &mut bool,
+) -> MutationOutcome {
+    match exec_one(ctx, slug, identity, project, sql).await {
+        Ok(_) => {
+            *applied = true;
+            MutationOutcome::Applied
+        }
+        // Nothing left this process and no earlier batch applied: the
+        // restore has not touched the live database.
+        Err(error @ D1Error::NotStarted(_)) if !*applied => MutationOutcome::NeverSent(error),
+        // A killed child, a lost answer or a failure after an earlier
+        // successful batch can still settle remotely.
+        Err(error) => MutationOutcome::Uncertain(error),
+    }
 }
 
 /// Take a dump now and store it: the shared path for the sweep, the console
@@ -710,6 +798,44 @@ pub async fn restore_binding(
     backup_id: &str,
     now_ms: i64,
 ) -> Result<(BackupRow, RestoreReport), D1Error> {
+    // Admit before the fresh backup, not just before the drops: a fenced app
+    // must refuse with no side effect at all (the fresh backup writes a
+    // backup object), and everything from here on is visible to the export's
+    // certification read until the restore is definitive.
+    let intent = data_intent::arm_d1(pool, &app.id, data_intent::Operation::Put)
+        .await
+        .map_err(d1::denied)?;
+    let (fresh, sql) = match load_restore(pool, store, ctx, app, binding, backup_id, now_ms).await {
+        Ok(loaded) => loaded,
+        // Nothing was dropped or replayed yet; the fresh backup is a read of
+        // live state plus a backup object outside the export set.
+        Err(error) => return d1::settle(ctx, &intent, d1::Attempt::NeverSent(error)).await,
+    };
+    let mut report = d1::settle(
+        ctx,
+        &intent,
+        restore_database_attempt(ctx, app, binding, &sql).await,
+    )
+    .await?;
+    report.fresh_backup_id = fresh.id.clone();
+    Ok((fresh, report))
+}
+
+/// Read the stored dump and take the safety-net backup. Nothing here drops or
+/// replays a live table through a restore child, so every error is safe to
+/// settle as `NeverSent` for this restore. The wake the dump may perform can
+/// start the app runtime, whose own D1 writes are a different writer: the
+/// export's certified Preserve stop drains accepted runtime requests, and this
+/// intent never covered them.
+async fn load_restore(
+    pool: &SqlitePool,
+    store: &Store,
+    ctx: &D1Ctx,
+    app: &App,
+    binding: &str,
+    backup_id: &str,
+    now_ms: i64,
+) -> Result<(BackupRow, String), D1Error> {
     let Some(row) = backup_by_id(pool, &app.id, backup_id)
         .await
         .map_err(unavailable)?
@@ -728,9 +854,7 @@ pub async fn restore_binding(
     };
     let sql = std::string::String::from_utf8(bytes)
         .map_err(|_| D1Error::Cello(format!("backup {} is not valid UTF-8", row.id)))?;
-    let mut report = restore_database(ctx, app, binding, &sql).await?;
-    report.fresh_backup_id = fresh.id.clone();
-    Ok((fresh, report))
+    Ok((fresh, sql))
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +1098,7 @@ mod tests {
         let script = state.join("fake-cello");
         let tmp = script.with_extension("tmp");
         let log = state.join("calls.log").to_string_lossy().into_owned();
+        let fail = state.join("fail-mutation").to_string_lossy().into_owned();
         std::fs::write(
             &tmp,
             format!(
@@ -996,6 +1121,11 @@ command_of() {{
 }}
 sql=$(command_of "$@")
 printf '%s\n' "$sql" >> "{log}"
+if [ -f "{fail}" ]; then
+  case "$sql" in
+    'PRAGMA defer_foreign_keys'*|'DROP '*|'CREATE '*|'INSERT '*) printf '%s\n' 'the node accepted the write but the answer was lost' >&2; exit 1;;
+  esac
+fi
 case "$sql" in
   "SELECT name FROM sqlite_master WHERE type = 'view'"*)
     printf '%s\n' '{{"name":"big"}}'
@@ -1692,5 +1822,108 @@ exit 0
         .await
         .unwrap();
         assert!(!backup_due(&pool, &app.id, "DB", now).await.unwrap());
+    }
+
+    /// A fenced app refuses a restore before the fresh backup runs: no dump
+    /// child, no backup object, no intent, and a typed migration refusal.
+    #[tokio::test]
+    async fn a_fenced_restore_refuses_before_the_fresh_backup_or_a_child() {
+        let pool = test_pool().await;
+        let state = tempfile::tempdir().unwrap();
+        let script = install_fake_cello(state.path());
+        let store = Store::memory();
+        let now = crate::apps::now_ms();
+        seed_backup_app(&pool, &store, now).await;
+        let ctx = backup_ctx(&pool, &state, &script, store.clone());
+        let app = crate::apps::get_by_slug(&pool, "acme")
+            .await
+            .unwrap()
+            .unwrap();
+        // The backup itself is a read and stays allowed before the fence.
+        let first = backup_binding(&pool, &store, &ctx, &app, "DB", now)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-restore' \
+             WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before = std::fs::read_to_string(state.path().join("calls.log")).unwrap();
+        let backups_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM d1_backup")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let err = restore_binding(&pool, &store, &ctx, &app, "DB", &first.id, now + 1000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, D1Error::Migrating { .. }),
+            "a fenced restore must be a typed refusal: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.path().join("calls.log")).unwrap(),
+            before,
+            "the fresh-backup dump never ran"
+        );
+        let backups_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM d1_backup")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(backups_after, backups_before, "no fresh backup was stored");
+        let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_data_intent")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(intents, 0, "a refused arm writes no intent");
+    }
+
+    /// A restore whose drop batch ran but whose answer was lost is ambiguous:
+    /// the intent stays armed and export certification refuses the snapshot.
+    #[tokio::test]
+    async fn an_uncertain_restore_keeps_its_intent_armed() {
+        let pool = test_pool().await;
+        let state = tempfile::tempdir().unwrap();
+        let script = install_fake_cello(state.path());
+        let store = Store::memory();
+        let now = crate::apps::now_ms();
+        seed_backup_app(&pool, &store, now).await;
+        let ctx = backup_ctx(&pool, &state, &script, store.clone());
+        let app = crate::apps::get_by_slug(&pool, "acme")
+            .await
+            .unwrap()
+            .unwrap();
+        let first = backup_binding(&pool, &store, &ctx, &app, "DB", now)
+            .await
+            .unwrap();
+        // The export dump still succeeds (it returns before the SQL branch);
+        // the drop batch fails after the node accepted it.
+        std::fs::write(state.path().join("fail-mutation"), b"").unwrap();
+
+        let err = restore_binding(&pool, &store, &ctx, &app, "DB", &first.id, now + 1000)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, D1Error::Cello(_)), "{err:?}");
+        let intent: Option<(String, String)> =
+            sqlx::query_as("SELECT asset, operation FROM app_data_intent WHERE app_id = ?1")
+                .bind(&app.id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            intent,
+            Some(("d1".to_string(), "put".to_string())),
+            "an unsettled restore keeps exactly one armed D1 intent"
+        );
+        // The safety-net dump was stored before the drop: a bad restore is
+        // still itself restorable.
+        let backups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM d1_backup")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(backups, 2, "the fresh backup was taken first");
     }
 }
