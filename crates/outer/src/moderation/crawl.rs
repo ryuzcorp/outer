@@ -434,6 +434,23 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
     };
 
     while i < bytes.len() {
+        // Raw text: inside script/style/noscript/template only the matching
+        // close tag ends the content, and everything up to it is data. A bare
+        // `<` in inline JS (`i<0?[p,""]`) is not a tag: treating it as one
+        // ran to the real close tag's `>` and left the skip state set, so
+        // every tag and text node after the script was ignored.
+        if let Some(name) = skip_tag.as_deref() {
+            if bytes[i] == b'<' {
+                if let Some(next) = raw_text_close_end(html, i, name) {
+                    skip_tag = None;
+                    current_text.push(' ');
+                    i = next;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'<' {
             // Comment: skip to `-->`.
             if html[i..].starts_with("<!--") {
@@ -479,11 +496,7 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
             } else {
                 current_text.push(' ');
             }
-            if skip_tag.is_some() {
-                if closing && skip_tag.as_deref() == Some(name.as_str()) {
-                    skip_tag = None;
-                }
-            } else if closing {
+            if closing {
                 if name == "form" {
                     in_form_target = None;
                     form_has_credential = false;
@@ -549,8 +562,6 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
                 }
             }
             i = j + 1;
-        } else if skip_tag.is_some() {
-            i += 1;
         } else {
             // Text node: run to the next `<`, decoding entities on flush.
             let start = i;
@@ -570,6 +581,30 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
         }
     }
     out
+}
+
+/// If `html[start..]` opens the close tag `</name...>`, return the index just
+/// past its `>`. HTML raw text (script, style, noscript, template) ends only
+/// at a case-insensitive `</name` followed by whitespace, `/` or `>`; quotes
+/// and other `<`/`>` inside the content are data, not tags.
+fn raw_text_close_end(html: &str, start: usize, name: &str) -> Option<usize> {
+    let rest = html.get(start..)?.as_bytes();
+    if rest.len() < name.len() + 2 || !rest.starts_with(b"</") {
+        return None;
+    }
+    let after = &rest[2..];
+    if after.len() < name.len() || !after[..name.len()].eq_ignore_ascii_case(name.as_bytes()) {
+        return None;
+    }
+    let boundary = after.get(name.len()).copied()?;
+    if !matches!(
+        boundary,
+        b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'/' | b'>'
+    ) {
+        return None;
+    }
+    let end = rest.iter().position(|&b| b == b'>')?;
+    Some(start + end + 1)
 }
 /// Tags that end the running text node. Everything else is inline and only
 /// separates words with a space.
@@ -1831,6 +1866,43 @@ mod tests {
         let report = extract_page(html, &page_url(), &[]);
         assert_eq!(report.texts, vec!["Hello world", "Fish & chips"]);
         assert!(!report.has_credential_field);
+    }
+
+    #[test]
+    fn raw_text_scripts_do_not_swallow_the_rest_of_the_page() {
+        // The hosted cookie shim's inline JS holds `i<0?[p,""]` and no `>`
+        // before the real `</script>`. Scanning that `<` as a tag consumed
+        // the close tag, so every later tag and text node was ignored.
+        let html = r#"<html><head><script>var i=0;i<0?[p,""]:q;if(a<b){x()}</script></head><body><p>Visible after script</p><a href="/about">About</a><a href="https://other.example.com/x">Off</a></body></html>"#;
+        let report = extract_page(html, &page_url(), &[]);
+        let plain = extract_page(
+            r#"<html><head></head><body><p>Visible after script</p><a href="/about">About</a><a href="https://other.example.com/x">Off</a></body></html>"#,
+            &page_url(),
+            &[],
+        );
+        assert_eq!(report.texts, plain.texts);
+        assert_eq!(report.links, plain.links);
+        assert_eq!(report.links, vec!["/about"]);
+    }
+
+    #[test]
+    fn raw_text_close_tags_match_case_and_whitespace() {
+        let html = "<body><script>a<b</SCRIPT ><style>c<d</style\t>\
+            <noscript>e<f</NOSCRIPT/><template>g<h</template >\
+            <p>After raw text</p><a href=\"/about\">About</a></body>";
+        let report = extract_page(html, &page_url(), &[]);
+        assert_eq!(report.links, vec!["/about"]);
+        assert!(report.texts.contains(&"After raw text".to_string()));
+    }
+
+    #[test]
+    fn raw_text_ends_at_the_first_close_tag_boundary() {
+        // HTML does not read JS strings: the first `</script>` sequence ends
+        // the element (even inside a quote), and the later one is a stray.
+        let html = r#"<body><script>var s = "</script>"; if (a<b) { }</script><p>After scripts</p><a href="/next">next</a></body>"#;
+        let report = extract_page(html, &page_url(), &[]);
+        assert_eq!(report.links, vec!["/next"]);
+        assert!(report.texts.contains(&"After scripts".to_string()));
     }
 
     #[test]
