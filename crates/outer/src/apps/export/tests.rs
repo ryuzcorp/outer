@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::artifact::*;
@@ -220,12 +220,53 @@ async fn assert_artifact_valid(fx: &Fixture, plan_prefix: &str, receipt: &Export
                 let source = object.source_key.as_deref().expect("source key");
                 assert_eq!(object.key, format!("{plan_prefix}/{source}"));
             }
+            // The verifier compares these generated objects' header sets for
+            // equality, not a subset: one extra or missing name is refused.
             "owner" => {
                 assert!(object.key.ends_with("/own.json"));
-                assert!(object.headers.contains_key("content-type"));
+                assert_eq!(
+                    object.headers,
+                    BTreeMap::from([("content-type".to_string(), "application/json".to_string())]),
+                    "{}",
+                    object.key
+                );
             }
-            "project" => assert_eq!(object.key, format!("{plan_prefix}/project.json")),
-            "git" => assert_eq!(object.key, format!("{plan_prefix}/git/groceries.bundle")),
+            "project" => {
+                assert_eq!(object.key, format!("{plan_prefix}/project.json"));
+                assert_eq!(
+                    object.headers,
+                    BTreeMap::from([
+                        ("content-type".to_string(), "application/json".to_string()),
+                        ("x-amz-meta-noite-kind".to_string(), "project".to_string()),
+                    ])
+                );
+            }
+            "git" => {
+                assert_eq!(object.key, format!("{plan_prefix}/git/groceries.bundle"));
+                assert_eq!(
+                    object.headers.get("content-type").map(String::as_str),
+                    Some("application/x-git-bundle")
+                );
+                assert_eq!(
+                    object
+                        .headers
+                        .get("x-amz-meta-noite-kind")
+                        .map(String::as_str),
+                    Some("git-bundle")
+                );
+                assert_eq!(
+                    object.headers.get("x-amz-meta-noite-sha256"),
+                    manifest.git.sha256.as_ref()
+                );
+                assert_eq!(
+                    object.headers.get("x-amz-meta-noite-head"),
+                    manifest.git.head.as_ref().filter(|head| {
+                        !head.is_empty()
+                            && head.len() <= 1024
+                            && head.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                    })
+                );
+            }
             other => panic!("unexpected kind {other}"),
         }
         let (bytes, _) = fx
@@ -297,6 +338,28 @@ async fn exports_a_certified_native_artifact_and_replays_without_writes() {
         .await
         .unwrap();
     assert_eq!(state, "migrating", "the source stays fenced through export");
+}
+
+/// The released Cello 0.3.9 goldens Noite's resolver pins. A drifted
+/// derivation addresses an unrelated cell, and the importer finds no D1 bytes
+/// there, so the pin is the only thing standing between a refactor and a
+/// silently empty database at cutover.
+#[test]
+fn d1_cell_scope_matches_released_cello_goldens() {
+    assert_eq!(
+        d1_cell_scope("orders"),
+        "__D1Database:90ab46bbcb2db415216c967331ab44bcdd0dfe8677acbc3f41578110dce4f484"
+    );
+    assert_eq!(
+        d1_cell_scope("shop-db"),
+        "__D1Database:546ab179d0766231cddbdca6df511fc22f607070999fc659b5dec6f228c69fcf"
+    );
+    assert_eq!(
+        d1_cell_scope("8f1c2d4a-9b3e-4f5a-9c7d-1e2f3a4b5c6d"),
+        "__D1Database:d3c41d5b5d8aa5115c9fbe0cd8e5e5ef3dde4e925c0bf38587ea68e6523235e5"
+    );
+    // The binding name never changes the address.
+    assert_ne!(d1_cell_scope("orders"), d1_cell_scope("ORDERS"));
 }
 
 #[tokio::test]
