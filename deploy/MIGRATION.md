@@ -41,6 +41,20 @@ Migration `0014_app_migration_journal.sql` adds:
   fence now belongs to a newer operation; another live operation also blocks
   it. A live draft that has not fenced yet does not block the clear.
   `completed` keeps the source fenced.
+- A live operation clears its own fence under its claim (rollback). A
+  terminal operation with no live claim (the export process is gone) is
+  cleared with `outer admin app unfence --operation UUID`, which re-checks
+  the marker identity, the absence of another live fenced operation and a
+  drained `app_write_lease` table, abandons an uncompleted stop request and
+  writes a journal event. It never clears a live operation or a `completed`
+  one.
+- Every serving wake is refused while the marker is not `none`: the request
+  path (503 "being moved to another instance"), cron ticks (rows stay due),
+  the always-on warm sweep and the deploy migrate step all go through
+  `FleetManager::ensure_awake`, which consults the marker before spawning. A
+  fenced app is only ever woken by the journal's own stop request
+  (`ensure_awake_for_stop`), so a certified stop cannot be undone by a later
+  wake.
 
 ## Native source export (`outer admin app export SLUG`)
 
@@ -73,7 +87,8 @@ Phases and gates, in order:
    only exit 0 certifies; exit 4 is a Handoff and fails the operation. The
    fence and the operation stay in place on failure.
 3. `stopped`: wait for every admitted write lease to drain (deploys take one
-   for their whole run), refuse an in-flight deploy, then copy.
+   for their whole run), refuse an in-flight deploy, and re-certify the
+   journal's `stop_exit_code = 0` on the far side of the drain, then copy.
 4. Copy: `fleets/{slug}/cells/**` (blank `own.json` per materialized cell at
    the source epoch), `r2/**`, `kv/blobs/**`, `kv/blobs-v2/**`, a
    `git bundle --all`, `project.json` (limits, state, plaintext env — Outer has
@@ -112,6 +127,16 @@ different destination is refused. The receipt's `fenceId` is
   copy) and repairs only missing or mismatched ones.
 - A recorded manifest that no longer matches its receipt fails the replay; it
   never hands out a stale receipt.
+- An operation that fails **after** the fence (stop timeout, a lease that
+  never drained, a store error mid-copy, an uncertified exit) goes to
+  `failed` and leaves the app fenced. That is deliberate: the source may have
+  been stopped or half-read. To give the source back without continuing the
+  move, run `outer admin app unfence --operation <uuid>` once the write-lease
+  table is drained (see below), then confirm `migration_state = 'none'`.
+  Re-running `admin app export` does **not** clear a failed fence: it resumes
+  only while the operation is not terminal.
+- The spool directory (`<data dir>/transfer/export-<pid>`) is removed on
+  every exit path, success or failure.
 
 ### Rollback
 
@@ -123,12 +148,14 @@ source; a terminal `failed`/`rolled_back` still needs an explicit clear
 
 ### Known seam before a real move
 
-The fence is checked by deploy admission and deploy builds hold a write lease.
-Git pushes, console settings, secret/domain writes and preview lifecycle
-writers are not yet wired to `require_writable`/leases (the journal slice's
-"later slice"). Until they are, the certificate relies on the Preserve stop
-plus the deploy lease; do not treat an export as a point-in-time snapshot.
-The artifact says so itself (`snapshot.atomic=false`).
+The fence is checked by deploy admission, deploy builds hold a write lease,
+and every serving wake (request, cron, always-on warm, deploy migrate step) is
+refused while it is set. Git pushes, console settings, secret/domain writes
+and preview lifecycle writers are not yet wired to `require_writable`/leases
+(the journal slice's "later slice"). Until they are, the certificate relies on
+the Preserve stop plus the deploy lease and the gated wakes; do not treat an
+export as a point-in-time snapshot. The artifact says so itself
+(`snapshot.atomic=false`, and the CLI prints the caveat).
 
 ## Inspect (read-only)
 
@@ -161,8 +188,13 @@ an operator with the operation id can:
 2. Take the operation over with the module's explicit CAS (`takeover` with the
    observed generation), then continue from the exact recorded phase.
 3. Check `app_migration_effect` before repeating any external step.
-4. For an abandoned operation, transition to `failed` (or `rolled_back` before
-   activation) and then clear the fence. Clearing the fence does not delete
+4. For an abandoned operation, transition it to `failed` (or `rolled_back`
+   before activation). If a live process still holds the claim, it clears
+   the fence itself; otherwise run
+   `outer admin app unfence --operation <uuid>` and check the printed
+   `"fenced": false`. The command refuses (with the reason) a live operation,
+   a `completed` one, a marker owned by another operation, a still-live
+   sibling operation, or undrained leases. Clearing the fence does not delete
    the journal; the row stays as the audit record.
 
 Do not edit `app_migration` rows or `app.migration_state` by hand. The phase

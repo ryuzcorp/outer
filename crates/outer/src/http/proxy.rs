@@ -2159,6 +2159,22 @@ async fn report_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
     )
 }
 
+/// A fenced app is being moved: the fleet must not be woken or forwarded to,
+/// so the request is answered before any fleet contact. `retry-after` keeps
+/// clients from hammering while the export holds the fence.
+fn migrating_plain() -> Response {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("retry-after", "30")
+        .header("cache-control", "no-store")
+        .header("x-robots-tag", "noindex, nofollow")
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Body::from(
+            "This app is being moved to another instance. Try again later.",
+        ))
+        .unwrap()
+}
+
 /// The gate's plain answer for non-navigation locked requests (assets, API
 /// calls, anything without a navigation `Accept`): 401 text, `no-store` so
 /// nothing caches the refusal, `noindex` so it never gets indexed.
@@ -2858,6 +2874,11 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
     let noindex = is_unlisted || gated;
     if is_preview {
         if let Err(err) = state.fleets.ensure_awake_preview(&state.pool, &app).await {
+            if let Some(crate::apps::migration::WriteDenied::Migrating { .. }) =
+                err.downcast_ref::<crate::apps::migration::WriteDenied>()
+            {
+                return migrating_plain();
+            }
             tracing::warn!(slug = %app.slug, error = %err, "preview wake failed");
             return Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -2867,6 +2888,13 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
         }
         touch_preview_once(&state, &app.slug, &app.id).await;
     } else if let Err(err) = state.fleets.ensure_awake(&state.pool, &app).await {
+        // A fence refuses the wake before any fleet contact; answer with the
+        // migration notice instead of the generic starting page.
+        if let Some(crate::apps::migration::WriteDenied::Migrating { .. }) =
+            err.downcast_ref::<crate::apps::migration::WriteDenied>()
+        {
+            return migrating_plain();
+        }
         tracing::warn!(slug = %app.slug, error = %err, "wake failed");
         return Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -5291,6 +5319,86 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(headers.get("retry-after").unwrap(), "2");
         assert_eq!(body, "this app is starting, try again");
+    }
+
+    #[tokio::test]
+    async fn a_fenced_app_is_answered_without_waking_its_fleet() {
+        // The export stops the source, then copies. A request that arrives
+        // while the fence is set must not spawn a fleet (which could write
+        // into the cells being copied) and must answer with the migration
+        // notice, not the generic starting page.
+        let fix = fixture().await;
+        let _held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = _held.local_addr().unwrap().port();
+        insert_app(&fix.pool, "app-move", "moving", closed, "public").await;
+        let spawns = fix._dir.path().join("proxy-spawns.log");
+        let cello = fix._dir.path().join("proxy-cello");
+        std::fs::write(
+            &cello,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+                spawns.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cello, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let state = ProxyState::new(
+            fix.pool.clone(),
+            FleetManager::new(crate::fleet::manager::ManagerSettings {
+                data_dir: fix._dir.path().to_path_buf(),
+                cello_bin: cello.to_string_lossy().into_owned(),
+                storage: crate::fleet::manager::FleetStorage {
+                    endpoint: "https://example.com".to_string(),
+                    region: "auto".to_string(),
+                    bucket: "outer-dev".to_string(),
+                    credentials: crate::store::credentials::CredentialSource::Static {
+                        access_key_id: "key".to_string(),
+                        secret_access_key: "secret".to_string(),
+                    },
+                },
+                cgroups: None,
+                memory_max_bytes: 0,
+                cpu_max: "50000 100000".to_string(),
+                sleep_after: Duration::from_secs(60),
+                credential_refresh_after: Duration::from_secs(6 * 86400),
+                wake_timeout: Duration::from_secs(2),
+                wake_concurrency: 4,
+                secrets_key: crate::secrets::SecretsKey::test_key(),
+                always_on_max: 10,
+                preview_max: 20,
+            }),
+            "outer.test".to_string(),
+            false,
+            MetricsAgg::new(),
+        );
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-proxy' \
+             WHERE id = 'app-move'",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let req = Request::builder()
+            .uri("/")
+            .header("host", "moving.outer.test")
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = body_text(router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers.get("retry-after").unwrap(), "30");
+        assert!(
+            body.contains("being moved to another instance"),
+            "the migration notice, not the starting page: {body}"
+        );
+        assert!(
+            !spawns.exists(),
+            "a fenced app must never reach a spawn: {}",
+            std::fs::read_to_string(&spawns).unwrap_or_default()
+        );
     }
 
     #[test]

@@ -1046,6 +1046,174 @@ pub async fn clear_fence(
         .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()))
 }
 
+/// Why an operator unfence was refused. Each variant names the fact that
+/// failed so the CLI can print an actionable sentence.
+#[derive(Debug, thiserror::Error)]
+pub enum UnfenceError {
+    #[error("operation {0:?} does not exist")]
+    NotFound(String),
+    #[error("operation {operation_id:?} is {phase}; only a failed or rolled-back operation can be unfenced")]
+    NotTerminal { operation_id: String, phase: Phase },
+    #[error("operation {0:?} completed; the source stays fenced for good")]
+    SourceMoved(String),
+    #[error("app {app_id:?} is not fenced")]
+    NotFenced { app_id: String },
+    #[error("app {app_id:?} is fenced by operation {operation_id:?}, not this one")]
+    FencedByAnother {
+        app_id: String,
+        operation_id: String,
+    },
+    #[error("app {app_id:?} still has live operation {operation_id:?} holding a fence")]
+    OtherOperationLive {
+        app_id: String,
+        operation_id: String,
+    },
+    #[error("app {app_id:?} still has {count} live write lease(s); wait for the drain")]
+    LeasesActive { app_id: String, count: u64 },
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl From<sqlx::Error> for UnfenceError {
+    fn from(err: sqlx::Error) -> Self {
+        UnfenceError::Internal(err.into())
+    }
+}
+
+/// Operator recovery for a fence that outlived its operation. An export can
+/// fail after [`set_fence`] (stop timeout, undrained lease, store error
+/// mid-copy) and leave the app fenced with no live claim to clear it, so a
+/// terminal operation may be unfenced explicitly and durably:
+///
+/// - the phase must be `failed` or `rolled_back` (`completed` keeps the
+///   source fenced; an active operation must use [`clear_fence`] under its
+///   own claim, which this path never bypasses);
+/// - the durable marker must name this operation, no other operation may
+///   hold a live fence, and the admission lease table must be drained;
+/// - an uncompleted stop request is abandoned in the same transaction, so
+///   the serving process never wakes the app for a stop that no longer
+///   belongs to a migration.
+///
+/// Records a journal event on the operation; idempotent only in the sense
+/// that a second call after success reports [`UnfenceError::NotFenced`].
+pub async fn unfence_terminal(
+    pool: &SqlitePool,
+    operation_id: &str,
+) -> Result<Operation, UnfenceError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let op = fetch_operation(&mut *tx, operation_id)
+        .await?
+        .ok_or_else(|| UnfenceError::NotFound(operation_id.to_string()))?;
+    match op.phase {
+        Phase::Failed | Phase::RolledBack => {}
+        Phase::Completed => return Err(UnfenceError::SourceMoved(operation_id.to_string())),
+        phase => {
+            return Err(UnfenceError::NotTerminal {
+                operation_id: operation_id.to_string(),
+                phase,
+            })
+        }
+    }
+    let marker: (String, Option<String>) =
+        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
+            .bind(&op.app_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if marker.0 == "none" {
+        return Err(UnfenceError::NotFenced {
+            app_id: op.app_id.clone(),
+        });
+    }
+    if marker.0 == "complete" {
+        return Err(UnfenceError::SourceMoved(operation_id.to_string()));
+    }
+    match marker.1.as_deref() {
+        Some(owner) if owner == operation_id => {}
+        Some(owner) => {
+            return Err(UnfenceError::FencedByAnother {
+                app_id: op.app_id.clone(),
+                operation_id: owner.to_string(),
+            })
+        }
+        None => {
+            return Err(UnfenceError::NotFenced {
+                app_id: op.app_id.clone(),
+            })
+        }
+    }
+    let other: Option<String> = sqlx::query_scalar(
+        "SELECT operation_id FROM app_migration WHERE app_id = ?1 AND operation_id <> ?2 \
+         AND phase NOT IN ('completed', 'rolled_back', 'failed') \
+         AND fence_epoch IS NOT NULL LIMIT 1",
+    )
+    .bind(&op.app_id)
+    .bind(operation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(other) = other {
+        return Err(UnfenceError::OtherOperationLive {
+            app_id: op.app_id.clone(),
+            operation_id: other,
+        });
+    }
+    let now = now_ms();
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM app_write_lease WHERE app_id = ?1 AND expires_at > ?2",
+    )
+    .bind(&op.app_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count > 0 {
+        return Err(UnfenceError::LeasesActive {
+            app_id: op.app_id.clone(),
+            count: count.max(0) as u64,
+        });
+    }
+    // Abandon a stop request that never got a result: the operation is
+    // terminal, so `complete_stop` can never write one, and the serving
+    // process must never wake the app again for this operation.
+    sqlx::query(
+        "UPDATE app_migration SET stop_completed_at = ?1, stop_exit_code = NULL, \
+         stop_detail = 'stop request abandoned: operation unfenced by an operator', \
+         updated_at = ?1 WHERE operation_id = ?2 AND stop_requested_at IS NOT NULL \
+         AND stop_completed_at IS NULL",
+    )
+    .bind(now)
+    .bind(operation_id)
+    .execute(&mut *tx)
+    .await?;
+    let cleared = sqlx::query(
+        "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
+         WHERE id = ?1 AND migration_state NOT IN ('none', 'complete') \
+         AND migration_operation_id = ?2",
+    )
+    .bind(&op.app_id)
+    .bind(operation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if cleared != 1 {
+        // The marker moved between the read and the CAS (another operation
+        // fenced the app, or an operator already cleared it).
+        return Err(UnfenceError::NotFenced {
+            app_id: op.app_id.clone(),
+        });
+    }
+    insert_event(
+        &mut *tx,
+        operation_id,
+        op.phase,
+        now,
+        Some("admission fence cleared by operator unfence of a terminal operation"),
+    )
+    .await?;
+    tx.commit().await?;
+    get(pool, operation_id)
+        .await?
+        .ok_or_else(|| UnfenceError::NotFound(operation_id.to_string()))
+}
+
 /// Record the staged manifest digest (64 hex characters, typically SHA-256)
 /// before the operation imports it. Refused on terminal rows.
 pub async fn set_manifest_digest(
@@ -1171,6 +1339,28 @@ pub async fn pending_stops(pool: &SqlitePool) -> anyhow::Result<Vec<PendingStop>
             slug,
         })
         .collect())
+}
+
+/// The fenced operation that asked this instance to stop `app_id`'s source,
+/// if any. This is the stop executor's wake permit: a fenced app is never
+/// woken for traffic, only to answer the journal's own stop request.
+pub async fn pending_stop_for(
+    pool: &SqlitePool,
+    app_id: &str,
+) -> anyhow::Result<Option<PendingStop>> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT operation_id, app_id, slug FROM app_migration \
+         WHERE app_id = ?1 AND phase = 'fenced' AND stop_requested_at IS NOT NULL \
+         AND stop_completed_at IS NULL ORDER BY stop_requested_at LIMIT 1",
+    )
+    .bind(app_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(operation_id, app_id, slug)| PendingStop {
+        operation_id,
+        app_id,
+        slug,
+    }))
 }
 
 /// Record the source stop's outcome. Only the serving process calls this:
@@ -2784,5 +2974,157 @@ mod tests {
                 .unwrap(),
             "dropping the deploy lease must drain the fence"
         );
+    }
+
+    async fn failed_fenced(pool: &SqlitePool) -> (Operation, Claim) {
+        let (op, claim) = owned(pool, "app1").await;
+        let op = set_fence(pool, &op.operation_id, &claim).await.unwrap();
+        // A stop request the exporter wrote before it failed; the serving
+        // process never answered it (the failure is the stop timeout).
+        let op = request_stop(pool, &op.operation_id, &claim).await.unwrap();
+        assert!(pending_stop_for(pool, "app1").await.unwrap().is_some());
+        let op = fail(pool, &op.operation_id, &claim, "the stop timed out")
+            .await
+            .unwrap();
+        (op, claim)
+    }
+
+    #[tokio::test]
+    async fn operator_unfence_clears_a_terminal_operation_and_abandons_its_stop() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, _claim) = failed_fenced(&fx.pool).await;
+        let (completed_before,): (Option<i64>,) =
+            sqlx::query_as("SELECT stop_completed_at FROM app_migration WHERE operation_id = ?1")
+                .bind(&op.operation_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(completed_before, None, "the stop was never answered");
+
+        let cleared = unfence_terminal(&fx.pool, &op.operation_id).await.unwrap();
+        assert_eq!(cleared.phase, Phase::Failed);
+        let (state, marker): (String, Option<String>) = sqlx::query_as(
+            "SELECT migration_state, migration_operation_id FROM app WHERE id = 'app1'",
+        )
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "none");
+        assert_eq!(marker, None);
+        assert!(
+            pending_stop_for(&fx.pool, "app1").await.unwrap().is_none(),
+            "the stop executor must never wake the app for an abandoned operation"
+        );
+        let (completed_after, detail): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT stop_completed_at, stop_detail FROM app_migration WHERE operation_id = ?1",
+        )
+        .bind(&op.operation_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert!(completed_after.is_some(), "the abandoned stop is closed");
+        assert!(detail.unwrap_or_default().contains("unfenced"));
+        let events = events(&fx.pool, &op.operation_id).await.unwrap();
+        assert!(
+            events
+                .last()
+                .and_then(|event| event.detail.as_deref())
+                .is_some_and(|detail| detail.contains("operator unfence")),
+            "the clear is journaled: {events:?}"
+        );
+        // Admission is open again: a deploy could take a lease.
+        assert!(matches!(
+            admission(&fx.pool, "app1").await.unwrap(),
+            Some(Admission::Open)
+        ));
+
+        // A second unfence reports the app is not fenced; it never reopens a
+        // newer fence by accident.
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UnfenceError::NotFenced { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn operator_unfence_refuses_a_live_or_completed_operation() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = owned(&fx.pool, "app1").await;
+        // Started: not terminal, marker open.
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UnfenceError::NotTerminal { .. }), "{err}");
+        // Fenced: still live, still refused even with the marker set.
+        set_fence(&fx.pool, &op.operation_id, &claim).await.unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UnfenceError::NotTerminal { .. }), "{err}");
+        let (state,): (String,) =
+            sqlx::query_as("SELECT migration_state FROM app WHERE id = 'app1'")
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "migrating", "a live fence is never cleared here");
+        // Completed: the move happened; the source stays fenced for good.
+        fail(&fx.pool, &op.operation_id, &claim, "cutover finished")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app SET migration_state = 'complete' WHERE id = 'app1'")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UnfenceError::SourceMoved(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn operator_unfence_refuses_another_operation_and_live_leases() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = failed_fenced(&fx.pool).await;
+
+        // Another operation owns the marker (a newer fence replaced this one).
+        sqlx::query("UPDATE app SET migration_operation_id = 'someone-else' WHERE id = 'app1'")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, UnfenceError::FencedByAnother { .. }), "{err}");
+        sqlx::query("UPDATE app SET migration_operation_id = ?1 WHERE id = 'app1'")
+            .bind(&op.operation_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        // A live lease holds admission open; unfencing would race it.
+        sqlx::query(
+            "INSERT INTO app_write_lease (id, app_id, operation_id, instance_id, purpose, \
+             acquired_at, heartbeat_at, expires_at) VALUES ('lease1', 'app1', NULL, 'i', 'deploy', 0, 0, ?1)",
+        )
+        .bind(now_ms() + 60_000)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = unfence_terminal(&fx.pool, &op.operation_id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, UnfenceError::LeasesActive { count: 1, .. }),
+            "{err}"
+        );
+        sqlx::query("DELETE FROM app_write_lease WHERE id = 'lease1'")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        unfence_terminal(&fx.pool, &op.operation_id).await.unwrap();
+        let _ = claim;
     }
 }

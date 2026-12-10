@@ -37,6 +37,7 @@ const USAGE: &str = "usage:
   outer seed demo --owner EMAIL [--url URL]
   outer account pro EMAIL
   outer admin app export SLUG [--operation UUID] [--receipt FILE]
+  outer admin app unfence --operation UUID
   outer admin platform SLUG native|noite
   outer state adopt-lineage --expect-instance ID
   outer state release-backup --sha SHA
@@ -113,6 +114,10 @@ async fn main() -> ExitCode {
             let slug = slug.to_string();
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
             run(move |config| admin_app_export(config, slug, rest)).await
+        }
+        ["admin", "app", "unfence", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
+            run(move |config| admin_app_unfence(config, rest)).await
         }
         ["admin", "platform", slug, direction] => {
             let (slug, direction) = (slug.to_string(), direction.to_string());
@@ -844,6 +849,11 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
     }
     let destination = outer::apps::export::DestinationConfig::from_env()?;
     std::fs::create_dir_all(&config.data_dir)?;
+    // One spool directory per process; removed on every exit path below.
+    let spool_dir = config
+        .data_dir
+        .join("transfer")
+        .join(format!("export-{}", std::process::id()));
     let pool = outer::db::open(&config.db_path()).await?;
     let result = async {
         let app = outer::apps::get_by_slug(&pool, &slug)
@@ -865,10 +875,6 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
             ),
         };
         let dest_store = destination.store()?;
-        let spool_dir = config
-            .data_dir
-            .join("transfer")
-            .join(format!("export-{}", std::process::id()));
         std::fs::create_dir_all(&spool_dir)?;
         let exported = outer::apps::export::export_native_app(
             outer::apps::export::ExportContext {
@@ -889,11 +895,13 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
             operation.as_deref(),
         )
         .await?;
-        let _ = std::fs::remove_dir_all(&spool_dir);
         Ok::<_, anyhow::Error>(exported)
     }
     .await;
     pool.close().await;
+    // Every exit path drops the spool: a failed copy must not leave object
+    // bytes on the data volume.
+    let _ = std::fs::remove_dir_all(&spool_dir);
     let exported = result?;
     let receipt = serde_json::to_string_pretty(&exported.receipt)?;
     if let Some(path) = receipt_path {
@@ -925,7 +933,46 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
             exported.receipt.destination.prefix
         );
     }
+    eprintln!(
+        "snapshot.atomic=false: fence-bound reads, not a point-in-time snapshot; \
+         re-verify the destination before cutover"
+    );
     println!("{receipt}");
+    Ok(())
+}
+
+/// `outer admin app unfence --operation UUID`: clear the admission fence left
+/// by a terminal (failed/rolled-back) export operation so the source serves
+/// again. Operator recovery only: the marker must name that operation it is
+/// terminal, no other operation may hold a live fence, and no write lease may
+/// be live. Never used to clear a live operation (that requires its own
+/// claim) and never for a completed move.
+async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut operation: Option<String> = None;
+    let mut words = args.into_iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--operation" => operation = Some(words.next().context("--operation needs a UUID")?),
+            other => anyhow::bail!("unknown flag {other:?} for `admin app unfence`"),
+        }
+    }
+    let operation = operation.context("`admin app unfence` requires --operation UUID")?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let pool = outer::db::open(&config.db_path()).await?;
+    let result = outer::apps::migration::unfence_terminal(&pool, &operation).await;
+    pool.close().await;
+    let op = result?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "operation_id": op.operation_id,
+            "app_id": op.app_id,
+            "slug": op.slug,
+            "phase": op.phase.as_str(),
+            "fenced": false,
+        })
+    );
     Ok(())
 }
 

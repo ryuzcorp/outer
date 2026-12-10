@@ -2488,6 +2488,14 @@ impl Deployer {
                 format!("migrate: {total} migration files, all already applied"),
             ));
         }
+        // A deploy admitted before the fence can reach this step after the
+        // source was certified stopped. The fence wins: refuse here instead
+        // of waking a fleet the exporter already closed. (The manager refuses
+        // the wake itself too, for the window between this read and the
+        // wake; this check names the reason for the operator.)
+        crate::apps::migration::require_writable(pool, &app.id)
+            .await
+            .map_err(|denied| StepFailed::plain("migrate", &anyhow::anyhow!("{denied}")))?;
         if let Some(wake) = &self.settings.wake {
             match kind {
                 DeployKind::Main => {
@@ -9387,5 +9395,172 @@ exit 0
                 .unwrap();
         assert_eq!(other, vec!["e1", "e2", "e3"], "small apps keep everything");
         assert_eq!(prune_old(&pool).await.unwrap(), 0, "idempotent");
+    }
+
+    /// A fake `cello` whose `deploy` blocks until the test releases it: the
+    /// one deterministic place to fence an app *after* its deploy was
+    /// admitted (admission and the write lease run before the upload).
+    #[cfg(unix)]
+    fn install_blocking_cello(state: &Path) -> PathBuf {
+        let script = state.join("blocking-cello");
+        let tmp = script.with_extension("tmp");
+        std::fs::write(
+            &tmp,
+            r#"#!/bin/sh
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--bucket" ] && bucket="$a"
+  prev="$a"
+done
+statedir=$(printf '%s' "$bucket" | sed -e 's|^s3://||' -e 's|/fleets/.*||')
+mkdir -p "$statedir"
+printf '%s\n' "$*" >> "$statedir/calls.log"
+if [ "$1" = "deploy" ]; then
+  : > "$statedir/deploy-entered"
+  while [ ! -f "$statedir/release-deploy" ]; do sleep 0.02; done
+  printf '{"version":"fake-v1"}\n'
+  exit 0
+fi
+exit 0
+"#,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::rename(&tmp, &script).unwrap();
+        script
+    }
+
+    /// A deploy admitted before the fence can still be uploading when the
+    /// export stops the source. When it reaches its migrate step after the
+    /// fence it must fail there instead of waking the fleet the exporter
+    /// already certified stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fence_after_admission_fails_the_migrate_step_before_waking() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = GitConfig::new(dir.path().join("git"), None);
+        let store = Store::memory();
+        let sync = GitSync::default();
+        manifest::init_repo(&store, &cfg, &sync, "grocery")
+            .await
+            .unwrap();
+        let sha = commit_tree(
+            &cfg,
+            &store,
+            &sync,
+            "grocery",
+            vec![
+                write(
+                    "dist/wrangler.json",
+                    r#"{"name":"t","compatibility_date":"2026-01-01","d1_databases":[{"binding":"DB","database_name":"site-db"}]}"#,
+                ),
+                write(
+                    "db/migrations/0001_init.sql",
+                    "CREATE TABLE item (id INTEGER);",
+                ),
+            ],
+        )
+        .await;
+
+        let (_ddir, pool) = test_pool().await;
+        let app = test_app(10301);
+        insert_test_app(&pool, &app).await;
+        let state = tempfile::tempdir().unwrap();
+        let script = install_blocking_cello(state.path());
+        let data = tempfile::tempdir().unwrap();
+        let mut settings = migrate_settings(&data, state.path(), &script);
+        // A real fleet manager whose binary logs each spawn: a wake would
+        // leave evidence even though this rig's cello is absent.
+        let spawns = state.path().join("fleet-spawns.log");
+        let fleet_bin = state.path().join("fake-fleet");
+        std::fs::write(
+            &fleet_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+                spawns.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fleet_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        settings.wake = Some(crate::fleet::manager::FleetManager::new(
+            crate::fleet::manager::ManagerSettings {
+                data_dir: data.path().to_path_buf(),
+                cello_bin: fleet_bin.to_string_lossy().into_owned(),
+                storage: settings.storage.clone(),
+                cgroups: None,
+                memory_max_bytes: 0,
+                cpu_max: "50000 100000".to_string(),
+                sleep_after: Duration::from_secs(60),
+                credential_refresh_after: Duration::from_secs(6 * 86400),
+                wake_timeout: Duration::from_secs(2),
+                wake_concurrency: 1,
+                secrets_key: crate::secrets::SecretsKey::test_key(),
+                always_on_max: 0,
+                preview_max: 0,
+            },
+        ));
+        let deployer = Deployer::new(settings, 1);
+
+        let pool_for_run = pool.clone();
+        let app_for_run = app.clone();
+        let sha_for_run = sha.clone();
+        let run = tokio::spawn(async move {
+            deployer
+                .deploy(
+                    &pool_for_run,
+                    &store,
+                    &cfg,
+                    &sync,
+                    &app_for_run,
+                    &sha_for_run,
+                )
+                .await
+        });
+        // Admission (and the write lease) happened before the upload; wait
+        // for the upload to be in flight, then fence the app as an export
+        // would.
+        let entered = state.path().join("deploy-entered");
+        for _ in 0..2000 {
+            if entered.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(entered.exists(), "the deploy never reached the upload");
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-late' \
+             WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        std::fs::write(state.path().join("release-deploy"), b"").unwrap();
+
+        let outcome = run.await.unwrap().unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.failed_step.as_deref(), Some("migrate"));
+        let error = outcome.error.as_deref().unwrap_or("");
+        assert!(
+            error.contains("being moved"),
+            "the migrate step names the fence: {error}"
+        );
+        assert_eq!(apply_calls(state.path()), 0, "cello d1 never ran");
+        assert_eq!(
+            call_kinds(state.path()),
+            ["deploy"],
+            "the upload ran; the fence stopped the step before the wake"
+        );
+        assert!(
+            !spawns.exists(),
+            "the deploy must not wake the fenced source: {}",
+            std::fs::read_to_string(&spawns).unwrap_or_default()
+        );
     }
 }

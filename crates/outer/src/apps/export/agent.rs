@@ -65,8 +65,9 @@ async fn stop_one(
         }
     };
     // Noite refuses to certify an absent child, and so do we: a parked
-    // fleet is woken first, then stopped with the strict contract.
-    if let Err(error) = fleets.ensure_awake(pool, &app).await {
+    // fleet is woken first, then stopped with the strict contract. Only the
+    // stop permit wakes a fenced app.
+    if let Err(error) = fleets.ensure_awake_for_stop(pool, &app).await {
         return PreserveStop::NotRequested {
             detail: format!("the source fleet could not be woken: {error:#}"),
         };

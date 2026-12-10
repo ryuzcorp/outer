@@ -210,6 +210,18 @@ async fn tick(pool: &SqlitePool, fleets: &FleetManager, lead: Duration) -> anyho
             continue;
         }
         if let Err(err) = fleets.ensure_awake(pool, &app).await {
+            // A fenced app is being moved: its due rows stay put so the first
+            // tick after recovery fires them. The wake itself is refused by
+            // the manager, so no process starts.
+            if let Some(crate::apps::migration::WriteDenied::Migrating { .. }) =
+                err.downcast_ref::<crate::apps::migration::WriteDenied>()
+            {
+                tracing::debug!(
+                    slug = %app.slug,
+                    "cron wake skipped: the app is fenced for migration"
+                );
+                continue;
+            }
             tracing::warn!(
                 slug = %app.slug,
                 error = %format!("{err:#}"),
@@ -528,5 +540,96 @@ mod tests {
             "stopped, held, suspended, paused and expired apps are not woken"
         );
         assert_eq!(got[0].0.id, live.id);
+    }
+
+    /// A due cron must not wake an app that is fenced for migration: the
+    /// source is being copied and the stop it certified cannot be undone by
+    /// a scheduled tick. The due row stays put for the first tick after
+    /// recovery.
+    #[tokio::test]
+    async fn a_fenced_app_is_not_woken_by_a_due_cron() {
+        let (dir, pool, owner) = setup().await;
+        let app = app(&pool, &owner, "grocery").await;
+        let now = apps::now_ms();
+        sqlx::query("INSERT INTO app_cron (app_id, expr, next_at) VALUES (?1, '0 0 * * *', ?2)")
+            .bind(&app.id)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A fleet binary that logs every spawn then fails: the log is the
+        // proof that a wake reached a process (or did not).
+        let spawns = dir.path().join("spawns.log");
+        let cello = dir.path().join("cello");
+        std::fs::write(
+            &cello,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+                spawns.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&cello, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fleets = FleetManager::new(crate::fleet::manager::ManagerSettings {
+            data_dir: dir.path().to_path_buf(),
+            cello_bin: cello.to_string_lossy().into_owned(),
+            storage: crate::fleet::manager::FleetStorage {
+                endpoint: "https://example.com".to_string(),
+                region: "auto".to_string(),
+                bucket: "outer-dev".to_string(),
+                credentials: crate::store::credentials::CredentialSource::Static {
+                    access_key_id: "key".to_string(),
+                    secret_access_key: "secret".to_string(),
+                },
+            },
+            cgroups: None,
+            memory_max_bytes: 0,
+            cpu_max: "50000 100000".to_string(),
+            sleep_after: Duration::from_secs(60),
+            credential_refresh_after: Duration::from_secs(6 * 86400),
+            wake_timeout: Duration::from_secs(2),
+            wake_concurrency: 1,
+            secrets_key: crate::secrets::SecretsKey::test_key(),
+            always_on_max: 0,
+            preview_max: 0,
+        });
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-cron' \
+             WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        tick(&pool, &fleets, Duration::ZERO).await.unwrap();
+        assert!(
+            !spawns.exists(),
+            "a fenced app must not reach a spawn: {}",
+            std::fs::read_to_string(&spawns).unwrap_or_default()
+        );
+        let rows = app_rows(&pool, &app.id).await.unwrap();
+        assert_eq!(rows.len(), 1, "the due row is kept for recovery");
+        assert_eq!(rows[0].1, now, "a refused wake does not advance the row");
+
+        // Control: unfenced, the same tick does reach the spawn, so the log
+        // assertion above proves the fence rather than a dead code path.
+        sqlx::query(
+            "UPDATE app SET migration_state = 'none', migration_operation_id = NULL WHERE id = ?1",
+        )
+        .bind(&app.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        tick(&pool, &fleets, Duration::ZERO).await.unwrap();
+        assert!(
+            spawns.exists(),
+            "the control wake must reach the fake cello"
+        );
+        fleets.stop_all().await;
     }
 }
