@@ -695,7 +695,7 @@ pub async fn pin_native_app(
                 detail: "the namespace holds objects from no recorded pin attempt".into(),
             });
         }
-        validate_partial_listing(&ctx, &namespace, &listed, &inventory, &app).await?;
+        validate_partial_listing(&ctx, &namespace, &listed, &inventory).await?;
         if !resumed {
             let preflight = PinPreflight {
                 endpoint: destination.endpoint.clone(),
@@ -1887,7 +1887,6 @@ async fn validate_partial_listing(
     namespace: &str,
     listed: &[String],
     inventory: &BTreeMap<String, &'static str>,
-    app: &App,
 ) -> Result<(), PinError> {
     let metadata_key = destination_key(namespace, "metadata.json.enc");
     let manifest_key = destination_key(namespace, "manifest.json");
@@ -1943,10 +1942,6 @@ async fn validate_partial_listing(
                 namespace: namespace.to_string(),
                 detail: format!("object {key:?} is not the current source content"),
             });
-        }
-        if is_protected_key(&app.slug, source_key) {
-            // Protected source keys are content-addressed by plaintext too;
-            // the stored ciphertext key still carries that digest.
         }
     }
     Ok(())
