@@ -605,6 +605,11 @@ pub async fn pin_native_app(
 
     let instance = instance_id();
     let claim = claim_operation(ctx.pool, operation_id, &instance).await?;
+    let mut heartbeat_task = Some(spawn_heartbeat(
+        ctx.pool.clone(),
+        operation_id.to_string(),
+        claim.clone(),
+    ));
 
     // The caller's App was loaded before the claim. Re-read it now so the
     // platform and every metadata build use the row the fence actually owns.
@@ -683,10 +688,7 @@ pub async fn pin_native_app(
         );
         ensure_pin_key(&metadata_key)?;
 
-        let planned = planned_keys(&namespace, &inventory);
-        for key in &planned {
-            ensure_pin_key(key)?;
-        }
+        ensure_pin_key(&metadata_key)?;
         let listed = dest_store.list(&namespace).await?;
         let resumed = preflight.is_some();
         if !listed.is_empty() && !resumed {
@@ -695,14 +697,7 @@ pub async fn pin_native_app(
                 detail: "the namespace holds objects from no recorded pin attempt".into(),
             });
         }
-        for key in &listed {
-            if !planned.contains(key) {
-                return Err(PinError::Dirty {
-                    namespace: namespace.clone(),
-                    detail: format!("unplanned object {key:?}"),
-                });
-            }
-        }
+        validate_partial_listing(&ctx, &namespace, &listed, &inventory, &app).await?;
         if !resumed {
             let preflight = PinPreflight {
                 endpoint: destination.endpoint.clone(),
@@ -801,8 +796,6 @@ pub async fn pin_native_app(
         // Source objects: exact bytes and headers; only known secret-bearing
         // deploy/fleet documents are protected.
         for (index, (source_key, kind)) in inventory.iter().enumerate() {
-            let dest_key = destination_key(&namespace, &format!("objects/{source_key}"));
-            ensure_pin_key(&dest_key)?;
             let protected = is_protected_key(&app.slug, source_key);
             let object = copy_or_verify_source(
                 &ctx,
@@ -811,7 +804,7 @@ pub async fn pin_native_app(
                 operation_id,
                 source_key,
                 kind,
-                &dest_key,
+                &namespace,
                 protected,
                 resumed,
             )
@@ -823,6 +816,7 @@ pub async fn pin_native_app(
             objects.push(object);
             if index % 25 == 24 {
                 heartbeat(ctx.pool, operation_id, &claim).await?;
+                check_heartbeat(&mut heartbeat_task).await?;
             }
         }
 
@@ -861,6 +855,7 @@ pub async fn pin_native_app(
         require_certified_source(ctx.pool, &app, &op).await?;
         require_zero_intents(ctx.pool, &app).await?;
         heartbeat(ctx.pool, operation_id, &claim).await?;
+        check_heartbeat(&mut heartbeat_task).await?;
 
         objects.sort_by(|a, b| a.key.cmp(&b.key));
         let counts = PinCounts {
@@ -868,6 +863,14 @@ pub async fn pin_native_app(
             bytes: bytes_total,
             protected: protected_total,
         };
+        let expected: BTreeSet<String> = objects.iter().map(|object| object.key.clone()).collect();
+        let listed_now: BTreeSet<String> = dest_store.list(&namespace).await?.into_iter().collect();
+        if listed_now != expected {
+            return Err(PinError::Dirty {
+                namespace: namespace.clone(),
+                detail: "the namespace gained objects that are not part of this pin".into(),
+            });
+        }
         let manifest = PinManifest {
             format: PIN_FORMAT.to_string(),
             operation_id: operation_id.to_string(),
@@ -960,6 +963,9 @@ pub async fn pin_native_app(
     }
     .await;
 
+    if let Some(task) = heartbeat_task.take() {
+        task.abort();
+    }
     let _ = migration::release_claim(ctx.pool, operation_id, &claim).await;
     result
 }
@@ -1120,6 +1126,36 @@ async fn heartbeat(
         .map_err(|error| internal(error))
 }
 
+fn spawn_heartbeat(
+    pool: SqlitePool,
+    operation_id: String,
+    claim: migration::Claim,
+) -> tokio::task::JoinHandle<Result<(), PinError>> {
+    tokio::spawn(async move {
+        let period = CLAIM_TTL / 3;
+        loop {
+            tokio::time::sleep(period).await;
+            migration::heartbeat(&pool, &operation_id, &claim, CLAIM_TTL)
+                .await
+                .map_err(|error| internal(error))?;
+        }
+    })
+}
+
+async fn check_heartbeat(
+    task: &mut Option<tokio::task::JoinHandle<Result<(), PinError>>>,
+) -> Result<(), PinError> {
+    let finished = task.as_ref().is_some_and(|handle| handle.is_finished());
+    if finished {
+        let handle = task.take().expect("checked above");
+        return match handle.await {
+            Ok(result) => result,
+            Err(error) => Err(internal(error)),
+        };
+    }
+    Ok(())
+}
+
 fn fence_view(op: &migration::Operation) -> FenceView {
     FenceView {
         phase: op.phase.as_str().to_string(),
@@ -1245,15 +1281,10 @@ async fn copy_or_verify_source(
     operation_id: &str,
     source_key: &str,
     kind: &'static str,
-    dest_key: &str,
+    namespace: &str,
     protected: bool,
     resumed: bool,
 ) -> Result<PinObject, PinError> {
-    let exists = if resumed {
-        dest_store.exists(dest_key).await?
-    } else {
-        false
-    };
     if protected {
         let (source_bytes, source_fetched) = match ctx
             .source_store
@@ -1262,6 +1293,13 @@ async fn copy_or_verify_source(
         {
             Ok(value) => value,
             Err(error) => return Err(error.into()),
+        };
+        let dest_key = source_object_key(namespace, source_key, &source_fetched.sha256);
+        ensure_pin_key(&dest_key)?;
+        let exists = if resumed {
+            dest_store.exists(&dest_key).await?
+        } else {
+            false
         };
         let aad_name = protection_name(operation_id, source_key);
         let protection = Protection {
@@ -1286,7 +1324,7 @@ async fn copy_or_verify_source(
         if exists {
             verify_protected_existing(
                 dest_store,
-                dest_key,
+                &dest_key,
                 app,
                 ctx.secrets_key,
                 &aad_name,
@@ -1295,7 +1333,7 @@ async fn copy_or_verify_source(
             )
             .await?;
             let (_, readback) = dest_store
-                .fetch_bounded_memory(dest_key, MAX_PROTECTED_BYTES)
+                .fetch_bounded_memory(&dest_key, MAX_PROTECTED_BYTES)
                 .await?;
             return Ok(object_from_fetched(
                 kind,
@@ -1309,10 +1347,10 @@ async fn copy_or_verify_source(
         let ciphertext =
             crate::secrets::encrypt(ctx.secrets_key, &app.id, &aad_name, &source_bytes);
         let stored = dest_store
-            .put_bytes(dest_key, &ciphertext, &headers)
+            .put_bytes(&dest_key, &ciphertext, &headers)
             .await?;
         let (_, readback) = dest_store
-            .fetch_bounded_memory(dest_key, MAX_PROTECTED_BYTES)
+            .fetch_bounded_memory(&dest_key, MAX_PROTECTED_BYTES)
             .await?;
         if readback.size != stored.size || readback.sha256 != stored.sha256 {
             return Err(PinError::ProtectedMismatch {
@@ -1339,6 +1377,13 @@ async fn copy_or_verify_source(
     } else {
         let spool = spool_path(ctx.spool_dir, "source");
         let source_fetched = ctx.source_store.fetch_to_file(source_key, &spool).await?;
+        let dest_key = source_object_key(namespace, source_key, &source_fetched.sha256);
+        ensure_pin_key(&dest_key)?;
+        let exists = if resumed {
+            dest_store.exists(&dest_key).await?
+        } else {
+            false
+        };
         if source_fetched
             .headers
             .iter()
@@ -1357,8 +1402,8 @@ async fn copy_or_verify_source(
             headers: source_fetched.headers.clone(),
         };
         if exists {
-            let actual = dest_store.fetch_to_file(dest_key, &spool).await?;
-            compare_fetched(dest_key, &expected, &actual)?;
+            let actual = dest_store.fetch_to_file(&dest_key, &spool).await?;
+            compare_fetched(&dest_key, &expected, &actual)?;
             let _ = tokio::fs::remove_file(&spool).await;
             return Ok(object_from_fetched(
                 kind,
@@ -1371,14 +1416,14 @@ async fn copy_or_verify_source(
         }
         dest_store
             .put_file(
-                dest_key,
+                &dest_key,
                 &spool,
                 source_fetched.size,
                 &source_fetched.headers,
             )
             .await?;
-        let actual = dest_store.fetch_to_file(dest_key, &spool).await?;
-        compare_fetched(dest_key, &expected, &actual)?;
+        let actual = dest_store.fetch_to_file(&dest_key, &spool).await?;
+        compare_fetched(&dest_key, &expected, &actual)?;
         let _ = tokio::fs::remove_file(&spool).await;
         Ok(object_from_fetched(
             kind,
@@ -1835,14 +1880,78 @@ fn kind_of(relative: &str) -> &'static str {
     }
 }
 
-fn planned_keys(namespace: &str, inventory: &BTreeMap<String, &'static str>) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
-    keys.insert(destination_key(namespace, "metadata.json.enc"));
-    keys.insert(destination_key(namespace, "manifest.json"));
-    for source_key in inventory.keys() {
-        keys.insert(destination_key(namespace, &format!("objects/{source_key}")));
+fn source_object_key(namespace: &str, source_key: &str, sha256: &str) -> String {
+    destination_key(namespace, &format!("objects/{source_key}/{sha256}"))
+}
+
+async fn validate_partial_listing(
+    ctx: &PinContext<'_>,
+    namespace: &str,
+    listed: &[String],
+    inventory: &BTreeMap<String, &'static str>,
+    app: &App,
+) -> Result<(), PinError> {
+    let metadata_key = destination_key(namespace, "metadata.json.enc");
+    let manifest_key = destination_key(namespace, "manifest.json");
+    for key in listed {
+        if key == &metadata_key {
+            continue;
+        }
+        if key == &manifest_key {
+            return Err(PinError::Dirty {
+                namespace: namespace.to_string(),
+                detail: "a manifest exists without a recorded locator".into(),
+            });
+        }
+        let relative =
+            key.strip_prefix(&format!("{namespace}/"))
+                .ok_or_else(|| PinError::Dirty {
+                    namespace: namespace.to_string(),
+                    detail: format!("listed key {key:?} is outside the pin namespace"),
+                })?;
+        let rest = relative
+            .strip_prefix("objects/")
+            .ok_or_else(|| PinError::Dirty {
+                namespace: namespace.to_string(),
+                detail: format!("unplanned object {key:?}"),
+            })?;
+        let (source_key, sha) = rest.rsplit_once('/').ok_or_else(|| PinError::Dirty {
+            namespace: namespace.to_string(),
+            detail: format!("unplanned object {key:?}"),
+        })?;
+        if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(PinError::Dirty {
+                namespace: namespace.to_string(),
+                detail: format!("unplanned object {key:?}"),
+            });
+        }
+        if !inventory.contains_key(source_key) {
+            return Err(PinError::Dirty {
+                namespace: namespace.to_string(),
+                detail: format!("object {key:?} names a source key outside the inventory"),
+            });
+        }
+        let spool = spool_path(ctx.spool_dir, "partial-check");
+        let fetched = match ctx.source_store.fetch_to_file(source_key, &spool).await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                let _ = tokio::fs::remove_file(&spool).await;
+                return Err(error.into());
+            }
+        };
+        let _ = tokio::fs::remove_file(&spool).await;
+        if fetched.sha256 != sha {
+            return Err(PinError::Dirty {
+                namespace: namespace.to_string(),
+                detail: format!("object {key:?} is not the current source content"),
+            });
+        }
+        if is_protected_key(&app.slug, source_key) {
+            // Protected source keys are content-addressed by plaintext too;
+            // the stored ciphertext key still carries that digest.
+        }
     }
-    keys
+    Ok(())
 }
 
 async fn require_certified_source(

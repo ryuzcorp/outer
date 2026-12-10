@@ -778,7 +778,11 @@ async fn an_unsettled_native_git_intent_blocks_the_pin() {
 async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
     let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
-    let failing = destination_key(&namespace, "objects/fleets/groceries/r2/default/hello.txt");
+    let hello_sha = super::super::export::store::sha256_hex(b"hello");
+    let failing = destination_key(
+        &namespace,
+        &format!("objects/fleets/groceries/r2/default/hello.txt/{hello_sha}"),
+    );
     fx.dest
         .memory_state()
         .lock()
@@ -1225,7 +1229,11 @@ async fn a_recorded_pin_replays_only_under_its_original_location() {
 async fn a_partial_pin_cannot_resume_under_a_different_location() {
     let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
-    let failing = destination_key(&namespace, "objects/fleets/groceries/r2/default/hello.txt");
+    let hello_sha = super::super::export::store::sha256_hex(b"hello");
+    let failing = destination_key(
+        &namespace,
+        &format!("objects/fleets/groceries/r2/default/hello.txt/{hello_sha}"),
+    );
     fx.dest
         .memory_state()
         .lock()
@@ -1276,4 +1284,88 @@ async fn replay_uses_the_recorded_locator_after_a_tenant_rename() {
     assert!(replay.replay);
     assert_eq!(replay.receipt.slug, "groceries");
     assert_eq!(replay.receipt.manifest_key, manifest_key(&fx));
+}
+
+#[tokio::test]
+async fn source_objects_are_content_addressed_and_verified_on_resume() {
+    let fx = fixture(true).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let failing = destination_key(
+        &namespace,
+        &format!(
+            "objects/fleets/groceries/r2/default/hello.txt/{}",
+            super::super::export::store::sha256_hex(b"hello")
+        ),
+    );
+    fx.dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .fail_puts
+        .insert(failing);
+    assert!(pin(&fx).await.is_err());
+
+    // Corrupt one already-written content-addressed object in place.
+    let state = fx.dest.memory_state();
+    let key = {
+        let state = state.lock().unwrap();
+        state
+            .objects
+            .keys()
+            .find(|key| key.contains("/objects/") && !key.ends_with("own.json"))
+            .cloned()
+            .unwrap()
+    };
+    {
+        let mut state = state.lock().unwrap();
+        let entry = state.objects.get_mut(&key).unwrap();
+        entry.0 = b"corrupt".to_vec();
+    }
+    let error = pin(&fx).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PinError::Transfer(_)
+                | PinError::ProtectedMismatch { .. }
+                | PinError::SourceChanged { .. }
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_foreign_object_in_a_partial_namespace_is_refused() {
+    let fx = fixture(true).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let failing = destination_key(
+        &namespace,
+        &format!(
+            "objects/fleets/groceries/r2/default/hello.txt/{}",
+            super::super::export::store::sha256_hex(b"hello")
+        ),
+    );
+    fx.dest
+        .memory_state()
+        .lock()
+        .unwrap()
+        .fail_puts
+        .insert(failing);
+    assert!(pin(&fx).await.is_err());
+    let foreign = destination_key(&namespace, "objects/not-in-inventory/abc");
+    fx.dest
+        .put_bytes(&foreign, b"x", &json_headers())
+        .await
+        .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::Dirty { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_finished_heartbeat_task_reports_its_failure() {
+    let mut task = Some(tokio::spawn(async {
+        Err::<(), PinError>(PinError::Config("ownership lost".into()))
+    }));
+    tokio::task::yield_now().await;
+    let error = check_heartbeat(&mut task).await.unwrap_err();
+    assert!(matches!(error, PinError::Config(_)), "{error}");
 }
