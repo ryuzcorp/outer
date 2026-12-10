@@ -764,6 +764,18 @@ async fn admin_platform(config: Config, slug: String, direction: String) -> anyh
                     "noite is not configured: set OUTER_NOITE_API and OUTER_NOITE_GRANT_FILE (see deploy/NOITE.md)"
                 );
             };
+            // A native repo with commits cannot be carried by the flag
+            // switch: nothing pushes it to Noite, so the app would come up
+            // on an empty hosted repo and silently lose its template.
+            let store = build_store(&config)?;
+            let git = git_config(&config);
+            let sync = outer::git::GitSync::default();
+            let bare = outer::git::manifest::ensure_synced(&store, &git, &sync, &slug).await?;
+            if outer::git::manifest::head_of(&bare).await?.is_some() {
+                anyhow::bail!(
+                    "refusing to switch {slug:?} to noite: its native repo has commits that this flag switch would not carry; use a seed-carrying move"
+                );
+            }
             let platform = outer::platform::NoitePlatform::new(cfg)?;
             let owner_id = app.owner_id.clone();
             if let Err(err) =

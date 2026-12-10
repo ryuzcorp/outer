@@ -894,7 +894,7 @@ pub async fn seed_hosted_project(
     project: &ProjectRef,
     seed_dir: &std::path::Path,
     message: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     use crate::git::commit::{FileWrite, WriteBody};
     let files = crate::git::commit::collect_dir(seed_dir)?;
     anyhow::ensure!(!files.is_empty(), "the template seed has no files");
@@ -918,13 +918,31 @@ pub async fn seed_hosted_project(
         batches.push(batch);
     }
     let total = batches.len();
+    // One seed commit batch tree on a named draft, then ONE promote: the
+    // main move is the only deploy trigger, so batching never boots the app
+    // several times or publishes an intermediate seed.
+    let draft = seed_key(&project.app_id, message, usize::MAX).replace("outer-seed-", "seed-");
+    let draft = draft.chars().take(64).collect::<String>();
+    let draft_ref = format!("refs/drafts/{draft}");
+    noite
+        .delete_draft(project, &draft, "platform:seed")
+        .await
+        .ok();
     let mut parent: Option<String> = None;
     for (index, batch) in batches.into_iter().enumerate() {
         let writes = batch
             .into_iter()
             .map(|file| {
                 let body = match String::from_utf8(file.bytes) {
-                    Ok(text) if !text.as_bytes().contains(&0) => WriteBody::Text(text),
+                    // Noite's text put caps at 256 KiB; larger text rides the
+                    // same base64 path as binary so the seed never silently
+                    // drops a file.
+                    Ok(text)
+                        if !text.as_bytes().contains(&0)
+                            && text.len() <= crate::git::commit::MAX_TEXT_BYTES =>
+                    {
+                        WriteBody::Text(text)
+                    }
                     Ok(text) => WriteBody::Base64(base64::Engine::encode(
                         &base64::engine::general_purpose::STANDARD,
                         text.as_bytes(),
@@ -946,6 +964,11 @@ pub async fn seed_hosted_project(
         } else {
             format!("{message} [{}/{total}]", index + 1)
         };
+        let content_base = if parent.is_some() {
+            Some(draft_ref.as_str())
+        } else {
+            None
+        };
         let req = PendingCommit {
             message: part_message.clone(),
             base: parent.clone(),
@@ -957,10 +980,30 @@ pub async fn seed_hosted_project(
             },
             idempotency_key: seed_key(&project.app_id, message, index),
         };
-        let outcome = noite.commit_direct(project, req, "platform:seed").await?;
+        let outcome = noite
+            .commit_draft(
+                project,
+                &draft,
+                &req,
+                content_base,
+                parent.as_deref(),
+                "platform:seed",
+            )
+            .await?;
         parent = Some(outcome.sha);
     }
-    Ok(())
+    // Promote the fully built draft once; its notify is the single boot
+    // deploy the create path then joins.
+    let promoted = noite
+        .promote(
+            project,
+            &draft,
+            None,
+            &seed_key(&project.app_id, message, usize::MAX),
+            "platform:seed",
+        )
+        .await?;
+    Ok(promoted)
 }
 
 /// The retry-stable key for one seed batch: app, seed message and batch

@@ -208,37 +208,54 @@ async fn seed_app(
                     slug: app.slug.clone(),
                     noite_project_id: Some(hosted_id.to_string()),
                 };
-                crate::platform::seed_hosted_project(noite, &project, &tree, &message).await?;
+                let hosted_sha =
+                    crate::platform::seed_hosted_project(noite, &project, &tree, &message).await?;
+                return anyhow::Ok(Some(hosted_sha));
             }
         }
-        anyhow::Ok(())
+        anyhow::Ok(None)
     }
     .await;
-    if let Err(err) = seeded {
-        crate::platform::cleanup_hosted_project(ctx.state.noite.as_ref(), &app).await;
-        let _ =
-            crate::git::manifest::purge(&ctx.state.store, &ctx.state.git, &ctx.state.sync, slug)
-                .await;
-        let _ = sqlx::query("DELETE FROM app WHERE id = ?1")
-            .bind(&app.id)
-            .execute(&ctx.state.pool)
+    let hosted_sha = match seeded {
+        Ok(hosted_sha) => hosted_sha,
+        Err(err) => {
+            crate::platform::cleanup_hosted_project(ctx.state.noite.as_ref(), &app).await;
+            let _ = crate::git::manifest::purge(
+                &ctx.state.store,
+                &ctx.state.git,
+                &ctx.state.sync,
+                slug,
+            )
             .await;
-        return Err(internal(
-            err.context(format!("seeding {slug} from the template")),
-        ));
-    }
-    let bare = crate::git::manifest::ensure_synced(
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        slug,
-    )
-    .await
-    .map_err(internal)?;
-    let sha = crate::git::manifest::head_of(&bare)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ToolError::internal(format!("seeded {slug} has no commits")))?;
+            let _ = sqlx::query("DELETE FROM app WHERE id = ?1")
+                .bind(&app.id)
+                .execute(&ctx.state.pool)
+                .await;
+            return Err(internal(
+                err.context(format!("seeding {slug} from the template")),
+            ));
+        }
+    };
+    // A hosted app's identity is the Noite seed commit, never the local
+    // mirror: the deploy join and the returned sha must name an object the
+    // hosted repo actually has.
+    let sha = match hosted_sha {
+        Some(sha) => sha,
+        None => {
+            let bare = crate::git::manifest::ensure_synced(
+                &ctx.state.store,
+                &ctx.state.git,
+                &ctx.state.sync,
+                slug,
+            )
+            .await
+            .map_err(internal)?;
+            crate::git::manifest::head_of(&bare)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| ToolError::internal(format!("seeded {slug} has no commits")))?
+        }
+    };
     Ok((app, sha, added, nav))
 }
 

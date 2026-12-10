@@ -447,10 +447,21 @@ async fn noite_check_inner(
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        build = noite
-            .build(project, &build.id, MCP_CHECK_LABEL)
-            .await
-            .map_err(super::platform_err)?;
+        build = match noite.build(project, &build.id, MCP_CHECK_LABEL).await {
+            Ok(build) => build,
+            Err(crate::platform::PlatformError::Api { status: 410, .. }) => {
+                return Err(ToolError::new(
+                    "conflict",
+                    "the check receipt expired; run check again",
+                ))
+            }
+            Err(err) if err.is_not_found() => {
+                return Err(ToolError::not_found(
+                    "the check build expired; run check again",
+                ))
+            }
+            Err(err) => return Err(super::platform_err(err)),
+        };
     }
     // The contract pages the log by byte offset; stop on eof, a non-moving
     // cursor, or a bounded total so a hostile log cannot exhaust the tool.
@@ -458,10 +469,24 @@ async fn noite_check_inner(
     let mut truncated = build.log_truncated;
     let mut offset = 0u64;
     loop {
-        let (chunk, capped, next, eof) = noite
+        let (chunk, capped, next, eof) = match noite
             .build_log(project, &build.id, offset, MCP_READ_LABEL)
             .await
-            .map_err(super::platform_err)?;
+        {
+            Ok(page) => page,
+            Err(crate::platform::PlatformError::Api { status: 410, .. }) => {
+                return Err(ToolError::new(
+                    "conflict",
+                    "the check receipt expired; run check again",
+                ))
+            }
+            Err(err) if err.is_not_found() => {
+                return Err(ToolError::not_found(
+                    "the check build log expired; run check again",
+                ))
+            }
+            Err(err) => return Err(super::platform_err(err)),
+        };
         log.push_str(&chunk);
         truncated |= capped;
         if eof || next <= offset || log.len() >= 512 * 1024 {
@@ -679,9 +704,9 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     let draft = load_draft(&ctx.state.pool, &app.id, &caller.account_id)
         .await?
         .ok_or_else(|| ToolError::not_found(format!("no draft for {:?}", app.slug)))?;
-    // Admission runs before the work, next to the commit path's own checks:
-    // a refused build spends nothing. The Noite branch below refuses before
-    // this, so an unsupported check never reports a quota error first.
+    // Admission runs before any build work on BOTH backends: a hosted
+    // check spends the same plan build minutes once Noite meters them.
+    check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
     if let crate::platform::Backend::Noite(noite, project) = &backend {
         let diff_requested = input.diff.unwrap_or(false);
@@ -728,7 +753,6 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
             Err(err) => return Err(err),
         }
     }
-    check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let bare = crate::git::manifest::ensure_synced(
         &ctx.state.store,
         &ctx.state.git,
@@ -1031,9 +1055,13 @@ async fn noite_ship(
     // FIRST, then best-effort delete both server refs. A failure after the
     // commit can no longer strand a local draft that a retry would rebuild
     // into a second commit.
-    if let Err(err) = clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await {
-        tracing::warn!("ship: clearing the local draft failed: {err:#}");
-    }
+    let cleared = match clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!("ship: clearing the local draft failed: {err:#}");
+            false
+        }
+    };
     let _ = noite.delete_draft(project, &draft_id, MCP_SHIP_LABEL).await;
     for id in &rebuilt_ids {
         let _ = noite.delete_draft(project, id, MCP_SHIP_LABEL).await;
@@ -1085,7 +1113,7 @@ async fn noite_ship(
         "commit": {"sha": sha, "formatted": []},
         "deploy": deploy,
         "quota": quota,
-        "draft": {"cleared": true, "rebased": rebased || !rebuilt_ids.is_empty(), "already_landed": already_landed},
+        "draft": {"cleared": cleared, "rebased": rebased || !rebuilt_ids.is_empty(), "already_landed": already_landed},
     });
     Ok(super::ok_deploy(
         summary,
@@ -1341,6 +1369,7 @@ async fn noite_stage(
             .map_err(super::platform_err)?;
     }
     let mut ops = existing.map(|d| d.ops).unwrap_or_default();
+    let delta = staged.clone();
     ops.append(staged).map_err(ToolError::from_commit)?;
     let count = ops_summary(&ops)["files"]
         .as_array()
@@ -1353,15 +1382,22 @@ async fn noite_stage(
         .draft_tip(project, &draft_id, MCP_STAGE_LABEL)
         .await
         .map_err(super::platform_err)?;
-    let changes = draft_to_changes(ops.clone());
+    // Send only this call's ops: the draft tip already contains every
+    // earlier op, and Noite applies deletes/moves against the parent, so a
+    // cumulative delete/move would be applied twice and fail. The local
+    // draft keeps the cumulative list for ship's rebase.
+    let changes = draft_to_changes(delta);
     let fingerprint = format!("{changes:?}");
     let stage_message = format!("stage: {count} file(s)");
     let req = crate::platform::PendingCommit {
         message: stage_message.clone(),
-        base: base.clone(),
+        base: tip.clone().or_else(|| base.clone()),
         author_name: author.name,
         author_email: author.email,
         changes,
+        // The key names this request (not the moving tip): a retry after a
+        // lost response sends the same body under the same key, so Noite
+        // replays the commit instead of landing a second copy.
         idempotency_key: super::write_key_for(
             "stage",
             &[
@@ -1370,25 +1406,42 @@ async fn noite_stage(
                 &draft_id,
                 &stage_message,
                 base.as_deref().unwrap_or(""),
-                tip.as_deref().unwrap_or(""),
                 &fingerprint,
             ],
         ),
     };
-    // Content is cumulative from the recorded main base; the commit parents
-    // (and CAS's) on the draft tip. Never compute content from the tip: the
-    // tip's tree already contains every earlier op.
+    // Content base is the draft tip (first stage: the recorded main base);
+    // the commit parents (and CAS's) on the exact tip read above.
+    let content_base = tip.clone().or_else(|| base.clone());
     if let Err(err) = noite
         .commit_draft(
             project,
             &draft_id,
             &req,
-            base.as_deref(),
+            content_base.as_deref(),
             tip.as_deref(),
             MCP_STAGE_LABEL,
         )
         .await
     {
+        // A moved tip after a dropped response is the ambiguous case: the
+        // commit may have landed. Say so instead of re-keying onto the new
+        // tip and applying the same ops twice.
+        let moved = matches!(&err, crate::platform::PlatformError::Conflict { code, .. } if code == "tip_moved" || code == "idempotency_key_mismatch");
+        if moved {
+            return Err(ToolError::conflict(
+                format!(
+                    "the server draft for {} moved while this stage was in flight; it may already have landed. Run check {{app, diff: true}} before staging the same change again",
+                    app.slug
+                ),
+                &noite
+                    .draft_tip(project, &draft_id, MCP_STAGE_LABEL)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default(),
+            ));
+        }
         return Err(
             super::platform_write_err(backend, MCP_STAGE_LABEL, err, MovedHint::Commit).await,
         );

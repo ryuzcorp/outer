@@ -73,6 +73,15 @@ pub async fn create_app(
     crate::templates::write_brand(&tree, slug, name, description)?;
     apps::check_slug_profanity(p.deployer.settings().jev.as_ref(), slug, name, description).await?;
     let owner_id = apps::ensure_account(&p.pool, owner_email).await?;
+    // Hosted creation must seed the hosted repo and join its single
+    // production deploy (the MCP `create_app` path). The operator CLI has
+    // no such join, so refuse it instead of provisioning an empty hosted
+    // project and deploying the local mirror sha.
+    if crate::platform::dogfood_client(p.noite.as_ref(), &owner_id).is_some() {
+        anyhow::bail!(
+            "{slug:?} is a dogfood (hosted) account: create it through the MCP create_app tool, which seeds the hosted repo and joins its production deploy; the operator CLI cannot do that yet"
+        );
+    }
     let plan: Option<String> = sqlx::query_scalar("SELECT plan FROM user WHERE id = ?1")
         .bind(&owner_id)
         .fetch_optional(&p.pool)

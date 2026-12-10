@@ -353,6 +353,15 @@ pub(crate) struct NoiteAttempt {
 struct NoiteDeploymentPage {
     #[serde(default)]
     deployments: Vec<NoiteAttempt>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteTarget {
+    id: String,
+    kind: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1022,10 +1031,8 @@ impl NoitePlatform {
         let (base_sha, entries) = match self.fetch_tree(project, base_rev, label).await? {
             Some((sha, entries, truncated)) => {
                 if truncated {
-                    return Err(PlatformError::Commit(Box::new(CommitError::Internal(
-                        anyhow::anyhow!(
-                            "the repository tree exceeds Noite's 5,000-file listing cap, so this change cannot be materialized safely; split the app or remove files"
-                        ),
+                    return Err(PlatformError::Commit(Box::new(CommitError::BadPatch(
+                        "the repository tree exceeds Noite's 5,000-file listing cap, so this change cannot be materialized safely; split the app or remove files".to_string(),
                     ))));
                 }
                 (Some(sha), entries)
@@ -1960,17 +1967,61 @@ impl NoitePlatform {
         limit: u16,
         label: &str,
     ) -> Result<Vec<NoiteAttempt>, PlatformError> {
+        Ok(self
+            .attempt_page_with(project, None, None, limit, label)
+            .await?
+            .0)
+    }
+
+    /// One keyset page, optionally filtered to one target. `next_cursor`
+    /// comes from the server and is the exact resume point; a null cursor
+    /// is the last page.
+    async fn attempt_page_with(
+        &self,
+        project: &ProjectRef,
+        target_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: u16,
+        label: &str,
+    ) -> Result<(Vec<NoiteAttempt>, Option<String>), PlatformError> {
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
         let limit_s = limit.clamp(1, 100).to_string();
+        let mut query: Vec<(&str, &str)> = vec![("limit", limit_s.as_str())];
+        if let Some(target) = target_id {
+            query.push(("targetId", target));
+        }
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
         let page: NoiteDeploymentPage = self
             .get_json(
                 &format!("/v2/projects/{id}/deployments"),
-                &[("limit", limit_s.as_str())],
+                &query,
                 &grant.bearer,
             )
             .await?;
-        Ok(page.deployments)
+        Ok((page.deployments, page.next_cursor))
+    }
+
+    /// The production target id (the only row with kind `production`).
+    async fn production_target_id(
+        &self,
+        project: &ProjectRef,
+        label: &str,
+    ) -> Result<String, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let grant = self.read_grant(project, label).await?;
+        let targets: Vec<NoiteTarget> = self
+            .get_json(&format!("/v2/projects/{id}/targets"), &[], &grant.bearer)
+            .await?;
+        targets
+            .into_iter()
+            .find(|target| target.kind == "production")
+            .map(|target| target.id)
+            .ok_or_else(|| {
+                PlatformError::Internal(anyhow::anyhow!("hosted project has no production target"))
+            })
     }
 
     /// The newest deployments for one surface: `production` is the
@@ -1985,11 +2036,31 @@ impl NoitePlatform {
         limit: u16,
         label: &str,
     ) -> Result<Vec<DeploymentInfo>, PlatformError> {
+        if !preview {
+            // Production pages are filtered by target id at the server and
+            // walked by the exact keyset cursor, so a burst of preview rows
+            // can never hide an older production attempt.
+            let target = self.production_target_id(project, label).await?;
+            let mut out = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let want = limit.saturating_sub(out.len() as u16).clamp(1, 100);
+                let (rows, next) = self
+                    .attempt_page_with(project, Some(&target), cursor.as_deref(), want, label)
+                    .await?;
+                out.extend(rows.iter().map(DeploymentInfo::from_attempt));
+                if out.len() >= limit as usize || next.is_none() {
+                    break;
+                }
+                cursor = next;
+            }
+            return Ok(out);
+        }
         Ok(self
             .attempt_page(project, limit, label)
             .await?
             .iter()
-            .filter(|attempt| Self::attempt_is_preview(attempt) == preview)
+            .filter(|attempt| Self::attempt_is_preview(attempt))
             .map(DeploymentInfo::from_attempt)
             .collect())
     }
@@ -2049,13 +2120,10 @@ impl NoitePlatform {
         label: &str,
     ) -> Result<Option<DeploymentInfo>, PlatformError> {
         Ok(self
-            .attempt_page(project, 100, label)
+            .deployments_for(project, false, 100, label)
             .await?
-            .iter()
-            .find(|attempt| {
-                attempt.sha == sha && attempt.source_ref.as_deref() == Some("production")
-            })
-            .map(DeploymentInfo::from_attempt))
+            .into_iter()
+            .find(|info| info.sha == sha))
     }
 
     /// The attempt that deploys `sha` on production, joining one Noite
