@@ -1435,8 +1435,15 @@ async fn copy_or_verify_source(
             Some(protection),
         ))
     } else {
-        let spool = spool_path(ctx.spool_dir, "source");
-        let source_fetched = ctx.source_store.fetch_to_file(source_key, &spool).await?;
+        let source_spool = spool_path(ctx.spool_dir, "source");
+        // The destination readback needs its own path: a spooled read refuses
+        // to reuse an existing file (create_new), so the source copy must not
+        // be the destination's spool as well.
+        let dest_spool = spool_path(ctx.spool_dir, "dest");
+        let source_fetched = ctx
+            .source_store
+            .fetch_to_file(source_key, &source_spool)
+            .await?;
         let dest_key = source_object_key(namespace, source_key, &source_fetched.sha256);
         ensure_pin_key(&dest_key)?;
         let exists = if resumed {
@@ -1449,7 +1456,7 @@ async fn copy_or_verify_source(
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case(PROTECTION_HEADER))
         {
-            let _ = tokio::fs::remove_file(&spool).await;
+            let _ = tokio::fs::remove_file(&source_spool).await;
             return Err(PinError::SourceChanged {
                 detail: format!(
                     "source object {source_key:?} carries the reserved pin protection header"
@@ -1462,9 +1469,10 @@ async fn copy_or_verify_source(
             headers: source_fetched.headers.clone(),
         };
         if exists {
-            let actual = dest_store.fetch_to_file(&dest_key, &spool).await?;
+            let actual = dest_store.fetch_to_file(&dest_key, &dest_spool).await?;
             compare_fetched(&dest_key, &expected, &actual)?;
-            let _ = tokio::fs::remove_file(&spool).await;
+            let _ = tokio::fs::remove_file(&source_spool).await;
+            let _ = tokio::fs::remove_file(&dest_spool).await;
             return Ok(object_from_fetched(
                 kind,
                 Some(source_key),
@@ -1477,14 +1485,15 @@ async fn copy_or_verify_source(
         dest_store
             .put_file(
                 &dest_key,
-                &spool,
+                &source_spool,
                 source_fetched.size,
                 &source_fetched.headers,
             )
             .await?;
-        let actual = dest_store.fetch_to_file(&dest_key, &spool).await?;
+        let actual = dest_store.fetch_to_file(&dest_key, &dest_spool).await?;
         compare_fetched(&dest_key, &expected, &actual)?;
-        let _ = tokio::fs::remove_file(&spool).await;
+        let _ = tokio::fs::remove_file(&source_spool).await;
+        let _ = tokio::fs::remove_file(&dest_spool).await;
         Ok(object_from_fetched(
             kind,
             Some(source_key),

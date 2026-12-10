@@ -20,6 +20,7 @@ pub(crate) mod local;
 pub mod migration;
 pub mod native_pin;
 pub mod rename;
+pub mod reverse;
 pub mod serving;
 mod slug;
 pub use slug::{
