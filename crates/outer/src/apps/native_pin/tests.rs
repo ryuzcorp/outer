@@ -1369,3 +1369,34 @@ async fn a_finished_heartbeat_task_reports_its_failure() {
     let error = check_heartbeat(&mut task).await.unwrap_err();
     assert!(matches!(error, PinError::Config(_)), "{error}");
 }
+
+#[tokio::test]
+async fn lifecycle_policy_and_cron_are_in_the_metadata_snapshot() {
+    let fx = fixture(true).await;
+    sqlx::query(
+        "INSERT INTO app_hosted_policy \
+         (app_id, generation, ready_generation, applied_index, demote_domains, updated_at) \
+         VALUES (?1, 4, 3, 'noindex', 1, 1700000000000)",
+    )
+    .bind(&fx.app.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_cron (app_id, expr, next_at) VALUES (?1, '*/5 * * * *', 1700000300000)",
+    )
+    .bind(&fx.app.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    pin(&fx).await.unwrap();
+    let metadata = decrypted_metadata(&fx, &manifest(&fx));
+    let policy = metadata.lifecycle.hosted_policy.unwrap();
+    assert_eq!(policy.generation, 4);
+    assert_eq!(policy.ready_generation, 3);
+    assert_eq!(policy.applied_index.as_deref(), Some("noindex"));
+    assert!(policy.demote_domains);
+    assert_eq!(metadata.lifecycle.cron.len(), 1);
+    assert_eq!(metadata.lifecycle.cron[0].expr, "*/5 * * * *");
+    assert_eq!(metadata.lifecycle.cron[0].next_at, 1700000300000);
+}

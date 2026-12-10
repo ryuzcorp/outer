@@ -503,8 +503,8 @@ fn guaranteed(slug: &str) -> Vec<String> {
          when present (main and preview); mirror-only refs are not claimed"
             .to_string(),
         "a typed logical metadata snapshot: app row, owner and plan, collaborators, \
-         domains, encrypted app-secret ciphertext, and the live deploy pointer and D1 \
-         declarations"
+         domains, encrypted app-secret ciphertext, lifecycle policy and cron entries, \
+         and the live deploy pointer and D1 declarations"
             .to_string(),
         "protected values and app-secret ciphertext restore only with the same \
          OUTER_SECRET that was active at pin time, and app-secret ciphertext also \
@@ -2335,7 +2335,34 @@ struct Metadata {
     domains: Vec<DomainRecord>,
     secrets: Vec<SecretRecord>,
     cells: Vec<CellRecord>,
+    lifecycle: LifecycleRecord,
     deploy: DeployRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LifecycleRecord {
+    hosted_policy: Option<HostedPolicyRecord>,
+    cron: Vec<CronRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostedPolicyRecord {
+    generation: i64,
+    ready_generation: i64,
+    applied_index: Option<String>,
+    demote_domains: bool,
+    last_attempt_at: Option<i64>,
+    last_error: Option<String>,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CronRecord {
+    expr: String,
+    next_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2735,6 +2762,23 @@ async fn build_metadata(
             Err(error) => return Err(error.into()),
         };
 
+    let hosted_policy: Option<HostedPolicyRecord> = sqlx::query_as(
+        "SELECT generation, ready_generation, applied_index, demote_domains, \
+         last_attempt_at, last_error, updated_at FROM app_hosted_policy WHERE app_id = ?1",
+    )
+    .bind(app_id)
+    .fetch_optional(ctx.pool)
+    .await?;
+    let cron: Vec<CronRecord> =
+        sqlx::query_as("SELECT expr, next_at FROM app_cron WHERE app_id = ?1 ORDER BY expr")
+            .bind(app_id)
+            .fetch_all(ctx.pool)
+            .await?;
+    let lifecycle = LifecycleRecord {
+        hosted_policy,
+        cron,
+    };
+
     let fleet_prefix = format!("fleets/{}/", app.slug);
     let cells_prefix = format!("{fleet_prefix}cells/");
     let mut by_cell: BTreeMap<String, Vec<&String>> = BTreeMap::new();
@@ -2846,6 +2890,7 @@ async fn build_metadata(
             })
             .collect(),
         cells,
+        lifecycle,
         deploy: DeployRecord {
             pointer_key,
             pointer_sha256: pointer_sha,
