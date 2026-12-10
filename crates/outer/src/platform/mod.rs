@@ -11,6 +11,7 @@
 pub mod data;
 pub mod edge;
 pub mod edge_client;
+pub mod edge_connector;
 pub mod ingress;
 pub mod native;
 pub mod noite;
