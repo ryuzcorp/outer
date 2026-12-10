@@ -2866,7 +2866,12 @@ mod tests {
         // a settle turn, then assert it cannot finish while the blocker holds
         // the write lock. Success after release is the actual regression.
         let idle_before = fx.pool.num_idle();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // A generous bound: this only waits for the spawned transition to be
+        // scheduled and take an idle connection, which is milliseconds on a
+        // quiet host but can starve behind ~1800 parallel tests in CI. The
+        // regression it guards (a deferred read-then-write failing with
+        // SQLITE_BUSY_SNAPSHOT) is asserted by the final `Fenced` result.
+        tokio::time::timeout(Duration::from_secs(15), async {
             while fx.pool.num_idle() >= idle_before {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
