@@ -145,21 +145,34 @@ pub async fn whoami(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let caller = authed(ctx)?;
     let plan = plan_of(&ctx.state.pool, &caller.account_id).await?;
     let (_, owner_last) = crate::inactivity::owner_clock(&ctx.state.pool, &caller.account_id).await;
+    // One instant for the day and month so a boundary cannot split them.
+    let now = chrono::Utc::now();
+    let month_key = now.format("%Y-%m").to_string();
+    // Native install+build time only: the hosted feed's `build_ms` is
+    // admission-to-terminal wall clock and is never presented as the product
+    // build-minutes counter.
     let build_ms = crate::limits::build_ms_used_today(&ctx.state.pool, &caller.account_id)
         .await
         .map_err(internal)?;
     let month: Option<i64> =
         sqlx::query_scalar("SELECT requests FROM usage_month WHERE userId = ?1 AND month = ?2")
             .bind(&caller.account_id)
-            .bind(crate::accounts::month_utc())
+            .bind(&month_key)
             .fetch_optional(&ctx.state.pool)
             .await
             .map_err(internal)?;
+    let hosted_requests =
+        crate::platform::usage::requests_month_by_owner(&ctx.state.pool, &month_key)
+            .await
+            .map_err(internal)?
+            .get(&caller.account_id)
+            .copied()
+            .unwrap_or(0);
     let usage = Usage {
         apps_owned: apps_owned(&ctx.state.pool, &caller.account_id).await?,
         code_changes_today: changes_used_today(&ctx.state.pool, &caller.account_id).await?,
         build_minutes_today: build_ms / 60_000,
-        requests_month: month.unwrap_or(0).max(0) as u64,
+        requests_month: month.unwrap_or(0).max(0) as u64 + hosted_requests,
     };
     let limits = Limits {
         apps_owned_max: app_limit(&plan),

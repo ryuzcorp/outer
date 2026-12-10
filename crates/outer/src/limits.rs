@@ -39,7 +39,7 @@ pub(crate) fn today_utc() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
-/// Build milliseconds `account_id` already burned today (UTC).
+/// Build milliseconds `account_id` already burned today (UTC), native only.
 pub async fn build_ms_used_today(pool: &sqlx::SqlitePool, account_id: &str) -> anyhow::Result<u64> {
     let used: Option<i64> =
         sqlx::query_scalar("SELECT build_ms FROM usage_day WHERE userId = ?1 AND day = ?2")
@@ -266,11 +266,16 @@ pub async fn check_requests_caps(
     .bind(month)
     .fetch_all(&deps.pool)
     .await?;
+    // Hosted projects meter through Noite's feed, not `metric_minute`; a
+    // monotone `SUM` of the period's window totals adds them without ever
+    // double-counting a replay.
+    let hosted = crate::platform::usage::requests_month_by_owner(&deps.pool, month).await?;
     let now_secs = now_ms / 1000;
     let month_start_ms = month_start_ms(now_ms);
     let mut mailed = 0u64;
     for row in &rows {
-        let used = row.requests.unwrap_or(0).max(0) as u64;
+        let used =
+            row.requests.unwrap_or(0).max(0) as u64 + hosted.get(&row.id).copied().unwrap_or(0);
         let cap = requests_cap(&row.plan);
         if used < cap {
             continue;
@@ -339,19 +344,26 @@ pub async fn check_storage(deps: &LimitsSweep, now_ms: i64) -> anyhow::Result<(u
         if app.platform == "noite" {
             // Hosted data lives in Noite: never size the local backup rows
             // or the native R2 prefix, and never let a local "zero" clear a
-            // hosted freeze. Only a complete authoritative sample clears it.
-            let d1 = crate::platform::usage::latest_gauge(&deps.pool, &app.id, "d1_bytes").await?;
-            let r2 = crate::platform::usage::latest_gauge(&deps.pool, &app.id, "r2_bytes").await?;
+            // hosted freeze. Only a complete authoritative sample, fresh
+            // enough to describe the current bytes, can change the decision;
+            // `durable_bytes` is engine/DO state and is never the D1 meter.
+            let d1 = crate::platform::usage::fresh_gauge(&deps.pool, &app.id, "d1_bytes", now_ms)
+                .await?
+                .map(|sample| sample.value);
+            let r2 = crate::platform::usage::fresh_gauge(&deps.pool, &app.id, "r2_bytes", now_ms)
+                .await?
+                .map(|sample| sample.value);
             if d1.is_none() && r2.is_none() {
-                // Nothing measured yet: preserve the current decision.
+                // Nothing measured (or only stale samples): preserve the
+                // current decision.
                 continue;
             }
             let d1_over = d1.is_some_and(|bytes| bytes > d1_cap);
             let r2_over = r2.is_some_and(|bytes| bytes > r2_cap);
             if !d1_over && !r2_over {
-                // Both caps need a real sample before a hosted freeze can be
-                // cleared; a missing D1 meter (Noite has no d1_bytes kind yet)
-                // keeps it in place.
+                // Both caps need a *fresh* real sample before a hosted
+                // freeze can be cleared; a missing or aged D1 meter keeps it
+                // in place.
                 if d1.is_some()
                     && r2.is_some()
                     && app.storage_frozen_at.is_some()
@@ -932,17 +944,41 @@ mod hosted_storage_tests {
         }
     }
 
-    async fn gauge(pool: &sqlx::SqlitePool, kind: &str, window: &str, value: i64) {
+    async fn gauge(
+        pool: &sqlx::SqlitePool,
+        kind: &str,
+        window: &str,
+        sampled_at: Option<&str>,
+        value: i64,
+    ) {
         sqlx::query(
-            "INSERT INTO app_usage_window (app_id, project_id, kind, window, value, updated_at) \
-             VALUES ('app1','hosted-app1',?1,?2,?3,1)",
+            "INSERT INTO app_usage_record \
+             (app_id, owner_id, project_id, kind, window, record_id, value, sampled_at, \
+              updated_at) \
+             VALUES ('app1','a1','hosted-app1',?1,?2,?1 || ':hosted-app1:' || ?2,?3,?4,1) \
+             ON CONFLICT(app_id, kind, window, record_id) DO UPDATE SET \
+               value = excluded.value, sampled_at = excluded.sampled_at",
         )
         .bind(kind)
         .bind(window)
         .bind(value)
+        .bind(sampled_at)
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    fn iso(ms: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    }
+
+    /// The current hour and a sample two hours before `now`, the way Noite
+    /// windows the R2 gauge and stamps a D1 sample.
+    fn hour(now: i64) -> String {
+        iso(now - now.rem_euclid(3_600_000))
     }
 
     #[tokio::test]
@@ -959,25 +995,62 @@ mod hosted_storage_tests {
         let pool = pool().await;
         seed(&pool, false).await;
         let d = deps(pool.clone());
+        let now = 1_700_000_000_000;
+        let window = hour(now);
         gauge(
             &pool,
             "r2_bytes",
-            "2026-12-10T00:00:00Z",
+            &window,
+            None,
             r2_cap_bytes("free") as i64 + 1,
         )
         .await;
-        assert_eq!(check_storage(&d, 1_700_000_000_000).await.unwrap(), (1, 0));
+        assert_eq!(check_storage(&d, now).await.unwrap(), (1, 0));
         assert!(storage_frozen(&pool, "app1").await.unwrap());
 
-        gauge(&pool, "r2_bytes", "2026-12-10T01:00:00Z", 1).await;
-        assert_eq!(check_storage(&d, 1_700_000_001_000).await.unwrap(), (0, 0));
+        gauge(&pool, "r2_bytes", &window, None, 1).await;
+        assert_eq!(check_storage(&d, now + 1_000).await.unwrap(), (0, 0));
         assert!(
             storage_frozen(&pool, "app1").await.unwrap(),
             "a missing D1 meter keeps the freeze in place"
         );
 
-        gauge(&pool, "d1_bytes", "2026-12-10T01:00:00Z", 1).await;
-        assert_eq!(check_storage(&d, 1_700_000_002_000).await.unwrap(), (0, 1));
+        gauge(&pool, "d1_bytes", &window, Some(&iso(now)), 1).await;
+        assert_eq!(check_storage(&d, now + 2_000).await.unwrap(), (0, 1));
         assert!(!storage_frozen(&pool, "app1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stale_or_overdue_samples_never_clear_a_freeze() {
+        let pool = pool().await;
+        seed(&pool, true).await;
+        let d = deps(pool.clone());
+        let now = 1_700_000_000_000;
+        let stale_window = hour(now - 3 * 3_600_000);
+        gauge(&pool, "r2_bytes", &stale_window, None, 1).await;
+        gauge(
+            &pool,
+            "d1_bytes",
+            &stale_window,
+            Some(&iso(now - 3 * 3_600_000)),
+            1,
+        )
+        .await;
+        assert_eq!(
+            check_storage(&d, now).await.unwrap(),
+            (0, 0),
+            "aged samples are unknown, not under-cap evidence"
+        );
+        assert!(storage_frozen(&pool, "app1").await.unwrap());
+
+        // A D1 row with no sampledAt is unknown even in the current hour.
+        let window = hour(now);
+        gauge(&pool, "r2_bytes", &window, None, 1).await;
+        gauge(&pool, "d1_bytes", &window, None, 1).await;
+        assert_eq!(check_storage(&d, now + 1_000).await.unwrap(), (0, 0));
+        assert!(
+            storage_frozen(&pool, "app1").await.unwrap(),
+            "an unverified D1 sample is not authoritative"
+        );
     }
 }

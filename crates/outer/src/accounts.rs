@@ -182,7 +182,9 @@ pub struct AccountSummary {
     pub apps_limit: u64,
     pub code_changes_today: u64,
     pub code_changes_limit: u64,
-    /// Wall time the deploy pipeline charged today (ms, `usage_day`).
+    /// Native install+build wall time charged today (ms, `usage_day`).
+    /// Hosted `build_ms` is admission-to-terminal wall clock, not the product
+    /// build-minutes counter, and is never added here.
     pub build_ms_today: u64,
     /// Daily build-minutes cap on the account's plan (spec §3).
     pub build_minutes_limit: u64,
@@ -234,6 +236,10 @@ pub async fn account_summary(
     else {
         return Err(AccountError::not_found("no such account".to_string()));
     };
+    // One instant feeds the day, month and freshness window so a midnight
+    // or month crossing between queries cannot split the totals.
+    let now = chrono::Utc::now();
+    let month_key = now.format("%Y-%m").to_string();
     let apps_owned = tools::apps_owned(pool, account_id).await?;
     let code_changes_today = tools::changes_used_today(pool, account_id).await?;
     let build_ms_today: Option<i64> =
@@ -246,7 +252,7 @@ pub async fn account_summary(
         "SELECT requests, storage_peak_bytes, egress_bytes FROM usage_month WHERE userId = ?1 AND month = ?2",
     )
     .bind(account_id)
-    .bind(month_utc())
+    .bind(&month_key)
     .fetch_optional(pool)
     .await?;
     let owned: Vec<(String, String)> =
@@ -271,6 +277,13 @@ pub async fn account_summary(
     let (requests_month, storage_peak_bytes, egress_bytes_month) = month
         .map(|(r, s, e)| (r.max(0) as u64, s.max(0) as u64, e.max(0) as u64))
         .unwrap_or_default();
+    let hosted_requests = crate::platform::usage::requests_month_by_owner(pool, &month_key)
+        .await
+        .map_err(|err| AccountError::internal(format!("hosted usage read failed: {err:#}")))?
+        .get(account_id)
+        .copied()
+        .unwrap_or(0);
+
     Ok(AccountSummary {
         email,
         apps_owned,
@@ -281,7 +294,7 @@ pub async fn account_summary(
         build_minutes_limit: crate::limits::build_minutes_limit(&plan),
         rollbacks,
         rollback_limit: tools::ROLLBACKS_PER_DAY,
-        requests_month,
+        requests_month: requests_month + hosted_requests,
         requests_limit: crate::limits::requests_cap(&plan),
         storage_peak_bytes,
         egress_bytes_month,
@@ -533,6 +546,9 @@ async fn transfer_app_to_heir(
             .bind(app_id)
             .execute(&mut *conn)
             .await?;
+        // New owner from now on; already-charged usage rows keep the owner
+        // they were charged to.
+        crate::platform::usage::sync_project_owner_conn(&mut conn, app_id, now * 1000).await?;
         sqlx::query("DELETE FROM app_collaborator WHERE app_id = ?1 AND userId = ?2")
             .bind(app_id)
             .bind(&heir.id)
@@ -836,6 +852,16 @@ pub async fn delete_account(
         .execute(deps.pool)
         .await?;
     sqlx::query("DELETE FROM usage_month WHERE userId = ?1")
+        .bind(&id)
+        .execute(deps.pool)
+        .await?;
+    // Account deletion is the only path that forgets metering: app deletion
+    // and transfer keep the charge with the owner who consumed it.
+    sqlx::query("DELETE FROM app_usage_record WHERE owner_id = ?1")
+        .bind(&id)
+        .execute(deps.pool)
+        .await?;
+    sqlx::query("DELETE FROM noite_project_owner WHERE owner_id = ?1")
         .bind(&id)
         .execute(deps.pool)
         .await?;
