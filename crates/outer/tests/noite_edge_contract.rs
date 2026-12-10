@@ -199,8 +199,17 @@ async fn seed_hosted_policy(pool: &SqlitePool) {
         "ready_generation".to_string(),
     ];
     let mut values = vec!["'app-edge'".to_string(), "1".to_string(), "1".to_string()];
+    // `authorize_host` denies a policy whose `applied_index` does not match
+    // the app's visibility; the seeded app is public, so the applied index
+    // must be `index` (not the empty string the generic filler would use).
+    let applied = outer::platform::settings::index_policy(outer::apps::Visibility::Public);
     for (name, kind, notnull, default) in columns {
         if names.contains(&name) || notnull == 0 || default.is_some() {
+            continue;
+        }
+        if name == "applied_index" {
+            names.push(name);
+            values.push(format!("'{applied}'"));
             continue;
         }
         let value = if kind.to_ascii_uppercase().contains("TEXT") {
