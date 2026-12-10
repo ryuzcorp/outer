@@ -148,6 +148,33 @@ pub fn flat_preview_matches(slug: &str, host: &str, bases: &[String]) -> bool {
     false
 }
 
+/// The legacy two-level preview host (`<label>.<slug>.<base>`, Noite's
+/// pre-flat environment spelling). The middle label must be the app's exact
+/// slug and there must be no further dot in the label.
+pub fn legacy_preview_matches(slug: &str, host: &str, bases: &[String]) -> bool {
+    let host = normalize_host(host);
+    let slug = slug.to_ascii_lowercase();
+    for base in bases {
+        let Some(rest) = host.strip_suffix(&format!(".{}", base.to_ascii_lowercase())) else {
+            continue;
+        };
+        let Some((label, got_slug)) = rest.split_once('.') else {
+            continue;
+        };
+        if !label.is_empty() && !got_slug.is_empty() && !got_slug.contains('.') && got_slug == slug
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Any preview host Outer's edge may authorize for this app: the canonical
+/// flat host or the legacy two-level spelling.
+pub fn preview_host_matches(slug: &str, host: &str, bases: &[String]) -> bool {
+    flat_preview_matches(slug, host, bases) || legacy_preview_matches(slug, host, bases)
+}
+
 fn tenant_host(slug: &str, host: &str, bases: &[String]) -> bool {
     let host = normalize_host(host);
     let slug = slug.to_ascii_lowercase();
@@ -193,7 +220,7 @@ pub async fn authorize_host(
     }
     match surface {
         HostedSurface::Preview => {
-            if flat_preview_matches(&app.slug, host, bases) {
+            if preview_host_matches(&app.slug, host, bases) {
                 Ok(HostedVerdict::Authorized)
             } else {
                 Ok(HostedVerdict::Denied(DenyReason::WrongHost))
@@ -959,6 +986,23 @@ mod tests {
             &b
         ));
         assert!(!flat_preview_matches("pizza", "shop.outer.test", &b));
+        // Noite's legacy two-level environment host still authorizes.
+        assert!(legacy_preview_matches("pizza", "pr-1.pizza.outer.test", &b));
+        assert!(preview_host_matches(
+            "pizza",
+            "pizza-p-deadbeef.outer.test",
+            &b
+        ));
+        assert!(!legacy_preview_matches(
+            "pizza",
+            "pr-1.other.outer.test",
+            &b
+        ));
+        assert!(!legacy_preview_matches(
+            "pizza",
+            "deep.pr-1.pizza.outer.test",
+            &b
+        ));
     }
 
     #[tokio::test]
