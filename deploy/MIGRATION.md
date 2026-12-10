@@ -21,6 +21,14 @@ Migrations `0014_app_migration_journal.sql` through
 | `app_data_intent` | One create-only row per admitted native console R2 `put`/`delete`, armed in the same immediate transaction that re-reads `app.migration_state` and cleared only on a definitive acknowledgement (or a spawn failure). No key, bucket, body, credential or destination is stored. Migration `0017_app_data_intent.sql`. |
 | `app.migration_state` | The durable admission marker: `none`, `migrating`, `complete` or `failed`. |
 
+Migration `0017_migration_destination_write_uncertainty.sql` adds
+`app_migration.destination_write_uncertain_at`. `admin app move` commits it
+**before** the external `PUT .../state active` request, so a lost response,
+timeout or killed process cannot make the destination look like a held
+project that was never writable. The fence clear/unfence CAS refuses while
+this column, `destination_activated_at`, the `activated` phase or the
+activation effect is present.
+
 ## Invariants
 
 - A partial unique index allows **one nonterminal operation per app**.
@@ -45,6 +53,15 @@ Migrations `0014_app_migration_journal.sql` through
   fence now belongs to a newer operation; another live operation also blocks
   it. A live draft that has not fenced yet does not block the clear.
   `completed` keeps the source fenced.
+- The same clear/unfence CAS refuses while the journal shows the destination
+  could have accepted writes: `destination_write_uncertain_at` (committed
+  before activation), `destination_activated_at`, the `activated` phase, or
+  the `activation:performed` effect. `held` is an edge-serving state, not a
+  write fence: Noite's deploy, D1 migration and data APIs do not consult it,
+  so a held destination that was externally deployed also blocks the clear.
+  The source stays fenced until the destination is fenced and certified and a
+  verified reverse import returns its data (reverse transfer is not
+  implemented).
 - A live operation clears its own fence under its claim (rollback). An
   `exported` operation is aborted with `outer admin app rollback --operation
   UUID` (one-step transition to `rolled_back`, then the same clear CAS). A
@@ -246,13 +263,15 @@ an operator with the operation id can:
    observed generation), then continue from the exact recorded phase.
 3. Check `app_migration_effect` before repeating any external step.
 4. For an abandoned operation, transition it to `failed` (or `rolled_back`
-   before activation). If a live process still holds the claim, it clears
-   the fence itself; otherwise run
+   only before the destination could have written). If a live process still
+   holds the claim, it clears the fence itself; otherwise run
    `outer admin app unfence --operation <uuid>` and check the printed
    `"fenced": false`. The command refuses (with the reason) a live operation,
    a `completed` one, a marker owned by another operation, a still-live
-   sibling operation, or undrained leases. Clearing the fence does not delete
-   the journal; the row stays as the audit record.
+   sibling operation, undrained leases, or any journal evidence that the
+   destination may have written (activation attempted/recorded, `activated`,
+   or the activation effect). Clearing the fence does not delete the journal;
+   the row stays as the audit record.
 
 Do not edit `app_migration` rows or `app.migration_state` by hand. The phase
 trigger refuses illegal transitions, and a manual marker flip bypasses the
@@ -309,13 +328,16 @@ source to service instead of moving.
    destination, source id/slug, fence, manifest digest/size, held state,
    installed object count, git (sha/refs), cells, D1 declarations and secret
    names. Only then is it journaled and the phase moved to `imported`.
-4. **Cutover.** Activate the destination (`PUT .../state active`), flip Outer's
-   row with the existing hosted fields (`platform=noite`,
+4. **Cutover.** Persist write uncertainty in the journal, **then** activate
+   the destination (`PUT .../state active`), persist the activation marker,
+   flip Outer's row with the existing hosted fields (`platform=noite`,
    `noite_project_id=<id>`) and the hosted policy row, then verify Noite's
-   `/ready` and the expected host through Noite's loopback edge. Only a 2xx/3xx
-   route and a 200 `/ready` complete the move. On any failure the destination
-   is set back to `held`, Outer's pointer is restored to native, and the source
-   stays fenced; a resume retries the same operation.
+   `/ready` and the expected host through Noite's loopback edge. A failed
+   uncertainty write aborts before activation is requested. Only a 2xx/3xx
+   route and a 200 `/ready` complete the move. On any activation or
+   verification failure the destination is set back to `held`, Outer's
+   pointer is restored to native, and the source stays fenced; a resume
+   retries the same operation.
 5. **Completion.** `activated` then `completed`; the source remains fenced
    and its data remains. Deleting the source after the seven-day gate is out
    of this command's scope.
@@ -328,12 +350,16 @@ Every phase re-enters from `app_migration`:
   export from its recorded phase.
 - `exported`: use the stored certified receipt, import once.
 - `imported`: use the stored import receipt (or replay the same import key if
-  the crash was before the receipt was journaled), then activate and verify.
-  A crash between Outer's pointer flip and verification resumes here: a
-  hosted row that already names this operation's destination is allowed and
-  finishes the adoption, while any other hosted row is refused.
+  the crash was before the receipt was journaled), then mark write
+  uncertainty, activate, persist the activation marker and verify. A crash
+  between Outer's pointer flip and verification resumes here: a hosted row
+  that already names this operation's destination is allowed and finishes the
+  adoption, while any other hosted row is refused. A crash after the
+  activation request leaves the uncertainty marker durable; a resume treats an
+  already-`active` destination as activated, never as a fresh held project.
 - `activated`: verify again and complete; a failed re-verification
-  deactivates the destination and fails the operation.
+  deactivates the destination and fails the operation. A later rollback is
+  still refused because activation was durable.
 - `completed`: print the stored report without touching Noite.
 
 The destination id, expected host, import key and import receipt are journaled
@@ -343,35 +369,48 @@ mint a second import key or activate twice.
 ### Rollback
 
 `outer admin app move SLUG --rollback [--operation UUID]` (`--operation`
-defaults to the app's latest operation):
+defaults to the app's latest operation) is only a **pre-write** rollback:
 
 - refuses `completed` (the source was moved);
-- deactivates the destination if it is active;
-- deletes the destination only when this operation created it and it never
-  reached `activated`. Such a held destination may already contain an
-  imported copy; the source is still intact, so this removes only the
-  destination-side copy. Once the destination reached `activated`, it is
-  kept `held` for the owner's decision even on a repeated rollback;
-- restores Outer's row to native when it still points at this destination;
-- moves the journal to `rolled_back` and clears the admission fence, so the
-  source serves again.
+- refuses while the destination could have accepted writes: write uncertainty
+  was recorded before activation, the destination was activated, the operation
+  reached `activated`, or the destination is observed `active` or has any
+  deployment. The refusal is typed and actionable, leaves the destination and
+  Outer's row untouched, never deletes the destination, and keeps the source
+  fenced. `held` is not proof of a read-only project: Noite's deploy, D1
+  migration and data APIs do not consult it, so an externally deployed held
+  destination is treated the same as an active one;
+- otherwise deactivates the destination, deletes it only when this operation
+  created it and it never reached activation or deployment, restores Outer's
+  row to native when it still points at this destination, moves the journal to
+  `rolled_back` and clears the admission fence, so the source serves again.
+  Such a held destination may already contain an imported copy; the source is
+  still intact, so this removes only the destination-side copy.
 
-A failed move (`failed`) is returned to service the same way, using the
-terminal unfence path. Activation is persisted in `destination_activated_at`
-before verification, so a crash between activation and verification cannot
+A failed move (`failed`) follows the same pre-write rule through the terminal
+unfence path. Both `destination_write_uncertain_at` (written before the
+activation request) and `destination_activated_at` are durable, so a lost
+activation response or a crash between activation and verification cannot
 make a later rollback treat the destination as never-activated.
+
+To restore a native source after the destination may have written, the stack
+spec's reverse gate must be completed first: fence and certify the
+destination, export and verify its current data and configuration, and
+complete a verified reverse import. **Reverse transfer is not implemented in
+this slice**, so such a source stays fenced and the destination is retained.
 
 A **terminal import refusal** (`transfer_import_failed`, a destination that
 is no longer held, a receipt/manifest mismatch, or the import deadline) cannot
 reuse the same operation key. Recover by running `--rollback` for that
-operation (it deletes a created destination that never reached activation and
-clears the fence), clear or abandon the artifact prefix with the usual store
-tools, then start a **new** move operation. Never hand-edit the failed journal
-row or reuse its operation id/key.
+operation only if no activation was attempted and the destination was never
+deployed (it then deletes the created destination and clears the fence);
+otherwise the source stays fenced. Clear or abandon the artifact prefix with
+the usual store tools, then start a **new** move operation. Never hand-edit the
+failed journal row or reuse its operation id/key.
 
 Source data is never deleted. If Noite is unavailable, rollback refuses
-instead of clearing the fence while the destination may still be serving;
-retry once Noite is reachable.
+instead of clearing the fence while the destination's writability cannot be
+proven; retry once Noite is reachable.
 
 ### Assumptions and open contract points
 
@@ -385,7 +424,10 @@ retry once Noite is reachable.
   That deployment/secrets step is **outside this command**. Until it runs,
   the edge route answers "not deployed", verification fails, and the
   destination is left held with the source fenced. Deploy externally, then
-  rerun the same operation (it continues at `imported`).
+  rerun the same operation (it continues at `imported`). `held` suppresses
+  serving, not writes: the deploy path and its D1 migrations are not gated by
+  it, so once that external deploy has run the destination is no longer
+  eligible for a native rollback even if the project is still `held`.
 - The audit trail prints the operation id, destination id, host, phases and
   counts only. Bearers and artifact credentials never appear in the journal,
   a receipt, the report or a log line.

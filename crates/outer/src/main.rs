@@ -60,8 +60,11 @@ key, then activate, verify and point Outer's hosted fields at it.
   --expect-host HOST public host the destination must serve; required on a
                      fresh move, read from the journal on a resume
   --resume           resume the app's live operation (a rerun already resumes)
-  --rollback         deactivate/clean the destination and return the source
-                     to service; completed moves are refused
+  --rollback         return the source to service only while the destination
+                     was never activated or externally deployed; once it may
+                     have written, the source stays fenced until a verified
+                     reverse transfer exists (not implemented); a completed
+                     move is refused
 
 Configuration (read at command start; never printed or journaled):
   OUTER_NOITE_API, OUTER_NOITE_GRANT_FILE, OUTER_NOITE_EDGE
@@ -1004,7 +1007,8 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
 ///   --expect-host HOST public host the destination must serve (required on a
 ///                      fresh move; a resume reads the journaled host)
 ///   --resume           accepted for symmetry; a rerun already resumes
-///   --rollback         roll the move back and return the source to service
+///   --rollback         roll back only if the destination never became
+///                      writable; otherwise the source stays fenced
 async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let mut operation: Option<String> = None;
@@ -1034,9 +1038,12 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
     if !rollback {
         eprintln!(
             "warning: the source answers 503 from the fence until the move \
-             completes or is rolled back, and the destination needs an external \
-             deploy plus a re-set of its secret values before activation can be \
-             verified"
+             completes or is rolled back to a destination that never became \
+             writable. The destination needs an external deploy plus a re-set \
+             of its secret values before activation can be verified, but that \
+             deploy itself can write while the project is still held, so a \
+             native rollback is refused after it (reverse transfer is not \
+             implemented)"
         );
     }
     let noite_cfg = config
@@ -1151,9 +1158,10 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
 
 /// `outer admin app unfence --operation UUID`: clear the admission fence left
 /// by a terminal (failed/rolled-back) export operation so the source serves
-/// again. Operator recovery only: the marker must name that operation it is
-/// terminal, no other operation may hold a live fence, and no write lease may
-/// be live. Never used to clear a live operation (that requires its own
+/// again. Operator recovery only: the marker must name that operation, it is
+/// terminal, no other operation may hold a live fence, no write lease may be
+/// live, and the journal must hold no evidence that the destination could
+/// have written. Never used to clear a live operation (that requires its own
 /// claim) and never for a completed move.
 async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<()> {
     use anyhow::Context as _;

@@ -20,10 +20,16 @@
 //!   A resumed operation never creates a second destination and never imports
 //!   into another one.
 //! - The destination is created `held`, an import leaves it `held`, and it is
-//!   activated only after the verified import receipt is in the journal. A
-//!   failed activation/verification deactivates it again and restores Outer's
-//!   pointer; the source stays fenced until the operator rolls the operation
-//!   back.
+//!   activated only after the verified import receipt is in the journal. The
+//!   journal records write uncertainty **before** the activation request, so
+//!   a lost response, timeout or killed process can never make the
+//!   destination look like a held project that was never writable.
+//! - A native rollback is only allowed while the destination could not have
+//!   written. Once activation was attempted or the destination was observed
+//!   `active`/externally deployed, the fence clear refuses: `held` gates
+//!   serving, not Noite's deploy/migration/data APIs, and reverse transfer is
+//!   not implemented. The source then stays fenced; the destination is left
+//!   untouched and its data is never deleted.
 //! - Source data is never deleted. `completed` keeps the source fenced for
 //!   good; the seven-day source retention is explicitly out of this command.
 
@@ -200,6 +206,13 @@ pub enum MoveError {
     Verification { detail: String },
     #[error("rollback refused: {detail}")]
     RollbackRefused { detail: String },
+    #[error(
+        "rollback refused: the destination may already accept writes ({detail}); \
+         fence and certify it, then export and verify its current data back before \
+         the native source serves again (reverse transfer is not implemented); \
+         the source stays fenced"
+    )]
+    DestinationMayWrite { detail: String },
     #[error("operation {0:?} completed; the source was moved and cannot roll back")]
     SourceMoved(String),
     #[error(transparent)]
@@ -948,6 +961,15 @@ async fn run_cutover(
             if state != "held" && state != "active" {
                 return Err(MoveError::DestinationNotHeld { project_id, state });
             }
+            // Durable write uncertainty strictly before the activation
+            // request. A lost response, timeout or kill after this point can
+            // never look like a held destination that was never writable.
+            // If this mark fails, do not activate at all.
+            if let Err(error) =
+                journal::mark_destination_write_uncertain(ctx.pool, &op.operation_id, claim).await
+            {
+                return Err(MoveError::Journal(error));
+            }
             if state != "active" {
                 let active = settings.set_state("active").await?;
                 if active.state != "active" {
@@ -1161,6 +1183,73 @@ pub struct RollbackContext<'a> {
     pub noite: &'a NoitePlatform,
 }
 
+/// Refuse a native restore while the destination could already accept
+/// writes. The common fence-clear CAS enforces the durable half; this
+/// preflight adds the external observations (an `active` project or any
+/// deployment) before the rollback mutates the destination or Outer's row.
+///
+/// `held` is an edge-serving state, not a write fence: Noite's deploy,
+/// migration and data APIs do not consult it. A held destination that was
+/// externally deployed may already have written (D1 migrations run in the
+/// deploy path), so it is treated exactly like an active one.
+async fn refuse_unsafe_native_restore(
+    ctx: &RollbackContext<'_>,
+    op: &Operation,
+) -> Result<(), MoveError> {
+    if let Some(detail) = journal::destination_write_evidence_db(ctx.pool, op).await? {
+        return Err(MoveError::DestinationMayWrite { detail });
+    }
+    let Some(project_id) = op.dest_project_id.as_deref() else {
+        return Ok(());
+    };
+    let project = ProjectRef {
+        app_id: op.app_id.clone(),
+        slug: op.slug.clone(),
+        noite_project_id: Some(project_id.to_string()),
+    };
+    let settings = NoiteSettings::for_project(ctx.noite, project.clone());
+    let state = match settings.get_state("admin:rollback").await {
+        Ok(state) => state.state,
+        // The destination is gone: nothing there can accept writes.
+        Err(error) if error.is_not_found() => return Ok(()),
+        Err(error) => {
+            return Err(MoveError::RollbackRefused {
+                detail: format!(
+                    "cannot prove destination {project_id:?} is not writable: {error}; \
+                     refusing to reopen the source"
+                ),
+            })
+        }
+    };
+    if state == "active" {
+        journal::mark_destination_activated_terminal(ctx.pool, &op.operation_id).await?;
+        journal::mark_destination_write_uncertain_terminal(ctx.pool, &op.operation_id).await?;
+        return Err(MoveError::DestinationMayWrite {
+            detail: format!("Noite reports destination {project_id:?} active"),
+        });
+    }
+    let deployments = ctx
+        .noite
+        .list_deployments(&project, 1, "admin:rollback")
+        .await
+        .map_err(|error| MoveError::RollbackRefused {
+            detail: format!(
+                "cannot prove held destination {project_id:?} was never deployed: {error}; \
+                 refusing to reopen the source"
+            ),
+        })?;
+    if !deployments.is_empty() {
+        journal::mark_destination_write_uncertain_terminal(ctx.pool, &op.operation_id).await?;
+        return Err(MoveError::DestinationMayWrite {
+            detail: format!(
+                "held destination {project_id:?} has a deployment; deploy/migration writes \
+                 are not gated by `held`"
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub async fn rollback_move(
     ctx: RollbackContext<'_>,
     app: &App,
@@ -1183,6 +1272,9 @@ pub async fn rollback_move(
             ),
         });
     }
+    if op.phase != Phase::Completed {
+        refuse_unsafe_native_restore(&ctx, &op).await?;
+    }
     match op.phase {
         Phase::Completed => Err(MoveError::SourceMoved(op.operation_id)),
         Phase::RolledBack => return finish_rolled_back(ctx, app, op).await,
@@ -1192,6 +1284,9 @@ pub async fn rollback_move(
             match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
                 Ok(op) => report(ctx.pool, &op).await,
                 Err(journal::UnfenceError::NotFenced { .. }) => report(ctx.pool, &op).await,
+                Err(journal::UnfenceError::DestinationMayHaveWrites { detail, .. }) => {
+                    Err(MoveError::DestinationMayWrite { detail })
+                }
                 Err(error) => Err(MoveError::RollbackRefused {
                     detail: format!("{error}"),
                 }),
@@ -1213,13 +1308,23 @@ pub async fn rollback_move(
             .await?;
             let cleared = match journal::clear_fence(ctx.pool, &op.operation_id, &claim).await {
                 Ok(op) => op,
+                Err(journal::TransitionError::NativeRestoreUnsafe { detail, .. }) => {
+                    let _ = journal::release_claim(ctx.pool, &op.operation_id, &claim).await;
+                    return Err(MoveError::DestinationMayWrite { detail });
+                }
                 Err(error) => {
                     let _ = journal::release_claim(ctx.pool, &op.operation_id, &claim).await;
-                    journal::unfence_terminal(ctx.pool, &op.operation_id)
-                        .await
-                        .map_err(|fallback| MoveError::RollbackRefused {
-                            detail: format!("clearing the fence: {error}; {fallback}"),
-                        })?
+                    match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
+                        Ok(op) => op,
+                        Err(journal::UnfenceError::DestinationMayHaveWrites { detail, .. }) => {
+                            return Err(MoveError::DestinationMayWrite { detail })
+                        }
+                        Err(fallback) => {
+                            return Err(MoveError::RollbackRefused {
+                                detail: format!("clearing the fence: {error}; {fallback}"),
+                            })
+                        }
+                    }
                 }
             };
             let _ = journal::release_claim(ctx.pool, &op.operation_id, &claim).await;
@@ -1238,6 +1343,9 @@ async fn finish_rolled_back(
     match journal::unfence_terminal(ctx.pool, &op.operation_id).await {
         Ok(op) => report(ctx.pool, &op).await,
         Err(journal::UnfenceError::NotFenced { .. }) => report(ctx.pool, &op).await,
+        Err(journal::UnfenceError::DestinationMayHaveWrites { detail, .. }) => {
+            Err(MoveError::DestinationMayWrite { detail })
+        }
         Err(error) => Err(MoveError::RollbackRefused {
             detail: format!("{error}"),
         }),
@@ -1293,7 +1401,9 @@ async fn cleanup_destination(
             })
         }
     };
-    let mut activated = op.destination_activated_at.is_some() || state.as_deref() == Some("active");
+    let mut activated = op.destination_activated_at.is_some()
+        || op.destination_write_uncertain_at.is_some()
+        || state.as_deref() == Some("active");
     if !terminal {
         if let Some(claim) = claim {
             if journal::has_effect(ctx.pool, &op.operation_id, claim, "activation:performed")
@@ -1328,6 +1438,28 @@ async fn cleanup_destination(
         }
     }
     if op.dest_created && !activated && state.is_some() {
+        // A held project is not read-only: an external deploy (or its D1
+        // migrations) may already have written. Never delete on that
+        // evidence; persist it for the fence-clear guard.
+        let deployments = ctx
+            .noite
+            .list_deployments(&project, 1, "admin:rollback")
+            .await
+            .map_err(|error| MoveError::RollbackRefused {
+                detail: format!(
+                    "cannot prove held destination {project_id:?} was never deployed: {error}; \
+                     refusing to delete it"
+                ),
+            })?;
+        if !deployments.is_empty() {
+            journal::mark_destination_write_uncertain_terminal(ctx.pool, &op.operation_id).await?;
+            return Err(MoveError::DestinationMayWrite {
+                detail: format!(
+                    "held destination {project_id:?} has a deployment; deploy/migration writes \
+                     are not gated by `held`"
+                ),
+            });
+        }
         match ctx.noite.delete_project(&project).await {
             Ok(()) => {}
             Err(error) if error.is_not_found() => {}

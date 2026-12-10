@@ -1,0 +1,12 @@
+-- Durable write uncertainty for `outer admin app move` (stack spec §7 step 8).
+--
+-- A destination that reached `active` may already have accepted writes. The
+-- activation marker alone is written *after* the external `PUT .../state
+-- active` request, so a lost response, a timeout or a killed process could
+-- make the destination writable while the journal still says `imported`.
+-- The cutover writes this column first, in its own committed transaction, and
+-- only then issues the activation. The fence clear/unfence CAS refuses while
+-- it is set: restoring the native source without a destination fence, a
+-- certified export back and a verified reverse import would route traffic
+-- against stale data.
+ALTER TABLE app_migration ADD COLUMN destination_write_uncertain_at INTEGER;
