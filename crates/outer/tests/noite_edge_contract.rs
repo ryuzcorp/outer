@@ -362,9 +362,12 @@ impl Fixture {
         let headers = res.headers().clone();
         let body = match res.bytes().await {
             Ok(body) => body.to_vec(),
-            Err(err) => {
-                panic!("edge body for {path} failed: {err}; status={status} headers={headers:?}")
-            }
+            Err(err) => panic!(
+                "edge body for {path} failed: {err}; status={status}, \
+                 content-type={:?}, content-length={:?}",
+                bounded_header(&headers, "content-type"),
+                bounded_header(&headers, "content-length"),
+            ),
         };
         (status, headers, body)
     }
@@ -517,7 +520,15 @@ impl Fixture {
             .await
             .expect("noite state write");
         let status = res.status();
-        let body = res.text().await.unwrap_or_default();
+        // The state view carries no credential, but keep the diagnostic
+        // bounded: this helper never prints the grant or the full body.
+        let body: String = res
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(256)
+            .collect();
         assert!(
             status.is_success(),
             "noite state {state} was refused: {status} {body}"
@@ -551,6 +562,16 @@ fn set_cookie(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String
 
 fn body_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// One response header value for diagnostics, bounded. The request helper
+/// deliberately never prints the full header map: unlock responses carry
+/// fixture cookies and auth material.
+fn bounded_header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(120).collect())
 }
 
 #[tokio::test]
@@ -900,34 +921,21 @@ async fn real_wire_edge_auth_contract() {
     f.noite_set_state("active").await;
     f.wait_edge_status(&f.host, reqwest::StatusCode::OK).await;
 
-    // 9g. PIN then adults: neither challenge is app evidence, with or
-    //     without the access cookie the crawl never carries.
-    f.set_gate("pin", Some(PIN), true).await;
+    // 9g. The two visitor gates are separate crawl cases. The crawl carries
+    //     no cookie, so it meets the real challenge on the unauthenticated
+    //     route and must record nothing for either.
+    f.set_gate("pin", Some(PIN), false).await;
     let (status, _, body) = f.get(&f.host, "/").await;
     assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
     assert!(body_text(&body).contains("This app is private"));
     f.assert_no_crawl_evidence("app-edge", 14_000, "ok").await;
 
-    let (status, headers, _) = f
-        .request(
-            reqwest::Method::POST,
-            &f.host,
-            "/.outer/access",
-            &[("content-type", "application/x-www-form-urlencoded")],
-            Some(format!("kind=unlock&next=%2F&secret={PIN}").into_bytes()),
-        )
-        .await;
-    assert_eq!(status, reqwest::StatusCode::SEE_OTHER, "PIN unlock");
-    let access_cookie = set_cookie(&headers, "__Host-outer-access").expect("access cookie");
-    let (status, _, body) = f
-        .request(
-            reqwest::Method::GET,
-            &f.host,
-            "/",
-            &[("cookie", &access_cookie)],
-            None,
-        )
-        .await;
+    // Adults-only with the PIN off: the crawl's own unauthenticated request
+    // answers the real 451 interstitial (the signed policy in this row), not
+    // a fabricated response, and the production crawl still sees no app
+    // evidence, check row, watermark move or lift.
+    f.set_gate("open", None, true).await;
+    let (status, _, body) = f.get(&f.host, "/").await;
     assert_eq!(status, reqwest::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
     assert!(
         body_text(&body).contains("This app is for adults (18+)"),
