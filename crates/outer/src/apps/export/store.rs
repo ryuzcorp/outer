@@ -397,6 +397,113 @@ impl TransferStore {
         Ok((bytes, fetched))
     }
 
+    /// Read one bounded object into memory without a temporary file. Used by
+    /// the native pin for protected source documents so plaintext fleet/deploy
+    /// values never reach a spool file.
+    pub async fn fetch_bounded_memory(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> Result<(Vec<u8>, Fetched), TransferError> {
+        let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+        match &self.backend {
+            Backend::S3 { bucket, creds } => {
+                let url = bucket.get_object(Some(creds), key).sign(SIGN_TTL);
+                let resp = client()
+                    .get(url)
+                    .timeout(Duration::from_secs(1800))
+                    .send()
+                    .await
+                    .map_err(|_| TransferError::Transport { op: "get" })?;
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Err(TransferError::MissingSource {
+                        key: key.to_string(),
+                    });
+                }
+                if !resp.status().is_success() {
+                    return Err(TransferError::Store {
+                        op: "get",
+                        status: resp.status().as_u16(),
+                    });
+                }
+                let headers = kept_headers(key, resp.headers())?;
+                let announced = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                if announced.is_some_and(|n| n > limit_u64) {
+                    return Err(TransferError::ReadLimit {
+                        key: key.to_string(),
+                        limit: limit_u64,
+                    });
+                }
+                let mut bytes = Vec::new();
+                let mut hasher = Sha256::new();
+                let mut size = 0_u64;
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|_| TransferError::Transport { op: "get" })?;
+                    size = size.saturating_add(chunk.len() as u64);
+                    if size > limit_u64 {
+                        return Err(TransferError::ReadLimit {
+                            key: key.to_string(),
+                            limit: limit_u64,
+                        });
+                    }
+                    hasher.update(&chunk);
+                    bytes.extend_from_slice(&chunk);
+                }
+                if let Some(announced) = announced {
+                    if announced != size {
+                        return Err(TransferError::SizeMismatch {
+                            key: key.to_string(),
+                            expected: announced,
+                            actual: size,
+                        });
+                    }
+                }
+                Ok((
+                    bytes,
+                    Fetched {
+                        size,
+                        sha256: hex_digest(hasher),
+                        headers,
+                    },
+                ))
+            }
+            #[cfg(test)]
+            Backend::Memory(state) => {
+                let (bytes, headers) = {
+                    let state = state.lock().expect("memory store");
+                    let Some((bytes, headers)) = state.objects.get(key) else {
+                        return Err(TransferError::MissingSource {
+                            key: key.to_string(),
+                        });
+                    };
+                    (bytes.clone(), headers.clone())
+                };
+                if bytes.len() as u64 > limit_u64 {
+                    return Err(TransferError::ReadLimit {
+                        key: key.to_string(),
+                        limit: limit_u64,
+                    });
+                }
+                let headers: Vec<(String, String)> = headers.into_iter().collect();
+                let size = bytes.len() as u64;
+                let sha256 = sha256_hex(&bytes);
+                Ok((
+                    bytes,
+                    Fetched {
+                        size,
+                        sha256,
+                        headers,
+                    },
+                ))
+            }
+        }
+    }
+
     /// Stream one object to `dest` while hashing it; returns the digest,
     /// size and kept metadata headers.
     pub async fn fetch_to_file(&self, key: &str, dest: &Path) -> Result<Fetched, TransferError> {

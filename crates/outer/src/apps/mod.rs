@@ -18,6 +18,7 @@ pub mod export;
 pub mod lifecycle;
 pub(crate) mod local;
 pub mod migration;
+pub mod native_pin;
 pub mod rename;
 pub mod serving;
 mod slug;
