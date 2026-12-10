@@ -259,6 +259,26 @@ async fn flush_ring_before_stop(
     }
 }
 
+/// Why a wake was requested. A serving wake (`request`, cron, always-on warm,
+/// the deploy migrate step) is refused while the app's migration fence is set;
+/// the migration stop is the one wake the journal itself authorises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeReason {
+    Serving,
+    MigrationStop,
+}
+
+/// Refuse a serving wake while the durable migration fence is set. The typed
+/// [`crate::apps::migration::WriteDenied::Migrating`] is kept in the error
+/// chain so request edges can answer with the migration notice instead of a
+/// generic "starting" page.
+async fn refuse_fenced(pool: &SqlitePool, app_id: &str) -> anyhow::Result<()> {
+    match crate::apps::migration::require_writable(pool, app_id).await {
+        Ok(()) => Ok(()),
+        Err(denied) => Err(anyhow::Error::from(denied)),
+    }
+}
+
 /// Running fleets, started on demand and slept when idle. Cheap to clone.
 #[derive(Clone)]
 pub struct FleetManager {
@@ -553,6 +573,24 @@ impl FleetManager {
     /// share a single start; concurrent wakes across apps are bounded by
     /// `wake_concurrency`.
     pub async fn ensure_awake(&self, pool: &SqlitePool, app: &App) -> anyhow::Result<()> {
+        self.ensure_awake_inner(pool, app, WakeReason::Serving)
+            .await
+    }
+
+    /// Wake the source to answer its own journal stop request. The only wake a
+    /// fenced app ever gets: the journal must hold an uncompleted stop for
+    /// exactly this app, so a request or cron job can never borrow the permit.
+    pub async fn ensure_awake_for_stop(&self, pool: &SqlitePool, app: &App) -> anyhow::Result<()> {
+        self.ensure_awake_inner(pool, app, WakeReason::MigrationStop)
+            .await
+    }
+
+    async fn ensure_awake_inner(
+        &self,
+        pool: &SqlitePool,
+        app: &App,
+        reason: WakeReason,
+    ) -> anyhow::Result<()> {
         // Fail closed: no fleet starts while the required policy is missing.
         self.egress()
             .gate(&format!("wake the fleet for {}", app.slug))?;
@@ -568,6 +606,25 @@ impl FleetManager {
         match apps::get_by_slug(pool, &app.slug).await? {
             Some(current) if current.id == app.id => {}
             _ => anyhow::bail!("app {} no longer exists", app.slug),
+        }
+        // A migration fence blocks every serving wake. The exporter copies
+        // cells the fleet writes; a wake admitted after the certified stop
+        // would recreate the writer it just closed. Kept next to the spawn
+        // (not only at the request edge) so cron, always-on warm and the
+        // deploy migrate step are covered by the same rule.
+        match reason {
+            WakeReason::Serving => refuse_fenced(pool, &app.id).await?,
+            WakeReason::MigrationStop => {
+                if crate::apps::migration::pending_stop_for(pool, &app.id)
+                    .await?
+                    .is_none()
+                {
+                    anyhow::bail!(
+                        "app {} has no pending migration stop; a fenced app is not woken",
+                        app.slug
+                    );
+                }
+            }
         }
         self.wake_checked(pool, app, false).await
     }
@@ -597,6 +654,9 @@ impl FleetManager {
                     && preview.internal_port == papp.internal_port => {}
             _ => anyhow::bail!("preview for {base_slug} changed or was discarded"),
         }
+        // A preview is a serving wake too: the app is being moved and its
+        // source must not gain a writer.
+        refuse_fenced(pool, &base.id).await?;
         self.wake_checked(pool, papp, true).await
     }
 
@@ -699,6 +759,39 @@ impl FleetManager {
         drop(fleets);
         fleet.stop(StopGrace::NORMAL).await;
         self.inner.storage.forget_fleet_grants(slug);
+    }
+
+    /// Migration Preserve stop: ask the live node to drain and stop with
+    /// Cello's strict contract, and report the child's exit code. This is
+    /// the only fleet stop a migration certificate accepts, so it takes the
+    /// wake lock and removes the fleet from tracking before waiting. A
+    /// request that never reached the node puts the fleet back untouched;
+    /// once the node accepted it, the child is gone (drained or killed) and
+    /// its cached credentials are forgotten.
+    pub async fn preserve_stop(&self, slug: &str) -> crate::fleet::supervisor::PreserveStop {
+        let key = self.wake_lock(slug).await;
+        let _wake = key.lock_owned().await;
+        let live = self.inner.fleets.lock().await.remove(slug);
+        let Some(mut live) = live else {
+            return crate::fleet::supervisor::PreserveStop::NotRequested {
+                detail: "no running fleet to certify (an absent child is not a drain proof)"
+                    .to_string(),
+            };
+        };
+        let outcome = live.fleet.preserve_stop(StopGrace::NORMAL).await;
+        if matches!(
+            outcome,
+            crate::fleet::supervisor::PreserveStop::NotRequested { .. }
+        ) {
+            self.inner
+                .fleets
+                .lock()
+                .await
+                .insert(slug.to_string(), live);
+            return outcome;
+        }
+        self.inner.storage.forget_fleet_grants(slug);
+        outcome
     }
 
     /// Stop the fleet for `slug` (no-op when asleep or missing) and drop its
@@ -2389,6 +2482,92 @@ mod tests {
             rig.asleep_since("busy").await.is_some(),
             "the cap slot went to the freshly deployed app"
         );
+        rig.manager.stop_all().await;
+    }
+
+    /// A fenced app is never woken for traffic: not by a request, not by the
+    /// always-on warm sweep, and not by the deploy migrate step (all reach
+    /// `ensure_awake`). The journal's own stop request is the one permit.
+    #[tokio::test]
+    async fn a_fenced_app_is_woken_only_by_its_journal_stop_request() {
+        let (rig, spawns) = WarmRig::failing(0).await;
+        sqlx::query(
+            "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('o1', 'o1@example.com', 0, 0, 0)",
+        )
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+        let (gate, port) = WarmRig::gated_listener().await;
+        rig.seed_app(
+            "app1",
+            "gated",
+            "o1",
+            10001,
+            port as i64,
+            true,
+            Some(0),
+            None,
+            None,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-fenced' \
+             WHERE id = 'app1'",
+        )
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+        let app = apps::get_by_slug(&rig.pool, "gated")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = rig.manager.ensure_awake(&rig.pool, &app).await.unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::apps::migration::WriteDenied>(),
+                Some(crate::apps::migration::WriteDenied::Migrating { .. })
+            ),
+            "the fence refusal stays typed for the request edge: {err:#}"
+        );
+        // No stop request in the journal: the stop permit must refuse too,
+        // so a caller cannot borrow it to spawn a serving fleet.
+        let err = rig
+            .manager
+            .ensure_awake_for_stop(&rig.pool, &app)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no pending migration stop"),
+            "{err:#}"
+        );
+        assert!(
+            !spawns.exists(),
+            "a fenced app must never reach a spawn: {}",
+            std::fs::read_to_string(&spawns).unwrap_or_default()
+        );
+
+        // The journal's stop request is the permit: the wake reaches the
+        // spawn (which this rig's fake cello logs before failing).
+        sqlx::query(
+            "INSERT INTO app_migration (operation_id, app_id, slug, destination, dest_labels, \
+             phase, fence_epoch, actor_uid, actor_host, stop_requested_at, created_at, updated_at) \
+             VALUES ('op-fenced', 'app1', 'gated', 'artifact', '{}', 'fenced', 1, 0, 'test', 1, 1, 1)",
+        )
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+        let _ = rig
+            .manager
+            .ensure_awake_for_stop(&rig.pool, &app)
+            .await
+            .unwrap_err();
+        assert!(
+            spawns.exists(),
+            "the stop permit must be able to wake the source"
+        );
+        drop(gate);
         rig.manager.stop_all().await;
     }
 }
