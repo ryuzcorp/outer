@@ -46,6 +46,7 @@ const USAGE: &str = "usage:
   outer state list
   outer state restore --force [--key KEY] [--no-verify]
   outer hash-password
+  outer edge-connector
   outer docs tools
   outer version";
 
@@ -173,6 +174,7 @@ async fn main() -> ExitCode {
             run(move |config| admin_platform(config, slug, direction)).await
         }
         ["hash-password"] => hash_password().await,
+        ["edge-connector"] => report(edge_connector().await),
         ["version"] => {
             println!("{}", version_string());
             ExitCode::SUCCESS
@@ -1261,6 +1263,62 @@ async fn hash_password() -> ExitCode {
             eprintln!("outer: hashing the password: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `outer edge-connector`: the opt-in unprivileged bridge between root Outer
+/// and Noite's non-root loopback edge. L1 ships the process but does not wire
+/// it into Outer's transport yet; it reads only the three edge settings.
+async fn edge_connector() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let raw = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let edge = raw("OUTER_NOITE_EDGE")
+        .context("edge-connector requires OUTER_NOITE_EDGE (the exact loopback edge origin)")?;
+    let origin = outer::platform::edge_client::parse_edge_origin(&edge)
+        .map_err(anyhow::Error::msg)
+        .context("OUTER_NOITE_EDGE")?;
+    let socket = raw("OUTER_NOITE_EDGE_SOCKET")
+        .context("edge-connector requires OUTER_NOITE_EDGE_SOCKET (the Unix listener path)")?;
+    let socket = std::path::PathBuf::from(socket);
+    outer::platform::edge_client::validate_socket_path(&socket)
+        .map_err(anyhow::Error::msg)
+        .context("OUTER_NOITE_EDGE_SOCKET")?;
+    let trusted: u32 = raw("OUTER_NOITE_EDGE_TRUSTED_UID")
+        .context("edge-connector requires OUTER_NOITE_EDGE_TRUSTED_UID (its own uid)")?
+        .parse()
+        .context("OUTER_NOITE_EDGE_TRUSTED_UID must be a numeric uid")?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        trusted != 0,
+        "OUTER_NOITE_EDGE_TRUSTED_UID must be the connector's non-root uid"
+    );
+    anyhow::ensure!(
+        euid == trusted,
+        "edge-connector runs as uid {euid}, not OUTER_NOITE_EDGE_TRUSTED_UID {trusted}"
+    );
+    let config = outer::platform::edge_connector::ConnectorConfig {
+        socket,
+        upstream: origin.addr,
+        // Root Outer is the only peer the connector admits.
+        allowed_peer_uid: 0,
+        max_connections: outer::platform::edge_connector::MAX_CONNECTIONS,
+    };
+    println!(
+        "outer edge-connector: uid {euid} -> {} on {}",
+        origin.authority,
+        config.socket.display()
+    );
+    tokio::select! {
+        result = outer::platform::edge_connector::serve(config) => {
+            result.context("edge-connector listener")
+        }
+        _ = tokio::signal::ctrl_c() => Ok(()),
     }
 }
 
