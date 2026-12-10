@@ -13,21 +13,22 @@
 //!   or `exported` — before activation. It must carry the certified
 //!   `--require-drain-proof` Preserve stop (`exit 0`), the durable admission
 //!   fence must name this operation, every admitted write lease must be gone,
-//!   no deploy or prefix cleanup may be in flight, and both the console-R2 and
-//!   native-Git durable intent ledgers must read zero. A `held` app alone is
-//!   not a fence. The native-Git ledger is `app_git_intent` (the #280 stack);
-//!   until that migration is installed the command refuses rather than pin a
-//!   Git WAL that an already-admitted publication could still move.
+//!   no deploy or prefix cleanup may be in flight, and the shared durable
+//!   intent read (console R2, D1 and native Git) must be zero. A `held` app
+//!   alone is not a fence.
 //! - The pin namespace is operation-bound, operator-only and empty (or an
-//!   exact resumable subset of this same pin). It must not overlap the
-//!   distinct authority or bucket from the artifact reader.
+//!   exact resumable subset of this same pin). Its authority and bucket must
+//!   be distinct from the journal's artifact reader; a prefix is never a
+//!   separation boundary.
 //! - Every copied object is read back and verified by size, SHA-256 and the
 //!   headers a restore needs. Deploy manifests and fleet key material are
 //!   encrypted at rest with the existing `OUTER_SECRET` AES-256-GCM key; no
 //!   plaintext secret reaches the store, a receipt, the journal or a log.
-//! - The pin manifest is written last, read back, and its immutable digest is
-//!   recorded as the `pin:manifest` journal effect. A replay loads the stored
-//!   manifest, verifies every object, and returns the same receipt.
+//! - The pin manifest is written last, read back, and its immutable digest,
+//!   location and namespace are recorded as the `pin:manifest` journal
+//!   locator. A replay loads the stored manifest, verifies every object, and
+//!   returns the same receipt. A complete manifest left by a crash before that
+//!   effect is validated and adopted, not overwritten.
 //! - The manifest states exactly what is restorable and what is not. Reads
 //!   are fence-bound, not a point-in-time snapshot. The command configures no
 //!   object-lock retention and never claims one.
@@ -66,8 +67,13 @@ const MAX_PIN_OBJECTS: u64 = 200_000;
 const MAX_PIN_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROTECTED_BYTES: usize = 64 * 1024 * 1024;
+/// `secrets::encrypt` writes version(1) + nonce(12) + tag(16) around the
+/// plaintext. Protected destination reads must allow that overhead.
+const PROTECTION_OVERHEAD: usize = 1 + 12 + 16;
+const MAX_PROTECTED_BLOB_BYTES: usize = MAX_PROTECTED_BYTES + PROTECTION_OVERHEAD;
+const MAX_SOURCE_KEY_BYTES: usize = 4096;
 /// Tenant and artifact namespaces that can never be an operator pin prefix.
-const TENANT_OBJECT_PREFIXES: &[&str] = &["fleets/", "git/", "outer/exports/"];
+const TENANT_OBJECT_PREFIXES: &[&str] = &["fleets/", "git/", "outer/"];
 
 /// Where the operator-owned pin goes. Read only from `OUTER_PIN_*`; never
 /// journaled, printed or included in a receipt.
@@ -182,6 +188,10 @@ impl PinConfig {
             prefix: self.prefix.clone(),
         }
     }
+}
+
+fn valid_source_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_SOURCE_KEY_BYTES && !key.chars().any(char::is_control)
 }
 
 fn validate_operator_prefix(prefix: &str) -> Result<(), String> {
@@ -634,6 +644,15 @@ pub async fn pin_native_app(
                 phase: op.phase.as_str().to_string(),
             });
         }
+        if app.slug != op.slug {
+            return Err(PinError::SourceChanged {
+                detail: format!(
+                    "app slug {:?} no longer matches the journal operation slug {:?}; \
+                     a first pin must use the recorded slug",
+                    app.slug, op.slug
+                ),
+            });
+        }
         let preflight = recorded_preflight(ctx.pool, operation_id).await?;
         if let Some(preflight) = preflight.as_ref() {
             require_same_location(destination, preflight)?;
@@ -652,6 +671,31 @@ pub async fn pin_native_app(
         }
         require_certified_source(ctx.pool, &app, &op).await?;
         require_zero_intents(ctx.pool, &app).await?;
+
+        // A crash can leave a complete manifest before its journal locator.
+        // Validate it exactly like a replay, then record the locator from the
+        // readback instead of copying the source again.
+        let manifest_key = destination_key(&namespace, "manifest.json");
+        let pre_listed = dest_store.list(&namespace).await?;
+        if pre_listed.iter().any(|key| key == &manifest_key) {
+            let receipt = adopt_orphan_manifest(
+                &ctx,
+                &app,
+                &dest_store,
+                destination,
+                &namespace,
+                operation_id,
+                &op,
+                &claim,
+                &manifest_key,
+            )
+            .await?;
+            return Ok(Pinned {
+                operation_id: operation_id.to_string(),
+                receipt,
+                replay: true,
+            });
+        }
 
         let inventory = source_inventory(ctx.source_store, &app.slug).await?;
         let git = read_git_wal(ctx.source_store, ctx.git, &app.slug, &inventory).await?;
@@ -685,8 +729,6 @@ pub async fn pin_native_app(
             ],
         );
         ensure_pin_key(&metadata_key)?;
-
-        ensure_pin_key(&metadata_key)?;
         let listed = dest_store.list(&namespace).await?;
         let resumed = preflight.is_some();
         if !listed.is_empty() && !resumed {
@@ -695,7 +737,7 @@ pub async fn pin_native_app(
                 detail: "the namespace holds objects from no recorded pin attempt".into(),
             });
         }
-        validate_partial_listing(&ctx, &namespace, &listed, &inventory).await?;
+        validate_partial_listing(&ctx, &namespace, &listed, &inventory, &app).await?;
         if !resumed {
             let preflight = PinPreflight {
                 endpoint: destination.endpoint.clone(),
@@ -834,6 +876,10 @@ pub async fn pin_native_app(
 
         bind_copied_bytes(&metadata, &objects)?;
 
+        // The stored Git WAL must still name exactly the copied manifest and
+        // bundles before the pin becomes publishable.
+        verify_git_wal(&dest_store, &git_view, &objects).await?;
+
         // Stability gate: re-list the source and re-read Git refs after the
         // copy. A changed key set or ref map fails before the manifest exists.
         let after = source_inventory(ctx.source_store, &app.slug).await?;
@@ -916,12 +962,8 @@ pub async fn pin_native_app(
         }
         // The manifest is the last write. A crash before it leaves a
         // resumable prefix; a crash after it leaves a verifiable pin.
-        let manifest_key = destination_key(&namespace, "manifest.json");
         ensure_pin_key(&manifest_key)?;
-        let manifest_headers = generated_headers(
-            "application/json",
-            &[("x-amz-meta-outer-native-pin-kind", "manifest")],
-        );
+        let manifest_headers = manifest_headers();
         let stored = dest_store
             .put_bytes(&manifest_key, &manifest_bytes, &manifest_headers)
             .await?;
@@ -1193,6 +1235,13 @@ fn receipt_from_manifest(
     }
 }
 
+fn manifest_headers() -> Vec<(String, String)> {
+    generated_headers(
+        "application/json",
+        &[("x-amz-meta-outer-native-pin-kind", "manifest")],
+    )
+}
+
 fn generated_headers(content_type: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
     let mut headers = vec![("content-type".to_string(), content_type.to_string())];
     for (name, value) in extra {
@@ -1331,7 +1380,7 @@ async fn copy_or_verify_source(
             )
             .await?;
             let (_, readback) = dest_store
-                .fetch_bounded_memory(&dest_key, MAX_PROTECTED_BYTES)
+                .fetch_bounded_memory(&dest_key, MAX_PROTECTED_BLOB_BYTES)
                 .await?;
             return Ok(object_from_fetched(
                 kind,
@@ -1348,7 +1397,7 @@ async fn copy_or_verify_source(
             .put_bytes(&dest_key, &ciphertext, &headers)
             .await?;
         let (_, readback) = dest_store
-            .fetch_bounded_memory(&dest_key, MAX_PROTECTED_BYTES)
+            .fetch_bounded_memory(&dest_key, MAX_PROTECTED_BLOB_BYTES)
             .await?;
         if readback.size != stored.size || readback.sha256 != stored.sha256 {
             return Err(PinError::ProtectedMismatch {
@@ -1444,7 +1493,7 @@ async fn verify_protected_existing(
     expected_headers: &[(String, String)],
 ) -> Result<(), PinError> {
     let (bytes, fetched) = store
-        .fetch_bounded_memory(key, MAX_PROTECTED_BYTES)
+        .fetch_bounded_memory(key, MAX_PROTECTED_BLOB_BYTES)
         .await
         .map_err(|error| PinError::ProtectedMismatch {
             key: key.to_string(),
@@ -1617,7 +1666,6 @@ fn validate_git_ref(
     kind: &str,
     reference: &crate::git::manifest::ManifestRef,
 ) -> Result<(), PinError> {
-    let expected_prefix = format!("git/{slug}/{kind}/");
     if reference.sha.len() < 40
         || reference.sha.len() > 64
         || !reference.sha.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1626,12 +1674,21 @@ fn validate_git_ref(
             detail: format!("the Git WAL {kind} tip is not a git object id"),
         });
     }
-    if !reference.bundle.starts_with(&expected_prefix)
-        || !reference.bundle.ends_with(".bundle")
-        || !valid_object_key(&reference.bundle)
-    {
+    let expected = match kind {
+        "main" => crate::git::manifest::bundle_key(slug, &reference.sha),
+        "preview" => crate::git::manifest::preview_bundle_key(slug, &reference.sha),
+        _ => {
+            return Err(PinError::SourceChanged {
+                detail: format!("the Git WAL {kind} reference has no known bundle key"),
+            })
+        }
+    };
+    if reference.bundle != expected {
         return Err(PinError::SourceChanged {
-            detail: format!("the Git WAL {kind} bundle key is not a {expected_prefix}*.bundle"),
+            detail: format!(
+                "the Git WAL {kind} bundle key {:?} is not the recorded {expected:?}",
+                reference.bundle
+            ),
         });
     }
     Ok(())
@@ -1800,7 +1857,7 @@ async fn source_inventory(
         if key.len() <= fleet.len() || !key.starts_with(&fleet) {
             continue;
         }
-        if !valid_object_key(&key) {
+        if !valid_source_key(&key) {
             return Err(PinError::Config(format!("unsafe source key {key:?}")));
         }
         let relative = key[fleet.len()..].to_string();
@@ -1836,10 +1893,18 @@ async fn source_inventory(
         if key.len() <= git_prefix.len() || !key.starts_with(&git_prefix) {
             continue;
         }
-        if !valid_object_key(&key) {
+        if !valid_source_key(&key) {
             return Err(PinError::Config(format!("unsafe Git WAL key {key:?}")));
         }
         inventory.insert(key, "git-wal");
+    }
+    if inventory.len() as u64 > MAX_PIN_OBJECTS {
+        return Err(PinError::Bounds {
+            detail: format!(
+                "{} filtered objects exceeds the {MAX_PIN_OBJECTS} bound",
+                inventory.len()
+            ),
+        });
     }
     Ok(inventory)
 }
@@ -1879,7 +1944,14 @@ fn kind_of(relative: &str) -> &'static str {
 }
 
 fn source_object_key(namespace: &str, source_key: &str, sha256: &str) -> String {
-    destination_key(namespace, &format!("objects/{source_key}/{sha256}"))
+    destination_key(
+        namespace,
+        &format!(
+            "objects/{}/{}",
+            super::export::store::sha256_hex(source_key.as_bytes()),
+            sha256
+        ),
+    )
 }
 
 async fn validate_partial_listing(
@@ -1887,9 +1959,19 @@ async fn validate_partial_listing(
     namespace: &str,
     listed: &[String],
     inventory: &BTreeMap<String, &'static str>,
+    app: &App,
 ) -> Result<(), PinError> {
     let metadata_key = destination_key(namespace, "metadata.json.enc");
     let manifest_key = destination_key(namespace, "manifest.json");
+    let by_hash: BTreeMap<String, &str> = inventory
+        .keys()
+        .map(|key| {
+            (
+                super::export::store::sha256_hex(key.as_bytes()),
+                key.as_str(),
+            )
+        })
+        .collect();
     for key in listed {
         if key == &metadata_key {
             continue;
@@ -1912,7 +1994,7 @@ async fn validate_partial_listing(
                 namespace: namespace.to_string(),
                 detail: format!("unplanned object {key:?}"),
             })?;
-        let (source_key, sha) = rest.rsplit_once('/').ok_or_else(|| PinError::Dirty {
+        let (source_hash, sha) = rest.rsplit_once('/').ok_or_else(|| PinError::Dirty {
             namespace: namespace.to_string(),
             detail: format!("unplanned object {key:?}"),
         })?;
@@ -1922,24 +2004,32 @@ async fn validate_partial_listing(
                 detail: format!("unplanned object {key:?}"),
             });
         }
-        if !inventory.contains_key(source_key) {
-            return Err(PinError::Dirty {
+        let source_key = by_hash
+            .get(source_hash)
+            .copied()
+            .ok_or_else(|| PinError::Dirty {
                 namespace: namespace.to_string(),
-                detail: format!("object {key:?} names a source key outside the inventory"),
-            });
-        }
-        let spool = spool_path(ctx.spool_dir, "partial-check");
-        let fetched = match ctx.source_store.fetch_to_file(source_key, &spool).await {
-            Ok(fetched) => fetched,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&spool).await;
-                return Err(error.into());
-            }
+                detail: format!("object {key:?} hashes no source key in the inventory"),
+            })?;
+        let fetched = if is_protected_key(&app.slug, source_key) {
+            ctx.source_store
+                .fetch_bounded_memory(source_key, MAX_PROTECTED_BYTES)
+                .await?
+                .1
+        } else {
+            let spool = spool_path(ctx.spool_dir, "partial-check");
+            let fetched = match ctx.source_store.fetch_to_file(source_key, &spool).await {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&spool).await;
+                    return Err(error.into());
+                }
+            };
+            let _ = tokio::fs::remove_file(&spool).await;
+            fetched
         };
-        let _ = tokio::fs::remove_file(&spool).await;
         if fetched.sha256 != sha {
-            return Err(PinError::Dirty {
-                namespace: namespace.to_string(),
+            return Err(PinError::SourceChanged {
                 detail: format!("object {key:?} is not the current source content"),
             });
         }
@@ -2039,6 +2129,77 @@ async fn require_zero_intents(pool: &SqlitePool, app: &App) -> Result<(), PinErr
     Ok(())
 }
 
+async fn adopt_orphan_manifest(
+    ctx: &PinContext<'_>,
+    app: &App,
+    store: &TransferStore,
+    destination: &PinDestination,
+    namespace: &str,
+    operation_id: &str,
+    op: &migration::Operation,
+    claim: &migration::Claim,
+    manifest_key: &str,
+) -> Result<PinReceipt, PinError> {
+    let (bytes, fetched) = store
+        .fetch_bounded(manifest_key, MAX_PIN_MANIFEST_BYTES)
+        .await
+        .map_err(|error| PinError::ManifestDamaged {
+            key: manifest_key.to_string(),
+            detail: format!("orphan pin manifest is unreadable: {error}"),
+        })?;
+    if fetched.header_map() != super::export::store::header_map(&manifest_headers()) {
+        return Err(PinError::ManifestDamaged {
+            key: manifest_key.to_string(),
+            detail: "the orphan pin manifest has the wrong headers".into(),
+        });
+    }
+    let manifest: PinManifest =
+        serde_json::from_slice(&bytes).map_err(|error| PinError::ManifestDamaged {
+            key: manifest_key.to_string(),
+            detail: format!("the orphan pin manifest does not parse: {error}"),
+        })?;
+    if manifest.format != PIN_FORMAT
+        || manifest.operation_id != op.operation_id
+        || manifest.app_id != app.id
+        || manifest.slug != op.slug
+        || manifest.destination != *destination
+    {
+        return Err(PinError::ManifestDamaged {
+            key: manifest_key.to_string(),
+            detail:
+                "the orphan pin manifest names a different format, operation, app, slug or location"
+                    .into(),
+        });
+    }
+    let locator = PinLocator {
+        endpoint: destination.endpoint.clone(),
+        bucket: destination.bucket.clone(),
+        prefix: destination.prefix.clone(),
+        namespace: namespace.to_string(),
+        manifest_key: manifest_key.to_string(),
+        app_id: app.id.clone(),
+        slug: op.slug.clone(),
+        operation_id: operation_id.to_string(),
+        manifest_sha256: fetched.sha256.clone(),
+        manifest_size: fetched.size,
+    };
+    let receipt = replay_pin(ctx, app, store, &locator, op).await?;
+    record_pin_locator(
+        ctx.pool,
+        operation_id,
+        claim,
+        destination,
+        namespace,
+        manifest_key,
+        &fetched.sha256,
+        fetched.size,
+        app,
+        op,
+    )
+    .await?;
+    Ok(receipt)
+}
+
 async fn recorded_pin(
     pool: &SqlitePool,
     operation_id: &str,
@@ -2115,7 +2276,7 @@ async fn record_pin_locator(
         namespace: namespace.to_string(),
         manifest_key: manifest_key.to_string(),
         app_id: app.id.clone(),
-        slug: app.slug.clone(),
+        slug: op.slug.clone(),
         operation_id: op.operation_id.clone(),
         manifest_sha256: manifest_sha256.to_string(),
         manifest_size,
@@ -2173,6 +2334,12 @@ async fn replay_pin(
             detail: "the stored manifest no longer matches the journal locator".into(),
         });
     }
+    if fetched.header_map() != super::export::store::header_map(&manifest_headers()) {
+        return Err(PinError::ManifestDamaged {
+            key: manifest_key,
+            detail: "the stored manifest headers changed".into(),
+        });
+    }
     let manifest: PinManifest =
         serde_json::from_slice(&bytes).map_err(|error| PinError::ManifestDamaged {
             key: manifest_key.clone(),
@@ -2182,7 +2349,8 @@ async fn replay_pin(
         || manifest.operation_id != locator.operation_id
         || manifest.app_id != locator.app_id
         || manifest.app_id != app.id
-        || manifest.slug != op.slug
+        || manifest.slug != locator.slug
+        || locator.slug != op.slug
         || manifest.destination.endpoint != locator.endpoint
         || manifest.destination.bucket != locator.bucket
         || manifest.destination.prefix != locator.prefix
@@ -2244,7 +2412,7 @@ async fn verify_entry(
     store: &TransferStore,
     entry: &PinObject,
 ) -> Result<(), PinError> {
-    if entry.size > MAX_PROTECTED_BYTES as u64 && entry.protection.is_some() {
+    if entry.size > MAX_PROTECTED_BLOB_BYTES as u64 && entry.protection.is_some() {
         return Err(PinError::ProtectedMismatch {
             key: entry.key.clone(),
             detail: "protected object exceeds the bounded read limit".into(),
@@ -2252,7 +2420,7 @@ async fn verify_entry(
     }
     if entry.protection.is_some() {
         let (bytes, fetched) = store
-            .fetch_bounded_memory(&entry.key, MAX_PROTECTED_BYTES)
+            .fetch_bounded_memory(&entry.key, MAX_PROTECTED_BLOB_BYTES)
             .await
             .map_err(|error| PinError::ProtectedMismatch {
                 key: entry.key.clone(),

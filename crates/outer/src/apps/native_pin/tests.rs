@@ -461,6 +461,20 @@ fn manifest_key(fx: &Fixture) -> String {
     )
 }
 
+async fn remove_effect_for_crash_test(fx: &Fixture, effect: &str) {
+    // Production is append-only; a crash leaves the row absent instead.
+    sqlx::query("DROP TRIGGER IF EXISTS app_migration_effect_append_only_delete")
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2")
+        .bind(&fx.operation.operation_id)
+        .bind(effect)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+}
+
 async fn recorded_locator(fx: &Fixture) -> PinLocator {
     let detail: String = sqlx::query_scalar(
         "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
@@ -779,9 +793,10 @@ async fn an_interrupted_copy_resumes_and_verifies_existing_objects() {
     let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
     let hello_sha = super::super::export::store::sha256_hex(b"hello");
-    let failing = destination_key(
+    let failing = source_object_key(
         &namespace,
-        &format!("objects/fleets/groceries/r2/default/hello.txt/{hello_sha}"),
+        "fleets/groceries/r2/default/hello.txt",
+        &hello_sha,
     );
     fx.dest
         .memory_state()
@@ -1230,9 +1245,10 @@ async fn a_partial_pin_cannot_resume_under_a_different_location() {
     let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
     let hello_sha = super::super::export::store::sha256_hex(b"hello");
-    let failing = destination_key(
+    let failing = source_object_key(
         &namespace,
-        &format!("objects/fleets/groceries/r2/default/hello.txt/{hello_sha}"),
+        "fleets/groceries/r2/default/hello.txt",
+        &hello_sha,
     );
     fx.dest
         .memory_state()
@@ -1290,12 +1306,10 @@ async fn replay_uses_the_recorded_locator_after_a_tenant_rename() {
 async fn source_objects_are_content_addressed_and_verified_on_resume() {
     let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
-    let failing = destination_key(
+    let failing = source_object_key(
         &namespace,
-        &format!(
-            "objects/fleets/groceries/r2/default/hello.txt/{}",
-            super::super::export::store::sha256_hex(b"hello")
-        ),
+        "fleets/groceries/r2/default/hello.txt",
+        &super::super::export::store::sha256_hex(b"hello"),
     );
     fx.dest
         .memory_state()
@@ -1337,12 +1351,10 @@ async fn source_objects_are_content_addressed_and_verified_on_resume() {
 async fn a_foreign_object_in_a_partial_namespace_is_refused() {
     let fx = fixture(true).await;
     let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
-    let failing = destination_key(
+    let failing = source_object_key(
         &namespace,
-        &format!(
-            "objects/fleets/groceries/r2/default/hello.txt/{}",
-            super::super::export::store::sha256_hex(b"hello")
-        ),
+        "fleets/groceries/r2/default/hello.txt",
+        &super::super::export::store::sha256_hex(b"hello"),
     );
     fx.dest
         .memory_state()
@@ -1399,4 +1411,218 @@ async fn lifecycle_policy_and_cron_are_in_the_metadata_snapshot() {
     assert_eq!(metadata.lifecycle.cron.len(), 1);
     assert_eq!(metadata.lifecycle.cron[0].expr, "*/5 * * * *");
     assert_eq!(metadata.lifecycle.cron[0].next_at, 1700000300000);
+}
+
+#[tokio::test]
+async fn protected_resume_validation_never_touches_the_spool() {
+    let fx = fixture(true).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let source_key = "fleets/groceries/fleet/peer-auth.json";
+    let (_, fetched) = fx
+        .source
+        .fetch_bounded_memory(source_key, 1024 * 1024)
+        .await
+        .unwrap();
+    let listed = vec![source_object_key(&namespace, source_key, &fetched.sha256)];
+    let inventory = source_inventory(&fx.source, "groceries").await.unwrap();
+    let spool = fx.spool_dir.with_extension("not-a-directory");
+    std::fs::write(&spool, b"x").unwrap();
+    let ctx = PinContext {
+        spool_dir: &spool,
+        ..ctx(&fx)
+    };
+    validate_partial_listing(&ctx, &namespace, &listed, &inventory, &fx.app)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_orphan_completed_manifest_is_adopted_after_the_effect_is_lost() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    remove_effect_for_crash_test(&fx, MANIFEST_EFFECT).await;
+    remove_effect_for_crash_test(&fx, PREFLIGHT_EFFECT).await;
+    let adopted = pin(&fx).await.unwrap();
+    assert!(adopted.replay);
+    let locator = recorded_locator(&fx).await;
+    assert_eq!(locator.manifest_sha256, adopted.receipt.manifest_sha256);
+    assert_eq!(locator.manifest_key, adopted.receipt.manifest_key);
+}
+
+#[tokio::test]
+async fn an_orphan_manifest_that_fails_validation_is_refused() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    remove_effect_for_crash_test(&fx, MANIFEST_EFFECT).await;
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let manifest_key = destination_key(&namespace, "manifest.json");
+    let state = fx.dest.memory_state();
+    let mut state = state.lock().unwrap();
+    let headers = state.objects.get_mut(&manifest_key).unwrap().1.clone();
+    state
+        .objects
+        .insert(manifest_key, (b"not-a-manifest".to_vec(), headers));
+    drop(state);
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::ManifestDamaged { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_replayed_manifest_must_keep_its_pin_headers() {
+    let fx = fixture(true).await;
+    pin(&fx).await.unwrap();
+    let namespace = pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id);
+    let manifest_key = destination_key(&namespace, "manifest.json");
+    let state = fx.dest.memory_state();
+    let mut state = state.lock().unwrap();
+    state.objects.get_mut(&manifest_key).unwrap().1.clear();
+    drop(state);
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::ManifestDamaged { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn a_source_key_with_s3_punctuation_is_hashed_in_the_pin() {
+    let fx = fixture(true).await;
+    let source_key = "fleets/groceries/r2/default/a?b#c.txt";
+    fx.source
+        .put_bytes(source_key, b"punctuated", &json_headers())
+        .await
+        .unwrap();
+    pin(&fx).await.unwrap();
+    let manifest = manifest(&fx);
+    let object = manifest
+        .objects
+        .iter()
+        .find(|object| object.source_key.as_deref() == Some(source_key))
+        .unwrap();
+    assert!(!object.key.contains("a?b#c"));
+    assert_eq!(
+        object.key,
+        source_object_key(
+            &pin_namespace(&fx.destination, &fx.app.slug, &fx.operation.operation_id),
+            source_key,
+            &object.sha256
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_first_pin_after_a_rename_is_refused_before_any_write() {
+    let fx = fixture(true).await;
+    sqlx::query("UPDATE app SET slug = 'pantry' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let renamed = crate::apps::get_by_id(&fx.pool, &fx.app.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = pin_native_app(
+        ctx(&fx),
+        &renamed,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn the_git_bundle_must_equal_the_recorded_bundle_key() {
+    let fx = fixture(true).await;
+    let source_key = "git/groceries/MANIFEST.json";
+    let (bytes, _) = fx
+        .source
+        .fetch_bounded_memory(source_key, 1024 * 1024)
+        .await
+        .unwrap();
+    let mut manifest: crate::git::manifest::Manifest = serde_json::from_slice(&bytes).unwrap();
+    let main = manifest.main.as_mut().unwrap();
+    let wrong = format!("git/groceries/main/{}.bundle", "0".repeat(40));
+    fx.source
+        .put_bytes(&wrong, b"not-a-bundle", &json_headers())
+        .await
+        .unwrap();
+    main.bundle = wrong;
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    fx.source
+        .put_bytes(source_key, &bytes, &json_headers())
+        .await
+        .unwrap();
+    let error = pin(&fx).await.unwrap_err();
+    assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
+    assert_eq!(fx.dest.put_count(), 0);
+}
+
+#[tokio::test]
+async fn replay_works_after_rename_and_activation_together() {
+    let fx = fixture(true).await;
+    let first = pin(&fx).await.unwrap();
+    sqlx::query("UPDATE app SET slug = 'pantry' WHERE id = ?1")
+        .bind(&fx.app.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let claim = migration::claim(
+        &fx.pool,
+        &fx.operation.operation_id,
+        "test-completer",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    for phase in [
+        migration::Phase::Imported,
+        migration::Phase::Activated,
+        migration::Phase::Completed,
+    ] {
+        migration::transition(
+            &fx.pool,
+            &fx.operation.operation_id,
+            &claim,
+            phase,
+            Some("test activation"),
+        )
+        .await
+        .unwrap();
+    }
+    migration::release_claim(&fx.pool, &fx.operation.operation_id, &claim)
+        .await
+        .unwrap();
+    let renamed = crate::apps::get_by_id(&fx.pool, &fx.app.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let replay = pin_native_app(
+        ctx(&fx),
+        &renamed,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+    )
+    .await
+    .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.receipt, first.receipt);
+}
+
+#[test]
+fn the_whole_outer_root_is_reserved() {
+    for prefix in [
+        "outer",
+        "outer/exports",
+        "outer/backups",
+        "outer/state",
+        "outer/state/native-pins",
+    ] {
+        assert!(
+            validate_operator_prefix(prefix).is_err(),
+            "{prefix:?} must be reserved"
+        );
+    }
 }
