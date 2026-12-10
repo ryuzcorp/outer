@@ -38,6 +38,7 @@ const USAGE: &str = "usage:
   outer account pro EMAIL
   outer admin app export SLUG [--operation UUID] [--receipt FILE]
   outer admin app unfence --operation UUID
+  outer admin app rollback --operation UUID
   outer admin platform SLUG native|noite
   outer state adopt-lineage --expect-instance ID
   outer state release-backup --sha SHA
@@ -118,6 +119,10 @@ async fn main() -> ExitCode {
         ["admin", "app", "unfence", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
             run(move |config| admin_app_unfence(config, rest)).await
+        }
+        ["admin", "app", "rollback", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
+            run(move |config| admin_app_rollback(config, rest)).await
         }
         ["admin", "platform", slug, direction] => {
             let (slug, direction) = (slug.to_string(), direction.to_string());
@@ -934,6 +939,12 @@ async fn admin_app_export(config: Config, slug: String, args: Vec<String>) -> an
         );
     }
     eprintln!(
+        "warning: the source stays fenced at `exported` and answers 503 until the \
+         destination is activated or `outer admin app rollback --operation {}` \
+         returns it to service",
+        exported.operation_id
+    );
+    eprintln!(
         "snapshot.atomic=false: fence-bound reads, not a point-in-time snapshot; \
          re-verify the destination before cutover"
     );
@@ -961,6 +972,43 @@ async fn admin_app_unfence(config: Config, args: Vec<String>) -> anyhow::Result<
     std::fs::create_dir_all(&config.data_dir)?;
     let pool = outer::db::open(&config.db_path()).await?;
     let result = outer::apps::migration::unfence_terminal(&pool, &operation).await;
+    pool.close().await;
+    let op = result?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "operation_id": op.operation_id,
+            "app_id": op.app_id,
+            "slug": op.slug,
+            "phase": op.phase.as_str(),
+            "fenced": false,
+        })
+    );
+    Ok(())
+}
+
+/// `outer admin app rollback --operation UUID`: abort a **successful** export
+/// (`exported`) instead of importing it. Transitions `exported ->
+/// rolled_back` through the journal's one-step machine under a claim (taking
+/// over an expired owner), then clears the fence with the normal marker CAS
+/// so the source serves again. Refused for `completed` (the source was moved)
+/// and any other phase; a live owner is protected (retry after release or
+/// expiry).
+async fn admin_app_rollback(config: Config, args: Vec<String>) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let mut operation: Option<String> = None;
+    let mut words = args.into_iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--operation" => operation = Some(words.next().context("--operation needs a UUID")?),
+            other => anyhow::bail!("unknown flag {other:?} for `admin app rollback`"),
+        }
+    }
+    let operation = operation.context("`admin app rollback` requires --operation UUID")?;
+    std::fs::create_dir_all(&config.data_dir)?;
+    let pool = outer::db::open(&config.db_path()).await?;
+    let instance = format!("rollback-{}", std::process::id());
+    let result = outer::apps::migration::rollback_exported(&pool, &operation, &instance).await;
     pool.close().await;
     let op = result?;
     println!(

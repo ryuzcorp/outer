@@ -41,7 +41,9 @@ Migration `0014_app_migration_journal.sql` adds:
   fence now belongs to a newer operation; another live operation also blocks
   it. A live draft that has not fenced yet does not block the clear.
   `completed` keeps the source fenced.
-- A live operation clears its own fence under its claim (rollback). A
+- A live operation clears its own fence under its claim (rollback). An
+  `exported` operation is aborted with `outer admin app rollback --operation
+  UUID` (one-step transition to `rolled_back`, then the same clear CAS). A
   terminal operation with no live claim (the export process is gone) is
   cleared with `outer admin app unfence --operation UUID`, which re-checks
   the marker identity, the absence of another live fenced operation and a
@@ -141,10 +143,21 @@ different destination is refused. The receipt's `fenceId` is
 ### Rollback
 
 Rollback means leaving the source serving: do **not** delete source data. The
-source stays fenced/stopped until an operator clears it with the journal's
-explicit CAS after deciding not to continue. `completed` never reopens the
-source; a terminal `failed`/`rolled_back` still needs an explicit clear
-(see below). There is no automatic replay and no silent promotion back.
+source stays fenced until an operator aborts the operation, and every fenced
+app answers 503 and is never woken (see the invariants), so an exported app is
+offline until then.
+
+- **A successful export (`exported`) that will not be imported** is aborted
+  with `outer admin app rollback --operation <uuid>`. It moves the journal
+  `exported -> rolled_back` through the normal one-step transition (taking
+  over an expired owner; a live owner is refused), clears the marker with the
+  same CAS and event as any fence clear, and the source serves again. It
+  refuses `completed` (the source was moved) and any other phase; retrying is
+  safe and finishes a clear that crashed midway.
+- **A failed operation** (`failed`/`rolled_back`, no live owner) is returned to
+  service with `outer admin app unfence --operation <uuid>` (see below).
+- `completed` never reopens the source. There is no automatic replay and no
+  silent promotion back.
 
 ### Known seam before a real move
 

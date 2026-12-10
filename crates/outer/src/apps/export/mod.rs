@@ -20,6 +20,10 @@
 //!   operation may find only objects this operation planned, verifies each
 //!   before reusing it, and never re-uploads an object that still matches.
 //! - Secret values are never read, copied or logged. Only names travel.
+//! - The source stays fenced after a successful export: every request answers
+//!   503 until an importer activates it or an operator aborts the operation
+//!   (`outer admin app rollback`). The export releases its journal claim on
+//!   exit so that abort does not wait out the claim TTL.
 //! - A terminal receipt is returned verbatim on replay after the destination
 //!   manifest is fetched and verified against it; a replay reads no source
 //!   object and uploads nothing.
@@ -234,11 +238,17 @@ pub async fn export_native_app(
     )
     .await
     {
-        Ok(receipt) => Ok(Exported {
-            operation_id: op_id,
-            receipt,
-            replay: false,
-        }),
+        Ok(receipt) => {
+            // Stop owning the operation: the CLI exits after this call, and
+            // an operator must not have to wait out the claim TTL before
+            // `admin app rollback` (or a resume) can take it over.
+            let _ = crate::apps::migration::release_claim(ctx.pool, &op_id, &claim).await;
+            Ok(Exported {
+                operation_id: op_id,
+                receipt,
+                replay: false,
+            })
+        }
         Err(error) => {
             // A failed phase must be recorded while the claim is live. The
             // fence is deliberately not cleared here: the runbook owns that.
@@ -252,6 +262,7 @@ pub async fn export_native_app(
                     "could not record the failed export phase"
                 );
             }
+            let _ = crate::apps::migration::release_claim(ctx.pool, &op_id, &claim).await;
             Err(error)
         }
     }

@@ -1214,6 +1214,155 @@ pub async fn unfence_terminal(
         .ok_or_else(|| UnfenceError::NotFound(operation_id.to_string()))
 }
 
+/// Give up this instance's claim without a takeover: the operation becomes
+/// unowned (its generation stays, so a later [`claim`] reports
+/// [`ClaimError::StaleOwner`] and an explicit [`takeover`] can proceed). The
+/// export CLI calls this when it stops driving an operation, so an operator
+/// does not have to wait out the claim TTL before a rollback.
+pub async fn release_claim(
+    pool: &SqlitePool,
+    operation_id: &str,
+    claim: &Claim,
+) -> anyhow::Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE app_migration SET owner_instance_id = NULL, owner_heartbeat_at = NULL, \
+         owner_expires_at = NULL WHERE operation_id = ?1 AND owner_instance_id = ?2 \
+         AND owner_generation = ?3",
+    )
+    .bind(operation_id)
+    .bind(&claim.instance_id)
+    .bind(claim.generation)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(updated == 1)
+}
+
+/// Why an exported abort was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum RollbackError {
+    #[error("operation {0:?} does not exist")]
+    NotFound(String),
+    #[error("operation {0:?} completed; the source was moved and cannot roll back")]
+    SourceMoved(String),
+    #[error("operation {operation_id:?} is {phase}; only an exported operation can roll back")]
+    NotExported { operation_id: String, phase: Phase },
+    #[error("app {app_id:?} is fenced by operation {operation_id:?}, not this one")]
+    FencedByAnother {
+        app_id: String,
+        operation_id: String,
+    },
+    #[error(
+        "operation {0:?} is still owned by a live process; release it or retry after its lease expires"
+    )]
+    OperationLive(String),
+    #[error("app {app_id:?} still has {count} live write lease(s); wait for the drain")]
+    LeasesActive { app_id: String, count: u64 },
+    #[error(transparent)]
+    Claim(#[from] ClaimError),
+    #[error(transparent)]
+    Transition(#[from] TransitionError),
+    #[error(transparent)]
+    Unfence(#[from] UnfenceError),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl From<sqlx::Error> for RollbackError {
+    fn from(err: sqlx::Error) -> Self {
+        RollbackError::Internal(err.into())
+    }
+}
+
+/// Abort a successful export: `exported -> rolled_back`, then clear the
+/// fence so the source serves again. This is the one shipped way back from a
+/// certified artifact that will not be imported (there is no activation
+/// yet); `completed` stays fenced for good and is refused.
+///
+/// The transition stays the journal's one-step machine. The caller's own
+/// claim is used when free; an expired owner is replaced by the explicit
+/// [`takeover`] CAS (which never advances a phase). The fence clear is the
+/// same marker CAS [`clear_fence`] uses, under that live claim, with its
+/// event. Retrying after a crash between the two steps finds the operation
+/// `rolled_back` and finishes the clear through [`unfence_terminal`].
+pub async fn rollback_exported(
+    pool: &SqlitePool,
+    operation_id: &str,
+    instance_id: &str,
+) -> Result<Operation, RollbackError> {
+    const TTL: Duration = Duration::from_secs(60);
+    let op = get(pool, operation_id)
+        .await?
+        .ok_or_else(|| RollbackError::NotFound(operation_id.to_string()))?;
+    match op.phase {
+        Phase::Completed => return Err(RollbackError::SourceMoved(operation_id.to_string())),
+        Phase::RolledBack => {
+            // A retry after a crash between the transition and the clear:
+            // finish the clear (idempotent when the marker is already open).
+            return match unfence_terminal(pool, operation_id).await {
+                Ok(op) => Ok(op),
+                Err(UnfenceError::NotFenced { .. }) => get(pool, operation_id)
+                    .await?
+                    .ok_or_else(|| RollbackError::NotFound(operation_id.to_string())),
+                Err(error) => Err(error.into()),
+            };
+        }
+        Phase::Exported => {}
+        phase => {
+            return Err(RollbackError::NotExported {
+                operation_id: operation_id.to_string(),
+                phase,
+            })
+        }
+    }
+    let marker: (String, Option<String>) =
+        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
+            .bind(&op.app_id)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| RollbackError::NotFound(operation_id.to_string()))?;
+    if marker.0 == "complete" {
+        return Err(RollbackError::SourceMoved(operation_id.to_string()));
+    }
+    if marker.0 != "none" && marker.1.as_deref() != Some(operation_id) {
+        return Err(RollbackError::FencedByAnother {
+            app_id: op.app_id.clone(),
+            operation_id: marker.1.unwrap_or_default(),
+        });
+    }
+    let count = active_lease_count(pool, &op.app_id).await?;
+    if count > 0 {
+        return Err(RollbackError::LeasesActive {
+            app_id: op.app_id.clone(),
+            count,
+        });
+    }
+    let claim = match claim(pool, operation_id, instance_id, TTL).await {
+        Ok(claim) => claim,
+        // The export process released its claim, or died before it expired:
+        // take it over explicitly and then use the normal one-step machine.
+        Err(ClaimError::StaleOwner { generation }) => {
+            takeover(pool, operation_id, instance_id, generation, TTL).await?
+        }
+        Err(ClaimError::Held { .. }) => {
+            return Err(RollbackError::OperationLive(operation_id.to_string()))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    transition(
+        pool,
+        operation_id,
+        &claim,
+        Phase::RolledBack,
+        Some("exported artifact abandoned by the operator; the source serves again"),
+    )
+    .await?;
+    // The fence clear is the same CAS and event as a normal rollback clear;
+    // the claim is live and the phase is now terminal-but-owned.
+    let cleared = clear_fence(pool, operation_id, &claim).await?;
+    Ok(cleared)
+}
+
 /// Record the staged manifest digest (64 hex characters, typically SHA-256)
 /// before the operation imports it. Refused on terminal rows.
 pub async fn set_manifest_digest(
@@ -3126,5 +3275,248 @@ mod tests {
             .unwrap();
         unfence_terminal(&fx.pool, &op.operation_id).await.unwrap();
         let _ = claim;
+    }
+
+    async fn exported_op(pool: &SqlitePool) -> (Operation, Claim) {
+        let (op, claim) = owned(pool, "app1").await;
+        let op = set_fence(pool, &op.operation_id, &claim).await.unwrap();
+        let op = request_stop(pool, &op.operation_id, &claim).await.unwrap();
+        complete_stop(pool, &op.operation_id, Some(0), "certified stop")
+            .await
+            .unwrap();
+        let op = transition(
+            pool,
+            &op.operation_id,
+            &claim,
+            Phase::Stopped,
+            Some("stopped"),
+        )
+        .await
+        .unwrap();
+        let op = transition(
+            pool,
+            &op.operation_id,
+            &claim,
+            Phase::Exported,
+            Some("exported"),
+        )
+        .await
+        .unwrap();
+        (op, claim)
+    }
+
+    async fn marker(pool: &SqlitePool) -> (String, Option<String>) {
+        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = 'app1'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rollback_from_exported_restores_serving_and_admission() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = exported_op(&fx.pool).await;
+        // The export CLI released its claim when it exited; the operator can
+        // roll back without waiting out the TTL.
+        assert!(release_claim(&fx.pool, &op.operation_id, &claim)
+            .await
+            .unwrap());
+
+        let rolled = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap();
+        assert_eq!(rolled.phase, Phase::RolledBack);
+        assert_eq!(marker(&fx.pool).await, ("none".to_string(), None));
+        assert!(matches!(
+            admission(&fx.pool, "app1").await.unwrap(),
+            Some(Admission::Open)
+        ));
+        // A deploy could take a lease again: the source serves.
+        assert!(acquire_write_lease(
+            &fx.pool,
+            "app1",
+            None,
+            "deploy",
+            "deploy",
+            Duration::from_secs(30)
+        )
+        .await
+        .is_ok());
+        let seen = events(&fx.pool, &op.operation_id).await.unwrap();
+        let details: Vec<&str> = seen
+            .iter()
+            .filter_map(|event| event.detail.as_deref())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("abandoned by the operator")),
+            "the rollback is journaled: {details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("fence cleared")),
+            "the clear is journaled: {details:?}"
+        );
+        assert_eq!(
+            seen.last().map(|event| event.phase),
+            Some(Phase::RolledBack)
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_completed_and_other_phases() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = exported_op(&fx.pool).await;
+        for next in [Phase::Imported, Phase::Activated, Phase::Completed] {
+            transition(&fx.pool, &op.operation_id, &claim, next, Some("cutover"))
+                .await
+                .unwrap();
+        }
+        let err = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RollbackError::SourceMoved(_)), "{err}");
+        assert_eq!(marker(&fx.pool).await.0, "complete");
+
+        // A failed operation is not an exported abort (unfence handles it).
+        seed_app(&fx.pool, "app2", 10002).await;
+        let (op2, claim2) = owned(&fx.pool, "app2").await;
+        let op2 = set_fence(&fx.pool, &op2.operation_id, &claim2)
+            .await
+            .unwrap();
+        fail(&fx.pool, &op2.operation_id, &claim2, "broke")
+            .await
+            .unwrap();
+        let err = rollback_exported(&fx.pool, &op2.operation_id, "operator-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RollbackError::NotExported { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rollback_refuses_a_live_owner_a_foreign_fence_and_live_leases() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, _claim) = exported_op(&fx.pool).await;
+        // The export process still owns the operation.
+        let err = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RollbackError::OperationLive(_)), "{err}");
+
+        // Another fence owns the marker (a newer operation).
+        release_claim(
+            &fx.pool,
+            &op.operation_id,
+            &Claim {
+                instance_id: String::new(),
+                generation: 0,
+                expires_at: 0,
+            },
+        )
+        .await
+        .unwrap();
+        // The real release happened above; force the marker to another owner.
+        sqlx::query("UPDATE app SET migration_operation_id = 'someone-else' WHERE id = 'app1'")
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let err = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RollbackError::FencedByAnother { .. }),
+            "{err}"
+        );
+        sqlx::query("UPDATE app SET migration_operation_id = ?1 WHERE id = 'app1'")
+            .bind(&op.operation_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        // A live lease holds admission open.
+        sqlx::query(
+            "INSERT INTO app_write_lease (id, app_id, operation_id, instance_id, purpose, \
+             acquired_at, heartbeat_at, expires_at) VALUES ('lease1', 'app1', NULL, 'i', 'deploy', 0, 0, ?1)",
+        )
+        .bind(now_ms() + 60_000)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let err = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RollbackError::LeasesActive { count: 1, .. }),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_is_idempotent_and_finishes_a_crashed_clear() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        let (op, claim) = exported_op(&fx.pool).await;
+        release_claim(&fx.pool, &op.operation_id, &claim)
+            .await
+            .unwrap();
+        rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap();
+        // Retry after a successful rollback: same phase, no error, fence open.
+        let again = rollback_exported(&fx.pool, &op.operation_id, "operator-1")
+            .await
+            .unwrap();
+        assert_eq!(again.phase, Phase::RolledBack);
+        assert_eq!(marker(&fx.pool).await, ("none".to_string(), None));
+
+        // Crash between the transition and the clear: the retry finishes the
+        // clear through the terminal unfence path (the owner is gone).
+        seed_app(&fx.pool, "app2", 10002).await;
+        let (op2, claim2) = owned(&fx.pool, "app2").await;
+        let op2 = set_fence(&fx.pool, &op2.operation_id, &claim2)
+            .await
+            .unwrap();
+        complete_stop(&fx.pool, &op2.operation_id, Some(0), "certified")
+            .await
+            .unwrap();
+        let op2 = transition(&fx.pool, &op2.operation_id, &claim2, Phase::Stopped, None)
+            .await
+            .unwrap();
+        let op2 = transition(&fx.pool, &op2.operation_id, &claim2, Phase::Exported, None)
+            .await
+            .unwrap();
+        transition(
+            &fx.pool,
+            &op2.operation_id,
+            &claim2,
+            Phase::RolledBack,
+            Some("crashed after the transition"),
+        )
+        .await
+        .unwrap();
+        release_claim(&fx.pool, &op2.operation_id, &claim2)
+            .await
+            .unwrap();
+        let (state,): (String,) =
+            sqlx::query_as("SELECT migration_state FROM app WHERE id = 'app2'")
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "migrating", "the crash left the fence set");
+        let finished = rollback_exported(&fx.pool, &op2.operation_id, "operator-1")
+            .await
+            .unwrap();
+        assert_eq!(finished.phase, Phase::RolledBack);
+        let (state,): (String,) =
+            sqlx::query_as("SELECT migration_state FROM app WHERE id = 'app2'")
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "none");
     }
 }
