@@ -19,8 +19,9 @@ Migration `0014_app_migration_journal.sql` adds:
 ## Invariants
 
 - A partial unique index allows **one nonterminal operation per app**.
-  Re-creating with the same `operation_id` (or with no id) resumes the row;
-  a different id while one is live is refused.
+  Re-creating with the same `operation_id` resumes the row (even while
+  fenced); any other create while the marker is not `none` is refused, and a
+  different id on an app with a live unfenced draft is refused.
 - Phases move one step: `started -> fenced -> stopped -> exported -> imported
   -> activated -> completed`. `rolled_back` and `failed` are terminal from any
   active phase. The Rust machine and a SQLite trigger enforce the same edges;
@@ -37,7 +38,8 @@ Migration `0014_app_migration_journal.sql` adds:
   `rolled_back` or `failed`. It is one CAS on the exact
   `app.migration_operation_id`, so a retried clear cannot reopen an app whose
   fence now belongs to a newer operation; another live operation also blocks
-  it. `completed` keeps the source fenced.
+  it. A live draft that has not fenced yet does not block the clear.
+  `completed` keeps the source fenced.
 
 ## Inspect (read-only)
 

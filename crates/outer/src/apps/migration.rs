@@ -283,6 +283,14 @@ pub enum CreateError {
         app_id: String,
         existing_app_id: String,
     },
+    #[error(
+        "app {app_id:?} has migration operation {operation_id:?} fenced; \
+         resume that operation by id or clear its fence first"
+    )]
+    Fenced {
+        app_id: String,
+        operation_id: Option<String>,
+    },
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -302,11 +310,13 @@ pub async fn create(
     spec: &NewOperation<'_>,
     operation_id: Option<&str>,
 ) -> Result<Operation, CreateError> {
-    let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM app WHERE id = ?1")
-        .bind(spec.app_id)
-        .fetch_optional(pool)
-        .await?;
-    let Some(slug) = slug else {
+    let app: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT slug, migration_state, migration_operation_id FROM app WHERE id = ?1",
+    )
+    .bind(spec.app_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((slug, marker_state, marker_operation)) = app else {
         return Err(CreateError::UnknownApp(spec.app_id.to_string()));
     };
     if !spec.dest_labels.is_object() {
@@ -324,6 +334,15 @@ pub async fn create(
             }
             return Ok(existing);
         }
+    }
+    // A replay by id above is idempotent even while fenced; anything else must
+    // not start while the admission marker is set. A marker of `none` allows a
+    // live unfenced draft to be resumed even when a terminal row also exists.
+    if marker_state != "none" {
+        return Err(CreateError::Fenced {
+            app_id: spec.app_id.to_string(),
+            operation_id: marker_operation,
+        });
     }
     if let Some(existing) = resume_by_app(pool, spec.app_id).await? {
         if let Some(id) = operation_id {
@@ -955,9 +974,24 @@ pub async fn clear_fence(
     if !matches!(op.phase, Phase::RolledBack | Phase::Failed) {
         return Err(TransitionError::FenceNotClearable { phase: op.phase });
     }
+    let marker: (String, Option<String>) =
+        sqlx::query_as("SELECT migration_state, migration_operation_id FROM app WHERE id = ?1")
+            .bind(&op.app_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if marker.0 == "none" {
+        // Nothing is fenced: a terminal op clearing again is an idempotent
+        // no-op, including when an unfenced live draft exists alongside it.
+        tx.commit().await?;
+        return get(pool, operation_id)
+            .await?
+            .ok_or_else(|| TransitionError::NotFound(operation_id.to_string()));
+    }
     // One compare-and-swap on the exact operation that owns the marker. A
     // retried clear from an older operation fails here once a newer operation
-    // has fenced the app, so it can never reopen admission.
+    // has fenced the app, so it can never reopen admission. Another live op
+    // that has not fenced yet does not block the clear (it cannot own the
+    // marker until it fences).
     let cleared = sqlx::query(
         "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
          WHERE id = ?1 AND migration_state <> 'none' \
@@ -965,7 +999,8 @@ pub async fn clear_fence(
          AND EXISTS (SELECT 1 FROM app_migration m WHERE m.operation_id = ?2 \
                      AND m.app_id = app.id AND m.phase IN ('rolled_back', 'failed')) \
          AND NOT EXISTS (SELECT 1 FROM app_migration other WHERE other.app_id = app.id \
-                         AND other.phase NOT IN ('completed', 'rolled_back', 'failed'))",
+                         AND other.phase NOT IN ('completed', 'rolled_back', 'failed') \
+                         AND other.fence_epoch IS NOT NULL)",
     )
     .bind(&op.app_id)
     .bind(operation_id)
@@ -1596,6 +1631,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clearing_a_terminal_operation_ignores_an_unfenced_live_draft() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        seed_app(&fx.pool, "app2", 10002).await;
+
+        // A never fenced: clearing it is an idempotent no-op and must not
+        // block a live unfenced draft.
+        let (a, claim_a) = owned(&fx.pool, "app1").await;
+        transition(&fx.pool, &a.operation_id, &claim_a, Phase::RolledBack, None)
+            .await
+            .unwrap();
+        let (b, claim_b) = owned(&fx.pool, "app1").await;
+        clear_fence(&fx.pool, &a.operation_id, &claim_a)
+            .await
+            .unwrap();
+        assert_eq!(
+            admission(&fx.pool, "app1").await.unwrap(),
+            Some(Admission::Open)
+        );
+        set_fence(&fx.pool, &b.operation_id, &claim_b)
+            .await
+            .unwrap();
+
+        // A fenced-and-rolled-back op with a live unfenced draft: the old
+        // predicate dead-ended here (clear blocked by the draft, fence blocked
+        // by A's marker).
+        let (a2, claim_a2) = owned(&fx.pool, "app2").await;
+        set_fence(&fx.pool, &a2.operation_id, &claim_a2)
+            .await
+            .unwrap();
+        transition(
+            &fx.pool,
+            &a2.operation_id,
+            &claim_a2,
+            Phase::RolledBack,
+            None,
+        )
+        .await
+        .unwrap();
+        let raw_b = "00000000-0000-4000-8000-0000000000bb";
+        sqlx::query(
+            "INSERT INTO app_migration (operation_id, app_id, slug, destination, \
+             dest_labels, phase, actor_uid, actor_host, created_at, updated_at) \
+             VALUES (?1, 'app2', 'app2', 'noite', '{}', 'started', 0, 'draft', 0, 0)",
+        )
+        .bind(raw_b)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        clear_fence(&fx.pool, &a2.operation_id, &claim_a2)
+            .await
+            .unwrap();
+        assert_eq!(
+            admission(&fx.pool, "app2").await.unwrap(),
+            Some(Admission::Open)
+        );
+        let claim_b2 = claim(&fx.pool, raw_b, "server-a", LEASE).await.unwrap();
+        set_fence(&fx.pool, raw_b, &claim_b2).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_owner_requires_an_explicit_cas_and_never_advances_a_phase() {
         let fx = fixture().await;
         seed_app(&fx.pool, "app1", 10001).await;
@@ -1965,6 +2061,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_refuses_a_fenced_marker_but_allows_an_unfenced_draft() {
+        let fx = fixture().await;
+        seed_app(&fx.pool, "app1", 10001).await;
+        seed_app(&fx.pool, "app2", 10002).await;
+        let labels = json!({ "outer.owner": "u1", "outer.app": "test" });
+
+        // A fenced operation refuses any new create; replaying its own id is
+        // still idempotent.
+        let (op, claim) = owned(&fx.pool, "app1").await;
+        set_fence(&fx.pool, &op.operation_id, &claim).await.unwrap();
+        let fresh = uuid::Uuid::new_v4().to_string();
+        let err = create(&fx.pool, &spec("app1", &labels), Some(&fresh))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CreateError::Fenced {
+                    operation_id: Some(ref id),
+                    ..
+                } if id == &op.operation_id
+            ),
+            "{err:?}"
+        );
+        let replay = create(&fx.pool, &spec("app1", &labels), Some(&op.operation_id))
+            .await
+            .unwrap();
+        assert_eq!(replay.operation_id, op.operation_id);
+
+        // A marker of `none` allows the live unfenced draft even though a
+        // terminal operation sits alongside it.
+        let (a, claim_a) = owned(&fx.pool, "app2").await;
+        transition(&fx.pool, &a.operation_id, &claim_a, Phase::RolledBack, None)
+            .await
+            .unwrap();
+        let (b, _claim_b) = owned(&fx.pool, "app2").await;
+        let resumed = create(&fx.pool, &spec("app2", &labels), None)
+            .await
+            .unwrap();
+        assert_eq!(resumed.operation_id, b.operation_id);
+        let err = create(&fx.pool, &spec("app2", &labels), Some(&fresh))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CreateError::Conflict { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
     async fn replace_cannot_bypass_append_only_triggers() {
         let fx = fixture().await;
         seed_app(&fx.pool, "app1", 10001).await;
@@ -2032,6 +2175,60 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("append-only"), "{err}");
+
+        let err = sqlx::query("DELETE FROM app_migration WHERE operation_id = ?1")
+            .bind(&id)
+            .execute(&fx.pool)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{err}");
+
+        let err = sqlx::query("UPDATE app_migration SET app_id = 'app2' WHERE operation_id = ?1")
+            .bind(&id)
+            .execute(&fx.pool)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("identity is immutable"), "{err}");
+
+        let other = uuid::Uuid::new_v4().to_string();
+        let err = sqlx::query("UPDATE app_migration SET operation_id = ?1 WHERE operation_id = ?2")
+            .bind(&other)
+            .bind(&id)
+            .execute(&fx.pool)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("identity is immutable"), "{err}");
+
+        let err =
+            sqlx::query("UPDATE app_migration_event SET detail = 'x' WHERE operation_id = ?1")
+                .bind(&id)
+                .execute(&fx.pool)
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{err}");
+
+        let err = sqlx::query("DELETE FROM app_migration_event WHERE operation_id = ?1")
+            .bind(&id)
+            .execute(&fx.pool)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn recursive_triggers_is_on_for_every_pooled_connection() {
+        let fx = fixture().await;
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(fx.pool.acquire().await.unwrap());
+        }
+        for conn in held.iter_mut() {
+            let on: i64 = sqlx::query_scalar("PRAGMA recursive_triggers")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            assert_eq!(on, 1, "connection without recursive_triggers");
+        }
     }
 
     #[tokio::test]
@@ -2060,10 +2257,30 @@ mod tests {
         let pool = fx.pool.clone();
         let move_id = id.clone();
         let move_claim = claim.clone();
-        let handle = tokio::spawn(async move {
+        let mut handle = tokio::spawn(async move {
             transition(&pool, &move_id, &move_claim, Phase::Fenced, None).await
         });
-        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // The transition's internal read ordering is not observable from
+        // outside, so this is a probabilistic regression test for the deferred
+        // variant: we wait until the task holds a pool connection and give it
+        // a settle turn, then assert it cannot finish while the blocker holds
+        // the write lock. Success after release is the actual regression.
+        let idle_before = fx.pool.num_idle();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fx.pool.num_idle() >= idle_before {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("transition never acquired a pool connection");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut handle)
+                .await
+                .is_err(),
+            "transition finished while the write lock was held"
+        );
         tx.commit().await.unwrap();
 
         let fenced = handle.await.unwrap().unwrap();
