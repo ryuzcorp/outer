@@ -4795,6 +4795,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn malformed_expect_blob_is_invalid() {
+        let (_dir, cfg, store, sync) = setup("badblob").await;
+        let mut seed = req("seed");
+        seed.changes.writes.push(write("f.txt", "a\n"));
+        commit(&store, &cfg, &sync, "badblob", seed).await.unwrap();
+
+        let mut r = req("bad");
+        let mut op = line_edit("f.txt", 1, 1, "b");
+        op.expect_blob = Some("not-a-blob".to_string());
+        r.changes.line_edits.push(op);
+        match commit(&store, &cfg, &sync, "badblob", r).await {
+            Err(CommitError::InvalidEdit { path, .. }) => assert_eq!(path, "f.txt"),
+            other => panic!("a malformed blob must be invalid, got {other:?}"),
+        }
+    }
+
     #[test]
     fn patch_base_paths_names_the_old_side_only() {
         // Add (no base), delete (needs the old blob), and a rename with hunks

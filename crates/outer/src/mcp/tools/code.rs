@@ -2038,26 +2038,32 @@ async fn noite_rollback_to(
         .await
         .map_err(super::platform_err)?;
     let prefix = sha.to_ascii_lowercase();
-    let mut matches = attempts
+    // Match DISTINCT commits, not attempt rows: one commit can have several
+    // qualifying attempts (a served success that a newer generation
+    // superseded, then a rollback attempt for the same sha). A prefix that
+    // names one commit is unambiguous no matter how many attempts it has.
+    let matches: std::collections::BTreeSet<String> = attempts
         .iter()
         .filter(|info| {
-            // A superseded attempt DID serve its sha before the next
-            // generation closed it; a host-interrupted `stalled` run did
-            // not, and a preview build never serves.
+            // `superseded` is a candidate, not proof the attempt served:
+            // Noite can close a queued attempt as superseded too. A
+            // host-interrupted `stalled` run never qualifies, and a preview
+            // build never serves.
             (info.status == "success"
                 || (info.status == "stalled"
                     && info.platform_status.as_deref() == Some("superseded")))
                 && info.sha.starts_with(&prefix)
         })
-        .map(|info| info.sha.clone());
-    let target = match (matches.next(), matches.next()) {
-        (Some(one), None) => one,
-        (None, _) => {
+        .map(|info| info.sha.clone())
+        .collect();
+    let target = match matches.len() {
+        0 => {
             return Err(ToolError::invalid_argument(format!(
-                "{sha:?} is not a successfully deployed commit of {:?}; preview builds never serve, so pick a sha from history whose production deploy succeeded",
+                "{sha:?} is not a deployed commit of {:?}; preview builds never serve, so pick a sha from history whose production deploy succeeded",
                 app.slug
             )))
         }
+        1 => matches.into_iter().next().expect("one match"),
         _ => {
             return Err(ToolError::invalid_argument(format!(
                 "{sha:?} matches more than one deployed commit of {:?}; give more of the sha",

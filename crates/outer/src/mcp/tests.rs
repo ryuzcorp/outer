@@ -10595,34 +10595,34 @@ async fn noite_mcp_stage_ship_round_trip() {
     );
     let draft_id = NoitePlatform::draft_id_for(&app.id, &account_id);
 
-    // Stage 1: a plain write. Stage 2: a delete and a rename of files the
-    // first stage never touched (the cumulative-op regression).
-    let (_, body) = call(
-        &state,
-        Some(&token),
-        "stage",
-        json!({"app": slug, "writes": [
-            {"path": "note.txt", "content": "one\n"},
-            {"path": "dist/index.html", "content": "<h1>hosted</h1>\n"}
-        ]}),
-    )
-    .await;
-    assert!(
-        !result(&body)["isError"].as_bool().unwrap_or(false),
-        "stage 1 failed: {body}"
-    );
+    // Stage 1 proves the delta path itself: a delete and a rename of base
+    // files (plus the static deploy root). Stage 2 adds an unrelated file
+    // on top of the moved draft, which only works if stage 1 sent the
+    // delta rather than replaying the cumulative op list.
     let (_, body) = call(
         &state,
         Some(&token),
         "stage",
         json!({"app": slug,
+               "writes": [{"path": "dist/index.html", "content": "<h1>hosted</h1>\n"}],
                "deletes": ["lib/moderate.ts"],
                "moves": [{"from": "pages/index.tsx", "to": "pages/home.tsx"}]}),
     )
     .await;
     assert!(
         !result(&body)["isError"].as_bool().unwrap_or(false),
-        "stage 2 (delete+rename) failed: {body}"
+        "stage 1 (delete+rename) failed: {body}"
+    );
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": slug, "writes": [{"path": "note.txt", "content": "one\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "stage 2 failed: {body}"
     );
     assert!(
         noite
@@ -10770,6 +10770,43 @@ async fn noite_mcp_stage_ship_round_trip() {
         result(&rollback_body)["structuredContent"]["deploy"]["status"],
         "success",
         "the rollback deploy must serve: {rollback_body}"
+    );
+    // A rollback to A creates another qualifying attempt for A. One more
+    // deploy, then roll back to the SAME full sha: matching must dedupe to
+    // distinct commits, not count attempts.
+    let (_, fourth_body) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": slug,
+               "message": "fourth hosted deploy",
+               "writes": [{"path": "dist/index.html", "content": "<h1>fourth</h1>\n"}]}),
+    )
+    .await;
+    assert!(
+        !result(&fourth_body)["isError"].as_bool().unwrap_or(false),
+        "fourth hosted commit failed: {fourth_body}"
+    );
+    assert_eq!(
+        result(&fourth_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the fourth hosted deploy must serve: {fourth_body}"
+    );
+    let (_, again_body) = call(
+        &state,
+        Some(&token),
+        "rollback",
+        json!({"app": slug, "sha": second_sha, "wait": true}),
+    )
+    .await;
+    assert!(
+        !result(&again_body)["isError"].as_bool().unwrap_or(false),
+        "a second rollback to the same full sha must work: {again_body}"
+    );
+    assert_eq!(
+        result(&again_body)["structuredContent"]["deploy"]["status"],
+        "success",
+        "the second rollback deploy must serve: {again_body}"
     );
     let drafts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM draft WHERE app_id = ?1")
         .bind(&app.id)

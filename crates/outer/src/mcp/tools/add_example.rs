@@ -68,8 +68,21 @@ async fn noite_add_example(
             return Err(err);
         }
     };
+    let message = format!("add_example: {}", plan.added.join(", "));
+    let fingerprint = format!("{:?}", plan.writes);
+    let idempotency_key = super::write_key_for(
+        "example",
+        &[
+            &app.id,
+            &caller.account_id,
+            &head,
+            &name,
+            &message,
+            &fingerprint,
+        ],
+    );
     let req = crate::platform::PendingCommit {
-        message: format!("add_example: {}", plan.added.join(", ")),
+        message: message.clone(),
         // Full-file writes planned from `head`: a commit that landed since
         // would be silently overwritten, so the CAS refuses with `conflict`
         // (current sha included) and the agent re-runs add_example.
@@ -88,7 +101,7 @@ async fn noite_add_example(
                 .collect(),
             ..Default::default()
         },
-        idempotency_key: super::write_key("example"),
+        idempotency_key,
     };
     let outcome = match backend.commit_direct(req, MCP_EXAMPLE_LABEL).await {
         Ok(outcome) => outcome,
@@ -113,7 +126,7 @@ async fn noite_add_example(
         .ensure_production_deploy(
             project,
             &sha,
-            &super::write_key("deploy"),
+            &super::write_key_for("deploy", &[&app.id, &sha]),
             MCP_EXAMPLE_LABEL,
         )
         .await

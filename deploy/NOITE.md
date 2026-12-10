@@ -506,11 +506,14 @@ output keys. Verified against Noite main (`api/farol_commits.rs`,
   attempts (server-filtered by target id, walked by the exact keyset
   cursor; a preview build can neither block the rollback nor supply an
   undeployable preview-only sha). A target qualifies when its attempt is
-  `success` **or** was `superseded`: Noite closes the previous generation
-  as `superseded` when a newer deploy advances the target, and that
-  attempt did serve its sha — mapping it to Outer `stalled` must not hide
-  a valid rollback target. A host-interrupted `stalled` run still does
-  not qualify. "Already serves" is decided from the production attempts,
+  `success` **or** was `superseded`: Noite closes an older target
+  generation as `superseded` when a newer deploy advances it. That may be
+  a previously served deploy OR an unserved queued attempt closed by the
+  advance — Noite does not expose a served flag on the attempt, so
+  `superseded` is accepted as a candidate and the restore deploy still
+  builds that commit's tree. A host-interrupted `stalled` run does not
+  qualify, and matching dedupes to distinct commit shas so a second
+  rollback to the same sha is unambiguous. "Already serves" is decided from the production attempts,
   because Noite's response policy genericizes plain-text 4xx reasons. The
   server pins the rejected tip and drives the restore through the deploy
   path, so the answer carries the deployment to poll (`id`).
