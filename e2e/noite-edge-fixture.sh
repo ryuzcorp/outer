@@ -137,7 +137,7 @@ def call(method, path, token, body=None):
 # small commit creates it; the preview build carries main's tree plus this
 # marker, and the flat canonical host is the current contract (SPEC-V2
 # §5.3).
-_, grant = call("POST", "/v2/grants", service, {
+grant = call("POST", "/v2/grants", service, {
     "projectId": project_id,
     "scopes": ["project:deploy", "project:preview", "project:read"],
     "ttlSecs": 900, "label": "ci:edge-preview"})

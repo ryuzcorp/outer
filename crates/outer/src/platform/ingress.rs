@@ -111,6 +111,9 @@ impl IngressProof {
 pub struct EdgeIngress {
     config: EdgeIngressConfig,
     proof: RwLock<Option<IngressProof>>,
+    /// Last failure reason, so an outage logs a transition once instead of
+    /// every probe interval.
+    last_error: std::sync::Mutex<Option<String>>,
     client: reqwest::Client,
 }
 
@@ -133,6 +136,7 @@ impl EdgeIngress {
         Arc::new(Self {
             config,
             proof: RwLock::new(None),
+            last_error: std::sync::Mutex::new(None),
             client,
         })
     }
@@ -144,13 +148,20 @@ impl EdgeIngress {
         match self.fetch().await {
             Ok(proof) => {
                 *self.proof.write().unwrap() = Some(proof.clone());
+                let restored = self.last_error.lock().unwrap().take().is_some();
+                if restored {
+                    tracing::info!("hosted ingress proof restored; hosted routes resume");
+                }
                 Ok(proof)
             }
             Err(reason) => {
                 let had = self.proof.write().unwrap().take().is_some();
-                if had {
-                    tracing::warn!(reason = %reason, "hosted ingress proof lost; hosted routes fail closed");
+                let mut last = self.last_error.lock().unwrap();
+                let changed = last.as_deref() != Some(reason.as_str());
+                if had || changed {
+                    tracing::warn!(reason = %reason, "hosted ingress proof unavailable; hosted routes fail closed");
                 }
+                *last = Some(reason.clone());
                 Err(reason)
             }
         }
