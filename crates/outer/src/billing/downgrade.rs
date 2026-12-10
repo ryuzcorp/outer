@@ -20,7 +20,7 @@
 use sqlx::SqlitePool;
 
 use crate::apps::delete::{DeleteConfig, DeleteDeps, DeleteLocks};
-use crate::apps::{domains::remove_all_for_app, set_visibility, Visibility};
+use crate::apps::{domains::strip_domains_for_demotion, set_visibility, Visibility};
 use crate::auth::EmailSender;
 use crate::billing::BillingState;
 use crate::cloudflare::{purge_host_cache, CachePurge, CustomHostnames};
@@ -87,7 +87,13 @@ pub async fn strip_pro_extras(
     .fetch_all(pool)
     .await?;
     for app in &apps {
-        remove_all_for_app(pool, cf, purge, &app.id).await;
+        if let Err(err) = strip_domains_for_demotion(pool, cf, purge, &app.id).await {
+            tracing::warn!(
+                app = %app.id,
+                error = %format!("{err:#}"),
+                "custom-domain downgrade deferred; row and claim retained"
+            );
+        }
         if app.visibility == Visibility::Public.as_str() {
             // `unlisted` is never gated, so the plan argument is inert;
             // this is the same function the MCP tool and console call.

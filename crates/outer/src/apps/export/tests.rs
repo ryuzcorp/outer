@@ -564,6 +564,44 @@ async fn an_unsettled_native_d1_mutation_refuses_before_the_first_put() {
 }
 
 #[tokio::test]
+async fn an_unsettled_domain_change_refuses_before_the_first_put() {
+    let fx = fixture().await;
+    seed_source(&fx).await;
+    // A native custom-domain add whose Cloudflare create outcome is unknown:
+    // the durable intent is armed before the export's fence. It must block
+    // certification through the same single aggregate as R2/D1/Git.
+    let intent = crate::apps::data_intent::arm_domain(
+        &fx.pool,
+        &fx.app.id,
+        crate::apps::data_intent::DomainOperation::Add,
+        "shop.example.com",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let err = export_with_certified_stop(&fx, None).await.unwrap_err();
+    assert!(
+        matches!(err, ArtifactError::DataIntentUnsettled { count: 1, .. }),
+        "{err}"
+    );
+    assert!(
+        fx.dest.memory_state().lock().unwrap().objects.is_empty(),
+        "certification refused before the first destination PUT"
+    );
+    assert_eq!(
+        crate::apps::data_intent::unsettled(&fx.pool, &fx.app.id)
+            .await
+            .unwrap(),
+        1
+    );
+    crate::apps::data_intent::clear_domain(&fx.pool, &intent)
+        .await
+        .unwrap();
+    assert!(super::certify_data_intents(&fx.pool, &fx.app).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_uncertified_stop_fails_the_operation_and_keeps_the_fence() {
     let fx = fixture().await;
     seed_source(&fx).await;

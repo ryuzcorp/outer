@@ -191,6 +191,56 @@ impl CustomHostnames {
         Self::parse(url, response).await
     }
 
+    /// `GET /zones/{zone}/custom_hostnames?hostname={hostname}`: look an
+    /// existing custom hostname up by name.
+    ///
+    /// A lost create acknowledgement leaves Outer without the hostname id.
+    /// A retry must adopt the existing claim by name instead of issuing a
+    /// second create; only a definite empty result permits a create. Any
+    /// transport/API/parse failure is an error, never "absent".
+    pub async fn find_by_hostname(
+        &self,
+        hostname: &str,
+    ) -> Result<Option<CustomHostname>, CfError> {
+        let client = Self::client()?;
+        // Normalized hostnames are [a-z0-9.-], so a direct query string
+        // needs no encoding.
+        let url = format!(
+            "{}/zones/{}/custom_hostnames?hostname={hostname}",
+            self.api_base, self.zone_id
+        );
+        let response = client
+            .get(&url)
+            .bearer_auth(&self.api_token)
+            .send()
+            .await
+            .map_err(|e| CfError::Transport(format!("{e:#}")))?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(CfError::NotFound);
+        }
+        if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(Self::refused(status, &body));
+        }
+        let result = body
+            .get("result")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| CfError::Api(format!("custom hostname list had no array: {url}")))?;
+        let mut matches: Vec<CustomHostname> = result
+            .iter()
+            .filter_map(CustomHostname::decode)
+            .filter(|c| c.hostname == hostname)
+            .collect();
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(matches.pop()),
+            _ => Err(CfError::Api(format!(
+                "Cloudflare returned more than one custom hostname for {hostname:?}"
+            ))),
+        }
+    }
+
     /// `DELETE /zones/{zone}/custom_hostnames/{id}`. A 404 (already gone
     /// at Cloudflare) is success: the hostname is gone either way.
     pub async fn delete(&self, id: &str) -> Result<(), CfError> {
@@ -652,6 +702,9 @@ pub(crate) mod fake_saas {
     pub(crate) struct FakeState {
         /// What GET reports per custom-hostname id.
         pub status: HashMap<String, (String, String)>,
+        /// Hostnames the fake has accepted a POST for, even when the test
+        /// discards the response (hostname -> id).
+        pub created: HashMap<String, String>,
         /// Next-call failures per method: `{"POST": (409, body)}`.
         pub fail_with: HashMap<String, (u16, serde_json::Value)>,
         pub calls: Vec<(String, String, serde_json::Value)>,
@@ -741,7 +794,7 @@ pub(crate) mod fake_saas {
             if let Some((code, body)) = s.fail_with.remove(&method) {
                 (code, body)
             } else {
-                route(&method, &path, &parsed, &s)
+                route(&method, &path, &parsed, &mut *s)
             }
         };
         let payload = payload.to_string();
@@ -758,7 +811,7 @@ pub(crate) mod fake_saas {
         method: &str,
         path: &str,
         body: &serde_json::Value,
-        s: &FakeState,
+        s: &mut FakeState,
     ) -> (u16, serde_json::Value) {
         let ok = |result: serde_json::Value| {
             (
@@ -766,16 +819,61 @@ pub(crate) mod fake_saas {
                 serde_json::json!({"success": true, "errors": [], "result": result}),
             )
         };
+        fn record(id: &str, hostname: &str, status: &str, ssl: &str) -> serde_json::Value {
+            serde_json::json!({
+                "id": id,
+                "hostname": hostname,
+                "status": status,
+                "ssl": {
+                    "status": ssl,
+                    "method": "http",
+                    "validation_records": [{
+                        "type": "txt",
+                        "txt_name": "_acme-challenge.x",
+                        "txt_value": "dcv-token",
+                    }],
+                },
+                "ownership_verification": {
+                    "type": "txt",
+                    "name": "_cf-custom-hostname.x",
+                    "value": "ownership-token",
+                },
+            })
+        }
         if method == "POST" && path == "/zones/zone-1/custom_hostnames" {
             let hostname = body.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+            let id = format!("cf-{hostname}");
+            // Remember the accepted hostname even if the test discards the
+            // response: a resume must find it by name instead of POSTing.
+            s.created.insert(hostname.to_string(), id.clone());
             // The POST omits validation records (per the docs): only the
             // follow-up GET carries them.
             return ok(serde_json::json!({
-                "id": format!("cf-{hostname}"),
+                "id": id,
                 "hostname": hostname,
                 "status": "pending",
                 "ssl": {"status": "pending", "method": "http"},
             }));
+        }
+        if method == "GET" && path.starts_with("/zones/zone-1/custom_hostnames?") {
+            let wanted = path
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query.split('&').find_map(|pair| {
+                        let (key, value) = pair.split_once('=')?;
+                        (key == "hostname").then(|| value.to_string())
+                    })
+                })
+                .unwrap_or_default();
+            if let Some(id) = s.created.get(&wanted) {
+                let (status, ssl) = s
+                    .status
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| ("pending".to_string(), "pending".to_string()));
+                return ok(serde_json::json!([record(id, &wanted, &status, &ssl)]));
+            }
+            return ok(serde_json::json!([]));
         }
         if let Some(id) = path.strip_prefix("/zones/zone-1/custom_hostnames/") {
             if method == "GET" {
@@ -784,27 +882,22 @@ pub(crate) mod fake_saas {
                     .get(id)
                     .cloned()
                     .unwrap_or_else(|| ("pending".to_string(), "pending".to_string()));
-                return ok(serde_json::json!({
-                    "id": id,
-                    "hostname": id.strip_prefix("cf-").unwrap_or(id),
-                    "status": status,
-                    "ssl": {
-                        "status": ssl,
-                        "method": "http",
-                        "validation_records": [{
-                            "type": "txt",
-                            "txt_name": "_acme-challenge.x",
-                            "txt_value": "dcv-token",
-                        }],
-                    },
-                    "ownership_verification": {
-                        "type": "txt",
-                        "name": "_cf-custom-hostname.x",
-                        "value": "ownership-token",
-                    },
-                }));
+                return ok(record(
+                    id,
+                    id.strip_prefix("cf-").unwrap_or(id),
+                    &status,
+                    &ssl,
+                ));
             }
             if method == "DELETE" {
+                if let Some(hostname) = s
+                    .created
+                    .iter()
+                    .find(|(_, value)| value.as_str() == id)
+                    .map(|(hostname, _)| hostname.clone())
+                {
+                    s.created.remove(&hostname);
+                }
                 return ok(serde_json::json!({"id": id}));
             }
         }

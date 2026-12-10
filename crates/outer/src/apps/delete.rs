@@ -196,11 +196,20 @@ pub async fn delete_app(
 
     // 1b. Custom domains (spec §7.7): delete the Cloudflare custom
     // hostnames, drop the rows, and purge each host's edge cache — before
-    // the app row goes, while the app id still resolves them. Best effort
-    // at Cloudflare (see [`super::domains::remove_all_for_app`]).
+    // the app row goes, while the app id still resolves them. Each row's
+    // Cloudflare delete must be acknowledged and its exact row + intent
+    // settle together; an unresolved row keeps the app and its lifecycle
+    // operation, so a retry resumes the same purge.
     let custom = crate::cloudflare::CustomHostnames::from_purge(cfg.cache_purge.as_ref());
-    super::domains::remove_all_for_app(pool, custom.as_ref(), cfg.cache_purge.as_ref(), &app.id)
-        .await;
+    super::domains::remove_all_for_app(
+        pool,
+        custom.as_ref(),
+        cfg.cache_purge.as_ref(),
+        &app.id,
+        &operation.operation_id,
+    )
+    .await
+    .map_err(|err| internal(anyhow::anyhow!("custom domains: {err}")))?;
     // 2. Bucket: the repo WAL under `git/{slug}/`, and deploys, D1 data and
     // assets under `fleets/{slug}/`, Pro code exports under
     // `outer/exports/{slug}/` (spec §7.5), and the D1 dumps under

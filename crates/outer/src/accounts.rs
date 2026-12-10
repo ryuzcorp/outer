@@ -649,13 +649,23 @@ async fn transfer_app_to_heir(
             let custom = crate::cloudflare::CustomHostnames::from_purge(
                 deps.delete_cfg.cache_purge.as_ref(),
             );
-            crate::apps::domains::remove_all_for_app(
+            // A transfer is a plan demotion, not a purge: the per-domain
+            // intent admission refuses while the app is moving and leaves
+            // every row and claim for a later retry.
+            if let Err(err) = crate::apps::domains::strip_domains_for_demotion(
                 deps.pool,
                 custom.as_ref(),
                 deps.delete_cfg.cache_purge.as_ref(),
                 app_id,
             )
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    app = %app_id,
+                    error = %format!("{err:#}"),
+                    "custom-domain demotion deferred; row and claim retained"
+                );
+            }
         }
     }
     if platform == "noite" {
