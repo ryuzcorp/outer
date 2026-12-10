@@ -1,25 +1,41 @@
 //! Noite usage feed consumer (stack spec §4.7).
 //!
-//! One sweep owner pages `GET /v2/usage` with the persisted cursor and
-//! applies each whole page in one transaction: the cursor advances only
-//! after every record on the page is upserted, so a crash or restart
+//! One sweep owner pages `GET /v2/usage` with the persisted checkpoint and
+//! applies each whole page in one transaction: the page row, every record
+//! and the checkpoint (`resumeCursor`) commit together, so a crash or restart
 //! replays a page instead of losing it. Records are at-least-once; the
-//! natural key `(app, kind, window)` makes a replay idempotent and never
-//! charges a copy twice.
+//! natural key `(app, kind, window, recordId)` makes a replay idempotent.
 //!
 //! Semantics by kind (Noite's own contract):
-//! - counters (`requests`, `build_ms`, `cpu_ms`, `log_bytes`) are stable per
-//!   key, so a duplicate keeps the larger value and can never regress;
-//! - gauges (`r2_bytes`, `durable_bytes`, and a future `d1_bytes`) re-emit
-//!   while their window is current and may shrink, so the latest value wins.
-//!   A separate cursor-less two-hour tail refreshes those gauges even when
-//!   the keyset cursor already passed their window.
+//! - `build_ms` is one row per terminal attempt (several share a minute), so
+//!   its rows are additive: the total is `SUM(value)`, keyed by the stable
+//!   `build_ms:deploy:<id>` / `build_ms:build:<id>` record id. A v1 page
+//!   (no `feedVersion: 2`, no per-attempt id) leaves those rows unbilled: the
+//!   old `(app, kind, window)` MAX would silently drop builds, and a guess is
+//!   worse than an honest gap. The value is admission-to-terminal wall clock
+//!   (queue and deploy included), so it is NOT the native install+build
+//!   counter: it is recorded for observability and a future true engine
+//!   measurement, never used for build-minutes admission or billing.
+//! - counters (`requests`, `cpu_ms`, `log_bytes`) are stable per key; a
+//!   duplicate keeps the larger value, so a current-period total is the
+//!   monotone `SUM` of window values.
+//! - `d1_bytes` is an authoritative background gauge (`sampledAt`, rev
+//!   checked, absent = unknown). It is only trusted fresh (2 h) and is the
+//!   only D1 meter. `durable_bytes` is NOT D1: it is every non-R2 byte under
+//!   the fleet prefix, including engine/DO state, and is never read as D1.
+//! - `r2_bytes` is measured live at read time, windowed by the current hour,
+//!   and trusted only when the row names that current hour.
 //!
-//! `durable_bytes` is NOT D1: it is every non-R2 byte under the fleet prefix,
-//! including DO/engine state. The D1 cap needs a dedicated `d1_bytes` kind
-//! (a complete, versioned logical D1 size per project); until that exists
-//! Outer never uses `durable_bytes` as a substitute and never unfreezes a
-//! hosted app from it.
+//! Attribution is **application time**, not event time. A record is charged to
+//! the owner known when it lands (live app row, else the last-owner registry);
+//! an already-charged record is never reassigned. A build completed before an
+//! ownership transfer but delivered after it is therefore charged to the new
+//! owner. Noite's feed carries no event-time owner, so this must be fixed
+//! upstream before hosted build quotas can be enforced on transferred apps.
+//!
+//! `resumeCursor` (the last emitted row, present on every non-empty page
+//! including the final one) is the only cursor the consumer synthesizes
+//! from: v1 `nextCursor` is used when present, never a locally rebuilt key.
 
 use std::collections::HashMap;
 
@@ -30,24 +46,45 @@ use super::noite::{check_ok, trim_transport, NoitePlatform};
 
 const DEFAULT_LIMIT: usize = 1000;
 const MAX_PAGES_PER_TICK: usize = 8;
-const TAIL_HOURS: i64 = 2;
+/// Late rows inserted behind the keyset cursor (a completion landing after
+/// the sweep passed its minute) are recovered by this cursor-less tail.
+const TAIL_HOURS: i64 = 6;
 const RETAIN_DAYS: i64 = 35;
+/// A feed/page older than two hourly sweeps is no longer evidence for a hard
+/// quota decision. Noite's D1 sampler ticks every 10 min and keeps the last
+/// complete sample while a project sleeps, so any sample older than this is
+/// unknown (it may describe bytes that have since changed).
+const FRESH_MS: i64 = 2 * 3_600_000;
+/// The newest page marker that certifies per-attempt record ids and
+/// `resumeCursor`. Absent marker = v1.
+const FEED_VERSION_V2: i64 = 2;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsagePage {
     #[serde(default)]
     records: Vec<UsageRecord>,
     #[serde(default)]
     next_cursor: Option<String>,
+    #[serde(default)]
+    resume_cursor: Option<String>,
+    #[serde(default)]
+    feed_version: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UsageRecord {
     project: String,
     kind: String,
     window: String,
     value: i64,
+    /// Stable server-derived id (`build_ms:deploy:<id>` etc.). Absent on v1.
+    #[serde(default)]
+    record_id: Option<String>,
+    /// Exact sample time for `d1_bytes`; absent (stale) means unknown.
+    #[serde(default)]
+    sampled_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,10 +93,31 @@ pub struct Counts {
     pub pages: usize,
     pub mapped: usize,
     pub unknown_project: usize,
+    /// `build_ms` rows skipped because the page could not prove a per-attempt
+    /// id (v1 feed): recorded for observability, never billed.
+    pub ambiguous_builds: usize,
+}
+
+#[derive(Debug, Default, sqlx::FromRow)]
+struct Checkpoint {
+    cursor: Option<String>,
+    feed_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GaugeSample {
+    pub value: u64,
+    pub window: String,
+    pub sampled_at: Option<String>,
+}
+
+enum CursorWrite<'a> {
+    Keep,
+    Set(Option<&'a str>),
 }
 
 /// Consume the feed once. Bounded so one tick cannot page forever; the
-/// cursor makes the remainder the next tick's work.
+/// checkpoint makes the remainder the next tick's work.
 pub async fn consume(
     pool: &SqlitePool,
     noite: Option<&NoitePlatform>,
@@ -69,55 +127,160 @@ pub async fn consume(
         return Ok(Counts::default());
     };
     let mut counts = Counts::default();
-    let persisted: Option<Option<String>> =
-        sqlx::query_scalar("SELECT cursor FROM noite_usage_cursor WHERE id = 'noite'")
-            .fetch_optional(pool)
-            .await?;
-    let mut cursor = persisted.flatten();
+    let checkpoint = load_checkpoint(pool).await?;
+    let mut cursor = checkpoint.cursor.clone();
+    let mut stored_version = checkpoint.feed_version;
+
     for _ in 0..MAX_PAGES_PER_TICK {
-        let page = fetch_page(noite, cursor.as_deref(), None).await?;
+        let mut page = fetch_page(noite, cursor.as_deref(), None).await?;
+        // First v2 page after a v1 life: replay once from the default window
+        // so builds completed before the cursor are re-read with ids.
+        if page.feed_version.unwrap_or(1) >= FEED_VERSION_V2
+            && stored_version.unwrap_or(0) < FEED_VERSION_V2
+            && cursor.is_some()
+        {
+            cursor = None;
+            page = fetch_page(noite, None, None).await?;
+        }
         counts.pages += 1;
+        let version = page.feed_version.unwrap_or(1);
+        validate_page(&page, version)?;
         if page.records.is_empty() {
+            apply_page(
+                pool,
+                &page,
+                &[],
+                now_ms,
+                version,
+                CursorWrite::Keep,
+                Some(version),
+                cursor.as_deref(),
+            )
+            .await?;
             break;
         }
+        let advance = page_advance(&page, version)?;
         counts.records += page.records.len();
-        // Prefer the server's next cursor. On the last page, synthesize the
-        // keyset position from the last record when it is a stable counter
-        // key. `build_ms` is the one kind with several rows per
-        // `(window, project, kind)`, so its last row cannot be named by a
-        // bare key; leave the previous cursor and let the next tick replay
-        // that page (dedupe makes it free).
-        let next = page.next_cursor.clone().or_else(|| {
-            page.records
-                .last()
-                .filter(|record| record.kind != "build_ms")
-                .map(|record| format!("{}|{}|{}", record.window, record.project, record.kind))
-        });
-        let advance = next.clone().or_else(|| cursor.clone());
-        let (mapped, unknown) = apply_page(pool, &page.records, now_ms, Some(advance)).await?;
-        counts.mapped += mapped;
-        counts.unknown_project += unknown;
-        match next {
-            Some(next) => cursor = Some(next),
-            None => break,
+        let page_counts = apply_page(
+            pool,
+            &page,
+            &page.records,
+            now_ms,
+            version,
+            advance
+                .as_deref()
+                .map_or(CursorWrite::Keep, |next| CursorWrite::Set(Some(next))),
+            Some(version),
+            cursor.as_deref(),
+        )
+        .await?;
+        merge_counts(&mut counts, page_counts);
+        stored_version = Some(version);
+        if let Some(next) = advance {
+            cursor = Some(next);
         }
+        // `nextCursor` keeps its has-more-only meaning; a final page still
+        // advanced the checkpoint with `resumeCursor`, so stop here.
         if page.next_cursor.is_none() {
             break;
         }
     }
 
-    // Gauges for the current hour re-emit under the same key. Refresh the
-    // tail without moving the cursor; the dedupe above makes it safe.
+    // Late events behind the keyset cursor and re-emitted gauges. This never
+    // moves the checkpoint; the record id makes every re-apply idempotent.
     let since = iso(now_ms.saturating_sub(TAIL_HOURS * 3_600_000));
-    let tail = fetch_page(noite, None, Some(&since)).await?;
-    counts.pages += 1;
-    if !tail.records.is_empty() {
-        counts.records += tail.records.len();
-        let (mapped, unknown) = apply_page(pool, &tail.records, now_ms, None).await?;
-        counts.mapped += mapped;
-        counts.unknown_project += unknown;
+    let mut tail_cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES_PER_TICK {
+        let page = fetch_page(noite, tail_cursor.as_deref(), Some(&since)).await?;
+        counts.pages += 1;
+        let version = page.feed_version.unwrap_or(1);
+        validate_page(&page, version)?;
+        if page.records.is_empty() {
+            apply_page(
+                pool,
+                &page,
+                &[],
+                now_ms,
+                version,
+                CursorWrite::Keep,
+                None,
+                None,
+            )
+            .await?;
+            break;
+        }
+        counts.records += page.records.len();
+        let page_counts = apply_page(
+            pool,
+            &page,
+            &page.records,
+            now_ms,
+            version,
+            CursorWrite::Keep,
+            None,
+            None,
+        )
+        .await?;
+        merge_counts(&mut counts, page_counts);
+        match page.next_cursor {
+            Some(next) => tail_cursor = Some(next),
+            None => break,
+        }
     }
     Ok(counts)
+}
+
+fn merge_counts(into: &mut Counts, from: Counts) {
+    into.mapped += from.mapped;
+    into.unknown_project += from.unknown_project;
+    into.ambiguous_builds += from.ambiguous_builds;
+}
+
+/// A v2 page must be internally complete before any row or checkpoint is
+/// committed: every record carries a stable id, `build_ms` ids name the
+/// attempt, and a non-empty page carries `resumeCursor`. A malformed page is
+/// retried, never partially applied or certified fresh.
+fn validate_page(page: &UsagePage, version: i64) -> anyhow::Result<()> {
+    if version < FEED_VERSION_V2 {
+        return Ok(());
+    }
+    for record in &page.records {
+        let Some(record_id) = record.record_id.as_deref().filter(|id| !id.is_empty()) else {
+            anyhow::bail!(
+                "usage feed v2 record {}/{} has no recordId",
+                record.project,
+                record.kind
+            );
+        };
+        if record.window.is_empty() {
+            anyhow::bail!("usage feed v2 record {record_id} has no window");
+        }
+        if record.value < 0 {
+            anyhow::bail!("usage feed v2 record {record_id} has a negative value");
+        }
+        if record.kind == "build_ms" && !record_id.starts_with("build_ms:") {
+            anyhow::bail!("usage feed v2 build record {record_id} is not a build_ms id");
+        }
+    }
+    if !page.records.is_empty() && page.resume_cursor.as_deref().is_none_or(str::is_empty) {
+        anyhow::bail!("usage feed v2 page has no resumeCursor");
+    }
+    Ok(())
+}
+
+/// The checkpoint a complete non-empty page advances to. v2 mandates
+/// `resumeCursor` on every such page (final included); a missing one is a
+/// broken feed, not a reason to synthesize a position from a build row.
+fn page_advance(page: &UsagePage, version: i64) -> anyhow::Result<Option<String>> {
+    if version >= FEED_VERSION_V2 {
+        return page
+            .resume_cursor
+            .clone()
+            .filter(|cursor| !cursor.is_empty())
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("usage feed v2 page has no resumeCursor"));
+    }
+    Ok(page.next_cursor.clone().filter(|cursor| !cursor.is_empty()))
 }
 
 async fn fetch_page(
@@ -149,90 +312,326 @@ async fn fetch_page(
         .map_err(|err| anyhow::anyhow!("usage feed body: {}", trim_transport(&err)))
 }
 
-/// Apply one complete page and (when `advance` is `Some`, including `None`
-/// meaning "keep no cursor") advance it in the same transaction.
+/// Apply one complete page and its checkpoint in a single transaction.
+/// `record_version` decides whether `build_ms` rows are billable; the
+/// optional `persist_version` updates the stored feed capability (the tail
+/// never downgrades it).
+#[allow(clippy::too_many_arguments)]
 async fn apply_page(
     pool: &SqlitePool,
+    page: &UsagePage,
     records: &[UsageRecord],
     now_ms: i64,
-    advance: Option<Option<String>>,
-) -> anyhow::Result<(usize, usize)> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, noite_project_id FROM app \
+    record_version: i64,
+    cursor_write: CursorWrite<'_>,
+    persist_version: Option<i64>,
+    cursor_from: Option<&str>,
+) -> anyhow::Result<Counts> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, noite_project_id, owner_id FROM app \
          WHERE platform = 'noite' AND noite_project_id IS NOT NULL",
     )
     .fetch_all(pool)
     .await?;
-    let mapping: HashMap<&str, &str> = rows
-        .iter()
-        .map(|(id, project)| (project.as_str(), id.as_str()))
+    let registered: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT project_id, app_id, owner_id FROM noite_project_owner")
+            .fetch_all(pool)
+            .await?;
+    // Attribution at application time: a live app's current owner wins, and
+    // the registry keeps the last known owner for a project whose app is
+    // gone. A record already charged keeps its stored owner (the upsert
+    // below never rewrites `owner_id`). This is not event time: a delayed
+    // record cannot recover the owner at the moment the work happened, so a
+    // pre-transfer attempt delivered afterwards lands on the current owner.
+    let mut mapping: HashMap<String, (String, String)> = registered
+        .into_iter()
+        .map(|(project, app, owner)| (project, (app, owner)))
         .collect();
-    let mut mapped = 0usize;
-    let mut unknown = 0usize;
+    for (id, project, owner) in &rows {
+        mapping.insert(project.clone(), (id.clone(), owner.clone()));
+    }
+    let mut counts = Counts::default();
     let mut tx = pool.begin().await?;
+    for (id, project, owner) in &rows {
+        sqlx::query(
+            "INSERT INTO noite_project_owner (project_id, app_id, owner_id, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(project_id) DO UPDATE SET app_id = excluded.app_id, \
+               owner_id = excluded.owner_id, updated_at = excluded.updated_at",
+        )
+        .bind(project)
+        .bind(id)
+        .bind(owner)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+    }
     for record in records {
-        let Some(app_id) = mapping.get(record.project.as_str()) else {
-            unknown += 1;
+        let Some((app_id, owner_id)) = mapping.get(record.project.as_str()) else {
+            counts.unknown_project += 1;
             continue;
         };
         let value = record.value.max(0);
+        let record_id = match record.kind.as_str() {
+            "build_ms" => {
+                let id = record
+                    .record_id
+                    .as_deref()
+                    .filter(|id| id.starts_with("build_ms:"));
+                if record_version < FEED_VERSION_V2 || id.is_none() {
+                    // v1 collapsed every build in a minute into one key. Do
+                    // not bill an attempt the feed cannot name.
+                    counts.ambiguous_builds += 1;
+                    continue;
+                }
+                id.unwrap().to_string()
+            }
+            _ => record
+                .record_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| format!("{}:{}:{}", record.kind, record.project, record.window)),
+        };
         sqlx::query(
-            "INSERT INTO app_usage_window \
-               (app_id, project_id, kind, window, value, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(app_id, kind, window) DO UPDATE SET \
-               value = CASE WHEN excluded.kind IN ('requests','build_ms','cpu_ms','log_bytes') \
-                            THEN MAX(app_usage_window.value, excluded.value) \
+            "INSERT INTO app_usage_record \
+               (app_id, owner_id, project_id, kind, window, record_id, value, sampled_at, \
+                updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(app_id, kind, window, record_id) DO UPDATE SET \
+               value = CASE WHEN excluded.kind IN ('requests','cpu_ms','log_bytes','build_ms') \
+                            THEN MAX(app_usage_record.value, excluded.value) \
                             ELSE excluded.value END, \
+               sampled_at = CASE WHEN excluded.kind = 'd1_bytes' \
+                                 THEN excluded.sampled_at \
+                                 ELSE app_usage_record.sampled_at END, \
                project_id = excluded.project_id, \
                updated_at = excluded.updated_at",
         )
         .bind(app_id)
+        .bind(owner_id)
         .bind(&record.project)
         .bind(&record.kind)
         .bind(&record.window)
+        .bind(&record_id)
         .bind(value)
+        .bind(record.sampled_at.as_deref())
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
-        mapped += 1;
+        counts.mapped += 1;
     }
-    if let Some(cursor) = advance {
+    if let Some(version) = persist_version {
         sqlx::query(
-            "INSERT INTO noite_usage_cursor (id, cursor, updated_at) VALUES ('noite', ?1, ?2) \
-             ON CONFLICT(id) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+            "INSERT INTO noite_usage_cursor (id, cursor, updated_at, feed_version) \
+             VALUES ('noite', NULL, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET \
+               updated_at = excluded.updated_at, \
+               feed_version = COALESCE(?2, noite_usage_cursor.feed_version)",
         )
-        .bind(cursor)
         .bind(now_ms)
+        .bind(version)
         .execute(&mut *tx)
         .await?;
+    } else {
+        touch_checkpoint(&mut tx, now_ms).await?;
     }
+    if let CursorWrite::Set(cursor) = cursor_write {
+        sqlx::query("UPDATE noite_usage_cursor SET cursor = ?1 WHERE id = 'noite'")
+            .bind(cursor)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let first_window = records.first().map(|record| record.window.as_str());
+    let last_window = records.last().map(|record| record.window.as_str());
+    sqlx::query(
+        "INSERT INTO noite_usage_page \
+           (cursor_from, cursor_to, first_window, last_window, records, mapped, unknown, \
+            ambiguous, feed_version, applied_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )
+    .bind(cursor_from)
+    .bind(match &cursor_write {
+        CursorWrite::Set(cursor) => *cursor,
+        CursorWrite::Keep => page.next_cursor.as_deref(),
+    })
+    .bind(first_window)
+    .bind(last_window)
+    .bind(records.len() as i64)
+    .bind(counts.mapped as i64)
+    .bind(counts.unknown_project as i64)
+    .bind(counts.ambiguous_builds as i64)
+    .bind(persist_version)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
     let cutoff = iso(now_ms.saturating_sub(RETAIN_DAYS * 86_400_000));
-    sqlx::query("DELETE FROM app_usage_window WHERE window < ?1")
+    sqlx::query("DELETE FROM app_usage_record WHERE window < ?1")
         .bind(cutoff)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM noite_usage_page WHERE applied_at < ?1")
+        .bind(now_ms.saturating_sub(RETAIN_DAYS * 86_400_000))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
-    Ok((mapped, unknown))
+    Ok(counts)
 }
 
-/// The latest gauge for one app and kind. `None` is genuinely unknown (no
-/// complete sample has landed), never zero.
-pub async fn latest_gauge(
+async fn touch_checkpoint(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO noite_usage_cursor (id, cursor, updated_at) VALUES ('noite', NULL, ?1) \
+         ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+    )
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn load_checkpoint(pool: &SqlitePool) -> anyhow::Result<Checkpoint> {
+    let row: Option<Checkpoint> =
+        sqlx::query_as("SELECT cursor, feed_version FROM noite_usage_cursor WHERE id = 'noite'")
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.unwrap_or_default())
+}
+
+/// Copy the current app owner into the project registry. Called when a
+/// hosted project is provisioned and when an app changes owner, so a record
+/// that lands after the app is gone still has an owner to charge.
+pub async fn sync_project_owner(
+    pool: &SqlitePool,
+    app_id: &str,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    let mut conn = pool.acquire().await?;
+    sync_project_owner_conn(&mut conn, app_id, now_ms)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn sync_project_owner_conn(
+    conn: &mut sqlx::SqliteConnection,
+    app_id: &str,
+    now_ms: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO noite_project_owner (project_id, app_id, owner_id, updated_at) \
+         SELECT noite_project_id, id, owner_id, ?2 FROM app \
+         WHERE id = ?1 AND noite_project_id IS NOT NULL \
+         ON CONFLICT(project_id) DO UPDATE SET app_id = excluded.app_id, \
+           owner_id = excluded.owner_id, updated_at = excluded.updated_at",
+    )
+    .bind(app_id)
+    .bind(now_ms)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A verified storage gauge for one app. `None` is genuinely unknown (no
+/// sample, a stale sample, or a kind this consumer does not meter), never
+/// zero. `d1_bytes` must carry a fresh `sampledAt`; `r2_bytes` must be the
+/// current UTC hour's live measurement. Every other kind — including
+/// `durable_bytes` — is refused so it can never stand in for D1.
+pub async fn fresh_gauge(
     pool: &SqlitePool,
     app_id: &str,
     kind: &str,
-) -> anyhow::Result<Option<u64>> {
-    let value: Option<i64> = sqlx::query_scalar(
-        "SELECT value FROM app_usage_window \
-         WHERE app_id = ?1 AND kind = ?2 ORDER BY window DESC LIMIT 1",
+    now_ms: i64,
+) -> anyhow::Result<Option<GaugeSample>> {
+    let row: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT value, window, sampled_at FROM app_usage_record \
+         WHERE app_id = ?1 AND kind = ?2 ORDER BY window DESC, updated_at DESC LIMIT 1",
     )
     .bind(app_id)
     .bind(kind)
     .fetch_optional(pool)
     .await?;
-    Ok(value.map(|v| v.max(0) as u64))
+    let Some((value, window, sampled_at)) = row else {
+        return Ok(None);
+    };
+    let fresh = match kind {
+        "d1_bytes" => sampled_at
+            .as_deref()
+            .and_then(parse_ms)
+            .is_some_and(|sampled| is_fresh(sampled, now_ms)),
+        // Live at read time, windowed by the current hour: a previous-hour
+        // row describes bytes that may already have changed.
+        "r2_bytes" => window == hour_iso(now_ms),
+        _ => false,
+    };
+    Ok(fresh.then(|| GaugeSample {
+        value: value.max(0) as u64,
+        window,
+        sampled_at,
+    }))
 }
+
+/// `now_ms` truncated to its UTC hour, matching Noite's R2 gauge window.
+fn hour_iso(now_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(now_ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .format("%Y-%m-%dT%H:00:00Z")
+        .to_string()
+}
+
+fn is_fresh(stamp_ms: i64, now_ms: i64) -> bool {
+    // A stamp slightly in the future is tolerated (clock skew); anything
+    // older than the bound is unknown.
+    stamp_ms <= now_ms.saturating_add(300_000) && now_ms.saturating_sub(stamp_ms) <= FRESH_MS
+}
+
+/// Current period (`YYYY-MM`) request totals per owner from the hosted feed.
+/// Keys are monotone window totals, so `SUM` across Windows can only grow as
+/// new minutes arrive; a replay updates a key in place.
+pub async fn requests_month_by_owner(
+    pool: &SqlitePool,
+    month: &str,
+) -> anyhow::Result<HashMap<String, u64>> {
+    let (start, end) = month_bounds(month);
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT owner_id, COALESCE(SUM(value), 0) FROM app_usage_record \
+         WHERE kind = 'requests' AND window >= ?1 AND window < ?2 \
+         GROUP BY owner_id",
+    )
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(owner, total)| (owner, total.max(0) as u64))
+        .collect())
+}
+
+/// `YYYY-MM` → first and exclusive next UTC month start.
+fn month_bounds(month: &str) -> (String, String) {
+    let start = chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
+        .unwrap_or_else(|_| chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid date"));
+    let end = if start.month() == 12 {
+        chrono::NaiveDate::from_ymd_opt(start.year() + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(start.year(), start.month() + 1, 1)
+    }
+    .unwrap_or(start);
+    (iso_of_date(start), iso_of_date(end))
+}
+
+fn iso_of_date(date: chrono::NaiveDate) -> String {
+    format!("{}T00:00:00Z", date.format("%Y-%m-%d"))
+}
+
+fn parse_ms(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|stamp| stamp.timestamp_millis())
+}
+
+use chrono::Datelike as _;
 
 fn iso(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -273,98 +672,618 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, \
+             created_at, platform) \
+             VALUES ('n1','native','u1',2,10003,10004,0,0,'native')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
-    fn record(kind: &str, window: &str, value: i64) -> UsageRecord {
+    fn record(
+        project: &str,
+        kind: &str,
+        window: &str,
+        value: i64,
+        id: Option<&str>,
+    ) -> UsageRecord {
         UsageRecord {
-            project: "hosted-a1".to_string(),
+            project: project.to_string(),
             kind: kind.to_string(),
             window: window.to_string(),
             value,
+            record_id: id.map(str::to_string),
+            sampled_at: None,
         }
     }
 
+    fn page(records: Vec<UsageRecord>, version: Option<i64>) -> UsagePage {
+        UsagePage {
+            records,
+            next_cursor: None,
+            resume_cursor: None,
+            feed_version: version,
+        }
+    }
+
+    async fn apply(
+        pool: &SqlitePool,
+        records: &[UsageRecord],
+        now: i64,
+        version: i64,
+        cursor: Option<&str>,
+    ) -> Counts {
+        apply_page(
+            pool,
+            &page(records.to_vec(), Some(version)),
+            records,
+            now,
+            version,
+            cursor.map_or(CursorWrite::Keep, |c| CursorWrite::Set(Some(c))),
+            Some(version),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn build_total(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(SUM(value),0) FROM app_usage_record WHERE kind = 'build_ms'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn counters_never_regress_and_gauges_take_the_latest() {
+    async fn distinct_builds_in_one_minute_are_summed_exactly_once() {
         let (_dir, pool) = pool().await;
         seed_hosted(&pool).await;
-        let first = vec![
-            record("requests", "2026-12-10T01:00:00Z", 10),
-            record("r2_bytes", "2026-12-10T01:00:00Z", 900),
+        let window = "2026-12-10T01:00:00Z";
+        let rows = vec![
+            record(
+                "hosted-a1",
+                "build_ms",
+                window,
+                500,
+                Some("build_ms:deploy:d1"),
+            ),
+            record(
+                "hosted-a1",
+                "build_ms",
+                window,
+                300,
+                Some("build_ms:build:b1"),
+            ),
         ];
-        apply_page(&pool, &first, 1, None).await.unwrap();
-        let replay = vec![
-            record("requests", "2026-12-10T01:00:00Z", 10),
-            record("r2_bytes", "2026-12-10T01:00:00Z", 700),
+        let counts = apply(&pool, &rows, 1, 2, None).await;
+        assert_eq!(counts.mapped, 2);
+        assert_eq!(build_total(&pool).await, 800);
+
+        // A replayed page updates the same two rows: no double charge.
+        apply(&pool, &rows, 2, 2, None).await;
+        assert_eq!(build_total(&pool).await, 800);
+    }
+
+    #[tokio::test]
+    async fn v1_build_rows_are_ambiguous_and_never_billed() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let rows = vec![
+            record("hosted-a1", "build_ms", "2026-12-10T01:00:00Z", 700, None),
+            record("hosted-a1", "requests", "2026-12-10T01:00:00Z", 10, None),
         ];
-        apply_page(&pool, &replay, 2, None).await.unwrap();
-        assert_eq!(
-            latest_gauge(&pool, "a1", "requests").await.unwrap(),
-            Some(10)
+        let counts = apply(&pool, &rows, 1, 1, None).await;
+        assert_eq!(counts.ambiguous_builds, 1);
+        assert_eq!(build_total(&pool).await, 0);
+        assert_eq!(counts.mapped, 1, "requests are still accounted");
+    }
+
+    #[tokio::test]
+    async fn final_page_resume_cursor_advances_past_the_last_build() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let mut last = page(
+            vec![record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T01:00:00Z",
+                500,
+                Some("build_ms:deploy:d1"),
+            )],
+            Some(2),
         );
-        assert_eq!(
-            latest_gauge(&pool, "a1", "r2_bytes").await.unwrap(),
-            Some(700)
+        last.resume_cursor = Some("2026-12-10T01:00:00Z|hosted-a1|build_ms|t|d1".to_string());
+        assert!(last.next_cursor.is_none(), "final page has no nextCursor");
+        let advance = page_advance(&last, 2).unwrap();
+        assert_eq!(advance.as_deref(), last.resume_cursor.as_deref());
+        apply_page(
+            &pool,
+            &last,
+            &last.records,
+            1,
+            2,
+            CursorWrite::Set(advance.as_deref()),
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        let checkpoint = load_checkpoint(&pool).await.unwrap();
+        assert_eq!(checkpoint.cursor, last.resume_cursor);
+        // Replaying the final page (a crash before the ack was durable in
+        // the caller's mind) is still exactly once.
+        apply(&pool, &last.records, 2, 2, None).await;
+        assert_eq!(build_total(&pool).await, 500);
+    }
+
+    #[test]
+    fn v2_page_without_resume_cursor_is_rejected_not_synthesized() {
+        let mut missing = page(
+            vec![record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T01:00:00Z",
+                1,
+                Some("build_ms:deploy:d1"),
+            )],
+            Some(2),
         );
-        // A late lower counter never replaces the larger observation.
-        let lower = vec![record("requests", "2026-12-10T01:00:00Z", 3)];
-        apply_page(&pool, &lower, 3, None).await.unwrap();
+        missing.next_cursor = Some("has-more".to_string());
+        assert!(page_advance(&missing, 2).is_err());
+        // v1 keeps the server's nextCursor, or nothing.
         assert_eq!(
-            latest_gauge(&pool, "a1", "requests").await.unwrap(),
-            Some(10)
+            page_advance(&missing, 1).unwrap().as_deref(),
+            Some("has-more")
+        );
+        let mut final_v1 = missing.clone();
+        final_v1.next_cursor = None;
+        assert_eq!(page_advance(&final_v1, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_v2_pages_are_rejected_whole() {
+        let mut without_id = page(
+            vec![record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T01:00:00Z",
+                1,
+                None,
+            )],
+            Some(2),
+        );
+        without_id.resume_cursor = Some("pos".to_string());
+        assert!(validate_page(&without_id, 2).is_err());
+
+        let mut bad_build_id = page(
+            vec![record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T01:00:00Z",
+                1,
+                Some("attempt-1"),
+            )],
+            Some(2),
+        );
+        bad_build_id.resume_cursor = Some("pos".to_string());
+        assert!(validate_page(&bad_build_id, 2).is_err());
+
+        let mut negative = page(
+            vec![record(
+                "hosted-a1",
+                "requests",
+                "2026-12-10T01:00:00Z",
+                -1,
+                Some("requests:hosted-a1:2026-12-10T01:00:00Z"),
+            )],
+            Some(2),
+        );
+        negative.resume_cursor = Some("pos".to_string());
+        assert!(validate_page(&negative, 2).is_err());
+
+        let mut no_resume = page(
+            vec![record(
+                "hosted-a1",
+                "requests",
+                "2026-12-10T01:00:00Z",
+                1,
+                Some("requests:hosted-a1:2026-12-10T01:00:00Z"),
+            )],
+            Some(2),
+        );
+        assert!(validate_page(&no_resume, 2).is_err());
+        no_resume.resume_cursor = Some("pos".to_string());
+        assert!(validate_page(&no_resume, 2).is_ok());
+        // v1 pages keep their lenient shape.
+        assert!(validate_page(&without_id, 1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn late_build_behind_the_cursor_is_applied_by_the_tail() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        // Main sweep already passed this minute.
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T02:00:00Z",
+                400,
+                Some("build_ms:deploy:late1"),
+            )],
+            1,
+            2,
+            Some("2026-12-10T02:00:00Z|hosted-a1|build_ms|t|late1"),
+        )
+        .await;
+        // Tail re-reads the last hours with no cursor; the earlier minute
+        // still lands exactly once.
+        apply_page(
+            &pool,
+            &page(vec![], Some(2)),
+            &[record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T01:00:00Z",
+                250,
+                Some("build_ms:deploy:late1"),
+            )],
+            2,
+            2,
+            CursorWrite::Keep,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(build_total(&pool).await, 650);
+        let checkpoint = load_checkpoint(&pool).await.unwrap();
+        assert_eq!(
+            checkpoint.cursor.as_deref(),
+            Some("2026-12-10T02:00:00Z|hosted-a1|build_ms|t|late1"),
+            "the tail never moves the keyset cursor"
         );
     }
 
     #[tokio::test]
-    async fn duplicate_page_and_restart_do_not_charge_twice() {
+    async fn only_hosted_projects_are_mapped_and_unknown_projects_are_skipped() {
         let (_dir, pool) = pool().await;
         seed_hosted(&pool).await;
-        let page = vec![record("build_ms", "2026-12-10T01:00:00Z", 500)];
-        apply_page(&pool, &page, 1, None).await.unwrap();
-        apply_page(&pool, &page, 2, None).await.unwrap();
+        let rows = vec![
+            record("hosted-a1", "requests", "2026-12-10T01:00:00Z", 5, None),
+            // The native app shares the owner but no feed project.
+            record("native", "requests", "2026-12-10T01:00:00Z", 9, None),
+            record("foreign", "requests", "2026-12-10T01:00:00Z", 7, None),
+        ];
+        let counts = apply(&pool, &rows, 1, 2, None).await;
+        assert_eq!(counts.mapped, 1);
+        assert_eq!(counts.unknown_project, 2);
         let total: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(value),0) FROM app_usage_window WHERE kind = 'build_ms'",
+            "SELECT COALESCE(SUM(value),0) FROM app_usage_record WHERE kind = 'requests'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(total, 500, "the window row is the charge, not an increment");
+        assert_eq!(total, 5);
     }
 
     #[tokio::test]
-    async fn unknown_projects_are_skipped_without_failing_the_page() {
+    async fn request_totals_are_monotone_window_sums_for_the_current_period() {
         let (_dir, pool) = pool().await;
         seed_hosted(&pool).await;
-        let page = vec![
-            record("requests", "2026-12-10T01:00:00Z", 1),
-            UsageRecord {
-                project: "foreign".to_string(),
-                kind: "requests".to_string(),
-                window: "2026-12-10T01:00:00Z".to_string(),
-                value: 99,
-            },
-        ];
-        let (mapped, unknown) = apply_page(&pool, &page, 1, None).await.unwrap();
-        assert_eq!((mapped, unknown), (1, 1));
+        apply(
+            &pool,
+            &[
+                record("hosted-a1", "requests", "2026-12-01T00:00:00Z", 10, None),
+                record("hosted-a1", "requests", "2026-12-01T00:01:00Z", 5, None),
+                record("hosted-a1", "requests", "2026-11-30T23:59:00Z", 99, None),
+            ],
+            1,
+            2,
+            None,
+        )
+        .await;
+        // A replay with a larger observation for an existing minute must not
+        // double count; it replaces the window total.
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "requests",
+                "2026-12-01T00:01:00Z",
+                7,
+                None,
+            )],
+            2,
+            2,
+            None,
+        )
+        .await;
+        let totals = requests_month_by_owner(&pool, "2026-12").await.unwrap();
+        assert_eq!(totals.get("u1"), Some(&17));
+        let december = &totals["u1"];
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "requests",
+                "2026-12-01T00:02:00Z",
+                3,
+                None,
+            )],
+            3,
+            2,
+            None,
+        )
+        .await;
+        let later = requests_month_by_owner(&pool, "2026-12").await.unwrap();
+        assert!(
+            *later.get("u1").unwrap() >= *december,
+            "window sums never regress"
+        );
+        assert_eq!(later.get("u1"), Some(&20));
     }
 
     #[tokio::test]
-    async fn cursor_advances_only_with_the_page() {
+    async fn old_windows_are_pruned_but_the_current_period_stays() {
         let (_dir, pool) = pool().await;
         seed_hosted(&pool).await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        apply(
+            &pool,
+            &[
+                record("hosted-a1", "requests", "2026-10-01T00:00:00Z", 1, None),
+                record("hosted-a1", "requests", "2026-12-10T11:00:00Z", 2, None),
+            ],
+            now,
+            2,
+            None,
+        )
+        .await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn gauges_are_fresh_or_unknown_and_durable_is_not_d1() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        // R2 is windowed: the current hour is fresh, an old hour is unknown.
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "r2_bytes",
+                "2026-12-10T12:00:00Z",
+                100,
+                None,
+            )],
+            now,
+            2,
+            None,
+        )
+        .await;
+        assert_eq!(
+            fresh_gauge(&pool, "a1", "r2_bytes", now)
+                .await
+                .unwrap()
+                .map(|g| g.value),
+            Some(100)
+        );
+        assert_eq!(
+            fresh_gauge(&pool, "a1", "r2_bytes", now + 3 * 3_600_000)
+                .await
+                .unwrap(),
+            None
+        );
+        // D1 needs a fresh `sampledAt`; without one it is unknown.
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "d1_bytes",
+                "2026-12-10T12:00:00Z",
+                420,
+                None,
+            )],
+            now,
+            2,
+            None,
+        )
+        .await;
+        // The insert above wrote no sampledAt, so the gauge is unknown.
+        assert_eq!(
+            fresh_gauge(&pool, "a1", "d1_bytes", now).await.unwrap(),
+            None
+        );
+        let mut sampled = record("hosted-a1", "d1_bytes", "2026-12-10T12:00:00Z", 420, None);
+        sampled.sampled_at = Some("2026-12-10T12:00:00Z".to_string());
         apply_page(
             &pool,
-            &[record("requests", "2026-12-10T01:00:00Z", 1)],
-            1,
-            Some(Some("next".to_string())),
+            &page(vec![], Some(2)),
+            &[sampled],
+            now,
+            2,
+            CursorWrite::Keep,
+            Some(2),
+            None,
         )
         .await
         .unwrap();
-        let cursor: Option<String> =
-            sqlx::query_scalar("SELECT cursor FROM noite_usage_cursor WHERE id = 'noite'")
-                .fetch_one(&pool)
+        assert_eq!(
+            fresh_gauge(&pool, "a1", "d1_bytes", now)
                 .await
-                .unwrap();
-        assert_eq!(cursor.as_deref(), Some("next"));
+                .unwrap()
+                .map(|g| g.value),
+            Some(420)
+        );
+        // durable_bytes never stands in for D1: reading it as D1 leaves D1
+        // unknown even though the durable row exists.
+        sqlx::query(
+            "INSERT INTO app_usage_record \
+             (app_id, owner_id, project_id, kind, window, record_id, value, updated_at) \
+             VALUES ('a1','u1','hosted-a1','durable_bytes','2026-12-10T12:00:00Z', \
+                     'durable_bytes:hosted-a1:2026-12-10T12:00:00Z', 999, ?1)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            fresh_gauge(&pool, "a1", "d1_bytes", now)
+                .await
+                .unwrap()
+                .is_some(),
+            "the D1 meter is the d1_bytes row, not durable_bytes"
+        );
+
+        // An unstamped replacement makes the D1 sample unknown; it must not
+        // inherit the earlier fresh timestamp.
+        let mut unstamped = record("hosted-a1", "d1_bytes", "2026-12-10T12:00:00Z", 999, None);
+        unstamped.sampled_at = None;
+        apply_page(
+            &pool,
+            &page(vec![], Some(2)),
+            &[unstamped],
+            now,
+            2,
+            CursorWrite::Keep,
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh_gauge(&pool, "a1", "d1_bytes", now).await.unwrap(),
+            None,
+            "an unstamped sample is not freshened by the old timestamp"
+        );
+
+        // R2 evidence must be the current hour, not merely within 2 h.
+        sqlx::query("DELETE FROM app_usage_record WHERE app_id = 'a1' AND kind = 'r2_bytes'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let previous_hour = hour_iso(now - 3_600_000);
+        sqlx::query(
+            "INSERT INTO app_usage_record \
+             (app_id, owner_id, project_id, kind, window, record_id, value, updated_at) \
+             VALUES ('a1','u1','hosted-a1','r2_bytes',?1, \
+                     'r2_bytes:hosted-a1:' || ?1, 50, ?2)",
+        )
+        .bind(&previous_hour)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh_gauge(&pool, "a1", "r2_bytes", now).await.unwrap(),
+            None,
+            "a previous-hour R2 row is not current evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_record_for_a_deleted_project_uses_the_registry_owner() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        // A sweep while the app still exists registers its project owner.
+        apply_page(
+            &pool,
+            &page(vec![], Some(2)),
+            &[],
+            now,
+            2,
+            CursorWrite::Keep,
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM app WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A record completed before deletion but delivered afterwards still
+        // lands on the last known owner instead of becoming unmapped.
+        let counts = apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "requests",
+                "2026-12-10T11:00:00Z",
+                7,
+                None,
+            )],
+            now,
+            2,
+            None,
+        )
+        .await;
+        assert_eq!(counts.mapped, 1);
+        assert_eq!(counts.unknown_project, 0);
+        let totals = requests_month_by_owner(&pool, "2026-12").await.unwrap();
+        assert_eq!(totals.get("u1"), Some(&7));
+    }
+
+    #[tokio::test]
+    async fn deleting_an_app_does_not_refund_consumed_usage() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        apply_page(
+            &pool,
+            &page(vec![], Some(2)),
+            &[
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T11:00:00Z",
+                    600_000,
+                    Some("build_ms:deploy:d1"),
+                ),
+                record("hosted-a1", "requests", "2026-12-10T11:00:00Z", 42, None),
+            ],
+            now,
+            2,
+            CursorWrite::Keep,
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM app WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (owner, build_ms): (String, i64) = sqlx::query_as(
+            "SELECT owner_id, COALESCE(SUM(value), 0) FROM app_usage_record \
+             WHERE kind = 'build_ms' GROUP BY owner_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(owner, "u1");
+        assert_eq!(build_ms, 600_000);
+        let totals = requests_month_by_owner(&pool, "2026-12").await.unwrap();
+        assert_eq!(totals.get("u1"), Some(&42));
     }
 }

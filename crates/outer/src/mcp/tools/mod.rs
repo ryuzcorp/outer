@@ -649,6 +649,11 @@ pub async fn check_build_quota(
 ) -> Result<(u64, u64), ToolError> {
     let plan = plan_of(pool, account_id).await?;
     let limit_min = crate::limits::build_minutes_limit(&plan);
+    // Hosted `build_ms` is admission-to-terminal wall clock (queue and
+    // deploy included), not native install+build time, so it is not an
+    // admission input. Noite enforces no in-place build-minute cap either;
+    // until a true engine-time measurement exists this counter stays the
+    // native charge only and hosted builds are unmetered (reported gap).
     let used_ms = crate::limits::build_ms_used_today(pool, account_id)
         .await
         .map_err(internal)?;

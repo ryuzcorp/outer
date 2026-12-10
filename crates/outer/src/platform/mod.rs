@@ -1147,6 +1147,8 @@ pub async fn provision_dogfood_project(
             app.slug
         );
     }
+    // Snapshot the owner for usage that may land after the app is deleted.
+    crate::platform::usage::sync_project_owner(pool, &app.id, crate::apps::now_ms()).await?;
     crate::platform::policy::ensure_provisioned(pool, &app.id, crate::apps::now_ms()).await?;
     app.platform = PlatformKind::Noite;
     app.noite_project_id = project.noite_project_id;
