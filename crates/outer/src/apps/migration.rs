@@ -3149,10 +3149,17 @@ mod tests {
         let (op, claim) = owned(&fx.pool, "app1").await;
         let id = op.operation_id.clone();
 
+        // A second pool removes the unsound "did it take an idle connection?"
+        // inference: the fixture pool never has to expose spare capacity for
+        // the assertion. Open it before the blocker so its own migration
+        // check is not competing for the write lock.
+        let pool = crate::db::open(&fx._dir.path().join("migration.sqlite"))
+            .await
+            .unwrap();
         // Hold the single SQLite writer with an uncommitted lease insert, then
-        // let the transition try to start. An IMMEDIATE transaction waits on
-        // busy_timeout; a deferred read-then-write would fail with
-        // SQLITE_BUSY_SNAPSHOT once the blocker commits.
+        // let a transition on that second pool try to start. An IMMEDIATE
+        // transaction waits on busy_timeout; a deferred read-then-write would
+        // fail with SQLITE_BUSY_SNAPSHOT once the blocker commits.
         let mut blocker = fx.pool.acquire().await.unwrap();
         let mut tx = blocker.begin_with("BEGIN IMMEDIATE").await.unwrap();
         sqlx::query(
@@ -3165,34 +3172,19 @@ mod tests {
         .await
         .unwrap();
 
-        let pool = fx.pool.clone();
         let move_id = id.clone();
         let move_claim = claim.clone();
         let mut handle = tokio::spawn(async move {
             transition(&pool, &move_id, &move_claim, Phase::Fenced, None).await
         });
 
-        // The transition's internal read ordering is not observable from
-        // outside, so this is a probabilistic regression test for the deferred
-        // variant: we wait until the task holds a pool connection and give it
-        // a settle turn, then assert it cannot finish while the blocker holds
-        // the write lock. Success after release is the actual regression.
-        let idle_before = fx.pool.num_idle();
-        // A generous bound: this only waits for the spawned transition to be
-        // scheduled and take an idle connection, which is milliseconds on a
-        // quiet host but can starve behind ~1800 parallel tests in CI. The
-        // regression it guards (a deferred read-then-write failing with
-        // SQLITE_BUSY_SNAPSHOT) is asserted by the final `Fenced` result.
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while fx.pool.num_idle() >= idle_before {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("transition never acquired a pool connection");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Small bounded settle: while the blocker holds the write lock the
+        // transition must not complete. It may still be waiting for its first
+        // poll on a loaded CI host; the real regression (a deferred
+        // read-then-write surfacing SQLITE_BUSY_SNAPSHOT) is caught by the
+        // final `Fenced` result after the commit.
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut handle)
+            tokio::time::timeout(Duration::from_millis(250), &mut handle)
                 .await
                 .is_err(),
             "transition finished while the write lock was held"
