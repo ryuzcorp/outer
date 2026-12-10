@@ -110,6 +110,46 @@ impl LoopbackFetch {
     }
 }
 
+/// Read one response into a [`FetchedPage`], keeping at most `max_bytes` of
+/// the body. The read is incremental and stops at the cap: an oversized,
+/// unbounded or understated-`Content-Length` response never buffers past the
+/// budget, and the rest of the connection is dropped instead of drained. Any
+/// body bytes reqwest produces count, decoded streaming included. While the
+/// body is still inside the budget, a transport failure or an end before the
+/// declared length is an error, never a short body a caller could read as
+/// content; once the cap is reached the unread tail is not validated.
+async fn read_page(
+    path: &str,
+    mut res: reqwest::Response,
+    max_bytes: usize,
+) -> Result<FetchedPage, String> {
+    let status = res.status().as_u16();
+    let content_type = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut body = Vec::new();
+    while body.len() < max_bytes {
+        let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? else {
+            break;
+        };
+        let room = max_bytes - body.len();
+        if chunk.len() >= room {
+            body.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(FetchedPage {
+        path: path.to_string(),
+        status,
+        content_type,
+        body,
+    })
+}
+
 impl PageFetch for LoopbackFetch {
     async fn fetch(&self, path: &str) -> Result<FetchedPage, String> {
         let url = format!("{}{path}", self.base);
@@ -119,22 +159,7 @@ impl PageFetch for LoopbackFetch {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let status = res.status().as_u16();
-        let content_type = res
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let bytes = res.bytes().await.map_err(|e| e.to_string())?;
-        let mut body = bytes.to_vec();
-        body.truncate(self.max_bytes);
-        Ok(FetchedPage {
-            path: path.to_string(),
-            status,
-            content_type,
-            body,
-        })
+        read_page(path, res, self.max_bytes).await
     }
 }
 
@@ -204,22 +229,7 @@ impl PageFetch for EdgeFetch {
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        let status = res.status().as_u16();
-        let content_type = res
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let bytes = res.bytes().await.map_err(|e| e.to_string())?;
-        let mut body = bytes.to_vec();
-        body.truncate(self.max_bytes);
-        Ok(FetchedPage {
-            path: path.to_string(),
-            status,
-            content_type,
-            body,
-        })
+        read_page(path, res, self.max_bytes).await
     }
 }
 
@@ -2707,6 +2717,137 @@ mod tests {
                 .await
                 .is_err(),
             "the crawl never follows a redirect to another origin"
+        );
+    }
+
+    /// The fetch budget is a read budget, not a post-hoc truncation: a
+    /// streamed answer with no `Content-Length` that keeps the connection
+    /// open after the cap returns at once and drops the socket instead of
+    /// waiting for the rest of the body or a sentinel.
+    #[tokio::test]
+    async fn hosted_crawl_stops_reading_at_the_page_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            // No `Content-Length`: only the connection delimits the body.
+            // Write exactly the cap and then hold the connection open, never
+            // sending the tail. A fetch that buffers the whole body can only
+            // end by its timeout; one that stops at the cap returns and its
+            // dropped response closes this socket.
+            let mut body = b"<html><body><p>PROFANE WORD</p>".to_vec();
+            body.resize(MAX_PAGE_BYTES, b'A');
+            assert_eq!(body.len(), MAX_PAGE_BYTES);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(&body).await.unwrap();
+            let mut tail = [0u8; 32];
+            let eof = matches!(
+                tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tail)).await,
+                Ok(Ok(0))
+            );
+            let _ = eof_tx.send(eof);
+        });
+        let ingress = crawl_ingress();
+        ingress.attest_for_tests();
+        let fetch = EdgeFetch::new(
+            &format!("http://{addr}"),
+            "shop.outer.test",
+            ingress,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let page = tokio::time::timeout(Duration::from_secs(3), fetch.fetch("/"))
+            .await
+            .expect("a capped body returns instead of waiting for the rest")
+            .unwrap();
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type, "text/html");
+        assert_eq!(page.body.len(), MAX_PAGE_BYTES);
+        assert!(
+            page.body.starts_with(b"<html><body><p>PROFANE WORD</p>"),
+            "the budget keeps the page prefix"
+        );
+        assert!(
+            hosted_page_is_evidence(&page),
+            "a capped 200 page is still app content"
+        );
+        assert!(
+            eof_rx.await.unwrap(),
+            "the crawl drops the connection once its budget is spent"
+        );
+    }
+
+    /// Short, exactly-capped, empty and incomplete bodies keep their
+    /// classification: a short page is read, an empty 200 is not app
+    /// evidence, and a body that ends before its declared length is an
+    /// error rather than a short page.
+    #[tokio::test]
+    async fn hosted_crawl_keeps_short_exact_and_incomplete_bodies_honest() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let short_body = b"<h1>short page</h1>".to_vec();
+        let bodies = vec![
+            short_body.clone(),
+            vec![b'A'; MAX_PAGE_BYTES],
+            Vec::new(),
+            vec![b'B'; 64],
+        ];
+        let lengths = vec![
+            short_body.len(),
+            MAX_PAGE_BYTES,
+            0,
+            // Declares the full cap but sends only 64 bytes, then closes.
+            MAX_PAGE_BYTES,
+        ];
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for (body, length) in bodies.into_iter().zip(lengths) {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let ingress = crawl_ingress();
+        ingress.attest_for_tests();
+        let fetch = EdgeFetch::new(
+            &format!("http://{addr}"),
+            "shop.outer.test",
+            ingress,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let short = fetch.fetch("/short").await.unwrap();
+        assert_eq!(short.body, short_body);
+        assert!(hosted_page_is_evidence(&short));
+        let exact = fetch.fetch("/exact").await.unwrap();
+        assert_eq!(exact.body.len(), MAX_PAGE_BYTES);
+        let empty = fetch.fetch("/empty").await.unwrap();
+        assert!(empty.body.is_empty());
+        assert!(
+            !hosted_page_is_evidence(&empty),
+            "an empty 200 never certifies app content"
+        );
+        assert!(
+            fetch.fetch("/incomplete").await.is_err(),
+            "an incomplete body is an error, not a short page"
         );
     }
 
