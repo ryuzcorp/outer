@@ -15,7 +15,9 @@ use axum::{Json, Router};
 use serde_json::json;
 
 use crate::http::console::guard;
-use crate::http::console_data::d1::{d1_response, D1Ctx, D1Error};
+use crate::http::console_data::d1::{
+    d1_response, finish_restore, owned_response, spawn_owned, D1Ctx, D1Error, RestoreSummary,
+};
 use crate::http::console_data::owner_app;
 use crate::platform::data as pdata;
 
@@ -373,14 +375,32 @@ async fn api_restore(
         )));
     }
     let started = std::time::Instant::now();
-    let (summary, result) = match pdata::backend(mcp, &app) {
-        Err(err) => (
-            format!("failed d1 restore on {binding}"),
-            Err(pdata::d1_err(err, Some(&binding), None)),
-        ),
+    let result = match pdata::backend(mcp, &app) {
+        Err(err) => {
+            let outcome = Err(pdata::d1_err(err, Some(&binding), None));
+            finish_restore(
+                &state,
+                &app.id,
+                &account,
+                admin,
+                RestoreSummary {
+                    binding: binding.clone(),
+                    started,
+                    success: format!("failed d1 restore on {binding}"),
+                },
+                outcome,
+            )
+            .await
+        }
         Ok(Some((noite, project))) => {
-            match pdata::snapshot_restore(&noite, &project, &binding, &id, pdata::LBL_CONSOLE_WRITE)
-                .await
+            let (summary, outcome) = match pdata::snapshot_restore(
+                &noite,
+                &project,
+                &binding,
+                &id,
+                pdata::LBL_CONSOLE_WRITE,
+            )
+            .await
             {
                 Ok(out) => (
                     format!(
@@ -402,74 +422,78 @@ async fn api_restore(
                     format!("failed d1 restore on {binding}"),
                     Err(pdata::d1_err_mutation(err, Some(&binding), Some(&id))),
                 ),
-            }
+            };
+            finish_restore(
+                &state,
+                &app.id,
+                &account,
+                admin,
+                RestoreSummary {
+                    binding: binding.clone(),
+                    started,
+                    success: summary,
+                },
+                outcome,
+            )
+            .await
         }
         Ok(None) => {
-            let ctx = D1Ctx::from_state(&state);
-            let outcome = crate::d1_backup::restore_binding(
-                &ctx.pool,
-                &ctx.store,
-                &ctx,
-                &app,
-                &binding,
-                &id,
-                crate::apps::now_ms(),
-            )
-            .await;
-            match outcome {
-                Ok((fresh, report)) => (
-                    format!(
-                        "d1 restore {binding} from backup {} (fresh backup {}, {} tables, {} statements)",
-                        id, fresh.id, report.tables_dropped, report.statements_applied,
+            // The task owns the durable intent, the child and the audit, so a
+            // client disconnect cannot abandon an armed restore or lose the
+            // result after the drop batch started.
+            let task_state = state.clone();
+            let app_id = app.id.clone();
+            let account = account.clone();
+            let task_binding = binding.clone();
+            let task_id = id.clone();
+            spawn_owned(async move {
+                let ctx = D1Ctx::from_state(&task_state);
+                let outcome = crate::d1_backup::restore_binding(
+                    &ctx.pool,
+                    &ctx.store,
+                    &ctx,
+                    &app,
+                    &task_binding,
+                    &task_id,
+                    crate::apps::now_ms(),
+                )
+                .await;
+                let (summary, outcome) = match outcome {
+                    Ok((fresh, report)) => (
+                        format!(
+                            "d1 restore {task_binding} from backup {} (fresh backup {}, {} tables, {} statements)",
+                            task_id, fresh.id, report.tables_dropped, report.statements_applied,
+                        ),
+                        Ok(json!({
+                            "backup": backup_json(&fresh),
+                            "restore": {
+                                "tables_dropped": report.tables_dropped,
+                                "statements_applied": report.statements_applied,
+                                "bytes_applied": report.bytes_applied,
+                            },
+                        })),
                     ),
-                    Ok(json!({
-                        "backup": backup_json(&fresh),
-                        "restore": {
-                            "tables_dropped": report.tables_dropped,
-                            "statements_applied": report.statements_applied,
-                            "bytes_applied": report.bytes_applied,
-                        },
-                    })),
-                ),
-                Err(D1Error::UnknownBackup(_)) => (
-                    format!("refused d1 restore on {binding}: unknown backup"),
-                    Err(D1Error::UnknownBackup(id.clone())),
-                ),
-                Err(err) => (format!("failed d1 restore on {binding}"), Err(err)),
-            }
+                    Err(error) => (
+                        format!("failed d1 restore on {task_binding}"),
+                        Err(error),
+                    ),
+                };
+                finish_restore(
+                    &task_state,
+                    &app_id,
+                    &account,
+                    admin,
+                    RestoreSummary {
+                        binding: task_binding,
+                        started,
+                        success: summary,
+                    },
+                    outcome,
+                )
+                .await
+            })
+            .await
         }
     };
-    let (o, code) = audit_outcome(&result);
-    let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-    let summary = crate::http::console::audit_summary(&account, &summary, admin);
-    if result.is_ok() {
-        if let Err(res) = crate::http::console::audit_mutation(
-            &state.mcp.pool,
-            &app.id,
-            &account,
-            "d1_restore",
-            &summary,
-            o,
-            code,
-            duration_ms,
-            admin,
-        )
-        .await
-        {
-            return *res;
-        }
-    } else {
-        crate::http::console::audit_console_refusal(
-            &state.mcp.pool,
-            &app.id,
-            &account,
-            "d1_restore",
-            &summary,
-            code,
-            duration_ms,
-            admin,
-        )
-        .await;
-    }
-    d1_response(result)
+    owned_response(result)
 }

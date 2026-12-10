@@ -509,6 +509,14 @@ fn map_d1(err: crate::http::console_data::d1::D1Error) -> ToolError {
         D1Error::TooLarge(detail) => {
             ToolError::internal(format!("query result too large: {detail}"))
         }
+        D1Error::NotStarted(source) => super::internal(source),
+        D1Error::Migrating { .. } => ToolError::new(
+            "conflict",
+            "this app is being moved; database mutations are refused until the operation ends",
+        ),
+        D1Error::UnknownApp(app_id) => {
+            ToolError::not_found(format!("app {app_id:?} does not exist"))
+        }
     }
 }
 

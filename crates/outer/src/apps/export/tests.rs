@@ -526,6 +526,44 @@ async fn an_unsettled_git_publication_refuses_before_the_first_put() {
 }
 
 #[tokio::test]
+async fn an_unsettled_native_d1_mutation_refuses_before_the_first_put() {
+    let fx = fixture().await;
+    seed_source(&fx).await;
+    // An admitted native D1 write whose `cello d1 execute` outcome is
+    // unknown: the durable intent is armed before the export's fence, which
+    // is the only ordering `arm_d1` admits. It must block certification
+    // exactly like an R2 intent, before any destination PUT, through the
+    // same single aggregate the exporter reads.
+    let intent = crate::apps::data_intent::arm_d1(
+        &fx.pool,
+        &fx.app.id,
+        crate::apps::data_intent::Operation::Put,
+    )
+    .await
+    .unwrap();
+
+    let err = export_with_certified_stop(&fx, None).await.unwrap_err();
+    assert!(
+        matches!(err, ArtifactError::DataIntentUnsettled { count: 1, .. }),
+        "{err}"
+    );
+    assert!(
+        fx.dest.memory_state().lock().unwrap().objects.is_empty(),
+        "certification refused before the first destination PUT"
+    );
+    assert_eq!(
+        crate::apps::data_intent::unsettled(&fx.pool, &fx.app.id)
+            .await
+            .unwrap(),
+        1
+    );
+    crate::apps::data_intent::clear(&fx.pool, &intent)
+        .await
+        .unwrap();
+    assert!(super::certify_data_intents(&fx.pool, &fx.app).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_uncertified_stop_fails_the_operation_and_keeps_the_fence() {
     let fx = fixture().await;
     seed_source(&fx).await;

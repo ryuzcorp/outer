@@ -448,7 +448,7 @@ pub enum ArtifactError {
     #[error("app {slug:?} has {count} unsurrendered write lease(s); the source did not drain")]
     LeaseNotDrained { slug: String, count: u64 },
     #[error(
-        "app {slug:?} has {count} unsettled console R2 mutation(s); their remote outcome must be resolved before certification"
+        "app {slug:?} has {count} unsettled source mutation(s); their remote outcome must be resolved before certification"
     )]
     DataIntentUnsettled { slug: String, count: u64 },
     #[error("the source fleet was not certified stopped: {detail}")]
