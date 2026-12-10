@@ -112,9 +112,10 @@ live serving decision, and a host positively owned at that generation:
 tenant base, canonical flat `<slug-prefix>-p-<hash8>` preview, legacy
 two-level `<label>.<slug>.<base>` preview, or an `app_hosted_domain` row for
 a custom host with a current Pro owner. Missing tables/row, a pending
-transition or any DB error denies. The tables are detected once at bind, so
-apply the policy migration before restarting Outer. This swap is what arms
-edge attestation; the activation gate below stays closed until it is proven.
+transition or any DB error denies. Apply the policy migration before
+restarting Outer; a missing table denies every decision. This swap is what
+arms edge attestation; the activation gate below stays closed until it is
+proven.
 
 ## Real-wire fixture (held until the exact image is green)
 

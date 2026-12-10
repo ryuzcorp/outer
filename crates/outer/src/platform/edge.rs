@@ -149,12 +149,6 @@ pub async fn spawn(
             anyhow::bail!("bound edge-auth endpoint is not a Unix socket");
         }
     }
-    let policy = PolicyTables::detect(&pool).await;
-    if !policy.policy {
-        tracing::error!(
-            "app_hosted_policy is missing: every edge decision will be denied until the policy migration is applied"
-        );
-    }
     let state = Arc::new(EdgeState {
         pool,
         secret: config.secret.clone(),
@@ -164,7 +158,6 @@ pub async fn spawn(
         age_key,
         verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
         replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
-        policy,
     });
     let app = Router::new()
         .route(AUTH_RESOURCE, post(handle))
@@ -190,61 +183,10 @@ pub fn host_bases(apps_domain: &str, domain: &str) -> Vec<String> {
     bases
 }
 
-/// Noite's flat preview label prefix (`<slug-prefix>-p-<hash8>`). The hash
-/// binds the project and source ref; Outer only verifies the shape and the
-/// slug prefix, because Noite's validated route already names the project
-/// and its preview environment.
-pub fn slug_prefix(slug: &str) -> String {
-    let mut out = String::with_capacity(48);
-    for c in slug.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-        if out.len() >= 48 {
-            break;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() {
-        "preview".to_string()
-    } else {
-        out
-    }
-}
-
-/// Whether `host` is one of the app's Noite flat preview hosts: one label
-/// `<slug-prefix>-p-<8 lowercase hex>` under one of `bases`.
-pub fn preview_host_matches(slug: &str, host: &str, bases: &[String]) -> bool {
-    let prefix = format!("{}-p-", slug_prefix(slug));
-    for base in bases {
-        let Some(label) = host.strip_suffix(&format!(".{base}")) else {
-            continue;
-        };
-        if label.contains('.') {
-            continue;
-        }
-        let Some(hash) = label.strip_prefix(&prefix) else {
-            continue;
-        };
-        if hash.len() == 8
-            && hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Resolve a flat preview host to the noite-flagged app whose slug prefix
-/// matches. A host matching two apps is ambiguous and resolves to nothing
-/// (fail closed); a native app never matches, so preview traffic cannot fall
-/// back to a native backend.
+/// Resolve a preview host to the noite-flagged app that owns it: the flat
+/// `<slug-prefix>-p-<hash8>` form or the legacy two-level form. A flat host
+/// matching two apps is ambiguous and resolves to nothing (fail closed); the
+/// legacy middle label is the exact slug. A native app never matches.
 pub async fn resolve_preview_host(
     pool: &SqlitePool,
     host: &str,
@@ -252,7 +194,9 @@ pub async fn resolve_preview_host(
 ) -> anyhow::Result<Option<App>> {
     let mut found: Option<App> = None;
     for app in apps::list(pool).await? {
-        if app.platform != PlatformKind::Noite || !preview_host_matches(&app.slug, host, bases) {
+        if app.platform != PlatformKind::Noite
+            || !crate::platform::policy::preview_host_matches(&app.slug, host, bases)
+        {
             continue;
         }
         if found.is_some() {
@@ -261,32 +205,6 @@ pub async fn resolve_preview_host(
         found = Some(app);
     }
     Ok(found)
-}
-
-/// TEMPORARY interim policy detection for the same swap. Which durable
-/// policy tables the policy slice created. Detected once at
-/// bind time (the migration set is fixed for the process lifetime); absence
-/// is a deny, never an allow.
-#[derive(Clone, Copy, Debug)]
-struct PolicyTables {
-    policy: bool,
-    domains: bool,
-}
-
-impl PolicyTables {
-    async fn detect(pool: &SqlitePool) -> Self {
-        let names: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' \
-             AND name IN ('app_hosted_policy', 'app_hosted_domain')",
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
-        Self {
-            policy: names.iter().any(|name| name == "app_hosted_policy"),
-            domains: names.iter().any(|name| name == "app_hosted_domain"),
-        }
-    }
 }
 
 /// Bounded replay window: insertion-ordered ids with timestamps. At
@@ -345,7 +263,6 @@ struct EdgeState {
     age_key: Option<AgeKey>,
     verify_permits: tokio::sync::Semaphore,
     replay: Mutex<ReplayCache>,
-    policy: PolicyTables,
 }
 
 impl EdgeState {
@@ -593,37 +510,36 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
     };
-    if app.platform != PlatformKind::Noite
-        || app.noite_project_id.as_deref() != Some(&payload.project_id)
+    let surface = match payload.surface.as_str() {
+        "live" => crate::platform::policy::HostedSurface::Live,
+        "preview" => crate::platform::policy::HostedSurface::Preview,
+        _ => return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable."),
+    };
+    match crate::platform::policy::authorize_host(
+        &state.pool,
+        &app,
+        &payload.host,
+        surface,
+        &state.bases(),
+    )
+    .await
     {
-        tracing::warn!(project = %payload.project_id, app = %app.slug, "edge-auth for a stale or native app row");
-        return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
-    }
-    // Hook-armed attestation: a durable hosted-policy row at the ready
-    // generation is required. Absence, a pending transition or a database
-    // error is a deny, never an allow.
-    let ready_generation = match ready_policy_generation(state, &app).await {
-        Ok(Some(generation)) => generation,
-        Ok(None) => {
-            tracing::warn!(project = %payload.project_id, app = %app.slug, "edge-auth without a ready hosted policy");
+        Ok(crate::platform::policy::HostedVerdict::Authorized) => {}
+        Ok(crate::platform::policy::HostedVerdict::Denied(reason)) => {
+            tracing::warn!(
+                project = %payload.project_id,
+                app = %app.slug,
+                host = %payload.host,
+                surface = %payload.surface,
+                reason = reason.as_str(),
+                "edge-auth policy denied"
+            );
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
         Err(err) => {
             tracing::warn!(project = %payload.project_id, app = %app.slug, error = %format!("{err:#}"), "edge-auth policy lookup failed");
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
-    };
-    if crate::apps::serving::decide(&app) != crate::apps::serving::Serving::Live {
-        return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
-    }
-    if !host_belongs(state, &app, payload, ready_generation).await {
-        tracing::warn!(
-            project = %payload.project_id,
-            host = %payload.host,
-            surface = %payload.surface,
-            "edge-auth host does not belong to the project"
-        );
-        return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
     }
     let now_ms = apps::now_ms();
     let access_gated = app.access_mode != AccessMode::Open;
@@ -672,76 +588,6 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
         return Answer::text(StatusCode::FORBIDDEN, "This app is for adults (18+).");
     }
     Answer::allow()
-}
-
-/// TEMPORARY interim predicate until `platform::policy::authorize_host`
-/// lands (OuterPolicySync PR #262): the row's ready generation, or `None`
-/// while the policy tables are missing, the row is absent, or a transition
-/// is pending (`generation != ready_generation`). Callers deny on `None`.
-/// Do not add new rules here; swap this for the policy module.
-async fn ready_policy_generation(state: &EdgeState, app: &App) -> anyhow::Result<Option<i64>> {
-    if !state.policy.policy {
-        return Ok(None);
-    }
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT generation, ready_generation FROM app_hosted_policy WHERE app_id = ?1",
-    )
-    .bind(&app.id)
-    .fetch_optional(&state.pool)
-    .await?;
-    Ok(match row {
-        Some((generation, ready)) if generation == ready => Some(ready),
-        _ => None,
-    })
-}
-
-async fn host_belongs(
-    state: &EdgeState,
-    app: &App,
-    payload: &Payload,
-    ready_generation: i64,
-) -> bool {
-    let bases = state.bases();
-    match payload.surface.as_str() {
-        "live" => {
-            if bases
-                .iter()
-                .any(|base| payload.host == format!("{}.{base}", app.slug))
-            {
-                return true;
-            }
-            // A custom host is authorized only by the durable hosted policy:
-            // the host must be recorded for this app at the ready generation
-            // and the owner must currently be Pro. `app_domain.status` alone
-            // is not authorization (a pending transfer/downgrade must deny
-            // before Noite's claim is removed).
-            if !state.policy.domains {
-                return false;
-            }
-            let recorded: Option<i64> = sqlx::query_scalar(
-                "SELECT 1 FROM app_hosted_domain WHERE app_id = ?1 AND hostname = ?2 AND generation = ?3",
-            )
-            .bind(&app.id)
-            .bind(&payload.host)
-            .bind(ready_generation)
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten();
-            if recorded.is_none() {
-                return false;
-            }
-            matches!(
-                sqlx::query_scalar::<_, String>("SELECT plan FROM user WHERE id = ?1")
-                    .bind(&app.owner_id)
-                    .fetch_optional(&state.pool)
-                    .await,
-                Ok(Some(plan)) if plan == "pro"
-            )
-        }
-        "preview" => preview_host_matches(&app.slug, &payload.host, &bases),
-        _ => false,
-    }
 }
 
 async fn challenge_flow(
@@ -1105,6 +951,14 @@ mod tests {
             "ready_generation".to_string(),
         ];
         let mut values = vec!["?".to_string(), "1".to_string(), "1".to_string()];
+        if columns
+            .iter()
+            .any(|(name, _, _, _)| name == "applied_index")
+        {
+            names.push("applied_index".to_string());
+            // The fixture's app visibility is 'public'.
+            values.push("'index'".to_string());
+        }
         for (name, kind, notnull, default) in columns {
             if names.contains(&name) || notnull == 0 || default.is_some() {
                 continue;
@@ -1153,10 +1007,6 @@ mod tests {
             age_key: Some(AgeKey::test_key()),
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
-            policy: PolicyTables {
-                policy: true,
-                domains: true,
-            },
         })
     }
 
@@ -1755,12 +1605,32 @@ mod tests {
         let (status, _, _) = call(&state, &payload).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "preview host as live");
 
+        // Noite's legacy two-level environment host is still authorized.
+        let payload = req_payload(
+            "h-1",
+            "pr-1.pizza.outer.test",
+            "preview",
+            "GET",
+            "/",
+            &[],
+            None,
+        );
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "legacy preview allows");
+
         let bases = host_bases("outer.test", "outer.test");
         assert!(
             resolve_preview_host(&fix.pool, "pizza-p-deadbeef.outer.test", &bases)
                 .await
                 .unwrap()
                 .is_some()
+        );
+        assert!(
+            resolve_preview_host(&fix.pool, "pr-1.pizza.outer.test", &bases)
+                .await
+                .unwrap()
+                .is_some(),
+            "the legacy two-level host resolves to the same app"
         );
         assert!(
             resolve_preview_host(&fix.pool, "native-pizza-p-deadbeef.outer.test", &bases)
@@ -1900,8 +1770,9 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "absent policy denies");
 
         sqlx::query(
-            "INSERT INTO app_hosted_policy (app_id, generation, ready_generation, demote_domains, updated_at) \
-             VALUES ('app-1', 2, 1, 0, 0)",
+            "INSERT INTO app_hosted_policy \
+               (app_id, generation, ready_generation, applied_index, demote_domains, updated_at) \
+             VALUES ('app-1', 2, 1, 'index', 0, 0)",
         )
         .execute(&fix.pool)
         .await
@@ -1991,7 +1862,7 @@ mod tests {
         let fix = fixture().await;
         insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
         // Simulate a boot before the policy migration: the table is absent,
-        // so detection records false and every decision is a deny.
+        // so authorize_host denies every decision.
         sqlx::query("DROP TABLE app_hosted_policy")
             .execute(&fix.pool)
             .await
@@ -2005,10 +1876,6 @@ mod tests {
             age_key: Some(AgeKey::test_key()),
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
-            policy: PolicyTables {
-                policy: false,
-                domains: false,
-            },
         });
         let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
         let (status, headers, _) = call(&state, &payload).await;
