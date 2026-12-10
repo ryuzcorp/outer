@@ -13,6 +13,7 @@ pub mod always_on;
 pub mod delete;
 pub mod domains;
 pub(crate) mod local;
+pub mod migration;
 pub mod rename;
 pub mod serving;
 mod slug;
