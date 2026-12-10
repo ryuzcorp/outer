@@ -44,6 +44,7 @@ struct Fixture {
     expected_bind: String,
     trusted_uid: u32,
     _socket: tokio::task::JoinHandle<()>,
+    _ingress: tokio::task::JoinHandle<()>,
 }
 
 fn env(name: &str) -> String {
@@ -82,6 +83,9 @@ async fn setup() -> Option<Fixture> {
         .probe()
         .await
         .expect("Noite /ready must attest the external ingress");
+    // Keep the proof fresh for the whole run: the edge decision denies once
+    // it is older than the production 15 s bound.
+    let ingress_task = ingress.spawn();
     assert_eq!(proof.bind(), expected_bind);
     assert_eq!(proof.trusted_uid(), trusted_uid);
     assert!(ingress.is_ready().is_ok());
@@ -175,6 +179,7 @@ async fn setup() -> Option<Fixture> {
         expected_bind,
         trusted_uid,
         _socket: handle,
+        _ingress: ingress_task,
     })
 }
 

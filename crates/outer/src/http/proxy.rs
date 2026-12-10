@@ -7696,7 +7696,7 @@ mod tests {
             // Unit tests do not run Noite: record the proof the live probe
             // would have produced for this exact origin.
             crate::platform::ingress::EdgeIngress::attested_for_tests(
-                &edge.trim_start_matches("http://"),
+                edge.trim_start_matches("http://"),
                 unsafe { libc::geteuid() },
             )
         });

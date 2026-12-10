@@ -349,7 +349,7 @@ fn canonical_authority(raw: &str) -> Option<String> {
         return None;
     }
     let url = url::Url::parse(&format!("http://{authority}")).ok()?;
-    if url.username() != "" || url.password().is_some() {
+    if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
     if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
