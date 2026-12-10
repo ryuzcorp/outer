@@ -188,3 +188,34 @@ jobs:
         run: |
           docker compose -f e2e/noite-contract.compose.yml down -v || true
           rm -f /tmp/outer-ci-noite-grant
+
+  # Real-wire Outer <-> Noite edge-authorization lane (stack spec §4.5).
+  # Held until the exact Noite image carrying the v2 hook is green: the
+  # image comes from a repository variable, never a floating tag, and the
+  # existing pinned contract stack above is unchanged. The job starts the
+  # disposable stack, lets the Rust test bind the protected socket and drive
+  # HTTP/WS through the real Caddy edge, then tears it down.
+  noite-edge-contract:
+    if: ${{ vars.OUTER_NOITE_EDGE_IMAGE != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      OUTER_NOITE_EDGE_IMAGE: ${{ vars.OUTER_NOITE_EDGE_IMAGE }}
+      OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-edge-fixture
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Start the real-wire edge fixture
+        run: e2e/noite-edge-fixture.sh up
+      - name: Run edge-auth real-wire probes
+        run: |
+          set -a
+          . "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
+          set +a
+          CARGO_TERM_COLOR=always cargo test --locked --test noite_edge_contract -- --ignored --nocapture
+      - name: Tear down the edge fixture
+        if: always()
+        run: e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR" || true

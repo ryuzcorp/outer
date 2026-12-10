@@ -1,0 +1,104 @@
+# Real-wire Outer <-> Noite edge-authorization fixture (hosted hook lane).
+#
+# One-time disposable stack: no prod, no shared project name, no shared
+# ports. `e2e/noite-edge-fixture.sh` supplies every value and tears it down.
+#
+# The image is deliberately NOT pinned here: the final Noite image with the
+# edge-auth wire must be green first. Hold until then and pass the exact
+# tag+digest through OUTER_NOITE_EDGE_IMAGE; never float it in CI.
+#
+# The runner is the real Noite image (real Caddy edge module) and the socket
+# is served by the Rust contract test in crates/outer/tests/noite_edge_contract.rs,
+# which binds the shared 0700 directory and signs every answer. There is no
+# fake Caddy, no fake HMAC and no TCP hook form.
+
+name: ${COMPOSE_PROJECT_NAME:?set a unique COMPOSE_PROJECT_NAME for this fixture}
+
+services:
+  noite:
+    image: ${OUTER_NOITE_EDGE_IMAGE:?set OUTER_NOITE_EDGE_IMAGE to the exact Noite tag+digest under test}
+    environment:
+      RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
+      BASE_DOMAIN: ${NOITE_EDGE_BASE_DOMAIN:-noite.localhost}
+      # Single tenancy makes the fixture's custom domain verified without a
+      # Cloudflare zone (hosted custom claims stay pending offline). The hook
+      # is tenancy-independent; hosted isolation is covered by the pinned
+      # contract lane.
+      NOITE_TENANCY: ${NOITE_EDGE_TENANCY:-single}
+      NOITE_INGRESS: external
+      HTTP_PORT: "9080"
+      HTTPS_PORT: "9443"
+      GIT_PUBLIC_BASE: http://localhost:8080/v1/git
+      NOITE_SANDBOX: "0"
+      NOITE_TELEMETRY: "0"
+      NOITE_UPDATE_CHECK: "0"
+      # Host networking mirrors the co-located topology: the edge sees the
+      # test process as 127.0.0.1, so external-ingress loopback proxy trust
+      # (and the trusted XFF/CF-IP probe) is real. Unique ports keep the
+      # stack disposable.
+      # Noite's Caddy API upstream is the fixed loopback 127.0.0.1:8080, so
+      # this fixture keeps the API there; with host networking it is bound to
+      # loopback only. The edge and store ports stay unique.
+      RUNNER_BIND: 127.0.0.1:8080
+      NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:${NOITE_EDGE_PORT:-19080}
+      RUNNER_TOKEN: ${NOITE_EDGE_RUNNER_TOKEN:-outer-ci-runner-token}
+      S3_ENDPOINT: http://127.0.0.1:${OUTER_NOITE_EDGE_STORE_PORT:-19000}
+      S3_PUBLIC_ENDPOINT: http://127.0.0.1:${OUTER_NOITE_EDGE_STORE_PORT:-19000}
+      NOITE_S3_BUCKET: outer-edge-ci
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: outerciaccess
+      AWS_SECRET_ACCESS_KEY: outercisecretoutercisecretouterci12
+      AWS_EC2_METADATA_DISABLED: "true"
+      NOITE_RATE_LIMIT_RPM: "100000"
+      NOITE_AUTH_RATE_LIMIT: "100000"
+      NOITE_EDGE_RPM: "0"
+      NOITE_EDGE_GIT_RPM: "0"
+      NOITE_EDGE_APP_RPM: "0"
+      RUNNER_APP_UID_BASE: "200000"
+      RUNNER_APP_UID_RANGE: "1000"
+      RUNNER_MAX_APPS_PER_USER: "32"
+      # The real hook. The socket parent is a dedicated 0700 host mount; the
+      # contract test owns the socket and the secret comes from the
+      # fixture's generated env, never argv or the repo.
+      NOITE_STATE_PATH_PREFIX: /.outer
+      NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
+      NOITE_EDGE_AUTH_SECRET: ${OUTER_EDGE_AUTH_SECRET:?set the fixture's generated hook secret}
+      NOITE_EDGE_AUTH_TIMEOUT_MS: "2000"
+      NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
+      NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
+      NOITE_EDGE_AUTH_OWNER: ${OUTER_EDGE_AUTH_OWNER:?host uid owning the socket directory}
+    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
+    security_opt: [apparmor:unconfined]
+    network_mode: host
+    volumes:
+      - ${OUTER_EDGE_AUTH_DIR:?host directory holding the authority socket}:/run/edge-auth:ro
+      - noite-data:/data
+    depends_on:
+      rustfs:
+        condition: service_healthy
+        required: true
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:8080/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 180s
+
+  rustfs:
+    image: docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: outerciaccess
+      RUSTFS_SECRET_KEY: outercisecretoutercisecretouterci12
+      RUSTFS_ADDRESS: 127.0.0.1:${OUTER_NOITE_EDGE_STORE_PORT:-19000}
+      RUSTFS_CONSOLE_ENABLE: "false"
+    network_mode: host
+    healthcheck:
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1:${OUTER_NOITE_EDGE_STORE_PORT:-19000}/"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  noite-data:

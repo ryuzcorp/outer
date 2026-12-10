@@ -85,6 +85,52 @@ file.
 **Never expose this socket through the tunnel, a port publish or a
 network filesystem.** It is a local authority endpoint.
 
+## Real-wire fixture (held until the exact image is green)
+
+`e2e/noite-edge.compose.yml` + `e2e/noite-edge-fixture.sh` +
+`crates/outer/tests/noite_edge_contract.rs` run the real wire end to end:
+the real Noite image (real Caddy `edge_routes` module), the real protected
+Unix socket, and Outer's real decision server bound by the test. Nothing is
+fake — not Caddy, not the HMAC, not the socket.
+
+The fixture is deliberately unpinned here. The image is supplied and must
+be the **exact tag+digest** of the first green Noite image carrying the v2
+edge-auth wire (the current `e2e/noite-contract.compose.yml` pin predates
+it and must not be floated):
+
+```sh
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:<sha>@sha256:<digest> \
+  e2e/noite-edge-fixture.sh up
+source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
+cargo test --locked --test noite_edge_contract -- --ignored --nocapture
+e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR"
+```
+
+The script uses a unique compose project name, edge/store ports, volume and
+a 0700 state dir (the runner API stays on loopback 8080 because Noite's
+Caddy API upstream is fixed there; the script refuses a busy port), writes
+the generated hook secret only to that dir's 0600 `fixture.env`, deploys
+`e2e/noite-data-fixture`, creates a preview
+target and a custom domain, and polls those hosts until the edge answers
+503 (route present, hook socket not yet bound). It uses `NOITE_TENANCY=single`
+only so the offline fixture can get a verified custom domain without a
+Cloudflare zone; the hook itself is tenancy-independent.
+
+Probes: public live → 200 through the fleet; Outer `held` → 403; PIN wrong
+and correct (303 + `__Host-outer-access`, then 200 with `private, no-store`
+/ `Vary: Cookie`); app cookie survives while the reserved gate cookie is
+stripped before the fleet; adults-only 451 + `__Host-outer-age`; verified
+custom host; preview host challenge (proves `surface=preview`); canonical
+`/.outer/access` vs reserved aliases; >8 KiB form → 413 before the hook;
+the wrong-PIN ledger keys on the trusted `CF-Connecting-IP`, not a plain
+XFF; WebSocket 101 + echo through the same authorized path. It does not
+require the production CDN: cache assertions are origin headers.
+
+CI: `.github/workflows/ci.yml` has a `noite-edge-contract` job gated on the
+repository variable `OUTER_NOITE_EDGE_IMAGE`. Leave that variable unset (job
+skipped) until the image is green; then set it to the exact tag+digest and
+keep the existing pinned contract lane unchanged.
+
 ## Cache and exposure gate (blocks deployment)
 
 Do not enable this hook or the phase-3 forward until every item below is
