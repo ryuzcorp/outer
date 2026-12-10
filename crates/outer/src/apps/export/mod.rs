@@ -200,7 +200,7 @@ pub async fn export_native_app(
     {
         let receipt = stored_receipt(&operation)?;
         verify_receipt_binding(&receipt, &view, app)?;
-        verify_manifest_at_destination(&dest_store, &receipt).await?;
+        verify_manifest_at_destination(dest_store, &receipt).await?;
         return Ok(Exported {
             operation_id: op_id,
             receipt,
@@ -225,7 +225,7 @@ pub async fn export_native_app(
         &ctx,
         app,
         destination,
-        &dest_store,
+        dest_store,
         source_store,
         &op_id,
         &claim,
@@ -266,7 +266,7 @@ async fn run(
 ) -> Result<ExportReceipt, ArtifactError> {
     let mut op = crate::apps::migration::get(ctx.pool, op_id)
         .await
-        .map_err(|error| ArtifactError::Internal(error.into()))?
+        .map_err(ArtifactError::Internal)?
         .ok_or_else(|| ArtifactError::Journal {
             detail: format!("operation {op_id} vanished"),
         })?;
@@ -543,7 +543,7 @@ async fn wait_for_preserve_stop(
         }
         op = crate::apps::migration::get(pool, &op.operation_id)
             .await
-            .map_err(|error| ArtifactError::Internal(error.into()))?
+            .map_err(ArtifactError::Internal)?
             .ok_or_else(|| ArtifactError::Journal {
                 detail: "the operation vanished while waiting for the stop".into(),
             })?;
@@ -584,10 +584,10 @@ async fn certify_drain(
 ) -> Result<(), ArtifactError> {
     let drained = crate::apps::migration::wait_for_drain(pool, &app.id, DRAIN_WAIT)
         .await
-        .map_err(|error| ArtifactError::Internal(error.into()))?;
+        .map_err(ArtifactError::Internal)?;
     let count = crate::apps::migration::active_lease_count(pool, &app.id)
         .await
-        .map_err(|error| ArtifactError::Internal(error.into()))?;
+        .map_err(ArtifactError::Internal)?;
     if !drained || count > 0 {
         return Err(ArtifactError::LeaseNotDrained {
             slug: app.slug.clone(),

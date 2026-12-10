@@ -252,8 +252,8 @@ async fn assert_artifact_valid(fx: &Fixture, plan_prefix: &str, receipt: &Export
         );
         assert_eq!(d1.verification, "required_at_import");
     }
-    assert_eq!(manifest.secrets.exported, false);
-    assert_eq!(manifest.secrets.reset_required, true);
+    assert!(!manifest.secrets.exported);
+    assert!(manifest.secrets.reset_required);
 }
 
 #[tokio::test]

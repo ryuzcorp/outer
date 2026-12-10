@@ -472,11 +472,16 @@ impl TransferStore {
             }
             #[cfg(test)]
             Backend::Memory(state) => {
-                let state = state.lock().expect("memory store");
-                let Some((bytes, headers)) = state.objects.get(key) else {
-                    return Err(TransferError::MissingSource {
-                        key: key.to_string(),
-                    });
+                // Copy out of the map so no guard is held across the spool
+                // await below.
+                let (bytes, headers) = {
+                    let state = state.lock().expect("memory store");
+                    let Some((bytes, headers)) = state.objects.get(key) else {
+                        return Err(TransferError::MissingSource {
+                            key: key.to_string(),
+                        });
+                    };
+                    (bytes.clone(), headers.clone())
                 };
                 if bytes.len() as u64 > limit {
                     return Err(TransferError::ReadLimit {
@@ -484,14 +489,14 @@ impl TransferStore {
                         limit,
                     });
                 }
-                tokio::fs::write(dest, bytes)
+                tokio::fs::write(dest, &bytes)
                     .await
                     .map_err(|_| TransferError::Spool {
                         detail: "cannot write a spool file".into(),
                     })?;
                 Ok(Fetched {
                     size: bytes.len() as u64,
-                    sha256: sha256_hex(bytes),
+                    sha256: sha256_hex(&bytes),
                     headers: headers
                         .iter()
                         .map(|(name, value)| (name.clone(), value.clone()))
@@ -806,7 +811,6 @@ impl futures::Stream for FileChunks {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         use futures::Future as _;
-        use std::io::ErrorKind;
         let mut buf = [0_u8; 32 * 1024];
         let mut read = std::pin::pin!(self.file.read(&mut buf));
         match read.as_mut().poll(cx) {
@@ -815,7 +819,7 @@ impl futures::Stream for FileChunks {
                 std::task::Poll::Ready(Some(Ok(bytes::Bytes::copy_from_slice(&buf[..n]))))
             }
             std::task::Poll::Ready(Err(error)) => {
-                let error = std::io::Error::new(ErrorKind::Other, error);
+                let error = std::io::Error::other(error);
                 std::task::Poll::Ready(Some(Err(error)))
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
