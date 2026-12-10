@@ -557,10 +557,11 @@ pub async fn rename_app_with_hooks(
 
     // 2. Verify the target reservation taken atomically by `admit`: the three
     // exact cleanup rows, this app's lifecycle marker, and this operation's
-    // target all still name the same claim. A create cannot commit under the
-    // rows (its write transaction rechecks them) and another rename cannot
-    // adopt them (admission refuses a reserved target). The copy may now wipe
-    // the target.
+    // target all still name the same claim. The rows are stable until this
+    // operation's flip (create/rename refuse them and the drain skips a live
+    // lifecycle op). A create cannot commit under the rows (its write
+    // transaction rechecks them) and another rename cannot adopt them
+    // (admission refuses a reserved target). The copy may now wipe the target.
     let [to_fleets, to_git, to_backups] = cleanup_prefixes(new_slug);
     let reserved: Vec<String> = sqlx::query_scalar(
         "SELECT prefix FROM prefix_cleanup WHERE prefix IN (?1, ?2, ?3) ORDER BY prefix",

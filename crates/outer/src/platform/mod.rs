@@ -802,24 +802,10 @@ pub async fn switch_to_native(
     data_dir: &std::path::Path,
     app: &mut crate::apps::App,
 ) -> anyhow::Result<()> {
-    // A switch deletes the hosted destination and can destroy a moved source's
-    // only live copy. Take the same durable lifecycle identity and process run
-    // lock as delete, so a live move refuses here and a retained/uncertain
-    // source stays fail-closed. A crash leaves this exact operation resumable;
-    // it is not silently retried by another owner.
-    let operation = crate::apps::lifecycle::admit(
-        pool,
-        &app.id,
-        &app.slug,
-        crate::apps::lifecycle::Kind::Switch,
-        None,
-        None,
-    )
-    .await
-    .map_err(|err| anyhow::anyhow!("{err}"))?;
-    let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)
-        .map_err(|err| anyhow::anyhow!("{err}"))?;
-    if let Some(hosted_id) = app.noite_project_id.clone() {
+    // Read-only preflight before admission: a missing client or sealed hosted
+    // env refuses without creating a lifecycle row. Only the hosted delete
+    // below is an effect.
+    let cleanup = if let Some(hosted_id) = app.noite_project_id.clone() {
         let Some(n) = noite else {
             anyhow::bail!(
                 "{:?} has hosted project {hosted_id:?}: configure the Noite client (OUTER_NOITE_GRANT_FILE) so the switch can delete it, not orphan it",
@@ -849,6 +835,29 @@ pub async fn switch_to_native(
                 app.slug
             ),
         }
+        Some((n, project))
+    } else {
+        None
+    };
+
+    // A switch deletes the hosted destination and can destroy a moved source's
+    // only live copy. Take the same durable lifecycle identity and process run
+    // lock as delete, so a live move refuses here and a retained/uncertain
+    // source stays fail-closed. A crash leaves this exact operation resumable;
+    // it is not silently retried by another owner.
+    let operation = crate::apps::lifecycle::admit(
+        pool,
+        &app.id,
+        &app.slug,
+        crate::apps::lifecycle::Kind::Switch,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    if let Some((n, project)) = cleanup {
         match n.delete_project(&project).await {
             Ok(()) => {}
             // Already gone (an out-of-band delete, or a retry after the row
@@ -1375,7 +1384,7 @@ mod tests {
         .unwrap();
         sqlx::query(
             "UPDATE app SET migration_state = 'complete', migration_operation_id = 'op-done', \
-             platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1",
+             platform = 'noite', noite_project_id = NULL WHERE id = ?1",
         )
         .bind(&app.id)
         .execute(&pool)
@@ -1392,8 +1401,8 @@ mod tests {
             format!("{err:#}").contains("cannot be switched back"),
             "{err:#}"
         );
-        assert_eq!(kept.noite_project_id.as_deref(), Some("h-1"));
-        // A live move refuses before the hosted client is even considered.
+        assert_eq!(kept.noite_project_id, None);
+        // A live move refuses before any hosted effect.
         sqlx::query(
             "UPDATE app SET migration_state = 'none', migration_operation_id = NULL WHERE id = ?1",
         )
@@ -1472,9 +1481,14 @@ mod tests {
             format!("{err:#}").contains("OUTER_NOITE_GRANT_FILE"),
             "{err:#}"
         );
-        // Refused means untouched: the row and the copy keep the id.
+        // Refused means untouched: the row and the copy keep the id, and the
+        // read-only preflight left no lifecycle row to abandon.
         assert_eq!(app.platform, PlatformKind::Noite);
         assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
+        assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
         let row = crate::apps::get_by_slug(&pool, "groceries")
             .await
             .unwrap()
@@ -1808,6 +1822,10 @@ mod tests {
         assert!(format!("{err:#}").contains("hosted env/secrets"), "{err:#}");
         assert!(deleted.lock().await.is_empty(), "nothing was deleted");
         assert_eq!(app.platform, PlatformKind::Noite);
+        assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Compensation is best-effort: even when the hosted delete fails (500

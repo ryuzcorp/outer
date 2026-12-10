@@ -343,16 +343,26 @@ pub async fn cleanup_failed_create(
     noite: Option<&crate::platform::NoitePlatform>,
     app: &crate::apps::App,
 ) -> anyhow::Result<()> {
-    let operation = crate::apps::lifecycle::admit(
+    // A create compensation never adopts an existing suspension, even the
+    // same app+slug+purge key: the owner's full delete must finish that
+    // operation with its complete effect set. A fresh requested id makes an
+    // existing key a Conflict and leaves its row/op untouched.
+    let requested = uuid::Uuid::new_v4().to_string();
+    let operation = match crate::apps::lifecycle::admit(
         pool,
         &app.id,
         &app.slug,
         crate::apps::lifecycle::Kind::Purge,
         None,
-        None,
+        Some(&requested),
     )
     .await
-    .map_err(anyhow::Error::from)?;
+    {
+        Ok(operation) => operation,
+        // The row is already gone: compensation is done, not a cleanup error.
+        Err(crate::apps::lifecycle::Refusal::UnknownApp(_)) => return Ok(()),
+        Err(err) => return Err(anyhow::Error::from(err)),
+    };
     let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)?;
     crate::platform::cleanup_hosted_project(noite, app).await;
     // The prefix purge was best-effort in the original create compensation;
@@ -648,6 +658,53 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("different lifecycle operation"));
+        assert!(store
+            .get("fleets/groceries/cell/1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// Even the same app+slug+purge key is not adopted by create
+    /// compensation: that suspended operation belongs to the owner's full
+    /// delete, which has the complete effect set. The compensation refuses
+    /// and leaves the row, op and prefix untouched.
+    #[tokio::test]
+    async fn create_compensation_never_adopts_a_suspended_purge() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        store
+            .put("fleets/groceries/cell/1", b"state".to_vec())
+            .await
+            .unwrap();
+        let suspended = crate::apps::lifecycle::admit(
+            &pool,
+            &app.id,
+            "groceries",
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let before = crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let err = cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("different lifecycle operation"));
+        let after = crate::apps::lifecycle::operation_for(&pool, &app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.operation_id, suspended.operation_id);
+        assert_eq!(after.source_key, before.source_key);
         assert!(store
             .get("fleets/groceries/cell/1")
             .await

@@ -56,7 +56,9 @@ pub struct Operation {
 /// already-sent hosted/CF/prefix effect, and it is never read as proof that one
 /// completed. The durable lifecycle row survives and the exact-key retry
 /// re-runs the operation's idempotent effects; an uncertain result is settled
-/// by that retry, not by the lock's disappearance.
+/// by that retry, not by the lock's disappearance. Late remote effects and any
+/// slug quarantine window remain separate documented gaps; this lock gives no
+/// guarantee about them.
 #[derive(Debug)]
 pub struct RunGuard {
     #[cfg(unix)]
