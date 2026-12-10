@@ -360,7 +360,12 @@ impl Fixture {
         let res = req.send().await.expect("edge request");
         let status = res.status();
         let headers = res.headers().clone();
-        let body = res.bytes().await.expect("edge body").to_vec();
+        let body = match res.bytes().await {
+            Ok(body) => body.to_vec(),
+            Err(err) => {
+                panic!("edge body for {path} failed: {err}; status={status} headers={headers:?}")
+            }
+        };
         (status, headers, body)
     }
 
