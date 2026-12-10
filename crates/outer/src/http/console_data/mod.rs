@@ -920,6 +920,207 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(intents, 0, "a refused arm writes no intent");
+        // The detached task writes the refusal once; the handler adds none.
+        let audits: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT tool, COUNT(*) FROM agent_action WHERE app_id = 'app-groceries' \
+             GROUP BY tool ORDER BY tool",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audits,
+            vec![("r2_delete".to_string(), 1), ("r2_put".to_string(), 1)]
+        );
+    }
+
+    /// A request cancelled after handoff while the detached task's SQLx
+    /// admission is waiting on a held `BEGIN IMMEDIATE` must not strand the
+    /// intent: the task owns the commit, then runs and clears on success.
+    #[tokio::test]
+    async fn a_cancelled_request_after_handoff_still_arms_runs_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let bin = fake_cello_script(&format!("#!/bin/sh\n: > {}\nexit 0\n", started.display()));
+        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "handoff-put", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "handoff-put").await;
+        let app_id = "app-handoff-put";
+        // Keep the cap gate read-only so the request can reach the handoff.
+        sqlx::query("UPDATE app SET r2_measured_bytes = 0 WHERE id = ?1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let gate = super::r2::test_seam::arm(app_id);
+
+        let request = peer(
+            Request::put("/api/console/apps/handoff-put/data/r2/object?bucket=files&key=a.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        );
+        let app_clone = app.clone();
+        let handle = tokio::spawn(async move { app_clone.oneshot(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered.notified())
+            .await
+            .expect("the detached task reached the handoff");
+
+        // The request has handed off and the task is parked before admission.
+        // Take the DB write lock, cancel the request, then let admission start:
+        // the task's `BEGIN IMMEDIATE` waits here, owned by the task.
+        let mut held = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        handle.abort();
+        let _ = handle.await;
+        gate.allow.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sqlx::query("COMMIT").execute(&mut *held).await.unwrap();
+        drop(held);
+
+        for _ in 0..300 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            started.exists(),
+            "the detached task must run the child after admission"
+        );
+        for _ in 0..300 {
+            let ready: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM agent_action WHERE app_id = ?1 AND tool = 'r2_put' \
+                 AND outcome = 'ok'",
+            )
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if ready == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let intents: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(intents, 0, "definitive success cleared the intent");
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_action WHERE app_id = ?1 AND tool = 'r2_put'",
+        )
+        .bind(app_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, 1, "exactly one success audit");
+        super::r2::test_seam::disarm(app_id);
+    }
+
+    /// The same held-DB cancellation, but the app is fenced: the detached
+    /// task observes the typed refusal, writes exactly one refusal audit and
+    /// leaves no intent and no child.
+    #[tokio::test]
+    async fn a_cancelled_request_after_handoff_gets_a_fenced_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let bin = fake_cello_script(&format!("#!/bin/sh\n: > {}\nexit 0\n", marker.display()));
+        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "handoff-fence", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+        seed_manifest(&store, "handoff-fence").await;
+        let app_id = "app-handoff-fence";
+        sqlx::query("UPDATE app SET r2_measured_bytes = 0 WHERE id = ?1")
+            .bind(app_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-handoff' \
+             WHERE id = ?1",
+        )
+        .bind(app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let gate = super::r2::test_seam::arm(app_id);
+
+        let request = peer(
+            Request::put("/api/console/apps/handoff-fence/data/r2/object?bucket=files&key=a.txt")
+                .header("sec-fetch-site", "same-origin")
+                .header("cookie", &cookie)
+                .header("content-type", "text/plain")
+                .body(Body::from("hello"))
+                .unwrap(),
+        );
+        let app_clone = app.clone();
+        let handle = tokio::spawn(async move { app_clone.oneshot(request).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered.notified())
+            .await
+            .expect("the detached task reached the handoff");
+
+        let mut held = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        handle.abort();
+        let _ = handle.await;
+        gate.allow.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sqlx::query("COMMIT").execute(&mut *held).await.unwrap();
+        drop(held);
+
+        for _ in 0..300 {
+            let refused: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM agent_action WHERE app_id = ?1 AND tool = 'r2_put' \
+                 AND outcome = 'error'",
+            )
+            .bind(app_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if refused == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !marker.exists(),
+            "a typed fence denial must not start the cello child"
+        );
+        let intents: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
+                .bind(app_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(intents, 0, "a refused arm leaves no intent");
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT outcome, COUNT(*) FROM agent_action WHERE app_id = ?1 \
+             AND tool = 'r2_put' GROUP BY outcome ORDER BY outcome",
+        )
+        .bind(app_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![("error".to_string(), 1)],
+            "exactly one refusal audit, no success row"
+        );
+        super::r2::test_seam::disarm(app_id);
     }
 
     /// A successful child clears the intent; a non-zero exit leaves it armed.

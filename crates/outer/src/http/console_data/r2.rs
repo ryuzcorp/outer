@@ -14,10 +14,11 @@
 //! native write passes one admission choke point: a durable
 //! [`crate::apps::data_intent`] row is armed before the `cello r2` child
 //! starts, so a fenced app is refused and an unsettled remote write blocks a
-//! later export certification. After admission a bounded detached task owns
-//! the spool, the child deadline, the intent and its audit/measurement
-//! effects, so an HTTP disconnect cannot cancel the write or abandon its
-//! cleanup. Hosted apps keep their Noite path uncoupled.
+//! later export certification. After preparation and a bounded-permit
+//! handoff, a detached task owns the durable arm, the spool or delete argv,
+//! the child deadline, the intent and its audit/measurement effects, so an
+//! HTTP disconnect cannot interrupt the SQLx admission, cancel a running
+//! write, or abandon its cleanup. Hosted apps keep their Noite path uncoupled.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -1249,24 +1250,24 @@ struct MutationAudit {
 
 /// Why a native mutation did not produce a success response.
 enum NativeFailure {
-    /// Refused before any child was started (validation, a fenced app, a
-    /// missing app). The handler audits this outcome.
-    BeforeChild(anyhow::Error),
-    /// The child ran and its failure audit was already written by the worker.
-    Child(anyhow::Error),
+    /// Preparation failed before the handoff, so no task existed. The handler
+    /// writes the one refusal audit.
+    Unaudited(anyhow::Error),
+    /// The detached task wrote exactly one refusal audit (fence denial or a
+    /// child failure); the handler must not write another.
+    Audited(anyhow::Error),
     /// A successful write whose admin audit failed; answer this response.
     Response(Box<Response>),
 }
 
-/// Bound and arm one native mutation, then hand the whole lifecycle to a
-/// detached task.
+/// Hand one prepared native mutation to a bounded detached task.
 ///
-/// The permit is acquired before the durable arm: a client that disconnects
-/// while the lane is full leaves no intent and starts no child. The arm is
-/// awaited here so a disconnect before admission also leaves nothing behind.
-/// There is deliberately no await between the successful arm and
-/// `tokio::spawn`, so a cancelled request can never abandon a child that was
-/// provably never started.
+/// Only the bounded permit is awaited here. Once it is acquired, the handoff
+/// to `tokio::spawn` is synchronous: a client that disconnects while the lane
+/// is full starts nothing, and a disconnect after the handoff cannot stop the
+/// task. The task owns everything from `data_intent::arm` onward, including
+/// the SQLx commit dispatch, so it is the task — not the request — that
+/// observes a typed fence denial or continues to the child.
 async fn start_owned_mutation(
     state: &super::AppState,
     job: OwnedMutation,
@@ -1276,32 +1277,52 @@ async fn start_owned_mutation(
         .acquire_owned()
         .await
         .expect("the native R2 mutation semaphore is never closed");
-    let intent = data_intent::arm(&state.mcp.pool, &job.app_id, job.operation)
-        .await
-        .map_err(|denied| NativeFailure::BeforeChild(denied.into()))?;
-    // No await until the spawned task is running its child. `tokio::spawn`
-    // itself is synchronous, and the task calls `run_cello` first; its spawn
-    // of the cello child happens before the task's first pending await.
-    let handle = tokio::spawn(run_owned_mutation(state.clone(), intent, permit, job));
+    let handle = tokio::spawn(run_owned_mutation(state.clone(), permit, job));
     match handle.await {
         Ok(result) => result,
-        Err(join) => Err(NativeFailure::BeforeChild(anyhow::anyhow!(
+        Err(join) => Err(NativeFailure::Unaudited(anyhow::anyhow!(
             "the owned R2 mutation task ended without a result: {join}"
         ))),
     }
 }
 
-/// The detached half: run the child, clear or latch the intent, and write the
-/// same measurement/audit effects the connected path used to write. Holding
-/// `_permit` until this task ends is what bounds how many detached children
-/// and spool files can exist.
+/// The detached half: arm the durable intent, run the child, clear or latch
+/// the intent, and write the same measurement/audit effects the connected path
+/// used to write. Holding `_permit` until this task ends is what bounds how
+/// many detached children and spool files can exist.
+///
+/// The arm runs here, not in the request future: `SqlitePool` may dispatch a
+/// commit to its worker and the request may be dropped before the reply is
+/// observed. A detached task is not cancelled by that disconnect, so a typed
+/// fence refusal and its single audit are always delivered, and a successful
+/// arm is never stranded without the child following it.
 async fn run_owned_mutation(
     state: super::AppState,
-    intent: data_intent::Intent,
     permit: tokio::sync::OwnedSemaphorePermit,
     job: OwnedMutation,
 ) -> Result<usize, NativeFailure> {
     let _permit = permit;
+    #[cfg(test)]
+    test_seam::before_arm(&job.app_id).await;
+    let intent = match data_intent::arm(&state.mcp.pool, &job.app_id, job.operation).await {
+        Ok(intent) => intent,
+        Err(denied) => {
+            // A fenced or vanished app is refused before a child exists. This
+            // is the one audit for that outcome; the handler adds none.
+            super::super::console::audit_console_refusal(
+                &state.mcp.pool,
+                &job.app_id,
+                &job.audit.account,
+                job.audit.tool,
+                &job.audit.err_summary,
+                None,
+                0,
+                job.audit.admin,
+            )
+            .await;
+            return Err(NativeFailure::Audited(denied.into()));
+        }
+    };
     let result = run_cello(&state, &job.args, &job.env, job.timeout).await;
     match result {
         Ok(_) => {
@@ -1366,13 +1387,14 @@ async fn run_owned_mutation(
                 job.audit.admin,
             )
             .await;
-            Err(NativeFailure::Child(error))
+            Err(NativeFailure::Audited(error))
         }
     }
 }
 
 /// Turn a native failure into the same response shape the connected handler
-/// always answered, auditing only the failures that happened before a child.
+/// always answered, auditing only pre-handoff failures. The detached task is
+/// the sole audit writer for a fence denial or a child failure.
 async fn native_failure_response(
     state: &super::AppState,
     app_id: &str,
@@ -1382,7 +1404,7 @@ async fn native_failure_response(
 ) -> Response {
     match failure {
         NativeFailure::Response(res) => *res,
-        NativeFailure::BeforeChild(err) => {
+        NativeFailure::Unaudited(err) => {
             super::super::console::audit_console_refusal(
                 &state.mcp.pool,
                 app_id,
@@ -1397,7 +1419,7 @@ async fn native_failure_response(
             let msg = format!("{err:#}");
             mutation_refusal(&err).unwrap_or_else(|| status_for(&msg, user_message))
         }
-        NativeFailure::Child(err) => {
+        NativeFailure::Audited(err) => {
             let msg = format!("{err:#}");
             mutation_refusal(&err).unwrap_or_else(|| status_for(&msg, user_message))
         }
@@ -1483,7 +1505,7 @@ async fn put_native(
                 state,
                 &app.id,
                 &audit,
-                NativeFailure::BeforeChild(err),
+                NativeFailure::Unaudited(err),
                 "Couldn't upload right now. Try again.",
             )
             .await
@@ -1661,7 +1683,7 @@ async fn delete_native(
                 state,
                 &app.id,
                 &audit,
-                NativeFailure::BeforeChild(err),
+                NativeFailure::Unaudited(err),
                 "Couldn't delete right now. Try again.",
             )
             .await
@@ -1689,6 +1711,55 @@ async fn delete_native(
             )
             .await
         }
+    }
+}
+
+/// A test-only event before the detached task's durable arm. The held-DB
+/// handoff tests use it to know the request has handed off, while a separate
+/// `BEGIN IMMEDIATE` keeps admission waiting; aborting the request then proves
+/// the task, not the request, owns the arm.
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+    use tokio::sync::Notify;
+
+    pub(crate) struct Gate {
+        pub(crate) entered: Notify,
+        pub(crate) allow: Notify,
+    }
+
+    static ARMS: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn map() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Gate>>> {
+        ARMS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Register an app's before-arm gate. The detached task pauses here until
+    /// the test allows it, so the test can take the DB write lock after the
+    /// handoff but before admission starts.
+    pub(crate) fn arm(app_id: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate {
+            entered: Notify::new(),
+            allow: Notify::new(),
+        });
+        map().insert(app_id.to_string(), gate.clone());
+        gate
+    }
+
+    /// Signal the handoff point, then wait for the test to hold admission.
+    pub(crate) async fn before_arm(app_id: &str) {
+        let gate = map().get(app_id).cloned();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.allow.notified().await;
+        }
+    }
+
+    /// Drop the registration so later tests never see this app's event.
+    pub(crate) fn disarm(app_id: &str) {
+        map().remove(app_id);
     }
 }
 
