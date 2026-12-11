@@ -367,8 +367,9 @@ for a fresh rootful CI host with exclusive `inet noite` (the
 `deploy/noite.compose.yaml`, creates one disposable Worker/D1 project with
 least-scope short-lived grants, inspects the fleet's actual `127.0.0.1`
 listeners and host netns, proves the release command's issued scoped key
-round-trips its own prefix, then deletes the project, revokes its grants and
-disables its principal. It is the hand-run canary above, automated on a
+round-trips its own prefix, then deletes the project and disables its
+principal, which atomically revokes its grants and sessions. It is the
+hand-run canary above, automated on a
 disposable host only; it does **not** stand in for the outer-vps host
 admission (Outer netns/version/ingress comparison, Outer untouched), and it
 is never run against outer-vps or noite.now.

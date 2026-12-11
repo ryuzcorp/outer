@@ -6,8 +6,8 @@
 # /v2 path with least-scope short-lived grants, deploys it (no public
 # route), inspects the fleet's real listeners, proves the release command's
 # actually issued scoped key round-trips its own prefix, then deletes the
-# project, revokes every grant it minted, disables the principal and tears
-# down only its own volumes.
+# project and disables the principal (which atomically revokes every grant
+# and session) before tearing down only its own volumes.
 #
 # Readiness is not the fleet/scoped-key proof: those are separate gates
 # below, and a failed gate keeps the canary red. No sandbox, hostile
@@ -40,8 +40,6 @@ compose_file="$repo_root/deploy/noite.compose.yaml"
 scratch=
 edge_uid=
 principal_id=
-instance_grant_id=
-cleanup_grant_id=
 project_id=
 slug=
 deploy_id=
@@ -324,11 +322,8 @@ bootstrap_principal() {
     --scope instance:projects --scope instance:grants \
     --instance --ttl-secs 900 --label noite-hosted-canary) ||
     die 'instance grant create failed'
-  instance_grant_id=$(printf '%s' "$grant_json" | jq -r '.grant_id // empty') ||
-    die 'instance grant printed no id (output withheld: it carries the bearer)'
   bearer=$(printf '%s' "$grant_json" | jq -r '.bearer // empty') ||
     die 'instance grant printed no bearer (output withheld)'
-  [ -n "$instance_grant_id" ] || die 'instance grant printed no id'
   [ -n "$bearer" ] || die 'instance grant printed no bearer'
 
   umask 077
@@ -354,14 +349,13 @@ api() {
 # depend on the feature grant. It is revoked with every other owned grant.
 mint_cleanup_grant() {
   local grant_json bearer
-  # One cleanup grant per run; a retry must not orphan the first one.
-  [ -z "$cleanup_grant_id" ] || return 0
+  # One cleanup grant per run: the bearer file is the mint guard.
+  [ ! -f "$scratch/cleanup-auth.curl" ] || return 0
   grant_json=$("${compose[@]}" exec -T noite noite-runner admin grant create \
     --principal "$principal_id" --scope instance:projects \
     --instance --ttl-secs 900 --label noite-hosted-canary-cleanup) || return 1
-  cleanup_grant_id=$(printf '%s' "$grant_json" | jq -r '.grant_id // .grantId // empty') || return 1
   bearer=$(printf '%s' "$grant_json" | jq -r '.bearer // empty') || return 1
-  [ -n "$cleanup_grant_id" ] && [ -n "$bearer" ] || return 1
+  [ -n "$bearer" ] || return 1
   umask 077
   {
     printf 'header = "Authorization: Bearer %s"\n' "$bearer"
@@ -575,37 +569,46 @@ s3_prefix_empty() {
   return 1
 }
 
-revoke_owned() {
-  local gid grants_json live
-  if [ -r "$report_file" ]; then
-    while IFS= read -r gid; do
-      [ -n "$gid" ] || continue
-      "${compose[@]}" exec -T noite noite-runner admin grant revoke "$gid" >/dev/null 2>&1 || true
-    done < <(jq -r '.grants[]?.grant_id' "$report_file" 2>/dev/null)
-  fi
-  if [ -n "$instance_grant_id" ]; then
-    "${compose[@]}" exec -T noite noite-runner admin grant revoke "$instance_grant_id" >/dev/null 2>&1 || true
-  fi
-  if [ -n "$cleanup_grant_id" ]; then
-    "${compose[@]}" exec -T noite noite-runner admin grant revoke "$cleanup_grant_id" >/dev/null 2>&1 || true
-  fi
-
-  # Reconcile issued-but-unreported grants by the owned principal: a mint
-  # can succeed and then fail before the seed records its id (e.g. a
-  # response-field mismatch), and that grant is still live. The principal is
-  # created by this canary and used nowhere else, so every live grant on it
-  # is ours; its labels are diagnostic only.
-  grants_json=$("${compose[@]}" exec -T noite noite-runner admin grant list \
-    --principal "$principal_id" 2>/dev/null) || return 1
-  while IFS= read -r gid; do
-    [ -n "$gid" ] || continue
-    "${compose[@]}" exec -T noite noite-runner admin grant revoke "$gid" >/dev/null 2>&1 || true
-  done < <(jq -r '.grants[] | select(.revoked_at == null) | .id' <<<"$grants_json" 2>/dev/null)
+# One atomic disable of the canary-owned principal. The pinned admin
+# `PrincipalDisable` marks the row disabled and revokes every live bearer
+# grant and session in the same transaction (authority/session.rs
+# `disable_principal`). Entitlements stay by design and this canary creates
+# none; the final list must therefore be empty, and a list error fails
+# closed.
+disable_owned_principal() {
+  local disable_json disabled grants_json live auth_code
+  disable_json=$("${compose[@]}" exec -T noite noite-runner admin principal disable \
+    --principal "$principal_id" 2>/dev/null) || {
+    log 'FAILED: principal disable did not succeed'
+    return 1
+  }
+  disabled=$(printf '%s' "$disable_json" | jq -r '.disabled // empty' 2>/dev/null) || return 1
+  [ "$disabled" = "$principal_id" ] ||
+    { log "FAILED: principal disable returned ${disabled:-no id}"; return 1; }
 
   grants_json=$("${compose[@]}" exec -T noite noite-runner admin grant list \
     --principal "$principal_id" 2>/dev/null) || return 1
-  live=$(jq '[.grants[] | select(.revoked_at == null)] | length' <<<"$grants_json" 2>/dev/null) || return 1
-  [ "$live" = 0 ] || { log "FAILED: $live grant(s) still live"; return 1; }
+  live=$(jq -r '[.grants[] | select(.revoked_at == null)] | length' <<<"$grants_json" 2>/dev/null) ||
+    return 1
+  if [ "$live" != 0 ]; then
+    log "FAILED: $live grant/entitlement row(s) still unrevoked after principal disable"
+    jq -r '.grants[] | select(.revoked_at == null) |
+      "  live: id=\(.id) kind=\(.kind) label=\(.label)"' <<<"$grants_json" >&2 || true
+    return 1
+  fi
+
+  # The response names the id; also prove the disabled state behaviorally:
+  # the instance bearer that just authorized the run must now be refused.
+  if [ ! -f "$scratch/auth.curl" ]; then
+    log 'FAILED: no instance bearer available to verify the disabled principal'
+    return 1
+  fi
+  auth_code=$(curl -sS --max-time 10 --config "$scratch/auth.curl" \
+    -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v2/projects 2>/dev/null || true)
+  case "$auth_code" in
+    401 | 403) ;;
+    *) log "FAILED: disabled principal bearer still authenticates ($auth_code)"; return 1 ;;
+  esac
 }
 
 noite_running() {
@@ -652,10 +655,7 @@ cleanup_owned() {
     fi
 
     if [ -n "$principal_id" ] && noite_running; then
-      revoke_owned || failed=1
-      "${compose[@]}" exec -T noite noite-runner admin principal disable \
-        --principal "$principal_id" >/dev/null 2>&1 ||
-        { log 'cleanup: principal disable failed'; failed=1; }
+      disable_owned_principal || failed=1
     fi
 
     "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
