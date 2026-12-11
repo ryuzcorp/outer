@@ -62,6 +62,7 @@ pub enum DenyReason {
     MissingPolicy,
     Pending,
     NotLive,
+    Expired,
     WrongHost,
     Db,
 }
@@ -73,6 +74,7 @@ impl DenyReason {
             DenyReason::MissingPolicy => "missing_policy",
             DenyReason::Pending => "pending",
             DenyReason::NotLive => "not_live",
+            DenyReason::Expired => "expired",
             DenyReason::WrongHost => "wrong_host",
             DenyReason::Db => "db",
         }
@@ -197,6 +199,60 @@ pub async fn authorize_host(
     surface: HostedSurface,
     bases: &[String],
 ) -> anyhow::Result<HostedVerdict> {
+    let verdict = verify_host(pool, app, host, surface, bases).await?;
+    if verdict == HostedVerdict::Authorized
+        && crate::apps::serving::decide(app) != crate::apps::serving::Serving::Live
+    {
+        return Ok(HostedVerdict::Denied(DenyReason::NotLive));
+    }
+    Ok(verdict)
+}
+
+/// Authorize the product-owned abuse report on one known tenant or verified
+/// custom host. The proof is the same as app traffic — hosted row, applied
+/// generation, host ownership at that generation — but a known non-serving
+/// state (held, suspended, stopped, paused, sleeping, pre-first-deploy) must
+/// still reach the report handler: a report is the product's own page, not
+/// app traffic and never a reason to wake or expose the tenant. Only
+/// `expired` stays blocked, exactly as the relay answers before every other
+/// gate.
+pub async fn authorize_report_host(
+    pool: &SqlitePool,
+    app: &App,
+    host: &str,
+    surface: HostedSurface,
+    bases: &[String],
+) -> anyhow::Result<HostedVerdict> {
+    let verdict = verify_host(pool, app, host, surface, bases).await?;
+    if verdict == HostedVerdict::Authorized {
+        // The app row the caller read may predate an expiry commit that
+        // landed while the host proof ran: re-read the deadline after the
+        // proof, and block if either snapshot says expired.
+        let expired_now: Option<i64> =
+            sqlx::query_scalar("SELECT expired_at FROM app WHERE id = ?1")
+                .bind(&app.id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| anyhow::anyhow!("reading report expiry: {err:#}"))?
+                .flatten();
+        if expired_now.is_some()
+            || crate::apps::serving::decide(app) == crate::apps::serving::Serving::Expired
+        {
+            return Ok(HostedVerdict::Denied(DenyReason::Expired));
+        }
+    }
+    Ok(verdict)
+}
+
+/// The host/project proof both decisions share, with no opinion on the
+/// serving state: the caller applies its own state rule.
+async fn verify_host(
+    pool: &SqlitePool,
+    app: &App,
+    host: &str,
+    surface: HostedSurface,
+    bases: &[String],
+) -> anyhow::Result<HostedVerdict> {
     if app.platform != PlatformKind::Noite || app.noite_project_id.is_none() {
         return Ok(HostedVerdict::Denied(DenyReason::NotHosted));
     }
@@ -214,9 +270,6 @@ pub async fn authorize_host(
     let desired_index = super::settings::index_policy(app.visibility);
     if generation != ready || applied_index.as_deref() != Some(desired_index) {
         return Ok(HostedVerdict::Denied(DenyReason::Pending));
-    }
-    if crate::apps::serving::decide(app) != crate::apps::serving::Serving::Live {
-        return Ok(HostedVerdict::Denied(DenyReason::NotLive));
     }
     match surface {
         HostedSurface::Preview => {
