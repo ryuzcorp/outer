@@ -593,6 +593,12 @@ struct Materialized {
     renames: Vec<NoiteRename>,
 }
 
+/// `*` in `OUTER_NOITE_DOGFOOD` sends every account's new apps to Noite;
+/// otherwise only the listed account ids match.
+fn dogfood_matches(accounts: &HashSet<String>, owner_id: &str) -> bool {
+    accounts.contains(owner_id) || accounts.contains("*")
+}
+
 impl NoitePlatform {
     /// Read the service bearer from `cfg.grant_file` and build the client.
     /// Refuses an empty file, and refuses a file holding JSON (the raw
@@ -716,9 +722,9 @@ impl NoitePlatform {
         self
     }
 
-    /// True when `owner_id` is in the dogfood set.
+    /// True when `owner_id` is in the dogfood set, or the set is `*`.
     pub fn dogfood_for(&self, owner_id: &str) -> bool {
-        self.dogfood_accounts.contains(owner_id)
+        dogfood_matches(&self.dogfood_accounts, owner_id)
     }
 
     /// Upsert `set` on the project's labels (service principal). Used to
@@ -2713,6 +2719,16 @@ mod tests {
             "ten concurrent actions must share one wire mint"
         );
         server.abort();
+    }
+
+    #[test]
+    fn dogfood_wildcard_matches_every_account() {
+        let all: HashSet<String> = ["*".to_string()].into_iter().collect();
+        assert!(dogfood_matches(&all, "any-account"));
+        let some: HashSet<String> = ["acct-1".to_string()].into_iter().collect();
+        assert!(dogfood_matches(&some, "acct-1"));
+        assert!(!dogfood_matches(&some, "acct-2"));
+        assert!(!dogfood_matches(&HashSet::new(), "acct-1"));
     }
 
     #[test]

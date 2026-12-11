@@ -470,8 +470,8 @@ pub struct NoiteConfig {
     /// The bearer lives in this file only, never in env or the repo.
     pub grant_file: std::path::PathBuf,
     /// Accounts whose new apps are created on Noite (`OUTER_NOITE_DOGFOOD`,
-    /// comma-separated account ids, default empty): the dogfood set. Until
-    /// the phase-3 gate passes this is the owner's account(s) only.
+    /// comma-separated account ids, or `*` for every account; default
+    /// empty): the hosted set.
     pub dogfood_accounts: Vec<String>,
     /// Expected origin of hosted snapshot download URLs
     /// (`OUTER_NOITE_OBJECT_ENDPOINT`, no default): Noite's configured
