@@ -643,6 +643,31 @@ impl Fixture {
         .unwrap()
     }
 
+    /// `(verdict, findings)` for the app's report check rows, oldest first.
+    /// A report queues here (stage `report`, verdict `flag`) for the admin;
+    /// the crawl rows above stay the crawl's alone.
+    async fn report_rows(&self, id: &str) -> Vec<(String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT verdict, findings FROM moderation_check \
+             WHERE app_id = ?1 AND stage = 'report' ORDER BY created_at ASC, rowid ASC",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Requests that reached the tenant worker (its D1 hit counter), so a
+    /// product-owned edge path can prove it never touched the fleet. The
+    /// counter read itself is excluded by the fixture.
+    async fn tenant_hits(&self) -> i64 {
+        let host = self.host.clone();
+        let (status, _, body) = self.get(&host, "/__hits").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        value["n"].as_i64().expect("fixture hit counter")
+    }
+
     async fn last_crawl_at(&self, id: &str) -> Option<i64> {
         sqlx::query_scalar("SELECT last_crawl_at FROM app WHERE id = ?1")
             .bind(id)
@@ -1507,6 +1532,73 @@ async fn real_wire_edge_auth_contract() {
         "hook-authorized origin responses are not cacheable"
     );
 
+    // 1b. Operator abuse report over the signed hook (the paired wire):
+    // the fixture arms `NOITE_EDGE_AUTH_REPORT_PATH=/.outer/report`, so the
+    // real Caddy edge dispatches GET/POST to Outer's decision server before
+    // any gate or fleet route. The form and the queued row are Outer's,
+    // bound to this fixture app (whose row carries the Noite project id),
+    // and neither request reaches the tenant upstream.
+    let hits_before = f.tenant_hits().await;
+    let (status, headers, body) = f.get(&f.host, "/.outer/report").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
+    let html = body_text(&body);
+    assert!(html.contains("Report this app"), "{html}");
+    assert!(html.contains("action=\"/.outer/report\""), "{html}");
+    assert!(
+        html.contains("name=\"reason\"") && html.contains("name=\"details\""),
+        "{html}"
+    );
+    assert!(
+        !html.contains("outer data fixture"),
+        "the report form must not be tenant content: {html}"
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "report pages are never cacheable"
+    );
+    assert_eq!(
+        headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
+        Some("noindex, nofollow"),
+        "report pages are never indexable"
+    );
+    let (status, headers, body) = f
+        .request(
+            reqwest::Method::POST,
+            &f.host,
+            "/.outer/report",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            Some(b"reason=phishing&details=fake%20login%20page".to_vec()),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
+    let received = body_text(&body);
+    assert!(received.contains("report received"), "{received}");
+    assert!(
+        !received.contains("outer data fixture"),
+        "the report answer must not be tenant content: {received}"
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
+        Some("noindex, nofollow")
+    );
+    assert_eq!(
+        f.tenant_hits().await,
+        hits_before,
+        "report GET/POST must never reach the tenant upstream"
+    );
+    let rows = f.report_rows("app-edge").await;
+    assert_eq!(rows.len(), 1, "exactly one report row queued: {rows:?}");
+    assert_eq!(rows[0].0, "flag");
+    let findings: serde_json::Value =
+        serde_json::from_str(rows[0].1.as_deref().expect("report findings")).unwrap();
+    assert_eq!(findings[0]["reason"], "phishing", "{findings}");
+    assert_eq!(findings[0]["details"], "fake login page", "{findings}");
+
     // 2. Outer's held state is authoritative even though Noite is active.
     f.set_state("stopped").await;
     let (status, headers, body) = f.get(&f.host, "/").await;
@@ -1887,7 +1979,7 @@ async fn real_wire_edge_auth_contract() {
     f.assert_no_crawl_evidence("app-absent", 16_000, "ok").await;
 
     println!(
-        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache, hosted crawl pass/no-evidence OK",
+        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, paired report GET/POST (one queued row, no tenant hit), PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache, hosted crawl pass/no-evidence OK",
         f.expected_bind, f.trusted_uid, f.preview_host
     );
 }
