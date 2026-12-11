@@ -7,14 +7,28 @@
 # scoped key round-trips its own prefix, then deletes the project, revokes
 # every grant and disables the principal before its own scratch teardown.
 #
-# Dispatch only: this is not a merge gate. `e2e/noite-hosted-canary.sh` owns
-# the admission checks and fails closed; the job never publishes a port or
-# changes a shared host. A cgroupfs Docker driver needs an explicit
-# NOITE_CANARY_ALLOW_CGROUPFS=1 in the environment (the script's own cgroup2
-# and /ready.cgroups.active gates still apply) and is not set here.
+# This is not a merge gate (it is not part of `ci-ok`). `pull_request` runs
+# only when the canary or its pinned inputs change, stays on GitHub-hosted
+# ubuntu-24.04, and uses no secrets, `pull_request_target`, shared runner or
+# permission beyond read. `workflow_dispatch` reruns the same job.
+#
+# `e2e/noite-hosted-canary.sh` owns the admission checks and fails closed;
+# the job never publishes a port or changes a shared host. A cgroupfs Docker
+# driver needs an explicit dispatch opt-in; `pull_request` runs always
+# require the default systemd driver and the script's own cgroup2 and
+# /ready.cgroups.active gates.
 name: noite-hosted-canary
 
 on:
+  pull_request:
+    paths:
+      - .github/workflows/noite-hosted-canary.yml
+      - deploy/noite.compose.yaml
+      - deploy/noite.env.example
+      - e2e/noite-canary-release-probe.js
+      - e2e/noite-data-fixture/**
+      - e2e/noite-data-seed.sh
+      - e2e/noite-hosted-canary.sh
   workflow_dispatch:
     inputs:
       allow_cgroupfs:
@@ -27,7 +41,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: noite-hosted-canary
+  group: noite-hosted-canary-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -39,8 +53,24 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq nftables iproute2 util-linux jq curl
+          sudo apt-get install -y -qq nftables iproute2 util-linux jq curl shellcheck
+      - name: Static checks
+        run: |
+          bash -n e2e/noite-hosted-canary.sh e2e/noite-data-seed.sh
+          shellcheck e2e/noite-hosted-canary.sh e2e/noite-data-seed.sh
+          bash scripts/check-pins.sh
+          if command -v node >/dev/null; then
+            node --input-type=module --check < e2e/noite-canary-release-probe.js
+          fi
+      # The default host contract: explicit and fail-fast. A dispatch may
+      # opt into cgroupfs for a disposable runner; the script then still
+      # requires cgroup v2 and /ready.cgroups.active.
+      - name: Host admission (systemd cgroup v2)
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.allow_cgroupfs }}
+        run: |
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          test "$(docker info --format '{{.CgroupDriver}}')" = systemd
       - name: Run the one-project hosted canary
         env:
-          NOITE_CANARY_ALLOW_CGROUPFS: ${{ inputs.allow_cgroupfs && '1' || '' }}
+          NOITE_CANARY_ALLOW_CGROUPFS: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_cgroupfs && '1' || '' }}
         run: sudo --preserve-env=CI,NOITE_CANARY_ALLOW_CGROUPFS bash e2e/noite-hosted-canary.sh
