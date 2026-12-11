@@ -19,6 +19,12 @@
 //!     connector before the decision server starts; the nft allowlist
 //!     refuses root's own TCP dial, so the content can only have arrived
 //!     through the connector.
+//!   - `real_wire_app_delivery` runs as root on a `--bootstrap-only` fixture
+//!     (no seeded app or preview) and proves the product app path: a
+//!     disposable dogfood account provisions and ships one Worker through the
+//!     same functions MCP `create_app` uses, and a real HTTP GET through the
+//!     product app proxy over that connector returns the app's own response
+//!     (including its migrated D1 row).
 //!
 //! Run locally:
 //!
@@ -45,12 +51,19 @@ use axum::body::Body;
 use http_body_util::BodyExt;
 use outer::access::AccessKey;
 use outer::age::AgeKey;
-use outer::config::{CrawlConfig, EdgeAuthConfig};
+use outer::apps::{self, Allocation};
+use outer::config::{CrawlConfig, EdgeAuthConfig, NoiteConfig};
+use outer::fleet::manager::{FleetManager, FleetStorage, ManagerSettings};
+use outer::http::proxy::{self, ProxyState};
 use outer::moderation::crawl::{self, HostedCrawl};
 use outer::moderation::jev::{JevClient, JevConfig};
+use outer::observe::metrics::MetricsAgg;
 use outer::platform::edge;
 use outer::platform::edge_client::{EdgeHttpClient, EdgeSocket};
 use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
+use outer::platform::{self, NoitePlatform, Platform as _, ProjectRef};
+use outer::secrets::SecretsKey;
+use outer::store::credentials::CredentialSource;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -218,8 +231,11 @@ struct FixtureEnv {
     base_domain: String,
     edge_http: String,
     edge_addr: SocketAddr,
+    /// Empty in `--bootstrap-only` mode: no fixture app/preview is seeded.
     project_id: String,
+    /// Empty in `--bootstrap-only` mode.
     slug: String,
+    /// Empty in `--bootstrap-only` mode.
     preview_host: String,
     ready_url: String,
     noite_api: String,
@@ -228,7 +244,11 @@ struct FixtureEnv {
     expected_bind: String,
     trusted_uid: u32,
     trusted_gid: u32,
+    /// Empty in `--bootstrap-only` mode.
     host: String,
+    /// The fixture was started with `--bootstrap-only`: the instance has no
+    /// projects, so no fixture app row, preview or preview-host proof exists.
+    bootstrap: bool,
 }
 
 impl FixtureEnv {
@@ -239,6 +259,10 @@ impl FixtureEnv {
             }
             return None;
         }
+        let bootstrap = std::env::var("OUTER_NOITE_EDGE_BOOTSTRAP_ONLY")
+            .ok()
+            .as_deref()
+            == Some("1");
         let socket = PathBuf::from(env("OUTER_EDGE_AUTH_SOCKET"));
         let secret = env("OUTER_EDGE_AUTH_SECRET");
         let base_domain = env("OUTER_NOITE_EDGE_BASE_DOMAIN");
@@ -246,9 +270,17 @@ impl FixtureEnv {
         let edge_addr = outer::platform::edge_client::parse_edge_origin(&edge_http)
             .expect("fixture edge origin")
             .addr;
-        let project_id = env("OUTER_NOITE_EDGE_PROJECT");
-        let slug = env("OUTER_NOITE_EDGE_SLUG");
-        let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
+        // The common fixture env is the whole contract in bootstrap mode;
+        // the seeded app/preview variables exist only in the default mode.
+        let (project_id, slug, preview_host, host) = if bootstrap {
+            (String::new(), String::new(), String::new(), String::new())
+        } else {
+            let project_id = env("OUTER_NOITE_EDGE_PROJECT");
+            let slug = env("OUTER_NOITE_EDGE_SLUG");
+            let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
+            let host = format!("{slug}.{base_domain}");
+            (project_id, slug, preview_host, host)
+        };
         let ready_url = env("OUTER_NOITE_EDGE_READY");
         let noite_api = env("OUTER_NOITE_EDGE_API");
         let grant_file = PathBuf::from(env("OUTER_NOITE_EDGE_GRANT_FILE"));
@@ -260,7 +292,6 @@ impl FixtureEnv {
         let trusted_gid: u32 = env("OUTER_NOITE_EDGE_EXPECT_GID")
             .parse()
             .expect("fixture authority gid");
-        let host = format!("{slug}.{base_domain}");
         Some(Self {
             socket,
             secret,
@@ -278,6 +309,7 @@ impl FixtureEnv {
             trusted_uid,
             trusted_gid,
             host,
+            bootstrap,
         })
     }
 
@@ -345,50 +377,55 @@ async fn setup(env: FixtureEnv, ingress_config: EdgeIngressConfig) -> Fixture {
         );
         assert!(wrong_bind.is_ready().is_err());
     }
-    // SPEC-V2 §5.3: the fixture must hand out the flat canonical host.
-    assert!(
-        outer::platform::policy::flat_preview_matches(
-            &env.slug,
-            &env.preview_host,
-            &[env.base_domain.clone(), env.base_domain.clone()]
-        ),
-        "preview {} is not the flat canonical host for {}",
-        env.preview_host,
-        env.slug
-    );
+    // SPEC-V2 §5.3: the seeded fixture must hand out the flat canonical
+    // host. Bootstrap-only has no preview, so there is nothing to match.
+    if !env.bootstrap {
+        assert!(
+            outer::platform::policy::flat_preview_matches(
+                &env.slug,
+                &env.preview_host,
+                &[env.base_domain.clone(), env.base_domain.clone()]
+            ),
+            "preview {} is not the flat canonical host for {}",
+            env.preview_host,
+            env.slug
+        );
+    }
 
     let db = tempfile::tempdir().expect("tempdir");
     let pool = outer::db::open(&db.path().join("outer.sqlite"))
         .await
         .expect("open Outer db");
     // The policy slice's durable tables (same shape as its migration). The
-    // edge denies on absence, so the fixture provisions a ready row; after
-    // the real 0011 lands these IF NOT EXISTS statements are no-ops.
+    // edge denies on absence; the seeded lanes provision a ready row below.
+    // The bootstrap-only app lane creates its own product row instead.
     for sql in [
         "CREATE TABLE IF NOT EXISTS app_hosted_policy (app_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, ready_generation INTEGER NOT NULL DEFAULT 1, demote_domains INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER, last_error TEXT, updated_at INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS app_hosted_domain (app_id TEXT NOT NULL, hostname TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (app_id, hostname))",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
-    sqlx::query(
-        "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
-         VALUES ('a1', 'edge@example.com', 'pro', 0, 0, 0)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, visibility, \
-         last_activity_at, created_at, last_deploy_sha, platform, noite_project_id) \
-         VALUES ('app-edge', ?, 'a1', 200001, 39001, 49001, 'public', 0, 1000, \
-         '0123456789abcdef0123456789abcdef01234567', 'noite', ?)",
-    )
-    .bind(&env.slug)
-    .bind(&env.project_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    seed_hosted_policy(&pool).await;
+    if !env.bootstrap {
+        sqlx::query(
+            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('a1', 'edge@example.com', 'pro', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, visibility, \
+             last_activity_at, created_at, last_deploy_sha, platform, noite_project_id) \
+             VALUES ('app-edge', ?, 'a1', 200001, 39001, 49001, 'public', 0, 1000, \
+             '0123456789abcdef0123456789abcdef01234567', 'noite', ?)",
+        )
+        .bind(&env.slug)
+        .bind(&env.project_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_hosted_policy(&pool).await;
+    }
     let handle = edge::spawn(
         &EdgeAuthConfig {
             socket: env.socket.clone(),
@@ -761,6 +798,30 @@ fn bounded_header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<St
         .map(|value| value.chars().take(120).collect())
 }
 
+/// The instance's projects from Noite's own `/v2/projects`, through the
+/// fixture service grant. The bootstrap-only app lane uses this to prove it
+/// starts and ends with no projects besides the one product row it creates.
+async fn noite_projects(f: &Fixture) -> Vec<serde_json::Value> {
+    let bearer = std::fs::read_to_string(&f.grant_file).expect("fixture grant file");
+    let res = f
+        .client
+        .get(format!("{}/v2/projects", f.noite_api.trim_end_matches('/')))
+        .bearer_auth(bearer.trim())
+        .send()
+        .await
+        .expect("list hosted projects");
+    let status = res.status();
+    let body: serde_json::Value = res.json().await.expect("hosted project list JSON");
+    assert!(
+        status.is_success(),
+        "listing hosted projects failed: {status} {body}"
+    );
+    body.get("projects")
+        .and_then(|projects| projects.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// The real unprivileged connector process: the `outer edge-connector` CLI
 /// binary under test, running as the non-root trusted uid the fixture and
 /// Noite's nft allowlist name.
@@ -1080,6 +1141,346 @@ async fn real_wire_unix_connector_transport() {
     println!(
         "unix connector contract: uid {}, project {}, HTTP+exact-project+WS, ACL and teardown OK",
         f.trusted_uid, f.project_id
+    );
+}
+
+/// The hosted app path on real hosted Noite, from the product side:
+///
+/// - one disposable Outer dogfood account creates one app row through the
+///   product service (`apps::create`) and provisions its hosted project
+///   through the same `provision_dogfood_project` the MCP `create_app` path
+///   uses;
+/// - the real data-fixture Worker is shipped through
+///   `seed_hosted_project` + `ensure_production_deploy`, the product's
+///   promote/join contract, and must reach a terminal success on Noite;
+/// - a real HTTP `GET /d1` served by the product app proxy (`proxy::handle`)
+///   over the verified Unix connector, Noite's nft-gated loopback edge and
+///   the real edge-auth decision socket must return that app's own D1
+///   response, read inside the deployed Worker.
+///
+/// Root is required because the same connector proof as
+/// `real_wire_unix_connector_transport` applies: the connector admits only
+/// root and drops to the non-root trusted uid.
+#[tokio::test]
+#[ignore = "needs the real-wire Noite edge fixture and runs as root for the connector peer uid"]
+async fn real_wire_app_delivery() {
+    let required = std::env::var("OUTER_NOITE_EDGE_APP_REQUIRED")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if required {
+        assert_eq!(
+            std::env::var("OUTER_NOITE_EDGE_FIXTURE").ok().as_deref(),
+            Some("1"),
+            "OUTER_NOITE_EDGE_APP_REQUIRED=1 but the edge fixture env is not loaded"
+        );
+    }
+    if euid() != 0 {
+        assert!(
+            !required,
+            "the hosted app path must run as root: the connector admits only peer uid 0"
+        );
+        eprintln!("skipping real_wire_app_delivery: root is required for the connector peer uid");
+        return;
+    }
+    let Some(env) = FixtureEnv::load() else {
+        return;
+    };
+    assert!(
+        env.bootstrap,
+        "real_wire_app_delivery requires e2e/noite-edge-fixture.sh up --bootstrap-only"
+    );
+    let auth_dir = env
+        .socket
+        .parent()
+        .expect("the fixture authority socket has a parent");
+    let state_dir = auth_dir
+        .parent()
+        .expect("the authority directory sits inside the fixture state");
+    assert!(
+        state_dir.join("fixture.env").is_file(),
+        "refusing to reset {}: {} is not the fixture state directory",
+        auth_dir.display(),
+        state_dir.display()
+    );
+    reset_authority_dir(auth_dir);
+    assert_ne!(env.trusted_uid, 0, "the nft-gated trusted uid is non-root");
+
+    let connector = ConnectorChild::start(&env).await;
+    connector.assert_private_acl(env.trusted_uid);
+    let edge_socket = EdgeSocket {
+        path: env.connector_socket.clone(),
+        peer_uid: env.trusted_uid,
+        expected: env.edge_addr,
+    };
+    let ingress_config = env.connector_ingress(edge_socket.clone());
+    let f = setup(env, ingress_config).await;
+
+    // Bootstrap-only must not seed any project: the app this test creates is
+    // the instance's one app, so the raw service list starts empty.
+    let initial = noite_projects(&f).await;
+    assert!(
+        initial.is_empty(),
+        "the bootstrap-only fixture must start with no projects: {initial:?}"
+    );
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_millis();
+    let slug = format!("outer-app-{stamp}");
+    let email = format!("dogfood-app-{stamp}@outer.test");
+    let owner = apps::ensure_account(&f.pool, &email)
+        .await
+        .expect("create the disposable dogfood account");
+    sqlx::query("UPDATE user SET plan = 'pro' WHERE id = ?1")
+        .bind(&owner)
+        .execute(&f.pool)
+        .await
+        .expect("put the dogfood account on Pro");
+    let mut app = apps::create(
+        &f.pool,
+        &owner,
+        &slug,
+        Some("Hosted app path"),
+        &Allocation {
+            uid_range: (210000, 210020),
+            port_range: (18000, 18020),
+        },
+        outer::limits::app_limit("pro"),
+    )
+    .await
+    .expect("create the dogfood app row");
+    assert_eq!(app.platform, outer::platform::PlatformKind::Native);
+
+    let noite = NoitePlatform::new(&NoiteConfig {
+        api_base: f.noite_api.clone(),
+        grant_file: f.grant_file.clone(),
+        dogfood_accounts: vec![owner.clone()],
+        object_endpoint: None,
+        cname_target: None,
+        edge_base: Some(f.edge_http.clone()),
+        edge_trusted_uid: Some(f.trusted_uid),
+        edge_socket: Some(f.connector_socket.clone()),
+    })
+    .expect("the fixture grant must build the product Noite client");
+    assert!(
+        platform::dogfood_client(Some(&noite), &owner).is_some(),
+        "the disposable account must be selected by the product dogfood gate"
+    );
+
+    platform::provision_dogfood_project(&f.pool, &noite, &owner, &mut app)
+        .await
+        .expect("provision the hosted project through the product contract");
+    assert_eq!(app.platform, outer::platform::PlatformKind::Noite);
+    let project = ProjectRef {
+        app_id: app.id.clone(),
+        slug: app.slug.clone(),
+        noite_project_id: app.noite_project_id.clone(),
+    };
+    assert!(
+        project.noite_project_id.is_some(),
+        "the product provision must record the hosted project id"
+    );
+    let hosted_id = project
+        .noite_project_id
+        .as_deref()
+        .expect("hosted project id")
+        .to_string();
+    let projects = noite_projects(&f).await;
+    let created = projects
+        .iter()
+        .find(|row| row["id"].as_str() == Some(hosted_id.as_str()))
+        .unwrap_or_else(|| {
+            panic!("the product project {hosted_id} must be listed by Noite: {projects:?}")
+        });
+    assert_eq!(
+        created["slug"].as_str(),
+        Some(project.slug.as_str()),
+        "the hosted project must carry the product app slug"
+    );
+    assert_eq!(
+        created["labels"]["outer.owner"].as_str(),
+        Some(owner.as_str()),
+        "the hosted project must carry the dogfood owner label"
+    );
+    assert_eq!(
+        created["labels"]["outer.app"].as_str(),
+        Some(app.id.as_str()),
+        "the hosted project must carry the product app id label"
+    );
+    let host = format!(
+        "{}.{}",
+        created["slug"]
+            .as_str()
+            .expect("the listed project must carry its slug"),
+        f.base_domain
+    );
+
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/noite-data-fixture");
+    let sha =
+        platform::seed_hosted_project(&noite, &project, &fixture_dir, "seed the hosted app path")
+            .await
+            .expect("ship the fixture Worker through the product seed contract");
+    let mut deploy = noite
+        .ensure_production_deploy(&project, &sha, "app-path-deploy", "mcp:create")
+        .await
+        .expect("join the product production deploy for the seed");
+    let deadline = Instant::now() + Duration::from_secs(900);
+    while !platform::is_terminal_deploy_status(&deploy.status) {
+        assert!(
+            Instant::now() < deadline,
+            "the hosted deploy of {sha} never settled: {}",
+            deploy.status
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        deploy = noite
+            .deployment(&project, &deploy.deploy_id, "mcp:create")
+            .await
+            .expect("poll the hosted deployment");
+    }
+    assert_eq!(
+        deploy.status, "success",
+        "the hosted deploy of {sha} failed: {:?}",
+        deploy.error
+    );
+
+    let fleets = FleetManager::new(ManagerSettings {
+        data_dir: f._db.path().join("fleets"),
+        cello_bin: "cello".to_string(),
+        storage: FleetStorage {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            region: "us-east-1".to_string(),
+            bucket: "outer-app-path".to_string(),
+            credentials: CredentialSource::Static {
+                access_key_id: "outer-app-path-access".to_string(),
+                secret_access_key: "outer-app-path-secret-outer-app-path-secret".to_string(),
+            },
+        },
+        cgroups: None,
+        memory_max_bytes: 0,
+        cpu_max: "100000 100000".to_string(),
+        sleep_after: Duration::from_secs(1800),
+        credential_refresh_after: Duration::from_secs(86400),
+        wake_timeout: Duration::from_secs(5),
+        secrets_key: SecretsKey::derive("outer-app-path-contract-only"),
+        wake_concurrency: 1,
+        always_on_max: 0,
+        preview_max: 0,
+    });
+    // The actual product proxy, wired exactly like `serve`: the shared
+    // verified connector socket and the live ingress proof from `setup`.
+    let state = ProxyState::new(
+        f.pool.clone(),
+        fleets,
+        f.base_domain.clone(),
+        false,
+        MetricsAgg::new(),
+    )
+    .with_noite_edge(Some(f.edge_http.clone()))
+    .with_edge_socket(Some(edge_socket))
+    .with_edge_ready(Some(f.ingress.clone()))
+    .with_edge_policy(true)
+    .with_edge_headers_timeout(Duration::from_secs(30));
+    // Serve the product proxy handler over a real loopback listener: the
+    // request is a genuine HTTP/1 GET with the app host in `Host`, and axum
+    // supplies the real peer `ConnectInfo` the proxy's address rules read.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the app proxy listener");
+    let proxy_addr = listener.local_addr().expect("app proxy address");
+    let app = axum::Router::new().fallback({
+        let state = state.clone();
+        move |req: axum::extract::Request| {
+            let state = state.clone();
+            async move { proxy::handle(state, req).await }
+        }
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("serve the app proxy");
+    });
+
+    // The route table and the fleet activate asynchronously after the deploy
+    // reports terminal; poll the proxy, never assume the first request wins.
+    // The client bound sits above the proxy's own 30 s edge-header budget so
+    // a slow first wake surfaces as a proxy retry, not a client timeout.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+        .expect("app proxy polling client");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let (status, headers, body) = loop {
+        let res = client
+            .get(format!("http://{proxy_addr}/d1"))
+            .header("host", &host)
+            .send()
+            .await
+            .expect("app proxy request");
+        let status = res.status();
+        let headers = res.headers().clone();
+        let body = res.bytes().await.expect("app proxy response body").to_vec();
+        if status == reqwest::StatusCode::OK {
+            break (status, headers, body);
+        }
+        let last = format!(
+            "{status} {}",
+            body_text(&body).chars().take(300).collect::<String>()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the app proxy never served the shipped app: {last}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    server.abort();
+    let _ = server.await;
+    let text = body_text(&body);
+    assert_eq!(status, reqwest::StatusCode::OK, "{text}");
+    assert!(
+        text.contains("\"note\":\"seeded-by-migration\""),
+        "the shipped Worker's own D1 response must arrive through the proxy: {text}"
+    );
+    assert_eq!(
+        headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
+        Some("noindex, nofollow"),
+        "the proxy must apply the product-created app's unlisted visibility"
+    );
+
+    drop(state);
+    noite
+        .delete_project(&project)
+        .await
+        .expect("tear down the hosted project");
+    // The delete is asynchronous: the product-created project must leave the
+    // same service list this lane asserted empty before creation.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let projects = noite_projects(&f).await;
+        if !projects
+            .iter()
+            .any(|row| row["id"].as_str() == Some(hosted_id.as_str()))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the deleted hosted project {hosted_id} is still listed: {projects:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    connector.shutdown().await;
+    println!(
+        "app path contract: account {}, app {}, project {}, deploy {}, proxy+D1 OK",
+        owner,
+        project.slug,
+        project.noite_project_id.as_deref().unwrap_or(""),
+        deploy.deploy_id
     );
 }
 
