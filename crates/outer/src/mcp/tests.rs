@@ -5935,6 +5935,14 @@ async fn look_at_app_renders_screenshot_and_status() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["url"], "http://groceries.outer.localhost/");
     assert_eq!(calls[0]["screenshotOptions"]["type"], "jpeg");
+    // A native render carries the local single-use token as `x-outer-look`.
+    let extra = &calls[0]["setExtraHTTPHeaders"];
+    let native_token = extra["x-outer-look"].as_str().expect("native look header");
+    assert!(!native_token.is_empty());
+    assert!(
+        extra.get("X-Noite-Look").is_none(),
+        "native never mints a Noite token"
+    );
 }
 
 #[tokio::test]
@@ -6033,6 +6041,158 @@ async fn look_at_app_counts_hourly_quota_then_rate_limits() {
     assert_eq!(err["error"], "rate_limited");
     assert!(err["retry_after_s"].as_u64().unwrap() >= 1, "{err}");
     assert_eq!(fake.calls().len(), crate::browser::LOOKS_PER_HOUR as usize);
+}
+
+/// A dogfood account with a stub-backed hosted app, ready for `look_at_app`.
+async fn hosted_look_setup(
+    slug: &str,
+) -> (
+    McpState,
+    crate::platform::noite_stub::NoiteStub,
+    String,
+    String,
+) {
+    let (mut state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    let account_id = crate::apps::ensure_account(&state.pool, "ana@example.com")
+        .await
+        .unwrap();
+    let stub = crate::platform::noite_stub::spawn().await;
+    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
+        &stub.base,
+        vec![account_id.clone()],
+    ));
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": slug, "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "hosted create failed: {body}"
+    );
+    (state, stub, token, account_id)
+}
+
+/// A hosted render mints one Noite look token behind a `project:read`
+/// grant, presents it as `X-Noite-Look` (never the native `x-outer-look`),
+/// and fetches the custom claim recorded at the ready generation.
+#[tokio::test]
+async fn look_at_app_hosted_mints_a_noite_token_for_the_ready_custom_claim() {
+    let (mut state, stub, token, _account) = hosted_look_setup("hosted-one").await;
+    let fake = crate::browser::fake::FakeRender::start().await;
+    with_fake_browser(&mut state, &fake);
+    let app = crate::apps::get_by_slug(&state.pool, "hosted-one")
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES (?1, ?2, 1)")
+        .bind(&app.id)
+        .bind("shop.example.com")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    fake.program(200, snapshot_body(&jpeg_b64(), 200, "Shop"));
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "look_at_app",
+        json!({"app": "hosted-one", "path": "/about"}),
+    )
+    .await;
+    let out = result(&body);
+    assert!(out.get("isError").is_none(), "hosted look renders: {body}");
+    assert_eq!(
+        out["structuredContent"]["url"],
+        "http://shop.example.com/about"
+    );
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["setExtraHTTPHeaders"],
+        json!({"X-Noite-Look": "stub-look-token"}),
+        "the raw Noite look token rides the navigation, not the grant bearer"
+    );
+    let mints = stub.state.look_mints().await;
+    assert_eq!(mints.len(), 1, "exactly one look token minted");
+    assert_eq!(mints[0].0, "h-1");
+    assert_eq!(
+        mints[0].1, "Bearer stub-bearer",
+        "the mint spent the project grant"
+    );
+    assert_eq!(mints[0].2, "{}", "no TTL field: Noite's default applies");
+}
+
+/// Without a claim at the ready generation the hosted render falls back
+/// to the slug host; a stale-generation claim never selects the host.
+#[tokio::test]
+async fn look_at_app_hosted_falls_back_to_the_slug_host_without_a_ready_claim() {
+    let (mut state, stub, token, _account) = hosted_look_setup("hosted-two").await;
+    let fake = crate::browser::fake::FakeRender::start().await;
+    with_fake_browser(&mut state, &fake);
+    let app = crate::apps::get_by_slug(&state.pool, "hosted-two")
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES (?1, ?2, 99)")
+        .bind(&app.id)
+        .bind("stale.example.com")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    fake.program(200, snapshot_body(&jpeg_b64(), 200, "Hosted"));
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "look_at_app",
+        json!({"app": "hosted-two"}),
+    )
+    .await;
+    let out = result(&body);
+    assert!(out.get("isError").is_none(), "hosted look renders: {body}");
+    assert_eq!(
+        out["structuredContent"]["url"],
+        "http://hosted-two.outer.localhost/"
+    );
+    assert_eq!(
+        fake.calls()[0]["setExtraHTTPHeaders"],
+        json!({"X-Noite-Look": "stub-look-token"})
+    );
+    assert_eq!(stub.state.look_mints().await.len(), 1);
+}
+
+/// The hourly quota is claimed before any mint: an exhausted quota
+/// rate-limits without touching Noite or the browser.
+#[tokio::test]
+async fn look_at_app_hosted_quota_failure_mints_and_renders_nothing() {
+    let (mut state, stub, token, account) = hosted_look_setup("hosted-three").await;
+    let fake = crate::browser::fake::FakeRender::start().await;
+    with_fake_browser(&mut state, &fake);
+    fake.program(200, snapshot_body(&jpeg_b64(), 200, "Hosted"));
+    for _ in 0..crate::browser::LOOKS_PER_HOUR {
+        crate::browser::claim_look(&state.pool, &account)
+            .await
+            .unwrap();
+    }
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "look_at_app",
+        json!({"app": "hosted-three"}),
+    )
+    .await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "rate_limited");
+    assert!(
+        stub.state.look_mints().await.is_empty(),
+        "no token is minted past the quota"
+    );
+    assert!(fake.calls().is_empty(), "no render runs past the quota");
 }
 
 #[tokio::test]

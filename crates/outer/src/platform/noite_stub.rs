@@ -31,6 +31,8 @@ pub(crate) struct StubState {
     pause_next_project: AtomicBool,
     project_reached: tokio::sync::Notify,
     project_release: tokio::sync::Notify,
+    /// `(project id, authorization, body)` per look-token mint, in order.
+    look_mints: tokio::sync::Mutex<Vec<(String, String, String)>>,
 }
 
 impl StubState {
@@ -47,6 +49,11 @@ impl StubState {
     /// Project ids it deleted, in order.
     pub(crate) async fn deleted(&self) -> Vec<String> {
         self.deleted.lock().await.clone()
+    }
+
+    /// Every look-token mint the stub served, in order.
+    pub(crate) async fn look_mints(&self) -> Vec<(String, String, String)> {
+        self.look_mints.lock().await.clone()
     }
 
     /// Make the next commit fail, so the create's seed-failure cleanup runs.
@@ -89,6 +96,7 @@ pub(crate) async fn spawn() -> NoiteStub {
     let app = Router::new()
         .route("/v2/grants", post(grant))
         .route("/v2/projects", post(create_project))
+        .route("/v2/projects/{id}/look-tokens", post(mint_look_token))
         .route(
             "/v2/projects/{id}",
             patch(patch_project).delete(delete_project),
@@ -127,6 +135,26 @@ async fn grant() -> impl IntoResponse {
     Json(json!({
         "bearer": "stub-bearer",
         "grantId": "g-1",
+        "expiresAt": "2030-01-01T00:00:00Z"
+    }))
+}
+
+/// One one-time look token, presented by the browser as `X-Noite-Look`.
+async fn mint_look_token(
+    State(state): State<Arc<StubState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> impl IntoResponse {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    state.look_mints.lock().await.push((id.clone(), auth, body));
+    Json(json!({
+        "projectId": id,
+        "token": "stub-look-token",
         "expiresAt": "2030-01-01T00:00:00Z"
     }))
 }
