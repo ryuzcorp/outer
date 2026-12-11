@@ -18,7 +18,7 @@ behaviour change.
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, default empty: no dogfood). Until the phase-3 gate passes this is the owner's account(s) only. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
-| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8081`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
+| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
 | `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and outside `OUTER_APP_UID_RANGE`; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
 | `OUTER_NOITE_EDGE_SOCKET` | Optional root-Outer transport: the dedicated non-root connector's Unix socket (absolute, mode 0600 in a 0700 parent the connector owns). Requires `OUTER_NOITE_EDGE` and `OUTER_NOITE_EDGE_TRUSTED_UID` (the connector uid). Once set, every edge dial uses the verified socket and never retries TCP. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
@@ -196,7 +196,7 @@ group/other bit on the parent or socket):
 ```sh
 install -d -m 0700 -o <connector-uid> -g <connector-gid> /run/outer-edge
 env -i PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  OUTER_NOITE_EDGE=http://127.0.0.1:8081 \
+  OUTER_NOITE_EDGE=http://127.0.0.1:8091 \
   OUTER_NOITE_EDGE_SOCKET=/run/outer-edge/edge.sock \
   OUTER_NOITE_EDGE_TRUSTED_UID=<connector-uid> \
   /usr/bin/setpriv --reuid <connector-uid> --regid <connector-gid> --clear-groups \
@@ -214,7 +214,7 @@ User=<connector-uid>
 Group=<connector-gid>
 RuntimeDirectory=outer-edge
 RuntimeDirectoryMode=0700
-Environment=OUTER_NOITE_EDGE=http://127.0.0.1:8081
+Environment=OUTER_NOITE_EDGE=http://127.0.0.1:8091
 Environment=OUTER_NOITE_EDGE_SOCKET=/run/outer-edge/edge.sock
 Environment=OUTER_NOITE_EDGE_TRUSTED_UID=<connector-uid>
 ExecStart=/usr/local/bin/outer edge-connector

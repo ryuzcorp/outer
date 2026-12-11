@@ -98,6 +98,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+      - /data
     logging:
       driver: json-file
       options:
