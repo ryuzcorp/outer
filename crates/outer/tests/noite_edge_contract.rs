@@ -2117,11 +2117,47 @@ async fn real_wire_edge_auth_contract() {
     );
     assert!(body_text(&body).contains("This app is private"));
     assert_look_denied(&body);
+    // Paired strip evidence: the static `/` page above never echoes
+    // request headers, so it cannot prove the credential was stripped
+    // before the fleet. A second minted token against the fixture's
+    // `/headers` echo route can: the look renders (200, PIN bypassed)
+    // and the echoed request headers carry no look credential at all.
+    let strip_token = f.mint_look_token(None).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/headers",
+            &[("x-noite-look", &strip_token)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "strip probe look must render past the PIN gate: {}",
+        body_text(&body)
+    );
+    let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(echoed["path"], "/headers", "{echoed}");
+    assert!(
+        echoed["headers"].get("x-noite-look").is_none(),
+        "the look credential must be stripped before the fleet: {echoed}"
+    );
+    assert!(
+        !body_text(&body).contains(&strip_token)
+            && !body_text(&body)
+                .to_ascii_lowercase()
+                .contains("x-noite-look"),
+        "no look credential anywhere in the fleet echo: {echoed}"
+    );
     f.set_gate("open", None, false).await;
+    // +2: the rendered `/` look and the rendered `/headers` strip probe;
+    // the replay between them never reached the fleet.
     assert_eq!(
         f.tenant_hits().await,
-        hits_at_look_start + 1,
-        "the valid look rendered exactly once; its replay never reached the fleet"
+        hits_at_look_start + 2,
+        "both valid looks rendered the fleet exactly once each; the replay never reached it"
     );
 
     // 10b. An unknown token and an expired token bypass nothing and inject
