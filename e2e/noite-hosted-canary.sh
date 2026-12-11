@@ -504,19 +504,19 @@ serve_gate() {
   # The ordinary external-edge path, reached only from the inert trusted uid
   # on loopback (the nft owner-match rule). No public route or domain exists.
   # A parked fleet wakes on edge traffic, so bound the wait instead of
-  # treating the wake gap as a failure. Only a completed successful curl is
-  # accepted: a failed/truncated transfer may still have written matching
-  # bytes, so its partial body is discarded and never checked.
+  # treating the wake gap as a failure. Capture stdout only on a completed
+  # successful curl: a truncated transfer may already have emitted matching
+  # bytes, so its partial substitution is discarded and never checked. The
+  # edge uid cannot write root-owned scratch, so no output file is used.
   for _ in $(seq 1 30); do
     body=
-    if setpriv --reuid "$edge_uid" --regid "$edge_uid" --clear-groups \
+    if body=$(setpriv --reuid "$edge_uid" --regid "$edge_uid" --clear-groups \
       curl -fsS --noproxy '*' --max-time 20 \
-      -H "Host: ${slug}.${BASE_DOMAIN}" -o "$scratch/serve-body" \
-      http://127.0.0.1:8091/; then
-      body=$(cat "$scratch/serve-body") || body=
+      -H "Host: ${slug}.${BASE_DOMAIN}" http://127.0.0.1:8091/); then
       served=1
       break
     fi
+    body=
     sleep 2
   done
   [ "$served" = 1 ] || die 'the deployed app did not serve through the loopback edge'
@@ -628,7 +628,7 @@ noite_running() {
 # is the authoritative listing, and every delete is followed by a re-list.
 # An unknown/shared table is left untouched and fails cleanup closed.
 cleanup_nft_tables() {
-  local tables table has_noite has_gateway owned remaining
+  local tables table containers has_noite has_gateway remaining
   if ! tables=$(nft list tables 2>/dev/null); then
     log 'cleanup: could not list host nft tables'
     return 1
@@ -636,45 +636,46 @@ cleanup_nft_tables() {
   if grep -Fqx 'table inet noite' <<<"$tables"; then has_noite=1; else has_noite=0; fi
   if grep -Fqx 'table inet noite_gateway' <<<"$tables"; then has_gateway=1; else has_gateway=0; fi
 
-  if docker ps -a --format '{{.Names}} {{.Image}}' | grep -Eq 'noite|outer-noite'; then
+  # Container enumeration is its own check: a failed `docker ps` is not
+  # "no other Noite", and must never authorize a delete.
+  if ! containers=$(docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null); then
+    log 'cleanup: could not enumerate containers'
+    return 1
+  fi
+  if grep -Eq 'noite|outer-noite' <<<"$containers"; then
     log 'cleanup: another Noite container exists; not deleting host nft tables'
     [ "$has_noite" = 0 ] && [ "$has_gateway" = 0 ] && return 0
     return 1
   fi
 
-  owned=1
+  remaining=0
   if [ "$has_noite" = 1 ]; then
-    table=$(nft list table inet noite 2>/dev/null) || {
+    if ! table=$(nft list table inet noite 2>/dev/null); then
       log 'cleanup: could not inspect inet noite'
       return 1
-    }
-    # nft renders `ip daddr 127.0.0.1 tcp dport 8091`, not a
-    # `127.0.0.1:8091` literal.
-    if grep -Fq "$edge_uid" <<<"$table" &&
-      grep -Eq 'ip daddr 127\.0\.0\.1 tcp dport 8091 (accept|reject)' <<<"$table"; then
-      owned=1
+    fi
+    # Exact same-line proof: this canary's edge uid on the loopback edge
+    # tuple. A uid or tuple elsewhere in the table is not ownership.
+    if grep -Eq "meta skuid ${edge_uid} ip daddr 127\\.0\\.0\\.1 tcp dport 8091 accept" <<<"$table"; then
+      nft delete table inet noite 2>/dev/null || true
     else
       log "cleanup: inet noite is not this canary's; not deleting"
-      owned=0
+      return 1
     fi
   fi
 
-  if [ "$owned" = 1 ]; then
-    if [ "$has_noite" = 1 ]; then
-      nft delete table inet noite 2>/dev/null || true
-    fi
-    if [ "$has_gateway" = 1 ]; then
-      nft delete table inet noite_gateway 2>/dev/null || true
-    fi
-  else
-    return 1
+  # `noite_gateway` belongs to the sandbox gateway, which hosted tenancy
+  # forces off. This canary cannot prove it created the table, so an
+  # unexpected one is left untouched and fails cleanup.
+  if [ "$has_gateway" = 1 ]; then
+    log "cleanup: inet noite_gateway is not provably this canary's; not deleting"
+    remaining=1
   fi
 
   if ! tables=$(nft list tables 2>/dev/null); then
     log 'cleanup: could not re-list host nft tables'
     return 1
   fi
-  remaining=0
   for table in 'table inet noite' 'table inet noite_gateway'; do
     if grep -Fqx "$table" <<<"$tables"; then
       log "cleanup: $table remains after delete"
