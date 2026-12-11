@@ -2043,7 +2043,7 @@ fn product_owned_page(method: &str, path: &str) -> Option<&'static str> {
 /// returns before the metering closure exists, like the expired page.
 async fn outer_page(state: &ProxyState, app: &apps::App, suffix: &str, req: Request) -> Response {
     match (req.method().as_str(), suffix) {
-        ("GET", "report") => report_form_page(),
+        ("GET", "report") => crate::http::report::response(crate::http::report::Reply::Form),
         ("POST", "report") => report_submit(state, app, req).await,
         // The access gate's own unlock form: reachable on a locked app, so
         // it answers here with the other proxy-owned pages, before the gate.
@@ -2090,35 +2090,9 @@ fn html_escape(raw: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// `/.outer/report`: the abuse report form (spec §15.2), rate-limited on
-/// submit. Reports queue in `moderation_check` with stage `report` for the
-/// admin queue, and trigger a re-crawl of the app.
-fn report_form_page() -> Response {
-    outer_html(
-        StatusCode::OK,
-        "Report this app",
-        "Report this app",
-        "<p>If this app is phishing, abusive or otherwise harmful, tell us. \
-         A human reviews every report.</p>\
-         <form method=\"post\" action=\"/.outer/report\">\
-         <p><label>What is wrong?<br><select name=\"reason\">\
-         <option value=\"phishing\">Phishing or fake login</option>\
-         <option value=\"profanity\">Hate or severe profanity</option>\
-         <option value=\"spam\">Spam or scam</option>\
-         <option value=\"abuse\">Abuse or harassment</option>\
-         <option value=\"other\">Something else</option>\
-         </select></label></p>\
-         <p><label>What did you see?<br>\
-         <textarea name=\"details\" rows=\"6\" cols=\"48\" required></textarea></label></p>\
-         <p><button type=\"submit\">Send report</button></p></form>\
-         <p>Prefer email? Write to abuse@outer.now.</p>",
-    )
-}
-
-/// `POST /.outer/report`: validate, rate-limit per client IP, record the
-/// `report` row (the admin queue reads it immediately), and kick off a
-/// re-crawl when the hooks are wired. The sweep is the backstop: it crawls
-/// every app with an unreviewed report newer than its last crawl.
+/// `POST /.outer/report`: the relay reads the same 16 KiB body it always
+/// has, then hands it to the shared product handler (form validation,
+/// per-client budget, queue row and crawl disposition).
 async fn report_submit(state: &ProxyState, app: &apps::App, req: Request) -> Response {
     let peer = req
         .extensions()
@@ -2126,107 +2100,28 @@ async fn report_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
         .map(|info| info.0);
     let client = client_ip(req.headers(), state.behind_tunnel, peer);
     let (_parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, 16 * 1024).await {
+    let bytes = match axum::body::to_bytes(body, crate::http::report::MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            return text(StatusCode::PAYLOAD_TOO_LARGE, "report too large");
+            return crate::http::report::response(crate::http::report::Reply::TooLarge);
         }
     };
-    let fields = crawl::parse_form(&bytes);
-    let (reason, details) = match crawl::normalize_report(
-        fields.get("reason").map(String::as_str).unwrap_or(""),
-        fields.get("details").map(String::as_str).unwrap_or(""),
-    ) {
-        Ok(pair) => pair,
-        Err(msg) => {
-            return outer_html(
-                StatusCode::BAD_REQUEST,
-                "Report not sent",
-                "Report not sent",
-                &format!(
-                    "<p>{}</p><p><a href=\"/.outer/report\">Back to the form</a></p>",
-                    html_escape(msg)
-                ),
-            );
-        }
-    };
-    let per_hour = state
-        .crawl_hooks
-        .as_ref()
-        .map(|hooks| hooks.cfg.reports_per_hour)
-        .unwrap_or_else(|| CrawlConfig::default().reports_per_hour);
-    let now = apps::now_ms();
-    let subject = format!("report-ip:{}", client.as_deref().unwrap_or("unknown"));
-    match limits::check_and_record(&state.pool, &subject, "report", per_hour, 3_600_000, now).await
-    {
-        Err(err) => {
-            tracing::warn!(error = %format!("{err:#}"), "report rate-limit lookup failed");
-            return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-        }
-        Ok(Some(retry_after)) => {
-            return Response::builder()
-                .status(StatusCode::TOO_MANY_REQUESTS)
-                .header("retry-after", retry_after.to_string())
-                .header("content-type", "text/plain; charset=utf-8")
-                .body(Body::from("too many reports; try again later"))
-                .unwrap();
-        }
-        Ok(None) => {}
-    }
-    if let Err(err) = crawl::record_report(
+    match crate::http::report::submit(
         &state.pool,
-        &app.id,
-        app.last_deploy_sha.as_deref(),
-        &reason,
-        &details,
-        now,
+        app,
+        client.as_deref(),
+        &bytes,
+        state.crawl_hooks.as_ref(),
+        apps::now_ms(),
     )
     .await
     {
-        tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "report record failed");
-        return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-    }
-    // Crawl the reported app right away when the hooks are wired (failures
-    // fail open; the sweep retries). Without hooks the row still queues for
-    // the admin and the sweep.
-    if let Some(hooks) = state.crawl_hooks.clone() {
-        if app.moderation_state == apps::ModerationState::Ok {
-            let pool = state.pool.clone();
-            let owned = app.clone();
-            tokio::spawn(async move {
-                let Some((fetch, page_root)) =
-                    crawl::fetch_for(&owned, hooks.hosted.as_ref(), hooks.cfg.page_timeout)
-                else {
-                    return;
-                };
-                match crawl::crawl_app_at(
-                    &pool,
-                    &owned,
-                    &fetch,
-                    hooks.jev.as_ref(),
-                    &hooks.cfg,
-                    now,
-                    &page_root,
-                )
-                .await
-                {
-                    Ok((_result, effects)) => {
-                        crawl::apply_effects(&hooks.effects, &owned, &effects).await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(slug = %owned.slug, error = %format!("{err:#}"), "report-triggered crawl failed");
-                    }
-                }
-            });
+        Ok(reply) => crate::http::report::response(reply),
+        Err(err) => {
+            tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "report handling failed");
+            text(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
         }
     }
-    outer_html(
-        StatusCode::OK,
-        "Report received",
-        "Thanks — report received",
-        "<p>A human reviews every report. If the app is harmful, it will be \
-         held or suspended soon.</p>",
-    )
 }
 
 /// A fenced app is being moved: the fleet must not be woken or forwarded to,

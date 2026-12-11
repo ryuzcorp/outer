@@ -2198,6 +2198,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 Some(access_key.clone()),
                 Some(age_key.clone()),
                 edge_ready.clone(),
+                Some(crawl_hooks.clone()),
             )
             .await?,
         ),

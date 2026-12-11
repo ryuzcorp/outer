@@ -23,6 +23,7 @@ pub mod keys;
 pub mod legal;
 pub mod notify;
 pub mod proxy;
+pub mod report;
 pub mod site;
 
 use axum::extract::State;

@@ -437,6 +437,7 @@ async fn setup(env: FixtureEnv, ingress_config: EdgeIngressConfig) -> Fixture {
         Some(AccessKey::derive("outer-edge-contract-access")),
         Some(AgeKey::derive("outer-edge-contract-age")),
         Some(ingress.clone()),
+        None,
     )
     .await
     .expect("bind the edge decision socket");

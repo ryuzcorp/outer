@@ -45,6 +45,8 @@ use crate::access::{
 use crate::age::{AgeKey, COOKIE_NAME as AGE_COOKIE, COOKIE_TTL_MS as AGE_TTL_MS};
 use crate::apps::{self, App};
 use crate::config::EdgeAuthConfig;
+use crate::http::proxy::CrawlHooks;
+use crate::http::report;
 use crate::platform::ingress::EdgeIngress;
 use crate::platform::PlatformKind;
 
@@ -120,6 +122,7 @@ fn current_uid() -> u32 {
 /// Bind the hook socket and serve it on the current runtime. Returns the
 /// task handle; the caller aborts it on shutdown. Binding is synchronous so
 /// a bad path refuses the boot instead of failing every request later.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn(
     config: &EdgeAuthConfig,
     pool: SqlitePool,
@@ -128,6 +131,7 @@ pub async fn spawn(
     access_key: Option<AccessKey>,
     age_key: Option<AgeKey>,
     ingress: Option<Arc<EdgeIngress>>,
+    crawl_hooks: Option<CrawlHooks>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     validate_socket_parent(&config.socket).map_err(anyhow::Error::msg)?;
     match std::fs::symlink_metadata(&config.socket) {
@@ -159,6 +163,7 @@ pub async fn spawn(
         access_key,
         age_key,
         ingress,
+        crawl_hooks,
         verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
         replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
     });
@@ -269,6 +274,10 @@ struct EdgeState {
     /// denies: an unproven loopback allowlist means a tenant uid could have
     /// spoofed the forwarding headers the request was gated on.
     ingress: Option<Arc<EdgeIngress>>,
+    /// The proxy's already-wired after-live hooks (`None` in tests and on
+    /// installs without them): a report still queues and the sweep remains
+    /// the backstop. The report handler starts no task of its own.
+    crawl_hooks: Option<CrawlHooks>,
     verify_permits: tokio::sync::Semaphore,
     replay: Mutex<ReplayCache>,
 }
@@ -359,16 +368,21 @@ impl Payload {
             }
         }
         if let Some(form) = &self.form {
-            if self.method != "POST"
-                || self.path != CHALLENGE_PATH
-                || self.escaped_path != CHALLENGE_PATH
-            {
+            if self.method != "POST" {
+                return Err("form outside the challenge");
+            }
+            let challenge = self.path == CHALLENGE_PATH && self.escaped_path == CHALLENGE_PATH;
+            let report = self.path == report::PATH && self.escaped_path == report::PATH;
+            if !challenge && !report {
                 return Err("form outside the challenge");
             }
             let decoded =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, form.as_bytes())
                     .map_err(|_| "form encoding")?;
-            if decoded.len() > MAX_FORM_BYTES {
+            // The challenge keeps its pinned 8 KiB; the report handler owns
+            // its 16 KiB answer (413) so the size class survives as a signed
+            // report status instead of becoming a generic payload denial.
+            if challenge && decoded.len() > MAX_FORM_BYTES {
                 return Err("form size");
             }
         }
@@ -457,6 +471,10 @@ async fn handle(State(state): State<Arc<EdgeState>>, headers: HeaderMap, body: B
         );
     }
     let answer = decide(&state, &payload).await;
+    if answer.fail_closed {
+        tracing::warn!(project = %payload.project_id, "edge-auth side effect failed; failing closed");
+        return unsigned(StatusCode::SERVICE_UNAVAILABLE, "authorization unavailable");
+    }
     // Hyper drops a response body for HEAD on the wire; the edge verifies
     // the bytes it actually read, so sign the empty body too.
     let answer = if payload.method == "HEAD" {
@@ -529,15 +547,27 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
         "preview" => crate::platform::policy::HostedSurface::Preview,
         _ => return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable."),
     };
-    match crate::platform::policy::authorize_host(
-        &state.pool,
-        &app,
-        &payload.host,
-        surface,
-        &state.bases(),
-    )
-    .await
-    {
+    let report_request = payload.path == report::PATH && payload.escaped_path == report::PATH;
+    let verdict = if report_request {
+        crate::platform::policy::authorize_report_host(
+            &state.pool,
+            &app,
+            &payload.host,
+            surface,
+            &state.bases(),
+        )
+        .await
+    } else {
+        crate::platform::policy::authorize_host(
+            &state.pool,
+            &app,
+            &payload.host,
+            surface,
+            &state.bases(),
+        )
+        .await
+    };
+    match verdict {
         Ok(crate::platform::policy::HostedVerdict::Authorized) => {}
         Ok(crate::platform::policy::HostedVerdict::Denied(reason)) => {
             tracing::warn!(
@@ -554,6 +584,14 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
             tracing::warn!(project = %payload.project_id, app = %app.slug, error = %format!("{err:#}"), "edge-auth policy lookup failed");
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
+    }
+    // The report is the product's own page (spec §15.2): dispatch it after
+    // the signed host/project proof but before the live gate, so a known
+    // held, suspended, stopped, paused or pre-first-deploy tenant can still
+    // be reported. `authorize_report_host` already refused expired, and this
+    // answer never carries an allow, cookie or redirect.
+    if report_request {
+        return report_flow(state, &app, payload).await;
     }
     let now_ms = apps::now_ms();
     let access_gated = app.access_mode != AccessMode::Open;
@@ -602,6 +640,53 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
         return Answer::text(StatusCode::FORBIDDEN, "This app is for adults (18+).");
     }
     Answer::allow()
+}
+
+/// The product-owned report over the signed hook: GET serves the one form,
+/// POST feeds the exact 16 KiB form to the shared handler, and anything else
+/// is the relay's "no such page". Answers are 200/400/404/413/429 only;
+/// cookies, redirects and allow never occur. An internal queue/rate failure
+/// is the hook's fail-closed path (unsigned 503), never a fabricated report
+/// status.
+async fn report_flow(state: &EdgeState, app: &App, payload: &Payload) -> Answer {
+    let reply = match payload.method.as_str() {
+        "GET" => report::Reply::Form,
+        "POST" => {
+            let form = payload.form_bytes().unwrap_or_default();
+            match report::submit(
+                &state.pool,
+                app,
+                Some(&payload.client_ip),
+                &form,
+                state.crawl_hooks.as_ref(),
+                apps::now_ms(),
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(err) => {
+                    tracing::warn!(
+                        app = %app.slug,
+                        error = %format!("{err:#}"),
+                        "edge report handler failed; failing closed"
+                    );
+                    return Answer::fail_closed();
+                }
+            }
+        }
+        _ => report::Reply::NotFound,
+    };
+    let rendered = reply.render();
+    Answer {
+        status: rendered.status,
+        location: None,
+        cookies: Vec::new(),
+        content_type: Some(rendered.content_type.to_string()),
+        body: rendered.body.into_bytes(),
+        fail_closed: false,
+        private: false,
+    }
+    .private()
 }
 
 async fn challenge_flow(
@@ -781,6 +866,13 @@ struct Answer {
     cookies: Vec<String>,
     content_type: Option<String>,
     body: Vec<u8>,
+    /// A report side effect failed before an answer existed: the hook must
+    /// fail closed with an unsigned 503, never a signed status the edge could
+    /// mistake for a report outcome.
+    fail_closed: bool,
+    /// A report page: private and non-indexable at this surface too, not
+    /// only wherever the relay serves it.
+    private: bool,
 }
 
 impl Answer {
@@ -791,6 +883,8 @@ impl Answer {
             cookies: Vec::new(),
             content_type: None,
             body: Vec::new(),
+            fail_closed: false,
+            private: false,
         }
     }
 
@@ -801,6 +895,8 @@ impl Answer {
             cookies: Vec::new(),
             content_type: Some("text/plain; charset=utf-8".to_string()),
             body: body.as_bytes().to_vec(),
+            fail_closed: false,
+            private: false,
         }
     }
 
@@ -811,6 +907,8 @@ impl Answer {
             cookies: Vec::new(),
             content_type: Some("text/html; charset=utf-8".to_string()),
             body: body.into_bytes(),
+            fail_closed: false,
+            private: false,
         }
     }
 
@@ -821,7 +919,27 @@ impl Answer {
             cookies: cookie.into_iter().collect(),
             content_type: None,
             body: Vec::new(),
+            fail_closed: false,
+            private: false,
         }
+    }
+
+    /// The hook failure path: the caller answers an unsigned 503.
+    fn fail_closed() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            location: None,
+            cookies: Vec::new(),
+            content_type: None,
+            body: Vec::new(),
+            fail_closed: true,
+            private: false,
+        }
+    }
+
+    fn private(mut self) -> Self {
+        self.private = true;
+        self
     }
 
     fn without_body(mut self) -> Self {
@@ -852,6 +970,11 @@ fn signed(state: &EdgeState, request_id: &str, answer: Answer) -> Response {
         "x-noite-edge-auth-response-signature",
         format!("sha256={signature}"),
     );
+    if answer.private {
+        builder = builder
+            .header("cache-control", "no-store")
+            .header("x-robots-tag", "noindex, nofollow");
+    }
     if let Some(content_type) = answer.content_type {
         builder = builder.header("content-type", content_type);
     }
@@ -1024,6 +1147,7 @@ mod tests {
             access_key: Some(AccessKey::test_key()),
             age_key: Some(AgeKey::test_key()),
             ingress,
+            crawl_hooks: None,
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
         })
@@ -1734,6 +1858,7 @@ mod tests {
             Some(AccessKey::test_key()),
             Some(AgeKey::test_key()),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1792,6 +1917,7 @@ mod tests {
             fix.pool,
             "outer.test".to_string(),
             "outer.test".to_string(),
+            None,
             None,
             None,
             None,
@@ -1884,6 +2010,428 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn report_answers_are_signed_product_pages_with_no_allow_cookie_or_redirect() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let state = state(fix.pool.clone());
+
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            report::PATH,
+            &[],
+            None,
+        );
+        let (status, headers, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK, "the report form answers");
+        let html = String::from_utf8(body.clone()).unwrap();
+        assert!(
+            html.contains(&format!("action=\"{}\"", report::PATH)),
+            "{html}"
+        );
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(headers.get("x-robots-tag").unwrap(), "noindex, nofollow");
+        assert!(headers.get("location").is_none());
+        assert_eq!(headers.get_all("set-cookie").iter().count(), 0);
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
+
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            report::PATH,
+            &[],
+            Some(b"reason=phishing&details=fake+login+page"),
+        );
+        let (status, headers, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK, "a valid submit is queued");
+        assert!(String::from_utf8(body.clone())
+            .unwrap()
+            .contains("report received"));
+        assert!(headers.get("location").is_none());
+        assert_eq!(headers.get_all("set-cookie").iter().count(), 0);
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT stage, verdict FROM moderation_check WHERE app_id = 'app-1'")
+                .fetch_all(&fix.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [("report".to_string(), "flag".to_string())]);
+
+        // A malformed form is the shared 400 page, not a policy rejection.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            report::PATH,
+            &[],
+            Some(b"reason=bogus&details=x"),
+        );
+        let (status, headers, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8(body.clone())
+            .unwrap()
+            .contains("Report not sent"));
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
+
+        // The 16 KiB decoded form cap keeps its own status class.
+        let oversized = vec![b'a'; report::MAX_BODY_BYTES + 1];
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            report::PATH,
+            &[],
+            Some(&oversized),
+        );
+        let (status, headers, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body, b"report too large");
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
+
+        // A form on GET is outside the pinned envelope, and a method the
+        // report does not answer is the relay's plain 404.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            report::PATH,
+            &[],
+            Some(b"reason=spam&details=x"),
+        );
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "PUT",
+            report::PATH,
+            &[],
+            None,
+        );
+        let (status, _, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, b"no such page");
+    }
+
+    #[tokio::test]
+    async fn report_reaches_known_non_serving_states_but_never_expired() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let state = state(fix.pool.clone());
+        let blocked = |status: StatusCode, app: &str| {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{app} must reach no report");
+        };
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            report::PATH,
+            &[],
+            None,
+        );
+
+        sqlx::query("UPDATE app SET moderation_state = 'held' WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, body) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK, "held apps can still be reported");
+        assert!(String::from_utf8(body).unwrap().contains("Report this app"));
+
+        sqlx::query("UPDATE app SET moderation_state = 'suspended' WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "suspended apps can still be reported"
+        );
+
+        sqlx::query(
+            "UPDATE app SET moderation_state = 'ok', desired_state = 'stopped' WHERE id = 'app-1'",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK, "stopped apps can still be reported");
+
+        sqlx::query(
+            "UPDATE app SET desired_state = 'running', last_deploy_sha = NULL WHERE id = 'app-1'",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a pre-first-deploy tenant can still be reported"
+        );
+
+        sqlx::query("UPDATE app SET asleep_since = 1 WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "sleeping apps can still be reported"
+        );
+
+        sqlx::query("UPDATE app SET expired_at = 1 WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, body) = call(&state, &payload).await;
+        blocked(status, "expired");
+        assert!(String::from_utf8(body)
+            .unwrap()
+            .contains("This app is unavailable."));
+    }
+
+    #[tokio::test]
+    async fn report_is_bound_to_the_signed_project_and_attested_client() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        insert_app(&fix.pool, "app-2", "other", Some("h-2"), "noite").await;
+        let state = state(fix.pool.clone());
+        let report_payload = |project: &str, host: &str| {
+            req_payload(project, host, "live", "GET", report::PATH, &[], None)
+        };
+
+        let (status, _, _) = call_fresh(&state, &report_payload("h-2", "shop.outer.test")).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "one project cannot report as another"
+        );
+        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "other.outer.test")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "a foreign tenant host");
+        let (status, _, _) =
+            call_fresh(&state, &report_payload("h-unknown", "shop.outer.test")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an unknown project");
+        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "shop.example")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "an unverified custom host");
+
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'a1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES ('app-1', 'shop.example', 1)",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "shop.example")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a verified custom host reaches the report"
+        );
+
+        // The report budget is keyed on the signed, attested client IP, not
+        // on anything a caller could put in a header (the hook body has no
+        // headers at all). Two clients hold independent budgets.
+        let form = b"reason=spam&details=x";
+        for _ in 0..5 {
+            let payload = req_payload(
+                "h-1",
+                "shop.outer.test",
+                "live",
+                "POST",
+                report::PATH,
+                &[],
+                Some(form),
+            );
+            let mut payload = payload;
+            payload["client_ip"] = json!("203.0.113.9");
+            let (status, _, _) = call(&state, &payload).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            report::PATH,
+            &[],
+            Some(form),
+        );
+        let mut payload = payload;
+        payload["client_ip"] = json!("203.0.113.9");
+        let (status, _, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body, b"too many reports; try again later");
+        let mut other = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            report::PATH,
+            &[],
+            Some(form),
+        );
+        other["client_ip"] = json!("198.51.100.7");
+        let (status, _, _) = call(&state, &other).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a different attested client has its own budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_dispatch_leaves_the_challenge_flow_unchanged() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        gate(&fix.pool, "app-1", "pin", "1234", false).await;
+        let state = state(fix.pool.clone());
+
+        let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/items", &[], None);
+        let (status, _, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "the gate still engages");
+        assert!(String::from_utf8(body)
+            .unwrap()
+            .contains("action=\"/.outer/access\""));
+
+        // The report is product-owned even on a PIN-locked app.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            report::PATH,
+            &[],
+            None,
+        );
+        let (status, _, body) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(body).unwrap().contains("Report this app"));
+
+        // The challenge POST keeps its unlock semantics.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            CHALLENGE_PATH,
+            &[],
+            Some(b"kind=unlock&next=%2Fitems&secret=1234"),
+        );
+        let (status, headers, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(headers.get("location").unwrap(), "/items");
+        assert!(cookie_value(&headers, ACCESS_COOKIE).is_some());
+    }
+
+    #[tokio::test]
+    async fn socket_transport_serves_a_signed_report() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let socket = dir.path().join("edge.sock");
+        let config = EdgeAuthConfig {
+            socket: socket.clone(),
+            secret: SECRET.to_string(),
+        };
+        let task = spawn(
+            &config,
+            fix.pool.clone(),
+            "outer.test".to_string(),
+            "outer.test".to_string(),
+            Some(AccessKey::test_key()),
+            Some(AgeKey::test_key()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            report::PATH,
+            &[],
+            Some(b"reason=abuse&details=harassment"),
+        );
+        payload["client_ip"] = json!("203.0.113.9");
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let (headers, _) = sign(&raw, unix_seconds());
+        let head = format!(
+            "POST /v1/edge-auth HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nUser-Agent: {}\r\nX-Noite-Edge-Auth: 2\r\nX-Noite-Edge-Auth-Timestamp: {}\r\nX-Noite-Edge-Auth-Signature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            headers.get("content-type").unwrap().to_str().unwrap(),
+            headers.get("user-agent").unwrap().to_str().unwrap(),
+            headers.get("x-noite-edge-auth-timestamp").unwrap().to_str().unwrap(),
+            headers.get("x-noite-edge-auth-signature").unwrap().to_str().unwrap(),
+            raw.len(),
+        );
+        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&raw).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(
+            text.to_ascii_lowercase()
+                .contains("x-noite-edge-auth-response-signature: sha256="),
+            "{text}"
+        );
+        assert!(text.contains("report received"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("set-cookie:"), "{text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("\r\nlocation:"),
+            "{text}"
+        );
+        task.abort();
+    }
+
     #[test]
     fn replay_cache_evicts_oldest_instead_of_denying_under_load() {
         let mut cache = ReplayCache::new(2);
@@ -1923,6 +2471,7 @@ mod tests {
             access_key: Some(AccessKey::test_key()),
             age_key: Some(AgeKey::test_key()),
             ingress: None,
+            crawl_hooks: None,
             verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
         });
