@@ -359,7 +359,7 @@ mint_cleanup_grant() {
   grant_json=$("${compose[@]}" exec -T noite noite-runner admin grant create \
     --principal "$principal_id" --scope instance:projects \
     --instance --ttl-secs 900 --label noite-hosted-canary-cleanup) || return 1
-  cleanup_grant_id=$(printf '%s' "$grant_json" | jq -r '.grant_id // empty') || return 1
+  cleanup_grant_id=$(printf '%s' "$grant_json" | jq -r '.grant_id // .grantId // empty') || return 1
   bearer=$(printf '%s' "$grant_json" | jq -r '.bearer // empty') || return 1
   [ -n "$cleanup_grant_id" ] && [ -n "$bearer" ] || return 1
   umask 077
@@ -590,6 +590,18 @@ revoke_owned() {
     "${compose[@]}" exec -T noite noite-runner admin grant revoke "$cleanup_grant_id" >/dev/null 2>&1 || true
   fi
 
+  # Reconcile issued-but-unreported grants by the owned principal: a mint
+  # can succeed and then fail before the seed records its id (e.g. a
+  # response-field mismatch), and that grant is still live. The principal is
+  # created by this canary and used nowhere else, so every live grant on it
+  # is ours; its labels are diagnostic only.
+  grants_json=$("${compose[@]}" exec -T noite noite-runner admin grant list \
+    --principal "$principal_id" 2>/dev/null) || return 1
+  while IFS= read -r gid; do
+    [ -n "$gid" ] || continue
+    "${compose[@]}" exec -T noite noite-runner admin grant revoke "$gid" >/dev/null 2>&1 || true
+  done < <(jq -r '.grants[] | select(.revoked_at == null) | .id' <<<"$grants_json" 2>/dev/null)
+
   grants_json=$("${compose[@]}" exec -T noite noite-runner admin grant list \
     --principal "$principal_id" 2>/dev/null) || return 1
   live=$(jq '[.grants[] | select(.revoked_at == null)] | length' <<<"$grants_json" 2>/dev/null) || return 1
@@ -666,7 +678,10 @@ cleanup_owned() {
     else
       local table
       if table=$(nft list table inet noite 2>/dev/null); then
-        if grep -Fq "$edge_uid" <<<"$table" && grep -Fq '127.0.0.1:8091' <<<"$table"; then
+        # nft renders `ip daddr 127.0.0.1 tcp dport 8091`, not a
+        # `127.0.0.1:8091` literal.
+        if grep -Fq "$edge_uid" <<<"$table" &&
+          grep -Eq 'ip daddr 127\.0\.0\.1 tcp dport 8091 (accept|reject)' <<<"$table"; then
           nft delete table inet noite 2>/dev/null || true
         else
           log 'cleanup: inet noite does not belong to this canary; not deleting'

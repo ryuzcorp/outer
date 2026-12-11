@@ -54,8 +54,17 @@ def write_report():
 
 
 def record_grant(grant, scopes, label):
+    # POST /v2/grants serializes `MintedGrant` as camelCase (`grantId`);
+    # the admin CLI's JSON uses snake_case. Accept both so a pinned API
+    # rename cannot fail after the grant (and its bearer) was issued.
+    grant_id = grant.get("grant_id") or grant.get("grantId")
+    if not grant_id:
+        sys.exit(
+            "noite-data-seed: POST /v2/grants -> HTTP 201 without a grant id "
+            f"(keys: {sorted(grant)})"
+        )
     report.setdefault("grants", []).append(
-        {"grant_id": grant["grant_id"], "scopes": scopes, "label": label}
+        {"grant_id": grant_id, "scopes": scopes, "label": label}
     )
     write_report()
 
@@ -76,8 +85,10 @@ def call(method, path, token, body=None, timeout=60):
             raw = res.read()
             return res.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as err:
-        detail = err.read().decode(errors="replace")[:800]
-        sys.exit(f"noite-data-seed: {method} {path} -> {err.code}: {detail}")
+        # Typed diagnostics only: endpoint, status and reason. Never echo a
+        # response body (a grant mint body carries the bearer once).
+        err.read()
+        sys.exit(f"noite-data-seed: {method} {path} -> HTTP {err.code} {err.reason}")
 
 
 _, project = call(
