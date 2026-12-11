@@ -55,6 +55,11 @@ use crate::platform::PlatformKind;
 /// Exact match only: no prefix, alias, dot segment or encoding variant.
 pub const CHALLENGE_PATH: &str = "/.outer/access";
 
+/// The one canonical browser-telemetry beacon path Noite intercepts on
+/// app-shape routes and hands to this hook by path (`POST` only, exact
+/// match on both the decoded and the escaped path).
+pub const BEACON_PATH: &str = "/_outer/b";
+
 const AUTH_RESOURCE: &str = "/v1/edge-auth";
 const REQUEST_VERSION: &str = "2";
 const USER_AGENT: &str = "noite-edge-auth/2";
@@ -541,6 +546,9 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     // answer the same private 404 ordinary traffic can never use to probe
     // which project owns a host; lookup failures fail closed instead.
     let report_request = payload.path == report::PATH && payload.escaped_path == report::PATH;
+    let beacon_request = payload.method == "POST"
+        && payload.path == BEACON_PATH
+        && payload.escaped_path == BEACON_PATH;
     let app = match apps::get_by_noite_project_id(&state.pool, &payload.project_id).await {
         Ok(Some(app)) => app,
         Ok(None) => {
@@ -568,6 +576,15 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     };
     let verdict = if report_request {
         crate::platform::policy::authorize_report_host(
+            &state.pool,
+            &app,
+            &payload.host,
+            surface,
+            &state.bases(),
+        )
+        .await
+    } else if beacon_request {
+        crate::platform::policy::authorize_beacon_host(
             &state.pool,
             &app,
             &payload.host,
@@ -622,6 +639,19 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     let access_gated = app.access_mode != AccessMode::Open;
     let access_ok = !access_gated || access_cookie_ok(state, &app, payload, now_ms);
     let age_ok = !app.adults_only || age_cookie_ok(state, &app, payload, now_ms);
+    // The browser-telemetry beacon (Noite intercepts `POST /_outer/b`
+    // after its state page, before the fleet): the visitor gate is the
+    // access gate only — an adults-only app still records a beacon from
+    // an access-admitted visitor, and a consumed look token never widens
+    // it. On allow Noite hands the beacon to its loopback intake; on
+    // refusal the edge mirrors this private 401. Never a cookie, never a
+    // redirect, never the age or lock pages.
+    if beacon_request {
+        if access_ok {
+            return Answer::allow();
+        }
+        return Answer::text(StatusCode::UNAUTHORIZED, "This app is private.").private();
+    }
     let challenge = payload.path == CHALLENGE_PATH && payload.escaped_path == CHALLENGE_PATH;
     if challenge {
         return challenge_flow(
@@ -2682,6 +2712,265 @@ mod tests {
             "expired ids leave the window"
         );
     }
+    /// `POST /_outer/b` is Noite's beacon hand-back dispatch: allowed iff
+    /// the app is open or the access cookie verifies — the adults-only
+    /// gate and a look token never change the answer — and refused with
+    /// the signed private 401 otherwise. GET, trailing-slash and escaped
+    /// aliases stay on the ordinary flow, and the challenge, webhook and
+    /// report siblings are unchanged on the same gated row.
+    #[tokio::test]
+    async fn beacon_dispatch_allows_open_or_access_ok_and_never_age_checks() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let state = state(fix.pool.clone());
+        let beacon = |cookies: &[(&str, &str)]| {
+            req_payload(
+                "h-1",
+                "shop.outer.test",
+                "live",
+                "POST",
+                BEACON_PATH,
+                cookies,
+                None,
+            )
+        };
+
+        // Open app: allowed, signed, no cookie or redirect.
+        let payload = beacon(&[]);
+        let (status, headers, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(out.is_empty());
+        assert!(headers.get("location").is_none());
+        assert_eq!(headers.get_all("set-cookie").iter().count(), 0);
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &out,
+        );
+
+        // PIN-gated and adults-only: no cookie is the signed private
+        // plain-text 401, never the lock or age pages.
+        gate(&fix.pool, "app-1", "pin", "1234", true).await;
+        let payload = beacon(&[]);
+        let (status, headers, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(out, b"This app is private.");
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(headers.get("x-robots-tag").unwrap(), "noindex, nofollow");
+        assert!(headers.get("location").is_none());
+        assert_eq!(headers.get_all("set-cookie").iter().count(), 0);
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &out,
+        );
+
+        // A look token never widens the beacon past the PIN gate.
+        let mut payload = beacon(&[]);
+        payload["look"] = json!(true);
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // The access cookie alone admits the beacon: adults-only is
+        // never checked, though the same cookie on an ordinary page
+        // still hits the age gate.
+        let access = crate::access::mint_cookie(
+            &AccessKey::test_key(),
+            "app-1",
+            1,
+            apps::now_ms(),
+            "shop.outer.test",
+        );
+        let payload = beacon(&[(ACCESS_COOKIE, &access)]);
+        let (status, headers, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(out.is_empty());
+        assert_eq!(headers.get_all("set-cookie").iter().count(), 0);
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            "/",
+            &[(ACCESS_COOKIE, &access)],
+            None,
+        );
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+
+        // Non-canonical beacon shapes stay ordinary: GET gets the lock
+        // page; the trailing-slash and escaped POSTs get the ordinary
+        // (non-private) plain-text denial.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            BEACON_PATH,
+            &[],
+            None,
+        );
+        let (status, headers, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("action=\"/.outer/access\""));
+        for (path, escaped) in [("/_outer/b/", "/_outer/b/"), (BEACON_PATH, "/%5Fouter/b")] {
+            let mut payload =
+                req_payload("h-1", "shop.outer.test", "live", "POST", path, &[], None);
+            payload["escaped_path"] = json!(escaped);
+            let (status, headers, out) = call(&state, &payload).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} {escaped}");
+            assert_eq!(out, b"This app is private.");
+            assert!(
+                headers.get("cache-control").is_none(),
+                "ordinary flow is not the beacon's private answer"
+            );
+        }
+
+        // Siblings unchanged on the same gated row: the challenge is
+        // still the lock page, the webhook still bypasses, and the
+        // report still serves its form.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            CHALLENGE_PATH,
+            &[],
+            None,
+        );
+        let (status, _, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("action=\"/.outer/access\""));
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            "/webhooks/stripe",
+            &[],
+            None,
+        );
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            report::PATH,
+            &[],
+            None,
+        );
+        let (status, _, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains(&format!("action=\"{}\"", report::PATH)));
+    }
+
+    /// The beacon proof is the ordinary live proof with the same
+    /// host/generation binding: sleeping and preview hosts pass; held,
+    /// suspended, stopped, paused and expired rows, wrong hosts, unknown
+    /// projects, native rows and pending generations are signed denials.
+    /// A look token never widens it.
+    #[tokio::test]
+    async fn beacon_dispatch_denies_non_live_wrong_host_and_pending_generation() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        insert_app(&fix.pool, "app-2", "nativeapp", Some("h-2"), "native").await;
+        let state = state(fix.pool.clone());
+        let beacon = |project: &str, host: &str, surface: &str| {
+            req_payload(project, host, surface, "POST", BEACON_PATH, &[], None)
+        };
+        let probe = |project: &str, host: &str, surface: &str| {
+            let state = state.clone();
+            let payload = beacon(project, host, surface);
+            async move { call(&state, &payload).await }
+        };
+        let set = |sql: &'static str| {
+            let pool = fix.pool.clone();
+            async move {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+            }
+        };
+
+        let (status, _, _) = probe("h-1", "shop.outer.test", "live").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Sleeping: allowed — the hook itself never wakes anything.
+        set("UPDATE app SET asleep_since = 1 WHERE id = 'app-1'").await;
+        let (status, _, _) = probe("h-1", "shop.outer.test", "live").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "sleeping beacon");
+
+        for sql in [
+            "UPDATE app SET asleep_since = NULL, moderation_state = 'held' WHERE id = 'app-1'",
+            "UPDATE app SET moderation_state = 'suspended' WHERE id = 'app-1'",
+            "UPDATE app SET moderation_state = 'ok', desired_state = 'stopped' WHERE id = 'app-1'",
+            "UPDATE app SET desired_state = 'running', paused_reason = 'quota' WHERE id = 'app-1'",
+            "UPDATE app SET paused_reason = NULL, expired_at = 1 WHERE id = 'app-1'",
+        ] {
+            set(sql).await;
+            let payload = beacon("h-1", "shop.outer.test", "live");
+            let (status, headers, out) = call(&state, &payload).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{sql}");
+            assert_eq!(out, b"This app is unavailable.");
+            assert_signed(
+                payload["request_id"].as_str().unwrap(),
+                status,
+                &headers,
+                &out,
+            );
+        }
+        // Held + look still denies a beacon.
+        set("UPDATE app SET expired_at = NULL, moderation_state = 'held' WHERE id = 'app-1'").await;
+        let mut payload = beacon("h-1", "shop.outer.test", "live");
+        payload["look"] = json!(true);
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "held look beacon");
+        set("UPDATE app SET moderation_state = 'ok' WHERE id = 'app-1'").await;
+        let (status, _, _) = probe("h-1", "shop.outer.test", "live").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "restored live row");
+
+        // Host/project/generation proof, unchanged from ordinary traffic.
+        let (status, _, _) = probe("h-1", "other.outer.test", "live").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "wrong host");
+        let (status, _, _) = probe("h-unknown", "shop.outer.test", "live").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unknown project");
+        let (status, _, _) = probe("h-2", "nativeapp.outer.test", "live").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "native row");
+        let (status, _, _) = probe("h-1", "shop-p-deadbeef.outer.test", "preview").await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "preview surface, same proof"
+        );
+        let (status, _, _) = probe("h-1", "shop-p-deadbeef.outer.test", "live").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "preview host as live");
+        let (status, _, _) = probe("h-1", "other-p-deadbeef.outer.test", "preview").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "another app's preview host");
+
+        set("UPDATE app_hosted_policy SET ready_generation = 0 WHERE app_id = 'app-1'").await;
+        let (status, _, _) = probe("h-1", "shop.outer.test", "live").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "pending generation");
+        set("UPDATE app_hosted_policy SET ready_generation = generation WHERE app_id = 'app-1'")
+            .await;
+        let (status, _, _) = probe("h-1", "shop.outer.test", "live").await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "ready generation again");
+    }
     #[tokio::test]
     async fn missing_policy_tables_deny_everything() {
         let fix = fixture().await;
@@ -2712,6 +3001,26 @@ mod tests {
                 .get("x-noite-edge-auth-response-signature")
                 .is_some(),
             "the denial is signed even when policy tables are absent"
+        );
+
+        // The beacon's policy-error path fails closed exactly like the
+        // ordinary one: a signed denial, never an allow.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            BEACON_PATH,
+            &[],
+            None,
+        );
+        let (status, headers, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "beacon policy error");
+        assert!(
+            headers
+                .get("x-noite-edge-auth-response-signature")
+                .is_some(),
+            "the beacon denial is signed even when policy tables are absent"
         );
     }
 }

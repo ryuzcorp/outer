@@ -271,6 +271,49 @@ pub async fn authorize_report_host(
     Ok(verdict)
 }
 
+/// Authorize one browser-telemetry beacon (`POST /_outer/b`). The
+/// host/generation proof is the same as app traffic, but the serving rule
+/// is the ordinary one, not the report's: Noite answers its state page for
+/// every non-active project before the hook (sleeping is not a page — it
+/// wakes on request below the beacon dispatch), so a beacon that reaches
+/// this server for a held, suspended, stopped, paused or expired row is
+/// denied defense-in-depth. A sleeping row still reads `Live` here
+/// (`asleep_since` is not part of [`crate::apps::serving::decide`]) and is
+/// allowed: the hook itself never wakes anything. A look token never
+/// widens the beacon proof — look renders carry no telemetry tag, so no
+/// beacon legitimately originates from one. The expiry re-read mirrors
+/// [`authorize_report_host`]: the row the caller read may predate an
+/// expiry commit that landed while the host proof ran.
+pub async fn authorize_beacon_host(
+    pool: &SqlitePool,
+    app: &App,
+    host: &str,
+    surface: HostedSurface,
+    bases: &[String],
+) -> anyhow::Result<HostedVerdict> {
+    let verdict = verify_host(pool, app, host, surface, bases).await?;
+    if verdict == HostedVerdict::Authorized {
+        let expired_now: Option<i64> =
+            sqlx::query_scalar("SELECT expired_at FROM app WHERE id = ?1")
+                .bind(&app.id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| anyhow::anyhow!("reading beacon expiry: {err:#}"))?
+                .flatten();
+        match crate::apps::serving::decide(app) {
+            crate::apps::serving::Serving::Live if expired_now.is_none() => {}
+            crate::apps::serving::Serving::Expired => {
+                return Ok(HostedVerdict::Denied(DenyReason::Expired));
+            }
+            _ if expired_now.is_some() => {
+                return Ok(HostedVerdict::Denied(DenyReason::Expired));
+            }
+            _ => return Ok(HostedVerdict::Denied(DenyReason::NotLive)),
+        }
+    }
+    Ok(verdict)
+}
+
 /// The host/project proof both decisions share, with no opinion on the
 /// serving state: the caller applies its own state rule.
 async fn verify_host(
@@ -1152,6 +1195,82 @@ mod tests {
         mark_pool(&pool, "h1", false, 2).await.unwrap();
         assert_eq!(
             look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::Pending)
+        );
+    }
+
+    /// The beacon proof is the ordinary live rule with no report and no
+    /// look widening: a sleeping row (still `Live` in serving terms) is
+    /// authorized, every non-live state is denied, and expiry committed
+    /// after the caller's snapshot is caught by the re-read.
+    #[tokio::test]
+    async fn beacon_host_requires_live_serving_and_the_same_proof() {
+        let (_dir, pool) = pool().await;
+        seed_user(&pool, "u1", "free").await;
+        seed_app(&pool, "h1", "shop", "u1", "noite").await;
+        ensure_provisioned(&pool, "h1", 1).await.unwrap();
+        let mut hosted = app("h1", "shop", "u1", PlatformKind::Noite);
+        let beacon = |hosted: &App, host: &str| {
+            let pool = pool.clone();
+            let hosted = hosted.clone();
+            let host = host.to_string();
+            async move {
+                authorize_beacon_host(&pool, &hosted, &host, HostedSurface::Live, &bases())
+                    .await
+                    .unwrap()
+            }
+        };
+        let not_live = HostedVerdict::Denied(DenyReason::NotLive);
+
+        assert_eq!(
+            beacon(&hosted, "shop.outer.test").await,
+            HostedVerdict::Authorized
+        );
+        hosted.asleep_since = Some(1);
+        assert_eq!(
+            beacon(&hosted, "shop.outer.test").await,
+            HostedVerdict::Authorized,
+            "sleeping stays authorized: the hook never wakes"
+        );
+        hosted.asleep_since = None;
+        hosted.moderation_state = ModerationState::Held;
+        assert_eq!(beacon(&hosted, "shop.outer.test").await, not_live);
+        hosted.moderation_state = ModerationState::Suspended;
+        assert_eq!(beacon(&hosted, "shop.outer.test").await, not_live);
+        hosted.moderation_state = ModerationState::Ok;
+        hosted.desired_state = apps::serving::DesiredState::Stopped;
+        assert_eq!(beacon(&hosted, "shop.outer.test").await, not_live);
+        hosted.desired_state = apps::serving::DesiredState::Running;
+        hosted.paused_reason = Some("quota".to_string());
+        assert_eq!(beacon(&hosted, "shop.outer.test").await, not_live);
+        hosted.paused_reason = None;
+        hosted.expired_at = Some(1);
+        assert_eq!(
+            beacon(&hosted, "shop.outer.test").await,
+            HostedVerdict::Denied(DenyReason::Expired)
+        );
+        hosted.expired_at = None;
+        // Expiry committed after the caller's snapshot: the re-read wins.
+        sqlx::query("UPDATE app SET expired_at = 1 WHERE id = 'h1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            beacon(&hosted, "shop.outer.test").await,
+            HostedVerdict::Denied(DenyReason::Expired)
+        );
+        sqlx::query("UPDATE app SET expired_at = NULL WHERE id = 'h1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The host/generation proof itself is unchanged.
+        assert_eq!(
+            beacon(&hosted, "other.outer.test").await,
+            HostedVerdict::Denied(DenyReason::WrongHost)
+        );
+        mark_pool(&pool, "h1", false, 2).await.unwrap();
+        assert_eq!(
+            beacon(&hosted, "shop.outer.test").await,
             HostedVerdict::Denied(DenyReason::Pending)
         );
     }
