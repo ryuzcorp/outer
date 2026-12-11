@@ -88,6 +88,15 @@ struct NoiteProject {
     labels: HashMap<String, String>,
 }
 
+/// One label-filtered project beside its full labels. Operator destination
+/// adoption checks the operation/owner/app labels instead of trusting a
+/// same-owner match.
+#[derive(Debug, Clone)]
+pub struct LabelledProject {
+    pub project: ProjectRef,
+    pub labels: HashMap<String, String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectPage {
@@ -793,6 +802,36 @@ impl NoitePlatform {
                     .unwrap_or_else(|| project.id.clone()),
                 slug: project.slug,
                 noite_project_id: Some(project.id),
+            })
+            .collect())
+    }
+
+    /// Label-filtered project rows with their full label set. Destination
+    /// adoption must distinguish projects that share an owner and slug, so it
+    /// checks `outer.move`, `outer.owner` and `outer.app` from these labels
+    /// rather than treating an owner match as identity.
+    pub async fn projects_with_labels(
+        &self,
+        label: &str,
+    ) -> Result<Vec<LabelledProject>, PlatformError> {
+        Ok(self
+            .get_projects(label)
+            .await?
+            .into_iter()
+            .map(|project| {
+                let app_id = project
+                    .labels
+                    .get("outer.app")
+                    .cloned()
+                    .unwrap_or_else(|| project.id.clone());
+                LabelledProject {
+                    project: ProjectRef {
+                        app_id,
+                        slug: project.slug,
+                        noite_project_id: Some(project.id),
+                    },
+                    labels: project.labels,
+                }
             })
             .collect())
     }

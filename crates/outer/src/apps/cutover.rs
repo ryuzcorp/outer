@@ -50,11 +50,13 @@ use crate::apps::export::{export_native_app, DestinationConfig, ExportContext};
 use crate::apps::migration::{
     self as journal, Claim, ClaimError, NewOperation, Operation, Phase, TransitionError,
 };
+use crate::apps::native_pin::{self, PinConfig, PinError};
 use crate::apps::App;
 use crate::git::GitConfig;
 use crate::platform::edge_client::EdgeHttpClient;
 use crate::platform::settings::NoiteSettings;
 use crate::platform::{NoitePlatform, Platform, PlatformError, ProjectRef};
+use crate::secrets::SecretsKey;
 use crate::store::Store;
 
 /// One exported operation's owner lease between heartbeats.
@@ -121,6 +123,15 @@ impl MoveSettings {
     }
 }
 
+/// The independent native recovery checkpoint. A forward move validates it
+/// before the export fences the source and must record `pin:manifest` for the
+/// same operation before it can create a held destination.
+pub struct PinMoveContext<'a> {
+    pub config: &'a PinConfig,
+    pub store: &'a TransferStore,
+    pub secrets_key: &'a SecretsKey,
+}
+
 /// Everything one move needs. The two stores are Outer's source plane and the
 /// artifact destination; `noite` is the operator-configured client.
 pub struct MoveContext<'a> {
@@ -138,6 +149,10 @@ pub struct MoveContext<'a> {
     /// connector). `None` refuses the route probe rather than dialing its own
     /// transport with different semantics.
     pub edge_client: Option<EdgeHttpClient>,
+    /// Required for a forward operation that has not recorded a managed
+    /// destination; a legacy resume whose destination is already recorded may
+    /// omit it.
+    pub pin: Option<PinMoveContext<'a>>,
 }
 
 /// CLI options for one move.
@@ -194,6 +209,13 @@ pub enum MoveError {
     DestinationLost { phase: Phase },
     #[error("more than one destination project matches this operation; refusing to guess")]
     DestinationAmbiguous,
+    #[error("the outer.move=<operation> project {project_id:?} does not match this app: {detail}")]
+    DestinationIdentity { project_id: String, detail: String },
+    #[error(
+        "a held project already exists for this owner and slug but is not bound to this \
+         operation; refusing to adopt or recreate it: {detail}"
+    )]
+    DestinationUnbound { detail: String },
     #[error("the destination project id does not match the journal; refusing to import elsewhere")]
     DestinationMismatch,
     #[error("the import was refused ({code}): {message}")]
@@ -215,6 +237,13 @@ pub enum MoveError {
     DestinationMayWrite { detail: String },
     #[error("operation {0:?} completed; the source was moved and cannot roll back")]
     SourceMoved(String),
+    #[error(
+        "the move requires the independent native recovery pin before it can fence \
+         the source: {detail}"
+    )]
+    PinRequired { detail: String },
+    #[error(transparent)]
+    Pin(#[from] PinError),
     #[error(transparent)]
     Export(#[from] ArtifactError),
     #[error(transparent)]
@@ -349,44 +378,132 @@ async fn run_move_claimed(
     if op.move_host.is_none() {
         op = journal::set_move_host(ctx.pool, &op.operation_id, &current, host).await?;
     }
-    let (project, created) = ensure_destination(ctx, app, &op).await?;
-    let project_id = project
-        .noite_project_id
-        .clone()
-        .ok_or(MoveError::DestinationLost { phase: op.phase })?;
-    if op.dest_project_id.as_deref() != Some(project_id.as_str()) || (!op.dest_created && created) {
-        op = journal::set_destination(ctx.pool, &op.operation_id, &current, &project_id, created)
-            .await?;
-    }
-    ensure_destination_state(ctx, &project, op.phase).await?;
-    let _ = journal::record_effect(
-        ctx.pool,
-        &op.operation_id,
-        &current,
-        "dest:create",
-        Some(&project_id),
-    )
-    .await;
-    // The export claims the operation itself; give ours back first so its
-    // claim does not collide with this process.
-    let _ = journal::release_claim(ctx.pool, &op.operation_id, &current).await;
-    *claim = None;
 
-    let receipt = ensure_exported(ctx, app, &op).await?;
-    op = journal::get(ctx.pool, &op.operation_id)
-        .await
-        .map_err(MoveError::Internal)?
-        .ok_or_else(|| MoveError::NoOperation {
-            slug: app.slug.clone(),
+    // A forward operation that has not recorded a managed destination must
+    // first certify the source and record `pin:manifest` for this same
+    // operation. Validate the operator pin configuration before the export can
+    // fence and stop the source; only then run export -> pin -> held create.
+    // An operation whose destination is already recorded (including a legacy
+    // resume) keeps the original order and never touches a recorded effect.
+    let checkpoint = op.dest_project_id.is_none()
+        && matches!(
+            op.phase,
+            Phase::Started | Phase::Fenced | Phase::Stopped | Phase::Exported
+        );
+
+    let (project, receipt, mut next);
+    if checkpoint {
+        let pin = ctx.pin.as_ref().ok_or_else(|| MoveError::PinRequired {
+            detail: format!(
+                "operation {} has no managed destination; configure OUTER_PIN_* \
+                 (with OUTER_SECRET) so the certified source can be pinned before \
+                 a held project is created",
+                op.operation_id
+            ),
         })?;
-    let mut next = claim_operation(ctx.pool, &op.operation_id, instance).await?;
-    *claim = Some(next.clone());
+        native_pin::validate_pin_destination(ctx.pool, &pin.config.view(), &op.operation_id)
+            .await?;
+
+        // The export claims the operation itself; give ours back first so its
+        // claim does not collide with this process.
+        let _ = journal::release_claim(ctx.pool, &op.operation_id, &current).await;
+        *claim = None;
+        receipt = ensure_exported(ctx, app, &op).await?;
+        op = reload_operation(ctx.pool, &op.operation_id, app).await?;
+        next = claim_operation(ctx.pool, &op.operation_id, instance).await?;
+        *claim = Some(next.clone());
+
+        // Pin the certified source under the move's own live claim. The pin
+        // writes its locator with this exact owner/generation and never
+        // releases it, so the held project create below cannot run before
+        // `pin:manifest` exists.
+        native_pin::pin_native_app_with_claim(
+            native_pin::PinContext {
+                pool: ctx.pool,
+                source_store: ctx.source_store,
+                git: ctx.git,
+                secrets_key: pin.secrets_key,
+                spool_dir: ctx.spool_dir,
+            },
+            app,
+            &pin.config.view(),
+            pin.store,
+            &op.operation_id,
+            &next,
+        )
+        .await?;
+
+        let (created_project, created_op) =
+            ensure_recorded_destination(ctx, app, op, &next, true).await?;
+        project = created_project;
+        op = created_op;
+    } else {
+        let (recorded_project, recorded_op) =
+            ensure_recorded_destination(ctx, app, op, &current, false).await?;
+        project = recorded_project;
+        op = recorded_op;
+
+        // The export claims the operation itself; give ours back first so its
+        // claim does not collide with this process.
+        let _ = journal::release_claim(ctx.pool, &op.operation_id, &current).await;
+        *claim = None;
+        receipt = ensure_exported(ctx, app, &op).await?;
+        op = reload_operation(ctx.pool, &op.operation_id, app).await?;
+        next = claim_operation(ctx.pool, &op.operation_id, instance).await?;
+        *claim = Some(next.clone());
+    }
 
     op = ensure_imported(ctx, app, &op, &project, &receipt, &mut next).await?;
     op = run_cutover(ctx, app, &op, &project, &next).await?;
     let _ = journal::release_claim(ctx.pool, &op.operation_id, &next).await;
     *claim = None;
     report(ctx.pool, &op).await
+}
+
+async fn reload_operation(
+    pool: &SqlitePool,
+    operation_id: &str,
+    app: &App,
+) -> Result<Operation, MoveError> {
+    journal::get(pool, operation_id)
+        .await
+        .map_err(MoveError::Internal)?
+        .ok_or_else(|| MoveError::NoOperation {
+            slug: app.slug.clone(),
+        })
+}
+
+/// Ensure the held destination exists, is recorded with its exact project id
+/// and is still `held` for the current phase. This is the only place a held
+/// project create can happen; callers run it after the source checkpoint.
+/// `exact_operation_only` forbids the legacy owner+slug fallback for the new
+/// destination-less preparation branch.
+async fn ensure_recorded_destination(
+    ctx: &MoveContext<'_>,
+    app: &App,
+    mut op: Operation,
+    claim: &Claim,
+    exact_operation_only: bool,
+) -> Result<(ProjectRef, Operation), MoveError> {
+    let (project, created) = ensure_destination(ctx, app, &op, exact_operation_only).await?;
+    let project_id = project
+        .noite_project_id
+        .clone()
+        .ok_or(MoveError::DestinationLost { phase: op.phase })?;
+    if op.dest_project_id.as_deref() != Some(project_id.as_str()) || (!op.dest_created && created) {
+        op = journal::set_destination(ctx.pool, &op.operation_id, claim, &project_id, created)
+            .await?;
+    }
+    ensure_destination_state(ctx, &project, op.phase).await?;
+    let _ = journal::record_effect(
+        ctx.pool,
+        &op.operation_id,
+        claim,
+        "dest:create",
+        Some(&project_id),
+    )
+    .await;
+    Ok((project, op))
 }
 
 async fn find_operation(
@@ -478,6 +595,7 @@ async fn ensure_destination(
     ctx: &MoveContext<'_>,
     app: &App,
     op: &Operation,
+    exact_operation_only: bool,
 ) -> Result<(ProjectRef, bool), MoveError> {
     if let Some(id) = op.dest_project_id.as_deref() {
         return Ok((
@@ -490,24 +608,60 @@ async fn ensure_destination(
         ));
     }
     // A crash after create but before the id reached the journal leaves the
-    // operation label on the project; recover it by that label only.
+    // operation label on the project. Adopt only that exact label, and only
+    // when its owner/app/slug still match; any other owner+slug project is a
+    // different destination.
     let labelled = ctx
         .noite
-        .projects_by_label(&format!("outer.move={}", op.operation_id))
+        .projects_with_labels(&format!("outer.move={}", op.operation_id))
         .await?;
     match labelled.len() {
         1 => {
-            let project = labelled.into_iter().next().expect("one project");
-            require_held(ctx, &project).await?;
-            return Ok((project, true));
+            let entry = labelled.into_iter().next().expect("one project");
+            let project_id = entry.project.noite_project_id.clone().unwrap_or_default();
+            let owner = entry.labels.get("outer.owner").map(String::as_str);
+            let app_label = entry.labels.get("outer.app").map(String::as_str);
+            if owner != Some(app.owner_id.as_str())
+                || app_label != Some(app.id.as_str())
+                || entry.project.slug != app.slug
+                || entry.project.slug != op.slug
+            {
+                return Err(MoveError::DestinationIdentity {
+                    project_id,
+                    detail: format!(
+                        "labels owner={owner:?} app={app_label:?} slug={:?}; expected                          owner={:?} app={:?} slug={:?}",
+                        entry.project.slug, app.owner_id, app.id, app.slug
+                    ),
+                });
+            }
+            require_held(ctx, &entry.project).await?;
+            return Ok((entry.project, true));
         }
         n if n > 1 => return Err(MoveError::DestinationAmbiguous),
         _ => {}
     }
-    if op.phase != Phase::Started {
-        // Past `started`, try to adopt the destination an earlier attempt
-        // created before its id reached the journal. Adoption is allowed at
-        // every phase, but creation below only while no import has run.
+    if exact_operation_only {
+        // The forward checkpoint never falls back to an owner+slug match: the
+        // create may have succeeded with an unknown id, but only the exact
+        // operation label is evidence it belongs to this move. A same-owner
+        // project without that label is unbound or another operation's; fail
+        // closed rather than adopt it or create a duplicate slug.
+        let owner = ctx
+            .noite
+            .projects_by_label(&format!("outer.owner={}", app.owner_id))
+            .await?;
+        if let Some(project) = owner.into_iter().find(|project| project.slug == app.slug) {
+            return Err(MoveError::DestinationUnbound {
+                detail: format!(
+                    "project {:?} for owner {:?} and slug {:?} is not labelled                      outer.move={}",
+                    project.noite_project_id, app.owner_id, app.slug, op.operation_id
+                ),
+            });
+        }
+    } else if op.phase != Phase::Started {
+        // Legacy resume: adopt the destination an earlier attempt created
+        // before its id reached the journal. The new checkpoint branch above
+        // never reaches this path.
         let owner = ctx
             .noite
             .projects_by_label(&format!("outer.owner={}", app.owner_id))

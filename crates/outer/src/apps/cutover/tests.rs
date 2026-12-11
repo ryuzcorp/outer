@@ -13,7 +13,9 @@ use super::*;
 use crate::apps::export::artifact::ImportReceipt;
 use crate::apps::export::export_native_app;
 use crate::apps::export::source::RuntimeLimits;
+use crate::apps::export::store::StoreLocator;
 use crate::apps::migration::{self as journal, NewOperation, Phase};
+use crate::secrets::SecretsKey;
 
 const SLUG: &str = "groceries";
 const HOST: &str = "groceries.noite.test";
@@ -52,6 +54,8 @@ struct FakeData {
     /// Apply the `active` state, then answer 504: the operator never learns
     /// whether Noite committed the activation.
     lose_active_state_write: bool,
+    /// Reject the next N held-project creates before inserting the project.
+    create_failures: usize,
 }
 
 #[derive(Clone)]
@@ -73,6 +77,20 @@ impl Drop for FakeServer {
 
 impl Fake {
     async fn seed_project(&self, slug: &str, state: &str) -> String {
+        self.seed_project_with_labels(
+            slug,
+            state,
+            BTreeMap::from([("outer.move".to_string(), "seed".to_string())]),
+        )
+        .await
+    }
+
+    async fn seed_project_with_labels(
+        &self,
+        slug: &str,
+        state: &str,
+        labels: BTreeMap<String, String>,
+    ) -> String {
         let mut data = self.data.lock().await;
         data.next += 1;
         let id = format!("p-{}", data.next);
@@ -81,7 +99,7 @@ impl Fake {
             FakeProject {
                 id: id.clone(),
                 slug: slug.to_string(),
-                labels: BTreeMap::from([("outer.move".to_string(), "seed".to_string())]),
+                labels,
                 state: state.to_string(),
             },
         );
@@ -107,6 +125,10 @@ impl Fake {
 
     async fn lose_active_state_write(&self) {
         self.data.lock().await.lose_active_state_write = true;
+    }
+
+    async fn fail_next_creates(&self, n: usize) {
+        self.data.lock().await.create_failures = n;
     }
 
     async fn snapshot(&self) -> Snapshot {
@@ -137,6 +159,14 @@ struct Snapshot {
 async fn create_project(State(fake): State<Fake>, Json(body): Json<Value>) -> Response {
     let mut data = fake.data.lock().await;
     data.create_calls += 1;
+    if data.create_failures > 0 {
+        data.create_failures -= 1;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message": "create failed"})),
+        )
+            .into_response();
+    }
     let slug = body["slug"].as_str().unwrap_or_default().to_string();
     let labels: BTreeMap<String, String> = body["labels"]
         .as_object()
@@ -433,6 +463,7 @@ async fn start_fake() -> FakeServer {
             expected_host: HOST.to_string(),
             grant_bearer: "grant-bearer-secret".to_string(),
             lose_active_state_write: false,
+            create_failures: 0,
         })),
     };
     let app = Router::new()
@@ -474,6 +505,9 @@ struct Fixture {
     spool: std::path::PathBuf,
     server: FakeServer,
     noite: NoitePlatform,
+    pin: crate::apps::native_pin::PinConfig,
+    pin_store: TransferStore,
+    secrets_key: SecretsKey,
 }
 
 fn destination_config(prefix: &str) -> DestinationConfig {
@@ -575,6 +609,19 @@ async fn fixture() -> Fixture {
     std::fs::create_dir_all(&spool).unwrap();
     let server = start_fake().await;
     let noite = NoitePlatform::for_tests(&server.base);
+    let pin = crate::apps::native_pin::PinConfig {
+        endpoint: "http://127.0.0.1:9100".to_string(),
+        bucket: "pins".to_string(),
+        prefix: "recovery".to_string(),
+        region: "auto".to_string(),
+        keys: crate::apps::export::store::Keys::new("pin-access-key", "pin-secret-key", None),
+    };
+    let pin_store = TransferStore::memory(StoreLocator {
+        endpoint: pin.endpoint.clone(),
+        bucket: pin.bucket.clone(),
+        region: pin.region.clone(),
+    });
+    let secrets_key = SecretsKey::derive("outer-test-move-secret");
     Fixture {
         _dir: dir,
         pool,
@@ -587,6 +634,9 @@ async fn fixture() -> Fixture {
         spool,
         server,
         noite,
+        pin,
+        pin_store,
+        secrets_key,
     }
 }
 
@@ -619,6 +669,11 @@ fn context(fx: &Fixture) -> MoveContext<'_> {
         destination: &fx.cfg,
         settings: settings(),
         edge_client: EdgeHttpClient::new(&fx.server.base).ok(),
+        pin: Some(PinMoveContext {
+            config: &fx.pin,
+            store: &fx.pin_store,
+            secrets_key: &fx.secrets_key,
+        }),
     }
 }
 
@@ -1593,4 +1648,405 @@ async fn move_probe_never_falls_back_to_tcp_when_the_socket_fails() {
             .is_err(),
         "the configured TCP origin is never dialed once a socket is set"
     );
+}
+
+async fn pin_effect(fx: &Fixture, operation_id: &str) -> Option<(String, i64)> {
+    sqlx::query_as(
+        "SELECT detail, recorded_at FROM app_migration_effect \
+         WHERE operation_id = ?1 AND effect_key = 'pin:manifest'",
+    )
+    .bind(operation_id)
+    .fetch_optional(&fx.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_fresh_move_without_pin_config_never_fences_or_creates_a_destination() {
+    let fx = fixture().await;
+    let mut app = fx.app.clone();
+    let mut ctx = context(&fx);
+    ctx.pin = None;
+    let error = move_app(ctx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::PinRequired { .. }), "{error}");
+    let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Started);
+    assert!(op.fence_epoch.is_none(), "the source was never fenced");
+    assert!(
+        op.stop_requested_at.is_none(),
+        "the source was never stopped"
+    );
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0);
+    assert!(snap.projects.is_empty());
+    assert_eq!(fx.pin_store.put_count(), 0);
+
+    // A refused pre-halt preparation leaves no destination evidence, so a
+    // native rollback still returns the source to service.
+    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = rollback_move(RollbackContext { pool: &fx.pool }, &current, None)
+        .await
+        .unwrap();
+    assert_eq!(report.phase, Phase::RolledBack);
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+}
+
+#[tokio::test]
+async fn a_fresh_move_with_an_overlapping_pin_destination_never_fences_the_source() {
+    let fx = fixture().await;
+    let bad = crate::apps::native_pin::PinConfig {
+        endpoint: fx.cfg.endpoint.clone(),
+        bucket: fx.cfg.bucket.clone(),
+        prefix: "recovery".to_string(),
+        region: fx.cfg.region.clone(),
+        keys: crate::apps::export::store::Keys::new("pin-access", "pin-secret", None),
+    };
+    let ctx = MoveContext {
+        pin: Some(PinMoveContext {
+            config: &bad,
+            store: &fx.pin_store,
+            secrets_key: &fx.secrets_key,
+        }),
+        ..context(&fx)
+    };
+    let mut app = fx.app.clone();
+    let error = move_app(ctx, &mut app, &request()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MoveError::Pin(crate::apps::native_pin::PinError::ArtifactOverlap { .. })
+        ),
+        "{error}"
+    );
+    let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Started);
+    assert!(op.fence_epoch.is_none());
+    assert!(op.stop_requested_at.is_none());
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0);
+    assert_eq!(fx.pin_store.put_count(), 0);
+}
+
+#[tokio::test]
+async fn a_pin_verification_failure_after_export_creates_no_destination_and_still_rolls_back() {
+    let fx = fixture().await;
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let labels = artifact_labels(&fx.cfg);
+    journal::create(
+        &fx.pool,
+        &NewOperation {
+            app_id: &fx.app.id,
+            destination: "artifact",
+            dest_project_id: None,
+            dest_labels: &labels,
+            actor_uid: 1000,
+            actor_host: "test",
+        },
+        Some(&operation_id),
+    )
+    .await
+    .unwrap();
+    // A foreign object with no recorded preflight makes the pin fail closed
+    // after the certified export, before the held create can run.
+    fx.pin_store
+        .put_bytes(
+            &format!("recovery/native-pin-v1/{SLUG}/{operation_id}/objects/foreign"),
+            b"x",
+            &[("content-type".to_string(), "text/plain".to_string())],
+        )
+        .await
+        .unwrap();
+    let request = MoveRequest {
+        operation: Some(operation_id.clone()),
+        expect_host: Some(HOST.to_string()),
+    };
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MoveError::Pin(crate::apps::native_pin::PinError::Dirty { .. })
+        ),
+        "{error}"
+    );
+    let op = journal::get(&fx.pool, &operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.phase, Phase::Exported);
+    assert!(op.dest_project_id.is_none());
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0, "no held project may be created");
+    assert!(snap.projects.is_empty());
+
+    // Without a destination attempt this is still a legal native rollback.
+    let current = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = rollback_move(
+        RollbackContext { pool: &fx.pool },
+        &current,
+        Some(&operation_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::RolledBack);
+    assert_eq!(migration_state(&fx.pool, &fx.app.id).await, "none");
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.delete_calls, 0);
+    assert!(snap.projects.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_held_create_replays_the_same_pin_then_creates_once() {
+    let fx = fixture().await;
+    fx.server.fake.fail_next_creates(1).await;
+    let mut app = fx.app.clone();
+    let error = run_with_stop(&fx, &mut app, &request()).await.unwrap_err();
+    assert!(matches!(error, MoveError::Platform(_)), "{error}");
+    let op = latest_operation(&fx).await;
+    assert_eq!(op.phase, Phase::Exported);
+    assert!(op.dest_project_id.is_none());
+    let (detail, recorded_at) = pin_effect(&fx, &op.operation_id)
+        .await
+        .expect("the pin is recorded before the create attempt");
+    let pins_before = fx.pin_store.memory_state().lock().unwrap().puts;
+    assert!(pins_before > 0);
+
+    let mut current = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = move_app(
+        context(&fx),
+        &mut current,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::Completed);
+    let (replayed_detail, replayed_at) = pin_effect(&fx, &op.operation_id)
+        .await
+        .expect("the pin locator remains");
+    assert_eq!(replayed_detail, detail, "the same pin locator is replayed");
+    assert_eq!(
+        replayed_at, recorded_at,
+        "the recorded effect is not rewritten"
+    );
+    assert_eq!(
+        fx.pin_store.memory_state().lock().unwrap().puts,
+        pins_before,
+        "a pin replay verifies the stored objects instead of copying again"
+    );
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 2, "one failed attempt plus one replay");
+    assert_eq!(snap.projects.len(), 1);
+}
+
+#[tokio::test]
+async fn a_foreign_live_owner_blocks_the_move_before_the_pin_or_create() {
+    let fx = fixture().await;
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let labels = artifact_labels(&fx.cfg);
+    journal::create(
+        &fx.pool,
+        &NewOperation {
+            app_id: &fx.app.id,
+            destination: "artifact",
+            dest_project_id: None,
+            dest_labels: &labels,
+            actor_uid: 1000,
+            actor_host: "test",
+        },
+        Some(&operation_id),
+    )
+    .await
+    .unwrap();
+    let foreign = journal::claim(
+        &fx.pool,
+        &operation_id,
+        "foreign-live",
+        Duration::from_secs(300),
+    )
+    .await
+    .unwrap();
+    let mut app = fx.app.clone();
+    let error = move_app(
+        context(&fx),
+        &mut app,
+        &MoveRequest {
+            operation: Some(operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MoveError::Claim(ClaimError::Held { .. })),
+        "{error}"
+    );
+    let op = journal::get(&fx.pool, &operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.phase, Phase::Started);
+    assert!(op.fence_epoch.is_none());
+    assert!(op.stop_requested_at.is_none());
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0);
+    assert_eq!(fx.pin_store.put_count(), 0);
+    journal::release_claim(&fx.pool, &operation_id, &foreign)
+        .await
+        .unwrap();
+}
+
+async fn exported_and_pinned(fx: &Fixture) -> Operation {
+    let limits = limits();
+    let future = export_native_app(export_context(fx, &limits), &fx.app, &fx.cfg, None);
+    let (result, ()) = tokio::join!(future, complete_stop(&fx.pool, &fx.app.id, Some(0)));
+    result.unwrap();
+    let op = latest_operation(fx).await;
+    assert_eq!(op.phase, Phase::Exported);
+    let destination = fx.pin.view();
+    crate::apps::native_pin::pin_native_app(
+        crate::apps::native_pin::PinContext {
+            pool: &fx.pool,
+            source_store: &fx.source,
+            git: &fx.git,
+            secrets_key: &fx.secrets_key,
+            spool_dir: &fx.spool,
+        },
+        &fx.app,
+        &destination,
+        &fx.pin_store,
+        &op.operation_id,
+    )
+    .await
+    .unwrap();
+    op
+}
+
+#[tokio::test]
+async fn an_exact_operation_lost_create_response_resumes_without_recreating() {
+    let fx = fixture().await;
+    let op = exported_and_pinned(&fx).await;
+    let seeded = fx
+        .server
+        .fake
+        .seed_project_with_labels(
+            SLUG,
+            "held",
+            BTreeMap::from([
+                ("outer.owner".to_string(), fx.app.owner_id.clone()),
+                ("outer.app".to_string(), fx.app.id.clone()),
+                ("outer.move".to_string(), op.operation_id.clone()),
+            ]),
+        )
+        .await;
+    let pins_before = fx.pin_store.memory_state().lock().unwrap().puts;
+    let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = move_app(
+        context(&fx),
+        &mut app,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::Completed);
+    assert_eq!(
+        report.destination_project_id.as_deref(),
+        Some(seeded.as_str()),
+        "the exact outer.move project is adopted"
+    );
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0, "no second destination is created");
+    assert_eq!(snap.import_paths, vec![seeded.clone()]);
+    assert_eq!(
+        snap.projects.get(&seeded).unwrap().state,
+        "active",
+        "the adopted project is activated, not hijacked"
+    );
+    assert_eq!(
+        fx.pin_store.memory_state().lock().unwrap().puts,
+        pins_before,
+        "the same pin is verified rather than copied again"
+    );
+    assert!(
+        pin_effect(&fx, &op.operation_id).await.is_some(),
+        "the job still records the verified pin manifest"
+    );
+}
+
+async fn assert_unbound_same_owner_and_slug_is_refused(bound: Option<&str>) {
+    let fx = fixture().await;
+    let op = exported_and_pinned(&fx).await;
+    let mut labels = BTreeMap::from([
+        ("outer.owner".to_string(), fx.app.owner_id.clone()),
+        ("outer.app".to_string(), fx.app.id.clone()),
+    ]);
+    if let Some(other) = bound {
+        labels.insert("outer.move".to_string(), other.to_string());
+    }
+    let seeded = fx
+        .server
+        .fake
+        .seed_project_with_labels(SLUG, "held", labels)
+        .await;
+    let pins_before = fx.pin_store.memory_state().lock().unwrap().puts;
+    let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = move_app(
+        context(&fx),
+        &mut app,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MoveError::DestinationUnbound { .. }),
+        "{error}"
+    );
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0, "a duplicate slug is never created");
+    assert_eq!(snap.import_calls, 0, "the other project is never imported");
+    assert_eq!(
+        snap.projects.get(&seeded).unwrap().state,
+        "held",
+        "the other project is left untouched"
+    );
+    assert_eq!(
+        fx.pin_store.memory_state().lock().unwrap().puts,
+        pins_before
+    );
+    let stored = latest_operation(&fx).await;
+    assert!(stored.dest_project_id.is_none());
+}
+
+#[tokio::test]
+async fn a_same_owner_and_slug_project_bound_to_another_move_is_never_adopted() {
+    assert_unbound_same_owner_and_slug_is_refused(Some("another-operation")).await;
+}
+
+#[tokio::test]
+async fn a_same_owner_and_slug_project_without_a_move_label_is_never_adopted() {
+    assert_unbound_same_owner_and_slug_is_refused(None).await;
 }

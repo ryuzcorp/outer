@@ -229,6 +229,36 @@ offline until then.
 - `completed` never reopens the source. There is no automatic replay and no
   silent promotion back.
 
+### Native recovery pin (`outer admin app pin-native`)
+
+This is the operator-owned, last-resort **recovery evidence** for a certified
+native source, not an artifact and not a rollback. It copies the fenced source
+(cells, R2, KV, deploy objects with deploy/fleet values encrypted under
+`OUTER_SECRET`, Git WAL bundles and a typed logical metadata snapshot) into a
+dedicated operator namespace and records `pin:manifest` with the source and
+destination identities, fence view, exact object digests/headers and an
+explicit guarantee/exclusion list. The artifact (`noite-transfer-manifest-v1`)
+is the importer's input; the pin is separate and never fed to Noite.
+
+```sh
+outer admin app pin-native [SLUG] --operation UUID [--receipt FILE]
+```
+
+Configuration is `OUTER_PIN_*` plus `OUTER_SECRET` from the move table. The
+pin destination must be a distinct endpoint/bucket from the journal's artifact
+reader and outside tenant/artifact prefixes. The operation must be live at
+`stopped` or `exported`, owned by the app, with the certified Preserve stop,
+the admission fence naming it, no admitted write leases, no deploy or prefix
+cleanup in flight, and zero unsettled R2/D1/Git intents. A replay reads the
+journaled locator, verifies every stored object and returns the same receipt;
+a complete orphan manifest is validated and adopted. The command never
+activates, unfences, rolls back or deletes, and makes no object-lock claim.
+
+A forward move performs the same pin internally between export and the held
+create. If that preparation fails before any destination attempt, the source
+is still eligible for native `move --rollback`; the partial pin namespace is
+resumable by the same operation and is never treated as a destination write.
+
 ### Known seam before a real move
 
 The fence is checked by deploy admission, deploy builds hold a write lease,
@@ -307,6 +337,8 @@ Configuration:
 | `OUTER_NOITE_API` / `OUTER_NOITE_GRANT_FILE` | The existing Noite client; the file holds only the bearer (mode 0600). Never read from argv or journaled. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin. Required to verify the destination route; without it the cutover refuses instead of claiming success. |
 | `OUTER_EXPORT_*` | The same artifact destination and credentials as `admin app export`. Request-only; never journaled or printed. |
+| `OUTER_PIN_*` (`ENDPOINT`, `BUCKET`, `PREFIX`, `REGION`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`) | The operator-owned native recovery pin destination. Required before a forward move can fence the source. Its endpoint/bucket must differ from the artifact reader; the prefix is never a separation boundary. Request-only. |
+| `OUTER_SECRET` | Outer's existing at-rest AES-256-GCM key. The pin encrypts deploy/fleet secrets with it; a restore needs the same value. |
 | `OUTER_MOVE_IMPORT_DEADLINE_SECS` | Bounded replay budget for one import (default 1800, 60–3300). |
 | `OUTER_MOVE_ROUTE_DEADLINE_SECS` | Bounded edge/`/ready` verification window (default 90, 10–900). |
 
@@ -323,16 +355,30 @@ the source stays fenced.
 
 ### Flow
 
-1. **Destination.** Create a Noite project with the source slug already
-   `held`, labelled `outer.owner`, `outer.app` and `outer.move=<operation>`.
-   The create is idempotent on the operation id. A crash after create but
-   before the id reaches the journal is recovered by the `outer.move` label;
-   a matching held project is adopted, never a second one. The journal stores
-   the destination id once and refuses any other.
-2. **Export.** The existing certified export runs unchanged (same code path
-   as `admin app export`): fence, Preserve stop, drain, artifact, receipt.
-   The source is 503 from the fence onward.
-3. **Import.** Commit write uncertainty in the journal, **then**
+1. **Checkpoint validation and export.** The forward move first validates the
+   operator pin destination: its prefix shape and, against the journal's
+   artifact labels, that its endpoint/bucket are a distinct authority from the
+   artifact reader. This happens **before** the source is fenced. It then runs
+   the certified export unchanged (same code path as `admin app export`):
+   fence, Preserve stop, drain, artifact, receipt. The source is 503 from the
+   fence onward.
+2. **Pin.** With the export receipt and certified stop recorded, the move
+   copies the same certified source into the operator pin namespace and writes
+   and reads back `pin:manifest`. It runs under the move's own live operation
+   claim (the same owner/generation the journal already records), not a second
+   claim, and never releases that claim early. The `pin:manifest` locator is
+   the checkpoint: no held-project create runs until it is recorded for this
+   operation.
+3. **Destination.** Only after the pin exists, create the Noite project with
+   the source slug already `held`, labelled `outer.owner`, `outer.app` and
+   `outer.move=<operation>`. The create is idempotent on the operation id. A
+   crash after create but before the id reaches the journal is recovered only
+   by the exact `outer.move=<operation>` label, and only when its
+   owner/app/slug still match. A same-owner/slug project without that exact
+   label is never adopted; the move fails closed instead of adopting another
+   project or creating a duplicate. The journal stores the destination id once
+   and refuses any other.
+4. **Import.** Commit write uncertainty in the journal, **then**
    `POST /v2/projects/{id}/transfer/import` with the exact stored receipt and
    the artifact credentials from `OUTER_EXPORT_*`. A failed uncertainty write
    aborts before any import is requested. The operation key is
@@ -343,7 +389,7 @@ the source stays fenced.
    destination, source id/slug, fence, manifest digest/size, held state,
    installed object count, git (sha/refs), cells, D1 declarations and secret
    names. Only then is it journaled and the phase moved to `imported`.
-4. **Cutover.** Persist write uncertainty in the journal, **then** activate
+5. **Cutover.** Persist write uncertainty in the journal, **then** activate
    the destination (`PUT .../state active`), persist the activation marker,
    flip Outer's row with the existing hosted fields (`platform=noite`,
    `noite_project_id=<id>`) and the hosted policy row, then verify Noite's
@@ -353,7 +399,7 @@ the source stays fenced.
    verification failure the destination is set back to `held`, Outer's
    pointer is restored to native, and the source stays fenced; a resume
    retries the same operation.
-5. **Completion.** `activated` then `completed`; the source remains fenced
+6. **Completion.** `activated` then `completed`; the source remains fenced
    and its data remains. Deleting the source after the seven-day gate is out
    of this command's scope.
 
@@ -361,11 +407,17 @@ the source stays fenced.
 
 Every phase re-enters from `app_migration`:
 
-- `started`/`fenced`/`stopped`: create/adopt the destination, then rerun the
-  export from its recorded phase.
-- `exported`: use the stored certified receipt, commit write uncertainty,
-  then import once. A crash after the first import request leaves that
-  uncertainty durable, so a later native rollback is refused.
+- `started`/`fenced`/`stopped`/`exported` with no recorded destination:
+  validate the pin configuration, rerun or replay the certified export,
+  record/verify `pin:manifest` under the operation claim, then create or
+  adopt only the exact `outer.move=<operation>` held project. Contract failures
+  before any destination attempt leave the source eligible for native
+  `move --rollback`.
+- `exported`: use the stored certified receipt; if the pin locator is present,
+  verify that same pin instead of copying again; otherwise produce it, then
+  create/adopt the exact held project. Commit write uncertainty, then import
+  once. A crash after the first import request leaves that uncertainty
+  durable, so a later native rollback is refused.
 - `imported`: use the stored import receipt (or replay the same import key if
   the crash was before the receipt was journaled), then mark write
   uncertainty, activate, persist the activation marker and verify. A crash
