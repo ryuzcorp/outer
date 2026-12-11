@@ -361,9 +361,13 @@ promoted to production. No Outer service principal or grant is created.
 ## CI canary (repeatable)
 
 The same single-project preflight is scripted as `e2e/noite-hosted-canary.sh`
-for a fresh rootful CI host with exclusive `inet noite` (the
-`noite-hosted-canary` workflow is dispatch-only and is not a merge gate).
-`sudo e2e/noite-hosted-canary.sh` pins the image above, boots
+for a fresh rootful CI host with exclusive `inet noite`. The
+`noite-hosted-canary` workflow runs on relevant pull requests and supports
+manual dispatch, and is not a merge gate. On a fresh disposable host outside
+CI, the explicit opt-in is:
+`sudo env NOITE_CANARY_ALLOW_HOST_STACK=1 bash e2e/noite-hosted-canary.sh`.
+The script still refuses any host not marked disposable. It pins the image
+above, boots
 `deploy/noite.compose.yaml`, creates one disposable Worker/D1 project with
 least-scope short-lived grants, inspects the fleet's actual `127.0.0.1`
 listeners and host netns, proves the release command's issued scoped key

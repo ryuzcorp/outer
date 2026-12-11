@@ -4,8 +4,9 @@
 # GitHub-hosted VM (exclusive `inet noite`), creates exactly one disposable
 # Worker/D1 project through the ordinary /v2 path, asserts the fleet's real
 # loopback listeners in the host netns, proves the release command's issued
-# scoped key round-trips its own prefix, then deletes the project, revokes
-# every grant and disables the principal before its own scratch teardown.
+# scoped key round-trips its own prefix, then deletes the project and
+# disables the principal (which revokes its grants and sessions) before its
+# own scratch teardown.
 #
 # This is not a merge gate (it is not part of `ci-ok`). `pull_request` runs
 # only when the canary or its pinned inputs change, stays on GitHub-hosted
