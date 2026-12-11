@@ -74,9 +74,9 @@ services:
       # External ingress: the edge serves the loopback bind only, supervises
       # no cloudflared, and renders no public :80/:443 site. The reviewed
       # pin binds tenant fleet listeners on 127.0.0.1 as well. The one local
-      # uid that may dial the edge is the future non-root Outer euid; it is
-      # deliberately inert until the connector lands. The nft OUTPUT allowlist
-      # accepts exactly this uid on 127.0.0.1:8091 and rejects every other uid.
+      # uid that may dial the edge is the non-root edge connector (1001);
+      # the nft OUTPUT allowlist accepts exactly this uid on
+      # 127.0.0.1:8091 and rejects every other uid.
       NOITE_INGRESS: external
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
@@ -86,7 +86,7 @@ services:
       NOITE_SANDBOX: "0"
       NOITE_COOKIE_ISOLATION: "1"
       # Matches Outer's app-cookie prefix; the reserved state prefix matches
-      # Outer's `/.outer/*` pages. Both are inert until forwarding is armed.
+      # Outer's `/.outer/*` pages. Both are active on the live hosted path.
       NOITE_COOKIE_PREFIX: __Host-o.
       NOITE_STATE_PATH_PREFIX: /.outer
       # Disjoint from Outer on outer-vps: Outer uses 200000-201023 for app

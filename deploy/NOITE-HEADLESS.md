@@ -407,9 +407,10 @@ the unauthenticated `401` all passed. The hosted path then created real
 projects through Outer's MCP: `review-muse-demo-notes` and
 `review-muse-demo-tasks` served 200 through the Cloudflare tunnel and
 Outer's product proxy, their D1 pages 200, and their fleet listeners were
-`127.0.0.1:30000-30003` under uid 300000. The hosted uid range resolves via
-`getent passwd 300001`. No disposable canary was deleted because these two
-synthetic reviewer apps are the production proof and remain live.
+`127.0.0.1:30000-30003` under the two project uids (300000/300001). The
+hosted uid range resolves via `getent passwd 300001`. No disposable canary
+was deleted because these two synthetic reviewer apps are the production
+proof and remain live.
 
 ## What this proves, and what it does not
 
@@ -428,7 +429,7 @@ It does **not** prove:
   server above);
 - #455 transfer scratch/import availability (below);
 - that every template class builds: the two VICE demo apps built and served
-  under uid 300000, which is the current evidence.
+  under their project uids (300000/300001), which is the current evidence.
 
 ## Enable gate (live routing)
 
@@ -491,8 +492,10 @@ dogfood list are set in `/srv/outer/outer.env`. The edge is
 Enabling the edge decision server or publish gate is also a separate change:
 add the `/run/edge-auth` mount plus `NOITE_EDGE_AUTH_*`, or
 `NOITE_PUBLISH_GATE_*`, after the Outer side of that gate is live.
-`NOITE_EXTERNAL_INGRESS_UID` must stay equal to Outer's non-root euid and
-outside every range above.
+`NOITE_EXTERNAL_INGRESS_UID` must stay equal to the uid that actually dials
+the edge: the connector uid (1001) with `OUTER_NOITE_EDGE_SOCKET`, or
+Outer's non-root euid in direct-TCP mode; it must stay outside every range
+above.
 
 ## Stop, remove and roll back
 
