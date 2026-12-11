@@ -665,7 +665,7 @@ impl Fixture {
         let (status, _, body) = self.get(&host, "/__hits").await;
         assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        value["hits"].as_i64().expect("fixture hit counter")
+        value["n"].as_i64().expect("fixture hit counter")
     }
 
     async fn last_crawl_at(&self, id: &str) -> Option<i64> {
