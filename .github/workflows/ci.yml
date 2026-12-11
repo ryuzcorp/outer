@@ -223,7 +223,40 @@ jobs:
           set -a
           . "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
           set +a
-          CARGO_TERM_COLOR=always cargo test --locked --test noite_edge_contract -- --ignored --nocapture
+          CARGO_TERM_COLOR=always cargo test --locked --test noite_edge_contract real_wire_edge_auth_contract -- --ignored --nocapture
+      # The real unprivileged transport lane is a separate process shape:
+      # root Outer is the only connector peer uid, the CLI runs as the
+      # fixture's non-root trusted uid, and Noite's nft allowlist admits only
+      # that uid on the loopback edge. Build once as the runner, then execute
+      # the exact test binary as root so the Rust test can both bind the
+      # root-owned decision socket and drop the connector child to the
+      # trusted uid. Required=1 makes a missing fixture or missing root a
+      # hard failure, never a skip.
+      - name: Run the real Unix connector transport probe
+        env:
+          OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-edge-fixture
+          OUTER_NOITE_EDGE_CONNECTOR_REQUIRED: "1"
+        run: |
+          set -a
+          . "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
+          set +a
+          cargo test --locked --test noite_edge_contract --no-run --message-format=json \
+            > "$RUNNER_TEMP/noite-edge-contract-artifacts.json"
+          bin="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "noite_edge_contract" and .executable != null) | .executable' \
+            "$RUNNER_TEMP/noite-edge-contract-artifacts.json" | tail -n1)"
+          test -x "$bin"
+          # Source the fixture as root (root can read the 0600 file) instead
+          # of relying on sudo to preserve the environment. The explicit
+          # result line refuses a zero-test filter match: a renamed or
+          # silently dropped probe must fail the job, not pass it.
+          out="$(sudo bash -c \
+            'set -a; . "$1"; set +a; OUTER_NOITE_EDGE_CONNECTOR_REQUIRED=1 exec "$2" "$3" --exact --ignored --nocapture' \
+            _ "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env" "$bin" real_wire_unix_connector_transport 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
+          printf '%s\n' "$out"
+          grep -Fq 'test real_wire_unix_connector_transport ... ok' <<<"$out"
       - name: Tear down the edge fixture
         if: always()
         env:

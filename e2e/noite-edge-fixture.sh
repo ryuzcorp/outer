@@ -11,16 +11,20 @@
 # `/ready` ingress proof, then writes <state-dir>/fixture.env:
 #
 #   OUTER_NOITE_EDGE_FIXTURE=1
-#   OUTER_EDGE_AUTH_SOCKET=<state-dir>/edge.sock
+#   OUTER_EDGE_AUTH_SOCKET=<state-dir>/auth/edge.sock
 #   OUTER_EDGE_AUTH_SECRET=...
 #   OUTER_NOITE_EDGE_READY=<api>/ready
 #   OUTER_NOITE_EDGE_API=<api>
 #   OUTER_NOITE_EDGE_GRANT_FILE=<service grant file, 0600>
-#   OUTER_NOITE_EDGE_EXPECT_BIND / _EXPECT_UID
+#   OUTER_NOITE_EDGE_EXPECT_BIND / _EXPECT_UID / _EXPECT_GID
+#   OUTER_NOITE_EDGE_CONNECTOR_SOCKET=<state-dir>/connector/connector.sock
 #   OUTER_NOITE_EDGE_BASE_DOMAIN / _HTTP / _PROJECT / _SLUG / _PREVIEW_HOST
 #
 # The Rust contract test binds the socket, attests the real `/ready` proof
-# and drives the probes. Nothing here touches prod: the compose file has no
+# and drives the probes. The authority creates `auth/` 0700 inside the
+# read-only mount, so the same restart serves the direct TCP lane (test as
+# the fixture uid) and the real Unix connector lane (test as root, connector
+# CLI as the fixture uid). Nothing here touches prod: the compose file has no
 # shared project name, port or volume, and the image is supplied, never
 # defaulted or re-pinned.
 set -euo pipefail
@@ -237,7 +241,7 @@ PY
     cat > "$state_dir/fixture.env" <<ENV
 OUTER_NOITE_EDGE_FIXTURE=1
 OUTER_NOITE_EDGE_REQUIRED=1
-OUTER_EDGE_AUTH_SOCKET=$state_dir/edge.sock
+OUTER_EDGE_AUTH_SOCKET=$state_dir/auth/edge.sock
 OUTER_EDGE_AUTH_SECRET=$secret
 OUTER_NOITE_EDGE_BASE_DOMAIN=$base_domain
 OUTER_NOITE_EDGE_HTTP=http://127.0.0.1:$edge_port
@@ -246,6 +250,8 @@ OUTER_NOITE_EDGE_API=http://127.0.0.1:${api_port}
 OUTER_NOITE_EDGE_GRANT_FILE=$grant_file
 OUTER_NOITE_EDGE_EXPECT_BIND=127.0.0.1:$edge_port
 OUTER_NOITE_EDGE_EXPECT_UID=$owner
+OUTER_NOITE_EDGE_EXPECT_GID=$(id -g)
+OUTER_NOITE_EDGE_CONNECTOR_SOCKET=$state_dir/connector/connector.sock
 OUTER_NOITE_EDGE_PROJECT=$project_id
 OUTER_NOITE_EDGE_SLUG=$slug
 OUTER_NOITE_EDGE_PREVIEW_HOST=$preview_host

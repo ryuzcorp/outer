@@ -8,12 +8,26 @@
 //! drives HTTP/WebSocket through Noite — there is no fake Caddy, no fake
 //! HMAC and no TCP hook form.
 //!
+//! Two transport lanes share that fixture:
+//!   - `real_wire_edge_auth_contract` drives Noite's edge directly over TCP
+//!     as the fixture uid (the runner), covering the full gate policy.
+//!   - `real_wire_unix_connector_transport` runs as root and proves only the
+//!     transport: root Outer's `EdgeHttpClient` -> verified Unix socket ->
+//!     the real `outer edge-connector` CLI as the non-root trusted uid ->
+//!     Noite's nft-gated loopback edge -> the same decision server. The
+//!     authority's own `/ready` probe is socket-backed, so it re-verifies the
+//!     connector before the decision server starts; the nft allowlist
+//!     refuses root's own TCP dial, so the content can only have arrived
+//!     through the connector.
+//!
 //! Run locally:
 //!
 //! ```sh
 //! OUTER_NOITE_EDGE_IMAGE=<exact tag+digest> e2e/noite-edge-fixture.sh up
 //! source /tmp/outer-noite-edge-*/fixture.env
 //! cargo test --locked --test noite_edge_contract -- --ignored
+//! sudo -E env OUTER_NOITE_EDGE_CONNECTOR_REQUIRED=1 \
+//!   target/debug/deps/noite_edge_contract-* real_wire_unix_connector_transport --ignored
 //! e2e/noite-edge-fixture.sh down <state-dir>
 //! ```
 //!
@@ -21,17 +35,21 @@
 //! default suite never dials or binds anything.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::body::Body;
+use http_body_util::BodyExt;
 use outer::access::AccessKey;
 use outer::age::AgeKey;
 use outer::config::{CrawlConfig, EdgeAuthConfig};
 use outer::moderation::crawl::{self, HostedCrawl};
 use outer::moderation::jev::{JevClient, JevConfig};
 use outer::platform::edge;
-use outer::platform::edge_client::EdgeHttpClient;
+use outer::platform::edge_client::{EdgeHttpClient, EdgeSocket};
 use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,6 +61,7 @@ struct Fixture {
     _db: tempfile::TempDir,
     client: reqwest::Client,
     edge_http: String,
+    edge_addr: SocketAddr,
     host: String,
     preview_host: String,
     base_domain: String,
@@ -51,6 +70,8 @@ struct Fixture {
     ready_url: String,
     noite_api: String,
     grant_file: PathBuf,
+    auth_socket: PathBuf,
+    connector_socket: PathBuf,
     expected_bind: String,
     trusted_uid: u32,
     ingress: Arc<EdgeIngress>,
@@ -58,6 +79,27 @@ struct Fixture {
     _jev: JevStandIn,
     _socket: tokio::task::JoinHandle<()>,
     _ingress: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Both lanes share the fixture state directory. Remove only the
+        // authority socket and its private directory when this uid owns
+        // them, so the runner-owned teardown can still clear the state
+        // directory after a root-owned lane.
+        if let Ok(meta) = std::fs::symlink_metadata(&self.auth_socket) {
+            if meta.file_type().is_socket() && meta.uid() == euid() {
+                let _ = std::fs::remove_file(&self.auth_socket);
+            }
+        }
+        if let Some(dir) = self.auth_socket.parent() {
+            if let Ok(meta) = std::fs::symlink_metadata(dir) {
+                if meta.is_dir() && meta.uid() == euid() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
+    }
 }
 
 /// A local Cloudflare AI Gateway stand-in that answers every question clean.
@@ -112,37 +154,172 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set by the fixture"))
 }
 
-async fn setup() -> Option<Fixture> {
-    if std::env::var("OUTER_NOITE_EDGE_FIXTURE").ok().as_deref() != Some("1") {
-        if std::env::var("OUTER_NOITE_EDGE_REQUIRED").ok().as_deref() == Some("1") {
-            panic!("OUTER_NOITE_EDGE_REQUIRED=1 but OUTER_NOITE_EDGE_FIXTURE is not 1");
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Create or adopt exactly the private directory the authority must own. A
+/// directory owned by another uid is refused: root must not silently chmod
+/// a directory it does not own into the protected-parent shape.
+fn ensure_private_dir(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            assert!(meta.is_dir(), "{} is not a directory", path.display());
+            assert_eq!(
+                meta.uid(),
+                euid(),
+                "{} is owned by uid {}, not the authority uid {}",
+                path.display(),
+                meta.uid(),
+                euid()
+            );
         }
-        return None;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path).unwrap_or_else(|err| {
+                panic!("create {}: {err}", path.display());
+            });
+        }
+        Err(err) => panic!("inspect {}: {err}", path.display()),
     }
-    let socket = PathBuf::from(env("OUTER_EDGE_AUTH_SOCKET"));
-    let secret = env("OUTER_EDGE_AUTH_SECRET");
-    let base_domain = env("OUTER_NOITE_EDGE_BASE_DOMAIN");
-    let edge_http = env("OUTER_NOITE_EDGE_HTTP");
-    let project_id = env("OUTER_NOITE_EDGE_PROJECT");
-    let slug = env("OUTER_NOITE_EDGE_SLUG");
-    let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
-    let ready_url = env("OUTER_NOITE_EDGE_READY");
-    let noite_api = env("OUTER_NOITE_EDGE_API");
-    let grant_file = PathBuf::from(env("OUTER_NOITE_EDGE_GRANT_FILE"));
-    let expected_bind = env("OUTER_NOITE_EDGE_EXPECT_BIND");
-    let trusted_uid: u32 = env("OUTER_NOITE_EDGE_EXPECT_UID")
-        .parse()
-        .expect("fixture authority uid");
-    let host = format!("{slug}.{base_domain}");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|err| panic!("chmod 0700 {}: {err}", path.display()));
+    let meta = std::fs::symlink_metadata(path).expect("re-inspect the authority dir");
+    assert_eq!(meta.mode() & 0o777, 0o700);
+}
+
+/// The direct TCP lane and the Unix connector lane run in separate CI steps
+/// against one fixture. The direct lane binds the authority socket as the
+/// fixture uid and leaves its directory behind; the root lane must own that
+/// same in-container path. The fixture state directory is disposable, so
+/// the root lane adopts the empty/stale authority subdirectory by replacing
+/// it. A symlink or a non-directory is refused, never followed.
+fn reset_authority_dir(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            assert!(
+                !meta.file_type().is_symlink(),
+                "{} must not be a symlink",
+                path.display()
+            );
+            assert!(meta.is_dir(), "{} is not a directory", path.display());
+            std::fs::remove_dir_all(path)
+                .unwrap_or_else(|err| panic!("clear {}: {err}", path.display()));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => panic!("inspect {}: {err}", path.display()),
+    }
+    ensure_private_dir(path);
+}
+
+struct FixtureEnv {
+    socket: PathBuf,
+    secret: String,
+    base_domain: String,
+    edge_http: String,
+    edge_addr: SocketAddr,
+    project_id: String,
+    slug: String,
+    preview_host: String,
+    ready_url: String,
+    noite_api: String,
+    grant_file: PathBuf,
+    connector_socket: PathBuf,
+    expected_bind: String,
+    trusted_uid: u32,
+    trusted_gid: u32,
+    host: String,
+}
+
+impl FixtureEnv {
+    fn load() -> Option<Self> {
+        if std::env::var("OUTER_NOITE_EDGE_FIXTURE").ok().as_deref() != Some("1") {
+            if std::env::var("OUTER_NOITE_EDGE_REQUIRED").ok().as_deref() == Some("1") {
+                panic!("OUTER_NOITE_EDGE_REQUIRED=1 but OUTER_NOITE_EDGE_FIXTURE is not 1");
+            }
+            return None;
+        }
+        let socket = PathBuf::from(env("OUTER_EDGE_AUTH_SOCKET"));
+        let secret = env("OUTER_EDGE_AUTH_SECRET");
+        let base_domain = env("OUTER_NOITE_EDGE_BASE_DOMAIN");
+        let edge_http = env("OUTER_NOITE_EDGE_HTTP");
+        let edge_addr = outer::platform::edge_client::parse_edge_origin(&edge_http)
+            .expect("fixture edge origin")
+            .addr;
+        let project_id = env("OUTER_NOITE_EDGE_PROJECT");
+        let slug = env("OUTER_NOITE_EDGE_SLUG");
+        let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
+        let ready_url = env("OUTER_NOITE_EDGE_READY");
+        let noite_api = env("OUTER_NOITE_EDGE_API");
+        let grant_file = PathBuf::from(env("OUTER_NOITE_EDGE_GRANT_FILE"));
+        let connector_socket = PathBuf::from(env("OUTER_NOITE_EDGE_CONNECTOR_SOCKET"));
+        let expected_bind = env("OUTER_NOITE_EDGE_EXPECT_BIND");
+        let trusted_uid: u32 = env("OUTER_NOITE_EDGE_EXPECT_UID")
+            .parse()
+            .expect("fixture authority uid");
+        let trusted_gid: u32 = env("OUTER_NOITE_EDGE_EXPECT_GID")
+            .parse()
+            .expect("fixture authority gid");
+        let host = format!("{slug}.{base_domain}");
+        Some(Self {
+            socket,
+            secret,
+            base_domain,
+            edge_http,
+            edge_addr,
+            project_id,
+            slug,
+            preview_host,
+            ready_url,
+            noite_api,
+            grant_file,
+            connector_socket,
+            expected_bind,
+            trusted_uid,
+            trusted_gid,
+            host,
+        })
+    }
+
+    /// The direct lane's authority: this process is the trusted non-root uid
+    /// that dials the nft-gated edge itself.
+    fn tcp_ingress(&self) -> EdgeIngressConfig {
+        EdgeIngressConfig::from_noite(&self.noite_api, &self.edge_http, self.trusted_uid, None)
+            .expect("fixture direct ingress config")
+    }
+
+    /// The root lane's authority: root Outer reaches the edge through the
+    /// already-running connector, and every probe re-dials that same verified
+    /// socket before it accepts the `/ready` proof. `from_noite` also pins the
+    /// connector peer uid and expected endpoint to this fixture's origin.
+    fn connector_ingress(&self, socket: EdgeSocket) -> EdgeIngressConfig {
+        EdgeIngressConfig::from_noite(
+            &self.noite_api,
+            &self.edge_http,
+            self.trusted_uid,
+            Some(socket),
+        )
+        .expect("fixture connector ingress config")
+    }
+}
+
+async fn setup(env: FixtureEnv, ingress_config: EdgeIngressConfig) -> Fixture {
+    // The authority owns a private subdirectory inside the read-only mount,
+    // so the same fixture works whether this process is the invoking uid
+    // (direct TCP lane) or root (the real Unix connector lane). Noite accepts
+    // either root or the configured owner for this parent.
+    ensure_private_dir(
+        env.socket
+            .parent()
+            .expect("the fixture authority socket has a parent"),
+    );
 
     // The real proof against the real Noite image: the live `/ready` body
     // must attest the external owner match for this exact bind/uid/netns.
-    let ingress = EdgeIngress::new(EdgeIngressConfig {
-        ready_url: ready_url.clone(),
-        expected_bind: expected_bind.clone(),
-        trusted_uid,
-        socket: None,
-    });
+    // The connector lane uses a socket-backed config, which re-verifies the
+    // connector and its root-authority peer uid on every probe instead of
+    // dialling the edge as this process.
+    let ingress = EdgeIngress::new(ingress_config.clone());
     let proof = ingress
         .probe()
         .await
@@ -150,30 +327,34 @@ async fn setup() -> Option<Fixture> {
     // Keep the proof fresh for the whole run: the edge decision denies once
     // it is older than the production 15 s bound.
     let ingress_task = ingress.spawn();
-    assert_eq!(proof.bind(), expected_bind);
-    assert_eq!(proof.trusted_uid(), trusted_uid);
+    assert_eq!(proof.bind(), env.expected_bind);
+    assert_eq!(proof.trusted_uid(), env.trusted_uid);
     assert!(ingress.is_ready().is_ok());
-    // A mismatched expectation must never be accepted from the same live
-    // proof: this is the fail-closed half of the attestation.
-    let wrong_bind = EdgeIngress::new(EdgeIngressConfig {
-        ready_url: ready_url.clone(),
-        expected_bind: "127.0.0.1:1".to_string(),
-        trusted_uid,
-        socket: None,
-    });
-    assert!(
-        wrong_bind.probe().await.is_err(),
-        "a proof for another bind must be refused"
-    );
-    assert!(wrong_bind.is_ready().is_err());
+    // The direct lane is the trusted non-root uid itself, so a wrong-bind
+    // config is a genuine bind mismatch. The root connector lane's wrong
+    // bind would be refused earlier by the root-authority gate; its
+    // socket-backed probe already re-verifies the connector on every dial.
+    if ingress_config.socket.is_none() {
+        let wrong_bind = EdgeIngress::new(EdgeIngressConfig {
+            expected_bind: "127.0.0.1:1".to_string(),
+            ..ingress_config.clone()
+        });
+        assert!(
+            wrong_bind.probe().await.is_err(),
+            "a proof for another bind must be refused"
+        );
+        assert!(wrong_bind.is_ready().is_err());
+    }
     // SPEC-V2 §5.3: the fixture must hand out the flat canonical host.
     assert!(
         outer::platform::policy::flat_preview_matches(
-            &slug,
-            &preview_host,
-            &[base_domain.clone(), base_domain.clone()]
+            &env.slug,
+            &env.preview_host,
+            &[env.base_domain.clone(), env.base_domain.clone()]
         ),
-        "preview {preview_host} is not the flat canonical host for {slug}"
+        "preview {} is not the flat canonical host for {}",
+        env.preview_host,
+        env.slug
     );
 
     let db = tempfile::tempdir().expect("tempdir");
@@ -202,20 +383,20 @@ async fn setup() -> Option<Fixture> {
          VALUES ('app-edge', ?, 'a1', 200001, 39001, 49001, 'public', 0, 1000, \
          '0123456789abcdef0123456789abcdef01234567', 'noite', ?)",
     )
-    .bind(&slug)
-    .bind(&project_id)
+    .bind(&env.slug)
+    .bind(&env.project_id)
     .execute(&pool)
     .await
     .unwrap();
     seed_hosted_policy(&pool).await;
     let handle = edge::spawn(
         &EdgeAuthConfig {
-            socket: socket.clone(),
-            secret,
+            socket: env.socket.clone(),
+            secret: env.secret.clone(),
         },
         pool.clone(),
-        base_domain.clone(),
-        base_domain.clone(),
+        env.base_domain.clone(),
+        env.base_domain.clone(),
         Some(AccessKey::derive("outer-edge-contract-access")),
         Some(AgeKey::derive("outer-edge-contract-age")),
         Some(ingress.clone()),
@@ -223,12 +404,12 @@ async fn setup() -> Option<Fixture> {
     .await
     .expect("bind the edge decision socket");
     for _ in 0..100 {
-        if socket.exists() {
+        if env.socket.exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(socket.exists(), "decision socket never appeared");
+    assert!(env.socket.exists(), "decision socket never appeared");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
@@ -243,27 +424,30 @@ async fn setup() -> Option<Fixture> {
     jev_config.api_base = jev_stand_in.base_url.clone();
     jev_config.timeout = Duration::from_millis(500);
     let jev = JevClient::new(jev_config).expect("crawl classifier client");
-    Some(Fixture {
+    Fixture {
         pool,
         _db: db,
         client,
-        edge_http,
-        host,
-        preview_host,
-        base_domain,
-        slug,
-        project_id,
-        ready_url,
-        noite_api,
-        grant_file,
-        expected_bind,
-        trusted_uid,
+        edge_http: env.edge_http,
+        edge_addr: env.edge_addr,
+        host: env.host,
+        preview_host: env.preview_host,
+        base_domain: env.base_domain,
+        slug: env.slug,
+        project_id: env.project_id,
+        ready_url: env.ready_url,
+        noite_api: env.noite_api,
+        grant_file: env.grant_file,
+        auth_socket: env.socket,
+        connector_socket: env.connector_socket,
+        expected_bind: env.expected_bind,
+        trusted_uid: env.trusted_uid,
         ingress,
         jev,
         _jev: jev_stand_in,
         _socket: handle,
         _ingress: ingress_task,
-    })
+    }
 }
 
 /// Seed the durable policy row when the policy slice's table exists. The
@@ -577,10 +761,336 @@ fn bounded_header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<St
         .map(|value| value.chars().take(120).collect())
 }
 
+/// The real unprivileged connector process: the `outer edge-connector` CLI
+/// binary under test, running as the non-root trusted uid the fixture and
+/// Noite's nft allowlist name.
+struct ConnectorChild {
+    child: tokio::process::Child,
+    socket: PathBuf,
+}
+
+impl ConnectorChild {
+    async fn start(env: &FixtureEnv) -> Self {
+        assert_ne!(env.trusted_uid, 0, "the connector uid must be non-root");
+        let bin = Path::new(env!("CARGO_BIN_EXE_outer"));
+        assert!(
+            bin.is_file(),
+            "the built connector binary {} is missing",
+            bin.display()
+        );
+        let mut child = tokio::process::Command::new(bin)
+            .arg("edge-connector")
+            // The CLI reads only its three edge settings. Clearing the rest
+            // keeps the child from inheriting a fixture or a test bypass.
+            .env_clear()
+            .env("OUTER_NOITE_EDGE", &env.edge_http)
+            .env("OUTER_NOITE_EDGE_SOCKET", &env.connector_socket)
+            .env("OUTER_NOITE_EDGE_TRUSTED_UID", env.trusted_uid.to_string())
+            .uid(env.trusted_uid)
+            .gid(env.trusted_gid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the real edge-connector CLI as the trusted uid");
+        let pid = child.id().expect("connector pid");
+        // The CLI's own refusal is not the proof: read the kernel's view and
+        // require every uid field to be the one non-root trusted uid.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .expect("read the connector process status");
+        let uids = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .expect("connector Uid line");
+        for uid in uids.split_whitespace() {
+            assert_eq!(
+                uid,
+                env.trusted_uid.to_string(),
+                "the connector process runs as {uids}, not uid {}",
+                env.trusted_uid
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !env.connector_socket.exists() {
+            if let Some(status) = child.try_wait().expect("poll the connector") {
+                panic!("edge-connector exited before binding: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "edge-connector never bound {}",
+                env.connector_socket.display()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Self {
+            child,
+            socket: env.connector_socket.clone(),
+        }
+    }
+
+    /// The connector owns a 0700 parent, a 0600 socket and a 0600 startup
+    /// lock, all as its own non-root uid. Outer's `EdgeSocket` re-verifies
+    /// the same shape on every dial.
+    fn assert_private_acl(&self, uid: u32) {
+        let parent = self.socket.parent().expect("connector socket parent");
+        let dir = std::fs::symlink_metadata(parent).expect("connector parent");
+        assert_eq!(dir.uid(), uid, "connector parent owner");
+        assert_eq!(dir.mode() & 0o777, 0o700, "connector parent mode");
+        let sock = std::fs::symlink_metadata(&self.socket).expect("connector socket");
+        assert!(sock.file_type().is_socket(), "connector path is a socket");
+        assert_eq!(sock.uid(), uid, "connector socket owner");
+        assert_eq!(sock.mode() & 0o777, 0o600, "connector socket mode");
+        let mut lock = self.socket.clone().into_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let meta = std::fs::symlink_metadata(&lock).expect("connector startup lock");
+        assert_eq!(meta.uid(), uid, "connector lock owner");
+        assert_eq!(meta.mode() & 0o777, 0o600, "connector lock mode");
+    }
+
+    /// SIGINT is the CLI's documented graceful stop: the listener future is
+    /// dropped, `SocketGuard` removes only the inode it bound, and the child
+    /// is reaped. A leftover socket or process fails the contract.
+    async fn shutdown(mut self) {
+        let pid = self.child.id().expect("connector pid") as i32;
+        // SAFETY: SIGINT to our own just-spawned child.
+        let rc = unsafe { libc::kill(pid, libc::SIGINT) };
+        assert_eq!(
+            rc,
+            0,
+            "signal the connector: {}",
+            std::io::Error::last_os_error()
+        );
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("edge-connector did not exit on SIGINT")
+            .expect("reap edge-connector");
+        assert!(status.success(), "edge-connector exited {status}");
+        assert!(
+            !self.socket.exists(),
+            "graceful shutdown must remove the connector socket"
+        );
+    }
+}
+
+async fn edge_get(
+    client: &EdgeHttpClient,
+    host: &str,
+    path: &str,
+) -> (hyper::StatusCode, hyper::HeaderMap, Vec<u8>) {
+    let request = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri(format!("{}{}", client.base(), path))
+        .header("host", host)
+        .body(Body::empty())
+        .expect("build the edge request");
+    let response = client
+        .request(request)
+        .await
+        .expect("real Unix connector transport");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("edge response body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, body)
+}
+
+/// The real transport lane: root Outer -> verified Unix connector -> the
+/// unprivileged `outer edge-connector` CLI -> Noite's nft-gated loopback edge
+/// -> the real Outer edge-auth decision socket. The direct TCP lane above is
+/// kept as its own coverage; this test replaces nothing there.
+#[tokio::test]
+#[ignore = "needs the real-wire Noite edge fixture and runs as root for the connector peer uid"]
+async fn real_wire_unix_connector_transport() {
+    let required = std::env::var("OUTER_NOITE_EDGE_CONNECTOR_REQUIRED")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if required {
+        assert_eq!(
+            std::env::var("OUTER_NOITE_EDGE_FIXTURE").ok().as_deref(),
+            Some("1"),
+            "OUTER_NOITE_EDGE_CONNECTOR_REQUIRED=1 but the edge fixture env is not loaded"
+        );
+    }
+    if euid() != 0 {
+        assert!(
+            !required,
+            "the Unix connector lane must run as root: the connector admits only peer uid 0"
+        );
+        eprintln!(
+            "skipping real_wire_unix_connector_transport: root is required for the connector peer uid"
+        );
+        return;
+    }
+    let Some(env) = FixtureEnv::load() else {
+        return;
+    };
+    let auth_dir = env
+        .socket
+        .parent()
+        .expect("the fixture authority socket has a parent");
+    let state_dir = auth_dir
+        .parent()
+        .expect("the authority directory sits inside the fixture state");
+    assert!(
+        state_dir.join("fixture.env").is_file(),
+        "refusing to reset {}: {} is not the fixture state directory",
+        auth_dir.display(),
+        state_dir.display()
+    );
+    reset_authority_dir(auth_dir);
+    assert_ne!(env.trusted_uid, 0, "the nft-gated trusted uid is non-root");
+
+    // The CLI that carries this lane must exist before the authority probe:
+    // the socket-backed EdgeIngress re-dials it on every probe.
+    let connector = ConnectorChild::start(&env).await;
+    connector.assert_private_acl(env.trusted_uid);
+    let edge_socket = EdgeSocket {
+        path: env.connector_socket.clone(),
+        peer_uid: env.trusted_uid,
+        expected: env.edge_addr,
+    };
+    let ingress_config = env.connector_ingress(edge_socket.clone());
+    let f = setup(env, ingress_config).await;
+    println!(
+        "unix connector: pid {} as uid {} -> {}, socket {}",
+        connector.child.id().unwrap(),
+        f.trusted_uid,
+        f.edge_http,
+        f.connector_socket.display()
+    );
+
+    // The nft allowlist is real: root (the authority) cannot dial the edge
+    // directly, so a TCP fallback could not produce an allowed response.
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::TcpStream::connect(f.edge_addr),
+    )
+    .await
+    {
+        Ok(Ok(_)) => panic!(
+            "the nft allowlist admitted a root TCP connection to {}",
+            f.edge_addr
+        ),
+        Ok(Err(_)) => {}
+        Err(_) => panic!(
+            "a root direct dial to {} hung instead of being rejected",
+            f.edge_addr
+        ),
+    }
+
+    // Fail closed on a configured peer uid that does not own the socket.
+    let wrong_uid = if f.trusted_uid == u32::MAX {
+        f.trusted_uid - 1
+    } else {
+        f.trusted_uid + 1
+    };
+    assert!(
+        EdgeSocket {
+            peer_uid: wrong_uid,
+            ..edge_socket.clone()
+        }
+        .connect()
+        .await
+        .is_err(),
+        "EdgeSocket must refuse a connector socket owned by another uid"
+    );
+    let client = EdgeHttpClient::with_socket(&f.edge_http, edge_socket.clone())
+        .expect("build the verified Unix edge client");
+
+    // Positive normal HTTP through every real hop, including the actual
+    // decision callback resolving the fixture's exact Noite project id.
+    let (status, headers, body) = edge_get(&client, &f.host, "/").await;
+    assert_eq!(
+        status,
+        hyper::StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("outer data fixture"),
+        "the deployed project's real content must arrive through the connector"
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, no-store"),
+        "hook-authorized responses stay private through the connector"
+    );
+
+    // The allow above is tied to the exact project id, not to the host or a
+    // cached answer: pointing the only row at another id makes the real
+    // decision server refuse; restoring it serves the same content again.
+    let original: Option<String> =
+        sqlx::query_scalar("SELECT noite_project_id FROM app WHERE id = 'app-edge'")
+            .fetch_one(&f.pool)
+            .await
+            .expect("read the fixture project id");
+    assert_eq!(original.as_deref(), Some(f.project_id.as_str()));
+    sqlx::query("UPDATE app SET noite_project_id = ? WHERE id = 'app-edge'")
+        .bind(format!("{}-not-the-fixture", f.project_id))
+        .execute(&f.pool)
+        .await
+        .expect("temporarily repoint the app project id");
+    let (status, _, body) = edge_get(&client, &f.host, "/").await;
+    assert_eq!(
+        status,
+        hyper::StatusCode::FORBIDDEN,
+        "the decision server must refuse a request for an unknown project: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("This app is unavailable."),
+        "the refusal is the edge decision server's own answer, not app content: {}",
+        String::from_utf8_lossy(&body)
+    );
+    sqlx::query("UPDATE app SET noite_project_id = ? WHERE id = 'app-edge'")
+        .bind(&f.project_id)
+        .execute(&f.pool)
+        .await
+        .expect("restore the fixture project id");
+    let (status, _, body) = edge_get(&client, &f.host, "/").await;
+    assert_eq!(
+        status,
+        hyper::StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(String::from_utf8_lossy(&body).contains("outer data fixture"));
+
+    // The existing fixture's WebSocket endpoint through the same verified
+    // connector socket, after the fixed bind handshake.
+    let mut ws = edge_socket
+        .bind()
+        .await
+        .expect("bind the verified connector socket for the upgrade");
+    assert!(
+        websocket_echo_on(&mut ws, &f.host, "/ws").await,
+        "WebSocket upgrade/echo through the connector failed"
+    );
+
+    drop(client);
+    connector.shutdown().await;
+    println!(
+        "unix connector contract: uid {}, project {}, HTTP+exact-project+WS, ACL and teardown OK",
+        f.trusted_uid, f.project_id
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs the real-wire Noite edge fixture (e2e/noite-edge-fixture.sh)"]
 async fn real_wire_edge_auth_contract() {
-    let Some(f) = setup().await else { return };
+    let Some(env) = FixtureEnv::load() else {
+        return;
+    };
+    let ingress = env.tcp_ingress();
+    let f = setup(env, ingress).await;
 
     // 1. Public live host: the hook allows and Noite forwards to the fleet.
     let (status, headers, body) = f.get(&f.host, "/").await;
@@ -991,6 +1501,15 @@ async fn websocket_echo(edge_http: &str, host: &str, path: &str) -> bool {
     let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await else {
         return false;
     };
+    websocket_echo_on(&mut stream, host, path).await
+}
+
+/// The same probe over any established stream, including a verified Unix
+/// connector socket after its bind handshake.
+async fn websocket_echo_on<S>(stream: &mut S, host: &str, path: &str) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let handshake = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"

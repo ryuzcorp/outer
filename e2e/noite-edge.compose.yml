@@ -66,16 +66,18 @@ services:
       RUNNER_BUILD_UID_BASE: "10030"
       RUNNER_BUILD_UID_RANGE: "1024"
       RUNNER_MAX_APPS_PER_USER: "32"
-      # The real hook. The socket parent is a dedicated 0700 host mount; the
-      # contract test owns the socket and the secret comes from the
+      # The real hook. The mount is a dedicated 0700 host directory; the
+      # authority creates and owns `auth/` inside it, so the same restart
+      # works whether the authority runs as the fixture uid (direct TCP lane)
+      # or as root (the real Unix connector lane). The secret comes from the
       # fixture's generated env, never argv or the repo.
       NOITE_STATE_PATH_PREFIX: /.outer
-      NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
+      NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/auth/edge.sock
       NOITE_EDGE_AUTH_SECRET: ${OUTER_EDGE_AUTH_SECRET:?set the fixture's generated hook secret}
       NOITE_EDGE_AUTH_TIMEOUT_MS: "2000"
       NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
-      NOITE_EDGE_AUTH_OWNER: ${OUTER_EDGE_AUTH_OWNER:?host uid owning the socket directory}
+      NOITE_EDGE_AUTH_OWNER: ${OUTER_EDGE_AUTH_OWNER:?fixture uid allowed to own the socket parent (root is always accepted)}
     cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
     security_opt: [apparmor:unconfined]
     network_mode: host
