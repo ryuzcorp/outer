@@ -494,7 +494,7 @@ grant" in `deploy/NOITE.md` through the container's admin socket
 on the host at mode 0600, and only then set Outer's `OUTER_NOITE_API`,
 `OUTER_NOITE_GRANT_FILE` and dogfood list. Until then `OUTER_NOITE_*` stays
 unset on Outer. When it is set, the edge is `http://127.0.0.1:8091` (not the
-stale `8081` example in older notes) and `OUTER_NOITE_OBJECT_ENDPOINT` is
+stale `8081` example (the edge is 8091) in older notes) and `OUTER_NOITE_OBJECT_ENDPOINT` is
 `http://127.0.0.1:9000`.
 
 Enabling the edge decision server or publish gate is also a separate change:

@@ -57,6 +57,10 @@ services:
       # OUTER_EDGE_AUTH_SOCKET=/run/edge-auth/edge.sock + SECRET. The same
       # host dir must be mounted into Noite's runner (deploy/NOITE.md).
       # - /run/edge-auth:/run/edge-auth
+      # Root Outer's side of the non-root edge connector (deploy/NOITE.md).
+      # The socket is owned by the connector uid; root connects but the
+      # connector re-checks SO_PEERCRED on every new dial.
+      - /run/outer-edge:/run/outer-edge
     # L-24: bound the container log on disk. The json-file driver keeps at
     # most 5 × 50 MiB; older segments rotate away instead of filling
     # /var/lib/docker on the VPS.
@@ -68,3 +72,35 @@ services:
     # No HTTP healthcheck on purpose: the rollout verifies instead (the
     # container running on the new image + outer's "listening on" log line,
     # see deploy/release.sh).
+
+  # Non-root half of the hosted edge hop (deploy/NOITE.md, "Root Outer").
+  # Root Outer keeps the platform authority; this dedicated uid owns the
+  # Unix socket, accepts only root's kernel uid and relays byte-for-byte to
+  # the fixed Noite loopback edge. It reads no request and has no secrets,
+  # caps or mounts besides its own runtime directory.
+  edge-connector:
+    image: ${OUTER_IMAGE:?set OUTER_IMAGE in /srv/outer/release.env (deploy/release.sh writes it)}
+    pull_policy: never
+    restart: unless-stopped
+    network_mode: host
+    # Must equal Noite's NOITE_EXTERNAL_INGRESS_UID; 1001 is provisioned by
+    # deploy/release.sh as a dedicated non-login host id.
+    user: "1001:1001"
+    command: ["edge-connector"]
+    environment:
+      OUTER_NOITE_EDGE: http://127.0.0.1:8091
+      OUTER_NOITE_EDGE_SOCKET: /run/outer-edge/edge.sock
+      OUTER_NOITE_EDGE_TRUSTED_UID: "1001"
+    volumes:
+      - /run/outer-edge:/run/outer-edge
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
