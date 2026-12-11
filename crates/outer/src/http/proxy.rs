@@ -2025,6 +2025,19 @@ fn outer_suffix(path: &str) -> Option<&str> {
         .filter(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
+/// The one reserved page Outer owns end to end on a hosted live app that
+/// otherwise forwards to Noite's edge: the abuse report (spec §15.2) —
+/// form, validation, per-IP quota, admin queue and crawl. Every other
+/// reserved suffix on that host (`/.outer/access`, the gate forms and the
+/// state pages) belongs to Noite's edge and forwards, and native apps keep
+/// serving the whole [`outer_page`] set themselves.
+fn product_owned_page(method: &str, path: &str) -> Option<&'static str> {
+    match (method, outer_suffix(path)?) {
+        ("GET" | "POST", "report") => Some("report"),
+        _ => None,
+    }
+}
+
 /// One proxy-owned page (spec §4.2, §15.2): the abuse report form, the
 /// moderation state pages. Never forwarded, never metered: the caller
 /// returns before the metering closure exists, like the expired page.
@@ -2771,14 +2784,24 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             .unwrap();
     }
     // Phase 3: a noite-flagged app's live host forwards to Noite's edge,
-    // before any Outer-owned page or visitor gate runs, so the edge's hook
-    // (which calls this process's decision server) sees the original
-    // cookie/path. Outer's own serving state stays authoritative: a
-    // non-live app falls through to the state pages below and never reaches
-    // the edge. A noite app with no configured edge fails closed.
+    // before the visitor gate runs, so the edge's hook (which calls this
+    // process's decision server) sees the original cookie/path. Outer's own
+    // serving state stays authoritative: a non-live app falls through to
+    // the state pages below and never reaches the edge. A noite app with no
+    // configured edge fails closed.
+    //
+    // The abuse report is the exception, and the ownership line is explicit:
+    // `/.outer/report` is product-owned on every platform, so its GET/POST
+    // answers here with the same form, validation, quota, admin queue and
+    // hosted crawl (`crawl::fetch_for`). The other reserved pages on this
+    // host (`/.outer/access` and the gate forms) are Noite-owned and still
+    // forward.
     if app.platform == crate::platform::PlatformKind::Noite
         && serving == crate::apps::serving::Serving::Live
     {
+        if let Some(suffix) = product_owned_page(req.method().as_str(), req.uri().path()) {
+            return outer_page(&state, &app, suffix, req).await;
+        }
         return forward_to_edge(&state, &app, req, &raw_host, bare).await;
     }
     // Proxy-owned pages (spec §4.2, §15.2): the abuse report form and the
@@ -7141,6 +7164,68 @@ mod tests {
             0,
             "reports never reach the fleet"
         );
+    }
+
+    /// A live hosted app's abuse report is Outer's, before the edge forward:
+    /// both reserved prefixes serve the form, a valid submit queues for the
+    /// app, and the edge is never dialed. Noite's own reserved page
+    /// (`/.outer/access`) still forwards.
+    #[tokio::test]
+    async fn hosted_report_is_product_owned_but_noite_pages_still_forward() {
+        let fix = fixture().await;
+        insert_noite_app(&fix.pool, "app-shop", "shop", "h-1", 9715).await;
+        let edge = start_fake_edge().await;
+        let state = edge_state(
+            fix.pool.clone(),
+            fix._dir.path(),
+            Some(format!("http://{}", edge.addr)),
+            false,
+            Duration::from_secs(5),
+        );
+        for path in ["/.outer/report", "/_outer/report"] {
+            let (status, _, body) = outer_get(&state, "shop.outer.test", path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains("Report this app"), "{path}: {body}");
+        }
+        assert_eq!(
+            edge.hits.load(Ordering::SeqCst),
+            0,
+            "the report form never reaches the edge"
+        );
+        let (status, _, body) = outer_post(
+            &state,
+            "shop.outer.test",
+            "/.outer/report",
+            "reason=phishing&details=fake+login+page",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("report received"), "{body}");
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT stage, verdict FROM moderation_check WHERE app_id = 'app-shop'")
+                .fetch_all(&fix.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [("report".to_string(), "flag".to_string())]);
+        assert_eq!(
+            edge.hits.load(Ordering::SeqCst),
+            0,
+            "the report submit never reaches the edge"
+        );
+
+        // The rest of the reserved prefix is Noite-owned on a hosted host.
+        let req = edge_request(
+            "GET",
+            "http://shop.outer.test/.outer/access",
+            "shop.outer.test",
+            &[],
+            Vec::new(),
+            "198.51.100.7:5555",
+        );
+        let (status, _, text) = body_text(handle(state, req).await).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(echo(&text)["path"], "/.outer/access");
+        assert_eq!(edge.hits.load(Ordering::SeqCst), 1);
     }
     const BEACON_UA: &str =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
