@@ -424,6 +424,30 @@ impl NoiteSettings {
             .bearer)
     }
 
+    /// Mint one one-time look token for `look_at_app`: a short-lived
+    /// `project:read` grant (label `mcp:look_at_app`, so the audit trail
+    /// names the tool) authenticates `POST .../look-tokens`, and the raw
+    /// token Noite returns is the credential. The TTL field stays absent,
+    /// so Noite's default (60 s, single use) applies; the browser presents
+    /// the token to the edge as `X-Noite-Look`, and the grant bearer itself
+    /// never leaves this process.
+    pub async fn mint_look_token(&self) -> Result<String, PlatformError> {
+        let id = self.id()?;
+        let bearer = self
+            .minted_bearer(&["project:read"], "mcp:look_at_app")
+            .await?;
+        let wire: LookTokenWire = self
+            .send_json(
+                self.client
+                    .client
+                    .post(format!("{}/v2/projects/{id}/look-tokens", self.base()))
+                    .bearer_auth(&bearer)
+                    .json(&serde_json::json!({})),
+            )
+            .await?;
+        Ok(wire.token)
+    }
+
     /// Send one request and decode its JSON body.
     async fn send_json<T: DeserializeOwned>(
         &self,
@@ -967,6 +991,15 @@ impl EnvVarWire {
     }
 }
 
+/// One minted look token as `/v2` serves it (`LookTokenMintView`): the raw
+/// token is shown once and never stored server-side, so it is the only
+/// field decoded here.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LookTokenWire {
+    token: String,
+}
+
 #[derive(Serialize)]
 struct SetEnvBody<'a> {
     name: &'a str,
@@ -1298,6 +1331,49 @@ mod tests {
         assert_eq!(sent["secret"], true);
         assert_eq!(sent["value"], "super-secret");
         assert_eq!(sent["name"], "API_KEY");
+    }
+
+    /// The look mint is a `project:read` grant (label `mcp:look_at_app`)
+    /// spent on `POST .../look-tokens` with no TTL field, so Noite's
+    /// default one-time token applies; the raw token comes back and the
+    /// grant bearer itself never surfaces.
+    #[tokio::test]
+    async fn mint_look_token_spends_a_read_grant_and_returns_the_raw_token() {
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route(
+                "POST",
+                "/v2/projects/p-1/look-tokens",
+                r#"{"projectId":"p-1","token":"raw-look-token","expiresAt":"2026-12-09T10:01:00Z"}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        let token = hosted.mint_look_token().await.unwrap();
+        assert_eq!(token, "raw-look-token");
+        server.abort();
+
+        let recorded = seen.lock().unwrap();
+        let mint = recorded
+            .iter()
+            .find(|r| r.path == "/v2/grants")
+            .expect("the look mint starts from a project grant");
+        let grant: serde_json::Value = serde_json::from_str(&mint.body).unwrap();
+        assert_eq!(grant["scopes"], serde_json::json!(["project:read"]));
+        assert_eq!(grant["label"], "mcp:look_at_app");
+        assert_eq!(grant["projectId"], "p-1");
+        let post = recorded
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v2/projects/p-1/look-tokens")
+            .expect("the grant bearer calls the look-token mint");
+        assert_eq!(post.auth, "Bearer minted-bearer");
+        assert_ne!(post.auth, "Bearer outer-test-bearer");
+        let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({}),
+            "no TTL field: Noite's default applies"
+        );
     }
 
     #[tokio::test]

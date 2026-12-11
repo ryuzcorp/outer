@@ -309,6 +309,11 @@ struct Payload {
     cookies: Option<HashMap<String, String>>,
     #[serde(default)]
     form: Option<String>,
+    /// The edge consumed a one-time Noite look token for this request
+    /// before calling the hook (the credential itself never reaches the
+    /// hook). Absent on an older edge: no bypass, exactly as today.
+    #[serde(default)]
+    look: bool,
 }
 
 impl Payload {
@@ -571,12 +576,13 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
         )
         .await
     } else {
-        crate::platform::policy::authorize_host(
+        crate::platform::policy::authorize_host_look(
             &state.pool,
             &app,
             &payload.host,
             surface,
             &state.bases(),
+            payload.look,
         )
         .await
     };
@@ -635,7 +641,11 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     if payload.path == payload.escaped_path && canonical_webhook(&payload.method, &payload.path) {
         return Answer::allow();
     }
-    if !access_ok {
+    // A consumed look token bypasses the PIN gate only, exactly like a
+    // native console-capture token: it never bypasses the adults-only
+    // gate below, and the challenge and webhook paths above keep their
+    // answers unchanged (the challenge still sees the cookie verdicts).
+    if !access_ok && !payload.look {
         if payload.method == "GET" || payload.method == "HEAD" {
             return Answer::html(
                 StatusCode::UNAUTHORIZED,
@@ -1568,6 +1578,129 @@ mod tests {
         );
         let (status, _, _) = call(&state, &payload).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// `look: true` (the edge consumed a one-time Noite look token) skips
+    /// the PIN gate on an ordinary path — never the adults-only gate, and
+    /// never the challenge or webhook answers. Absent or false changes
+    /// nothing.
+    #[tokio::test]
+    async fn look_payload_bypasses_pin_only_never_age_challenge_or_webhook() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        gate(&fix.pool, "app-1", "pin", "1234", false).await;
+        let state = state(fix.pool.clone());
+        let look_payload = |payload: serde_json::Value, look: bool| {
+            let mut payload = payload;
+            payload["look"] = json!(look);
+            payload
+        };
+
+        // Absent look: the PIN gate answers as before.
+        let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/items", &[], None);
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Explicit false is the same refusal.
+        let payload = look_payload(payload, false);
+        let (status, _, _) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Look true: allowed, no cookie minted for the browser to keep.
+        let payload = look_payload(payload, true);
+        let (status, headers, out) = call_fresh(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(out.is_empty());
+        assert!(headers.get_all("set-cookie").iter().next().is_none());
+
+        // The challenge path is unchanged by look: still the lock page.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "GET",
+            CHALLENGE_PATH,
+            &[],
+            None,
+        );
+        let payload = look_payload(payload, true);
+        let (status, _, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("action=\"/.outer/access\""));
+
+        // The webhook bypass is likewise unchanged (allowed either way).
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            "/webhooks/stripe",
+            &[],
+            None,
+        );
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Adults-only still refuses a look render, PIN bypassed or not.
+        gate(&fix.pool, "app-1", "pin", "1234", true).await;
+        let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
+        let payload = look_payload(payload, true);
+        let (status, _, _) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+        // A non-GET look render gets the plain 403, never the PIN page.
+        let payload = req_payload(
+            "h-1",
+            "shop.outer.test",
+            "live",
+            "POST",
+            "/items",
+            &[],
+            None,
+        );
+        let payload = look_payload(payload, true);
+        let (status, _, out) = call(&state, &payload).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "This app is for adults (18+)."
+        );
+    }
+
+    /// A held app renders only with `look: true`; suspended and expired
+    /// stay denied with a look, exactly as without one.
+    #[tokio::test]
+    async fn look_payload_renders_held_but_never_suspended_or_expired() {
+        let fix = fixture().await;
+        insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
+        let state = state(fix.pool.clone());
+        let probe = |look: bool| {
+            let mut payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
+            payload["look"] = json!(look);
+            payload
+        };
+
+        sqlx::query("UPDATE app SET moderation_state = 'held' WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call(&state, &probe(false)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _, _) = call(&state, &probe(true)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        sqlx::query("UPDATE app SET moderation_state = 'suspended' WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call(&state, &probe(true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        sqlx::query("UPDATE app SET moderation_state = 'ok', expired_at = 1000 WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call(&state, &probe(true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

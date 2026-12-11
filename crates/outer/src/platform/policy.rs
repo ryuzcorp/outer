@@ -199,11 +199,31 @@ pub async fn authorize_host(
     surface: HostedSurface,
     bases: &[String],
 ) -> anyhow::Result<HostedVerdict> {
+    authorize_host_look(pool, app, host, surface, bases, false).await
+}
+
+/// [`authorize_host`] for a request carrying a consumed Noite look token
+/// (`look: true` in the signed payload). The host/generation proof is
+/// identical — a look never bypasses it — but a held app may render for
+/// this one request: the owner's own screenshot is how a held app gets
+/// inspected before it is restored or taken down. Suspended, stopped,
+/// paused and expired stay denied exactly as a native look token never
+/// wakes their fleets.
+pub async fn authorize_host_look(
+    pool: &SqlitePool,
+    app: &App,
+    host: &str,
+    surface: HostedSurface,
+    bases: &[String],
+    look: bool,
+) -> anyhow::Result<HostedVerdict> {
     let verdict = verify_host(pool, app, host, surface, bases).await?;
-    if verdict == HostedVerdict::Authorized
-        && crate::apps::serving::decide(app) != crate::apps::serving::Serving::Live
-    {
-        return Ok(HostedVerdict::Denied(DenyReason::NotLive));
+    if verdict == HostedVerdict::Authorized {
+        match crate::apps::serving::decide(app) {
+            crate::apps::serving::Serving::Live => {}
+            crate::apps::serving::Serving::Held if look => {}
+            _ => return Ok(HostedVerdict::Denied(DenyReason::NotLive)),
+        }
     }
     Ok(verdict)
 }
@@ -1012,6 +1032,98 @@ mod tests {
             .await
             .unwrap(),
             HostedVerdict::Denied(DenyReason::NotLive)
+        );
+    }
+
+    /// A consumed look token renders a held app for that one request, and
+    /// nothing else: suspended, stopped, paused and expired stay denied,
+    /// and the host/generation proof still runs first.
+    #[tokio::test]
+    async fn look_renders_held_only_and_never_bypasses_host_or_generation() {
+        let (_dir, pool) = pool().await;
+        seed_user(&pool, "u1", "free").await;
+        seed_app(&pool, "h1", "shop", "u1", "noite").await;
+        ensure_provisioned(&pool, "h1", 1).await.unwrap();
+        let mut hosted = app("h1", "shop", "u1", PlatformKind::Noite);
+        let look = |hosted: &App| {
+            let pool = pool.clone();
+            let hosted = hosted.clone();
+            async move {
+                authorize_host_look(
+                    &pool,
+                    &hosted,
+                    "shop.outer.test",
+                    HostedSurface::Live,
+                    &bases(),
+                    true,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        hosted.moderation_state = ModerationState::Held;
+        assert_eq!(look(&hosted).await, HostedVerdict::Authorized);
+        // Without the look the same held app stays denied.
+        assert_eq!(
+            authorize_host_look(
+                &pool,
+                &hosted,
+                "shop.outer.test",
+                HostedSurface::Live,
+                &bases(),
+                false
+            )
+            .await
+            .unwrap(),
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+        // A wrong host is still a wrong host, look or not.
+        assert_eq!(
+            authorize_host_look(
+                &pool,
+                &hosted,
+                "other.outer.test",
+                HostedSurface::Live,
+                &bases(),
+                true
+            )
+            .await
+            .unwrap(),
+            HostedVerdict::Denied(DenyReason::WrongHost)
+        );
+
+        hosted.moderation_state = ModerationState::Suspended;
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+        hosted.moderation_state = ModerationState::Ok;
+        hosted.desired_state = apps::serving::DesiredState::Stopped;
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+        hosted.desired_state = apps::serving::DesiredState::Running;
+        hosted.paused_reason = Some("quota".to_string());
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+        hosted.paused_reason = None;
+        hosted.expired_at = Some(1);
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+
+        // A pending generation denies even a held look render.
+        hosted.expired_at = None;
+        hosted.moderation_state = ModerationState::Held;
+        mark_pool(&pool, "h1", false, 2).await.unwrap();
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::Pending)
         );
     }
 
