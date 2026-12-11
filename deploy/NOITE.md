@@ -99,6 +99,13 @@ file.
 **Never expose this socket through the tunnel, a port publish or a
 network filesystem.** It is a local authority endpoint.
 
+**Beacon hand-back.** Upgrade Noite before Outer. Only the edge's
+non-forwarding telemetry handler signs `beacon: true` for the canonical
+`POST /_outer/b`. Outer requires that claim and the exact method and path
+before checking the access cookie without an age cookie. A rollback to a
+sender without the claim denies that POST instead of forwarding it to a
+tenant with a weaker visitor policy.
+
 **Forwarding hop guard (attested, fail closed).** The external-ingress edge
 listens on loopback and trusts `X-Forwarded-For`/`CF-Connecting-IP` from that
 peer set. Every tenant/build uid in the Noite container shares loopback, so

@@ -319,6 +319,9 @@ struct Payload {
     /// hook). Absent on an older edge: no bypass, exactly as today.
     #[serde(default)]
     look: bool,
+    /// Only the edge's non-forwarding hand-back signs this claim.
+    #[serde(default)]
+    beacon: bool,
 }
 
 impl Payload {
@@ -357,6 +360,13 @@ impl Payload {
         }
         if !escapes_to(&self.escaped_path, &self.path) {
             return Err("path decode");
+        }
+        // An old edge can sign this exact POST for an ordinary fleet
+        // request. Never send it an age-exempt allow, even on rollback.
+        let canonical_beacon =
+            self.method == "POST" && self.path == BEACON_PATH && self.escaped_path == BEACON_PATH;
+        if self.beacon != canonical_beacon {
+            return Err("beacon dispatch");
         }
         if self.query.len() > MAX_FIELD_BYTES || self.query.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err("query");
@@ -546,9 +556,6 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     // answer the same private 404 ordinary traffic can never use to probe
     // which project owns a host; lookup failures fail closed instead.
     let report_request = payload.path == report::PATH && payload.escaped_path == report::PATH;
-    let beacon_request = payload.method == "POST"
-        && payload.path == BEACON_PATH
-        && payload.escaped_path == BEACON_PATH;
     let app = match apps::get_by_noite_project_id(&state.pool, &payload.project_id).await {
         Ok(Some(app)) => app,
         Ok(None) => {
@@ -583,7 +590,7 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
             &state.bases(),
         )
         .await
-    } else if beacon_request {
+    } else if payload.beacon {
         crate::platform::policy::authorize_beacon_host(
             &state.pool,
             &app,
@@ -646,7 +653,7 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
     // it. On allow Noite hands the beacon to its loopback intake; on
     // refusal the edge mirrors this private 401. Never a cookie, never a
     // redirect, never the age or lock pages.
-    if beacon_request {
+    if payload.beacon {
         if access_ok {
             return Answer::allow();
         }
@@ -2724,7 +2731,7 @@ mod tests {
         insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
         let state = state(fix.pool.clone());
         let beacon = |cookies: &[(&str, &str)]| {
-            req_payload(
+            let mut payload = req_payload(
                 "h-1",
                 "shop.outer.test",
                 "live",
@@ -2732,7 +2739,9 @@ mod tests {
                 BEACON_PATH,
                 cookies,
                 None,
-            )
+            );
+            payload["beacon"] = json!(true);
+            payload
         };
 
         // Open app: allowed, signed, no cookie or redirect.
@@ -2792,6 +2801,28 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(out.is_empty());
         assert_eq!(headers.get_all("set-cookie").iter().count(), 0);
+        // An older edge signs the same path for a normal fleet request.
+        let mut legacy = beacon(&[(ACCESS_COOKIE, &access)]);
+        legacy.as_object_mut().unwrap().remove("beacon");
+        let (status, _, _) = call(&state, &legacy).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "legacy edge must not reach the app"
+        );
+        for (method, path, escaped) in [
+            ("GET", BEACON_PATH, BEACON_PATH),
+            ("POST", "/other", "/other"),
+            ("POST", BEACON_PATH, "/%5Fouter/b"),
+        ] {
+            let mut bad = beacon(&[(ACCESS_COOKIE, &access)]);
+            bad["method"] = json!(method);
+            bad["path"] = json!(path);
+            bad["escaped_path"] = json!(escaped);
+            let (status, _, body) = call(&state, &bad).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body, b"invalid authorization request");
+        }
         let payload = req_payload(
             "h-1",
             "shop.outer.test",
@@ -2894,7 +2925,9 @@ mod tests {
         insert_app(&fix.pool, "app-2", "nativeapp", Some("h-2"), "native").await;
         let state = state(fix.pool.clone());
         let beacon = |project: &str, host: &str, surface: &str| {
-            req_payload(project, host, surface, "POST", BEACON_PATH, &[], None)
+            let mut payload = req_payload(project, host, surface, "POST", BEACON_PATH, &[], None);
+            payload["beacon"] = json!(true);
+            payload
         };
         let probe = |project: &str, host: &str, surface: &str| {
             let state = state.clone();
@@ -3005,7 +3038,7 @@ mod tests {
 
         // The beacon's policy-error path fails closed exactly like the
         // ordinary one: a signed denial, never an allow.
-        let payload = req_payload(
+        let mut payload = req_payload(
             "h-1",
             "shop.outer.test",
             "live",
@@ -3014,6 +3047,7 @@ mod tests {
             &[],
             None,
         );
+        payload["beacon"] = json!(true);
         let (status, headers, _) = call(&state, &payload).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "beacon policy error");
         assert!(
