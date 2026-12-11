@@ -208,7 +208,9 @@ pub async fn authorize_host(
 /// this one request: the owner's own screenshot is how a held app gets
 /// inspected before it is restored or taken down. Suspended, stopped,
 /// paused and expired stay denied exactly as a native look token never
-/// wakes their fleets.
+/// wakes their fleets. The held arm also guards the fields `decide`
+/// precedence masks: a held app that is additionally stopped or paused
+/// still reads `Held`, but renders for no look.
 pub async fn authorize_host_look(
     pool: &SqlitePool,
     app: &App,
@@ -221,7 +223,10 @@ pub async fn authorize_host_look(
     if verdict == HostedVerdict::Authorized {
         match crate::apps::serving::decide(app) {
             crate::apps::serving::Serving::Live => {}
-            crate::apps::serving::Serving::Held if look => {}
+            crate::apps::serving::Serving::Held
+                if look
+                    && app.desired_state == crate::apps::serving::DesiredState::Running
+                    && app.paused_reason.is_none() => {}
             _ => return Ok(HostedVerdict::Denied(DenyReason::NotLive)),
         }
     }
@@ -1092,6 +1097,20 @@ mod tests {
             .unwrap(),
             HostedVerdict::Denied(DenyReason::WrongHost)
         );
+        // `decide` precedence masks stopped/paused behind held: a held app
+        // that is additionally stopped or paused still denies with a look.
+        hosted.desired_state = apps::serving::DesiredState::Stopped;
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+        hosted.desired_state = apps::serving::DesiredState::Running;
+        hosted.paused_reason = Some("quota".to_string());
+        assert_eq!(
+            look(&hosted).await,
+            HostedVerdict::Denied(DenyReason::NotLive)
+        );
+        hosted.paused_reason = None;
 
         hosted.moderation_state = ModerationState::Suspended;
         assert_eq!(

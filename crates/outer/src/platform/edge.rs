@@ -1687,6 +1687,26 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _, _) = call(&state, &probe(true)).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        // Held masks stopped/paused in `decide` precedence: combined rows
+        // still deny with a look.
+        sqlx::query("UPDATE app SET desired_state = 'stopped' WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
+        let (status, _, _) = call(&state, &probe(true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        sqlx::query(
+            "UPDATE app SET desired_state = 'running', paused_reason = 'quota' WHERE id = 'app-1'",
+        )
+        .execute(&fix.pool)
+        .await
+        .unwrap();
+        let (status, _, _) = call(&state, &probe(true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        sqlx::query("UPDATE app SET paused_reason = NULL WHERE id = 'app-1'")
+            .execute(&fix.pool)
+            .await
+            .unwrap();
 
         sqlx::query("UPDATE app SET moderation_state = 'suspended' WHERE id = 'app-1'")
             .execute(&fix.pool)
