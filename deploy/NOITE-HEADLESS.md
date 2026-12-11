@@ -358,6 +358,21 @@ rm -f /srv/outer-noite/canary-grant /srv/outer-noite/canary-project-grant.json
 The canary is not a tenant move, gets no public route, and must never be
 promoted to production. No Outer service principal or grant is created.
 
+## CI canary (repeatable)
+
+The same single-project preflight is scripted as `e2e/noite-hosted-canary.sh`
+for a fresh rootful CI host with exclusive `inet noite` (the
+`noite-hosted-canary` workflow is dispatch-only and is not a merge gate).
+`sudo e2e/noite-hosted-canary.sh` pins the image above, boots
+`deploy/noite.compose.yaml`, creates one disposable Worker/D1 project with
+least-scope short-lived grants, inspects the fleet's actual `127.0.0.1`
+listeners and host netns, proves the release command's issued scoped key
+round-trips its own prefix, then deletes the project, revokes its grants and
+disables its principal. It is the hand-run canary above, automated on a
+disposable host only; it does **not** stand in for the outer-vps host
+admission (Outer netns/version/ingress comparison, Outer untouched), and it
+is never run against outer-vps or noite.now.
+
 ## Verification status (this draft)
 
 **Static for the reviewed pin.** `docker compose --env-file <fixture> -f

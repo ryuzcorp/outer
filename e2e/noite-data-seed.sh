@@ -8,6 +8,11 @@
 #   OUTER_NOITE_DATA_PROJECT=<project id>
 #   OUTER_NOITE_DATA_SLUG=<slug>
 # Never prints the bearer.
+#
+# Opt-in: NOITE_SEED_REPORT_FILE=<path> also records the project id, slug,
+# deployment id and every minted grant id as JSON (mode 0600), so a cleanup
+# path can revoke exactly what this run created. It never contains a bearer.
+# Unset keeps the existing two-line stdout contract.
 set -euo pipefail
 
 api="${1:?usage: e2e/noite-data-seed.sh API_BASE GRANT_FILE FIXTURE_DIR}"
@@ -30,6 +35,29 @@ bearer = open(grant_file, encoding="utf-8").read().strip()
 if not bearer:
     sys.exit("noite-data-seed: empty grant file")
 slug = f"outer-data-{int(time.time())}"
+
+# Opt-in cleanup report: ids only, never a bearer. Written after each step
+# so a failed run can still find and revoke what it created.
+report_file = os.environ.get("NOITE_SEED_REPORT_FILE", "").strip()
+report = {"slug": slug}
+
+
+def write_report():
+    if not report_file:
+        return
+    tmp = f"{report_file}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, report_file)
+
+
+def record_grant(grant, scopes, label):
+    report.setdefault("grants", []).append(
+        {"grant_id": grant["grant_id"], "scopes": scopes, "label": label}
+    )
+    write_report()
 
 
 def call(method, path, token, body=None, timeout=60):
@@ -59,6 +87,8 @@ _, project = call(
     {"slug": slug, "name": slug, "idempotencyKey": f"data-seed-{slug}"},
 )
 project_id = project["id"]
+report["project_id"] = project_id
+write_report()
 
 # Commits and deploys need a minted project:deploy grant; the service
 # principal itself is scoped to instance operations only.
@@ -73,6 +103,7 @@ _, grant = call(
         "label": "ci:data-seed",
     },
 )
+record_grant(grant, ["project:deploy"], "ci:data-seed")
 deploy_token = grant["bearer"]
 
 puts = []
@@ -105,6 +136,8 @@ _, deploy = call(
     {"sha": sha, "idempotencyKey": f"data-seed-deploy-{slug}"},
 )
 deploy_id = deploy["id"]
+report["deploy_id"] = deploy_id
+write_report()
 
 # Status polling needs project:read (the deploy route is project:deploy).
 _, read_grant = call(
@@ -119,6 +152,7 @@ _, read_grant = call(
     },
 )
 read_token = read_grant["bearer"]
+record_grant(read_grant, ["project:read"], "ci:data-seed-status")
 ok = {"serving", "succeeded", "active", "live"}
 bad = {"failed", "cancelled", "error"}
 deadline = time.time() + 600
@@ -160,6 +194,7 @@ _, data_grant = call(
         "label": "ci:data-seed-check",
     },
 )
+record_grant(data_grant, ["project:data:read"], "ci:data-seed-check")
 _, databases = call(
     "GET",
     f"/v2/projects/{project_id}/data/d1",

@@ -1,0 +1,46 @@
+# Independently runnable hosted-headless Noite canary (stack spec §4.1/§4.4).
+#
+# Boots the reviewed pin in deploy/noite.compose.yaml on a fresh rootful
+# GitHub-hosted VM (exclusive `inet noite`), creates exactly one disposable
+# Worker/D1 project through the ordinary /v2 path, asserts the fleet's real
+# loopback listeners in the host netns, proves the release command's issued
+# scoped key round-trips its own prefix, then deletes the project, revokes
+# every grant and disables the principal before its own scratch teardown.
+#
+# Dispatch only: this is not a merge gate. `e2e/noite-hosted-canary.sh` owns
+# the admission checks and fails closed; the job never publishes a port or
+# changes a shared host. A cgroupfs Docker driver needs an explicit
+# NOITE_CANARY_ALLOW_CGROUPFS=1 in the environment (the script's own cgroup2
+# and /ready.cgroups.active gates still apply) and is not set here.
+name: noite-hosted-canary
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_cgroupfs:
+        description: Accept a cgroupfs Docker driver on this disposable runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: noite-hosted-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables iproute2 util-linux jq curl
+      - name: Run the one-project hosted canary
+        env:
+          NOITE_CANARY_ALLOW_CGROUPFS: ${{ inputs.allow_cgroupfs && '1' || '' }}
+        run: sudo --preserve-env=CI,NOITE_CANARY_ALLOW_CGROUPFS bash e2e/noite-hosted-canary.sh
