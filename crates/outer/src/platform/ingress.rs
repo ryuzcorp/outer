@@ -13,7 +13,8 @@
 //!     failed probe clears it immediately, so the window cannot outlive the
 //!     guard it attests.
 //!   - The reported bind must equal the configured edge origin, the trusted
-//!     uid must equal this process's configured non-root euid, the reported
+//!     uid (`trusted_uids` when present, else `trusted_uid`) must admit this
+//!     process's configured non-root euid, the reported
 //!     netns inode must equal this process's netns (a loopback hop without
 //!     port mapping is only possible in one namespace), and the policy must
 //!     be `owner-match` with `mode=external` on a hosted install.
@@ -377,15 +378,29 @@ impl EdgeIngress {
                 self.config.expected_bind
             ));
         }
-        let uid = ingress
-            .trusted_uid
-            .ok_or("Noite edge_ingress carries no trusted_uid")?;
-        if uid != self.config.trusted_uid {
-            return Err(format!(
-                "Noite edge trusted_uid {uid} does not match the configured {}",
+        let uid = match &ingress.trusted_uids {
+            Some(trusted_uids) => {
+                if !trusted_uids.contains(&self.config.trusted_uid) {
+                    return Err(format!(
+                        "Noite edge trusted_uids {trusted_uids:?} does not contain the configured {}",
+                        self.config.trusted_uid
+                    ));
+                }
                 self.config.trusted_uid
-            ));
-        }
+            }
+            None => {
+                let uid = ingress
+                    .trusted_uid
+                    .ok_or("Noite edge_ingress carries no trusted_uid")?;
+                if uid != self.config.trusted_uid {
+                    return Err(format!(
+                        "Noite edge trusted_uid {uid} does not match the configured {}",
+                        self.config.trusted_uid
+                    ));
+                }
+                uid
+            }
+        };
         let netns = ingress.netns.trim();
         if netns.is_empty() || netns == "unknown" {
             return Err("Noite edge_ingress carries no network namespace".to_string());
@@ -434,6 +449,8 @@ struct ReadyIngress {
     bind: String,
     #[serde(default)]
     trusted_uid: Option<u32>,
+    #[serde(default)]
+    trusted_uids: Option<Vec<u32>>,
     policy: String,
     netns: String,
 }
@@ -739,6 +756,83 @@ mod tests {
             server.set(200, ready_json(|_| {}));
             ingress.probe().await.expect("re-seed");
         }
+    }
+
+    #[tokio::test]
+    async fn trusted_uids_list_takes_precedence_over_the_singular_uid() {
+        let server = stub().await;
+        let ingress = EdgeIngress::new(cfg(&server.url));
+        let trusted = euid();
+        let other = if trusted == 1 { 2 } else { 1 };
+
+        // List present and containing the configured uid: accepted even
+        // though the singular (first-entry) uid is a different one, and the
+        // recorded proof uid is the configured uid.
+        server.set(
+            200,
+            ready_json(|b| {
+                b["edge_ingress"]["trusted_uid"] = serde_json::json!(other);
+                b["edge_ingress"]["trusted_uids"] = serde_json::json!([other, trusted]);
+            }),
+        );
+        let proof = ingress
+            .probe()
+            .await
+            .expect("list containing the connector");
+        assert_eq!(proof.trusted_uid(), trusted);
+        assert!(ingress.is_ready().is_ok());
+
+        // List present with no singular at all: the list alone attests.
+        server.set(
+            200,
+            ready_json(|b| {
+                b["edge_ingress"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("trusted_uid");
+                b["edge_ingress"]["trusted_uids"] = serde_json::json!([trusted]);
+            }),
+        );
+        let proof = ingress.probe().await.expect("list-only proof");
+        assert_eq!(proof.trusted_uid(), trusted);
+
+        // List present but missing the configured uid: rejected even though
+        // the singular uid matches, and the cached proof is cleared.
+        server.set(
+            200,
+            ready_json(|b| {
+                b["edge_ingress"]["trusted_uids"] = serde_json::json!([other]);
+            }),
+        );
+        let err = ingress
+            .probe()
+            .await
+            .expect_err("list missing the connector");
+        assert!(err.contains("trusted_uids"), "{err}");
+        assert!(ingress.is_ready().is_err());
+
+        // An empty list admits nobody.
+        server.set(
+            200,
+            ready_json(|b| {
+                b["edge_ingress"]["trusted_uids"] = serde_json::json!([]);
+            }),
+        );
+        let err = ingress.probe().await.expect_err("empty trusted_uids");
+        assert!(err.contains("trusted_uids"), "{err}");
+        assert!(ingress.is_ready().is_err());
+
+        // List absent: the singular uid must still match exactly (also
+        // covered by the mismatch table above, restated against `other`).
+        server.set(
+            200,
+            ready_json(|b| {
+                b["edge_ingress"]["trusted_uid"] = serde_json::json!(other);
+            }),
+        );
+        let err = ingress.probe().await.expect_err("singular mismatch");
+        assert!(err.contains("trusted_uid"), "{err}");
+        assert!(ingress.is_ready().is_err());
     }
 
     #[tokio::test]
