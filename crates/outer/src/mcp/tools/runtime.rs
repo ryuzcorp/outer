@@ -352,8 +352,8 @@ pub struct AppErrorsInput {
 /// The app's grouped runtime errors, newest first: `ERROR` lines and
 /// uncaught-exception stacks from the fleet log stream, grouped by
 /// fingerprint, plus the page beacon's browser-captured issues (`source`
-/// tells them apart) and the proxy 5xx count over the trailing hour (reused
-/// from `metric_minute`, never counted twice). Untrusted like `app_logs`:
+/// tells them apart) and the proxy 5xx count over the trailing hour.
+/// Untrusted like `app_logs`:
 /// messages and frames can hold app or visitor text.
 pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
@@ -371,24 +371,42 @@ pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, T
             )));
         }
     }
-    let found = crate::observe::logs::issues(
-        &ctx.state.pool,
-        &app.id,
-        input.status.as_deref(),
-        input.source.as_deref(),
-    )
-    .await
-    .map_err(super::internal)?;
-    let s5xx =
-        crate::observe::logs::s5xx_last_hour(&ctx.state.pool, &app.id, crate::apps::now_ms())
-            .await
-            .map_err(super::internal)?;
-    // The app's latest deploy, for "did my last deploy fix it"
-    // correlation. One value for the whole answer.
-    let last_deploy_sha = latest_deploy(&ctx.state.pool, &app.id)
+    let (found, s5xx, last_deploy_sha) = if let Some(backend) =
+        crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)?
+    {
+        let (page, deploy) = tokio::try_join!(
+            crate::platform::observe::overview(
+                &backend,
+                input.status.as_deref(),
+                input.source.as_deref(),
+                super::MCP_READ_LABEL
+            ),
+            backend
+                .0
+                .latest_deployment_for(&backend.1, false, super::MCP_READ_LABEL),
+        )
+        .map_err(super::platform_err)?;
+        let (found, s5xx) = page.into_issues();
+        (found, s5xx, deploy.map(|info| info.sha))
+    } else {
+        let found = crate::observe::logs::issues(
+            &ctx.state.pool,
+            &app.id,
+            input.status.as_deref(),
+            input.source.as_deref(),
+        )
         .await
-        .map_err(super::internal)?
-        .map(|row| row.sha);
+        .map_err(super::internal)?;
+        let s5xx =
+            crate::observe::logs::s5xx_last_hour(&ctx.state.pool, &app.id, crate::apps::now_ms())
+                .await
+                .map_err(super::internal)?;
+        let sha = latest_deploy(&ctx.state.pool, &app.id)
+            .await
+            .map_err(super::internal)?
+            .map(|row| row.sha);
+        (found, s5xx, sha)
+    };
     let items: Vec<Value> = found
         .iter()
         .map(|issue| {

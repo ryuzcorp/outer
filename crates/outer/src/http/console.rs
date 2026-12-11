@@ -1053,6 +1053,23 @@ async fn api_errors(
             );
         }
     }
+    let hosted = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => Some(
+            crate::platform::observe::overview(&backend, status, source, "console:errors").await,
+        ),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    };
+    if let Some(result) = hosted {
+        return match result {
+            Ok(page) => ok_json(page.console()),
+            Err(_) => nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load errors right now",
+            ),
+        };
+    }
     let found = match crate::observe::logs::issues(&mcp.pool, &app.id, status, source).await {
         Ok(found) => found,
         Err(_) => {
@@ -3284,7 +3301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hosted_triage_never_updates_stale_local_issues_when_noite_is_missing() {
+    async fn hosted_triage_never_reads_or_updates_stale_local_issues_when_noite_is_missing() {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
@@ -3292,6 +3309,14 @@ mod tests {
         sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
             .execute(&pool).await.unwrap();
         let session = login(&pool, "ana@example.com").await;
+        for uri in [
+            "/api/console/apps/groceries/errors",
+            "/api/console/apps/groceries/errors/fp1",
+        ] {
+            let (status, _, body) = send(&app, authed(uri, &session)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!body.contains("fp1"));
+        }
         let (status, _, _) = send(
             &app,
             post_json(

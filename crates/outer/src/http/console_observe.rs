@@ -254,6 +254,22 @@ async fn api_error_detail(
     if fingerprint.is_empty() || fingerprint.len() > 64 {
         return not_found();
     }
+    let hosted = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => Some(crate::platform::observe::detail(&backend, &fingerprint).await),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    };
+    if let Some(result) = hosted {
+        return match result {
+            Ok(detail) => ok_json(detail),
+            Err(error) if error.is_not_found() => not_found(),
+            Err(_) => nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load the error right now",
+            ),
+        };
+    }
     let mut detail = match crate::observe::logs::issue_detail(
         &mcp.pool,
         &app.id,
