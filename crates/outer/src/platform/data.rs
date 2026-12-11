@@ -54,7 +54,7 @@ fn presign_client() -> &'static reqwest::Client {
 
 /// Read a response body in bounded chunks: refuse before growing the buffer
 /// past `cap`, including when `Content-Length` already exceeds it.
-async fn read_bounded(
+pub(super) async fn read_bounded(
     mut res: reqwest::Response,
     cap: u64,
     what: &str,
@@ -169,7 +169,7 @@ async fn get(
 /// data routes do not persist dedupe receipts, so this is a trace/replay tag,
 /// not a retry guarantee: callers must not re-send an unconfirmed mutation
 /// expecting the server to collapse it.
-fn idempotency_key(label: &str) -> String {
+pub(super) fn idempotency_key(label: &str) -> String {
     let key = format!("{label}:{}", uuid::Uuid::new_v4());
     key.chars().take(128).collect()
 }

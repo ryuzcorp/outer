@@ -17,6 +17,7 @@ pub mod native;
 pub mod noite;
 #[cfg(test)]
 pub(crate) mod noite_stub;
+pub(crate) mod observe;
 pub mod policy;
 pub mod publish_gate;
 pub mod settings;

@@ -316,21 +316,15 @@ async fn api_error_detail(
 /// Collaborators may triage, like the MCP tools (spec §7.4): the endpoints
 /// below gate on [`authorized_app`], not the owner.
 async fn triage(
-    pool: &sqlx::SqlitePool,
+    mcp: &crate::mcp::McpState,
     account: &crate::auth::AccountRow,
     admin: bool,
-    app_id: &str,
+    app: &crate::apps::App,
     fingerprints: &[&str],
     status: &str,
 ) -> Result<u64, Box<Response>> {
-    match crate::observe::logs::set_status(
-        pool,
-        app_id,
-        fingerprints,
-        status,
-        crate::apps::now_ms(),
-    )
-    .await
+    match crate::platform::observe::triage(mcp, app, fingerprints, status, "console:triage_error")
+        .await
     {
         Ok(updated) => {
             // Only an actual mutation audits: an unknown fingerprint moves
@@ -340,23 +334,23 @@ async fn triage(
                 let summary = if fingerprints.len() == 1 {
                     format!(
                         "{tool} {}",
-                        &fingerprints[0][..fingerprints[0].len().min(12)]
+                        fingerprints[0].chars().take(12).collect::<String>()
                     )
                 } else {
                     format!("{tool} {} issues", fingerprints.len())
                 };
                 let summary = super::console::audit_summary(account, &summary, admin);
                 super::console::audit_mutation(
-                    pool, app_id, account, tool, &summary, "ok", None, 0, admin,
+                    &mcp.pool, &app.id, account, tool, &summary, "ok", None, 0, admin,
                 )
                 .await?;
             }
             Ok(updated)
         }
         Err(_) => Err(Box::new(nostore_json(
-            StatusCode::BAD_REQUEST,
-            "bad_triage",
-            "triage takes 1–100 fingerprints",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "could not update errors right now",
         ))),
     }
 }
@@ -405,16 +399,7 @@ async fn api_error_triage_one(
     if fingerprint.is_empty() || fingerprint.len() > 64 {
         return not_found();
     }
-    match triage(
-        &mcp.pool,
-        &account,
-        authz.admin,
-        &app.id,
-        &[&fingerprint],
-        status,
-    )
-    .await
-    {
+    match triage(mcp, &account, authz.admin, &app, &[&fingerprint], status).await {
         Ok(0) => not_found(),
         Ok(updated) => {
             ok_json(json!({"fingerprint": fingerprint, "status": status, "updated": updated}))
@@ -481,7 +466,7 @@ async fn api_errors_bulk(
         );
     }
     let refs: Vec<&str> = body.fingerprints.iter().map(String::as_str).collect();
-    match triage(&mcp.pool, &account, authz.admin, &app.id, &refs, status).await {
+    match triage(mcp, &account, authz.admin, &app, &refs, status).await {
         Ok(updated) => {
             ok_json(json!({"action": body.action, "status": status, "updated": updated}))
         }

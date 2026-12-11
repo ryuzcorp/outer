@@ -3284,6 +3284,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_triage_never_updates_stale_local_issues_when_noite_is_missing() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_issue(&pool, "fp1", "open", None, now, "server").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
+            .execute(&pool).await.unwrap();
+        let session = login(&pool, "ana@example.com").await;
+        let (status, _, _) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/errors/bulk",
+                &session,
+                serde_json::json!({"action":"resolve", "fingerprints":["fp1"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let issue: String = sqlx::query_scalar(
+            "SELECT status FROM error_issue WHERE app_id='app-groceries' AND fingerprint='fp1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(issue, "open");
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_action WHERE app_id='app-groceries' AND tool='triage_error'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(audits, 0);
+    }
+
+    #[tokio::test]
     async fn errors_bulk_moves_a_selection_with_bounds() {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();

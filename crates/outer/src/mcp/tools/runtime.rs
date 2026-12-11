@@ -446,10 +446,9 @@ pub struct TriageErrorInput {
 }
 
 /// Move one grouped error issue to a new status. Shared with the console
-/// triage buttons: the same [`crate::observe::logs::set_status`] domain
-/// function, so MCP and console agree on the rules (resolve/ignore stamp
-/// `resolved_at`; a resolved issue that recurs reopens automatically;
-/// reopen clears the stamp). Collaborators may triage: spec §7.4 keeps
+/// triage buttons: the same [`crate::platform::observe::triage`] operation
+/// updates issues on the owning platform. Collaborators may triage:
+/// spec §7.4 keeps
 /// owner-only for membership, visibility, secrets and destructive actions,
 /// while collaborators already make operational writes (`commit`,
 /// `rollback`) — triage is in that second class. The answer carries no
@@ -467,15 +466,15 @@ pub(crate) async fn set_issue_status(
             "bad fingerprint {fingerprint:?}: expected the app_errors fingerprint"
         )));
     }
-    let updated = crate::observe::logs::set_status(
-        &ctx.state.pool,
-        &app.id,
+    let updated = crate::platform::observe::triage(
+        ctx.state,
+        &app,
         &[fingerprint],
         status,
-        crate::apps::now_ms(),
+        "mcp:triage_error",
     )
     .await
-    .map_err(super::internal)?;
+    .map_err(super::platform_err)?;
     if updated == 0 {
         return Err(ToolError::not_found(format!(
             "no such error {fingerprint:?}"
