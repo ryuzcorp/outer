@@ -2197,10 +2197,14 @@ async fn real_wire_edge_auth_contract() {
     f.set_moderation("ok").await;
     f.noite_set_state("active").await;
     f.wait_edge_status(&f.host, reqwest::StatusCode::OK).await;
+    // +2, not +1: the tokened render (+1) and the restoring wait's first
+    // OK poll (+1; every earlier poll answered the state page or the
+    // held refusal, never the fleet). The untokened held probes above
+    // added none.
     assert_eq!(
         f.tenant_hits().await,
-        hits_before_held + 1,
-        "only the tokened held look reached the fleet"
+        hits_before_held + 2,
+        "only the tokened held look (and its restore poll) reached the fleet"
     );
 
     // 10d. Suspended and expired Noite states never admit and never
