@@ -531,23 +531,36 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
             return Answer::text(StatusCode::SERVICE_UNAVAILABLE, "This app is unavailable.");
         }
     }
+    // The payload is already signature- and shape-checked, so an exact
+    // canonical report path is safe to classify here. Report denials below
+    // answer the same private 404 ordinary traffic can never use to probe
+    // which project owns a host; lookup failures fail closed instead.
+    let report_request = payload.path == report::PATH && payload.escaped_path == report::PATH;
     let app = match apps::get_by_noite_project_id(&state.pool, &payload.project_id).await {
         Ok(Some(app)) => app,
         Ok(None) => {
             tracing::warn!(project = %payload.project_id, "edge-auth for an unknown project");
+            if report_request {
+                return Answer::text(StatusCode::NOT_FOUND, "no such page").private();
+            }
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
         Err(err) => {
             tracing::warn!(project = %payload.project_id, error = %format!("{err:#}"), "edge-auth app lookup failed");
+            if report_request {
+                return Answer::fail_closed();
+            }
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
     };
     let surface = match payload.surface.as_str() {
         "live" => crate::platform::policy::HostedSurface::Live,
         "preview" => crate::platform::policy::HostedSurface::Preview,
+        _ if report_request => {
+            return Answer::text(StatusCode::NOT_FOUND, "no such page").private();
+        }
         _ => return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable."),
     };
-    let report_request = payload.path == report::PATH && payload.escaped_path == report::PATH;
     let verdict = if report_request {
         crate::platform::policy::authorize_report_host(
             &state.pool,
@@ -578,10 +591,16 @@ async fn decide(state: &EdgeState, payload: &Payload) -> Answer {
                 reason = reason.as_str(),
                 "edge-auth policy denied"
             );
+            if report_request {
+                return Answer::text(StatusCode::NOT_FOUND, "no such page").private();
+            }
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
         Err(err) => {
             tracing::warn!(project = %payload.project_id, app = %app.slug, error = %format!("{err:#}"), "edge-auth policy lookup failed");
+            if report_request {
+                return Answer::fail_closed();
+            }
             return Answer::text(StatusCode::FORBIDDEN, "This app is unavailable.");
         }
     }
@@ -677,6 +696,9 @@ async fn report_flow(state: &EdgeState, app: &App, payload: &Payload) -> Answer 
         _ => report::Reply::NotFound,
     };
     let rendered = reply.render();
+    let retry_after = (rendered.status == StatusCode::TOO_MANY_REQUESTS)
+        .then_some(rendered.retry_after)
+        .flatten();
     Answer {
         status: rendered.status,
         location: None,
@@ -685,6 +707,7 @@ async fn report_flow(state: &EdgeState, app: &App, payload: &Payload) -> Answer 
         body: rendered.body.into_bytes(),
         fail_closed: false,
         private: false,
+        retry_after,
     }
     .private()
 }
@@ -873,6 +896,8 @@ struct Answer {
     /// A report page: private and non-indexable at this surface too, not
     /// only wherever the relay serves it.
     private: bool,
+    /// The shared report handler's retry delay, carried only on a 429.
+    retry_after: Option<u64>,
 }
 
 impl Answer {
@@ -885,6 +910,7 @@ impl Answer {
             body: Vec::new(),
             fail_closed: false,
             private: false,
+            retry_after: None,
         }
     }
 
@@ -897,6 +923,7 @@ impl Answer {
             body: body.as_bytes().to_vec(),
             fail_closed: false,
             private: false,
+            retry_after: None,
         }
     }
 
@@ -909,6 +936,7 @@ impl Answer {
             body: body.into_bytes(),
             fail_closed: false,
             private: false,
+            retry_after: None,
         }
     }
 
@@ -921,6 +949,7 @@ impl Answer {
             body: Vec::new(),
             fail_closed: false,
             private: false,
+            retry_after: None,
         }
     }
 
@@ -934,6 +963,7 @@ impl Answer {
             body: Vec::new(),
             fail_closed: true,
             private: false,
+            retry_after: None,
         }
     }
 
@@ -974,6 +1004,11 @@ fn signed(state: &EdgeState, request_id: &str, answer: Answer) -> Response {
         builder = builder
             .header("cache-control", "no-store")
             .header("x-robots-tag", "noindex, nofollow");
+    }
+    if answer.status == StatusCode::TOO_MANY_REQUESTS {
+        if let Some(retry_after) = answer.retry_after {
+            builder = builder.header("retry-after", retry_after.to_string());
+        }
     }
     if let Some(content_type) = answer.content_type {
         builder = builder.header("content-type", content_type);
@@ -2152,7 +2187,7 @@ mod tests {
         insert_app(&fix.pool, "app-1", "shop", Some("h-1"), "noite").await;
         let state = state(fix.pool.clone());
         let blocked = |status: StatusCode, app: &str| {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{app} must reach no report");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{app} must reach no report");
         };
         let payload = req_payload(
             "h-1",
@@ -2220,11 +2255,17 @@ mod tests {
             .execute(&fix.pool)
             .await
             .unwrap();
-        let (status, _, body) = call(&state, &payload).await;
+        let (status, headers, body) = call(&state, &payload).await;
         blocked(status, "expired");
-        assert!(String::from_utf8(body)
-            .unwrap()
-            .contains("This app is unavailable."));
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(headers.get("x-robots-tag").unwrap(), "noindex, nofollow");
+        assert_eq!(body, b"no such page");
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
     }
 
     #[tokio::test]
@@ -2237,19 +2278,40 @@ mod tests {
             req_payload(project, host, "live", "GET", report::PATH, &[], None)
         };
 
-        let (status, _, _) = call_fresh(&state, &report_payload("h-2", "shop.outer.test")).await;
+        let (status, headers, body) =
+            call_fresh(&state, &report_payload("h-2", "shop.outer.test")).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "one project cannot report as another"
+        );
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(headers.get("x-robots-tag").unwrap(), "noindex, nofollow");
+        assert_eq!(body, b"no such page");
+        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "other.outer.test")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a foreign tenant host");
+        let (status, _, _) =
+            call_fresh(&state, &report_payload("h-unknown", "shop.outer.test")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an unknown project");
+        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "shop.example")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "an unverified custom host");
+        // Ordinary traffic keeps the signed 403 denial the report mapping
+        // must not widen.
+        let ordinary = req_payload(
+            "h-unknown",
+            "shop.outer.test",
+            "live",
+            "GET",
+            "/",
+            &[],
+            None,
+        );
+        let (status, _, _) = call_fresh(&state, &ordinary).await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
-            "one project cannot report as another"
+            "ordinary traffic is unchanged"
         );
-        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "other.outer.test")).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "a foreign tenant host");
-        let (status, _, _) =
-            call_fresh(&state, &report_payload("h-unknown", "shop.outer.test")).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "an unknown project");
-        let (status, _, _) = call_fresh(&state, &report_payload("h-1", "shop.example")).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "an unverified custom host");
 
         sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'a1'")
             .execute(&fix.pool)
@@ -2298,9 +2360,23 @@ mod tests {
         );
         let mut payload = payload;
         payload["client_ip"] = json!("203.0.113.9");
-        let (status, _, body) = call(&state, &payload).await;
+        let (status, headers, body) = call(&state, &payload).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body, b"too many reports; try again later");
+        let retry_after: u64 = headers
+            .get("retry-after")
+            .expect("signed 429 carries Retry-After")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after > 0);
+        assert_signed(
+            payload["request_id"].as_str().unwrap(),
+            status,
+            &headers,
+            &body,
+        );
         let mut other = req_payload(
             "h-1",
             "shop.outer.test",

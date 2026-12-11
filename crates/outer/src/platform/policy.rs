@@ -224,10 +224,22 @@ pub async fn authorize_report_host(
     bases: &[String],
 ) -> anyhow::Result<HostedVerdict> {
     let verdict = verify_host(pool, app, host, surface, bases).await?;
-    if verdict == HostedVerdict::Authorized
-        && crate::apps::serving::decide(app) == crate::apps::serving::Serving::Expired
-    {
-        return Ok(HostedVerdict::Denied(DenyReason::Expired));
+    if verdict == HostedVerdict::Authorized {
+        // The app row the caller read may predate an expiry commit that
+        // landed while the host proof ran: re-read the deadline after the
+        // proof, and block if either snapshot says expired.
+        let expired_now: Option<i64> =
+            sqlx::query_scalar("SELECT expired_at FROM app WHERE id = ?1")
+                .bind(&app.id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|err| anyhow::anyhow!("reading report expiry: {err:#}"))?
+                .flatten();
+        if expired_now.is_some()
+            || crate::apps::serving::decide(app) == crate::apps::serving::Serving::Expired
+        {
+            return Ok(HostedVerdict::Denied(DenyReason::Expired));
+        }
     }
     Ok(verdict)
 }

@@ -151,6 +151,12 @@ fn html_escape(raw: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
+/// A report may start an immediate re-crawl only for a clean, awake app:
+/// a sleeping fleet is never woken by a report, and a held or suspended
+/// app keeps the sweep/admin path until its state clears.
+fn report_crawl_due(app: &apps::App) -> bool {
+    app.moderation_state == apps::ModerationState::Ok && app.asleep_since.is_none()
+}
 
 /// Validate, rate-limit per client, record the `report` row and kick off a
 /// re-crawl when the hooks are wired. `Err` is an internal failure (rate
@@ -196,9 +202,10 @@ pub async fn submit(
     // Crawl the reported app right away when the hooks are wired (failures
     // fail open; the sweep retries). Without hooks the row still queues for
     // the admin and the sweep. The hooks and the one crawl policy are the
-    // proxy's; this module starts no task of its own.
+    // proxy's; this module starts no task of its own. A sleeping app is
+    // never woken by a report crawl.
     if let Some(hooks) = crawl_hooks.cloned() {
-        if app.moderation_state == apps::ModerationState::Ok {
+        if report_crawl_due(app) {
             let pool = pool.clone();
             let owned = app.clone();
             tokio::spawn(async move {
@@ -376,5 +383,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply, Reply::TooLarge);
+    }
+    #[test]
+    fn report_crawl_never_wakes_a_sleeping_app() {
+        assert!(report_crawl_due(&app()), "an awake, clean app crawls now");
+        let mut sleeping = app();
+        sleeping.asleep_since = Some(1);
+        assert!(!report_crawl_due(&sleeping), "a report must not wake it");
+        let mut held = app();
+        held.moderation_state = apps::ModerationState::Held;
+        assert!(!report_crawl_due(&held));
     }
 }
