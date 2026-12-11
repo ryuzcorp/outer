@@ -11,7 +11,9 @@
 //! 1. `outer.owner` / `outer.app` labels (a transfer is never visible under
 //!    the stale owner);
 //! 2. the effective project state (`active | held | suspended | expired`);
-//! 3. the plan-owned limits and indexing policy;
+//! 3. the plan-owned limits and indexing policy, plus the
+//!    browser-telemetry switch (read first, written only on drift; an
+//!    absent field on an older Noite leaves it untouched);
 //! 4. every pending custom-domain removal, then the set of verified custom
 //!    hosts recorded at the new generation;
 //! 5. `ready_generation = generation` last, CASed on the generation it read.
@@ -671,6 +673,14 @@ async fn apply_app(
         .await
         .map_err(|err| anyhow::anyhow!("reconciling hosted limits: {err:#}"))?;
 
+    // 3b. Browser-telemetry switch: the local row is the intent. Absent
+    // on Noite (older pin) writes nothing; a refusal fails the pass so
+    // the sweep retries instead of acking a drifted switch.
+    settings
+        .reconcile_browser_telemetry(app.browser_telemetry, "admin:reconcile")
+        .await
+        .map_err(|err| anyhow::anyhow!("reconciling hosted browser telemetry: {err:#}"))?;
+
     // 4. Domains: remove every claim when a downgrade/transfer asked for it,
     // then record only verified claims at this generation.
     let mut claims: Vec<DomainClaim> = settings
@@ -1266,6 +1276,14 @@ mod reconcile_tests {
                     serde_json::json!({"projectId":"hosted-h1","state":"active","updatedAt":"2026-12-10T00:00:00Z","updatedBy":"outer"})
                 } else if path.ends_with("/domains") && method == "GET" {
                     serde_json::json!([{"hostname":"old.example","status":"verified"}])
+                } else if path.ends_with("/settings") && method == "PATCH" {
+                    let on: bool = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("browserTelemetry").and_then(|s| s.as_bool()))
+                        .unwrap_or(false);
+                    serde_json::json!({"browserTelemetry": on})
+                } else if path.ends_with("/settings") {
+                    serde_json::json!({"browserTelemetry": false})
                 } else if path.contains("/domains/") && method == "DELETE" {
                     serde_json::json!([])
                 } else {
@@ -1334,6 +1352,10 @@ mod reconcile_tests {
         assert!(calls.has("PATCH", "/labels"));
         assert!(calls.has("PUT", "held"));
         assert!(calls.has("GET", "/domains"));
+        // The stub reports the switch off; the local row (on) wins with
+        // exactly the switch field in the patch body.
+        assert!(calls.has("PATCH", "/settings"));
+        assert!(calls.has("PATCH", "\"browserTelemetry\":true"));
         let (generation, ready, demote): (i64, i64, i64) = sqlx::query_as(
             "SELECT generation, ready_generation, demote_domains FROM app_hosted_policy WHERE app_id = 'h1'",
         )

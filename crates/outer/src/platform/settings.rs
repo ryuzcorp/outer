@@ -12,7 +12,8 @@
 //!   reach another app;
 //! - **the long-lived instance bearer** only for the approved service
 //!   operations whose scope is not mintable: domain add/verify/remove
-//!   (`instance:domains`), limit writes (`instance:limits`) and project
+//!   (`instance:domains`), limit writes (`instance:limits`), the
+//!   browser-telemetry switch (`instance:limits`, same bucket) and project
 //!   state (`instance:state`).
 //!
 //! That split is Noite's (`api/farol_ops.rs` gates limit writes and domain
@@ -53,6 +54,15 @@
 //!   converges with no extra write. Narrow fix: carry optional
 //!   `limits`/`state` on the create body and apply them in the same
 //!   transaction.
+//! - **G-settings-scope:** `PATCH .../settings` gates every patch on
+//!   `project:deploy` at the endpoint, then additionally requires
+//!   `instance:limits` for quota and browser-telemetry fields. The
+//!   service bearer carries `instance:limits` but not `project:deploy`,
+//!   and a minted project grant cannot carry instance scopes, so no
+//!   credential Outer holds satisfies both gates today (an admin-issued
+//!   grant would). Until Noite narrows this — e.g. drop the endpoint
+//!   gate for telemetry-only patches or admit `project:deploy` on the
+//!   service instance grant — hosted telemetry writes fail closed here.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -865,11 +875,72 @@ impl NoiteSettings {
         )
         .await
     }
+    /// `GET .../settings`: the browser-telemetry switch as Noite projects
+    /// it (`browserTelemetry`, absent row = ON server-side). Decoded as an
+    /// option on purpose: an older Noite that does not project the field
+    /// answers `None` (unknown), never a default — treating absent as
+    /// either value could flip the switch the wrong way. The read mints a
+    pub async fn get_browser_telemetry(&self, label: &str) -> Result<Option<bool>, PlatformError> {
+        let id = self.id()?;
+        let bearer = self.minted_bearer(&["project:read"], label).await?;
+        let wire: ProjectSettingsWire = self
+            .get_json(&format!("/v2/projects/{id}/settings"), &bearer)
+            .await?;
+        Ok(wire.browser_telemetry)
+    }
+
+    /// `PATCH .../settings` with only `browserTelemetry` present: absent
+    /// sibling fields leave Noite's other settings alone. The write rides
+    /// the service bearer, whose `instance:limits` scope is the bucket
+    /// Noite gates this switch on (gap G-settings-scope: the endpoint's
+    /// additional `project:deploy` gate is not satisfiable by the same
+    /// credential today, so this fails closed until Noite narrows it).
+    /// The answer must confirm the requested value; anything else is an
+    /// error, so callers never persist a local flip Noite did not take.
+    pub async fn set_browser_telemetry(&self, on: bool) -> Result<bool, PlatformError> {
+        let id = self.id()?;
+        let body = PatchBrowserTelemetryBody {
+            browser_telemetry: on,
+        };
+        let key = self.idempotency_key("settings-browser-telemetry", &body);
+        let wire: ProjectSettingsWire = self
+            .send_json(
+                self.client
+                    .client
+                    .patch(format!("{}/v2/projects/{id}/settings", self.base()))
+                    .bearer_auth(self.service())
+                    .header("idempotency-key", key)
+                    .json(&body),
+            )
+            .await?;
+        match wire.browser_telemetry {
+            Some(confirmed) if confirmed == on => Ok(confirmed),
+            other => Err(PlatformError::Internal(anyhow::anyhow!(
+                "Noite settings patch did not confirm browserTelemetry={on} (got {other:?})"
+            ))),
+        }
+    }
+
+    /// Reconcile the switch toward the local value: read first, write
+    /// only on drift. An absent field (older Noite) writes nothing and
+    /// reports `None` — unknown is never reset in either direction.
+    pub async fn reconcile_browser_telemetry(
+        &self,
+        desired: bool,
+        label: &str,
+    ) -> Result<Option<bool>, PlatformError> {
+        match self.get_browser_telemetry(label).await? {
+            None => Ok(None),
+            Some(current) if current == desired => Ok(Some(current)),
+            Some(_) => self.set_browser_telemetry(desired).await.map(Some),
+        }
+    }
 }
 
 /// A settings transition refusal: the product gate/local store refused, or
 /// Noite did. Provider errors keep their kind so callers can map 429/409/403
 /// instead of flattening everything to `internal`.
+#[derive(Debug)]
 pub enum ApplyError<E> {
     Refused(E),
     Platform(PlatformError),
@@ -971,6 +1042,54 @@ pub async fn apply_always_on(
         .map_err(ApplyError::Refused)
 }
 
+/// Apply a browser-telemetry change with Noite first (finding 3), same
+/// contract as [`apply_always_on`]: a Noite refusal leaves the Outer row
+/// untouched. If Noite accepts but the row write fails, the previous
+/// local value is restored on Noite before returning the refusal (the
+/// periodic reconcile converges any restore that itself fails). Native
+/// apps pass `None` and keep the local-only write. There is no plan
+/// gate: the flag is every plan's, like the console endpoint states.
+pub async fn apply_browser_telemetry(
+    pool: &sqlx::SqlitePool,
+    hosted: Option<&NoiteSettings>,
+    app: &App,
+    on: bool,
+) -> Result<(), ApplyError<sqlx::Error>> {
+    if let Some(hosted) = hosted {
+        hosted
+            .set_browser_telemetry(on)
+            .await
+            .map_err(ApplyError::Platform)?;
+        if let Err(err) = set_local_browser_telemetry(pool, &app.id, on).await {
+            if let Err(restore) = hosted.set_browser_telemetry(app.browser_telemetry).await {
+                tracing::warn!(
+                    slug = %app.slug,
+                    error = %format!("{restore:#}"),
+                    "could not restore Noite browser telemetry after a local write failed"
+                );
+            }
+            return Err(ApplyError::Refused(err));
+        }
+        return Ok(());
+    }
+    set_local_browser_telemetry(pool, &app.id, on)
+        .await
+        .map_err(ApplyError::Refused)
+}
+
+async fn set_local_browser_telemetry(
+    pool: &sqlx::SqlitePool,
+    app_id: &str,
+    on: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE app SET browser_telemetry = ?1 WHERE id = ?2")
+        .bind(i64::from(on))
+        .bind(app_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// The Noite wire row: `value` is intentionally absent, so the masked (or
 /// FLAG_*) value never leaves this function.
 #[derive(Debug, Deserialize)]
@@ -1037,6 +1156,24 @@ struct AddDomainBody<'a> {
 #[derive(Debug, Serialize)]
 struct PutStateBody<'a> {
     state: &'a str,
+}
+
+/// The one projected field of Noite's `ProjectSettings` this adapter
+/// reads. Everything else (identity, domains, limits) is ignored here;
+/// limits have their own routes above.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectSettingsWire {
+    #[serde(default)]
+    browser_telemetry: Option<bool>,
+}
+
+/// `PATCH .../settings` body carrying only the telemetry switch, so
+/// every sibling field stays absent (= leave alone) server-side.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchBrowserTelemetryBody {
+    browser_telemetry: bool,
 }
 
 /// Plan-derived limits, product ownership: request cap, log retention,
@@ -1867,5 +2004,269 @@ mod tests {
             final_state["futureField"], 7,
             "an additive server field is carried through both patches"
         );
+    }
+    /// The telemetry write is a service-bearer `PATCH` carrying only the
+    /// switch field: no project grant is minted, and every sibling
+    /// settings field stays absent so Noite leaves them alone. A reply
+    /// that does not confirm the requested value is an error.
+    #[tokio::test]
+    async fn browser_telemetry_patch_uses_the_service_bearer_and_only_the_switch() {
+        let (addr, seen, server) = spawn_stub(vec![route(
+            "PATCH",
+            "/v2/projects/p-1/settings",
+            r#"{"project":{"id":"p-1"},"domains":[],"limits":{},"browserTelemetry":false}"#,
+        )])
+        .await;
+        let hosted = settings_at(addr);
+        let confirmed = hosted.set_browser_telemetry(false).await.unwrap();
+        assert!(!confirmed);
+        server.abort();
+
+        let recorded = seen.lock().unwrap().clone();
+        assert!(
+            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            "the instance-scope write mints no project grant: {:?}",
+            recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+        );
+        let patch = recorded
+            .iter()
+            .find(|r| r.method == "PATCH" && r.path == "/v2/projects/p-1/settings")
+            .expect("the settings patch reached Noite");
+        assert_eq!(
+            patch.auth, "Bearer outer-test-bearer",
+            "the service bearer carries instance:limits"
+        );
+        assert!(
+            !patch.idempotency.is_empty(),
+            "every mutation carries a key"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&patch.body).unwrap(),
+            serde_json::json!({"browserTelemetry": false}),
+            "only the switch is present; absent siblings are left alone"
+        );
+
+        // A reply that does not confirm the asked value fails closed.
+        let (addr, _seen, server) = spawn_stub(vec![route(
+            "PATCH",
+            "/v2/projects/p-1/settings",
+            r#"{"browserTelemetry":true}"#,
+        )])
+        .await;
+        let hosted = settings_at(addr);
+        let err = hosted.set_browser_telemetry(false).await.unwrap_err();
+        server.abort();
+        assert!(
+            matches!(err, PlatformError::Internal(_)),
+            "an unconfirmed patch is an error, got {err:?}"
+        );
+    }
+
+    /// Reads decode the projected field when present and stay unknown
+    /// (`None`) when an older Noite omits it — absent never defaults.
+    #[tokio::test]
+    async fn browser_telemetry_read_absent_field_stays_unknown() {
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route(
+                "GET",
+                "/v2/projects/p-1/settings",
+                r#"{"project":{"id":"p-1"},"domains":[],"limits":{}}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        assert_eq!(
+            hosted
+                .get_browser_telemetry("admin:reconcile")
+                .await
+                .unwrap(),
+            None,
+            "no projected field means unknown, not a default"
+        );
+        server.abort();
+        let recorded = seen.lock().unwrap().clone();
+        let get = recorded
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/v2/projects/p-1/settings")
+            .unwrap();
+        assert_eq!(get.auth, "Bearer minted-bearer");
+
+        let (addr, _seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route(
+                "GET",
+                "/v2/projects/p-1/settings",
+                r#"{"browserTelemetry":false}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        assert_eq!(
+            hosted
+                .get_browser_telemetry("admin:reconcile")
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        server.abort();
+    }
+
+    /// Reconcile writes only on drift and never when the field is absent:
+    /// unknown coverage leaves Noite's switch exactly as it is.
+    #[tokio::test]
+    async fn browser_telemetry_reconcile_writes_only_on_drift() {
+        // Absent field: no PATCH at all, whatever the desired value.
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route("GET", "/v2/projects/p-1/settings", r#"{"limits":{}}"#),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        assert_eq!(
+            hosted
+                .reconcile_browser_telemetry(true, "admin:reconcile")
+                .await
+                .unwrap(),
+            None
+        );
+        server.abort();
+        assert!(
+            !seen.lock().unwrap().iter().any(|r| r.method == "PATCH"),
+            "an absent field must never reset the switch"
+        );
+
+        // Drifted: exactly one PATCH carrying the desired value.
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route(
+                "GET",
+                "/v2/projects/p-1/settings",
+                r#"{"browserTelemetry":false}"#,
+            ),
+            route(
+                "PATCH",
+                "/v2/projects/p-1/settings",
+                r#"{"browserTelemetry":true}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        assert_eq!(
+            hosted
+                .reconcile_browser_telemetry(true, "admin:reconcile")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        server.abort();
+        let recorded = seen.lock().unwrap().clone();
+        let patches: Vec<&Recorded> = recorded.iter().filter(|r| r.method == "PATCH").collect();
+        assert_eq!(patches.len(), 1, "only the drifted switch is written");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&patches[0].body).unwrap(),
+            serde_json::json!({"browserTelemetry": true})
+        );
+
+        // Converged: read only, no write.
+        let (addr, seen, server) = spawn_stub(vec![
+            route("POST", "/v2/grants", MINT),
+            route(
+                "GET",
+                "/v2/projects/p-1/settings",
+                r#"{"browserTelemetry":true}"#,
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        assert_eq!(
+            hosted
+                .reconcile_browser_telemetry(true, "admin:reconcile")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        server.abort();
+        assert!(
+            !seen.lock().unwrap().iter().any(|r| r.method == "PATCH"),
+            "a converged switch is not rewritten"
+        );
+    }
+
+    /// Noite first, local second: a Noite refusal leaves the row at its
+    /// old value; a successful patch flips it. Native (`None`) keeps the
+    /// local-only write and never calls Noite.
+    #[tokio::test]
+    async fn browser_telemetry_apply_fails_closed_and_native_stays_local() {
+        let (_dir, pool) = pool_with_app("app-1").await;
+        let app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(app.browser_telemetry, "the flag defaults on");
+
+        // Native regression: no hosted adapter, purely the local row.
+        apply_browser_telemetry(&pool, None, &app, false)
+            .await
+            .unwrap();
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.browser_telemetry, "native flip stays local-only");
+        apply_browser_telemetry(&pool, None, &row, true)
+            .await
+            .unwrap();
+
+        let (addr, _seen, server) = spawn_stub(vec![Route {
+            method: "PATCH",
+            path: "/v2/projects/p-1/settings",
+            status: 403,
+            body: r#"{"code":"forbidden","message":"grant does not allow this operation"}"#
+                .to_string(),
+        }])
+        .await;
+        let hosted = settings_at(addr);
+        let app = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = apply_browser_telemetry(&pool, Some(&hosted), &app, false)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(
+            matches!(
+                err,
+                ApplyError::Platform(PlatformError::Api { status: 403, .. })
+            ),
+            "a provider refusal keeps its kind, got {err:?}"
+        );
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            row.browser_telemetry,
+            "a Noite refusal never flips the local row"
+        );
+
+        // Success path: Noite confirms, then the row follows.
+        let (addr, _seen, server) = spawn_stub(vec![route(
+            "PATCH",
+            "/v2/projects/p-1/settings",
+            r#"{"browserTelemetry":false}"#,
+        )])
+        .await;
+        let hosted = settings_at(addr);
+        apply_browser_telemetry(&pool, Some(&hosted), &app, false)
+            .await
+            .unwrap();
+        server.abort();
+        let row = crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.browser_telemetry, "the row follows a confirmed patch");
     }
 }

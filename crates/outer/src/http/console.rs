@@ -1128,6 +1128,8 @@ struct BrowserTelemetryBody {
 /// unlike keep-warm there is no Pro gate — the flag is every plan's.
 /// `on` keeps the page beacon injected and reporting;
 /// `off` removes the injection and the beacon drops its reports.
+/// Hosted apps write Noite first (the `apply_*` settings order) and the
+/// local row follows only a confirmed patch; native apps stay local.
 async fn api_browser_telemetry(
     State(state): State<super::AppState>,
     headers: HeaderMap,
@@ -1153,13 +1155,22 @@ async fn api_browser_telemetry(
         );
     }
     let app = authz.app;
-    let flag: i64 = if body.on { 1 } else { 0 };
-    let saved = sqlx::query("UPDATE app SET browser_telemetry = ?1 WHERE id = ?2")
-        .bind(flag)
-        .bind(&app.id)
-        .execute(&mcp.pool)
-        .await;
-    if saved.is_err() {
+    // Hosted resolution fails closed: a `noite` row without a client or
+    // hosted id is an internal error, never a silent local flip.
+    let hosted = match crate::platform::settings::for_app(mcp, &app) {
+        Ok(hosted) => hosted,
+        Err(_) => {
+            return nostore_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                "could not save that right now",
+            );
+        }
+    };
+    if crate::platform::settings::apply_browser_telemetry(&mcp.pool, hosted.as_ref(), &app, body.on)
+        .await
+        .is_err()
+    {
         return nostore_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unavailable",
