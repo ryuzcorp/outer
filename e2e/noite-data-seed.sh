@@ -8,6 +8,11 @@
 #   OUTER_NOITE_DATA_PROJECT=<project id>
 #   OUTER_NOITE_DATA_SLUG=<slug>
 # Never prints the bearer.
+#
+# Opt-in: NOITE_SEED_REPORT_FILE=<path> also records the project id, slug and
+# deployment id as JSON (mode 0600), so a failed run can still find and delete
+# the project. It never contains a bearer or a grant id.
+# Unset keeps the existing two-line stdout contract.
 set -euo pipefail
 
 api="${1:?usage: e2e/noite-data-seed.sh API_BASE GRANT_FILE FIXTURE_DIR}"
@@ -31,6 +36,24 @@ if not bearer:
     sys.exit("noite-data-seed: empty grant file")
 slug = f"outer-data-{int(time.time())}"
 
+# Opt-in cleanup report: project/slug/deploy ids only, never a bearer.
+# Grant ids are deliberately absent: cleanup disables the canary-owned
+# principal atomically, which revokes every live grant without needing
+# ids the seed might fail to observe.
+report_file = os.environ.get("NOITE_SEED_REPORT_FILE", "").strip()
+report = {"slug": slug}
+
+
+def write_report():
+    if not report_file:
+        return
+    tmp = f"{report_file}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp, report_file)
+
 
 def call(method, path, token, body=None, timeout=60):
     data = None if body is None else json.dumps(body).encode()
@@ -48,8 +71,10 @@ def call(method, path, token, body=None, timeout=60):
             raw = res.read()
             return res.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as err:
-        detail = err.read().decode(errors="replace")[:800]
-        sys.exit(f"noite-data-seed: {method} {path} -> {err.code}: {detail}")
+        # Typed diagnostics only: endpoint, status and reason. Never echo a
+        # response body (a grant mint body carries the bearer once).
+        err.read()
+        sys.exit(f"noite-data-seed: {method} {path} -> HTTP {err.code} {err.reason}")
 
 
 _, project = call(
@@ -59,6 +84,8 @@ _, project = call(
     {"slug": slug, "name": slug, "idempotencyKey": f"data-seed-{slug}"},
 )
 project_id = project["id"]
+report["project_id"] = project_id
+write_report()
 
 # Commits and deploys need a minted project:deploy grant; the service
 # principal itself is scoped to instance operations only.
@@ -105,6 +132,8 @@ _, deploy = call(
     {"sha": sha, "idempotencyKey": f"data-seed-deploy-{slug}"},
 )
 deploy_id = deploy["id"]
+report["deploy_id"] = deploy_id
+write_report()
 
 # Status polling needs project:read (the deploy route is project:deploy).
 _, read_grant = call(
