@@ -391,8 +391,12 @@ async fn api_probe(
         Ok(None) => {}
     }
     // Best-effort by contract: a sleeping fleet, a missing handler, or any
-    // failure answers `preview: null`, never an error.
-    let preview = probe_instance(app.internal_port, &query.scope).await;
+    // failure answers `preview: null`, never an error. A hosted row has no
+    // native listener to probe (it returned above); `null` is the answer.
+    let Some(internal_port) = app.internal_port else {
+        return ok(serde_json::json!({"scope": query.scope, "preview": null}));
+    };
+    let preview = probe_instance(internal_port, &query.scope).await;
     ok(serde_json::json!({"scope": query.scope, "preview": preview}))
 }
 

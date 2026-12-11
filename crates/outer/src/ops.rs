@@ -111,13 +111,6 @@ pub async fn create_app(
     }
     let author = noreply_author(&owner_id, owner_email, &p.domain);
     let seeded = async {
-        // Dogfood accounts provision the hosted project before any local
-        // state exists: on failure the cleanup below removes the row and
-        // the slug stays claimable, exactly like a seed failure. Unflagged
-        // accounts skip this entirely (no client, no dial).
-        if let Some(noite) = crate::platform::dogfood_client(p.noite.as_ref(), &owner_id) {
-            crate::platform::provision_dogfood_project(&p.pool, noite, &owner_id, &mut app).await?;
-        }
         // The seed is this app's first source write: admit before the wipe,
         // repo init and import, so a fenced app is never seeded or re-wiped.
         let admitted = p.sync.admit(&p.pool, &app.id, "create-seed").await?;

@@ -455,7 +455,10 @@ const ADOPTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// require the operator token; older fleets listening open ignore the
 /// header, so the token goes on every reload.
 async fn reload_if_awake(app: &App, operator_token: &str) -> bool {
-    let url = format!("http://127.0.0.1:{}/reload", app.internal_port);
+    let Ok((_, _, internal_port)) = app.native_identity() else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{internal_port}/reload");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build();
@@ -491,7 +494,8 @@ async fn reload_and_report(
     operator_token: &str,
     timeout: Duration,
 ) -> anyhow::Result<ReloadReport> {
-    let url = format!("http://127.0.0.1:{}/reload", app.internal_port);
+    let (_, _, internal_port) = app.native_identity()?;
+    let url = format!("http://127.0.0.1:{internal_port}/reload");
     let client = reqwest::Client::builder().timeout(timeout).build()?;
     let res = client.post(url).bearer_auth(operator_token).send().await?;
     let status = res.status();
@@ -1199,6 +1203,15 @@ impl Deployer {
         journal: &mut Journal,
     ) -> Result<(Option<String>, Vec<String>), StepEnd> {
         let Journal { steps, log } = journal;
+        let Ok((uid, _, _)) = app.native_identity() else {
+            return Err(StepEnd::Failed(StepFailed::plain(
+                "worktree",
+                &anyhow::anyhow!(
+                    "app {:?} has no native uid; a hosted row cannot run the native deploy",
+                    app.slug
+                ),
+            )));
+        };
         // 1. Worktree. The handover (root-owned checkout to the app uid) is
         // part of this step: it walks the whole tree (~0.3 s on the
         // template), and hiding it made `deploy.duration_ms` miss it.
@@ -1209,7 +1222,7 @@ impl Deployer {
                 // steps run as the app uid, so hand it over before they write
                 // into it.
                 let handover_start = Instant::now();
-                hand_worktree_to_app(&app.slug, &self.work_dir(&app.slug), app.uid);
+                hand_worktree_to_app(&app.slug, &self.work_dir(&app.slug), uid);
                 let handover_ms = handover_start.elapsed().as_millis();
                 push_step(
                     steps,
@@ -1890,7 +1903,8 @@ impl Deployer {
         // artifacts keyed to the old tree, so wipe it before installing.
         #[cfg(unix)]
         if stored.as_deref() != Some(current.as_str()) {
-            wipe_cache_tmp(&self.cache_dir(&app.slug), app.uid, app.uid)?;
+            let (uid, _, _) = app.native_identity()?;
+            wipe_cache_tmp(&self.cache_dir(&app.slug), uid, uid)?;
         }
 
         let has_lock = lock_bytes.is_some();
@@ -2061,7 +2075,8 @@ impl Deployer {
         // rather than carried into the build.
         #[cfg(unix)]
         if tmp_needs_wipe(&self.cache_dir(&app.slug)) {
-            wipe_cache_tmp(&self.cache_dir(&app.slug), app.uid, app.uid)?;
+            let (uid, _, _) = app.native_identity()?;
+            wipe_cache_tmp(&self.cache_dir(&app.slug), uid, uid)?;
         }
         let out = self
             .run_sandboxed_step(
@@ -2779,9 +2794,10 @@ impl Deployer {
         let cache_root = self.cache_dir(&app.slug);
         let leaf = self.build_leaf(deploy_id, step)?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (uid, _, _) = app.native_identity()?;
         let sb = Sandbox {
-            uid: Some(app.uid),
-            gid: Some(app.uid),
+            uid: Some(uid),
+            gid: Some(uid),
             // Outer's own values (PATH, bucket credentials); no app secrets yet.
             platform_env: &env,
             env: &[],
@@ -4530,9 +4546,9 @@ mod tests {
             slug: "grocery".to_string(),
             owner_id: "owner1".to_string(),
             name: None,
-            uid,
-            port: 18001,
-            internal_port: 18002,
+            uid: Some(uid),
+            port: Some(18001),
+            internal_port: Some(18002),
             visibility: crate::apps::Visibility::Unlisted,
             moderation_state: crate::apps::ModerationState::Ok,
             desired_state: crate::apps::serving::DesiredState::Running,
@@ -4712,9 +4728,9 @@ mod tests {
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -4900,9 +4916,9 @@ mod tests {
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -4975,9 +4991,9 @@ mod tests {
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -5056,9 +5072,9 @@ mod tests {
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -5183,9 +5199,9 @@ mod tests {
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -6095,9 +6111,9 @@ exit 0
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(pool)
         .await
         .unwrap();
@@ -7549,7 +7565,7 @@ exit 0
         let state = tempfile::tempdir().unwrap();
         let fleet = FakeFleet::adopted(state.path(), "fake-v1").await;
         let mut app = test_app(10201);
-        app.internal_port = fleet.port;
+        app.internal_port = Some(fleet.port);
         insert_test_app(&pool, &app).await;
         let script = install_fake_cello(state.path());
         let data = tempfile::tempdir().unwrap();
@@ -7599,7 +7615,7 @@ exit 0
         let state = tempfile::tempdir().unwrap();
         let fleet = FakeFleet::stale(state.path()).await;
         let mut app = test_app(10202);
-        app.internal_port = fleet.port;
+        app.internal_port = Some(fleet.port);
         insert_test_app(&pool, &app).await;
         let script = install_fake_cello(state.path());
         let data = tempfile::tempdir().unwrap();
@@ -7692,7 +7708,7 @@ exit 0
             }
         });
         let mut app = test_app(10204);
-        app.internal_port = port;
+        app.internal_port = Some(port);
         let err = reload_and_report(&app, "tok-test", Duration::from_millis(300))
             .await
             .unwrap_err();
@@ -8500,9 +8516,9 @@ exit 0
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -8566,9 +8582,9 @@ exit 0
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -8620,9 +8636,9 @@ exit 0
         .bind(&app.id)
         .bind(&app.slug)
         .bind(&app.owner_id)
-        .bind(app.uid as i64)
-        .bind(app.port as i64)
-        .bind(app.internal_port as i64)
+        .bind(app.uid.map(i64::from))
+        .bind(app.port.map(i64::from))
+        .bind(app.internal_port.map(i64::from))
         .execute(&pool)
         .await
         .unwrap();
@@ -8696,9 +8712,9 @@ exit 0
             .bind(&app.id)
             .bind(&app.slug)
             .bind(&app.owner_id)
-            .bind(app.uid as i64)
-            .bind(app.port as i64)
-            .bind(app.internal_port as i64)
+            .bind(app.uid.map(i64::from))
+            .bind(app.port.map(i64::from))
+            .bind(app.internal_port.map(i64::from))
             .execute(&pool)
             .await
             .unwrap();
@@ -8886,9 +8902,9 @@ exit 0
             slug: slug.to_string(),
             owner_id: "owner1".to_string(),
             name: None,
-            uid: 10003,
-            port: 18005,
-            internal_port: 18006,
+            uid: Some(10003),
+            port: Some(18005),
+            internal_port: Some(18006),
             visibility: crate::apps::Visibility::Unlisted,
             moderation_state: crate::apps::ModerationState::Ok,
             desired_state: crate::apps::serving::DesiredState::Running,

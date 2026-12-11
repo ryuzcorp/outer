@@ -191,9 +191,16 @@ pub struct App {
     pub slug: String,
     pub owner_id: String,
     pub name: Option<String>,
-    pub uid: u32,
-    pub port: u16,
-    pub internal_port: u16,
+    /// Native execution identity (stack spec §4): the Unix uid its fleet runs
+    /// as plus the public and internal loopback ports it binds. A hosted
+    /// (`platform = 'noite'`) row created since migration 0023 takes no
+    /// identity and stores `None`; a row created before it, or a native
+    /// source an in-flight move adopted, keeps the identity it was created
+    /// with. Native code paths must read them through
+    /// [`App::native_identity`].
+    pub uid: Option<u32>,
+    pub port: Option<u16>,
+    pub internal_port: Option<u16>,
     pub visibility: Visibility,
     /// After-live moderation state (spec §15.2): `Ok` serves, `Held` serves
     /// the 503 being-reviewed page, `Suspended` serves the 451 page and the
@@ -266,6 +273,25 @@ pub struct App {
     pub noite_project_id: Option<String>,
 }
 
+impl App {
+    /// The native execution identity: uid, public port and internal port.
+    ///
+    /// Every native code path (fleet, deploy, preview, proxy forward, crawl)
+    /// runs only for `platform = 'native'` rows; hosted rows are routed to
+    /// Noite before they get here. A hosted row that reaches one is a
+    /// routing bug, so this refuses instead of guessing a uid or port.
+    pub fn native_identity(&self) -> anyhow::Result<(u32, u16, u16)> {
+        match (self.uid, self.port, self.internal_port) {
+            (Some(uid), Some(port), Some(internal_port)) => Ok((uid, port, internal_port)),
+            _ => anyhow::bail!(
+                "app {:?} has no native uid/port (platform {:?}); a native execution path was reached for a hosted row",
+                self.slug,
+                self.platform
+            ),
+        }
+    }
+}
+
 /// The free uid/port ranges one app takes its [`App::uid`], [`App::port`]
 /// and [`App::internal_port`] from. Bounds are inclusive.
 #[derive(Debug, Clone, Copy)]
@@ -332,7 +358,7 @@ struct AppRow {
     slug: String,
     owner_id: String,
     name: Option<String>,
-    uid: i64,
+    uid: Option<i64>,
     port: Option<i64>,
     internal_port: Option<i64>,
     visibility: String,
@@ -364,8 +390,6 @@ struct AppRow {
 
 impl AppRow {
     fn into_app(self) -> anyhow::Result<App> {
-        let port = self.port.context("app row has no port")?;
-        let internal_port = self.internal_port.context("app row has no internal_port")?;
         let visibility = Visibility::parse(&self.visibility)?;
         let moderation_state = ModerationState::parse(&self.moderation_state)?;
         let desired_state = serving::DesiredState::parse(&self.desired_state)?;
@@ -374,9 +398,21 @@ impl AppRow {
             slug: self.slug,
             owner_id: self.owner_id,
             name: self.name,
-            uid: u32::try_from(self.uid).context("uid out of range")?,
-            port: u16::try_from(port).context("port out of range")?,
-            internal_port: u16::try_from(internal_port).context("internal_port out of range")?,
+            uid: self
+                .uid
+                .map(u32::try_from)
+                .transpose()
+                .context("uid out of range")?,
+            port: self
+                .port
+                .map(u16::try_from)
+                .transpose()
+                .context("port out of range")?,
+            internal_port: self
+                .internal_port
+                .map(u16::try_from)
+                .transpose()
+                .context("internal_port out of range")?,
             visibility,
             moderation_state,
             desired_state,
@@ -542,6 +578,35 @@ pub async fn create(
     alloc: &Allocation,
     app_limit: u64,
 ) -> Result<App, CreateError> {
+    create_serialized(pool, owner_id, slug, name, Some(alloc), app_limit).await
+}
+
+/// Create a hosted (`platform = 'noite'`) app: the same slug, quota and
+/// transaction rules as [`create`], but **no** native execution identity is
+/// allocated (`uid`, `port` and `internal_port` stay NULL), so hosted apps
+/// never consume the native uid range or ports. The caller provisions the
+/// Noite project immediately after and runs
+/// [`crate::apps::delete::cleanup_failed_create`] on any later failure.
+pub async fn create_hosted(
+    pool: &SqlitePool,
+    owner_id: &str,
+    slug: &str,
+    name: Option<&str>,
+    app_limit: u64,
+) -> Result<App, CreateError> {
+    create_serialized(pool, owner_id, slug, name, None, app_limit).await
+}
+
+/// [`create`] and [`create_hosted`] share this: `identity` is `Some` for a
+/// native row (allocate a uid and two ports) and `None` for a hosted one.
+async fn create_serialized(
+    pool: &SqlitePool,
+    owner_id: &str,
+    slug: &str,
+    name: Option<&str>,
+    identity: Option<&Allocation>,
+    app_limit: u64,
+) -> Result<App, CreateError> {
     let _guard = CREATE_LOCK.lock().await;
     check_slug_claimable(pool, slug).await?;
     let now = now_ms();
@@ -550,7 +615,7 @@ pub async fn create(
         .execute(&mut *conn)
         .await
         .map_err(internal)?;
-    let outcome = create_inner(&mut conn, owner_id, slug, name, alloc, app_limit, now).await;
+    let outcome = create_inner(&mut conn, owner_id, slug, name, identity, app_limit, now).await;
     match outcome {
         Ok(app) => {
             sqlx::query("COMMIT")
@@ -566,15 +631,15 @@ pub async fn create(
     }
 }
 
-/// The quota recheck, the uid/port allocation and the row insert, inside the
-/// caller's immediate-write transaction.
+/// The quota recheck, the uid/port allocation (native only) and the row
+/// insert, inside the caller's immediate-write transaction.
 #[allow(clippy::too_many_arguments)]
 async fn create_inner(
     conn: &mut sqlx::SqliteConnection,
     owner_id: &str,
     slug: &str,
     name: Option<&str>,
-    alloc: &Allocation,
+    identity: Option<&Allocation>,
     app_limit: u64,
     now: i64,
 ) -> Result<App, CreateError> {
@@ -599,39 +664,54 @@ async fn create_inner(
             used,
         });
     }
-    let mut uids: Vec<i64> = sqlx::query_scalar("SELECT uid FROM app")
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(internal)?;
-    uids.sort_unstable();
-    let uid = lowest_free(&uids, alloc.uid_range.0 as i64, alloc.uid_range.1 as i64, 1)
-        .ok_or(CreateError::Capacity { resource: "uids" })?[0];
-    // Preview fleets take their ports from the same ranges, so their ports
-    // count here too: a create must never hand a live app a port a preview
-    // fleet is serving on (and vice versa in `claim_preview_ports`).
-    let mut ports: Vec<i64> = sqlx::query_scalar(
-        "SELECT port FROM app WHERE port IS NOT NULL \
-         UNION SELECT internal_port FROM app WHERE internal_port IS NOT NULL \
-         UNION SELECT preview_port FROM app WHERE preview_port IS NOT NULL \
-         UNION SELECT preview_internal_port FROM app WHERE preview_internal_port IS NOT NULL",
-    )
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(internal)?;
-    ports.sort_unstable();
-    let free = lowest_free(
-        &ports,
-        alloc.port_range.0 as i64,
-        alloc.port_range.1 as i64,
-        2,
-    )
-    .ok_or(CreateError::Capacity { resource: "ports" })?;
-    let (port, internal_port) = (free[0], free[1]);
+    // A hosted row has no native execution identity: it takes no uid or
+    // ports, so it can never hit the 1,024-uid native ceiling (G11).
+    let (uid, port, internal_port, platform) = match identity {
+        Some(alloc) => {
+            // Hosted rows have NULL uid; only native rows hold a slot here.
+            let mut uids: Vec<i64> =
+                sqlx::query_scalar("SELECT uid FROM app WHERE uid IS NOT NULL")
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(internal)?;
+            uids.sort_unstable();
+            let uid = lowest_free(&uids, alloc.uid_range.0 as i64, alloc.uid_range.1 as i64, 1)
+                .ok_or(CreateError::Capacity { resource: "uids" })?[0];
+            // Preview fleets take their ports from the same ranges, so their
+            // ports count here too: a create must never hand a live app a
+            // port a preview fleet is serving on (and vice versa in
+            // `claim_preview_ports`).
+            let mut ports: Vec<i64> = sqlx::query_scalar(
+                "SELECT port FROM app WHERE port IS NOT NULL \
+                 UNION SELECT internal_port FROM app WHERE internal_port IS NOT NULL \
+                 UNION SELECT preview_port FROM app WHERE preview_port IS NOT NULL \
+                 UNION SELECT preview_internal_port FROM app WHERE preview_internal_port IS NOT NULL",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(internal)?;
+            ports.sort_unstable();
+            let free = lowest_free(
+                &ports,
+                alloc.port_range.0 as i64,
+                alloc.port_range.1 as i64,
+                2,
+            )
+            .ok_or(CreateError::Capacity { resource: "ports" })?;
+            (
+                Some(uid),
+                Some(free[0]),
+                Some(free[1]),
+                crate::platform::PlatformKind::Native,
+            )
+        }
+        None => (None, None, None, crate::platform::PlatformKind::Noite),
+    };
     let id = uuid::Uuid::new_v4().to_string();
     let insert = sqlx::query(
         "INSERT INTO app (id, slug, owner_id, name, uid, port, internal_port, \
-         desired_state, visibility, last_activity_at, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', 'unlisted', ?8, ?8)",
+         desired_state, visibility, last_activity_at, created_at, platform) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', 'unlisted', ?8, ?8, ?9)",
     )
     .bind(&id)
     .bind(slug)
@@ -641,6 +721,7 @@ async fn create_inner(
     .bind(port)
     .bind(internal_port)
     .bind(now)
+    .bind(platform.as_str())
     .execute(&mut *conn)
     .await;
     if let Err(e) = insert {
@@ -654,9 +735,9 @@ async fn create_inner(
         slug: slug.to_string(),
         owner_id: owner_id.to_string(),
         name: name.map(str::to_string),
-        uid: uid as u32,
-        port: port as u16,
-        internal_port: internal_port as u16,
+        uid: uid.map(|v| v as u32),
+        port: port.map(|v| v as u16),
+        internal_port: internal_port.map(|v| v as u16),
         visibility: Visibility::Unlisted,
         moderation_state: ModerationState::Ok,
         desired_state: serving::DesiredState::Running,
@@ -684,9 +765,7 @@ async fn create_inner(
         preview_internal_port: None,
         // Telemetry defaults on; the owner opts out per app.
         browser_telemetry: true,
-        // New rows are native; the dogfood provision flips its account's
-        // rows to `noite` right after (the flag lives with the caller).
-        platform: crate::platform::PlatformKind::Native,
+        platform,
         noite_project_id: None,
     })
 }
@@ -991,7 +1070,7 @@ mod tests {
         assert_eq!(app.visibility, Visibility::Unlisted);
         assert_eq!(
             (app.uid, app.port, app.internal_port),
-            (210000, 18000, 18001)
+            (Some(210000), Some(18000), Some(18001))
         );
         let got = get_by_slug(&pool, "grocery").await.unwrap().unwrap();
         assert_eq!((got.id, got.created_at), (app.id, app.created_at));
@@ -999,6 +1078,68 @@ mod tests {
         let apps = list(&pool).await.unwrap();
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].slug, "grocery");
+    }
+
+    #[tokio::test]
+    async fn create_hosted_takes_no_uid_or_port_and_ignores_the_native_cap() {
+        let (_dir, pool, owner) = setup().await;
+        // One uid and two ports: a second native create cannot fit, so the
+        // platform is at `Capacity { resource: "uids" }`. A hosted create
+        // must neither allocate nor care.
+        let tiny = Allocation {
+            uid_range: (210000, 210000),
+            port_range: (18000, 18001),
+        };
+        create(&pool, &owner, "native-one", None, &tiny, 10)
+            .await
+            .unwrap();
+        assert!(matches!(
+            create(&pool, &owner, "native-two", None, &tiny, 10).await,
+            Err(CreateError::Capacity { resource: "uids" })
+        ));
+        let hosted = create_hosted(&pool, &owner, "hosted-one", None, 10)
+            .await
+            .unwrap();
+        assert_eq!(hosted.platform, crate::platform::PlatformKind::Noite);
+        assert_eq!(
+            (hosted.uid, hosted.port, hosted.internal_port),
+            (None, None, None),
+            "a hosted row has no native execution identity"
+        );
+        // The stored row agrees: NULL, not a reserved slot.
+        let row: (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            String,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT uid, port, internal_port, platform, noite_project_id FROM app WHERE id = ?1",
+        )
+        .bind(&hosted.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (None, None, None, "noite".to_string(), None),
+            "hosted rows store NULL uid/ports and start unprovisioned"
+        );
+        // The native identity is refused on the hosted row, never guessed.
+        assert!(hosted.native_identity().is_err());
+        // Read back through the shared row converter, so a NULL uid decodes.
+        let got = get_by_slug(&pool, "hosted-one").await.unwrap().unwrap();
+        assert_eq!((got.uid, got.port, got.internal_port), (None, None, None));
+        // Hosted rows do not consume native slots: the tiny range is still
+        // exactly as full as before (one native row), so no native retry
+        // succeeds, and a second hosted row still fits.
+        create_hosted(&pool, &owner, "hosted-two", None, 10)
+            .await
+            .unwrap();
+        assert!(matches!(
+            create(&pool, &owner, "native-three", None, &tiny, 10).await,
+            Err(CreateError::Capacity { resource: "uids" })
+        ));
     }
 
     #[tokio::test]
@@ -1067,14 +1208,17 @@ mod tests {
         let b = create(&pool, &owner, "bbb", None, &alloc(), 10)
             .await
             .unwrap();
-        assert_eq!((b.uid, b.port, b.internal_port), (210001, 18002, 18003));
+        assert_eq!(
+            (b.uid, b.port, b.internal_port),
+            (Some(210001), Some(18002), Some(18003))
+        );
         delete_row(&pool, &a.id).await.unwrap();
         let c = create(&pool, &owner, "ccc", None, &alloc(), 10)
             .await
             .unwrap();
         assert_eq!(
             (c.uid, c.port, c.internal_port),
-            (210000, 18000, 18001),
+            (Some(210000), Some(18000), Some(18001)),
             "delete frees the lowest uid and both ports"
         );
     }
@@ -1144,7 +1288,7 @@ mod tests {
         .execute(&mut *conn)
         .await
         .unwrap();
-        let err = create_inner(&mut conn, &owner, "pantry", None, &alloc(), 10, 1)
+        let err = create_inner(&mut conn, &owner, "pantry", None, Some(&alloc()), 10, 1)
             .await
             .unwrap_err();
         assert!(matches!(err, CreateError::Taken), "{err}");

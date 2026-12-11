@@ -351,7 +351,8 @@ pub fn fetch_for(
 ) -> Option<(CrawlFetch, String)> {
     match app.platform {
         crate::platform::PlatformKind::Native => {
-            LoopbackFetch::new(app.port, timeout).ok().map(|fetch| {
+            let port = app.port?;
+            LoopbackFetch::new(port, timeout).ok().map(|fetch| {
                 (
                     CrawlFetch::Native(fetch),
                     format!("https://{}.outer.now/", app.slug),
@@ -2985,9 +2986,9 @@ mod tests {
             slug: "hosted".to_string(),
             owner_id: "o".to_string(),
             name: None,
-            uid: 1,
-            port: 19000,
-            internal_port: 19001,
+            uid: Some(1),
+            port: Some(19000),
+            internal_port: Some(19001),
             visibility: crate::apps::Visibility::Public,
             moderation_state: ModerationState::Ok,
             desired_state: crate::apps::serving::DesiredState::Running,
