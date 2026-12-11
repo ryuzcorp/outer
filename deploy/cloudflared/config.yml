@@ -8,7 +8,8 @@
 # Ingress: SSH to the host sshd on loopback (gated by a Cloudflare Access
 # self-hosted app, configured in the dashboard, not here), and a catch-all
 # to the platform origin on loopback. The catch-all MUST stay a catch-all:
-# custom hostnames (customers.outer.now) arrive with arbitrary Host headers.
+# Cloudflare for SaaS forwards through domains.outer.now with the
+# customer's original Host, not the fallback origin's hostname.
 tunnel: TUNNEL_ID
 credentials-file: /etc/cloudflared/TUNNEL_ID.json
 metrics: 127.0.0.1:9101

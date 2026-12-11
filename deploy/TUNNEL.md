@@ -55,8 +55,11 @@ connections still work for recovery.
    release is recovered fix-forward (fix env/image, re-release), always
    over tunnel SSH.
 5. **Flip the app DNS records immediately** (keeps the blip to minutes):
-   repoint `outer.now`, `*.outer.now` and `customers.outer.now` to
-   proxied CNAMEs `<tunnel-id>.cfargotunnel.com`.
+   repoint `outer.now`, `*.outer.now` and `domains.outer.now` to
+   proxied CNAMEs `<tunnel-id>.cfargotunnel.com`. Confirm Cloudflare for
+   SaaS reports `domains.outer.now` as the **active** fallback origin.
+   A custom hostname keeps its own `Host`, so matching only the fallback
+   name in the Tunnel would miss customer traffic.
 6. **Verify https://outer.now** (health/ready, one app page) from anywhere.
 7. **Move sshd to loopback.** Over tunnel SSH:
    ```
