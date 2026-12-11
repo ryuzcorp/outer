@@ -1749,3 +1749,99 @@ async fn mid_pin_git_wal_drift_is_source_changed() {
     let error = require_stable_git_wal(&before, after.as_ref()).unwrap_err();
     assert!(matches!(error, PinError::SourceChanged { .. }), "{error}");
 }
+
+#[tokio::test]
+async fn a_supplied_claim_is_borrowed_and_replayed_without_releasing_it() {
+    let fx = fixture(true).await;
+    let claim = migration::claim(
+        &fx.pool,
+        &fx.operation.operation_id,
+        "move-test",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    let first = pin_native_app_with_claim(
+        ctx(&fx),
+        &fx.app,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+        &claim,
+    )
+    .await
+    .unwrap();
+    assert!(!first.replay);
+    let owned = migration::get(&fx.pool, &fx.operation.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        owned.owner_instance_id.as_deref(),
+        Some("move-test"),
+        "the pin must not release a caller's claim"
+    );
+    assert_eq!(owned.owner_generation, claim.generation);
+
+    let replay = pin_native_app_with_claim(
+        ctx(&fx),
+        &fx.app,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+        &claim,
+    )
+    .await
+    .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.receipt, first.receipt);
+    let owned = migration::get(&fx.pool, &fx.operation.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        owned.owner_instance_id.as_deref(),
+        Some("move-test"),
+        "a replay under the supplied claim must not release it either"
+    );
+}
+
+#[tokio::test]
+async fn a_released_claim_cannot_write_the_pin() {
+    let fx = fixture(true).await;
+    let claim = migration::claim(
+        &fx.pool,
+        &fx.operation.operation_id,
+        "move-test",
+        Duration::from_secs(120),
+    )
+    .await
+    .unwrap();
+    migration::release_claim(&fx.pool, &fx.operation.operation_id, &claim)
+        .await
+        .unwrap();
+    let error = pin_native_app_with_claim(
+        ctx(&fx),
+        &fx.app,
+        &fx.destination,
+        &fx.dest,
+        &fx.operation.operation_id,
+        &claim,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, PinError::Internal(_)), "{error}");
+    assert_eq!(fx.dest.put_count(), 0, "a stale claim writes nothing");
+    let locator: Option<String> = sqlx::query_scalar(
+        "SELECT detail FROM app_migration_effect WHERE operation_id = ?1 AND effect_key = ?2",
+    )
+    .bind(&fx.operation.operation_id)
+    .bind(MANIFEST_EFFECT)
+    .fetch_optional(&fx.pool)
+    .await
+    .unwrap();
+    assert!(
+        locator.is_none(),
+        "no locator may be recorded by a stale claim"
+    );
+}

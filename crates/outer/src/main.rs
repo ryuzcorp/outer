@@ -81,8 +81,9 @@ const MOVE_USAGE: &str = "usage:
   outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume] [--rollback]
 
 Move one native app through the migration journal to a held Noite project:
-create/adopt the destination, run the certified export, import under a stable
-key, then activate, verify and point Outer's hosted fields at it.
+certify the source with the export, record the independent native recovery
+pin for the same operation, then create/adopt the held destination, import
+under a stable key, activate, verify and point Outer's hosted fields at it.
 
   --operation UUID   resume/target one journal operation
   --expect-host HOST public host the destination must serve; required on a
@@ -101,6 +102,17 @@ Configuration (read at command start; never printed or journaled):
   OUTER_EXPORT_REGION, OUTER_EXPORT_ACCESS_KEY_ID,
   OUTER_EXPORT_SECRET_ACCESS_KEY, OUTER_EXPORT_SESSION_TOKEN
   OUTER_MOVE_IMPORT_DEADLINE_SECS, OUTER_MOVE_ROUTE_DEADLINE_SECS
+  OUTER_PIN_ENDPOINT, OUTER_PIN_BUCKET, OUTER_PIN_PREFIX,
+  OUTER_PIN_REGION, OUTER_PIN_ACCESS_KEY_ID,
+  OUTER_PIN_SECRET_ACCESS_KEY, OUTER_PIN_SESSION_TOKEN
+  OUTER_SECRET (existing at-rest AES-256-GCM key for protected deploy/fleet
+  values; the pin and its restore need the same value)
+
+A forward move requires the pin configuration before it will fence the
+source; it validates the pin destination against the journal's artifact
+reader first, then exports, records and verifies `pin:manifest`, and only
+then may create the held project. A resume whose destination is already
+recorded keeps the original order.
 
 The source answers 503 from the fence until the move completes or is rolled
 back. The import leaves the destination held with no deployment: an external
@@ -1168,11 +1180,38 @@ async fn admin_app_pin_native(config: Config, args: Vec<String>) -> anyhow::Resu
     Ok(())
 }
 
+/// The independent native recovery pin is required for a forward move but not
+/// for a legacy resume whose destination is already recorded. A wholly unset
+/// `OUTER_PIN_*` set returns `None` (the move then refuses before it fences a
+/// fresh source); a partially configured set is an error here, before any work.
+fn move_pin_config() -> anyhow::Result<Option<outer::apps::native_pin::PinConfig>> {
+    const NAMES: &[&str] = &[
+        "OUTER_PIN_ENDPOINT",
+        "OUTER_PIN_BUCKET",
+        "OUTER_PIN_PREFIX",
+        "OUTER_PIN_REGION",
+        "OUTER_PIN_ACCESS_KEY_ID",
+        "OUTER_PIN_SECRET_ACCESS_KEY",
+        "OUTER_PIN_SESSION_TOKEN",
+    ];
+    let configured = NAMES.iter().any(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+    });
+    if !configured {
+        return Ok(None);
+    }
+    Ok(Some(outer::apps::native_pin::PinConfig::from_env()?))
+}
+
 /// `outer admin app move SLUG`: drive one native app through the whole move
-/// journal: create/adopt a held Noite destination, run the certified export,
-/// import it with a stable key, then activate, verify and point Outer at it.
-/// Operator-only; the source stays fenced from the export fence until the
-/// move completes or is rolled back.
+/// journal: certify the source with the export, record the independent native
+/// recovery pin for the same operation, then create/adopt the held Noite
+/// destination, import with a stable key, then activate, verify and point
+/// Outer at it. Operator-only; the source stays fenced from the export fence
+/// until the move completes or is rolled back. The pin configuration is
+/// validated before the export can fence a fresh source.
 ///
 /// Options:
 ///   --operation UUID   resume one journal operation (default: the app's live
@@ -1264,6 +1303,12 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
         ),
     };
     let dest_store = destination.store()?;
+    let pin = move_pin_config()?;
+    let pin_store = match pin.as_ref() {
+        Some(pin) => Some(pin.store()?),
+        None => None,
+    };
+    let secrets_key = outer::secrets::SecretsKey::derive(&config.outer_secret);
     let spool_dir = config
         .data_dir
         .join("transfer")
@@ -1311,6 +1356,13 @@ async fn admin_app_move(config: Config, slug: String, args: Vec<String>) -> anyh
                 destination: &destination,
                 settings: outer::apps::cutover::MoveSettings::from_env()?,
                 edge_client: move_edge_client,
+                pin: pin.as_ref().zip(pin_store.as_ref()).map(|(config, store)| {
+                    outer::apps::cutover::PinMoveContext {
+                        config,
+                        store,
+                        secrets_key: &secrets_key,
+                    }
+                }),
             },
             &mut app,
             &outer::apps::cutover::MoveRequest {
