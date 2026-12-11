@@ -311,6 +311,14 @@ install -m 0644 /srv/outer/firewall.service /etc/systemd/system/firewall.service
 systemctl daemon-reload
 /srv/outer/firewall.sh
 
+# Root Outer reaches the hosted Noite edge only through the non-root
+# connector socket (deploy/NOITE.md, "Root Outer"). The connector container
+# runs as uid 1001 and owns this directory; recreate it 0700 in case a
+# previous release or an operator left wider bits.
+install -d -m 0700 /run/outer-edge
+chown 1001:1001 /run/outer-edge
+chmod 0700 /run/outer-edge
+
 source /srv/outer/handoff.sh
 # Lineage across the handoff needs no release-time step: the upload gate
 # adopts a pre-lineage bucket meta naming this host on every attempt
