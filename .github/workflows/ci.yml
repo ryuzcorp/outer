@@ -263,6 +263,68 @@ jobs:
           OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-edge-fixture
         run: e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR" || true
 
+  # Phase 3 app path (stack spec §4.5): a disposable Outer dogfood account
+  # creates one app through the product provisioning contract, ships the real
+  # data-fixture Worker to hosted Noite, and a GET /d1 through Outer's actual
+  # app proxy must return that app's live D1 row over the real
+  # `outer edge-connector` and edge-auth decision socket. This reuses the
+  # disposable edge fixture but pins its own reviewed image: the `noite-edge`
+  # lane above stays on the operator-supplied variable, and no global pin
+  # moves. The pin is the independently reviewed `a6418803` headless canary
+  # image, whose source carries the edge-auth hook and hosted build path.
+  noite-app-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:a641880@sha256:a7456bdf89c513677c17893c967af4bc0054cfd39bf9a6a0507292d6047b7c65
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Start the real-wire edge fixture
+        env:
+          OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-app-fixture
+        # Bootstrap-only: boot, ingress proof and service grant are shared
+        # with the edge lane above, but no fixture app or preview is seeded,
+        # so the product-created app is the instance's only app.
+        run: e2e/noite-edge-fixture.sh up --bootstrap-only
+      # Same process shape as the connector lane: build once as the runner,
+      # then execute the exact test binary as root so the authority can bind
+      # the root-owned decision socket and the connector child can drop to the
+      # fixture's non-root trusted uid. Required=1 makes a missing fixture or
+      # missing root a hard failure, never a skip.
+      - name: Run the hosted app delivery probe
+        env:
+          OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-app-fixture
+          OUTER_NOITE_EDGE_APP_REQUIRED: "1"
+        run: |
+          set -a
+          . "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
+          set +a
+          cargo test --locked --test noite_edge_contract --no-run --message-format=json \
+            > "$RUNNER_TEMP/noite-app-contract-artifacts.json"
+          bin="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "noite_edge_contract" and .executable != null) | .executable' \
+            "$RUNNER_TEMP/noite-app-contract-artifacts.json" | tail -n1)"
+          test -x "$bin"
+          # The explicit result line refuses a zero-test filter match: a
+          # renamed or silently dropped probe must fail the job, not pass it.
+          out="$(sudo bash -c \
+            'set -a; . "$1"; set +a; OUTER_NOITE_EDGE_APP_REQUIRED=1 exec "$2" "$3" --exact --ignored --nocapture' \
+            _ "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env" "$bin" real_wire_app_delivery 2>&1)" || {
+            printf '%s\n' "$out"
+            exit 1
+          }
+          printf '%s\n' "$out"
+          grep -Fq 'test real_wire_app_delivery ... ok' <<<"$out"
+      - name: Tear down the app fixture
+        if: always()
+        env:
+          OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-app-fixture
+        run: e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR" || true
+
   # Real Noite -> Outer publish gate (stack spec §4.6): a pinned hosted Noite
   # deploys through the real authenticated hook. Gated on its own variable so
   # the fast suite never needs Docker or a Noite image.

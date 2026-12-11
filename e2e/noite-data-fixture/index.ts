@@ -55,7 +55,7 @@ function html(body: string): Response {
 }
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/headers") {
       return Response.json({
@@ -64,6 +64,17 @@ export default {
         headers: Object.fromEntries(request.headers),
         cookie: request.headers.get("cookie"),
       });
+    }
+    // The app-path contract's positive D1 read. Only that probe calls this
+    // route, so the other lanes' default pages and crawls are unchanged.
+    if (url.pathname === "/d1") {
+      const row = await env.DB.prepare(
+        "SELECT note FROM data_probe WHERE id = 1",
+      ).first<{ note: string }>();
+      return Response.json(
+        { note: row?.note ?? "missing" },
+        { headers: { "cache-control": "no-store" } },
+      );
     }
     if (url.pathname === "/ws") {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {

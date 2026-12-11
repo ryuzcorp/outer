@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 # One-time real-wire Outer <-> Noite edge-auth fixture.
 #
-#   OUTER_NOITE_EDGE_IMAGE=<exact tag+digest> e2e/noite-edge-fixture.sh up
+#   OUTER_NOITE_EDGE_IMAGE=<exact tag+digest> \
+#     e2e/noite-edge-fixture.sh up [--bootstrap-only] [state-dir]
 #   e2e/noite-edge-fixture.sh down <state-dir>
 #
 # `up` starts a disposable Noite stack (unique compose project, ports and
 # volume) in the production profile (hosted tenancy, external ingress with the
-# strict loopback owner allowlist), bootstraps a service grant, deploys
-# e2e/noite-data-fixture, creates a preview target, asserts the live
-# `/ready` ingress proof, then writes <state-dir>/fixture.env:
+# strict loopback owner allowlist), bootstraps a service grant and asserts the
+# live `/ready` ingress proof. By default it then deploys
+# e2e/noite-data-fixture and creates a preview target.
+#
+# `up --bootstrap-only` skips that separate fixture app and preview: the
+# boot/ingress/service-grant setup is identical, but the instance starts with
+# no projects so a product test can create the one app it owns. It writes the
+# same common fixture.env fields plus OUTER_NOITE_EDGE_BOOTSTRAP_ONLY=1; the
+# default mode additionally writes _PROJECT / _SLUG / _PREVIEW_HOST.
 #
 #   OUTER_NOITE_EDGE_FIXTURE=1
 #   OUTER_EDGE_AUTH_SOCKET=<state-dir>/auth/edge.sock
@@ -18,7 +25,7 @@
 #   OUTER_NOITE_EDGE_GRANT_FILE=<service grant file, 0600>
 #   OUTER_NOITE_EDGE_EXPECT_BIND / _EXPECT_UID / _EXPECT_GID
 #   OUTER_NOITE_EDGE_CONNECTOR_SOCKET=<state-dir>/connector/connector.sock
-#   OUTER_NOITE_EDGE_BASE_DOMAIN / _HTTP / _PROJECT / _SLUG / _PREVIEW_HOST
+#   OUTER_NOITE_EDGE_BASE_DOMAIN / _HTTP
 #
 # The Rust contract test binds the socket, attests the real `/ready` proof
 # and drives the probes. The authority creates `auth/` 0700 inside the
@@ -29,12 +36,79 @@
 # defaulted or re-pinned.
 set -euo pipefail
 
-usage() { echo "usage: $0 up|down [state-dir]" >&2; exit 1; }
+usage() {
+  echo "usage: $0 up [--bootstrap-only] [state-dir] | down <state-dir>" >&2
+  exit 1
+}
 cmd="${1:-}"; shift || true
+bootstrap=0
+if [ "$cmd" = up ] && [ "${1:-}" = "--bootstrap-only" ]; then
+  bootstrap=1
+  shift
+fi
 state_dir="${1:-}"
 compose_file="$(dirname "$0")/noite-edge.compose.yml"
 seed="$(dirname "$0")/noite-data-seed.sh"
 fixture_dir="$(dirname "$0")/noite-data-fixture"
+
+# The activation proof: `/ready` must publish the live external-ingress owner
+# match in the same network namespace as this host. The contract tests
+# re-attest this themselves; failing here names the blocker before the Rust
+# run. Shared by the default and bootstrap-only modes.
+assert_ingress_proof() {
+  python3 - "$api_port" "$edge_port" "$owner" <<'PY'
+import json, os, sys, urllib.request
+api_port, edge_port, owner = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/ready", timeout=10) as res:
+    body = json.load(res)
+if not body.get("ok"):
+    sys.exit(f"noite /ready is not ok: {body.get('failing')}")
+if body.get("tenancy") != "hosted":
+    sys.exit(f"noite tenancy is {body.get('tenancy')!r}, not hosted")
+proof = body.get("edge_ingress") or {}
+if proof.get("mode") != "external" or proof.get("policy") != "owner-match":
+    sys.exit(f"noite edge_ingress is not the external owner match: {proof}")
+if proof.get("trusted_uid") != owner:
+    sys.exit(f"noite trusted_uid {proof.get('trusted_uid')} != authority uid {owner}")
+expected = f"127.0.0.1:{edge_port}"
+if proof.get("bind") != expected:
+    sys.exit(f"noite edge bind {proof.get('bind')!r} != {expected!r}")
+host_netns = str(os.stat("/proc/self/ns/net").st_ino)
+if proof.get("netns") != host_netns:
+    sys.exit(f"noite edge netns {proof.get('netns')!r} != authority netns {host_netns!r}")
+print(f"edge-fixture: ingress proof OK ({expected}, uid {owner}, netns {host_netns})", file=sys.stderr)
+PY
+}
+
+# The common state both modes share. The default mode appends its seeded
+# fixture app and preview hosts; bootstrap-only stops at the common fields.
+write_fixture_env() {
+  cat > "$state_dir/fixture.env" <<ENV
+OUTER_NOITE_EDGE_FIXTURE=1
+OUTER_NOITE_EDGE_REQUIRED=1
+OUTER_EDGE_AUTH_SOCKET=$state_dir/auth/edge.sock
+OUTER_EDGE_AUTH_SECRET=$secret
+OUTER_NOITE_EDGE_BASE_DOMAIN=$base_domain
+OUTER_NOITE_EDGE_HTTP=http://127.0.0.1:$edge_port
+OUTER_NOITE_EDGE_READY=http://127.0.0.1:${api_port}/ready
+OUTER_NOITE_EDGE_API=http://127.0.0.1:${api_port}
+OUTER_NOITE_EDGE_GRANT_FILE=$grant_file
+OUTER_NOITE_EDGE_EXPECT_BIND=127.0.0.1:$edge_port
+OUTER_NOITE_EDGE_EXPECT_UID=$owner
+OUTER_NOITE_EDGE_EXPECT_GID=$(id -g)
+OUTER_NOITE_EDGE_CONNECTOR_SOCKET=$state_dir/connector/connector.sock
+ENV
+  if [ "$bootstrap" = 1 ]; then
+    printf 'OUTER_NOITE_EDGE_BOOTSTRAP_ONLY=1\n' >> "$state_dir/fixture.env"
+  else
+    cat >> "$state_dir/fixture.env" <<ENV
+OUTER_NOITE_EDGE_PROJECT=$project_id
+OUTER_NOITE_EDGE_SLUG=$slug
+OUTER_NOITE_EDGE_PREVIEW_HOST=$preview_host
+ENV
+  fi
+  chmod 600 "$state_dir/fixture.env"
+}
 
 case "$cmd" in
   up)
@@ -113,6 +187,19 @@ case "$cmd" in
     umask 077
     printf '%s' "$bearer" > "$grant_file"
     chmod 600 "$grant_file"
+
+    # Bootstrap-only: the common boot/ingress/service-grant setup is done,
+    # but no fixture app, preview or project exists. A product test owns the
+    # one app it creates on this instance.
+    if [ "$bootstrap" = 1 ]; then
+      assert_ingress_proof
+      write_fixture_env
+      trap - EXIT
+      echo "fixture ready (bootstrap-only): $state_dir"
+      echo "source $state_dir/fixture.env"
+      echo "down: $0 down $state_dir"
+      exit 0
+    fi
 
     seed_out=$("$seed" "http://127.0.0.1:${api_port}" "$grant_file" "$fixture_dir")
     project_id=$(printf '%s\n' "$seed_out" | sed -n 's/^OUTER_NOITE_DATA_PROJECT=//p')
@@ -199,28 +286,7 @@ PY
     # owner match in the same network namespace as this host. The contract
     # test re-attests this itself; failing here names the blocker before the
     # Rust run.
-    python3 - "$api_port" "$edge_port" "$owner" <<'PY'
-import json, os, sys, urllib.request
-api_port, edge_port, owner = sys.argv[1], sys.argv[2], int(sys.argv[3])
-with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/ready", timeout=10) as res:
-    body = json.load(res)
-if not body.get("ok"):
-    sys.exit(f"noite /ready is not ok: {body.get('failing')}")
-if body.get("tenancy") != "hosted":
-    sys.exit(f"noite tenancy is {body.get('tenancy')!r}, not hosted")
-proof = body.get("edge_ingress") or {}
-if proof.get("mode") != "external" or proof.get("policy") != "owner-match":
-    sys.exit(f"noite edge_ingress is not the external owner match: {proof}")
-if proof.get("trusted_uid") != owner:
-    sys.exit(f"noite trusted_uid {proof.get('trusted_uid')} != authority uid {owner}")
-expected = f"127.0.0.1:{edge_port}"
-if proof.get("bind") != expected:
-    sys.exit(f"noite edge bind {proof.get('bind')!r} != {expected!r}")
-host_netns = str(os.stat("/proc/self/ns/net").st_ino)
-if proof.get("netns") != host_netns:
-    sys.exit(f"noite edge netns {proof.get('netns')!r} != authority netns {host_netns!r}")
-print(f"edge-fixture: ingress proof OK ({expected}, uid {owner}, netns {host_netns})", file=sys.stderr)
-PY
+    assert_ingress_proof
 
     # Route readiness: with the hook armed but no authority socket yet, the
     # routed preview host answers 503 (fail closed); an unknown host answers
@@ -238,25 +304,7 @@ PY
       exit 1
     fi
 
-    cat > "$state_dir/fixture.env" <<ENV
-OUTER_NOITE_EDGE_FIXTURE=1
-OUTER_NOITE_EDGE_REQUIRED=1
-OUTER_EDGE_AUTH_SOCKET=$state_dir/auth/edge.sock
-OUTER_EDGE_AUTH_SECRET=$secret
-OUTER_NOITE_EDGE_BASE_DOMAIN=$base_domain
-OUTER_NOITE_EDGE_HTTP=http://127.0.0.1:$edge_port
-OUTER_NOITE_EDGE_READY=http://127.0.0.1:${api_port}/ready
-OUTER_NOITE_EDGE_API=http://127.0.0.1:${api_port}
-OUTER_NOITE_EDGE_GRANT_FILE=$grant_file
-OUTER_NOITE_EDGE_EXPECT_BIND=127.0.0.1:$edge_port
-OUTER_NOITE_EDGE_EXPECT_UID=$owner
-OUTER_NOITE_EDGE_EXPECT_GID=$(id -g)
-OUTER_NOITE_EDGE_CONNECTOR_SOCKET=$state_dir/connector/connector.sock
-OUTER_NOITE_EDGE_PROJECT=$project_id
-OUTER_NOITE_EDGE_SLUG=$slug
-OUTER_NOITE_EDGE_PREVIEW_HOST=$preview_host
-ENV
-    chmod 600 "$state_dir/fixture.env"
+    write_fixture_env
     trap - EXIT
     echo "fixture ready: $state_dir"
     echo "source $state_dir/fixture.env"
