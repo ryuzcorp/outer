@@ -57,6 +57,23 @@ function html(body: string): Response {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    // Tenant-hit counter for the real-wire edge contract: record every
+    // request that reaches this worker in D1, except the counter read
+    // itself, so a test can prove a request never reached the tenant by
+    // comparing snapshots around it. Only the edge contract calls
+    // `/__hits`.
+    if (url.pathname === "/__hits") {
+      const row = await env.DB.prepare(
+        "SELECT COUNT(*) AS hits FROM hit_probe",
+      ).first<{ hits: number }>();
+      return Response.json(
+        { hits: row?.hits ?? 0 },
+        { headers: { "cache-control": "no-store" } },
+      );
+    }
+    await env.DB.prepare("INSERT INTO hit_probe (path) VALUES (?)")
+      .bind(url.pathname)
+      .run();
     if (url.pathname === "/headers") {
       return Response.json({
         method: request.method,
