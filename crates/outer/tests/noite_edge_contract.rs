@@ -772,6 +772,7 @@ impl Fixture {
             ))
             .bearer_auth(bearer.trim())
             .header("idempotency-key", format!("outer-edge-state-{state}-{seq}"))
+            .json(&serde_json::json!({ "state": state }))
             .send()
             .await
             .expect("noite state write");
