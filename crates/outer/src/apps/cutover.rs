@@ -209,6 +209,13 @@ pub enum MoveError {
     DestinationLost { phase: Phase },
     #[error("more than one destination project matches this operation; refusing to guess")]
     DestinationAmbiguous,
+    #[error("the outer.move=<operation> project {project_id:?} does not match this app: {detail}")]
+    DestinationIdentity { project_id: String, detail: String },
+    #[error(
+        "a held project already exists for this owner and slug but is not bound to this \
+         operation; refusing to adopt or recreate it: {detail}"
+    )]
+    DestinationUnbound { detail: String },
     #[error("the destination project id does not match the journal; refusing to import elsewhere")]
     DestinationMismatch,
     #[error("the import was refused ({code}): {message}")]
@@ -427,12 +434,12 @@ async fn run_move_claimed(
         .await?;
 
         let (created_project, created_op) =
-            ensure_recorded_destination(ctx, app, op, &next).await?;
+            ensure_recorded_destination(ctx, app, op, &next, true).await?;
         project = created_project;
         op = created_op;
     } else {
         let (recorded_project, recorded_op) =
-            ensure_recorded_destination(ctx, app, op, &current).await?;
+            ensure_recorded_destination(ctx, app, op, &current, false).await?;
         project = recorded_project;
         op = recorded_op;
 
@@ -469,13 +476,16 @@ async fn reload_operation(
 /// Ensure the held destination exists, is recorded with its exact project id
 /// and is still `held` for the current phase. This is the only place a held
 /// project create can happen; callers run it after the source checkpoint.
+/// `exact_operation_only` forbids the legacy owner+slug fallback for the new
+/// destination-less preparation branch.
 async fn ensure_recorded_destination(
     ctx: &MoveContext<'_>,
     app: &App,
     mut op: Operation,
     claim: &Claim,
+    exact_operation_only: bool,
 ) -> Result<(ProjectRef, Operation), MoveError> {
-    let (project, created) = ensure_destination(ctx, app, &op).await?;
+    let (project, created) = ensure_destination(ctx, app, &op, exact_operation_only).await?;
     let project_id = project
         .noite_project_id
         .clone()
@@ -585,6 +595,7 @@ async fn ensure_destination(
     ctx: &MoveContext<'_>,
     app: &App,
     op: &Operation,
+    exact_operation_only: bool,
 ) -> Result<(ProjectRef, bool), MoveError> {
     if let Some(id) = op.dest_project_id.as_deref() {
         return Ok((
@@ -597,24 +608,60 @@ async fn ensure_destination(
         ));
     }
     // A crash after create but before the id reached the journal leaves the
-    // operation label on the project; recover it by that label only.
+    // operation label on the project. Adopt only that exact label, and only
+    // when its owner/app/slug still match; any other owner+slug project is a
+    // different destination.
     let labelled = ctx
         .noite
-        .projects_by_label(&format!("outer.move={}", op.operation_id))
+        .projects_with_labels(&format!("outer.move={}", op.operation_id))
         .await?;
     match labelled.len() {
         1 => {
-            let project = labelled.into_iter().next().expect("one project");
-            require_held(ctx, &project).await?;
-            return Ok((project, true));
+            let entry = labelled.into_iter().next().expect("one project");
+            let project_id = entry.project.noite_project_id.clone().unwrap_or_default();
+            let owner = entry.labels.get("outer.owner").map(String::as_str);
+            let app_label = entry.labels.get("outer.app").map(String::as_str);
+            if owner != Some(app.owner_id.as_str())
+                || app_label != Some(app.id.as_str())
+                || entry.project.slug != app.slug
+                || entry.project.slug != op.slug
+            {
+                return Err(MoveError::DestinationIdentity {
+                    project_id,
+                    detail: format!(
+                        "labels owner={owner:?} app={app_label:?} slug={:?}; expected                          owner={:?} app={:?} slug={:?}",
+                        entry.project.slug, app.owner_id, app.id, app.slug
+                    ),
+                });
+            }
+            require_held(ctx, &entry.project).await?;
+            return Ok((entry.project, true));
         }
         n if n > 1 => return Err(MoveError::DestinationAmbiguous),
         _ => {}
     }
-    if op.phase != Phase::Started {
-        // Past `started`, try to adopt the destination an earlier attempt
-        // created before its id reached the journal. Adoption is allowed at
-        // every phase, but creation below only while no import has run.
+    if exact_operation_only {
+        // The forward checkpoint never falls back to an owner+slug match: the
+        // create may have succeeded with an unknown id, but only the exact
+        // operation label is evidence it belongs to this move. A same-owner
+        // project without that label is unbound or another operation's; fail
+        // closed rather than adopt it or create a duplicate slug.
+        let owner = ctx
+            .noite
+            .projects_by_label(&format!("outer.owner={}", app.owner_id))
+            .await?;
+        if let Some(project) = owner.into_iter().find(|project| project.slug == app.slug) {
+            return Err(MoveError::DestinationUnbound {
+                detail: format!(
+                    "project {:?} for owner {:?} and slug {:?} is not labelled                      outer.move={}",
+                    project.noite_project_id, app.owner_id, app.slug, op.operation_id
+                ),
+            });
+        }
+    } else if op.phase != Phase::Started {
+        // Legacy resume: adopt the destination an earlier attempt created
+        // before its id reached the journal. The new checkpoint branch above
+        // never reaches this path.
         let owner = ctx
             .noite
             .projects_by_label(&format!("outer.owner={}", app.owner_id))

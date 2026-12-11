@@ -77,6 +77,20 @@ impl Drop for FakeServer {
 
 impl Fake {
     async fn seed_project(&self, slug: &str, state: &str) -> String {
+        self.seed_project_with_labels(
+            slug,
+            state,
+            BTreeMap::from([("outer.move".to_string(), "seed".to_string())]),
+        )
+        .await
+    }
+
+    async fn seed_project_with_labels(
+        &self,
+        slug: &str,
+        state: &str,
+        labels: BTreeMap<String, String>,
+    ) -> String {
         let mut data = self.data.lock().await;
         data.next += 1;
         let id = format!("p-{}", data.next);
@@ -85,7 +99,7 @@ impl Fake {
             FakeProject {
                 id: id.clone(),
                 slug: slug.to_string(),
-                labels: BTreeMap::from([("outer.move".to_string(), "seed".to_string())]),
+                labels,
                 state: state.to_string(),
             },
         );
@@ -1892,4 +1906,147 @@ async fn a_foreign_live_owner_blocks_the_move_before_the_pin_or_create() {
     journal::release_claim(&fx.pool, &operation_id, &foreign)
         .await
         .unwrap();
+}
+
+async fn exported_and_pinned(fx: &Fixture) -> Operation {
+    let limits = limits();
+    let future = export_native_app(export_context(fx, &limits), &fx.app, &fx.cfg, None);
+    let (result, ()) = tokio::join!(future, complete_stop(&fx.pool, &fx.app.id, Some(0)));
+    result.unwrap();
+    let op = latest_operation(fx).await;
+    assert_eq!(op.phase, Phase::Exported);
+    let destination = fx.pin.view();
+    crate::apps::native_pin::pin_native_app(
+        crate::apps::native_pin::PinContext {
+            pool: &fx.pool,
+            source_store: &fx.source,
+            git: &fx.git,
+            secrets_key: &fx.secrets_key,
+            spool_dir: &fx.spool,
+        },
+        &fx.app,
+        &destination,
+        &fx.pin_store,
+        &op.operation_id,
+    )
+    .await
+    .unwrap();
+    op
+}
+
+#[tokio::test]
+async fn an_exact_operation_lost_create_response_resumes_without_recreating() {
+    let fx = fixture().await;
+    let op = exported_and_pinned(&fx).await;
+    let seeded = fx
+        .server
+        .fake
+        .seed_project_with_labels(
+            SLUG,
+            "held",
+            BTreeMap::from([
+                ("outer.owner".to_string(), fx.app.owner_id.clone()),
+                ("outer.app".to_string(), fx.app.id.clone()),
+                ("outer.move".to_string(), op.operation_id.clone()),
+            ]),
+        )
+        .await;
+    let pins_before = fx.pin_store.memory_state().lock().unwrap().puts;
+    let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = move_app(
+        context(&fx),
+        &mut app,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.phase, Phase::Completed);
+    assert_eq!(
+        report.destination_project_id.as_deref(),
+        Some(seeded.as_str()),
+        "the exact outer.move project is adopted"
+    );
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0, "no second destination is created");
+    assert_eq!(snap.import_paths, vec![seeded.clone()]);
+    assert_eq!(
+        snap.projects.get(&seeded).unwrap().state,
+        "active",
+        "the adopted project is activated, not hijacked"
+    );
+    assert_eq!(
+        fx.pin_store.memory_state().lock().unwrap().puts,
+        pins_before,
+        "the same pin is verified rather than copied again"
+    );
+    assert!(
+        pin_effect(&fx, &op.operation_id).await.is_some(),
+        "the job still records the verified pin manifest"
+    );
+}
+
+async fn assert_unbound_same_owner_and_slug_is_refused(bound: Option<&str>) {
+    let fx = fixture().await;
+    let op = exported_and_pinned(&fx).await;
+    let mut labels = BTreeMap::from([
+        ("outer.owner".to_string(), fx.app.owner_id.clone()),
+        ("outer.app".to_string(), fx.app.id.clone()),
+    ]);
+    if let Some(other) = bound {
+        labels.insert("outer.move".to_string(), other.to_string());
+    }
+    let seeded = fx
+        .server
+        .fake
+        .seed_project_with_labels(SLUG, "held", labels)
+        .await;
+    let pins_before = fx.pin_store.memory_state().lock().unwrap().puts;
+    let mut app = crate::apps::get_by_slug(&fx.pool, SLUG)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = move_app(
+        context(&fx),
+        &mut app,
+        &MoveRequest {
+            operation: Some(op.operation_id.clone()),
+            expect_host: Some(HOST.to_string()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, MoveError::DestinationUnbound { .. }),
+        "{error}"
+    );
+    let snap = fx.server.fake.snapshot().await;
+    assert_eq!(snap.create_calls, 0, "a duplicate slug is never created");
+    assert_eq!(snap.import_calls, 0, "the other project is never imported");
+    assert_eq!(
+        snap.projects.get(&seeded).unwrap().state,
+        "held",
+        "the other project is left untouched"
+    );
+    assert_eq!(
+        fx.pin_store.memory_state().lock().unwrap().puts,
+        pins_before
+    );
+    let stored = latest_operation(&fx).await;
+    assert!(stored.dest_project_id.is_none());
+}
+
+#[tokio::test]
+async fn a_same_owner_and_slug_project_bound_to_another_move_is_never_adopted() {
+    assert_unbound_same_owner_and_slug_is_refused(Some("another-operation")).await;
+}
+
+#[tokio::test]
+async fn a_same_owner_and_slug_project_without_a_move_label_is_never_adopted() {
+    assert_unbound_same_owner_and_slug_is_refused(None).await;
 }
