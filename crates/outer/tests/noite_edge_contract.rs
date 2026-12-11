@@ -10,7 +10,10 @@
 //!
 //! Two transport lanes share that fixture:
 //!   - `real_wire_edge_auth_contract` drives Noite's edge directly over TCP
-//!     as the fixture uid (the runner), covering the full gate policy.
+//!     as the fixture uid (the runner), covering the full gate policy and,
+//!     in probe 10, the direct-look wire: a real minted one-time token
+//!     renders once with the console recorder, replay is gated, and
+//!     invalid/expired/suspended/held presentations are refused.
 //!   - `real_wire_unix_connector_transport` runs as root and proves only the
 //!     transport: root Outer's `EdgeHttpClient` -> verified Unix socket ->
 //!     the real `outer edge-connector` CLI as the non-root trusted uid ->
@@ -755,6 +758,10 @@ impl Fixture {
     /// PUT one Noite project state through the real API with the fixture's
     /// service grant (`instance:state`). Returns once accepted.
     async fn noite_set_state(&self, state: &str) {
+        // A fresh key per call: a repeated state value (held -> active ->
+        // held) must re-apply, never replay an earlier idempotent answer.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let bearer = std::fs::read_to_string(&self.grant_file).expect("grant file");
         let res = self
             .client
@@ -764,8 +771,7 @@ impl Fixture {
                 self.project_id
             ))
             .bearer_auth(bearer.trim())
-            .header("idempotency-key", format!("outer-edge-crawl-state-{state}"))
-            .json(&serde_json::json!({ "state": state }))
+            .header("idempotency-key", format!("outer-edge-state-{state}-{seq}"))
             .send()
             .await
             .expect("noite state write");
@@ -799,6 +805,90 @@ impl Fixture {
         }
         panic!("host {host} never answered {want}; last {last}");
     }
+    /// Mint one real one-time Noite look token through the supported
+    /// grant flow (`project:read` grant, then `POST .../look-tokens`),
+    /// exactly as `look_at_app`'s hosted branch does. The raw token is
+    /// returned once and never logged by this helper.
+    async fn mint_look_token(&self, ttl_secs: Option<u64>) -> String {
+        let service = std::fs::read_to_string(&self.grant_file).expect("grant file");
+        let api = self.noite_api.trim_end_matches('/');
+        let res = self
+            .client
+            .post(format!("{api}/v2/grants"))
+            .bearer_auth(service.trim())
+            .json(&serde_json::json!({
+                "projectId": self.project_id,
+                "scopes": ["project:read"],
+                "ttlSecs": 900,
+                "label": "ci:edge-look",
+            }))
+            .send()
+            .await
+            .expect("look grant mint");
+        let status = res.status();
+        let body: serde_json::Value = res.json().await.expect("look grant body");
+        assert!(
+            status.is_success(),
+            "look grant mint refused: {status} {body}"
+        );
+        let bearer = body["bearer"].as_str().expect("look grant bearer");
+        let mut mint = serde_json::json!({});
+        if let Some(ttl) = ttl_secs {
+            mint["ttlSecs"] = serde_json::json!(ttl);
+        }
+        let res = self
+            .client
+            .post(format!("{api}/v2/projects/{}/look-tokens", self.project_id))
+            .bearer_auth(bearer)
+            .json(&mint)
+            .send()
+            .await
+            .expect("look token mint");
+        let status = res.status();
+        let body: serde_json::Value = res.json().await.expect("look token body");
+        assert!(
+            status.is_success(),
+            "look token mint refused: {status} {}",
+            body["error"].as_str().unwrap_or("error body")
+        );
+        body["token"]
+            .as_str()
+            .expect("look token mint returns the raw token")
+            .to_string()
+    }
+}
+
+/// A consumed look token rendered real fleet HTML: the fixture content is
+/// present, the injected recorder snippet and its `#__outer_look` data
+/// element are present, and Outer's own capture parser parses the element.
+fn assert_look_rendered(status: reqwest::StatusCode, body: &[u8]) {
+    assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(body));
+    let html = body_text(body);
+    assert!(html.contains("outer data fixture"), "fleet content: {html}");
+    assert!(
+        html.contains("__outerLook"),
+        "recorder snippet present: {html}"
+    );
+    let capture =
+        outer::browser::parse_look_capture(&html).expect("the recorder data element must parse");
+    assert!(
+        capture.console.is_empty() && capture.failed.is_empty(),
+        "the wire capture starts empty (the browser fills it): {capture:?}"
+    );
+}
+
+/// A refused look presentation served no fleet content and injected no
+/// recorder: neither the fixture page nor any recorder marker may appear.
+fn assert_look_denied(body: &[u8]) {
+    let html = body_text(body);
+    assert!(
+        !html.contains("outer data fixture"),
+        "denied look must not serve fleet content: {html}"
+    );
+    assert!(
+        !html.contains("__outer_look") && !html.contains("__outerLook"),
+        "denied look must not inject the recorder: {html}"
+    );
 }
 
 fn set_cookie(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
@@ -1978,8 +2068,265 @@ async fn real_wire_edge_auth_contract() {
     assert!(!body_text(&body).contains("outer data fixture"));
     f.assert_no_crawl_evidence("app-absent", 16_000, "ok").await;
 
+    // 10. Direct look over the real wire: a real one-time Noite look token
+    //     (minted through the supported grant flow) presented as
+    //     X-Noite-Look admits exactly one request through the real Caddy
+    //     edge and Outer's signed decision server — past the PIN gate on an
+    //     active app and past the state page on a held one — arms the
+    //     console recorder on the fleet HTML, and is spent on replay.
+    //     Tenant-hit snapshots are taken only while the counter is
+    //     readable (open gate, active Noite state, unheld Outer row);
+    //     between readable snapshots exactly the rendered looks may add
+    //     one fleet hit each, and every denied look adds none.
+    let hits_at_look_start = f.tenant_hits().await;
+
+    // 10a. Active PIN-gated app: one valid token renders fleet content
+    //      once, bypassing only the PIN gate, with the recorder injected;
+    //      the credential never reaches the fleet, and replay meets the
+    //      gate again with no fleet content and no recorder.
+    f.set_gate("pin", Some(PIN), false).await;
+    let token = f.mint_look_token(None).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", &token)],
+            None,
+        )
+        .await;
+    assert_look_rendered(status, &body);
+    assert!(
+        !body_text(&body).contains(&token),
+        "the look credential must be stripped before the fleet"
+    );
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", &token)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "played-out look token"
+    );
+    assert!(body_text(&body).contains("This app is private"));
+    assert_look_denied(&body);
+    f.set_gate("open", None, false).await;
+    assert_eq!(
+        f.tenant_hits().await,
+        hits_at_look_start + 1,
+        "the valid look rendered exactly once; its replay never reached the fleet"
+    );
+
+    // 10b. An unknown token and an expired token bypass nothing and inject
+    //      nothing: both meet the same PIN gate, and neither adds a hit.
+    let hits_before_bad_looks = f.tenant_hits().await;
+    f.set_gate("pin", Some(PIN), false).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", "invalid-token-not-minted-00000")],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "invalid look token"
+    );
+    assert_look_denied(&body);
+    let expired = f.mint_look_token(Some(1)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", &expired)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "expired look token"
+    );
+    assert_look_denied(&body);
+    f.set_gate("open", None, false).await;
+    assert_eq!(
+        f.tenant_hits().await,
+        hits_before_bad_looks,
+        "invalid and expired look tokens never reached the fleet"
+    );
+
+    // 10c. Held on both layers (Noite state page, Outer moderation held):
+    //      without a token the edge serves its state page before any hook
+    //      or fleet hop; one valid token renders the fleet content with
+    //      the recorder, past both holds.
+    let hits_before_held = f.tenant_hits().await;
+    f.set_moderation("held").await;
+    f.noite_set_state("held").await;
+    let state_body = f
+        .wait_edge_status(&f.host, reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        .await;
+    assert!(state_body.contains("On hold"), "{state_body}");
+    assert_look_denied(state_body.as_bytes());
+    let (status, _, body) = f.get(&f.host, "/").await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body_text(&body).contains("On hold"));
+    assert_look_denied(&body);
+    let token = f.mint_look_token(None).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", &token)],
+            None,
+        )
+        .await;
+    assert_look_rendered(status, &body);
+    f.set_moderation("ok").await;
+    f.noite_set_state("active").await;
+    f.wait_edge_status(&f.host, reqwest::StatusCode::OK).await;
+    assert_eq!(
+        f.tenant_hits().await,
+        hits_before_held + 1,
+        "only the tokened held look reached the fleet"
+    );
+
+    // 10d. Suspended and expired Noite states never admit and never
+    //      consume: the token presented there still renders once the
+    //      project is active again (and is spent by that presentation).
+    let hits_before_suspended = f.tenant_hits().await;
+    f.set_gate("pin", Some(PIN), false).await;
+    for (state, want, title) in [
+        (
+            "suspended",
+            reqwest::StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+            "Suspended",
+        ),
+        ("expired", reqwest::StatusCode::GONE, "Expired"),
+    ] {
+        f.noite_set_state(state).await;
+        let page = f.wait_edge_status(&f.host, want).await;
+        assert!(page.contains(title), "{state}: {page}");
+        assert_look_denied(page.as_bytes());
+        let token = f.mint_look_token(None).await;
+        let (status, _, body) = f
+            .request(
+                reqwest::Method::GET,
+                &f.host,
+                "/",
+                &[("x-noite-look", &token)],
+                None,
+            )
+            .await;
+        assert_eq!(status, want, "{state} must not admit a look");
+        assert_look_denied(&body);
+        f.noite_set_state("active").await;
+        // The PIN gate answering again proves the route is live; the
+        // suspended/expired presentation above spent nothing.
+        f.wait_edge_status(&f.host, reqwest::StatusCode::UNAUTHORIZED)
+            .await;
+        let (status, _, body) = f
+            .request(
+                reqwest::Method::GET,
+                &f.host,
+                "/",
+                &[("x-noite-look", &token)],
+                None,
+            )
+            .await;
+        assert_look_rendered(status, &body);
+        let (status, _, body) = f
+            .request(
+                reqwest::Method::GET,
+                &f.host,
+                "/",
+                &[("x-noite-look", &token)],
+                None,
+            )
+            .await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{state} token spent on render"
+        );
+        assert_look_denied(&body);
+    }
+    f.set_gate("open", None, false).await;
+    assert_eq!(
+        f.tenant_hits().await,
+        hits_before_suspended + 2,
+        "one rendered look per restored state; suspended/expired presentations hit no fleet"
+    );
+
+    // 10e. Outer-side suspension and expiry still refuse a consumed look:
+    //      the edge admits and signs, Outer's decision denies, and no
+    //      fleet content or recorder is served.
+    let hits_before_outer_denials = f.tenant_hits().await;
+    f.set_moderation("suspended").await;
+    let token = f.mint_look_token(None).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", &token)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "look into a suspended app"
+    );
+    assert_look_denied(&body);
+    f.set_moderation("ok").await;
+    sqlx::query("UPDATE app SET expired_at = 1000 WHERE id = 'app-edge'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let token = f.mint_look_token(None).await;
+    let (status, _, body) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("x-noite-look", &token)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "look into an expired app"
+    );
+    assert_look_denied(&body);
+    sqlx::query("UPDATE app SET expired_at = NULL WHERE id = 'app-edge'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.tenant_hits().await,
+        hits_before_outer_denials,
+        "denied Outer-side looks never reached the fleet"
+    );
+    f.set_gate("open", None, false).await;
+    f.set_state("running").await;
+    f.set_moderation("ok").await;
+    f.wait_edge_status(&f.host, reqwest::StatusCode::OK).await;
+
     println!(
-        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, paired report GET/POST (one queued row, no tenant hit), PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache, hosted crawl pass/no-evidence OK",
+        "edge-auth contract: ingress proof (bind={}, uid={}) public/held, paired report GET/POST (one queued row, no tenant hit), PIN+age, flat preview={}, canonical, bounded, trusted IP, WS, private cache, hosted crawl pass/no-evidence, direct look (PIN render+recorder+replay gate, invalid/expired refused, held render vs state page, suspended/expired no-consume, Outer suspended/expired denied) OK",
         f.expected_bind, f.trusted_uid, f.preview_host
     );
 }
