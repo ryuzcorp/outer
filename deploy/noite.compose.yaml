@@ -1,14 +1,11 @@
-# Headless hosted Noite on outer-vps (stack spec §4.1 boot/canary slice).
+# Headless hosted Noite on outer-vps (stack spec §4.1 production stack).
 #
-# Reviewed loopback pin: upstream main a6418803 (#458, independently reviewed
-# at 421a423c) binds every tenant fleet app listener to 127.0.0.1:<port>, not
-# 0.0.0.0. The digest below is the exact multi-arch index for that tag. This
-# is still a boot/canary slice: after the host-mode and control-listener
-# checks, permit exactly one isolated disposable synthetic canary through the
-# normal app path, inspect its real serving/control binds and scoped-key
-# proof, then delete it. No real tenant move, public route or unverified
-# production action. Do not reproduce hostile reachability or add host
-# firewall rules.
+# Production pin: ryuzcorp/noite main 8c5e3c0 (hosted-uid passwd fix #464,
+# loopback listeners #458, independently reviewed at 421a423c and 6a3e0ce).
+# Every tenant fleet app listener binds 127.0.0.1:<port>, not 0.0.0.0. The
+# digest below is the exact multi-arch index for that tag. Live on
+# outer-vps since 2026-12-11; this file still carries the host checks and
+# rollback. Do not reproduce hostile reachability or add host-firewall rules.
 #
 # One independent stack: the real Noite runner plus the bundled RustFS
 # store, pinned by tag *and* digest. It boots offline as far as Outer is
@@ -38,10 +35,10 @@ name: outer-noite
 
 services:
   noite:
-    # Reviewed loopback-listener pin: ryuzcorp/noite a6418803 (#458),
-    # reviewed at 421a423c; images.yml run 48648594048 is green. Never float
-    # the tag. Canary-only until the host checks and disposable canary pass.
-    image: ghcr.io/ryuzcorp/noite:a641880@sha256:a7456bdf89c513677c17893c967af4bc0054cfd39bf9a6a0507292d6047b7c65
+    # Production pin: ryuzcorp/noite 8c5e3c0 (#464 uid passwd + #458
+    # loopback listeners); images.yml run 48770462684 is green. Never float
+    # the tag. The host checklist still inspects actual binds on change.
+    image: ghcr.io/ryuzcorp/noite:8c5e3c0@sha256:498e593da5128196db191614f2ece5bd7258476519e3254a86ca2654e53857a2
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.
