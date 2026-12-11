@@ -195,19 +195,15 @@ jobs:
           rm -f /tmp/outer-ci-noite-grant
 
   # Real-wire Outer <-> Noite edge-authorization lane (stack spec §4.5).
-  # Held until the exact Noite image carrying the v2 hook is green: the
-  # image comes from a repository variable, never a floating tag, and the
-  # existing pinned contract stack above is unchanged. The job starts the
-  # disposable stack, lets the Rust test bind the protected socket and drive
-  # HTTP/WS through the real Caddy edge, then tears it down.
+  # Review the exact Noite build alongside the probes that depend on it.
+  # A mutable repository variable can race unrelated PRs and main pushes.
   noite-edge-contract:
-    if: ${{ vars.OUTER_NOITE_EDGE_IMAGE != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ${{ vars.OUTER_NOITE_EDGE_IMAGE }}
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:f356806@sha256:eb18a3e1499868da9f5aeade503e95e7e4b20d242ae5d4a51d4d9dbd02ce4cb6
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
