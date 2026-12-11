@@ -10742,6 +10742,126 @@ async fn failed_hosted_create_cleans_the_project_and_retries() {
     );
 }
 
+/// An owner delete admitted while a hosted create is provisioning wins the
+/// lifecycle compare: the create records no project id, removes the project
+/// it just created and never seeds. The purge-owned row is left to the
+/// owner's same delete retry, which finishes the suspended operation.
+#[tokio::test]
+async fn hosted_create_stops_when_a_purge_admits_mid_provision() {
+    let (mut state, _) = setup().await;
+    let email = "ana@example.com";
+    let token = api_key_for(&state, email).await;
+    let account_id = crate::apps::ensure_account(&state.pool, email)
+        .await
+        .unwrap();
+    let stub = crate::platform::noite_stub::spawn().await;
+    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
+        &stub.base,
+        vec![account_id],
+    ));
+    stub.state.pause_next_project();
+    let create = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "hosted-purge", "wait": false}),
+    );
+    let (response, operation) = tokio::join!(create, async {
+        stub.state.wait_project_paused().await;
+        let app = crate::apps::get_by_slug(&state.pool, "hosted-purge")
+            .await
+            .unwrap()
+            .expect("the create claims the row before provisioning");
+        let operation = crate::apps::lifecycle::admit(
+            &state.pool,
+            &app.id,
+            "hosted-purge",
+            crate::apps::lifecycle::Kind::Purge,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        stub.state.release_project();
+        operation
+    });
+    let (_, body) = response;
+    assert!(
+        result(&body)["isError"].as_bool().unwrap_or(false),
+        "the create must stop once the purge owns the row: {body}"
+    );
+    assert_eq!(stub.state.commits(), 0, "the seed never committed");
+    assert_eq!(
+        stub.state.deleted().await,
+        vec!["h-1".to_string()],
+        "the create removes the project it created for the lost row"
+    );
+    let app = crate::apps::get_by_slug(&state.pool, "hosted-purge")
+        .await
+        .unwrap()
+        .expect("the purge keeps the row for its delete retry");
+    let admitted: Option<String> =
+        sqlx::query_scalar("SELECT lifecycle_operation_id FROM app WHERE id = ?1")
+            .bind(&app.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(admitted.as_deref(), Some(operation.operation_id.as_str()));
+    assert_eq!(
+        app.noite_project_id, None,
+        "the lifecycle compare refused the late row write"
+    );
+
+    // The suspended purge is reclaimable: the same delete resumes it and
+    // removes the row (the project is already gone, and the retry tolerates
+    // its absence).
+    let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
+        .lock_owned()
+        .await;
+    wait_for_leases(&state.pool, &app.id).await;
+    let deps = crate::apps::delete::DeleteDeps {
+        pool: &state.pool,
+        store: &state.store,
+        git: &state.git,
+        sync: &state.sync,
+        fleets: None,
+        noite: state.noite.as_ref(),
+    };
+    crate::apps::delete::delete_app(
+        &deps,
+        &state.delete_cfg,
+        "hosted-purge",
+        "hosted-purge",
+        crate::apps::delete::DeleteLocks {
+            deploy: &deploy,
+            rollback: None,
+            wake: None,
+        },
+    )
+    .await
+    .expect("the same delete retry finishes the suspended purge");
+    assert!(crate::apps::get_by_slug(&state.pool, "hosted-purge")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Wait out the off-path release a dropped write lease schedules (see
+/// `WriteLeaseGuard::drop`), so the delete retry sees no seed in flight.
+async fn wait_for_leases(pool: &sqlx::SqlitePool, app_id: &str) {
+    for _ in 0..200 {
+        if crate::apps::migration::active_lease_count(pool, app_id)
+            .await
+            .unwrap()
+            == 0
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("the seed's write lease did not drain");
+}
+
 /// Two simultaneous hosted creates of one slug claim the row once: only the
 /// winner provisions, so exactly one project exists and the loser is a
 /// retryable `slug_taken` refusal, never a second project.

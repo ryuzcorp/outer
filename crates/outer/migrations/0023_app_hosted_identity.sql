@@ -1,18 +1,23 @@
 -- no-transaction
 --
--- Hosted apps have no Outer execution identity (stack spec §4, §6).
+-- New hosted apps have no Outer execution identity (stack spec §4, §6).
 --
 -- `app.uid`, `app.port` and `app.internal_port` are the native fleet's
 -- execution identity: a Unix uid in OUTER_APP_UID_RANGE and two loopback
--- ports. A `platform = 'noite'` row runs entirely on Noite and never uses
--- them, yet the old `uid INTEGER NOT NULL` made every hosted create take a
--- slot from the 1,024-uid native range, so the whole product hit
--- `Capacity { resource: "uids" }` at the 1,025th app (G11 in the native
+-- ports. A `platform = 'noite'` row created now runs entirely on Noite and
+-- never uses them, yet the old `uid INTEGER NOT NULL` made every hosted
+-- create take a slot from the 1,024-uid native range, so the whole product
+-- hit `Capacity { resource: "uids" }` at the 1,025th app (G11 in the native
 -- deletion map).
 --
 -- Relax `uid` to nullable (its UNIQUE index keeps native uids unique;
--- SQLite allows many NULLs in a UNIQUE column) and NULL out the identity
--- of every existing hosted row, freeing the range those rows held.
+-- SQLite allows many NULLs in a UNIQUE column) so the hosted create can
+-- insert a row with no identity. Every existing row is copied unchanged:
+-- hosted rows from before this migration, including a native source an
+-- in-flight move adopted on Noite, keep the uid and ports they were created
+-- with. A rollback can still restore that identity, and the freed-range
+-- accounting is the create paths' (native rows allocate, hosted creates
+-- insert NULL), never a backfill.
 --
 -- SQLite cannot drop a NOT NULL constraint in place, so this is the one
 -- table rebuild in this repo's migration history. It follows
@@ -28,11 +33,12 @@
 -- BEGIN/COMMIT keeps the rebuild atomic, and a failure rolls the whole
 -- transaction back and leaves the connection's foreign_keys restored below.
 --
--- Eligibility (native rows keep a uid) is not a CHECK constraint yet: the
--- phase-4 mover flips a live native row to `noite` before clearing its
--- identity, so the invariant is enforced by the create paths, not the
--- schema. Once native rows are gone (§7 phase 4) the columns can be
--- dropped in one additive migration.
+-- Eligibility (a native row has a uid; only a hosted create inserts NULL)
+-- is not a CHECK constraint: the phase-4 mover flips a live native row to
+-- `noite` while it keeps its identity until rollback can no longer select
+-- it, so the invariant is enforced by the create paths, not the schema.
+-- Once native rows are gone (§7 phase 4) the columns can be dropped in one
+-- additive migration.
 
 PRAGMA foreign_keys = OFF;
 PRAGMA legacy_alter_table = ON;
@@ -84,11 +90,6 @@ CREATE TABLE app_new (
 );
 
 INSERT INTO app_new SELECT * FROM app;
-
--- Hosted rows never took part in fleet allocation; clearing their identity
--- returns every uid and port they held to the native ranges.
-UPDATE app_new SET uid = NULL, port = NULL, internal_port = NULL
-WHERE platform = 'noite';
 
 DROP TABLE app;
 ALTER TABLE app_new RENAME TO app;

@@ -28,6 +28,9 @@ pub(crate) struct StubState {
     commits: AtomicUsize,
     deleted: tokio::sync::Mutex<Vec<String>>,
     fail_commits: AtomicBool,
+    pause_next_project: AtomicBool,
+    project_reached: tokio::sync::Notify,
+    project_release: tokio::sync::Notify,
 }
 
 impl StubState {
@@ -54,6 +57,23 @@ impl StubState {
     /// Let commits succeed again (a retry after a failed create).
     pub(crate) fn allow_commits(&self) {
         self.fail_commits.store(false, Ordering::SeqCst);
+    }
+
+    /// Hold the next project create inside its handler, so a test can admit
+    /// a lifecycle operation while the create is provisioning and its seed
+    /// lease is held.
+    pub(crate) fn pause_next_project(&self) {
+        self.pause_next_project.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolve once the paused project create is in its handler.
+    pub(crate) async fn wait_project_paused(&self) {
+        self.project_reached.notified().await;
+    }
+
+    /// Let the paused project create answer.
+    pub(crate) fn release_project(&self) {
+        self.project_release.notify_one();
     }
 }
 
@@ -112,6 +132,10 @@ async fn grant() -> impl IntoResponse {
 }
 
 async fn create_project(State(state): State<Arc<StubState>>) -> impl IntoResponse {
+    if state.pause_next_project.swap(false, Ordering::SeqCst) {
+        state.project_reached.notify_one();
+        state.project_release.notified().await;
+    }
     state.projects_created.fetch_add(1, Ordering::SeqCst);
     // Every stub project is `h-1`: one create per test, so the id only has
     // to be stable across the seed and the deploy join.

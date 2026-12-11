@@ -806,6 +806,19 @@ pub async fn switch_to_native(
     data_dir: &std::path::Path,
     app: &mut crate::apps::App,
 ) -> anyhow::Result<()> {
+    // First read-only check, before the hosted env read, lifecycle admission
+    // or project delete: a hosted row created since migration 0023 has no
+    // native uid/port, and a native row without them cannot wake or deploy.
+    // This path has no allocation policy, so it refuses instead of inventing
+    // an identity; the row, its hosted id and the in-memory copy stay as
+    // they were. A hosted row created before the migration (or adopted by a
+    // move) still carries its identity and is unaffected.
+    if app.native_identity().is_err() {
+        anyhow::bail!(
+            "{:?} is hosted with no native uid/port, so switching it back would leave a native row without an execution identity; the switch is refused (a move that allocates one belongs to the phase-4 mover)",
+            app.slug
+        );
+    }
     // Read-only preflight before admission: a missing client or sealed hosted
     // env refuses without creating a lifecycle row. Only the hosted delete
     // below is an effect.
@@ -1158,11 +1171,15 @@ fn seed_key(app_id: &str, message: &str, batch: usize) -> String {
 /// with no native uid or ports and calls this before seeding; the phase-4
 /// mover also calls it on an existing native row being switched. Either
 /// way, on success the row names the hosted project id. The create carries
-/// `outer.owner` plus a deterministic idempotency key, so a retry after a
-/// crash adopts the project the first attempt created; the `outer.app`
-/// label is then set to the app id (spec §4.3), which names the row for
-/// label-filtered lookups. Callers run this inside their seed-failure
-/// cleanup: any error removes the row again and the slug stays claimable.
+/// `outer.owner` plus an idempotency key derived from the owner and slug
+/// (`outer-create-{owner}-{slug}`), so a retry after a crash adopts the
+/// project the first attempt created; the `outer.app` label is then set to
+/// the app id (spec §4.3), which names the row for label-filtered lookups.
+/// The pointer write compares `migration_state` and
+/// `lifecycle_operation_id` in one statement: a row a delete, rename or
+/// fence already owns refuses the write and the just-created project is
+/// removed. Callers wrap this in their seed-failure cleanup: any error
+/// removes the row again and the slug stays claimable.
 pub async fn provision_dogfood_project(
     pool: &SqlitePool,
     noite: &NoitePlatform,
@@ -1237,18 +1254,28 @@ pub async fn provision_dogfood_project(
     .apply_plan_limits(&plan, visibility, always_on)
     .await
     .map_err(|err| anyhow::anyhow!("applying the hosted project's initial limits: {err:#}"))?;
-    let updated =
-        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ?1 WHERE id = ?2")
-            .bind(project.noite_project_id.as_deref())
-            .bind(&app.id)
-            .execute(pool)
-            .await?;
+    // Record the hosted id on the row with the same compare a lifecycle
+    // admission makes: only while the app is open. A Purge (or rename)
+    // admitted while provisioning waited holds `lifecycle_operation_id`, so
+    // this write loses and the just-created project is removed below: the
+    // create never records a hosted project under a row the owner is
+    // deleting, and the seed that follows never starts. When the write wins
+    // first, a purge admitted afterwards reads the committed id and deletes
+    // the project with the row.
+    let updated = sqlx::query(
+        "UPDATE app SET platform = 'noite', noite_project_id = ?1 \
+         WHERE id = ?2 AND migration_state = 'none' AND lifecycle_operation_id IS NULL",
+    )
+    .bind(project.noite_project_id.as_deref())
+    .bind(&app.id)
+    .execute(pool)
+    .await?;
     if updated.rows_affected() != 1 {
-        // The row went away mid-provision (the owner deleted the
-        // still-native app): the just-created hosted project would orphan,
-        // so remove it by the in-memory id the row no longer carries, then
-        // fail. A delete failure warns loudly with the id for manual
-        // deletion — same ownership as `cleanup_hosted_project`.
+        // The row went away, was fenced, or is owned by a lifecycle
+        // operation mid-provision: the just-created hosted project would
+        // orphan, so remove it by the in-memory id the row no longer
+        // carries, then fail. A delete failure warns loudly with the id for
+        // manual deletion — same ownership as `cleanup_hosted_project`.
         let orphan = ProjectRef {
             app_id: app.id.clone(),
             slug: app.slug.clone(),
@@ -1260,13 +1287,24 @@ pub async fn provision_dogfood_project(
             Err(err) => tracing::warn!(
                 slug = %app.slug,
                 error = %format!("{err:#}"),
-                "provisioned hosted project {hosted_id:?} for a deleted app and could not remove it; delete it manually"
+                "provisioned hosted project {hosted_id:?} for an app that is gone or lifecycle-owned and could not remove it; delete it manually"
             ),
         }
-        anyhow::bail!(
-            "app {:?} vanished mid-provision; the hosted project was removed",
-            app.slug
-        );
+        let current: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT migration_state, lifecycle_operation_id FROM app WHERE id = ?1")
+                .bind(&app.id)
+                .fetch_optional(pool)
+                .await?;
+        match current {
+            None => anyhow::bail!(
+                "app {:?} vanished mid-provision; the hosted project was removed",
+                app.slug
+            ),
+            Some((state, lifecycle)) => anyhow::bail!(
+                "app {:?} is no longer open mid-provision (migration_state {state:?}, lifecycle operation {lifecycle:?}); the hosted project was removed",
+                app.slug
+            ),
+        }
     }
     // Snapshot the owner for usage that may land after the app is deleted.
     crate::platform::usage::sync_project_owner(pool, &app.id, crate::apps::now_ms()).await?;
@@ -1465,6 +1503,68 @@ mod tests {
             .unwrap();
         assert_eq!(row.platform, PlatformKind::Native);
         assert_eq!(row.noite_project_id, None);
+    }
+
+    /// A hosted row created under this schema has no native identity and this
+    /// command has no allocation policy: it refuses as the first read-only
+    /// check, before reading hosted env, admitting a lifecycle operation or
+    /// deleting the project. A row that names a project and one that names
+    /// none both keep their state and send nothing to Noite.
+    #[tokio::test]
+    async fn switch_to_native_refuses_a_hosted_row_without_native_identity() {
+        let (dir, pool) = setup().await;
+        let owner = crate::apps::ensure_account(&pool, "ana@example.com")
+            .await
+            .unwrap();
+        let deleted = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let api_base = stub_noite(deleted.clone(), "[]").await;
+        let noite = NoitePlatform::for_tests(&api_base);
+
+        for (slug, hosted_id) in [("mapped", Some("h-1")), ("bare", None)] {
+            let mut app =
+                crate::apps::create_hosted(&pool, &owner, slug, None, crate::limits::app_limit(""))
+                    .await
+                    .unwrap();
+            assert!(
+                app.native_identity().is_err(),
+                "hosted create took no uid/port"
+            );
+            sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = ?1 WHERE id = ?2")
+                .bind(hosted_id)
+                .bind(&app.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            app = crate::apps::get_by_slug(&pool, slug)
+                .await
+                .unwrap()
+                .unwrap();
+            let err = switch_to_native(&pool, Some(&noite), dir.path(), &mut app)
+                .await
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("no native uid/port"),
+                "the refusal must name the missing identity: {text}"
+            );
+            // Refused means untouched: both copies and the lifecycle state.
+            assert_eq!(app.platform, PlatformKind::Noite);
+            assert_eq!(app.noite_project_id.as_deref(), hosted_id);
+            let row = crate::apps::get_by_slug(&pool, slug)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.platform, PlatformKind::Noite);
+            assert_eq!(row.noite_project_id.as_deref(), hosted_id);
+            assert!(crate::apps::lifecycle::operation_for(&pool, &app.id)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(
+            deleted.lock().await.is_empty(),
+            "the refused switch never reaches the hosted delete"
+        );
     }
 
     #[tokio::test]

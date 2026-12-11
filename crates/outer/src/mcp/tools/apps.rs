@@ -183,10 +183,24 @@ async fn seed_app(
         // mirror or imports into one, so `/srv/outer/data/git/<slug>` and
         // `fleets/<slug>` stay untouched.
         if let Some(noite) = hosted {
+            // The seed is this app's first hosted write, exactly as it is the
+            // first source write on the native path: take the app's migration
+            // write lease before provisioning. A Purge/rename admitted first
+            // holds `lifecycle_operation_id`, so this refuses before any
+            // project exists (owner delete racing the create); a Purge that
+            // starts later refuses its hosted effect while this lease is live
+            // (see `apps::delete`). The clone lives to the end of the branch,
+            // so the lease covers provisioning and the seed commit.
+            let _admitted = ctx
+                .state
+                .sync
+                .admit(&ctx.state.pool, &app.id, "create-seed")
+                .await?;
             // Provision first: on failure the cleanup below removes the row
             // (and the project, once its id is known) and the slug stays
-            // claimable. The create is idempotent on the app id, so a
-            // retried attempt adopts the project the first one created.
+            // claimable. The project create is idempotent on the owner and
+            // slug (Noite's `outer-create-{owner}-{slug}` key), so a retried
+            // attempt adopts the project the first one created.
             crate::platform::provision_dogfood_project(&ctx.state.pool, noite, owner_id, &mut app)
                 .await?;
             let hosted_id = app.noite_project_id.as_deref().ok_or_else(|| {

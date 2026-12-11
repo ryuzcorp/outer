@@ -192,10 +192,12 @@ pub struct App {
     pub owner_id: String,
     pub name: Option<String>,
     /// Native execution identity (stack spec §4): the Unix uid its fleet runs
-    /// as plus the public and internal loopback ports it binds. All three are
-    /// `None` on hosted (`platform = 'noite'`) rows, which run on Noite and
-    /// never take a native uid or port (migration 0023). Native code paths
-    /// must read them through [`App::native_identity`].
+    /// as plus the public and internal loopback ports it binds. A hosted
+    /// (`platform = 'noite'`) row created since migration 0023 takes no
+    /// identity and stores `None`; a row created before it, or a native
+    /// source an in-flight move adopted, keeps the identity it was created
+    /// with. Native code paths must read them through
+    /// [`App::native_identity`].
     pub uid: Option<u32>,
     pub port: Option<u16>,
     pub internal_port: Option<u16>,

@@ -71,4 +71,168 @@ mod tests {
             "a fresh database has no foreign-key violations: {violations:?}"
         );
     }
+
+    /// Migration 0023 on a populated pre-0023 database: every existing row
+    /// keeps its native identity (native and already-hosted alike), child
+    /// rows survive the table rebuild, and only new hosted creates may store
+    /// NULL identity — several of them, because the UNIQUE index allows many
+    /// NULLs.
+    #[tokio::test]
+    async fn hosted_identity_migration_keeps_identities_and_children() {
+        use sqlx::sqlite::SqliteConnection;
+        use sqlx::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outer.sqlite");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+
+        // The schema as it stood before 0023, from the repository's own
+        // migration files (they are the fixture; none before 0023 is
+        // no-transaction, so each applies as one batch).
+        let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut files: Vec<_> = std::fs::read_dir(&migrations)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".sql") && name < "0023")
+            })
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 22, "apply every migration before 0023");
+        for file in &files {
+            let sql = std::fs::read_to_string(file).unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        sqlx::query(
+            "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('u1', 'ana@example.com', 0, 0, 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        // A native row and a hosted row created before 0023: both hold a uid
+        // and ports (the hosted one may be an in-flight move's adopted
+        // source, so its identity is still needed for rollback).
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
+             platform, noite_project_id, last_activity_at, created_at) \
+             VALUES ('a-native', 'native', 'u1', 10001, 18001, 18002, 'native', NULL, 0, 0), \
+                    ('a-hosted', 'hosted', 'u1', 10002, 18003, 18004, 'noite', 'h-1', 0, 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deploy (id, app_id, sha, status, created_at) VALUES \
+             ('d-native', 'a-native', 'aaaaaaaa', 'success', 0), \
+             ('d-hosted', 'a-hosted', 'bbbbbbbb', 'success', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_secret (app_id, name, value_enc, updated_at) VALUES \
+             ('a-native', 'KEY', x'00', 0), ('a-hosted', 'KEY', x'01', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+        let sql = std::fs::read_to_string(migrations.join("0023_app_hosted_identity.sql")).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        type AppIdentity = (String, Option<i64>, Option<i64>, Option<i64>, String);
+        let rows: Vec<AppIdentity> =
+            sqlx::query_as("SELECT id, uid, port, internal_port, platform FROM app ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "a-hosted".to_string(),
+                    Some(10002),
+                    Some(18003),
+                    Some(18004),
+                    "noite".to_string()
+                ),
+                (
+                    "a-native".to_string(),
+                    Some(10001),
+                    Some(18001),
+                    Some(18002),
+                    "native".to_string()
+                ),
+            ],
+            "existing rows keep the identity they were created with"
+        );
+        let (deploys, secrets): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM deploy), (SELECT COUNT(*) FROM app_secret)",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!((deploys, secrets), (2, 2), "the rebuild keeps child rows");
+        let violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert!(
+            violations.is_empty(),
+            "no child was orphaned: {violations:?}"
+        );
+        let indexes: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_index_list('app')")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        let names: Vec<&str> = indexes.iter().map(|(name,)| name.as_str()).collect();
+        assert!(
+            names.contains(&"app_owner"),
+            "owner index recreated: {names:?}"
+        );
+        assert!(
+            names.contains(&"app_lifecycle_owner"),
+            "lifecycle index recreated: {names:?}"
+        );
+
+        // New hosted creates insert NULL identity; two of them coexist.
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
+             platform, last_activity_at, created_at) VALUES \
+             ('n1', 'new-one', 'u1', NULL, NULL, NULL, 'noite', 0, 0), \
+             ('n2', 'new-two', 'u1', NULL, NULL, NULL, 'noite', 0, 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let (nulls,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM app WHERE uid IS NULL AND port IS NULL")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(nulls, 2, "UNIQUE allows several NULL identities");
+        // A native uid is still unique.
+        let duplicate = sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) \
+             VALUES ('n3', 'new-three', 'u1', 10001, 0, 0)",
+        )
+        .execute(&mut conn)
+        .await;
+        assert!(duplicate.is_err(), "native uids stay unique");
+    }
 }
