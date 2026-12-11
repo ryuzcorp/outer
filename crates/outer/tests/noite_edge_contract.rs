@@ -806,11 +806,8 @@ impl Fixture {
         }
         panic!("host {host} never answered {want}; last {last}");
     }
-    /// Mint one real one-time Noite look token through the supported
-    /// grant flow (`project:read` grant, then `POST .../look-tokens`),
-    /// exactly as `look_at_app`'s hosted branch does. The raw token is
-    /// returned once and never logged by this helper.
-    async fn mint_look_token(&self, ttl_secs: Option<u64>) -> String {
+
+    async fn read_grant(&self, label: &str) -> String {
         let service = std::fs::read_to_string(&self.grant_file).expect("grant file");
         let api = self.noite_api.trim_end_matches('/');
         let res = self
@@ -821,18 +818,89 @@ impl Fixture {
                 "projectId": self.project_id,
                 "scopes": ["project:read"],
                 "ttlSecs": 900,
-                "label": "ci:edge-look",
+                "label": label,
             }))
             .send()
             .await
-            .expect("look grant mint");
-        let status = res.status();
-        let body: serde_json::Value = res.json().await.expect("look grant body");
-        assert!(
-            status.is_success(),
-            "look grant mint refused: {status} {body}"
-        );
-        let bearer = body["bearer"].as_str().expect("look grant bearer");
+            .expect("project read grant mint");
+        assert!(res.status().is_success(), "grant mint: {}", res.status());
+        let body: serde_json::Value = res.json().await.expect("grant body");
+        body["bearer"]
+            .as_str()
+            .expect("project read grant")
+            .to_owned()
+    }
+
+    async fn browser_issues(&self) -> Vec<serde_json::Value> {
+        let grant = self.read_grant("ci:edge-errors").await;
+        let mut result: serde_json::Value = self
+            .client
+            .get(format!(
+                "{}/v2/projects/{}/errors?source=browser",
+                self.noite_api.trim_end_matches('/'),
+                self.project_id
+            ))
+            .bearer_auth(grant)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        serde_json::from_value(result["issues"].take()).expect("browser issues")
+    }
+
+    async fn telemetry_switch(&self, on: bool) {
+        let service = std::fs::read_to_string(&self.grant_file).expect("grant file");
+        let settings: serde_json::Value = self
+            .client
+            .patch(format!(
+                "{}/v2/projects/{}/settings",
+                self.noite_api.trim_end_matches('/'),
+                self.project_id
+            ))
+            .bearer_auth(service.trim())
+            .header("idempotency-key", format!("outer-edge-telemetry-{on}"))
+            .json(&serde_json::json!({"browserTelemetry": on}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(settings["browserTelemetry"], on);
+    }
+
+    async fn browser_error(&self, cookie: &str, origin: &str, want: reqwest::StatusCode) {
+        let (status, headers, body) = self
+            .request(
+                reqwest::Method::POST,
+                &self.host,
+                "/_outer/b",
+                &[
+                    ("origin", origin),
+                    ("cookie", cookie),
+                    ("user-agent", "Mozilla/5.0 Firefox/137.0"),
+                    ("content-type", "text/plain;charset=UTF-8"),
+                ],
+                Some(
+                    br#"{"type":"error","message":"Wire browser failure","path":"/about"}"#
+                        .to_vec(),
+                ),
+            )
+            .await;
+        assert_eq!(status, want, "{}", body_text(&body));
+        assert!(!headers.contains_key("location") && !headers.contains_key("set-cookie"));
+    }
+
+    /// Mint one real one-time Noite look token, exactly as `look_at_app` does.
+    async fn mint_look_token(&self, ttl_secs: Option<u64>) -> String {
+        let api = self.noite_api.trim_end_matches('/');
+        let bearer = self.read_grant("ci:edge-look").await;
         let mut mint = serde_json::json!({});
         if let Some(ttl) = ttl_secs {
             mint["ttlSecs"] = serde_json::json!(ttl);
@@ -1623,6 +1691,70 @@ async fn real_wire_edge_auth_contract() {
         "hook-authorized origin responses are not cacheable"
     );
 
+    // A real navigation loads exactly one copy of the versioned script.
+    // Compare the URL to the bytes the edge actually serves.
+    let (status, _, page) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("accept", "text/html")],
+            None,
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let page = body_text(&page);
+    let src = "/_outer/c.js?v=";
+    assert_eq!(page.matches(src).count(), 1, "{page}");
+    let version = page.split_once(src).unwrap().1.split('"').next().unwrap();
+    let before = f.tenant_hits().await;
+    let (status, headers, script) = f.get(&f.host, &format!("{src}{version}")).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("application/javascript"));
+    let script = std::str::from_utf8(&script).expect("JavaScript must be UTF-8");
+    assert_eq!(version, &outer::auth::tokens::sha256_hex(script)[..12]);
+    assert!(script.contains("/_outer/b"));
+    let origin = format!("https://{}", f.host);
+    assert!(f.browser_issues().await.is_empty());
+    f.browser_error("", "https://other.invalid", reqwest::StatusCode::FORBIDDEN)
+        .await;
+    f.browser_error("", &origin, reqwest::StatusCode::NO_CONTENT)
+        .await;
+    let issues = f.browser_issues().await;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["message"], "Wire browser failure");
+    assert_eq!(issues[0]["source"], "browser");
+    assert_eq!(issues[0]["count"], 1);
+    assert_eq!(f.tenant_hits().await, before);
+
+    // Opt-out must stop recording immediately, even while the route table
+    // still carries the old switch. The API reply alone isn't evidence.
+    f.telemetry_switch(false).await;
+    f.browser_error("", &origin, reqwest::StatusCode::NO_CONTENT)
+        .await;
+    let unchanged = f.browser_issues().await;
+    assert_eq!(unchanged.len(), 1);
+    assert_eq!(unchanged[0]["fingerprint"], issues[0]["fingerprint"]);
+    assert_eq!(unchanged[0]["count"], 1);
+    f.telemetry_switch(true).await;
+    // A look mint synchronously publishes the current route table. Use it
+    // to check both re-enablement and suppression on the captured page.
+    let look = f.mint_look_token(None).await;
+    let (status, _, captured) = f
+        .request(
+            reqwest::Method::GET,
+            &f.host,
+            "/",
+            &[("accept", "text/html"), ("x-noite-look", &look)],
+            None,
+        )
+        .await;
+    assert_look_rendered(status, &captured);
+    assert!(!body_text(&captured).contains(src));
+
     // 1b. Operator abuse report over the signed hook (the paired wire):
     // the fixture arms `NOITE_EDGE_AUTH_REPORT_PATH=/.outer/report`, so the
     // real Caddy edge dispatches GET/POST to Outer's decision server before
@@ -1801,6 +1933,17 @@ async fn real_wire_edge_auth_contract() {
         !subjects.iter().any(|s| s.contains("203.0.113.77")),
         "the unattested XFF value must not key the ledger: {subjects:?}"
     );
+
+    // No age confirmation is needed to report an error, but the PIN
+    // cookie is mandatory. Only the admitted event may reach storage.
+    f.set_gate("pin", Some(PIN), true).await;
+    f.browser_error("", &origin, reqwest::StatusCode::UNAUTHORIZED)
+        .await;
+    f.browser_error(&access_cookie, &origin, reqwest::StatusCode::NO_CONTENT)
+        .await;
+    let issues = f.browser_issues().await;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["count"], 2);
 
     // 4. Adults-only interstitial and confirmation, after the access gate.
     f.set_gate("open", None, true).await;
