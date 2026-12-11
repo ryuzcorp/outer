@@ -3055,7 +3055,12 @@ pub async fn handle(state: ProxyState, mut req: Request) -> Response {
             }
         }
     };
-    let uri = format!("http://127.0.0.1:{}{path}", app.port);
+    // Hosted rows forward through Noite before this point; a native row
+    // without a port is an internal routing bug, never a served request.
+    let Some(port) = app.port else {
+        return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    };
+    let uri = format!("http://127.0.0.1:{port}{path}");
     let mut outbound = hyper::Request::builder()
         .method(parts.method)
         .uri(uri)

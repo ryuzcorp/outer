@@ -15,6 +15,8 @@ pub mod edge_connector;
 pub mod ingress;
 pub mod native;
 pub mod noite;
+#[cfg(test)]
+pub(crate) mod noite_stub;
 pub mod policy;
 pub mod publish_gate;
 pub mod settings;
@@ -1150,15 +1152,17 @@ fn seed_key(app_id: &str, message: &str, batch: usize) -> String {
     format!("outer-seed-{}", &hex[..40])
 }
 
-/// Provision the Noite project for a dogfood app created natively first.
+/// Provision the Noite project for a hosted app row.
 ///
-/// The row already exists (platform `native`); on success the row flips to
-/// `noite` with the hosted id. The create carries `outer.owner` plus a
-/// deterministic idempotency key, so a retry after a crash adopts the
-/// project the first attempt created; the `outer.app` label is then set to
-/// the app id (spec §4.3), which names the row for label-filtered lookups.
-/// Callers run this inside their seed-failure cleanup: any error removes
-/// the row again and the slug stays claimable.
+/// The hosted `create_app` path inserts its row as `platform = 'noite'`
+/// with no native uid or ports and calls this before seeding; the phase-4
+/// mover also calls it on an existing native row being switched. Either
+/// way, on success the row names the hosted project id. The create carries
+/// `outer.owner` plus a deterministic idempotency key, so a retry after a
+/// crash adopts the project the first attempt created; the `outer.app`
+/// label is then set to the app id (spec §4.3), which names the row for
+/// label-filtered lookups. Callers run this inside their seed-failure
+/// cleanup: any error removes the row again and the slug stays claimable.
 pub async fn provision_dogfood_project(
     pool: &SqlitePool,
     noite: &NoitePlatform,

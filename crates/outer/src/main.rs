@@ -1671,7 +1671,9 @@ async fn app_list(config: Config) -> anyhow::Result<()> {
             "{}\t{}\tport {}\t{}",
             app.slug,
             app.last_deploy_sha.as_deref().unwrap_or("-"),
-            app.port,
+            app.port
+                .map(|port| port.to_string())
+                .unwrap_or_else(|| "hosted".to_string()),
             state
         );
     }

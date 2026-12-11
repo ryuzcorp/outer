@@ -87,8 +87,8 @@ pub fn preview_app(app: &App) -> Option<App> {
         owner_id: app.owner_id.clone(),
         name: app.name.clone(),
         uid: app.uid,
-        port: preview.port,
-        internal_port: preview.internal_port,
+        port: Some(preview.port),
+        internal_port: Some(preview.internal_port),
         visibility: app.visibility,
         moderation_state: app.moderation_state,
         desired_state: app.desired_state,
@@ -344,9 +344,9 @@ mod tests {
             slug: "grocery".to_string(),
             owner_id: "owner1".to_string(),
             name: None,
-            uid: 10001,
-            port: 18001,
-            internal_port: 18002,
+            uid: Some(10001),
+            port: Some(18001),
+            internal_port: Some(18002),
             visibility: apps::Visibility::Unlisted,
             moderation_state: apps::ModerationState::Ok,
             desired_state: apps::serving::DesiredState::Running,
@@ -405,8 +405,8 @@ mod tests {
         assert_eq!(fleet.slug, "grocery--preview");
         assert_eq!(fleet.id, app.id);
         assert_eq!(fleet.uid, app.uid);
-        assert_eq!(fleet.port, 18003);
-        assert_eq!(fleet.internal_port, 18004);
+        assert_eq!(fleet.port, Some(18003));
+        assert_eq!(fleet.internal_port, Some(18004));
         assert_eq!(fleet.last_request_at, Some(2000));
         let mut partial = app.clone();
         partial.preview_port = None;

@@ -648,6 +648,15 @@ impl NoitePlatform {
         })
     }
 
+    /// Test client against a stub server with `accounts` in the dogfood set
+    /// (`dogfood_for` decides the hosted create path).
+    #[cfg(test)]
+    pub fn for_tests_with_dogfood(api_base: &str, accounts: Vec<String>) -> Self {
+        let mut client = Self::for_tests(api_base);
+        client.dogfood_accounts = accounts.into_iter().collect();
+        client
+    }
+
     /// Test client against a stub server: no grant file involved.
     #[cfg(test)]
     pub fn for_tests(api_base: &str) -> Self {

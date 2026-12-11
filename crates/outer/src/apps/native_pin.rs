@@ -2852,7 +2852,7 @@ struct AppSqlRow {
     slug: String,
     owner_id: String,
     name: Option<String>,
-    uid: i64,
+    uid: Option<i64>,
     port: Option<i64>,
     internal_port: Option<i64>,
     visibility: String,
@@ -2957,8 +2957,10 @@ async fn build_metadata(
         slug: row.slug.clone(),
         owner_id: row.owner_id.clone(),
         name: row.name.clone(),
-        uid: u32::try_from(row.uid)
-            .map_err(|_| PinError::Internal(anyhow::anyhow!("app uid out of range")))?,
+        uid: u32::try_from(row.uid.ok_or_else(|| {
+            PinError::Internal(anyhow::anyhow!("app row has no uid (hosted app)"))
+        })?)
+        .map_err(|_| PinError::Internal(anyhow::anyhow!("app uid out of range")))?,
         port: u16::try_from(port)
             .map_err(|_| PinError::Internal(anyhow::anyhow!("app port out of range")))?,
         internal_port: u16::try_from(internal_port)

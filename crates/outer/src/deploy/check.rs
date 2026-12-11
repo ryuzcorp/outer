@@ -60,7 +60,8 @@ impl Deployer {
         let mut log = String::new();
         let mut steps = Vec::new();
         materialize_draft(git, &app.slug, draft_sha, &work, &mut log).await?;
-        super::pipeline::hand_worktree_to_app(&app.slug, &work, app.uid);
+        let (uid, _, _) = app.native_identity()?;
+        super::pipeline::hand_worktree_to_app(&app.slug, &work, uid);
 
         let started = Instant::now();
         let (skipped, ok, out, refreshed) = self.check_install(app, &work).await;
@@ -254,9 +255,16 @@ impl Deployer {
             .ok()
             .flatten();
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let Ok((uid, _, _)) = app.native_identity() else {
+            return (
+                false,
+                false,
+                "the app has no native uid; not running the step".to_string(),
+            );
+        };
         let sb = crate::fleet::sandbox::Sandbox {
-            uid: Some(app.uid),
-            gid: Some(app.uid),
+            uid: Some(uid),
+            gid: Some(uid),
             platform_env: &env,
             env: &[],
             cache_root: &cache_root,

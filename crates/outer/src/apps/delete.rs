@@ -379,9 +379,14 @@ pub async fn cleanup_failed_create(
     };
     let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)?;
     crate::platform::cleanup_hosted_project(noite, app).await;
-    // The prefix purge was best-effort in the original create compensation;
-    // keep that, but never touch it before admission.
-    let _ = manifest::purge(store, git, sync, &app.slug).await;
+    // A hosted create never initialized a native mirror, wrote a `git/`
+    // prefix or touched the local git dir, so its compensation must not
+    // either: the Noite project above is its whole footprint. A native
+    // failed create keeps the best-effort prefix purge (never before
+    // admission).
+    if app.platform == crate::platform::PlatformKind::Native {
+        let _ = manifest::purge(store, git, sync, &app.slug).await;
+    }
     crate::apps::delete_row_admitted(pool, &app.id, &operation.operation_id).await?;
     Ok(())
 }
@@ -728,6 +733,66 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// A native failed create keeps its compensation unchanged: the row goes
+    /// and the best-effort git prefix purge runs.
+    #[tokio::test]
+    async fn native_create_compensation_still_purges_the_native_prefix() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let app = make_app(&pool, "groceries").await;
+        store
+            .put("git/groceries/MANIFEST.json", b"manifest".to_vec())
+            .await
+            .unwrap();
+        cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+            .await
+            .unwrap();
+        assert!(
+            store.list("git/").await.unwrap().is_empty(),
+            "a native compensation still purges its git prefix"
+        );
+        assert!(crate::apps::get_by_slug(&pool, "groceries")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A hosted failed create's compensation deletes the row and the Noite
+    /// project only: it never initialized a native mirror, so there is no
+    /// `git/` prefix to purge and no local git dir to touch.
+    #[tokio::test]
+    async fn hosted_create_compensation_leaves_native_paths_alone() {
+        let (dir, pool, store, git, sync) = setup().await;
+        let owner = crate::apps::ensure_account(&pool, "ana@example.com")
+            .await
+            .unwrap();
+        let mut app = crate::apps::create_hosted(&pool, &owner, "hosted", None, 10)
+            .await
+            .unwrap();
+        app.noite_project_id = Some("h-1".to_string());
+        // A pre-existing native prefix under the same slug must survive: the
+        // hosted compensation has no business purging it.
+        store
+            .put("git/hosted/MANIFEST.json", b"irrelevant".to_vec())
+            .await
+            .unwrap();
+        cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.list("git/").await.unwrap(),
+            vec!["git/hosted/MANIFEST.json".to_string()],
+            "the native git prefix is untouched"
+        );
+        assert!(
+            !git.repos_dir.join("hosted.git").exists(),
+            "the compensation must not initialize or remove a native mirror"
+        );
+        assert!(crate::apps::get_by_slug(&pool, "hosted")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// A `noite` row whose hosted project is unreachable still deletes

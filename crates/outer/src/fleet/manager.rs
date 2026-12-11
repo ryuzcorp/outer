@@ -445,12 +445,13 @@ impl FleetManager {
                 app.slug
             )
         })?;
+        let (uid, public_port, internal_port) = app.native_identity()?;
         let spec = FleetSpec {
             slug: app.slug.clone(),
-            uid: app.uid,
-            gid: app.uid,
-            public_port: app.port,
-            internal_port: app.internal_port,
+            uid,
+            gid: uid,
+            public_port,
+            internal_port,
             bucket_url: storage.bucket_url(&app.slug),
             s3_endpoint: storage.endpoint.clone(),
             s3_region: storage.region.clone(),
@@ -534,7 +535,13 @@ impl FleetManager {
             },
         );
         let health_start = std::time::Instant::now();
-        if health::wait_healthy("127.0.0.1", app.port, self.inner.wake_timeout).await {
+        if health::wait_healthy(
+            "127.0.0.1",
+            app.native_identity()?.1,
+            self.inner.wake_timeout,
+        )
+        .await
+        {
             return Ok(WakeReport {
                 mint_ms,
                 spawn_ms,
@@ -647,11 +654,12 @@ impl FleetManager {
             Some(base) => base,
             None => anyhow::bail!("preview base {base_slug} no longer exists"),
         };
+        let (_, papp_port, papp_internal_port) = papp.native_identity()?;
         match crate::preview::preview_of(&base) {
             Some(preview)
                 if base.id == papp.id
-                    && preview.port == papp.port
-                    && preview.internal_port == papp.internal_port => {}
+                    && preview.port == papp_port
+                    && preview.internal_port == papp_internal_port => {}
             _ => anyhow::bail!("preview for {base_slug} changed or was discarded"),
         }
         // A preview is a serving wake too: the app is being moved and its
@@ -685,7 +693,7 @@ impl FleetManager {
         // second cello would collide on the port, so one probe comes first;
         // a healthy port means awake. `wait_healthy` tries once before its
         // first sleep, so a zero timeout is a single probe, not a skip.
-        if health::wait_healthy("127.0.0.1", app.port, Duration::ZERO).await {
+        if health::wait_healthy("127.0.0.1", app.native_identity()?.1, Duration::ZERO).await {
             self.mark_activity(pool, app, is_preview).await?;
             if !is_preview {
                 apps::set_asleep(pool, &app.id, None).await?;
@@ -985,7 +993,7 @@ impl FleetManager {
             return Ok(());
         }
         self.ensure_awake(pool, app).await?;
-        warm_up(&app.slug, app.port).await;
+        warm_up(&app.slug, app.native_identity()?.1).await;
         Ok(())
     }
 
@@ -1046,8 +1054,8 @@ impl FleetManager {
                             Some(p) if crate::preview::preview_key(&base.slug) == slug => {
                                 let mut fleet = base.clone();
                                 fleet.slug = slug.clone();
-                                fleet.port = p.port;
-                                fleet.internal_port = p.internal_port;
+                                fleet.port = Some(p.port);
+                                fleet.internal_port = Some(p.internal_port);
                                 fleet.last_request_at = Some(p.updated_at_ms);
                                 Some(SweepFleet {
                                     app_id: base.id.clone(),

@@ -161,7 +161,8 @@ pub async fn classify_uids(pool: &SqlitePool) -> anyhow::Result<UidClasses> {
         Option<i64>,
     )> = sqlx::query_as(
         "SELECT a.uid, u.plan, a.port, a.internal_port, a.preview_port, a.preview_internal_port \
-             FROM app AS a LEFT JOIN user AS u ON u.id = a.owner_id",
+             FROM app AS a LEFT JOIN user AS u ON u.id = a.owner_id \
+             WHERE a.uid IS NOT NULL",
     )
     .fetch_all(pool)
     .await?;

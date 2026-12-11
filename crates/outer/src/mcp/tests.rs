@@ -10588,6 +10588,199 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
     );
 }
 
+/// A stub-backed hosted `create_app`: the dogfood account's create takes no
+/// native uid/port and never initializes or imports a native git mirror,
+/// while an account outside the dogfood set in the same process still gets
+/// the native identity. The row is `platform = 'noite'` with NULL uid/ports.
+#[tokio::test]
+async fn hosted_create_takes_no_native_identity_or_git() {
+    let (mut state, _) = setup().await;
+    let email = "ana@example.com";
+    let token = api_key_for(&state, email).await;
+    let account_id = crate::apps::ensure_account(&state.pool, email)
+        .await
+        .unwrap();
+    let stub = crate::platform::noite_stub::spawn().await;
+    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
+        &stub.base,
+        vec![account_id.clone()],
+    ));
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "hosted-one", "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "hosted create failed: {body}"
+    );
+    let app = crate::apps::get_by_slug(&state.pool, "hosted-one")
+        .await
+        .unwrap()
+        .expect("created app row");
+    assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
+    assert_eq!((app.uid, app.port, app.internal_port), (None, None, None));
+    assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
+    let row: (Option<i64>, Option<i64>, Option<i64>, String) =
+        sqlx::query_as("SELECT uid, port, internal_port, platform FROM app WHERE id = ?1")
+            .bind(&app.id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, None, None, "noite".to_string()));
+    // No native mirror and no import: the seed went to Noite only.
+    assert!(
+        state.store.list("git/").await.unwrap().is_empty(),
+        "a hosted create must not write a native git prefix"
+    );
+    assert!(
+        !state.git.repos_dir.join("hosted-one.git").exists(),
+        "a hosted create must not initialize a native mirror"
+    );
+    // One project, one seed commit, one joined production attempt, no
+    // cleanup.
+    assert_eq!(stub.state.projects_created(), 1);
+    assert_eq!(stub.state.commits(), 1);
+    assert!(stub.state.deleted().await.is_empty());
+
+    // Same process, same Noite client: only the dogfood set differs. The
+    // unflagged account takes the native path unchanged.
+    let bob = api_key_for(&state, "bob@example.com").await;
+    let (_, body) = call(
+        &state,
+        Some(&bob),
+        "create_app",
+        json!({"slug": "native-one", "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "native create failed: {body}"
+    );
+    let native = crate::apps::get_by_slug(&state.pool, "native-one")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(native.platform, crate::platform::PlatformKind::Native);
+    assert!(native.uid.is_some() && native.port.is_some() && native.internal_port.is_some());
+    assert!(
+        !state.store.list("git/").await.unwrap().is_empty(),
+        "a native create still imports into its mirror"
+    );
+    assert!(state.git.repos_dir.join("native-one.git").exists());
+    assert_eq!(stub.state.projects_created(), 1, "native never dials Noite");
+}
+
+/// A hosted seed failure removes the row and the just-created project, leaves
+/// no native artifacts, and leaves the slug claimable for a retry that does
+/// not duplicate the project.
+#[tokio::test]
+async fn failed_hosted_create_cleans_the_project_and_retries() {
+    let (mut state, _) = setup().await;
+    let email = "ana@example.com";
+    let token = api_key_for(&state, email).await;
+    let account_id = crate::apps::ensure_account(&state.pool, email)
+        .await
+        .unwrap();
+    let stub = crate::platform::noite_stub::spawn().await;
+    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
+        &stub.base,
+        vec![account_id],
+    ));
+    stub.state.fail_commits();
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "hosted-retry", "wait": false}),
+    )
+    .await;
+    assert!(
+        result(&body)["isError"].as_bool().unwrap_or(false),
+        "a failed seed must fail the create: {body}"
+    );
+    assert!(
+        crate::apps::get_by_slug(&state.pool, "hosted-retry")
+            .await
+            .unwrap()
+            .is_none(),
+        "the failed create's row is removed"
+    );
+    assert_eq!(
+        stub.state.deleted().await,
+        vec!["h-1".to_string()],
+        "the just-created project is deleted"
+    );
+    assert!(state.store.list("git/").await.unwrap().is_empty());
+    assert!(!state.git.repos_dir.join("hosted-retry.git").exists());
+
+    // The slug is claimable again and the retry converges on one project.
+    stub.state.allow_commits();
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "hosted-retry", "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "the retry failed: {body}"
+    );
+    assert_eq!(stub.state.projects_created(), 2);
+    assert_eq!(stub.state.commits(), 1);
+    assert_eq!(
+        crate::apps::get_by_slug(&state.pool, "hosted-retry")
+            .await
+            .unwrap()
+            .unwrap()
+            .noite_project_id
+            .as_deref(),
+        Some("h-1")
+    );
+}
+
+/// Two simultaneous hosted creates of one slug claim the row once: only the
+/// winner provisions, so exactly one project exists and the loser is a
+/// retryable `slug_taken` refusal, never a second project.
+#[tokio::test]
+async fn concurrent_hosted_create_provisions_one_project() {
+    let (mut state, _) = setup().await;
+    let email = "ana@example.com";
+    let token = api_key_for(&state, email).await;
+    let account_id = crate::apps::ensure_account(&state.pool, email)
+        .await
+        .unwrap();
+    let stub = crate::platform::noite_stub::spawn().await;
+    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
+        &stub.base,
+        vec![account_id],
+    ));
+    let args = json!({"slug": "hosted-race", "wait": false});
+    let (first, second) = tokio::join!(
+        call(&state, Some(&token), "create_app", args.clone()),
+        call(&state, Some(&token), "create_app", args),
+    );
+    let failed = [&first.1, &second.1]
+        .iter()
+        .filter(|body| result(body)["isError"].as_bool().unwrap_or(false))
+        .count();
+    assert_eq!(failed, 1, "exactly one create wins: {first:?} {second:?}");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE slug = 'hosted-race'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        stub.state.projects_created(),
+        1,
+        "the losing create never provisions a second project"
+    );
+    assert!(stub.state.deleted().await.is_empty());
+}
+
 /// Hosted MCP workflow against a live Noite (`OUTER_NOITE_*`, ignored by
 /// default): create_app (hosted seed) → stage ×2 (named draft, atomic
 /// advance) → ship → history carries the ship message. Runs in the
