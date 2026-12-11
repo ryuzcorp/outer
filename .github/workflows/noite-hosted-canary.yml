@@ -50,10 +50,16 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The canary runs checkout code as root; do not leave the job token
+          # in .git/config for that process.
+          persist-credentials: false
       - name: Install host tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq nftables iproute2 util-linux jq curl shellcheck
+      # check-pins.sh covers workflow-action/Rust/Cello pins; it does not
+      # read the compose pin. The canary itself enforces that pin.
       - name: Static checks
         run: |
           bash -n e2e/noite-hosted-canary.sh e2e/noite-data-seed.sh

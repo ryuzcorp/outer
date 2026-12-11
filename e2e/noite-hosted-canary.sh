@@ -41,6 +41,7 @@ scratch=
 edge_uid=
 principal_id=
 instance_grant_id=
+cleanup_grant_id=
 project_id=
 slug=
 deploy_id=
@@ -79,7 +80,7 @@ admission() {
   fi
 
   local port line
-  for port in 8080 8091 9000 2019; do
+  for port in 80 443 8080 8091 9000 2019; do
     line=$(ss -ltnH | awk -v p="$port" '{n=split($4,a,":"); if (a[n]+0==p) print $4}')
     [ -z "$line" ] || die "host port $port is already listening"
   done
@@ -179,8 +180,48 @@ render_and_start() {
   fi
 }
 
+# `repo@digest` for a reviewed `repo:tag@digest` pin. The reviewed refs use
+# registries without a port, so the last `:tag` is safely removable.
+image_repo_digest() {
+  local ref=${1%@*}
+  printf '%s@%s' "${ref%:*}" "${1##*@}"
+}
+
+assert_image_identity() {
+  local label=$1 pin=$2 container=$3
+  local run_id pin_id expected digests resolved
+  expected=$(image_repo_digest "$pin")
+
+  # Docker containers carry only `.Image` (an image ID); `.RepoDigests` is an
+  # image field, so every metadata read below goes through `docker image
+  # inspect` on that exact running image ID.
+  run_id=$(docker inspect -f '{{.Image}}' "$container")
+  [ -n "$run_id" ] || die "$label container has no image id"
+
+  # The exact pin reference must resolve to the container's image ID.
+  pin_id=$(docker image inspect -f '{{.Id}}' "$pin") ||
+    die "the reviewed $label image is not present after pull"
+  [ "$pin_id" = "$run_id" ] || die "$label container is not the reviewed pin image"
+
+  digests=$(docker image inspect -f '{{json .RepoDigests}}' "$run_id") ||
+    die "could not read the running $label image RepoDigests"
+  if grep -Fq "\"$expected\"" <<<"$digests"; then
+    log "$label identity: $expected"
+    return
+  fi
+
+  # A Docker representation may omit RepoDigests for a digest-only pull. The
+  # equivalent content-addressed chain is the exact repo@digest reference
+  # resolving to the same running image ID.
+  resolved=$(docker image inspect -f '{{.Id}}' "$expected") ||
+    die "$label image has neither a RepoDigests entry nor the exact $expected reference"
+  [ "$resolved" = "$run_id" ] ||
+    die "$label $expected resolves to $resolved, not the running image"
+  log "$label identity: no RepoDigests entry; exact $expected resolves to the running image"
+}
+
 pin_and_namespace() {
-  local noite_id rustfs_id mode pin_id run_id digest
+  local noite_id rustfs_id mode
   noite_id=$("${compose[@]}" ps -q noite)
   rustfs_id=$("${compose[@]}" ps -q rustfs)
   [ -n "$noite_id" ] || die 'noite container is missing'
@@ -191,20 +232,8 @@ pin_and_namespace() {
   mode=$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$rustfs_id")
   [ "$mode" = host ] || die "rustfs NetworkMode is $mode, not host"
 
-  # Exact pin: the running container's image ID is the reviewed digest's
-  # image, and its RepoDigests name that digest. Config.Image alone can be
-  # normalized by Compose, so the image ID is the authoritative check.
-  pin_id=$(docker image inspect -f '{{.Id}}' "$PIN") ||
-    die 'the reviewed noite image is not present after pull'
-  run_id=$(docker inspect -f '{{.Image}}' "$noite_id")
-  [ "$pin_id" = "$run_id" ] || die 'running noite container is not the reviewed digest'
-  digest=${PIN##*@}
-  docker inspect -f '{{json .RepoDigests}}' "$noite_id" | grep -Fq "$digest" ||
-    die 'noite container has no RepoDigest for the reviewed pin'
-  pin_id=$(docker image inspect -f '{{.Id}}' "$RUSTFS_PIN") ||
-    die 'the reviewed rustfs image is not present after pull'
-  run_id=$(docker inspect -f '{{.Image}}' "$rustfs_id")
-  [ "$pin_id" = "$run_id" ] || die 'running rustfs container is not the reviewed digest'
+  assert_image_identity noite "$PIN" "$noite_id"
+  assert_image_identity rustfs "$RUSTFS_PIN" "$rustfs_id"
 
   mode=$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$noite_id")
   case "$mode" in
@@ -248,6 +277,12 @@ readiness_gate() {
     if grep -Ev '^127\.0\.0\.1:' <<<"$lines" >/dev/null; then
       die "control port $port is not loopback-only: $lines"
     fi
+  done
+
+  # No public HTTP surface exists: :80/:443 must not be listening at all.
+  for port in 80 443; do
+    lines=$(ss -ltnH | awk -v p="$port" '{n=split($4,a,":"); if (a[n]+0==p) print $4}')
+    [ -z "$lines" ] || die "public HTTP port $port is listening: $lines"
   done
 
   local code
@@ -309,6 +344,46 @@ bootstrap_principal() {
 api() {
   local method=$1 path=$2 out=$3
   curl -sS --max-time 120 --config "$scratch/auth.curl" \
+    -X "$method" -o "$out" -w '%{http_code}' "http://127.0.0.1:8080$path"
+}
+
+# The feature grant can expire while the ready/deploy deadlines run (600 s
+# each, before this point). Mint an exact fresh, least-scope cleanup grant
+# after the feature and before delete, so delete/verify never silently lose
+# its credential. Minting goes through the local admin socket and does not
+# depend on the feature grant. It is revoked with every other owned grant.
+mint_cleanup_grant() {
+  local grant_json bearer
+  # One cleanup grant per run; a retry must not orphan the first one.
+  [ -z "$cleanup_grant_id" ] || return 0
+  grant_json=$("${compose[@]}" exec -T noite noite-runner admin grant create \
+    --principal "$principal_id" --scope instance:projects \
+    --instance --ttl-secs 900 --label noite-hosted-canary-cleanup) || return 1
+  cleanup_grant_id=$(printf '%s' "$grant_json" | jq -r '.grant_id // empty') || return 1
+  bearer=$(printf '%s' "$grant_json" | jq -r '.bearer // empty') || return 1
+  [ -n "$cleanup_grant_id" ] && [ -n "$bearer" ] || return 1
+  umask 077
+  {
+    printf 'header = "Authorization: Bearer %s"\n' "$bearer"
+  } >"$scratch/cleanup-auth.curl"
+  chmod 600 "$scratch/cleanup-auth.curl"
+  unset bearer grant_json
+  log 'minted a fresh cleanup grant for delete/verify'
+}
+
+cleanup_auth_file() {
+  if [ -f "$scratch/cleanup-auth.curl" ]; then
+    printf '%s' "$scratch/cleanup-auth.curl"
+  elif [ -f "$scratch/auth.curl" ]; then
+    printf '%s' "$scratch/auth.curl"
+  fi
+}
+
+cleanup_api() {
+  local method=$1 path=$2 out=$3 auth
+  auth=$(cleanup_auth_file)
+  [ -n "$auth" ] || return 1
+  curl -sS --max-time 120 --config "$auth" \
     -X "$method" -o "$out" -w '%{http_code}' "http://127.0.0.1:8080$path"
 }
 
@@ -379,7 +454,7 @@ scoped_key_gate() {
 }
 
 fleet_listener_gate() {
-  local line addr uid port pid ns host_ns
+  local line addr uid port pid ns host_ns cgroup_path
   host_ns=$(stat -Lc %i /proc/1/ns/net)
 
   local checked=0
@@ -406,6 +481,16 @@ fleet_listener_gate() {
     [ "$ns" = "$host_ns" ] || die "fleet pid $pid is not in the host netns"
     [ "$(stat -c %u "/proc/$pid")" = "$uid" ] ||
       die "fleet pid $pid does not run as its reported uid"
+    # Tie the actual listener PID to the synthetic project's own cgroup leaf
+    # (`host::cgroups::fleet_dir_name` leaves a DNS slug unchanged). The
+    # leaf may carry Cello child groups, so match the fleet segment, not just
+    # the last component.
+    cgroup_path=$(sed -n 's/^0::\(.*\)$/\1/p' "/proc/$pid/cgroup")
+    [ -n "$cgroup_path" ] || die "fleet pid $pid has no cgroup path"
+    case "$cgroup_path" in
+      */noite/"$slug" | */noite/"$slug"/*) ;;
+      *) die "fleet pid $pid is not in the $slug project cgroup: $cgroup_path" ;;
+    esac
   done < <(ss -ltnpeH)
 
   # The fleet binds its app listener and its internal control listener on
@@ -439,14 +524,14 @@ serve_gate() {
 
 delete_project() {
   local code
-  code=$(api DELETE "/v2/projects/$project_id" "$scratch/delete.json")
+  code=$(cleanup_api DELETE "/v2/projects/$project_id" "$scratch/delete.json")
   case "$code" in
     202 | 204) ;;
     *) die "project delete answered $code" ;;
   esac
   project_delete_done=1
   for _ in $(seq 1 60); do
-    code=$(api GET "/v2/projects/$project_id" "$scratch/gone.json")
+    code=$(cleanup_api GET "/v2/projects/$project_id" "$scratch/gone.json")
     [ "$code" = 404 ] && return
     sleep 2
   done
@@ -501,6 +586,9 @@ revoke_owned() {
   if [ -n "$instance_grant_id" ]; then
     "${compose[@]}" exec -T noite noite-runner admin grant revoke "$instance_grant_id" >/dev/null 2>&1 || true
   fi
+  if [ -n "$cleanup_grant_id" ]; then
+    "${compose[@]}" exec -T noite noite-runner admin grant revoke "$cleanup_grant_id" >/dev/null 2>&1 || true
+  fi
 
   grants_json=$("${compose[@]}" exec -T noite noite-runner admin grant list \
     --principal "$principal_id" 2>/dev/null) || return 1
@@ -522,16 +610,19 @@ cleanup_owned() {
       project_id=$(jq -r '.project_id // empty' "$report_file" 2>/dev/null || true)
       slug=$(jq -r '.slug // empty' "$report_file" 2>/dev/null || true)
     fi
-    if [ "$project_delete_done" = 0 ] && [ -n "$project_id" ] &&
-      [ -f "$scratch/auth.curl" ] && curl -fsS --max-time 2 http://127.0.0.1:8080/ready >/dev/null 2>&1; then
+    if [ "$project_delete_done" = 0 ] && [ -n "$project_id" ] && noite_running; then
+      if [ ! -f "$scratch/cleanup-auth.curl" ]; then
+        mint_cleanup_grant ||
+          log 'cleanup: could not mint a fresh cleanup grant; using the feature grant if still valid'
+      fi
       local code code2
-      code=$(api DELETE "/v2/projects/$project_id" "$scratch/delete.json" 2>/dev/null || true)
+      code=$(cleanup_api DELETE "/v2/projects/$project_id" "$scratch/delete.json" 2>/dev/null || true)
       case "$code" in
         202 | 204) project_delete_done=1 ;;
         *) log "cleanup: project delete answered ${code:-nothing}"; failed=1 ;;
       esac
       for _ in $(seq 1 60); do
-        code2=$(api GET "/v2/projects/$project_id" "$scratch/gone.json" 2>/dev/null || true)
+        code2=$(cleanup_api GET "/v2/projects/$project_id" "$scratch/gone.json" 2>/dev/null || true)
         [ "$code2" = 404 ] && break
         sleep 2
       done
@@ -627,6 +718,7 @@ main() {
   fleet_listener_gate
   serve_gate
 
+  mint_cleanup_grant || die 'could not mint the fresh cleanup grant'
   log 'deleting the canary project through the ordinary API'
   delete_project
   wait_fleet_gone || die 'fleet listeners survived project delete'
