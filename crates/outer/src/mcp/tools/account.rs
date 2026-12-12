@@ -148,10 +148,10 @@ pub async fn whoami(_input: NoArgs, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     // One instant for the day and month so a boundary cannot split them.
     let now = chrono::Utc::now();
     let month_key = now.format("%Y-%m").to_string();
-    // Native install+build time only: the hosted feed's `build_ms` is
-    // admission-to-terminal wall clock and is never presented as the product
-    // build-minutes counter.
-    let build_ms = crate::limits::build_ms_used_today(&ctx.state.pool, &caller.account_id)
+    // Native plus hosted build time: the `usage_day` charge plus Noite
+    // attempts (measured `builderMs`, else wall-clock value) — the same
+    // total `check_build_quota` enforces.
+    let build_ms = crate::limits::build_ms_used_total_today(&ctx.state.pool, &caller.account_id)
         .await
         .map_err(internal)?;
     let month: Option<i64> =

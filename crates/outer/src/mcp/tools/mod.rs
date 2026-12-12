@@ -656,6 +656,12 @@ pub async fn refund_change(pool: &sqlx::SqlitePool, account_id: &str) -> anyhow:
 /// before the git work, next to [`claim_change`]; a build in flight always
 /// finishes, and the pipeline charges its install+build wall time after.
 /// `plans_url` is the informational plans page the refusal links to.
+///
+/// The spent total is native plus hosted: the `usage_day` charge plus
+/// Noite `build_ms` attempts for today (measured `builderMs` when
+/// present, else the attempt's wall-clock value — never silently zero;
+/// day by the record's event-time window). See
+/// [`crate::platform::usage::build_ms_used_on_day`].
 pub async fn check_build_quota(
     pool: &sqlx::SqlitePool,
     plans_url: &str,
@@ -663,12 +669,7 @@ pub async fn check_build_quota(
 ) -> Result<(u64, u64), ToolError> {
     let plan = plan_of(pool, account_id).await?;
     let limit_min = crate::limits::build_minutes_limit(&plan);
-    // Hosted `build_ms` is admission-to-terminal wall clock (queue and
-    // deploy included), not native install+build time, so it is not an
-    // admission input. Noite enforces no in-place build-minute cap either;
-    // until a true engine-time measurement exists this counter stays the
-    // native charge only and hosted builds are unmetered (reported gap).
-    let used_ms = crate::limits::build_ms_used_today(pool, account_id)
+    let used_ms = crate::limits::build_ms_used_total_today(pool, account_id)
         .await
         .map_err(internal)?;
     let limit_ms = crate::limits::build_ms_limit(&plan);
@@ -1672,5 +1673,133 @@ mod admission_tests {
             Some(&json!("storage_bytes")),
             "the refusal names the storage quota"
         );
+    }
+
+    async fn quota_pool() -> sqlx::SqlitePool {
+        let pool = crate::auth::test_support::test_pool().await;
+        sqlx::query(
+            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+             VALUES ('a1', 'ana@example.com', 'free', 0, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    async fn seed_hosted_build(
+        pool: &sqlx::SqlitePool,
+        record_id: &str,
+        window: &str,
+        value: i64,
+        builder_ms: Option<i64>,
+        updated_at: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO app_usage_record \
+               (app_id, owner_id, project_id, kind, window, record_id, value, \
+                builder_ms, updated_at) \
+             VALUES ('app1', 'a1', 'hosted-a1', 'build_ms', ?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(window)
+        .bind(record_id)
+        .bind(value)
+        .bind(builder_ms)
+        .bind(updated_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Hosted (Noite) builds count toward the same daily cap as native
+    /// builds: the measured `builderMs` when present, else the attempt's
+    /// wall-clock `value` — never silently zero.
+    #[tokio::test]
+    async fn hosted_build_minutes_count_toward_the_daily_quota() {
+        let pool = quota_pool().await;
+        let today = today_utc();
+        // Under cap: the measured builder stage (10 min) wins over the
+        // admission-to-terminal wall clock (15 min) for the same attempt.
+        seed_hosted_build(
+            &pool,
+            "build_ms:deploy:h1",
+            &format!("{today}T01:00:00Z"),
+            900_000,
+            Some(600_000),
+            1,
+        )
+        .await;
+        let (used, limit) = check_build_quota(&pool, "https://outer.now/plans", "a1")
+            .await
+            .expect("under the cap admits");
+        assert_eq!(used, 600_000, "measured builderMs is the charge");
+        assert_eq!(limit, crate::limits::build_ms_limit("free"));
+        // Absent `builderMs` falls back to the wall-clock value (never
+        // zero): 10 + ~21.7 min spent refuses the next build.
+        seed_hosted_build(
+            &pool,
+            "build_ms:deploy:h2",
+            &format!("{today}T02:00:00Z"),
+            1_300_000,
+            None,
+            2,
+        )
+        .await;
+        let err = check_build_quota(&pool, "https://outer.now/plans", "a1")
+            .await
+            .expect_err("over the cap refuses");
+        assert_eq!(err.code, "quota_exceeded");
+        assert_eq!(
+            err.extra.get("quota"),
+            Some(&json!("build_minutes_per_day"))
+        );
+        assert_eq!(err.extra.get("limit"), Some(&json!(30)));
+        assert_eq!(
+            err.extra.get("used"),
+            Some(&json!(31)),
+            "1_900_000 ms truncates to 31 whole minutes"
+        );
+        assert!(err.extra.contains_key("resets_at"), "{err:?}");
+    }
+
+    /// Day attribution is the record's `window` (event time), not when the
+    /// sweep landed it (`updated_at`): yesterday's build delivered today
+    /// does not spend today's budget, and today's build whose record
+    /// landed with an old stamp still counts.
+    #[tokio::test]
+    async fn hosted_build_day_comes_from_window_not_landing_time() {
+        let pool = quota_pool().await;
+        let today = today_utc();
+        let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let free_ms = crate::limits::build_ms_limit("free") as i64;
+        seed_hosted_build(
+            &pool,
+            "build_ms:deploy:y1",
+            &format!("{yesterday}T23:59:00Z"),
+            free_ms,
+            Some(free_ms),
+            9_999_999,
+        )
+        .await;
+        let (used, _) = check_build_quota(&pool, "https://outer.now/plans", "a1")
+            .await
+            .expect("yesterday's hosted build does not spend today's budget");
+        assert_eq!(used, 0);
+        seed_hosted_build(
+            &pool,
+            "build_ms:deploy:t1",
+            &format!("{today}T00:00:00Z"),
+            free_ms,
+            Some(free_ms),
+            0,
+        )
+        .await;
+        let err = check_build_quota(&pool, "https://outer.now/plans", "a1")
+            .await
+            .expect_err("today's hosted build spends today's budget");
+        assert_eq!(err.code, "quota_exceeded");
+        assert_eq!(err.extra.get("used"), Some(&json!(30)));
     }
 }

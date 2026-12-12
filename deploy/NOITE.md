@@ -464,23 +464,27 @@ about an hour) before the freeze lands. Request caps are enforced
 from Outer's plan: `plan_limits` in `crates/outer/src/platform/settings.rs`
 propagates `monthly_cap = requests_cap(plan)` to Noite, and the hourly
 `check_requests_caps` adds the hosted feed's monthly `requests` totals
-to the soft-cap email path. Build minutes are tracked in the feed
-(`build_ms`/`builderMs`, observational — see below); hosted
-build-minutes admission is not yet counted from that feed in this
-tree. Usage attribution deliberately keeps `noite_project_owner`
+to the soft-cap email path. Hosted build minutes count toward the same
+daily cap as native builds: `check_build_quota` sums the native charge
+plus today's hosted `build_ms` attempts from the feed (see below).
+Usage attribution deliberately keeps `noite_project_owner`
 rows after an app is deleted so a late record still charges its last
 owner; `apply_page` in `platform/usage.rs` prunes those rows on the
 same 35-day retention horizon as `app_usage_record`.
 
-**Hosted build measurements are observational.** On `feedVersion: 3` the
+**Hosted build measurements feed admission.** On `feedVersion: 3` the
 usage consumer also reads the optional `builderMs` on a stable `build_ms`
 attempt — Noite's persisted tenant builder-stage time (CI workflow, package
 install and build command). It is stored beside, never derived from, the
 attempt's `value`, which remains admission-to-terminal wall clock. `0` is a
 measured sub-millisecond stage; an absent field is unknown, and an older or
-omitted replay cannot clear a stored measurement. Nothing here changes
-admission or billing: build-minutes admission still uses native
-install+build time only. The first v3 page after a v2 cursor replays once
+omitted replay cannot clear a stored measurement. Build-minutes admission
+charges the measured `builderMs` when present and falls back to the
+wall-clock `value` when absent (unknown is never silently zero; the
+fallback overcharges queue time for pre-v3 or crashed attempts), summed
+with the native charge against the plan's daily cap. The day an attempt
+spends is its record `window` day (event time), not the day the sweep
+landed it; owner stays application-time, as above. The first v3 page after a v2 cursor replays once
 from Noite's default 24 h lookback, so measurements inside that window
 behind the cursor are recovered; older history is not backfilled.
 Migration 0013 resets only a stale v3 capability marker left by a v2
@@ -589,9 +593,9 @@ is true, so tightening to `noindex` does not wait for Noite's route push.
 - The edge decision server with `authorize_host` must be deployed and
   live-proven; until then Outer's proxy is the only ingress and direct
   Noite hosts could bypass the policy.
-- Build-minutes admission and full billing for hosted apps are not yet
-  enforced from the usage feed (`build_ms`/`builderMs` are tracked
-  observationally; see above). Storage freezes from the `d1_bytes` and
+- Full billing for hosted apps is not yet enforced from the usage feed
+  (build-minutes admission is enforced from `build_ms`/`builderMs`; see
+  above). Storage freezes from the `d1_bytes` and
   `r2_bytes` gauges and the propagated request `monthly_cap` are
   enforced.
 
