@@ -1,0 +1,23 @@
+-- Owner-start cutoff for hosted usage attribution (stack spec §4.7).
+--
+-- `noite_project_owner` held only the current owner per project, overwritten
+-- at transfer. The one transfer path (account deletion to the oldest
+-- eligible collaborator) then erased the departing owner's charged records,
+-- so a delayed or replayed pre-transfer record was charged to the heir —
+-- the departing owner's work spent the heir's quota, and erasure did not
+-- stop a replay from re-creating it under the heir.
+--
+-- `owner_since_ms` is the instant the current owner acquired the project:
+-- set atomically by the transfer transaction (and by any app/owner change
+-- recorded through the registry sync), 0 until the first recorded change,
+-- so pre-migration projects attribute exactly as before. The transfer
+-- forces the cutoff even when it creates the registry row (provisioned
+-- but never sweep-synced); ordinary first sightings keep 0. The usage consumer
+-- skips records whose window starts before the cutoff — all kinds,
+-- including gauges, whose window/sample time predates the transfer must
+-- not freeze the heir — unless such a row is still stored, in which case
+-- the normal replay updates it in place and never rewrites its owner.
+-- Nothing here retains a departed owner's id: the row names only the
+-- current owner and the cutoff instant, and account deletion erases the
+-- departing owner's rows exactly as before.
+ALTER TABLE noite_project_owner ADD COLUMN owner_since_ms INTEGER NOT NULL DEFAULT 0;

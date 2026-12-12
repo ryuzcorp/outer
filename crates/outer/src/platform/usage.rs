@@ -32,19 +32,29 @@
 //! - `r2_bytes` is measured live at read time, windowed by the current hour,
 //!   and trusted only when the row names that current hour.
 //!
-//! Attribution splits in two. **Day** is event time: a record counts toward
-//! the UTC day of its `window` (Noite's attempt minute), never the day the
-//! sweep landed it (`updated_at`), so a build delivered after midnight
-//! still spends the day it ran. **Owner** is application time: a record is
-//! charged to the owner known when it lands (live app row, else the
-//! last-owner registry); an already-charged record is never reassigned. A
-//! build completed before an ownership transfer but delivered after it is
-//! therefore charged to the new owner. Noite's feed carries no event-time
-//! owner, so this must be fixed upstream before hosted build quotas can be
-//! enforced on transferred apps.
-//! Registry rows for deleted apps are pruned only after the same
-//! `RETAIN_DAYS` horizon as the usage records they attribute; deleting
-//! one at app-delete time would strand a late record unmapped.
+//! Attribution is event time locally. **Day** is the UTC day of a record's
+//! `window` (Noite's attempt minute), never the day the sweep landed it
+//! (`updated_at`), so a build delivered after midnight still spends the
+//! day it ran. **Owner** is defined deterministically by the same instant
+//! — the `window` start, or `sampled_at` for `d1_bytes` — against the
+//! project's owner-start cutoff (`noite_project_owner.owner_since_ms`):
+//! the instant the current owner acquired the project, recorded by Outer
+//! in the transfer transaction itself. Windows starting before the
+//! cutoff belong to a departed owner, so they are skipped — never
+//! charged to the heir and never re-created after the departing owner's
+//! metering rows were erased at account deletion — unless the row is
+//! still stored, in which case the replay updates it in place and never
+//! rewrites its owner. Nothing retains a departed owner's id. The cutoff
+//! is 0 until the first recorded ownership change, so projects and
+//! records predating it attribute exactly as before. Noite's windows are
+//! truncated (the terminal minute for `build_ms`, the hour start for
+//! hourly kinds and gauges), so sub-window exactness is bounded by that
+//! granularity: a transfer inside a window attributes the whole window
+//! by its start. The transfer is the only ownership change (account
+//! deletion to the oldest eligible collaborator). Registry rows for
+//! deleted apps are pruned only after the same `RETAIN_DAYS` horizon as
+//! the usage records they attribute; deleting one at app-delete time
+//! would strand a late record unmapped.
 //!
 //! `resumeCursor` (the last emitted row, present on every non-empty page
 //! including the final one) is the only cursor the consumer synthesizes
@@ -121,6 +131,10 @@ pub struct Counts {
     /// `build_ms` rows skipped because the page could not prove a per-attempt
     /// id (v1 feed): recorded for observability, never billed.
     pub ambiguous_builds: usize,
+    /// Records whose window starts before the current owner's cutoff and
+    /// that are not already stored: a departed owner's work, skipped
+    /// rather than charged to the heir or re-created after erasure.
+    pub before_owner_start: usize,
 }
 
 #[derive(Debug, Default, sqlx::FromRow)]
@@ -261,6 +275,7 @@ fn merge_counts(into: &mut Counts, from: Counts) {
     into.mapped += from.mapped;
     into.unknown_project += from.unknown_project;
     into.ambiguous_builds += from.ambiguous_builds;
+    into.before_owner_start += from.before_owner_start;
 }
 
 /// One cursor-less replay is due when the first page proves a newer
@@ -373,6 +388,58 @@ async fn fetch_page(
         .map_err(|err| anyhow::anyhow!("usage feed body: {}", trim_transport(&err)))
 }
 
+/// Record `owner_id` as `project_id`'s current owner on `conn`. The
+/// owner-start cutoff (`owner_since_ms`) moves to `now_ms` whenever the
+/// app or owner actually changed — the transfer transaction calls this
+/// with the transfer instant, inside its own transaction, so the cutoff
+/// and the ownership move commit together. `force_owner_start` extends
+/// that to the INSERT branch: a transfer whose project has no registry
+/// row yet (provisioned, crashed before the first sweep sync) still gets
+/// the transfer instant as its cutoff, instead of 0. Ordinary first
+/// sightings (provisioning, the per-sweep refresh) pass `false` and keep
+/// the cutoff at 0 — attribute everything, as before the cutoff
+/// existed. An unchanged owner only refreshes the registry stamp, so
+/// the per-sweep refresh never moves the cutoff. The row names only the
+/// current owner; no departed owner's id is retained anywhere.
+async fn record_project_owner(
+    conn: &mut sqlx::SqliteConnection,
+    project_id: &str,
+    app_id: &str,
+    owner_id: &str,
+    now_ms: i64,
+    force_owner_start: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO noite_project_owner \
+           (project_id, app_id, owner_id, updated_at, owner_since_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(project_id) DO UPDATE SET app_id = excluded.app_id, \
+           owner_id = excluded.owner_id, updated_at = excluded.updated_at, \
+           owner_since_ms = CASE \
+             WHEN noite_project_owner.app_id <> excluded.app_id \
+               OR noite_project_owner.owner_id <> excluded.owner_id \
+             THEN excluded.updated_at \
+             ELSE noite_project_owner.owner_since_ms END",
+    )
+    .bind(project_id)
+    .bind(app_id)
+    .bind(owner_id)
+    .bind(now_ms)
+    .bind(if force_owner_start { now_ms } else { 0 })
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The instant that decides a record's ownership: its exact sample time
+/// when carried (`d1_bytes`), else its truncated `window` start.
+fn event_ms(record: &UsageRecord) -> Option<i64> {
+    record
+        .sampled_at
+        .as_deref()
+        .and_then(parse_ms)
+        .or_else(|| parse_ms(&record.window))
+}
 /// Apply one complete page and its checkpoint in a single transaction.
 /// `record_version` decides whether `build_ms` rows are billable; the
 /// optional `persist_version` updates the stored feed capability (the tail
@@ -388,47 +455,44 @@ async fn apply_page(
     persist_version: Option<i64>,
     cursor_from: Option<&str>,
 ) -> anyhow::Result<Counts> {
+    let mut counts = Counts::default();
+    // The attribution snapshot is read inside the transaction, after the
+    // registry refresh takes the write lock: a transfer committing
+    // concurrently is either fully before this page (live rows and the
+    // heir's cutoff are visible) or fully after it (this page still
+    // charges under the pre-transfer cutoff). Reading before `begin`
+    // could regress the registry with a stale pre-transfer snapshot and
+    // mischarge the page's post-transfer records.
+    let mut tx = pool.begin().await?;
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, noite_project_id, owner_id FROM app \
          WHERE platform = 'noite' AND noite_project_id IS NOT NULL",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    let registered: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT project_id, app_id, owner_id FROM noite_project_owner")
-            .fetch_all(pool)
-            .await?;
-    // Attribution at application time: a live app's current owner wins, and
-    // the registry keeps the last known owner for a project whose app is
-    // gone. A record already charged keeps its stored owner (the upsert
-    // below never rewrites `owner_id`). This is not event time: a delayed
-    // record cannot recover the owner at the moment the work happened, so a
-    // pre-transfer attempt delivered afterwards lands on the current owner.
-    let mut mapping: HashMap<String, (String, String)> = registered
+    for (id, project, owner) in &rows {
+        record_project_owner(&mut tx, project, id, owner, now_ms, false).await?;
+    }
+    let registered: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT project_id, app_id, owner_id, owner_since_ms FROM noite_project_owner",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    // Current attribution per project: the registry (refreshed above, so
+    // it names every live app's owner and cutoff) plus the last known
+    // owner for a project whose app is gone. A live row wins over the
+    // registry snapshot without losing the cutoff the refresh kept.
+    let mut mapping: HashMap<String, (String, String, i64)> = registered
         .into_iter()
-        .map(|(project, app, owner)| (project, (app, owner)))
+        .map(|(project, app, owner, since)| (project, (app, owner, since)))
         .collect();
     for (id, project, owner) in &rows {
-        mapping.insert(project.clone(), (id.clone(), owner.clone()));
-    }
-    let mut counts = Counts::default();
-    let mut tx = pool.begin().await?;
-    for (id, project, owner) in &rows {
-        sqlx::query(
-            "INSERT INTO noite_project_owner (project_id, app_id, owner_id, updated_at) \
-             VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(project_id) DO UPDATE SET app_id = excluded.app_id, \
-               owner_id = excluded.owner_id, updated_at = excluded.updated_at",
-        )
-        .bind(project)
-        .bind(id)
-        .bind(owner)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await?;
+        let since = mapping.get(project).map_or(0, |(_, _, since)| *since);
+        mapping.insert(project.clone(), (id.clone(), owner.clone(), since));
     }
     for record in records {
-        let Some((app_id, owner_id)) = mapping.get(record.project.as_str()) else {
+        let Some((app_id, owner_id, owner_since)) = mapping.get(record.project.as_str()).cloned()
+        else {
             counts.unknown_project += 1;
             continue;
         };
@@ -453,6 +517,30 @@ async fn apply_page(
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| format!("{}:{}:{}", record.kind, record.project, record.window)),
         };
+        // Owner-start cutoff: a window starting before the current owner
+        // acquired the project is a departed owner's work. Skip it —
+        // charging it would spend the heir's quota, and re-inserting it
+        // after the departing account's erasure would resurrect erased
+        // metering. A row that is still stored (replay racing the
+        // transfer/erasure) falls through: the upsert below updates it
+        // in place and never rewrites its owner. An unparseable event
+        // time cannot prove pre-cutoff, so it attributes as before.
+        if owner_since > 0 && event_ms(record).is_some_and(|event| event < owner_since) {
+            let stored: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM app_usage_record \
+                 WHERE app_id = ?1 AND kind = ?2 AND window = ?3 AND record_id = ?4",
+            )
+            .bind(&app_id)
+            .bind(&record.kind)
+            .bind(&record.window)
+            .bind(&record_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if stored.is_none() {
+                counts.before_owner_start += 1;
+                continue;
+            }
+        }
         let builder_ms = record
             .builder_ms
             .filter(|_| record.kind == "build_ms" && record_version >= FEED_VERSION_V3);
@@ -550,6 +638,12 @@ async fn apply_page(
         .bind(now_ms.saturating_sub(RETAIN_DAYS * 86_400_000))
         .execute(&mut *tx)
         .await?;
+    // The cutoff column needs no separate pruning: it lives on the
+    // registry row pruned above, and once that row ages out its windows
+    // are past every retained record anyway. Account deletion erases a
+    // departed owner's records and registry row; nothing here retains
+    // their id, and pre-cutoff windows of a transferred project are
+    // skipped above rather than re-created.
     tx.commit().await?;
     Ok(counts)
 }
@@ -576,36 +670,51 @@ async fn load_checkpoint(pool: &SqlitePool) -> anyhow::Result<Checkpoint> {
     Ok(row.unwrap_or_default())
 }
 
-/// Copy the current app owner into the project registry. Called when a
-/// hosted project is provisioned and when an app changes owner, so a record
-/// that lands after the app is gone still has an owner to charge.
+/// Copy the current app owner into the project registry, moving the
+/// owner-start cutoff when the owner changed. Called when a hosted
+/// project is provisioned and inside the transfer transaction when an
+/// app changes owner, so the cutoff and the move commit atomically and
+/// pre-transfer windows are never charged to the new owner.
 pub async fn sync_project_owner(
     pool: &SqlitePool,
     app_id: &str,
     now_ms: i64,
 ) -> anyhow::Result<()> {
     let mut conn = pool.acquire().await?;
-    sync_project_owner_conn(&mut conn, app_id, now_ms)
+    sync_project_owner_conn(&mut conn, app_id, now_ms, false)
         .await
         .map_err(Into::into)
 }
 
+/// `force_owner_start` is the transfer case: the cutoff must land at
+/// `now_ms` even when this creates the registry row (no prior sweep
+/// sync), because windows before the transfer belong to the departing
+/// owner. Ordinary provision/refresh callers pass `false` and a first
+/// sighting keeps cutoff 0.
 pub async fn sync_project_owner_conn(
     conn: &mut sqlx::SqliteConnection,
     app_id: &str,
     now_ms: i64,
+    force_owner_start: bool,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO noite_project_owner (project_id, app_id, owner_id, updated_at) \
-         SELECT noite_project_id, id, owner_id, ?2 FROM app \
-         WHERE id = ?1 AND noite_project_id IS NOT NULL \
-         ON CONFLICT(project_id) DO UPDATE SET app_id = excluded.app_id, \
-           owner_id = excluded.owner_id, updated_at = excluded.updated_at",
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT noite_project_id, owner_id FROM app \
+         WHERE id = ?1 AND noite_project_id IS NOT NULL",
     )
     .bind(app_id)
-    .bind(now_ms)
-    .execute(conn)
+    .fetch_optional(&mut *conn)
     .await?;
+    if let Some((project_id, owner_id)) = row {
+        record_project_owner(
+            conn,
+            &project_id,
+            app_id,
+            &owner_id,
+            now_ms,
+            force_owner_start,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -696,8 +805,10 @@ pub async fn requests_month_by_owner(
 ///
 /// The day comes from the record's `window` (Noite's attempt minute, ISO
 /// 8601 UTC), i.e. event time — not `updated_at`, which is when the sweep
-/// landed the record. Owner is the application-time owner stored on the
-/// record; see the module docs for that remaining upstream gap.
+/// landed the record. Owner is the owner stored on the record: windows
+/// starting before the current owner's cutoff are skipped at ingestion
+/// (see the module docs), so a transferred app's pre-transfer builds
+/// never spend the heir's quota.
 pub async fn build_ms_used_on_day(
     pool: &SqlitePool,
     owner_id: &str,
@@ -1892,5 +2003,380 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, ["hosted-a1", "hosted-fresh"]);
+    }
+
+    fn at(s: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    /// Move `app_id` to `to` exactly as the transfer transaction does: the
+    /// row update plus the in-transaction owner sync at `at_ms`.
+    async fn transfer(pool: &SqlitePool, app_id: &str, to: &str, at_ms: i64) {
+        sqlx::query(
+            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
+             VALUES (?1, ?1 || '@example.com', 'free', 0, 0, 0) \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(to)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE app SET owner_id = ?1 WHERE id = ?2")
+            .bind(to)
+            .bind(app_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sync_project_owner_conn(&mut conn, app_id, at_ms, true)
+            .await
+            .unwrap();
+    }
+
+    async fn stored_owner(pool: &SqlitePool, record_id: &str) -> Option<String> {
+        sqlx::query_scalar("SELECT owner_id FROM app_usage_record WHERE record_id = ?1")
+            .bind(record_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A build completed before the transfer but delivered after it is
+    /// skipped: it must not spend the heir's quota (and no departed owner
+    /// is retained to charge instead). Work at or after the cutoff —
+    /// including a window starting exactly at it — charges the heir.
+    #[tokio::test]
+    async fn delayed_record_after_transfer_is_skipped_not_charged_to_the_heir() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        apply(&pool, &[], at("2026-12-10T10:00:00Z"), 3, None).await;
+        transfer(&pool, "a1", "u2", at("2026-12-10T12:00:00Z")).await;
+
+        // Completed 11:00 under u1, delivered 13:00 after the transfer.
+        let counts = apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T11:00:00Z",
+                600_000,
+                Some("build_ms:deploy:pre"),
+            )],
+            at("2026-12-10T13:00:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(counts.before_owner_start, 1);
+        assert_eq!(counts.mapped, 0);
+        assert_eq!(stored_owner(&pool, "build_ms:deploy:pre").await, None);
+
+        // A window starting exactly at the cutoff is the heir's; after it
+        // likewise.
+        apply(
+            &pool,
+            &[
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T12:00:00Z",
+                    1,
+                    Some("build_ms:deploy:edge"),
+                ),
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T12:30:00Z",
+                    300_000,
+                    Some("build_ms:deploy:post"),
+                ),
+            ],
+            at("2026-12-10T13:00:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(
+            stored_owner(&pool, "build_ms:deploy:edge").await.as_deref(),
+            Some("u2")
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u1", "2026-12-10")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u2", "2026-12-10")
+                .await
+                .unwrap(),
+            300_001
+        );
+
+        // Sweeps under the same owner never move the cutoff.
+        apply(&pool, &[], at("2026-12-10T14:00:00Z"), 3, None).await;
+        let since: i64 = sqlx::query_scalar(
+            "SELECT owner_since_ms FROM noite_project_owner \
+             WHERE project_id = 'hosted-a1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(since, at("2026-12-10T12:00:00Z"));
+    }
+
+    /// Account deletion erases the departing owner's charged rows. A
+    /// replay (or a first delivery that was merely delayed) afterwards
+    /// must not re-create them under the heir: pre-cutoff windows are
+    /// skipped, and nothing retains the departed owner's id.
+    #[tokio::test]
+    async fn replay_after_departing_owner_erasure_is_not_recreated_under_the_heir() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        apply(&pool, &[], at("2026-12-10T10:00:00Z"), 3, None).await;
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T11:00:00Z",
+                600_000,
+                Some("build_ms:deploy:pre"),
+            )],
+            at("2026-12-10T11:30:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(
+            stored_owner(&pool, "build_ms:deploy:pre").await.as_deref(),
+            Some("u1")
+        );
+
+        transfer(&pool, "a1", "u2", at("2026-12-10T12:00:00Z")).await;
+        // The erasure `delete_account` performs for the departing owner.
+        sqlx::query("DELETE FROM app_usage_record WHERE owner_id = 'u1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM noite_project_owner WHERE owner_id = 'u1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The departing owner's remaining (native) app deletes with the
+        // account, as in `delete_account`, leaving nothing owned behind.
+        sqlx::query("DELETE FROM app WHERE id = 'n1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM user WHERE id = 'u1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Replay of the erased record and first delivery of a delayed
+        // pre-transfer attempt: both skipped, neither re-created.
+        let counts = apply(
+            &pool,
+            &[
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T11:00:00Z",
+                    600_000,
+                    Some("build_ms:deploy:pre"),
+                ),
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T11:45:00Z",
+                    120_000,
+                    Some("build_ms:deploy:late"),
+                ),
+            ],
+            at("2026-12-10T13:00:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(counts.before_owner_start, 2);
+        assert_eq!(stored_owner(&pool, "build_ms:deploy:pre").await, None);
+        assert_eq!(stored_owner(&pool, "build_ms:deploy:late").await, None);
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u2", "2026-12-10")
+                .await
+                .unwrap(),
+            0,
+            "the heir never inherits the departing owner's charges"
+        );
+    }
+
+    /// Current data survives a transfer: a row still stored at replay time
+    /// keeps its owner and value (the post-transfer replay updates it in
+    /// place; the upsert never rewrites `owner_id`).
+    #[tokio::test]
+    async fn already_charged_record_keeps_its_owner_on_replay_after_transfer() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let pre = record(
+            "hosted-a1",
+            "build_ms",
+            "2026-12-10T11:00:00Z",
+            600_000,
+            Some("build_ms:deploy:pre"),
+        );
+        apply(
+            &pool,
+            std::slice::from_ref(&pre),
+            at("2026-12-10T11:30:00Z"),
+            3,
+            None,
+        )
+        .await;
+        transfer(&pool, "a1", "u2", at("2026-12-10T12:00:00Z")).await;
+        apply(&pool, &[pre], at("2026-12-10T13:00:00Z"), 3, None).await;
+        assert_eq!(
+            stored_owner(&pool, "build_ms:deploy:pre").await.as_deref(),
+            Some("u1")
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u1", "2026-12-10")
+                .await
+                .unwrap(),
+            600_000
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u2", "2026-12-10")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(build_total(&pool).await, 600_000, "not double-counted");
+    }
+
+    /// The cutoff covers every kind, gauges included: a `d1_bytes` sample
+    /// taken before the transfer must not freeze the heir's gauge, and a
+    /// transfer inside a minute attributes that whole minute by its
+    /// start (skipped), the next minute by its start (heir's).
+    #[tokio::test]
+    async fn pre_cutoff_gauge_and_same_minute_windows_are_skipped() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        apply(&pool, &[], at("2026-12-10T10:00:00Z"), 3, None).await;
+        // Transfer mid-minute: 12:00:30.500.
+        transfer(&pool, "a1", "u2", at("2026-12-10T12:00:00.500Z")).await;
+        let mut gauge = record("hosted-a1", "d1_bytes", "2026-12-10T11:00:00Z", 999, None);
+        gauge.sampled_at = Some("2026-12-10T11:30:00Z".into());
+        let counts = apply(
+            &pool,
+            &[
+                gauge,
+                record("hosted-a1", "requests", "2026-12-10T12:00:00Z", 5, None),
+                record("hosted-a1", "requests", "2026-12-10T12:01:00Z", 7, None),
+            ],
+            at("2026-12-10T13:00:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(counts.before_owner_start, 2);
+        let gauges: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record WHERE kind = 'd1_bytes'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(gauges, 0, "pre-transfer sample does not freeze the heir");
+        let totals = requests_month_by_owner(&pool, "2026-12").await.unwrap();
+        assert_eq!(totals.get("u2"), Some(&7));
+        assert!(!totals.contains_key("u1"));
+    }
+
+    /// Ordinary first sighting (provisioning / first sweep refresh) keeps
+    /// the cutoff at 0: work completed before that first refresh, while
+    /// the same owner held the app throughout, is still charged.
+    #[tokio::test]
+    async fn ordinary_first_refresh_keeps_the_cutoff_at_zero() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        apply(
+            &pool,
+            &[record(
+                "hosted-a1",
+                "build_ms",
+                "2026-12-10T09:00:00Z",
+                600_000,
+                Some("build_ms:deploy:early"),
+            )],
+            at("2026-12-10T10:00:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(
+            stored_owner(&pool, "build_ms:deploy:early")
+                .await
+                .as_deref(),
+            Some("u1")
+        );
+        let since: i64 = sqlx::query_scalar(
+            "SELECT owner_since_ms FROM noite_project_owner \
+             WHERE project_id = 'hosted-a1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(since, 0);
+    }
+
+    /// A transfer whose project has no registry row yet (provisioned,
+    /// crashed before the first sweep sync) still forces the cutoff to
+    /// the transfer instant on INSERT — pre-transfer windows must not
+    /// land on the heir just because the registry was absent.
+    #[tokio::test]
+    async fn transfer_without_a_registry_row_forces_the_cutoff() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        // No sweep ran: no registry row exists for hosted-a1.
+        transfer(&pool, "a1", "u2", at("2026-12-10T12:00:00Z")).await;
+        let (owner, since): (String, i64) = sqlx::query_as(
+            "SELECT owner_id, owner_since_ms FROM noite_project_owner \
+             WHERE project_id = 'hosted-a1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((owner.as_str(), since), ("u2", at("2026-12-10T12:00:00Z")));
+
+        let counts = apply(
+            &pool,
+            &[
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T11:00:00Z",
+                    600_000,
+                    Some("build_ms:deploy:pre"),
+                ),
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T12:30:00Z",
+                    300_000,
+                    Some("build_ms:deploy:post"),
+                ),
+            ],
+            at("2026-12-10T13:00:00Z"),
+            3,
+            None,
+        )
+        .await;
+        assert_eq!(counts.before_owner_start, 1);
+        assert_eq!(stored_owner(&pool, "build_ms:deploy:pre").await, None);
+        assert_eq!(
+            stored_owner(&pool, "build_ms:deploy:post").await.as_deref(),
+            Some("u2")
+        );
     }
 }
