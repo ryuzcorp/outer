@@ -493,7 +493,6 @@ describe("palette", () => {
   test("input-needing actions map to their views", () => {
     expect(actionView(findAction("rollback")!)).toBe("deploys");
     expect(actionView(findAction("set_secret")!)).toBe("secrets");
-    expect(actionView(findAction("rename_app")!)).toBe("settings");
     expect(actionView(findAction("d1_rows")!)).toBe("d1");
   });
   test("account actions point at the hub tabs", () => {

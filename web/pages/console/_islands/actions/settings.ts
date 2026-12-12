@@ -1,7 +1,7 @@
-// Console settings actions: visibility, keep-warm, rename, delete. The UI
+// Console settings actions: visibility, keep-warm, delete. The UI
 // calls `run`; the later ⌘K and WebMCP layer imports every `actions/*.ts`
 // registry.
-import { ConsoleApiError, request } from "./http.ts";
+import { request } from "./http.ts";
 import type { ConsoleApp } from "../api.ts";
 import type { Route } from "../common.tsx";
 
@@ -81,15 +81,6 @@ export interface SetBrowserTelemetryOutput {
   browser_telemetry: boolean;
 }
 
-export interface RenameAppInput {
-  slug: string;
-  newSlug: string;
-}
-
-export interface RenameAppOutput {
-  slug: string;
-  url: string;
-}
 export interface DeleteAppInput {
   slug: string;
   confirm: string;
@@ -232,43 +223,6 @@ const setBrowserTelemetry: ConsoleAction<SetBrowserTelemetryInput, SetBrowserTel
   },
 };
 
-const renameApp: ConsoleAction<RenameAppInput, RenameAppOutput> = {
-  name: "rename_app",
-  title: "Rename app",
-  description:
-    "Rename an app's slug. Returns {slug, url}. Hosted apps keep their slug and refuse the rename.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      slug: { type: "string" },
-      newSlug: { type: "string" },
-    },
-    required: ["slug", "newSlug"],
-  },
-  readOnly: false,
-  consequential: true,
-  untrusted: false,
-  async run(input, _ctx, signal) {
-    try {
-      return await request<RenameAppOutput>(
-        "POST",
-        `/api/console/apps/${encodeURIComponent(input.slug)}/rename`,
-        { slug: input.newSlug },
-        signal,
-      );
-    } catch (err: unknown) {
-      // A 404 here is a missing or foreign slug: say so plainly instead
-      // of leaking the status line.
-      if (err instanceof ConsoleApiError && err.status === 404) {
-        throw new Error(
-          "No app with that slug — check the name and try again.",
-        );
-      }
-      throw err;
-    }
-  },
-};
-
 const deleteApp: ConsoleAction<DeleteAppInput, DeleteAppOutput> = {
   name: "delete_app",
   title: "Delete app",
@@ -301,8 +255,7 @@ export const actions: ConsoleAction<unknown, unknown>[] = [
   setAccess as ConsoleAction<unknown, unknown>,
   setAdultsOnly as ConsoleAction<unknown, unknown>,
   setBrowserTelemetry as ConsoleAction<unknown, unknown>,
-  renameApp as ConsoleAction<unknown, unknown>,
   deleteApp as ConsoleAction<unknown, unknown>,
 ];
 
-export const settingsActions = { setVisibility, setAlwaysOn, setAccess, setAdultsOnly, setBrowserTelemetry, renameApp, deleteApp };
+export const settingsActions = { setVisibility, setAlwaysOn, setAccess, setAdultsOnly, setBrowserTelemetry, deleteApp };

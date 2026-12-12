@@ -2481,7 +2481,6 @@ export function SettingsView({
   app,
   plan,
   onRefresh,
-  onRenamed,
   onDeleted,
   collaborators,
   onCollaboratorsRetry,
@@ -2495,7 +2494,6 @@ export function SettingsView({
   app: AppDetail;
   plan: string;
   onRefresh: () => void;
-  onRenamed: (slug: string) => void;
   onDeleted: () => void;
   collaborators: Panel<CollaboratorsSummary>;
   onCollaboratorsRetry: () => void;
@@ -2579,15 +2577,10 @@ export function SettingsView({
         onRetry={onCollaboratorsRetry}
         onChanged={onCollaboratorsChanged}
       />
-      {app.role === "owner" && <DangerZone app={app} onRenamed={onRenamed} onDeleted={onDeleted} />}
+      {app.role === "owner" && <DangerZone app={app} onDeleted={onDeleted} />}
     </div>
   );
 }
-
-// Server slug rule (spec §7.1): lowercase letters, digits, hyphens neither
-// first nor last, at most 48 chars. The server re-validates; this only
-// enables the button early.
-const SLUG_RE = /^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$/;
 
 function VisibilityCard({
   app,
@@ -3309,42 +3302,11 @@ function NotifyCard({
   );
 }
 
-function DangerZone({
-  app,
-  onRenamed,
-  onDeleted,
-}: {
-  app: AppDetail;
-  onRenamed: (slug: string) => void;
-  onDeleted: () => void;
-}) {
-  const renameOpen = atom(false);
+function DangerZone({ app, onDeleted }: { app: AppDetail; onDeleted: () => void }) {
   const deleteOpen = atom(false);
-  const newSlug = atom("");
   const confirm = atom("");
   const busy = atom(false);
   const error = atom<string | null>(null);
-
-  const slugValid = SLUG_RE.test(newSlug()) && newSlug().length <= 48;
-
-  async function rename(): Promise<void> {
-    const target = newSlug().trim();
-    if (!SLUG_RE.test(target) || target === app.slug || busy()) {
-      return;
-    }
-    busy.set(true);
-    error.set(null);
-    try {
-      const out = await settingsActions.renameApp.run({ slug: app.slug, newSlug: target });
-      renameOpen.set(false);
-      newSlug.set("");
-      onRenamed(out.slug);
-    } catch (err: unknown) {
-      error.set(err instanceof Error ? err.message : String(err));
-    } finally {
-      busy.set(false);
-    }
-  }
 
   async function remove(): Promise<void> {
     if (confirm() !== app.slug || busy()) {
@@ -3368,18 +3330,10 @@ function DangerZone({
     <section class={`${card()} ${x(v.borderError, ui.minW0)}`} aria-label="Danger zone">
       <div class={`${cardContent()} ${x(ui.flexCol, ui.gap2, v.cardBody, ui.minW0)}`}>
         <h2 class={`${cardTitle()} ${x(ui.minW0, ui.truncate, ui.dangerText)}`} title="Danger zone">Danger zone</h2>
+        <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+          Slug <code class={x(ui.fontMono)}>{app.slug}</code> — hosted apps keep their slug; it can't be changed.
+        </p>
         <div class={x(ui.minW0, v.rowSm)}>
-          <button
-            type="button"
-            class={`${button({ variant: "outline", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
-            onclick={() => {
-              error.set(null);
-              newSlug.set("");
-              renameOpen.set(true);
-            }}
-          >
-            <span class={x(ui.truncate)}>Change name…</span>
-          </button>
           <button
             type="button"
             class={`${button({ variant: "destructive", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
@@ -3393,69 +3347,6 @@ function DangerZone({
           </button>
         </div>
       </div>
-      {renameOpen() && (
-        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Change name">
-          <button type="button" class={dialogBackdrop()} aria-label="Close" disabled={busy()} onclick={() => { if (!busy()) renameOpen.set(false); }} />
-          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
-            <h3 class={x(ui.mb2, ui.textBase, ui.fontSemibold)}>Change name</h3>
-            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
-              Change the app's slug. Hosted apps keep their slug — the
-              rename is refused and nothing changes. When a rename lands,
-              the old name becomes free for others.
-            </p>
-            <label class={`${field()} ${x(ui.mt3, ui.minW0)}`}>
-              <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}><span class={x(ui.textSm)}>New slug</span></span>
-              <input
-                type="text"
-                class={`${input()} ${x(ui.wFull, ui.minW0, ui.fontMono)}`}
-                placeholder={app.slug}
-                autocomplete="off"
-                spellcheck={false}
-                value={newSlug()}
-                disabled={busy()}
-                oninput={(e: Event) => newSlug.set((e.target as HTMLInputElement).value)}
-              />
-            </label>
-            {newSlug() && !slugValid && (
-              <p class={x(ui.mt2, ui.minW0, ui.breakWords, ui.textSm, ui.dangerText)} role="alert">
-                Slugs are lowercase letters, digits and hyphens (not first or
-                last), at most 48 characters.
-              </p>
-            )}
-            {busy() && (
-              <div class={`${alert()} ${x(v.toneInfo, ui.mt3, ui.minW0)}`} role="status">
-                <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-hidden="true" />
-                <span class={x(ui.minW0, ui.breakWords)}>
-                  Renaming… this can take a minute.
-                </span>
-              </div>
-            )}
-            {error() && (
-              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
-                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
-              </div>
-            )}
-            <div class={dialogFooter()}>
-              <button
-                type="button"
-                class={button({ variant: "ghost" })}
-                disabled={busy()}
-                onclick={() => renameOpen.set(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                class={button()}
-                disabled={!slugValid || newSlug().trim() === app.slug || busy()}
-                onclick={() => void rename()}
-              >
-                {busy() ? "Renaming…" : "Rename"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       {deleteOpen() && (
         <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Delete app">
           <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => deleteOpen.set(false)} />
