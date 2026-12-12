@@ -64,7 +64,7 @@ pub fn preview_key(slug: &str) -> String {
 
 /// Strip the preview suffix off a fleet key or host label: `Some("grocery")`
 /// for `grocery--preview`, `None` otherwise. Slugs cannot end in `-`
-/// ([`crate::git::manifest::validate_slug`]), so a `--preview` tail is
+/// ([`crate::platform::git::manifest::validate_slug`]), so a `--preview` tail is
 /// unambiguous — except a slug ending in `-preview` (`x-preview--preview`
 /// strips to `x-preview`, correctly).
 pub fn strip_preview_key(key: &str) -> Option<&str> {
@@ -241,8 +241,8 @@ pub async fn delete_preview_deploys(pool: &SqlitePool, app_id: &str) -> anyhow::
 /// Stop the preview fleet and wipe its trial state: the data namespace
 /// (`fleets/{slug}--preview/`), the preview key's local state, the preview
 /// deploy rows, and the app row's preview columns. The manifest entry is the
-/// caller's: discard clears it via [`crate::git::manifest::clear_preview`],
-/// promote via [`crate::git::manifest::promote_preview`] (both already run
+/// caller's: discard clears it via [`crate::platform::git::manifest::clear_preview`],
+/// promote via [`crate::platform::git::manifest::promote_preview`] (both already run
 /// under the slug lock). Holds the preview key's wake lock throughout, so a
 /// request that queued behind the stop re-reads the cleared row and bails
 /// instead of respawning the fleet mid-cleanup. Idempotent: stopping and
@@ -252,7 +252,7 @@ pub async fn delete_preview_deploys(pool: &SqlitePool, app_id: &str) -> anyhow::
 pub async fn clear_preview_trial_state(
     pool: &SqlitePool,
     store: &crate::store::Store,
-    git: &crate::git::GitConfig,
+    git: &crate::platform::git::GitConfig,
     fleets: &crate::fleet::manager::FleetManager,
     app_id: &str,
     slug: &str,
@@ -286,8 +286,8 @@ pub async fn clear_preview_trial_state(
 pub async fn discard_state(
     pool: &SqlitePool,
     store: &crate::store::Store,
-    git: &crate::git::GitConfig,
-    sync: &crate::git::GitSync,
+    git: &crate::platform::git::GitConfig,
+    sync: &crate::platform::git::GitSync,
     fleets: &crate::fleet::manager::FleetManager,
     app_id: &str,
     slug: &str,
@@ -303,7 +303,7 @@ pub async fn discard_state(
     // so a fenced app's preview survives the sweep until its move ends; the
     // clone is dropped before the fleet/row cleanup below.
     let admitted = sync.admit(pool, app_id, "preview-discard").await?;
-    crate::git::manifest::clear_preview(store, git, &admitted, slug).await?;
+    crate::platform::git::manifest::clear_preview(store, git, &admitted, slug).await?;
     drop(admitted);
     clear_preview_trial_state(pool, store, git, fleets, app_id, slug).await?;
     Ok(true)
@@ -316,8 +316,8 @@ pub async fn discard_state(
 pub async fn expire_due(
     pool: &SqlitePool,
     store: &crate::store::Store,
-    git: &crate::git::GitConfig,
-    sync: &crate::git::GitSync,
+    git: &crate::platform::git::GitConfig,
+    sync: &crate::platform::git::GitSync,
     fleets: &crate::fleet::manager::FleetManager,
 ) -> anyhow::Result<Vec<String>> {
     let due = expired_previews(pool, apps::now_ms()).await?;
@@ -487,8 +487,8 @@ mod tests {
         let pool = pool().await;
         let app_id = seed_app(&pool).await;
         let dir = tempfile::tempdir().unwrap();
-        let git = crate::git::GitConfig::new(dir.path().join("git"), None);
-        let sync = crate::git::GitSync::default();
+        let git = crate::platform::git::GitConfig::new(dir.path().join("git"), None);
+        let sync = crate::platform::git::GitSync::default();
         let store = crate::store::Store::memory();
         let fleets =
             crate::fleet::manager::FleetManager::new(crate::fleet::manager::ManagerSettings {
@@ -576,8 +576,8 @@ mod tests {
         let pool = pool().await;
         let app_id = seed_app(&pool).await;
         let dir = tempfile::tempdir().unwrap();
-        let git = crate::git::GitConfig::new(dir.path().join("git"), None);
-        let sync = crate::git::GitSync::default();
+        let git = crate::platform::git::GitConfig::new(dir.path().join("git"), None);
+        let sync = crate::platform::git::GitSync::default();
         let store = crate::store::Store::memory();
         let fleets =
             crate::fleet::manager::FleetManager::new(crate::fleet::manager::ManagerSettings {

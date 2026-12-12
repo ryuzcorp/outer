@@ -12,8 +12,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::git::local::{self, FileEntry};
-use crate::git::manifest::{self, GitConfig, GitSync};
+use crate::platform::git::local::{self, FileEntry};
+use crate::platform::git::manifest::{self, GitConfig, GitSync};
 use crate::store::Store;
 
 /// Total tree budget: exports may be larger than file views (blobs over

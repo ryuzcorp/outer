@@ -12,7 +12,7 @@ struct Fixture {
     deploy: crate::store::Store,
     source: TransferStore,
     dest: TransferStore,
-    git: crate::git::GitConfig,
+    git: crate::platform::git::GitConfig,
     app: crate::apps::App,
     cfg: DestinationConfig,
     spool_dir: std::path::PathBuf,
@@ -75,7 +75,7 @@ async fn fixture() -> Fixture {
         .unwrap();
     let source = TransferStore::memory(locator("outer"));
     let dest = TransferStore::memory(locator("artifacts"));
-    let git = crate::git::GitConfig::new(dir.path().join("git"), None);
+    let git = crate::platform::git::GitConfig::new(dir.path().join("git"), None);
     let spool_dir = dir.path().join("spool");
     std::fs::create_dir_all(&spool_dir).unwrap();
     Fixture {
@@ -952,7 +952,7 @@ async fn a_git_mirror_exports_a_verifiable_bundle() {
     assert_artifact_valid(&fx, "exports/groceries", &exported.receipt).await;
 }
 
-fn make_git_commit(git: &crate::git::GitConfig, slug: &str) {
+fn make_git_commit(git: &crate::platform::git::GitConfig, slug: &str) {
     let bare = git.repos_dir.join(format!("{slug}.git"));
     std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
     let run = |args: &[&str], stdin: Option<&[u8]>| {

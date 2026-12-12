@@ -15,7 +15,7 @@ struct Fixture {
     pool: sqlx::SqlitePool,
     source: TransferStore,
     dest: TransferStore,
-    git: crate::git::GitConfig,
+    git: crate::platform::git::GitConfig,
     app: crate::apps::App,
     secrets_key: SecretsKey,
     destination: PinDestination,
@@ -68,7 +68,7 @@ async fn fixture(exported: bool) -> Fixture {
         .unwrap();
     let source = TransferStore::memory(locator("outer"));
     let dest = TransferStore::memory(locator("operator-pins"));
-    let git = crate::git::GitConfig::new(dir.path().join("git"), None);
+    let git = crate::platform::git::GitConfig::new(dir.path().join("git"), None);
     let spool_dir = dir.path().join("spool");
     std::fs::create_dir_all(&spool_dir).unwrap();
     let mut fx = Fixture {
@@ -315,7 +315,7 @@ async fn seed_git(fx: &Fixture) {
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
-    let bare = crate::git::manifest::mirror_path(&fx.git, "groceries");
+    let bare = crate::platform::git::manifest::mirror_path(&fx.git, "groceries");
     let bare_s = bare.to_string_lossy().into_owned();
     run(&["init", "--bare", "-q", &bare_s], None);
     let blob = run(
@@ -934,7 +934,7 @@ async fn a_store_that_drops_metadata_fails_before_the_manifest() {
 #[tokio::test]
 async fn the_authoritative_wal_pins_without_a_local_mirror() {
     let fx = fixture(true).await;
-    let bare = crate::git::manifest::mirror_path(&fx.git, "groceries");
+    let bare = crate::platform::git::manifest::mirror_path(&fx.git, "groceries");
     std::fs::remove_dir_all(&bare).unwrap();
     let pinned = pin(&fx).await.unwrap();
     let manifest = manifest(&fx);
@@ -960,7 +960,7 @@ async fn the_authoritative_wal_pins_without_a_local_mirror() {
 #[tokio::test]
 async fn a_stale_local_mirror_ref_fails_closed() {
     let fx = fixture(true).await;
-    let bare = crate::git::manifest::mirror_path(&fx.git, "groceries");
+    let bare = crate::platform::git::manifest::mirror_path(&fx.git, "groceries");
     let bare_s = bare.to_string_lossy().into_owned();
     let other = std::process::Command::new("git")
         .args(["--git-dir", &bare_s, "commit-tree"])
@@ -1001,7 +1001,8 @@ async fn a_missing_pointed_wal_bundle_fails_closed() {
             .0
             .clone()
     };
-    let manifest: crate::git::manifest::Manifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let manifest: crate::platform::git::manifest::Manifest =
+        serde_json::from_slice(&manifest_bytes).unwrap();
     let bundle = manifest.main.unwrap().bundle;
     fx.source
         .memory_state()
@@ -1543,7 +1544,8 @@ async fn the_git_bundle_must_equal_the_recorded_bundle_key() {
         .fetch_bounded_memory(source_key, 1024 * 1024)
         .await
         .unwrap();
-    let mut manifest: crate::git::manifest::Manifest = serde_json::from_slice(&bytes).unwrap();
+    let mut manifest: crate::platform::git::manifest::Manifest =
+        serde_json::from_slice(&bytes).unwrap();
     let main = manifest.main.as_mut().unwrap();
     let wrong = format!("git/groceries/main/{}.bundle", "0".repeat(40));
     fx.source

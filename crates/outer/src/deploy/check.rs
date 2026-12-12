@@ -1,7 +1,7 @@
 //! MCP `check` (spec §1.5): install, build, typecheck, lint and tests over a
 //! draft tree in the build sandbox, without deploying.
 //!
-//! The draft tree (a dangling commit from [`crate::git::drafts`]) is
+//! The draft tree (a dangling commit from [`crate::platform::git::drafts`]) is
 //! materialized into its own `checks/<slug>` dir — never the live
 //! worktree, so a check racing a deploy can corrupt neither — handed to the
 //! app uid and built with the same sandbox helper as the pipeline. Steps the
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use sqlx::SqlitePool;
 
 use super::pipeline::Deployer;
-use crate::git::GitConfig;
+use crate::platform::git::GitConfig;
 
 /// One `check` step for the response.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -316,7 +316,7 @@ async fn materialize_draft(
     work: &Path,
     log: &mut String,
 ) -> anyhow::Result<()> {
-    let mirror = crate::git::manifest::mirror_path(git, slug);
+    let mirror = crate::platform::git::manifest::mirror_path(git, slug);
     if !mirror.is_dir() {
         anyhow::bail!("no mirror for {slug}");
     }
@@ -372,7 +372,7 @@ async fn run_git_sidecar(
 ) -> anyhow::Result<String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args).current_dir(cwd);
-    crate::git::manifest::lock_tokio_git_env(&mut cmd);
+    crate::platform::git::manifest::lock_tokio_git_env(&mut cmd);
     cmd.env("GIT_INDEX_FILE", index)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -392,9 +392,9 @@ async fn run_git_sidecar(
 /// Whether the draft tree holds any test files outside `node_modules` (a
 /// fresh check dir has none yet, so ask the mirror instead of the disk).
 async fn has_test_files(git: &GitConfig, slug: &str, draft_sha: &str) -> bool {
-    let mirror = crate::git::manifest::mirror_path(git, slug);
+    let mirror = crate::platform::git::manifest::mirror_path(git, slug);
     let git_dir = format!("--git-dir={}", mirror.display());
-    let listing = match crate::git::manifest::run_git(
+    let listing = match crate::platform::git::manifest::run_git(
         &[&git_dir, "ls-tree", "-r", "--name-only", draft_sha],
         &[],
         Duration::from_secs(30),

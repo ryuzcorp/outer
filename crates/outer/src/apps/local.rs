@@ -22,7 +22,7 @@
 use std::path::Path;
 
 use crate::fleet::cgroups;
-use crate::git::GitConfig;
+use crate::platform::git::GitConfig;
 
 /// Wipe every local path `slug` owns. See the module docs for the list.
 pub(crate) async fn remove_local_state(
@@ -31,7 +31,7 @@ pub(crate) async fn remove_local_state(
     cgroups_anchor: Option<&Path>,
     slug: &str,
 ) -> anyhow::Result<()> {
-    remove_dir(&crate::git::manifest::mirror_path(git_cfg, slug)).await?;
+    remove_dir(&crate::platform::git::manifest::mirror_path(git_cfg, slug)).await?;
     let work = data_dir.join("work");
     remove_dir(&work.join(slug)).await?;
     remove_file(&work.join(format!("{slug}.index"))).await?;

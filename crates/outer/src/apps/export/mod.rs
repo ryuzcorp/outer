@@ -166,7 +166,7 @@ pub struct ExportContext<'a> {
     pub source_store: &'a TransferStore,
     /// The artifact destination plane.
     pub dest_store: &'a TransferStore,
-    pub git: &'a crate::git::GitConfig,
+    pub git: &'a crate::platform::git::GitConfig,
     pub limits: source::RuntimeLimits<'a>,
     /// Large-object spool on the data volume, never the OS tmpfs.
     pub spool_dir: &'a Path,
@@ -1023,14 +1023,14 @@ async fn destination_object_ok(
 }
 
 async fn export_git(
-    git_cfg: &crate::git::GitConfig,
+    git_cfg: &crate::platform::git::GitConfig,
     app: &crate::apps::App,
     plan: &source::GitPlan,
     dest_store: &TransferStore,
     destination: &DestinationConfig,
     spool_dir: &Path,
 ) -> Result<GitView, ArtifactError> {
-    let bare = crate::git::manifest::mirror_path(git_cfg, &app.slug);
+    let bare = crate::platform::git::manifest::mirror_path(git_cfg, &app.slug);
     let bundle = spool_path(spool_dir, "project.bundle");
     let bundle_str = bundle.to_string_lossy().into_owned();
     let bare_str = bare.to_string_lossy().into_owned();
@@ -1040,7 +1040,8 @@ async fn export_git(
     }
     args.push("--all");
     if let Err(error) =
-        crate::git::manifest::run_git(&args, &[], std::time::Duration::from_secs(300)).await
+        crate::platform::git::manifest::run_git(&args, &[], std::time::Duration::from_secs(300))
+            .await
     {
         let _ = tokio::fs::remove_file(&bundle).await;
         return Err(ArtifactError::Git {

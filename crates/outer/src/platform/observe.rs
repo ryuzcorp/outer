@@ -11,9 +11,6 @@ pub const MAX_ISSUES: usize = 50;
 /// Largest bulk-triage request the console accepts.
 pub const MAX_BULK_TRIAGE: usize = 100;
 
-/// Most entries one traffic top list carries.
-pub const MAX_TRAFFIC_TOP: usize = 10;
-
 /// One grouped issue of an app, newest first (hosted telemetry shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {

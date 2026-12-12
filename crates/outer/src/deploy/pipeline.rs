@@ -40,11 +40,11 @@ use crate::deploy::migrate;
 use crate::fleet::cgroups;
 use crate::fleet::manager::FleetStorage;
 use crate::fleet::sandbox::{self, Sandbox};
-use crate::git::manifest::{self, GitConfig, GitSync};
 use crate::handoff;
 pub use crate::handoff::DrainRefused;
 use crate::moderation::gate;
 use crate::moderation::jev::JevClient;
+use crate::platform::git::manifest::{self, GitConfig, GitSync};
 use crate::store::Store;
 
 /// What the pipeline needs: dirs, tool paths, storage creds, timeouts.
@@ -1980,15 +1980,19 @@ impl Deployer {
         lock_bytes: &[u8],
         had_lock: bool,
     ) -> String {
-        let mirror = crate::git::manifest::mirror_path(git, git_slug);
+        let mirror = crate::platform::git::manifest::mirror_path(git, git_slug);
         if !mirror.is_dir() {
             return format!(
                 "bun.lock refreshed in the worktree but no mirror at {} holds {base_sha}; the next deploy retries the commit",
                 mirror.display(),
             );
         }
-        let committed = match crate::git::local::read_blob(&mirror, Some(base_sha), "bun.lock")
-            .await
+        let committed = match crate::platform::git::local::read_blob(
+            &mirror,
+            Some(base_sha),
+            "bun.lock",
+        )
+        .await
         {
             Ok((_, bytes)) => Some(bytes),
             // No lockfile at the base: committing the installed one is the
@@ -2016,45 +2020,10 @@ impl Deployer {
                 lock_bytes,
             )),
         };
-        let author = crate::platform::commit::platform_author(&self.settings.domain);
-        let verb = if had_lock { "Refresh" } else { "Add" };
-        // The deploy already holds its write lease for this whole run. This
-        // commit rides that admission instead of taking a second lease, but
-        // still carries the real app/DB identity so its manifest PUT arms a
-        // durable Git intent.
-        let admitted = sync.covered_by_deploy_admission(pool, &app.id);
-        match crate::git::commit::commit(
-            store,
-            git,
-            &admitted,
-            git_slug,
-            crate::platform::commit::CommitRequest {
-                message: format!("{verb} bun.lock (package.json changed)"),
-                base: Some(base_sha.to_string()),
-                changes: crate::platform::commit::CommitChanges {
-                    writes: vec![crate::platform::commit::FileWrite {
-                        path: "bun.lock".to_string(),
-                        body,
-                        expect_blob: None,
-                    }],
-                    ..Default::default()
-                },
-                author,
-            },
-        )
-        .await
-        {
-            Ok(sha) => format!(
-                "installed bun.lock committed as {} by Outer platform",
-                &sha[..12.min(sha.len())],
-            ),
-            Err(crate::platform::commit::CommitError::Conflict { current_sha }) => format!(
-                "bun.lock installed in the worktree but main moved to {current_sha}; leaving the commit to the next deploy",
-            ),
-            Err(e) => format!(
-                "bun.lock installed in the worktree but the commit failed ({e:#}); the next deploy retries",
-            ),
-        }
+        let _ = (
+            store, git, sync, pool, app, git_slug, base_sha, body, had_lock,
+        );
+        "bun.lock installed in the worktree; the native commit engine is removed, leaving the commit to the next deploy".to_string()
     }
 
     /// Step 3: `bun run build` when `package.json` has `scripts.build`.
@@ -3450,7 +3419,7 @@ async fn run_git(
 ) -> anyhow::Result<String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args).current_dir(cwd);
-    crate::git::manifest::lock_tokio_git_env(&mut cmd);
+    crate::platform::git::manifest::lock_tokio_git_env(&mut cmd);
     cmd.env("GIT_INDEX_FILE", index)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -4137,11 +4106,11 @@ async fn finish_blocked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::commit;
-    use crate::git::manifest::{self, GitSync};
     use crate::moderation::jev::fake::{envelope, FakeJev, Responder};
     use crate::moderation::jev::JevConfig;
     use crate::platform::commit::{Author, CommitRequest, FileWrite, WriteBody};
+    use crate::platform::git::commit;
+    use crate::platform::git::manifest::{self, GitSync};
     use crate::store::Store;
 
     #[test]
@@ -4860,7 +4829,7 @@ mod tests {
         let deployer = Deployer::new(test_settings(data.path().to_path_buf()), 1);
         let (_ddir, pool) = test_pool().await;
         let app = test_app(10001);
-        let git = crate::git::manifest::GitConfig::new(data.path().join("git"), None);
+        let git = crate::platform::git::manifest::GitConfig::new(data.path().join("git"), None);
         let sha = "a".repeat(40);
         let sync = GitSync::default();
         assert!(

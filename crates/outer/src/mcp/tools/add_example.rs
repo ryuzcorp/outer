@@ -351,7 +351,7 @@ async fn head_tree(
 ) -> Result<(String, BTreeMap<String, String>), ToolError> {
     // Migration numbers only: renumbered writes never collide with them.
     let (head, migrations, _) =
-        crate::git::local::list_files(bare, None, Some("db/migrations"), usize::MAX)
+        crate::platform::git::local::list_files(bare, None, Some("db/migrations"), usize::MAX)
             .await
             .map_err(|err| {
                 if err.to_string().contains("no commits") {
@@ -387,9 +387,9 @@ async fn head_tree(
         // engine falls back to the package.json range). Any other read
         // error is never treated as "no lockfile": it fails loudly.
         let read = if path == "bun.lock" {
-            crate::git::local::read_blob_uncapped(bare, Some(&head), path).await
+            crate::platform::git::local::read_blob_uncapped(bare, Some(&head), path).await
         } else {
-            crate::git::local::read_blob(bare, Some(&head), path).await
+            crate::platform::git::local::read_blob(bare, Some(&head), path).await
         };
         match read {
             Ok((_, bytes)) => match String::from_utf8(bytes) {
@@ -452,7 +452,7 @@ mod tests {
         let lock = format!(
             "{{\"lockfileVersion\": 1, \"packages\": {{{lock_packages}}}, \"pad\": \"{pad}\"}}"
         );
-        assert!(lock.len() > crate::git::local::MAX_READ_BYTES);
+        assert!(lock.len() > crate::platform::git::local::MAX_READ_BYTES);
         std::fs::write(
             work.join("package.json"),
             "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.2\"}}\n",

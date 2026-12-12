@@ -4,10 +4,8 @@
 pub mod commit;
 pub mod drafts;
 pub mod export;
-pub mod format;
 pub mod local;
 pub mod manifest;
 pub mod symbol;
-pub use commit::CommitOutcome;
 pub use drafts::{Draft, DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite};
 pub use manifest::{GitConfig, GitSync, Manifest, ManifestRef, MAIN_REF, PREVIEW_REF};

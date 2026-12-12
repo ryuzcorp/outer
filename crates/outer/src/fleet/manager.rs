@@ -1202,8 +1202,8 @@ impl FleetManager {
         &self,
         pool: SqlitePool,
         store: crate::store::Store,
-        git: crate::git::GitConfig,
-        sync: crate::git::GitSync,
+        git: crate::platform::git::GitConfig,
+        sync: crate::platform::git::GitSync,
         every: Duration,
         inactive: crate::inactivity::SweepDeps,
     ) {
@@ -1349,7 +1349,7 @@ async fn prune_retention(pool: &SqlitePool, store: &crate::store::Store) {
     if let Err(err) = crate::fleet::logs::prune_errors(pool, now).await {
         tracing::warn!(error = %format!("{err:#}"), "error_issue prune failed");
     }
-    if let Err(err) = crate::git::export::prune_exports(pool, store, now).await {
+    if let Err(err) = crate::platform::git::export::prune_exports(pool, store, now).await {
         tracing::warn!(error = %format!("{err:#}"), "export prune failed");
     }
 }

@@ -542,7 +542,7 @@ fn seed_tree<'a>(
         for line in files {
             index.push_str(&line);
         }
-        let out = crate::git::manifest::run_git_stdin(
+        let out = crate::platform::git::manifest::run_git_stdin(
             &[git_dir, "mktree", "--missing"],
             index.as_bytes(),
             &[],
@@ -1167,7 +1167,7 @@ impl NoitePlatform {
                 email: req.author_email.clone(),
             },
         };
-        let (_message, mut files) = crate::git::commit::validate_request(&creq)
+        let (_message, mut files) = crate::platform::git::commit::validate_request(&creq)
             .map_err(|err| PlatformError::Commit(Box::new(err)))?;
         let mut deletes = req.changes.deletes.clone();
         let mut moves: Vec<crate::platform::commit::Move> = req
@@ -1194,7 +1194,7 @@ impl NoitePlatform {
         }
         if let Some(patch) = req.changes.patch.as_deref() {
             content_paths.extend(
-                crate::git::commit::patch_base_paths(patch)
+                crate::platform::git::commit::patch_base_paths(patch)
                     .map_err(|err| PlatformError::Commit(Box::new(err)))?,
             );
         }
@@ -1229,7 +1229,7 @@ impl NoitePlatform {
             tempfile::TempDir::new().map_err(|err| PlatformError::Internal(err.into()))?;
         let bare = scratch.path().join("seed.git");
         let bare_str = bare.display().to_string();
-        crate::git::manifest::run_git(
+        crate::platform::git::manifest::run_git(
             &["init", "--bare", "-q", &bare_str],
             &[],
             std::time::Duration::from_secs(30),
@@ -1284,7 +1284,7 @@ impl NoitePlatform {
                         reason: "file is not UTF-8 text",
                     }))
                 })?;
-                let blob = crate::git::manifest::run_git_stdin(
+                let blob = crate::platform::git::manifest::run_git_stdin(
                     &[&git_dir, "hash-object", "-w", "--stdin"],
                     text.as_bytes(),
                     &[],
@@ -1337,7 +1337,7 @@ impl NoitePlatform {
         // The synthetic parent the ops apply against (the server parents
         // the real commit on the resolved base itself).
         let synth = if base_sha.is_some() {
-            let synth = crate::git::manifest::run_git(
+            let synth = crate::platform::git::manifest::run_git(
                 &[&git_dir, "commit-tree", &tree, "-m", "outer materialize"],
                 &[
                     ("GIT_AUTHOR_NAME", "outer"),
@@ -1355,7 +1355,7 @@ impl NoitePlatform {
         } else {
             None
         };
-        crate::git::commit::apply_changes(
+        crate::platform::git::commit::apply_changes(
             &bare,
             synth.as_deref(),
             &req.changes,
@@ -1365,7 +1365,7 @@ impl NoitePlatform {
         )
         .await
         .map_err(|err| PlatformError::Commit(Box::new(err)))?;
-        crate::git::commit::require_existing(&bare, synth.as_deref(), &deletes, &moves)
+        crate::platform::git::commit::require_existing(&bare, synth.as_deref(), &deletes, &moves)
             .await
             .map_err(|err| PlatformError::Commit(Box::new(err)))?;
         // Assemble the API puts: per-file pins travel from the first op

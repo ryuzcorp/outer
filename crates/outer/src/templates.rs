@@ -149,7 +149,7 @@ pub(crate) async fn run_git(
 ) -> anyhow::Result<String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(args);
-    crate::git::manifest::lock_tokio_git_env(&mut cmd);
+    crate::platform::git::manifest::lock_tokio_git_env(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

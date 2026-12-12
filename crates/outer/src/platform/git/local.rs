@@ -1,6 +1,6 @@
 //! Read-only git plumbing on an app's bare mirror (`refs/heads/main`).
 //!
-//! The MCP code tools call these after [`crate::git::manifest::ensure_synced`]
+//! The MCP code tools call these after [`crate::platform::git::manifest::ensure_synced`]
 //! hands them the mirror. Nothing here writes: listing, reading, grepping,
 //! log and show. All git output is size-capped before it lands in memory so a
 //! hostile blob cannot OOM the platform.
@@ -1110,10 +1110,57 @@ fn truncate_utf8(s: &str, cap: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::commit;
-    use crate::git::manifest::{self, GitSync};
     use crate::platform::commit::{Author, CommitRequest, FileWrite, WriteBody};
+    use crate::platform::git::commit::{apply_changes, build_commit, validate_request};
+    use crate::platform::git::manifest::{self, GitSync};
     use crate::store::Store;
+
+    /// Test seed: apply `req` onto the bare mirror at `cfg` and move
+    /// `refs/heads/main`, mirroring the hosted commit assembly.
+    async fn commit(
+        _store: &Store,
+        cfg: &super::super::manifest::GitConfig,
+        _sync: &GitSync,
+        _slug: &str,
+        req: CommitRequest,
+    ) -> anyhow::Result<String> {
+        let bare = manifest::mirror_path(cfg, _slug);
+        let (message, mut files) = validate_request(&req)?;
+        let parent = manifest::head_of(&bare).await?;
+        let mut deletes = req.changes.deletes.clone();
+        let mut moves = req.changes.moves.clone();
+        apply_changes(
+            &bare,
+            parent.as_deref(),
+            &req.changes,
+            &mut files,
+            &mut deletes,
+            &mut moves,
+        )
+        .await?;
+        let sha = build_commit(
+            &bare,
+            parent.as_deref(),
+            &req.author,
+            &message,
+            &files,
+            &moves,
+            &deletes,
+        )
+        .await?;
+        manifest::run_git(
+            &[
+                &format!("--git-dir={}", bare.display()),
+                "update-ref",
+                "refs/heads/main",
+                &sha,
+            ],
+            &[],
+            std::time::Duration::from_secs(15),
+        )
+        .await?;
+        Ok(sha)
+    }
 
     fn author() -> Author {
         Author {
@@ -1140,9 +1187,15 @@ mod tests {
         let cfg = super::super::manifest::GitConfig::new(dir.path().join("git"), None);
         let store = Store::memory();
         let sync = GitSync::default();
-        manifest::init_repo(&store, &cfg, &sync, "grocery")
-            .await
-            .unwrap();
+        let bare_dir = manifest::mirror_path(&cfg, "grocery");
+        std::fs::create_dir_all(bare_dir.parent().unwrap()).unwrap();
+        manifest::run_git(
+            &["init", "--bare", &bare_dir.display().to_string()],
+            &[],
+            std::time::Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
         let first = CommitRequest {
             message: "first".to_string(),
             base: None,
@@ -1158,9 +1211,7 @@ mod tests {
             },
             author: author(),
         };
-        commit::commit(&store, &cfg, &sync, "grocery", first)
-            .await
-            .unwrap();
+        commit(&store, &cfg, &sync, "grocery", first).await.unwrap();
         (dir, cfg, store, sync)
     }
 
@@ -1170,10 +1221,7 @@ mod tests {
         store: &Store,
         sync: &GitSync,
     ) -> std::path::PathBuf {
-        manifest::ensure_synced(store, cfg, sync, "grocery")
-            .await
-            .unwrap();
-        let _ = dir;
+        let _ = (dir, store, sync);
         manifest::mirror_path(cfg, "grocery")
     }
 
@@ -1198,7 +1246,7 @@ mod tests {
     #[tokio::test]
     async fn lockfile_lists_and_reads_but_search_skips() {
         let (dir, cfg, store, sync) = seed().await;
-        commit::commit(
+        commit(
             &store,
             &cfg,
             &sync,
@@ -1292,7 +1340,7 @@ mod tests {
         let big: Vec<crate::platform::commit::FileWrite> = (0..12)
             .map(|i| write(&format!("big{i}.txt"), &"match me\n".repeat(16_000)))
             .collect();
-        commit::commit(
+        commit(
             &store,
             &cfg,
             &sync,
@@ -1389,7 +1437,7 @@ mod tests {
             },
             author: author(),
         };
-        let c2 = commit::commit(&store, &cfg, &sync, "grocery", second)
+        let c2 = commit(&store, &cfg, &sync, "grocery", second)
             .await
             .unwrap();
         let (_, entries, _) = log(&manifest::mirror_path(&cfg, "grocery"), None, None, 1, 1)
@@ -1451,7 +1499,7 @@ mod tests {
         let engine = base64::engine::general_purpose::STANDARD;
         let small_bin = vec![0u8, 1, 2, 3, 255, 10];
         let big = vec![b'x'; MAX_READ_BYTES + 1];
-        commit::commit(
+        commit(
             &store,
             &cfg,
             &sync,

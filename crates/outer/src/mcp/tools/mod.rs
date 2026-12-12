@@ -80,7 +80,7 @@ pub fn internal(err: impl Into<anyhow::Error>) -> ToolError {
 /// infrastructure (`internal`). `None`-revision calls resolve through the
 /// mirror head and never produce `UnknownRev`.
 pub fn rev_err(err: anyhow::Error) -> ToolError {
-    if crate::git::local::is_unknown_rev(&err) {
+    if crate::platform::git::local::is_unknown_rev(&err) {
         ToolError::not_found("unknown commit")
     } else {
         internal(err)
@@ -114,7 +114,7 @@ pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
         },
         E::Transport(detail) => internal(anyhow::anyhow!("{detail}")),
         E::Internal(err) => {
-            if crate::git::local::is_unknown_rev(&err) {
+            if crate::platform::git::local::is_unknown_rev(&err) {
                 return ToolError::not_found("unknown commit");
             }
             let msg = err.to_string();
@@ -892,7 +892,7 @@ pub async fn refund_rollback(pool: &sqlx::SqlitePool, app_id: &str) -> anyhow::R
 /// caller's bug (`invalid_argument`), and no git error path can leak a
 /// server path. The value echoed back is agent-supplied, never a path.
 pub fn check_rev(label: &str, rev: &str) -> Result<(), ToolError> {
-    crate::git::local::validate_sha(rev).map_err(|_| {
+    crate::platform::git::local::validate_sha(rev).map_err(|_| {
         ToolError::invalid_argument(format!("{label} is not a commit sha: {rev:?}"))
     })?;
     Ok(())

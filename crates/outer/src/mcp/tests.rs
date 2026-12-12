@@ -6360,7 +6360,7 @@ async fn export_code_is_owner_only() {
 
 #[tokio::test]
 async fn export_prune_deletes_only_exports_older_than_a_day() {
-    use crate::git::export::prune_exports;
+    use crate::platform::git::export::prune_exports;
     let (state, _) = setup().await;
     pro_app(&state, "ana@example.com", "groceries").await;
     let app_id = app_id(&state, "groceries").await;

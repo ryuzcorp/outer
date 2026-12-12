@@ -499,7 +499,7 @@ struct Fixture {
     deploy: crate::store::Store,
     source: TransferStore,
     dest: TransferStore,
-    git: crate::git::GitConfig,
+    git: crate::platform::git::GitConfig,
     app: crate::apps::App,
     cfg: DestinationConfig,
     spool: std::path::PathBuf,
@@ -604,7 +604,7 @@ async fn fixture() -> Fixture {
         bucket: "artifacts".to_string(),
         region: "auto".to_string(),
     });
-    let git = crate::git::GitConfig::new(dir.path().join("git"), None);
+    let git = crate::platform::git::GitConfig::new(dir.path().join("git"), None);
     let spool = dir.path().join("spool");
     std::fs::create_dir_all(&spool).unwrap();
     let server = start_fake().await;

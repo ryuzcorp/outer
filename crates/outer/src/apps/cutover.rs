@@ -52,8 +52,8 @@ use crate::apps::migration::{
 };
 use crate::apps::native_pin::{self, PinConfig, PinError};
 use crate::apps::App;
-use crate::git::GitConfig;
 use crate::platform::edge_client::EdgeHttpClient;
+use crate::platform::git::GitConfig;
 use crate::platform::settings::NoiteSettings;
 use crate::platform::{NoitePlatform, Platform, PlatformError, ProjectRef};
 use crate::secrets::SecretsKey;

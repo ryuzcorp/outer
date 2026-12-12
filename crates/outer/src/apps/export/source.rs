@@ -16,7 +16,7 @@ use super::artifact::{
 use super::store::{Fetched, TransferStore};
 use crate::apps::App;
 
-use crate::git::GitConfig;
+use crate::platform::git::GitConfig;
 use crate::store::Store;
 
 /// One source object that is copied to the artifact store.
@@ -288,7 +288,7 @@ pub async fn plan(
     d1.sort_by(|a, b| a.database.cmp(&b.database).then(a.cell.cmp(&b.cell)));
 
     // Git: refs and HEAD now, the bundle itself in the copy step.
-    let bare = crate::git::manifest::mirror_path(git_cfg, &app.slug);
+    let bare = crate::platform::git::manifest::mirror_path(git_cfg, &app.slug);
     let git_dest = destination_key(&destination.prefix, &format!("git/{}.bundle", app.slug));
     ensure_key(&git_dest)?;
     let mut git = GitPlan::empty(git_dest.clone());
@@ -476,7 +476,7 @@ fn cpu_percent(cpu_max: &str) -> Option<u32> {
 
 async fn git_refs(bare: &std::path::Path) -> Result<BTreeMap<String, String>, ArtifactError> {
     let bare = bare.to_string_lossy().into_owned();
-    let out = crate::git::manifest::run_git(
+    let out = crate::platform::git::manifest::run_git(
         &[
             "-C",
             &bare,
@@ -504,7 +504,7 @@ async fn git_refs(bare: &std::path::Path) -> Result<BTreeMap<String, String>, Ar
 
 async fn git_head(bare: &std::path::Path) -> Result<Option<String>, ArtifactError> {
     let bare = bare.to_string_lossy().into_owned();
-    let out = crate::git::manifest::run_git(
+    let out = crate::platform::git::manifest::run_git(
         &["-C", &bare, "rev-parse", "--verify", "--quiet", "HEAD"],
         &[],
         std::time::Duration::from_secs(30),

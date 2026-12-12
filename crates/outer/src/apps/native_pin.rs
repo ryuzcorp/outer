@@ -230,7 +230,7 @@ pub struct PinContext<'a> {
     pub pool: &'a SqlitePool,
     /// The metadata-capable plane over Outer's bucket.
     pub source_store: &'a TransferStore,
-    pub git: &'a crate::git::GitConfig,
+    pub git: &'a crate::platform::git::GitConfig,
     pub secrets_key: &'a SecretsKey,
     /// Large-object spool on the data volume, never the OS tmpfs.
     pub spool_dir: &'a Path,
@@ -1708,7 +1708,7 @@ fn require_stable_git_wal(before: &GitView, after: Option<&GitView>) -> Result<(
 
 async fn read_git_wal(
     source: &TransferStore,
-    git: &crate::git::GitConfig,
+    git: &crate::platform::git::GitConfig,
     slug: &str,
     inventory: &BTreeMap<String, &'static str>,
 ) -> Result<Option<GitView>, PinError> {
@@ -1758,11 +1758,11 @@ async fn read_git_wal(
 }
 
 fn parse_wal_manifest(slug: &str, bytes: &[u8], fetched: Fetched) -> Result<WalView, PinError> {
-    let manifest: crate::git::manifest::Manifest =
-        serde_json::from_slice(bytes).map_err(|error| PinError::SourceChanged {
+    let manifest: crate::platform::git::manifest::Manifest = serde_json::from_slice(bytes)
+        .map_err(|error| PinError::SourceChanged {
             detail: format!("the Git WAL manifest does not parse: {error}"),
         })?;
-    if manifest.version != crate::git::manifest::MANIFEST_VERSION {
+    if manifest.version != crate::platform::git::manifest::MANIFEST_VERSION {
         return Err(PinError::SourceChanged {
             detail: format!(
                 "the Git WAL manifest version {} is unsupported",
@@ -1780,14 +1780,17 @@ fn parse_wal_manifest(slug: &str, bytes: &[u8], fetched: Fetched) -> Result<WalV
     let mut head = None;
     if let Some(main) = manifest.main.as_ref() {
         validate_git_ref(slug, "main", main)?;
-        refs.insert(crate::git::manifest::MAIN_REF.to_string(), main.sha.clone());
+        refs.insert(
+            crate::platform::git::manifest::MAIN_REF.to_string(),
+            main.sha.clone(),
+        );
         head = Some(main.sha.clone());
         bundles.push(main.bundle.clone());
     }
     if let Some(preview) = manifest.preview.as_ref() {
         validate_git_ref(slug, "preview", preview)?;
         refs.insert(
-            crate::git::manifest::PREVIEW_REF.to_string(),
+            crate::platform::git::manifest::PREVIEW_REF.to_string(),
             preview.sha.clone(),
         );
         bundles.push(preview.bundle.clone());
@@ -1797,7 +1800,7 @@ fn parse_wal_manifest(slug: &str, bytes: &[u8], fetched: Fetched) -> Result<WalV
     Ok(WalView {
         view: GitView {
             state: "wal".to_string(),
-            key: Some(crate::git::manifest::manifest_key(slug)),
+            key: Some(crate::platform::git::manifest::manifest_key(slug)),
             head,
             refs,
             size: Some(fetched.size),
@@ -1810,7 +1813,7 @@ fn parse_wal_manifest(slug: &str, bytes: &[u8], fetched: Fetched) -> Result<WalV
 fn validate_git_ref(
     slug: &str,
     kind: &str,
-    reference: &crate::git::manifest::ManifestRef,
+    reference: &crate::platform::git::manifest::ManifestRef,
 ) -> Result<(), PinError> {
     if reference.sha.len() < 40
         || reference.sha.len() > 64
@@ -1821,8 +1824,8 @@ fn validate_git_ref(
         });
     }
     let expected = match kind {
-        "main" => crate::git::manifest::bundle_key(slug, &reference.sha),
-        "preview" => crate::git::manifest::preview_bundle_key(slug, &reference.sha),
+        "main" => crate::platform::git::manifest::bundle_key(slug, &reference.sha),
+        "preview" => crate::platform::git::manifest::preview_bundle_key(slug, &reference.sha),
         _ => {
             return Err(PinError::SourceChanged {
                 detail: format!("the Git WAL {kind} reference has no known bundle key"),
@@ -1841,15 +1844,15 @@ fn validate_git_ref(
 }
 
 async fn local_git_refs(
-    git: &crate::git::GitConfig,
+    git: &crate::platform::git::GitConfig,
     slug: &str,
 ) -> Result<Option<GitRefs>, PinError> {
-    let bare = crate::git::manifest::mirror_path(git, slug);
+    let bare = crate::platform::git::manifest::mirror_path(git, slug);
     if !bare.join("HEAD").exists() && !bare.join("refs").exists() {
         return Ok(None);
     }
     let bare_s = bare.to_string_lossy().into_owned();
-    let out = crate::git::manifest::run_git(
+    let out = crate::platform::git::manifest::run_git(
         &[
             "-C",
             &bare_s,
@@ -1870,7 +1873,7 @@ async fn local_git_refs(
             }
         }
     }
-    let head = match crate::git::manifest::run_git(
+    let head = match crate::platform::git::manifest::run_git(
         &["-C", &bare_s, "rev-parse", "--verify", "--quiet", "HEAD"],
         &[],
         Duration::from_secs(30),
