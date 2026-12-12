@@ -12,7 +12,9 @@
 //! Chunk cache (`moderation_text`, per app) is keyed by sha256 of the chunk
 //! text with only whitespace/case folding — no leetspeak folding anymore.
 //! `clear` chunks are skipped on later deploys; blocked and queued chunks
-//! are never recorded, so the next deploy re-checks them.
+//! are never recorded, so the next deploy re-checks them. Exact repeats
+//! within one deploy are classified once by Jev (see `jev::dedup_exact`)
+//! and still produce one finding and scores row per occurrence/path.
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -839,7 +841,7 @@ mod tests {
             panic!("still blocked");
         };
         assert!(stats.checked > 0, "blocked text is re-checked");
-        assert_eq!(fake.calls(), before + 1);
+        assert_eq!(fake.calls(), before + 1, "blocked text is re-classified");
 
         // Queued (hate) text is re-checked too.
         let mean = || vec![chunk("a.tsx", 5, "HATEFUL again")];
@@ -851,7 +853,61 @@ mod tests {
             panic!("hate passes");
         };
         assert!(stats.checked > 0, "queued text is re-checked");
-        assert_eq!(fake.calls(), before + 1);
+        assert_eq!(fake.calls(), before + 1, "queued text is re-classified");
+    }
+
+    #[tokio::test]
+    async fn repeated_text_blocks_each_path_with_one_classification() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        let out = run_gate(
+            &pool,
+            "a",
+            "d1",
+            "s",
+            vec![
+                chunk("pages/a.tsx", 7, "PROFANE same words"),
+                chunk("pages/b.tsx", 9, "PROFANE same words"),
+            ],
+            &test_client(&fake.base_url),
+        )
+        .await
+        .unwrap();
+        let GateOutcome::Block { findings, .. } = out else {
+            panic!("repeated profanity blocks");
+        };
+        assert_eq!(fake.calls(), 1, "exact repeats are classified once");
+        let state_len = {
+            let recorded = fake.requests.lock().unwrap();
+            recorded[0]
+                .body
+                .pointer("/input/state")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(state_len, 1, "one unique text in the state");
+        let profanity: Vec<_> = findings
+            .iter()
+            .filter(|f| f.category == "profanity")
+            .collect();
+        assert_eq!(profanity.len(), 2, "every occurrence is reported");
+        assert_eq!(profanity[0].path, "pages/a.tsx");
+        assert_eq!(profanity[0].line, 7);
+        assert_eq!(profanity[1].path, "pages/b.tsx");
+        assert_eq!(profanity[1].line, 9);
+        // The stored scores keep one row per occurrence, paths included.
+        let (scores_json,): (String,) =
+            sqlx::query_as("SELECT scores FROM moderation_check WHERE deploy_id = 'd1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let scores: serde_json::Value = serde_json::from_str(&scores_json).unwrap();
+        let rows = scores["chunks"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["path"], serde_json::json!("pages/a.tsx"));
+        assert_eq!(rows[1]["path"], serde_json::json!("pages/b.tsx"));
     }
 
     #[tokio::test]

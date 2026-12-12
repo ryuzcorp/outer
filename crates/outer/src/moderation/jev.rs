@@ -6,6 +6,13 @@
 //! the one retry (empty balance, gateway auth, 5xx, timeout, malformed
 //! answer) is [`JevError::Unavailable`]: the gate fails closed and nothing
 //! is cached or published. Secrets never appear in errors, logs or `Debug`.
+//!
+//! Exact repeats within one call are classified once: each distinct text
+//! is sent a single time and its scores fan back out to every occurrence
+//! (in input order). There is no cross-call reuse of classifications —
+//! every call classifies its own uniques against Jev, so a verdict can
+//! never go stale, stick across an outage, or leak between callers.
+//! Any failed batch fails the whole call closed with no partial scores.
 
 use std::time::Duration;
 
@@ -34,6 +41,28 @@ const MAX_CHUNKS_PER_CALL: usize = 128;
 pub const JEV_MAX_INFLIGHT: usize = 2;
 /// Classify calls within one [`JevClient::classify`] in flight at once.
 const MAX_PARALLEL_CALLS: usize = 4;
+
+/// Split `texts` into first-occurrence uniques plus, per input position,
+/// which unique it is. Equality is on the exact string: no case or
+/// whitespace folding, so a repeat is only ever a byte-identical repeat.
+fn dedup_exact(texts: &[String]) -> (Vec<usize>, Vec<usize>) {
+    let mut uniques: Vec<usize> = Vec::new();
+    let mut occurrence: Vec<usize> = Vec::with_capacity(texts.len());
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, text) in texts.iter().enumerate() {
+        let slot = match seen.get(text.as_str()) {
+            Some(&slot) => slot,
+            None => {
+                let slot = uniques.len();
+                seen.insert(text.as_str(), slot);
+                uniques.push(i);
+                slot
+            }
+        };
+        occurrence.push(slot);
+    }
+    (uniques, occurrence)
+}
 
 /// What the gate needs to reach Jev. Built once at boot from the config's
 /// Cloudflare pair plus `OUTER_AI_GATEWAY`; tests point `api_base` at a
@@ -155,7 +184,10 @@ impl JevClient {
             .expect("test holds a free classifier slot")
     }
 
-    /// Classify every text, preserving order. Empty input makes no calls.
+    /// Classify every text, preserving order and one result per input
+    /// occurrence. Empty input makes no calls. Exact repeats within the
+    /// call are sent to Jev once (see [`dedup_exact`]) and fan back out to
+    /// each occurrence; nothing is classified from an earlier call.
     /// Batches hold ~2k tokens of state; up to four batches run at once.
     /// The pre-live path: waits for a classifier slot, so a busy crawl
     /// delays the gate instead of failing it.
@@ -186,21 +218,34 @@ impl JevClient {
         CrawlClassify::Done(self.classify_inner(texts).await)
     }
 
-    /// Classify every text, preserving order. Empty input makes no calls.
+    /// Classify every text, preserving order and one result per input
+    /// occurrence. Empty input makes no calls.
     /// Batches hold ~2k tokens of state; up to four batches run at once.
+    ///
+    /// Exact repeats within the call collapse to their first occurrence
+    /// before packing, so each distinct text is classified once under the
+    /// pinned model and the current questions, then fanned out. The call
+    /// is all-or-nothing: any failed batch makes it `Unavailable` and no
+    /// partial scores escape, exactly as before dedup.
     async fn classify_inner(&self, texts: &[String]) -> Result<Vec<ChunkScores>, JevError> {
-        let batches = pack_batches(texts);
+        let (uniques, occurrence) = dedup_exact(texts);
+        let unique_texts: Vec<String> = uniques.iter().map(|&first| texts[first].clone()).collect();
+        let batches = pack_batches(&unique_texts);
         let out = stream::iter(batches)
-            .map(|batch| self.classify_batch(texts, batch))
+            .map(|batch| self.classify_batch(&unique_texts, batch))
             .buffered(MAX_PARALLEL_CALLS)
             .collect::<Vec<_>>()
             .await;
-        let mut scores = vec![ChunkScores::default(); texts.len()];
+        let mut unique_scores = vec![ChunkScores::default(); unique_texts.len()];
         for batch_out in out {
             let (batch, batch_scores) = batch_out?;
-            for (i, s) in batch.iter().zip(batch_scores) {
-                scores[*i] = s;
+            for (slot, scores) in batch.iter().zip(batch_scores) {
+                unique_scores[*slot] = scores;
             }
+        }
+        let mut scores = Vec::with_capacity(texts.len());
+        for &slot in &occurrence {
+            scores.push(unique_scores[slot]);
         }
         Ok(scores)
     }
@@ -690,6 +735,195 @@ mod tests {
         assert_eq!(batches.len(), 5);
         let flat: Vec<usize> = batches.into_iter().flatten().collect();
         assert_eq!(flat, (0..557).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dedup_exact_merges_only_byte_identical_texts() {
+        let texts = vec![
+            "Hello".to_string(),
+            "hello".to_string(),
+            "Hello ".to_string(),
+            "Hello".to_string(),
+            "hello".to_string(),
+        ];
+        let (uniques, occurrence) = dedup_exact(&texts);
+        assert_eq!(uniques, vec![0, 1, 2], "case/space variants stay distinct");
+        assert_eq!(occurrence, vec![0, 1, 2, 0, 1]);
+        let (uniques, occurrence) = dedup_exact(&[]);
+        assert!(uniques.is_empty() && occurrence.is_empty());
+    }
+
+    /// Scores derived from the state text itself, so fan-out can be checked
+    /// per occurrence without caring which slot a unique landed in.
+    fn marker_responder() -> Responder {
+        Arc::new(|body| {
+            let mut answers = serde_json::Map::new();
+            let state = body.pointer("/input/state").unwrap().as_object().unwrap();
+            let questions = body
+                .pointer("/input/questions")
+                .unwrap()
+                .as_object()
+                .unwrap();
+            let mut profanity = std::collections::HashMap::new();
+            for (key, text) in state {
+                let value = if text.as_str().unwrap_or("").contains("PROFANE") {
+                    0.9
+                } else {
+                    0.05
+                };
+                profanity.insert(key.clone(), value);
+            }
+            for (qid, question) in questions {
+                let slot = qid.split('_').next().unwrap_or("");
+                let value = profanity.get(slot).copied().unwrap_or(0.05);
+                answers.insert(qid.clone(), answer_for(question, value, 0.0));
+            }
+            (200, envelope(serde_json::json!({"answers": answers})))
+        })
+    }
+
+    #[tokio::test]
+    async fn repeated_exact_texts_classify_once_and_fan_out_to_every_occurrence() {
+        let fake = FakeJev::start(marker_responder()).await;
+        let texts = vec![
+            "PROFANE a".to_string(),
+            "clean b".to_string(),
+            "PROFANE a".to_string(),
+            "clean b".to_string(),
+            "PROFANE a".to_string(),
+        ];
+        let scores = test_client(&fake.base_url).classify(&texts).await.unwrap();
+        assert_eq!(fake.calls(), 1);
+        let recorded = fake.requests.lock().unwrap();
+        let state = recorded[0]
+            .body
+            .pointer("/input/state")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(state.len(), 2, "each unique sent once: {state:?}");
+        drop(recorded);
+        assert_eq!(scores.len(), texts.len(), "one result per occurrence");
+        for (i, score) in scores.iter().enumerate() {
+            let expected = if texts[i].contains("PROFANE") {
+                0.9
+            } else {
+                0.05
+            };
+            assert!(
+                (score.profanity - expected).abs() < 1e-6,
+                "occurrence {i}: {:?}",
+                score.profanity
+            );
+        }
+        assert_eq!(scores[0], scores[2]);
+        assert_eq!(scores[0], scores[4]);
+        assert_eq!(scores[1], scores[3]);
+    }
+
+    #[tokio::test]
+    async fn every_call_reclassifies_no_cross_call_reuse() {
+        let fake = FakeJev::start(Arc::new(|body| (200, envelope(clear_answers(body))))).await;
+        let client = test_client(&fake.base_url);
+        let texts = vec!["same text".to_string(), "same text".to_string()];
+        client.classify(&texts).await.unwrap();
+        assert_eq!(fake.calls(), 1, "deduped within the call");
+        client.classify(&texts).await.unwrap();
+        assert_eq!(fake.calls(), 2, "a second call classifies again");
+        match client.classify_crawl(&texts).await {
+            CrawlClassify::Done(Ok(_)) => {}
+            other => panic!("crawl classifies: {other:?}"),
+        }
+        assert_eq!(fake.calls(), 3, "the crawl path never reuses gate results");
+    }
+
+    #[tokio::test]
+    async fn sibling_failure_fails_closed_and_retry_resends_every_unique() {
+        // The BADBATCH batch fails its first two posts (the attempt plus its
+        // one retry) and succeeds after; the GOOD batch succeeds at once.
+        let bad_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = bad_posts.clone();
+        let fake = FakeJev::start(Arc::new(move |body| {
+            let state = body.pointer("/input/state").unwrap().as_object().unwrap();
+            let has_bad = state
+                .values()
+                .any(|v| v.as_str().is_some_and(|t| t.contains("BADBATCH")));
+            if has_bad && counter.fetch_add(1, Ordering::SeqCst) < 2 {
+                return (500, serde_json::json!({"error": "boom"}));
+            }
+            (200, envelope(clear_answers(body)))
+        }))
+        .await;
+        let client = test_client(&fake.base_url);
+        // ~1250 tokens each: packed into two batches by the 2k-token cap.
+        let good = format!("GOOD {}", "g".repeat(5000));
+        let bad = format!("BADBATCH {}", "b".repeat(5000));
+        let texts = vec![good, bad];
+        let err = client.classify(&texts).await.unwrap_err();
+        assert!(
+            matches!(err, JevError::Unavailable(_)),
+            "one failed batch fails the whole call closed: {err:?}"
+        );
+        assert_eq!(
+            fake.calls(),
+            3,
+            "good batch once, bad batch attempt + retry"
+        );
+        let scores = client.classify(&texts).await.unwrap();
+        assert_eq!(scores.len(), 2);
+        assert_eq!(
+            fake.calls(),
+            5,
+            "all-or-nothing: no partial reuse, the retry re-sends both batches"
+        );
+    }
+    #[tokio::test]
+    async fn failed_batches_are_resent_on_every_call() {
+        let fake = FakeJev::start(Arc::new(|_| (500, serde_json::json!({"error": "boom"})))).await;
+        let client = test_client(&fake.base_url);
+        let texts = vec!["x".to_string(), "x".to_string()];
+        assert!(client.classify(&texts).await.is_err());
+        assert_eq!(fake.calls(), 2, "one deduped batch, attempt + retry");
+        assert!(client.classify(&texts).await.is_err());
+        assert_eq!(fake.calls(), 4, "failures are re-sent, never reused");
+    }
+
+    #[tokio::test]
+    async fn scaled_repeats_send_each_unique_once() {
+        let fake = FakeJev::start(marker_responder()).await;
+        let client = test_client(&fake.base_url);
+        let uniques: Vec<String> = (0..8)
+            .map(|k| {
+                format!(
+                    "unique-{k} {}",
+                    if k % 2 == 0 { "PROFANE" } else { "clean" }
+                )
+            })
+            .collect();
+        let texts: Vec<String> = (0..2000).map(|i| uniques[i % 8].clone()).collect();
+        let started = std::time::Instant::now();
+        let scores = client.classify(&texts).await.unwrap();
+        let first = started.elapsed();
+        assert_eq!(fake.calls(), 1, "2000 occurrences of 8 uniques = one call");
+        assert_eq!(scores.len(), 2000);
+        for (i, score) in scores.iter().enumerate() {
+            let expected = if i % 8 % 2 == 0 { 0.9 } else { 0.05 };
+            assert!((score.profanity - expected).abs() < 1e-6, "occurrence {i}");
+        }
+        let started = std::time::Instant::now();
+        client.classify(&texts).await.unwrap();
+        eprintln!(
+            "gatefast measurement: 2000 occurrences / 8 uniques, first={first:?}, \
+             second={:?}, http_calls={} (one per call: 8 uniques each)",
+            started.elapsed(),
+            fake.calls()
+        );
+        assert_eq!(
+            fake.calls(),
+            2,
+            "one call per classify: 2000 occurrences collapse to 8 uniques, \
+             and nothing is reused across calls"
+        );
     }
 
     fn answer_for(question: &serde_json::Value, noul: f64, score: f64) -> serde_json::Value {
