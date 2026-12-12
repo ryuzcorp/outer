@@ -318,7 +318,9 @@ outside the public router, and use a separate key from edge authorization.
 in Outer. Verify the listener is available and the edge ingress proof is
 fresh. Then set `NOITE_PUBLISH_GATE_URL` and `NOITE_PUBLISH_GATE_SECRET`
 in `noite.env` and recreate the Noite service. Hosted compose pins
-`NOITE_PUBLISH_GATE_ON_ERROR=deny`. Verify a clean deploy and a denied
+`NOITE_PUBLISH_GATE_ON_ERROR=deny` and `NOITE_PUBLISH_GATE_TIMEOUT_SECS=120`
+(the 10s default fail-closes chunky apps; a 14k-chunk app measured ~13s
+for gate classification). Verify a clean deploy and a denied
 deploy on a disposable project; the latter must leave the clean version
 live. To disable, clear the Noite pair and recreate Noite before removing
 the Outer listener.
