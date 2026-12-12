@@ -1277,7 +1277,7 @@ mod tests {
                         // provisioning does not write twice (slice 4).
                         (
                             200u16,
-                            "{\"monthlyCap\":100000,\"logRetentionDays\":1,\"backupsKeep\":3,\"sleepAfterS\":900,\"indexPolicy\":\"noindex\"}",
+                            "{\"monthlyCap\":0,\"logRetentionDays\":1,\"backupsKeep\":3,\"sleepAfterS\":900,\"indexPolicy\":\"noindex\"}",
                         )
                     } else if first.starts_with("POST /v2/projects") {
                         (

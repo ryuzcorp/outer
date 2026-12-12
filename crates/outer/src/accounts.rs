@@ -195,7 +195,14 @@ pub struct AccountSummary {
     pub requests_month: u64,
     /// Soft monthly request cap on the account's plan (spec §3).
     pub requests_limit: u64,
+    /// Peak same-window hosted storage (`d1_bytes + r2_bytes` gauges) this
+    /// month, or the native `usage_month` peak when larger. Never sums
+    /// gauges across windows. See
+    /// [`crate::limits::hosted_storage_peak_on_month`].
     pub storage_peak_bytes: u64,
+    /// Native-only month egress. The Noite feed carries no egress kind
+    /// (upstream gap), so hosted apps contribute nothing here rather than
+    /// a fabricated estimate.
     pub egress_bytes_month: u64,
     pub resets_at: String,
 }
@@ -280,6 +287,12 @@ pub async fn account_summary(
         .get(account_id)
         .copied()
         .unwrap_or(0);
+    let hosted_storage_peak =
+        crate::limits::hosted_storage_peak_on_month(pool, account_id, &month_key)
+            .await
+            .map_err(|err| {
+                AccountError::internal(format!("hosted storage read failed: {err:#}"))
+            })?;
 
     Ok(AccountSummary {
         email,
@@ -293,7 +306,7 @@ pub async fn account_summary(
         rollback_limit: tools::ROLLBACKS_PER_DAY,
         requests_month: requests_month + hosted_requests,
         requests_limit: crate::limits::requests_cap(&plan),
-        storage_peak_bytes,
+        storage_peak_bytes: storage_peak_bytes.max(hosted_storage_peak),
         egress_bytes_month,
         resets_at: tools::resets_at_utc(),
         plan,

@@ -462,13 +462,33 @@ caps; when neither gauge yields a fresh sample the sweep preserves
 the current decision, so a stale or missing gauge neither clears a
 freeze nor raises one falsely. In-runtime writes are sweep-enforced,
 so they can burst past a cap within the hourly sweep window (at most
-about an hour) before the freeze lands. Request caps are enforced
-from Outer's plan: `plan_limits` in `crates/outer/src/platform/settings.rs`
-propagates `monthly_cap = requests_cap(plan)` to Noite, and the hourly
-`check_requests_caps` adds the hosted feed's monthly `requests` totals
-to the soft-cap email path. Hosted build minutes count toward the same
-daily cap as native builds: `check_build_quota` sums the native charge
-plus today's hosted `build_ms` attempts from the feed (see below).
+about an hour) before the freeze lands. The Console R2 upload additionally
+refuses prospectively under the per-app mutation lock when an
+authoritative paginated listing of every bucket plus the upload's net
+new bytes would pass the plan cap (a same-key replacement is credited
+its existing size from the same scan; a failed plan read or listing
+returns a temporary error, never a guess). Request caps stay soft per
+spec §3 and are enforced Outer-side only: `plan_limits` in
+`crates/outer/src/platform/settings.rs` sends `monthlyCap: 0` to Noite —
+its edge treats `0` as uncapped, while a null would keep any previously
+propagated hard cap (Noite's `service::limits::set` keeps the stored
+value on `None`) — and the policy reconcile's full pass (at boot, then
+every 10 minutes) rewrites existing projects still carrying a plan
+number. The hourly `check_requests_caps` adds the hosted feed's monthly
+`requests` totals to the soft-cap email
+path; a hosted app is never paused for passing it. The account summary's
+`storage_peak_bytes` (largest single app footprint this month, as the
+console labels it) is the larger of the native peak and the hosted
+same-window `d1_bytes + r2_bytes` peak (gauges are never summed across
+windows or apps); `egress_bytes_month` stays native-only because the feed has
+no egress kind. Hosted build minutes count toward the same daily cap
+as native builds: `check_build_quota` sums the native charge plus
+today's hosted `build_ms` attempts from the feed (see below). The feed
+is consumed on the hourly sweep and on a separate 5-minute ticker
+(`FEED_TICK_INTERVAL` in `limits.rs`, serialized by one guard), so
+build admission reads attempts at most ~5 minutes stale rather than an
+hour; the cadence is not shorter because every tick makes Noite
+re-measure the live `r2_bytes` prefix per project.
 Usage attribution deliberately keeps `noite_project_owner`
 rows after an app is deleted so a late record still charges its last
 owner; `apply_page` in `platform/usage.rs` prunes those rows on the
@@ -669,9 +689,10 @@ is true, so tightening to `noindex` does not wait for Noite's route push.
   Noite hosts could bypass the policy.
 - Full billing for hosted apps is not yet enforced from the usage feed
   (build-minutes admission is enforced from `build_ms`/`builderMs`; see
-  above). Storage freezes from the `d1_bytes` and
-  `r2_bytes` gauges and the propagated request `monthly_cap` are
-  enforced.
+  above). Storage freezes from the `d1_bytes` and `r2_bytes` gauges,
+  the Console upload's prospective R2 gate, and Outer's soft request-cap
+  emails are enforced; Noite's hard `monthly_cap` is deliberately sent
+  as `0` (uncapped), never the plan number.
 
 `OUTER_NOITE_DOGFOOD` gates automatic creation only. The admin command
 `outer admin platform <slug> noite` can move a never-deployed app outside

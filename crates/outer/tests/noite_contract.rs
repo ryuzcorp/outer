@@ -1109,7 +1109,11 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             .get_limits("mcp:open_app")
             .await
             .expect("get_limits failed");
-        assert_eq!(limits.monthly_cap, Some(100_000));
+        assert_eq!(
+            limits.monthly_cap,
+            Some(0),
+            "soft cap stays Outer-side; 0 = uncapped at Noite's hard edge"
+        );
         assert_eq!(limits.log_retention_days, Some(1));
         assert_eq!(limits.backups_keep, Some(3));
         assert_eq!(limits.sleep_after_s, Some(900));
