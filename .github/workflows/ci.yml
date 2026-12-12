@@ -156,7 +156,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:8dc7523@sha256:ed839bf6edee6ef586e097c9544a263c5382e1b25f3e87911a1caacc483a0879
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:c276a25@sha256:997bdd93f5249ec443bbaf9d53556ac2f527adaa7199c2c458cfe241a53857d8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
@@ -275,17 +275,15 @@ jobs:
         run: e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR" || true
 
   # Real Noite -> Outer publish gate (stack spec §4.6): a pinned hosted Noite
-  # deploys through the real authenticated hook. Gated on its own variable so
-  # the fast suite never needs Docker or a Noite image.
+  # deploys through the real authenticated hook using the production pin.
   noite-publish-gate-contract:
-    if: ${{ vars.OUTER_NOITE_PUBLISH_GATE_IMAGE != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_PUBLISH_GATE_IMAGE: ${{ vars.OUTER_NOITE_PUBLISH_GATE_IMAGE }}
+      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:c276a25@sha256:997bdd93f5249ec443bbaf9d53556ac2f527adaa7199c2c458cfe241a53857d8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install

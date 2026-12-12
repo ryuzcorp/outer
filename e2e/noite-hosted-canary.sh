@@ -28,7 +28,7 @@
 # Never prints a bearer or store key.
 set -Eeuo pipefail
 
-readonly PIN='ghcr.io/ryuzcorp/noite:8dc7523@sha256:ed839bf6edee6ef586e097c9544a263c5382e1b25f3e87911a1caacc483a0879'
+readonly PIN='ghcr.io/ryuzcorp/noite:c276a25@sha256:997bdd93f5249ec443bbaf9d53556ac2f527adaa7199c2c458cfe241a53857d8'
 readonly RUSTFS_PIN='docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74'
 readonly BASE_DOMAIN='canary.localhost'
 readonly PROJECT='outer-noite'
@@ -133,7 +133,7 @@ write_env() {
   {
     printf 'NOITE_BASE_DOMAIN=%s\n' "$BASE_DOMAIN"
     printf 'NOITE_EXTERNAL_INGRESS_UID=%s\n' "$edge_uid"
-    # The reviewed production pin (8dc7523) refuses to render without the
+    # The reviewed production pin refuses to render without the
     # signed edge-auth hook secret, and fails closed on the edge while no
     # authority answers on the socket. One fresh secret per run, shared
     # only between this private env file, the Noite container and the

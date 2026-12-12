@@ -1225,7 +1225,7 @@ async fn edge_get(
 }
 
 /// The hosted-canary serve proof against the production pin
-/// (`deploy/noite.compose.yaml`, 8dc7523): that pin fails closed until a
+/// (`deploy/noite.compose.yaml`): that pin fails closed until a
 /// real Outer authority answers its signed edge-auth hook, so this probe
 /// boots the real decision server (`setup` + `edge::spawn`, with the
 /// /ready owner-match proof) on the scratch socket for the canary's
