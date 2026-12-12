@@ -5475,6 +5475,12 @@ mod tests {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // Native fixture: the rename is the mutation vehicle for the
+        // audit invariant (hosted apps refuse renames outright).
+        sqlx::query("UPDATE app SET platform = 'native' WHERE id = 'app-groceries'")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
             .execute(&pool)
             .await
