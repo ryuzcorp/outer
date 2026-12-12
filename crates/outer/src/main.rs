@@ -2027,16 +2027,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                     windows: sweep_windows,
                 },
             );
-            // Email alerts (wave 3, feature #2): error spikes are evaluated
-            // from `error_issue` every five minutes; deploy failures and
-            // quota thresholds notify inline at their trigger sites.
-            outer::alerts::spawn_sweep(
-                sweep_pool.clone(),
-                sweep_email.clone(),
-                sweep_issuer.clone(),
-                sweep_unsub.clone(),
-                std::time::Duration::from_secs(300),
-            );
             // Plan limits (spec §3, owner-set 2026-10-26): hourly request
             // rollup + soft-cap email and storage freeze. A missed tick only
             // delays mail and flags; the rollup watermark never double-counts.
