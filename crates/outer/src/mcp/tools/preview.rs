@@ -1,19 +1,22 @@
 //! The preview tool: `preview {action: promote|discard}`. Promoting is Pro;
 //! discarding never is.
 //!
-//! Both share their domain path with the console endpoints, so the plan
-//! checks, the git fast-forward and the cleanup behave identically from
-//! MCP and the Deploys view. `commit {preview: true}` lives in
-//! [`super::code`]: it reuses the whole commit input shape with one flag.
+//! Hosted previews live on Noite: `commit {preview: true}` lands on the
+//! per-(app, account) preview draft ref
+//! ([`crate::platform::NoitePlatform::preview_draft_id_for`]) and queues a
+//! preview deploy of its tip. Promote moves `main` to that draft tip
+//! (fast-forward only) and joins the production deploy Noite queues for
+//! the moved tip; discard deletes the draft ref. Both share their domain
+//! path with the console endpoints, so the plan checks and the
+//! success-deploy gate behave identically from MCP and the Deploys view.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{internal, latest_preview_deploy, ok, plan_of, run_deploy, visible_app, Ctx};
+use super::{authed, ok, plan_of, visible_app, Ctx, MCP_COMMIT_LABEL};
 use crate::mcp::error::ToolError;
 use crate::mcp::McpState;
-use crate::preview::{self, preview_of};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PreviewInput {
@@ -78,9 +81,18 @@ fn capitalize(s: &str) -> String {
 /// to promotion only.
 pub async fn preview(input: PreviewInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
+    let caller = authed(ctx)?;
     match input.action.as_str() {
-        "promote" => promote_preview_to(ctx.state, &app, input.wait.unwrap_or(true)).await,
-        "discard" => discard_preview_for(ctx.state, &app).await,
+        "promote" => {
+            promote_preview_to(
+                ctx.state,
+                &app,
+                &caller.account_id,
+                input.wait.unwrap_or(true),
+            )
+            .await
+        }
+        "discard" => discard_preview_for(ctx.state, &app, &caller.account_id).await,
         other => Err(ToolError::invalid_argument(format!(
             "unknown preview action {other:?}: expected promote or discard"
         ))),
@@ -88,89 +100,79 @@ pub async fn preview(input: PreviewInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
 }
 
 /// The shared promote path: the MCP tool and the console endpoint both run
-/// here, so the plan gate, the success-deploy check, the fast-forward and
-/// the live deploy are identical. `app` must already be role-checked by the
-/// caller (MCP's `visible_app` and the console's `mutation_app` refuse
-/// role-less slugs as `not_found`; collaborators may promote).
+/// here, so the plan gate and the success-deploy check are identical.
+/// `app` must already be role-checked by the caller (MCP's `visible_app`
+/// and the console's `mutation_app` refuse role-less slugs as `not_found`;
+/// collaborators may promote). `caller_account_id` names whose preview
+/// draft promotes: both callers hold the caller's account id (MCP's
+/// authed principal, the console's session account), matching the
+/// per-(app, account) draft the preview commit wrote.
 pub async fn promote_preview_to(
     state: &McpState,
     app: &crate::apps::App,
+    caller_account_id: &str,
     wait: bool,
 ) -> Result<Value, ToolError> {
     require_pro_state(state, &app.owner_id, &app.slug, "preview promotion", "is").await?;
-    // Fail fast before the fast-forward and the trial-state wipe below: a
-    // capped or frozen app refuses here with the quota shape, and the inner
-    // `run_deploy` gate backstops the quota spent in between.
+    // Fail fast before the fast-forward: a capped or frozen app refuses
+    // here with the quota shape.
     super::check_build_quota(&state.pool, &state.plans_url(), &app.owner_id).await?;
     super::check_storage_writable(&state.pool, &state.plans_url(), app).await?;
-    let preview = preview_of(app)
+    super::check_no_drain(state)?;
+    let backend = crate::platform::backend_for(state, app).map_err(super::platform_err)?;
+    let project = backend.project();
+    let noite = backend.noite();
+    let draft = crate::platform::NoitePlatform::preview_draft_id_for(&app.id, caller_account_id);
+    let tip = noite
+        .draft_tip(&project, &draft, MCP_COMMIT_LABEL)
+        .await
+        .map_err(super::platform_err)?
         .ok_or_else(|| ToolError::not_found(format!("no active preview for {:?}", app.slug)))?;
-    let row = latest_preview_deploy(&state.pool, &app.id).await?;
-    match row {
-        Some(row) if row.sha == preview.sha && row.status == "success" => {}
-        _ => {
-            return Err(ToolError::invalid_argument(
-                "the preview has no successful deploy yet: run commit with preview: true and wait for success first",
-            ));
-        }
+    // The preview must have built successfully at this exact tip: the
+    // newest preview attempt for the tip, terminal-success.
+    let previews = noite
+        .deployments_for(&project, true, 100, MCP_COMMIT_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    if !previews
+        .iter()
+        .any(|info| info.sha == tip && info.status == "success")
+    {
+        return Err(ToolError::invalid_argument(
+            "the preview has no successful deploy yet: run commit with preview: true and wait for success first",
+        ));
     }
-    let sha = preview.sha.clone();
-    // The fast-forward is a native source mutation: admit it before the
-    // ref/WAL flips, hold through the manifest write, and release before the
-    // trial cleanup and the live deploy (which takes its own lease).
-    let admitted = match state
-        .sync
-        .admit(&state.pool, &app.id, "preview-promote")
+    let started = std::time::Instant::now();
+    // Fast-forward `main` to the draft tip. Noite refuses a non-fast-forward
+    // (a live commit landed after the preview branched) instead of
+    // superseding it; the idempotency key replays a lost response.
+    let key = super::write_key_for("preview-promote", &[&app.id, caller_account_id, &tip]);
+    let sha = match noite
+        .promote(&project, &draft, None, &key, MCP_COMMIT_LABEL)
         .await
     {
-        Ok(admitted) => admitted,
-        Err(denied) => return Err(super::source_refusal(denied)),
+        Ok(sha) => sha,
+        Err(err) => return Err(map_promote_err(&backend, err).await),
     };
-    // Fast-forward main to the preview commit. The sync lock serializes this
-    // with racing main and preview commits; a moved main refuses instead of
-    // superseding the live change.
-    match crate::git::manifest::promote_preview(
-        &state.store,
-        &state.git,
-        &admitted,
-        &app.slug,
+    // Publishing `main` makes Noite deploy the moved tip itself; join that
+    // attempt (triggering only when there is none) and poll it when asked.
+    let info = noite
+        .ensure_production_deploy(&project, &sha, &key, MCP_COMMIT_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    let deploy = super::await_noite_deploy(
+        state,
+        &backend,
+        noite,
+        &project,
+        Some(state.app_url(&app.slug)),
         &sha,
+        &info.deploy_id,
+        wait,
+        MCP_COMMIT_LABEL,
+        started,
     )
-    .await
-    {
-        Ok(_) => {}
-        // A cancelled promote can strand the manifest ahead of the row:
-        // main already names the preview tip while the DB still does. That
-        // is the completed fast-forward, not a conflict — clear the row and
-        // deploy it instead of refusing.
-        Err(e) if e.to_string().contains("no preview to promote") => {
-            let main = crate::git::manifest::read_manifest(&state.store, &app.slug)
-                .await
-                .map_err(internal)?
-                .and_then(|m| m.main.map(|r| r.sha));
-            if main.as_deref() != Some(sha.as_str()) {
-                return Err(map_promote_err(state, &app.slug, &e).await);
-            }
-            tracing::info!(slug = %app.slug, sha = %sha, "promote resumed after a cancelled run");
-        }
-        Err(e) => return Err(map_promote_err(state, &app.slug, &e).await),
-    }
-    drop(admitted);
-    // The preview is over: stop its fleet and wipe the trial namespace,
-    // deploy rows and row state (same cleanup as discard, minus the manifest
-    // entry the promote already cleared). The next preview then starts from
-    // a clean slate and routes as a first deploy.
-    preview::clear_preview_trial_state(
-        &state.pool,
-        &state.store,
-        &state.git,
-        &state.fleets,
-        &app.id,
-        &app.slug,
-    )
-    .await
-    .map_err(internal)?;
-    let deploy = run_deploy(state, app, &sha, wait).await?;
+    .await?;
     Ok(super::ok_deploy(
         format!(
             "Promoted the preview to live ({}).",
@@ -180,57 +182,65 @@ pub async fn promote_preview_to(
         json!({"sha": sha, "deploy": deploy}),
     ))
 }
-async fn map_promote_err(state: &McpState, slug: &str, err: &anyhow::Error) -> ToolError {
-    let text = format!("{err:#}");
-    if text.contains("main moved") {
-        // Name the live head the agent must rebase onto.
-        let current = crate::git::manifest::read_manifest(&state.store, slug)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|m| m.main.map(|r| r.sha))
-            .unwrap_or_default();
-        return ToolError::conflict(
-            format!("a live commit landed after the preview branched: {text}"),
-            &current,
-        )
-        .with_user(
-            "Someone committed to the live site after the preview branched. Run preview {action: \"discard\"}, then commit a fresh preview from the new live version and promote that.",
-        );
+
+async fn map_promote_err(
+    backend: &crate::platform::Backend,
+    err: crate::platform::PlatformError,
+) -> ToolError {
+    use crate::platform::PlatformError as E;
+    match &err {
+        E::Conflict { .. } | E::Api { status: 409, .. } => {
+            // Name the live head the agent must rebase onto.
+            let current = backend
+                .history(None, None, 0, 1, MCP_COMMIT_LABEL)
+                .await
+                .ok()
+                .and_then(|page| page.head)
+                .unwrap_or_default();
+            ToolError::conflict(
+                format!("a live commit landed after the preview branched: {err}"),
+                &current,
+            )
+            .with_user(
+                "Someone committed to the live site after the preview branched. Run preview {action: \"discard\"}, then commit a fresh preview from the new live version and promote that.",
+            )
+        }
+        _ => super::platform_err(err),
     }
-    if text.contains("no preview to promote") || text.contains("preview moved") {
-        return ToolError::invalid_argument(format!(
-            "the preview changed under this promote: {text}"
-        ));
-    }
-    tracing::warn!("promote_preview internal: {text}");
-    ToolError::internal("the promote failed on our side; try again in a minute")
 }
 
 /// The shared discard path: the MCP tool and the console endpoint both run
 /// here. Cleanup is never plan-gated: a downgraded account can always shed
 /// its preview. `app` must already be role-checked by the caller.
+/// `caller_account_id` names whose preview draft is discarded (see
+/// [`promote_preview_to`]).
 pub async fn discard_preview_for(
     state: &McpState,
     app: &crate::apps::App,
+    caller_account_id: &str,
 ) -> Result<Value, ToolError> {
-    let discarded = preview::discard_state(
-        &state.pool,
-        &state.store,
-        &state.git,
-        &state.sync,
-        &state.fleets,
-        &app.id,
-        &app.slug,
-    )
-    .await
-    .map_err(internal)?;
-    if !discarded {
+    let backend = crate::platform::backend_for(state, app).map_err(super::platform_err)?;
+    let project = backend.project();
+    let draft = crate::platform::NoitePlatform::preview_draft_id_for(&app.id, caller_account_id);
+    let tip = backend
+        .noite()
+        .draft_tip(&project, &draft, MCP_COMMIT_LABEL)
+        .await
+        .map_err(super::platform_err)?;
+    if tip.is_none() {
         return Err(ToolError::not_found(format!(
             "no active preview for {:?}",
             app.slug
         )));
     }
+    // Deleting the draft ref drops the preview's source; the preview
+    // environment itself is keyed by that ref on Noite and is reclaimed
+    // with it (the client carries no list-targets route to address it).
+    backend
+        .noite()
+        .delete_draft(&project, &draft, MCP_COMMIT_LABEL)
+        .await
+        .map_err(super::platform_err)?;
     Ok(ok(
         format!("Discarded the preview for {}.", app.slug),
         json!({"app": app.slug}),

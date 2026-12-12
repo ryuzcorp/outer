@@ -816,7 +816,8 @@ async fn api_preview_promote(
         Err(res) => return *res,
     };
     let result = async {
-        let out = crate::mcp::tools::preview::promote_preview_to(mcp, &app, false).await?;
+        let out =
+            crate::mcp::tools::preview::promote_preview_to(mcp, &app, &account.id, false).await?;
         let structured = out.get("structuredContent").cloned().unwrap_or_default();
         Ok(json!({
             "sha": structured.pointer("/sha"),
@@ -849,7 +850,7 @@ async fn api_preview_discard(
         Err(res) => return *res,
     };
     let result = async {
-        let out = crate::mcp::tools::preview::discard_preview_for(mcp, &app).await?;
+        let out = crate::mcp::tools::preview::discard_preview_for(mcp, &app, &account.id).await?;
         let structured = out.get("structuredContent").cloned().unwrap_or_default();
         Ok(json!({
             "app": structured.pointer("/app"),

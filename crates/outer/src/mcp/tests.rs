@@ -6575,7 +6575,20 @@ async fn preview_commit_promote_discard_round_trip() {
         .unwrap()
         .starts_with("The following was produced by your app and its visitors."));
 
-    // Discard without a preview is a clean not_found.
+    // Discard drops the server draft; a second discard is a clean
+    // not_found (the trial above left a live preview draft).
+    let (_, discarded) = call(
+        &state,
+        Some(&token),
+        "preview",
+        json!({"app": "groceries", "action": "discard"}),
+    )
+    .await;
+    assert!(result(&discarded).get("isError").is_none(), "{discarded}");
+    assert_eq!(
+        result(&discarded)["structuredContent"]["app"],
+        json!("groceries")
+    );
     let (_, missing) = call(
         &state,
         Some(&token),
@@ -6724,16 +6737,40 @@ async fn preview_promote_needs_success_and_discard_cleans_up() {
         "success"
     );
 
-    // Hosted previews never write the local preview row, so the native
-    // promote/discard paths answer not_found and never touch live.
-    let (_, refused) = call(
+    // Promote fast-forwards main to the preview tip and goes live: the
+    // promoted sha is the trial commit, and live status now names it.
+    let trial_sha = result(&trialed)["structuredContent"]["commit"]["sha"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, promoted) = call(
         &state,
         Some(&token),
         "preview",
         json!({"app": "groceries", "action": "promote"}),
     )
     .await;
-    assert_eq!(is_error(&refused)["error"], "not_found");
+    assert!(result(&promoted).get("isError").is_none(), "{promoted}");
+    let promoted = &result(&promoted)["structuredContent"];
+    assert_eq!(promoted["sha"], json!(trial_sha));
+    assert_eq!(promoted["deploy"]["status"], "success");
+    assert_eq!(
+        promoted["deploy"]["url"],
+        json!("http://groceries.outer.localhost")
+    );
+    let (_, live) = call(
+        &state,
+        Some(&token),
+        "deploy_status",
+        json!({"app": "groceries"}),
+    )
+    .await;
+    assert_eq!(
+        result(&live)["structuredContent"]["sha"],
+        json!(trial_sha),
+        "live history names the promoted tip"
+    );
+    // The promote consumed the draft: discarding now is a clean not_found.
     let (_, discarded) = call(
         &state,
         Some(&token),
