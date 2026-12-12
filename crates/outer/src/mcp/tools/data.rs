@@ -150,9 +150,6 @@ const MAX_QUERY_ROWS: usize = 200;
 /// Longest string value kept per cell (characters); longer values are cut.
 const MAX_VALUE_CHARS: usize = 5000;
 /// The rows JSON stays under this many bytes; trailing rows drop first.
-/// (`cello d1 execute` kills the child past
-/// [`crate::http::console_data::d1::D1_TIMEOUT`], so a runaway query always
-/// answers in time.)
 const MAX_RESULT_BYTES: usize = 250_000;
 /// The read-only refusal: names the allowed shapes and where writes live.
 fn read_only_msg() -> ToolError {

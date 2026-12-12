@@ -15,7 +15,6 @@ pub mod edge_client;
 pub mod edge_connector;
 pub mod git;
 pub mod ingress;
-pub mod manifest;
 pub mod noite;
 #[cfg(test)]
 pub(crate) mod noite_stub;
