@@ -41,7 +41,6 @@ const USAGE: &str = "usage:
   outer admin app move SLUG [--operation UUID] [--expect-host HOST] [--resume|--rollback]
   outer admin app unfence --operation UUID
   outer admin app rollback --operation UUID
-  outer admin platform SLUG native|noite
   outer state adopt-lineage --expect-instance ID
   outer state release-backup --sha SHA
   outer state list
@@ -219,10 +218,6 @@ async fn main() -> ExitCode {
         ["admin", "app", "rollback", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
             run(move |config| admin_app_rollback(config, rest)).await
-        }
-        ["admin", "platform", slug, direction] => {
-            let (slug, direction) = (slug.to_string(), direction.to_string());
-            run(move |config| admin_platform(config, slug, direction)).await
         }
         ["hash-password"] => hash_password().await,
         ["edge-connector"] => report(edge_connector().await),
@@ -837,95 +832,6 @@ async fn account_pro(config: Config, email: String) -> anyhow::Result<()> {
         } else {
             "updated"
         }
-    );
-    Ok(())
-}
-
-/// `outer admin platform SLUG native|noite`: flip one app between the
-/// native backend and the hosted Noite backend (stack spec §7 phase 3).
-/// Both directions refuse apps with deploy history: without the phase-4
-/// mover the switch would strand fleets, git history and data (see
-/// [`outer::platform::refuse_switch`]). The `noite` direction provisions
-/// the hosted project with the same idempotent labels as the dogfood
-/// create path; the `native` direction deletes the hosted project first
-/// so nothing billable lingers. Idempotent (a rerun on the target backend
-/// is a no-op) and prints the outcome as JSON.
-async fn admin_platform(config: Config, slug: String, direction: String) -> anyhow::Result<()> {
-    let target = match direction.as_str() {
-        "native" => outer::platform::PlatformKind::Native,
-        "noite" => outer::platform::PlatformKind::Noite,
-        other => anyhow::bail!("unknown platform {other:?}: want native|noite"),
-    };
-    std::fs::create_dir_all(&config.data_dir)?;
-    let pool = outer::db::open(&config.db_path()).await?;
-    let mut app = outer::apps::get_by_slug(&pool, &slug)
-        .await?
-        .with_context(|| format!("no app {slug:?}"))?;
-    if app.platform == target {
-        println!(
-            "{}",
-            serde_json::json!({"slug": app.slug, "platform": target.as_str(), "switched": false})
-        );
-        return Ok(());
-    }
-    if outer::platform::has_deploys(&pool, &app.id).await? {
-        return Err(outer::platform::refuse_switch(&slug));
-    }
-    match target {
-        outer::platform::PlatformKind::Noite => {
-            let Some(cfg) = config.noite.as_ref() else {
-                anyhow::bail!(
-                    "noite is not configured: set OUTER_NOITE_API and OUTER_NOITE_GRANT_FILE (see deploy/NOITE.md)"
-                );
-            };
-            // A native repo with commits cannot be carried by the flag
-            // switch: nothing pushes it to Noite, so the app would come up
-            // on an empty hosted repo and silently lose its template.
-            let store = build_store(&config)?;
-            let git = git_config(&config);
-            let sync = outer::git::GitSync::default();
-            let bare = outer::git::manifest::ensure_synced(&store, &git, &sync, &slug).await?;
-            if outer::git::manifest::head_of(&bare).await?.is_some() {
-                anyhow::bail!(
-                    "refusing to switch {slug:?} to noite: its native repo has commits that this flag switch would not carry; use a seed-carrying move"
-                );
-            }
-            let platform = outer::platform::NoitePlatform::new(cfg)?;
-            let owner_id = app.owner_id.clone();
-            if let Err(err) =
-                outer::platform::provision_dogfood_project(&pool, &platform, &owner_id, &mut app)
-                    .await
-            {
-                // `provision` records the hosted id on `app` before the calls
-                // that can still fail: remove the orphan the same way failed
-                // seeds do, then return the error.
-                outer::platform::cleanup_hosted_project(Some(&platform), &app).await;
-                return Err(err);
-            }
-            // Recheck after provisioning: a first deploy may have queued
-            // while Noite provisioned. On a hit the switch is compensated
-            // (the hosted project is deleted again) and refused.
-            outer::platform::recheck_switch_admission(&pool, &platform, &mut app).await?;
-        }
-        outer::platform::PlatformKind::Native => {
-            let cfg_noite = build_noite(&config)?;
-            outer::platform::switch_to_native(
-                &pool,
-                cfg_noite.as_ref(),
-                &config.data_dir,
-                &mut app,
-            )
-            .await?;
-        }
-    }
-    println!(
-        "{}",
-        serde_json::json!({
-            "slug": app.slug,
-            "platform": app.platform.as_str(),
-            "noite_project_id": app.noite_project_id,
-            "switched": true,
-        })
     );
     Ok(())
 }

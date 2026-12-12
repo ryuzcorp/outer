@@ -16,9 +16,10 @@
 
 use std::path::Path;
 
-use super::commit::{
-    apply_changes, build_commit, validate_request, Author, CommitChanges, CommitError,
-    CommitRequest, Edit, FileWrite, Insert, LineEdit, Move, WriteBody,
+use super::commit::{apply_changes, build_commit, validate_request};
+use crate::platform::commit::{
+    Author, CommitChanges, CommitError, CommitRequest, Edit, FileWrite, Insert, LineEdit, Move,
+    WriteBody,
 };
 
 /// One staged full-file write: exactly one of `content`, `base64`.

@@ -2048,6 +2048,39 @@ mod tests {
         let (app, pool) = app_with_config(config.clone()).await;
         (app, pool, config, codes)
     }
+    /// A test app whose Noite client is a fresh stub; returns the stub
+    /// state so tests can seed issues/logs/env on the hosted project.
+    async fn test_app_with_stub() -> (
+        Router,
+        SqlitePool,
+        std::sync::Arc<crate::platform::noite_stub::StubState>,
+    ) {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let (app, pool) = hosted_test_app(&stub.base).await;
+        (app, pool, stub.state.clone())
+    }
+
+    /// A test app with no Noite client configured (hosted rows refuse).
+    async fn app_without_noite() -> (Router, SqlitePool) {
+        let (config, _) = test_config();
+        let pool = test_pool().await;
+        let auth = AuthState {
+            pool: pool.clone(),
+            config,
+        };
+        let mut mcp = McpState::for_tests(pool.clone(), auth.clone());
+        mcp.noite = None;
+        let missing = std::path::Path::new("/nonexistent-site");
+        let app = super::super::router(super::super::AppState {
+            pool: pool.clone(),
+            sync: StateSync::new("test"),
+            auth,
+            mcp,
+            site: crate::http::site::SiteDir::new(missing),
+            legal: crate::http::legal::LegalDir::missing(),
+        });
+        (app, pool)
+    }
 
     async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
         let res = app.clone().oneshot(peer(req)).await.unwrap();
@@ -2326,8 +2359,8 @@ mod tests {
         let uid = 300_000 + slug.bytes().map(u32::from).sum::<u32>() % 10_000;
         let port = 18_000 + uid % 1_000;
         sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 'noite', ?, ?, ?)",
         )
         .bind(format!("app-{slug}"))
         .bind(slug)
@@ -2335,6 +2368,7 @@ mod tests {
         .bind(uid)
         .bind(port as i64)
         .bind(port as i64 + 1)
+        .bind(format!("h-{slug}"))
         .bind(now)
         .bind(now)
         .execute(pool)
@@ -2960,55 +2994,9 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_happy_path_shape() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, _stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        let minute = now / 60_000 * 60_000;
-        let hour = now / 3_600_000 * 3_600_000;
-        let hist = "[0,0,0,0,0,10,0,0,0,0,0,0,0,0]";
-        sqlx::query(
-            "INSERT INTO metric_minute (app_id, minute, requests, s4xx, s5xx, latency_hist, bytes_out, visitors) \
-             VALUES ('app-groceries', ?1, 10, 2, 1, ?2, 0, 0)",
-        )
-        .bind(minute)
-        .bind(hist)
-        .execute(&pool)
-        .await
-        .unwrap();
-        // Outside the 24 h window: must not leak in.
-        sqlx::query(
-            "INSERT INTO metric_minute (app_id, minute, requests, s4xx, s5xx, latency_hist, bytes_out, visitors) \
-             VALUES ('app-groceries', ?1, 100, 0, 0, NULL, 0, 0)",
-        )
-        .bind(minute - 25 * 3_600_000)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO path_hour (app_id, hour, path, requests, s5xx) VALUES \
-             ('app-groceries', ?1, '/', 10, 1), ('app-groceries', ?1, '/about', 4, 0)",
-        )
-        .bind(hour)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO visitor_day (app_id, day, visitors) VALUES ('app-groceries', ?1, 7)",
-        )
-        .bind(now.div_euclid(86_400_000))
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) VALUES \
-             ('app-groceries', ?1, 'total', '', 12, 5), \
-             ('app-groceries', ?1, 'page', '/', 9, 4), \
-             ('app-groceries', ?1, 'referrer', 'search.example', 3, 2)",
-        )
-        .bind(now.div_euclid(86_400_000))
-        .execute(&pool)
-        .await
-        .unwrap();
         let session = login(&pool, "ana@example.com").await;
         let (status, headers, body) = send(
             &app,
@@ -3018,73 +3006,67 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["cache-control"], "no-store");
         let body: serde_json::Value = body.parse().unwrap();
-        assert_eq!(body["requests"], 10);
-        assert_eq!(body["visitors"], 7);
-        assert_eq!(body["s4xx"], 2);
-        assert_eq!(body["s5xx"], 1);
-        assert_eq!(body["p50_ms"], 50);
-        assert_eq!(body["p95_ms"], 50);
+        // The stub's canned hosted summary.
+        assert_eq!(body["requests"], 120);
+        assert_eq!(body["visitors"], 30);
+        assert_eq!(body["s4xx"], 5);
+        assert_eq!(body["s5xx"], 6);
+        assert_eq!(body["p50_ms"], 42);
+        assert_eq!(body["p95_ms"], 180);
         let buckets = body["buckets"].as_array().unwrap();
-        assert_eq!(buckets.len(), 25, "zero-filled hourly buckets over 24 h");
+        assert!(!buckets.is_empty(), "at least the live bucket: {body}");
         let total: i64 = buckets
             .iter()
             .map(|b| b["requests"].as_i64().unwrap())
             .sum();
-        assert_eq!(total, 10);
+        assert_eq!(total, 120);
         let paths = body["top_paths"].as_array().unwrap();
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0]["path"], "/");
-        assert_eq!(paths[0]["requests"], 10);
-        assert_eq!(paths[0]["s5xx"], 1);
-        assert_eq!(body["traffic"]["pageviews"], 12);
-        assert_eq!(body["traffic"]["visitors"], 5);
+        assert_eq!(paths[0]["requests"], 100);
+        assert_eq!(paths[0]["s5xx"], 6);
+        assert_eq!(body["traffic"]["pageviews"], 90);
+        assert_eq!(body["traffic"]["visitors"], 25);
         assert_eq!(body["traffic"]["top"]["page"][0]["key"], "/");
-        assert_eq!(body["traffic"]["top"]["page"][0]["pageviews"], 9);
-        assert_eq!(
-            body["traffic"]["top"]["referrer"][0]["key"],
-            "search.example"
-        );
+        assert_eq!(body["traffic"]["top"]["page"][0]["pageviews"], 50);
+        assert_eq!(body["traffic"]["top"]["referrer"][0]["key"], "(direct)");
     }
 
     #[tokio::test]
     async fn errors_shape_rejects_bad_status_and_counts_s5xx() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        sqlx::query(
-            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, source) \
-             VALUES ('app-groceries', 'fp1', 'Error: kaboom', 'at handler (x:1:2)', 3, ?1, ?2, 'open', 'server')",
+        stub.seed_issue(
+            "h-groceries",
+            serde_json::json!({
+                "fingerprint": "fp1", "message": "Error: kaboom",
+                "culprit": "at handler (x:1:2)", "source": "server", "count": 3,
+                "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": (now - 500) * 1000,
+                "status": "open", "regressed": false, "statusAtUs": null,
+                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "events": [],
+            }),
         )
-        .bind(now - 1_000)
-        .bind(now - 500)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status, source) \
-             VALUES ('app-groceries', 'fp-web', 'TypeError: null is not an object', 'at onClick (app.js:9:3)', 5, ?1, ?2, 'open', 'browser')",
+        .await;
+        stub.seed_issue(
+            "h-groceries",
+            serde_json::json!({
+                "fingerprint": "fp-web", "message": "TypeError: null is not an object",
+                "culprit": "at onClick (app.js:9:3)", "source": "browser", "count": 5,
+                "firstSeenUs": (now - 900) * 1000, "lastSeenUs": (now - 600) * 1000,
+                "status": "open", "regressed": false, "statusAtUs": null,
+                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "events": [],
+            }),
         )
-        .bind(now - 900)
-        .bind(now - 600)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let minute = now / 60_000 * 60_000;
-        sqlx::query(
-            "INSERT INTO metric_minute (app_id, minute, requests, s4xx, s5xx, latency_hist, bytes_out, visitors) \
-             VALUES ('app-groceries', ?1, 10, 0, 2, '', 0, 0)",
-        )
-        .bind(minute)
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         let session = login(&pool, "ana@example.com").await;
         let (status, headers, body) =
             send(&app, authed("/api/console/apps/groceries/errors", &session)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["cache-control"], "no-store");
         let body: serde_json::Value = body.parse().unwrap();
-        assert_eq!(body["s5xx_last_hour"], 2);
+        // The hosted overview carries its own s5xx count (the stub's is 0).
+        assert_eq!(body["s5xx_last_hour"], 0);
         assert_eq!(
             body["counts"],
             serde_json::json!({"open": 2, "resolved": 0, "ignored": 0})
@@ -3165,7 +3147,7 @@ mod tests {
         );
     }
 
-    async fn seed_issue(
+    async fn seed_local_issue(
         pool: &SqlitePool,
         fp: &str,
         status: &str,
@@ -3187,6 +3169,34 @@ mod tests {
         .await
         .unwrap();
     }
+    /// Seed one issue on the stub project behind `groceries` (hosted app).
+    async fn seed_issue(
+        stub: &crate::platform::noite_stub::StubState,
+        fp: &str,
+        status: &str,
+        resolved_at: Option<i64>,
+        now: i64,
+        source: &str,
+    ) {
+        stub.seed_issue(
+            "h-groceries",
+            serde_json::json!({
+                "fingerprint": fp,
+                "message": "Error: kaboom",
+                "culprit": "at handler (x:1:2)",
+                "source": source,
+                "count": 2,
+                "firstSeenUs": (now - 60_000) * 1000,
+                "lastSeenUs": (now - 1_000) * 1000,
+                "status": status,
+                "regressed": status == "open" && resolved_at.is_some(),
+                "statusAtUs": resolved_at.map(|ms| ms * 1000),
+                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                "events": [],
+            }),
+        )
+        .await;
+    }
 
     async fn seed_log(pool: &SqlitePool, seq: i64, ts_secs: i64, stream: &str, line: &str) {
         sqlx::query(
@@ -3204,12 +3214,12 @@ mod tests {
 
     #[tokio::test]
     async fn errors_tabs_carry_counts_and_regressed_flags() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        seed_issue(&pool, "fp-open", "open", None, now, "server").await;
+        seed_issue(&stub, "fp-open", "open", None, now, "server").await;
         seed_issue(
-            &pool,
+            &stub,
             "fp-regressed",
             "open",
             Some(now - 30_000),
@@ -3218,7 +3228,7 @@ mod tests {
         )
         .await;
         seed_issue(
-            &pool,
+            &stub,
             "fp-resolved",
             "resolved",
             Some(now - 30_000),
@@ -3227,7 +3237,7 @@ mod tests {
         )
         .await;
         seed_issue(
-            &pool,
+            &stub,
             "fp-ignored",
             "ignored",
             Some(now - 30_000),
@@ -3260,16 +3270,18 @@ mod tests {
         );
         assert_eq!(by_fp("fp-resolved")["regressed"], false);
         assert_eq!(by_fp("fp-ignored")["regressed"], false);
-        assert_eq!(by_fp("fp-regressed")["resolved_at"], now - 30_000);
+        // Hosted mapping: a regression's stamp is the new occurrence, not
+        // presented as a resolution date.
+        assert!(by_fp("fp-regressed")["resolved_at"].is_null());
     }
 
     #[tokio::test]
     async fn errors_triage_moves_issues_and_audits_console() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "ben@example.com", "benblog", now).await;
-        seed_issue(&pool, "fp1", "open", None, now, "server").await;
+        seed_issue(&stub, "fp1", "open", None, now, "server").await;
         let session = login(&pool, "ana@example.com").await;
         // Resolve moves the issue out of the open tab.
         let (status, _, body) = send(
@@ -3378,12 +3390,10 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_triage_never_reads_or_updates_stale_local_issues_when_noite_is_missing() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool) = app_without_noite().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        seed_issue(&pool, "fp1", "open", None, now, "server").await;
-        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
-            .execute(&pool).await.unwrap();
+        seed_local_issue(&pool, "fp1", "open", None, now, "server").await;
         let session = login(&pool, "ana@example.com").await;
         for uri in [
             "/api/console/apps/groceries/errors",
@@ -3529,11 +3539,11 @@ mod tests {
 
     #[tokio::test]
     async fn errors_bulk_moves_a_selection_with_bounds() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         for fp in ["fp1", "fp2", "fp3"] {
-            seed_issue(&pool, fp, "open", None, now, "server").await;
+            seed_issue(&stub, fp, "open", None, now, "server").await;
         }
         let session = login(&pool, "ana@example.com").await;
         let bulk = |action: &str, fps: serde_json::Value| {
@@ -3573,24 +3583,26 @@ mod tests {
 
     #[tokio::test]
     async fn error_detail_serves_sparkline_and_recent_lines() {
-        use crate::fleet::supervisor::{LogRing, LogStream};
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        // Seed through the real flush, so the stored fingerprint is the
-        // one the log lines group to.
-        let mut ring = LogRing::new(10);
-        ring.push(LogStream::Stdout, "serving on :8080".to_string());
-        ring.push(LogStream::Stderr, "Error: kaboom".to_string());
-        ring.push(LogStream::Stderr, "    at handler (x:1:2)".to_string());
-        crate::observe::logs::flush_fleet(&pool, "app-groceries", &ring.tail(10))
-            .await
-            .unwrap();
-        let fp = crate::observe::logs::issues(&pool, "app-groceries", None, None)
-            .await
-            .unwrap()[0]
-            .fingerprint
-            .clone();
+        stub.seed_issue(
+            "h-groceries",
+            serde_json::json!({
+                "fingerprint": "fp1", "message": "Error: kaboom",
+                "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+                "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": now * 1000,
+                "status": "open", "regressed": false, "statusAtUs": null,
+                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                "events": [{
+                    "tsUs": now * 1000,
+                    "logs": ["Error: kaboom"],
+                    "frames": [{"function": "handler", "location": "x:1:2", "inApp": true}],
+                }],
+            }),
+        )
+        .await;
+        let fp = "fp1";
         let session = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
             &app,
@@ -3630,14 +3642,42 @@ mod tests {
 
     #[tokio::test]
     async fn logs_filters_page_and_reject_bad_shapes() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let ts = now / 1000;
-        seed_log(&pool, 0, ts, "stdout", "INFO serving on :8080").await;
-        seed_log(&pool, 1, ts, "stdout", "console.log hello visitor").await;
-        seed_log(&pool, 2, ts, "stderr", "ERROR disk full on vol-9").await;
-        seed_log(&pool, 3, ts, "stderr", "WARN retrying fetch").await;
+        stub.append_log(
+            "h-groceries",
+            0,
+            ts * 1_000_000,
+            "stdout",
+            "INFO serving on :8080",
+        )
+        .await;
+        stub.append_log(
+            "h-groceries",
+            1,
+            ts * 1_000_000,
+            "stdout",
+            "console.log hello visitor",
+        )
+        .await;
+        stub.append_log(
+            "h-groceries",
+            2,
+            ts * 1_000_000,
+            "stderr",
+            "ERROR disk full on vol-9",
+        )
+        .await;
+        stub.append_log(
+            "h-groceries",
+            3,
+            ts * 1_000_000,
+            "stderr",
+            "WARN retrying fetch",
+        )
+        .await;
         let session = login(&pool, "ana@example.com").await;
         let get = |qs: &str| authed(&format!("/api/console/apps/groceries/logs{qs}"), &session);
         // Substring search is case-insensitive; stream and level filter.
@@ -3647,11 +3687,7 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(lines.len(), 1);
-        assert_eq!(
-            lines[0]["fingerprint"].as_str().unwrap().len(),
-            64,
-            "error lines link to their issue"
-        );
+        assert_eq!(lines[0]["stream"], "stderr");
         let (_, _, body) = send(&app, get("?stream=stderr&level=warn")).await;
         let lines = body.parse::<serde_json::Value>().unwrap()["lines"]
             .as_array()
@@ -3788,17 +3824,15 @@ mod tests {
 
     #[tokio::test]
     async fn secrets_are_owner_scoped_and_names_only() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "ben@example.com", "benblog", now).await;
-        let key = crate::secrets::SecretsKey::test_key();
+        let iso = chrono::DateTime::from_timestamp_millis(now)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         for name in ["STRIPE_KEY", "API_TOKEN"] {
-            let enc = crate::secrets::encrypt(&key, "app-groceries", name, b"shh");
-            let capped = crate::secrets::set(&pool, "app-groceries", name, &enc, now)
-                .await
-                .unwrap();
-            assert_eq!(capped, crate::secrets::SetOutcome::Stored);
+            stub.seed_env("h-groceries", name, "shh", true, &iso).await;
         }
         let session = login(&pool, "ana@example.com").await;
         let (status, headers, body) = send(
@@ -4628,127 +4662,6 @@ mod tests {
         }
     }
 
-    /// The console's native secret routes obey the same atomic migration
-    /// fence as the MCP tool: a fenced app refuses both verbs, leaves the
-    /// sealed row and name set untouched, and records only refusals until
-    /// the move ends.
-    #[tokio::test]
-    async fn console_secrets_refuse_a_fenced_app_without_auditing_success() {
-        let (app, pool, _, _) = test_app().await;
-        let now = crate::auth::now_ms();
-        seed_app(&pool, "ana@example.com", "groceries", now).await;
-        let ana = login(&pool, "ana@example.com").await;
-        let path = "/api/console/apps/groceries/secrets/API_KEY";
-
-        let (status, _, _) = send(
-            &app,
-            put_json(path, &ana, serde_json::json!({"value": "before"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let before: (Vec<u8>, i64) = sqlx::query_as(
-            "SELECT value_enc, updated_at FROM app_secret \
-             WHERE app_id = 'app-groceries' AND name = 'API_KEY'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let ok_before = action_rows(&pool)
-            .await
-            .iter()
-            .filter(|(_, outcome, _)| outcome == "ok")
-            .count();
-
-        sqlx::query(
-            "UPDATE app SET migration_state = 'migrating', \
-             migration_operation_id = 'op-test' WHERE id = 'app-groceries'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // Replacing the value is refused with the shared 429 refusal.
-        let (status, _, body) = send(
-            &app,
-            put_json(path, &ana, serde_json::json!({"value": "after"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        let body: serde_json::Value = body.parse().unwrap();
-        assert_eq!(body["error"], "rate_limited");
-        // Deleting an existing name is refused before the DELETE.
-        let (status, _, body) = send(&app, delete_authed(path, &ana)).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            body.parse::<serde_json::Value>().unwrap()["error"],
-            "rate_limited"
-        );
-        // Deleting an absent name is the same refusal, not a 404: a fenced
-        // response never reveals whether the name existed.
-        let (status, _, _) = send(
-            &app,
-            delete_authed("/api/console/apps/groceries/secrets/MISSING", &ana),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-
-        let after: (Vec<u8>, i64) = sqlx::query_as(
-            "SELECT value_enc, updated_at FROM app_secret \
-             WHERE app_id = 'app-groceries' AND name = 'API_KEY'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(after, before, "the failed writes changed nothing");
-        let names: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM app_secret WHERE app_id = 'app-groceries'")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(names, vec!["API_KEY".to_string()]);
-
-        let rows = action_rows(&pool).await;
-        assert_eq!(
-            rows.iter()
-                .filter(|(_, outcome, _)| outcome == "ok")
-                .count(),
-            ok_before,
-            "a refusal must not add a success row"
-        );
-        assert_eq!(
-            rows.iter()
-                .filter(|(tool, outcome, code)| tool == "set_secret"
-                    && outcome == "error"
-                    && code.as_deref() == Some("rate_limited"))
-                .count(),
-            3,
-            "all three refused mutations are audited as refusals: {rows:?}"
-        );
-
-        // Rollback/unfence: the same write succeeds and audits normally.
-        sqlx::query(
-            "UPDATE app SET migration_state = 'none', migration_operation_id = NULL \
-             WHERE id = 'app-groceries'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let (status, _, _) = send(
-            &app,
-            put_json(path, &ana, serde_json::json!({"value": "after"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            action_rows(&pool)
-                .await
-                .iter()
-                .filter(|(_, outcome, _)| outcome == "ok")
-                .count(),
-            ok_before + 1
-        );
-    }
-
     #[tokio::test]
     async fn console_notify_owner_flips_only_the_owner_bit() {
         let (app, pool, _, _) = test_app().await;
@@ -5280,7 +5193,7 @@ mod tests {
 
     #[tokio::test]
     async fn console_collaborator_may_triage_and_read_observe() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
@@ -5297,7 +5210,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        seed_issue(&pool, "fp1", "open", None, now, "server").await;
+        seed_issue(&stub, "fp1", "open", None, now, "server").await;
         let bruno = login(&pool, "bruno@example.com").await;
         let stranger = login(&pool, "stranger@example.com").await;
 

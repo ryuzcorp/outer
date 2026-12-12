@@ -557,6 +557,7 @@ mod tests {
             .await
             .unwrap();
         let stub = crate::platform::noite_stub::spawn().await;
+        stub.state.seed_project("h-1").await;
         let noite = crate::platform::NoitePlatform::for_tests(&stub.base);
         // A seed that started first holds the admission lease.
         let lease = crate::apps::migration::acquire_write_lease(

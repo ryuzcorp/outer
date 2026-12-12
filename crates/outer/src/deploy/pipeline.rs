@@ -1762,12 +1762,14 @@ impl Deployer {
             ));
         }
         match report.version.as_deref() {
-            Some(serving) if serving == expected => {
-                Ok(format!(
+            Some(serving) if serving == expected => Ok(format!(
                 "migrate: fleet adopted generation {} (version {serving}); running migrations\n",
-                report.generation.map(|g| g.to_string()).as_deref().unwrap_or("?"),
-            ))
-            }
+                report
+                    .generation
+                    .map(|g| g.to_string())
+                    .as_deref()
+                    .unwrap_or("?"),
+            )),
             _ => {
                 let serving = report.version.as_deref().unwrap_or("unknown");
                 Err(StepFailed::migration(
@@ -2008,13 +2010,13 @@ impl Deployer {
         // writes text, but a hand-committed `bun.lockb`-style binary must
         // never fail the commit on a NUL byte.
         let body = match String::from_utf8(lock_bytes.to_vec()) {
-            Ok(text) => crate::git::commit::WriteBody::Text(text),
-            Err(_) => crate::git::commit::WriteBody::Base64(base64::Engine::encode(
+            Ok(text) => crate::platform::commit::WriteBody::Text(text),
+            Err(_) => crate::platform::commit::WriteBody::Base64(base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
                 lock_bytes,
             )),
         };
-        let author = crate::git::commit::platform_author(&self.settings.domain);
+        let author = crate::platform::commit::platform_author(&self.settings.domain);
         let verb = if had_lock { "Refresh" } else { "Add" };
         // The deploy already holds its write lease for this whole run. This
         // commit rides that admission instead of taking a second lease, but
@@ -2026,11 +2028,11 @@ impl Deployer {
             git,
             &admitted,
             git_slug,
-            crate::git::commit::CommitRequest {
+            crate::platform::commit::CommitRequest {
                 message: format!("{verb} bun.lock (package.json changed)"),
                 base: Some(base_sha.to_string()),
-                changes: crate::git::commit::CommitChanges {
-                    writes: vec![crate::git::commit::FileWrite {
+                changes: crate::platform::commit::CommitChanges {
+                    writes: vec![crate::platform::commit::FileWrite {
                         path: "bun.lock".to_string(),
                         body,
                         expect_blob: None,
@@ -2046,7 +2048,7 @@ impl Deployer {
                 "installed bun.lock committed as {} by Outer platform",
                 &sha[..12.min(sha.len())],
             ),
-            Err(crate::git::commit::CommitError::Conflict { current_sha }) => format!(
+            Err(crate::platform::commit::CommitError::Conflict { current_sha }) => format!(
                 "bun.lock installed in the worktree but main moved to {current_sha}; leaving the commit to the next deploy",
             ),
             Err(e) => format!(
@@ -4135,10 +4137,11 @@ async fn finish_blocked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::commit::{self, Author, CommitRequest, FileWrite, WriteBody};
+    use crate::git::commit;
     use crate::git::manifest::{self, GitSync};
     use crate::moderation::jev::fake::{envelope, FakeJev, Responder};
     use crate::moderation::jev::JevConfig;
+    use crate::platform::commit::{Author, CommitRequest, FileWrite, WriteBody};
     use crate::store::Store;
 
     #[test]
@@ -4477,7 +4480,7 @@ mod tests {
         let seed = CommitRequest {
             message: "seed".to_string(),
             base: None,
-            changes: crate::git::commit::CommitChanges {
+            changes: crate::platform::commit::CommitChanges {
                 writes: vec![
                     write("index.ts", "v1"),
                     write("old.ts", "remove me"),
@@ -4497,7 +4500,7 @@ mod tests {
         let second = CommitRequest {
             message: "second".to_string(),
             base: Some(sha_a.clone()),
-            changes: crate::git::commit::CommitChanges {
+            changes: crate::platform::commit::CommitChanges {
                 writes: vec![write("index.ts", "v2"), write("new.ts", "new")],
                 edits: vec![],
                 deletes: vec!["old.ts".to_string()],
@@ -4958,7 +4961,7 @@ mod tests {
             CommitRequest {
                 message: "profane".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "package.json",
@@ -5038,7 +5041,7 @@ mod tests {
             CommitRequest {
                 message: "profane".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "package.json",
@@ -5165,7 +5168,7 @@ mod tests {
             CommitRequest {
                 message: "clean".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "package.json",
@@ -6153,7 +6156,7 @@ exit 0
             CommitRequest {
                 message: "migrate test".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes,
                     edits: vec![],
                     deletes: vec![],
@@ -6776,7 +6779,7 @@ exit 0
             CommitRequest {
                 message: "second migration".to_string(),
                 base: Some(sha_a.clone()),
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![write(
                         "db/migrations/0002_add_owner.sql",
                         "ALTER TABLE item ADD COLUMN owner TEXT;",
@@ -6869,7 +6872,7 @@ exit 0
             CommitRequest {
                 message: "bad migration".to_string(),
                 base: Some(sha_a.clone()),
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write("db/migrations/0002_bad.sql", "CREATE TABLE oops (;"),
                         write("dist/.fake-fail", "0002_bad.sql"),
@@ -6973,7 +6976,7 @@ exit 0
             CommitRequest {
                 message: "static site".to_string(),
                 base: None,
-                changes: commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "dist/wrangler.json",
@@ -7028,7 +7031,7 @@ exit 0
             CommitRequest {
                 message: "add newsletter".to_string(),
                 base: Some(sha_a.clone()),
-                changes: commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "dist/wrangler.json",
@@ -7102,7 +7105,7 @@ exit 0
             CommitRequest {
                 message: "static site".to_string(),
                 base: None,
-                changes: commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "dist/wrangler.json",
@@ -7152,7 +7155,7 @@ exit 0
             CommitRequest {
                 message: "broken newsletter migration".to_string(),
                 base: Some(sha_a.clone()),
-                changes: commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "dist/wrangler.json",
@@ -7289,7 +7292,7 @@ exit 0
             CommitRequest {
                 message: "second migration".to_string(),
                 base: Some(sha_a.clone()),
-                changes: commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![write(
                         "db/migrations/0002_add_owner.sql",
                         "ALTER TABLE item ADD COLUMN owner TEXT;",
@@ -7395,7 +7398,7 @@ exit 0
             CommitRequest {
                 message: "rename database".to_string(),
                 base: Some(sha_a.clone()),
-                changes: commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "dist/wrangler.json",
@@ -7791,7 +7794,7 @@ exit 0
             CommitRequest {
                 message: "no d1".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         write(
                             "dist/wrangler.json",
@@ -8006,9 +8009,9 @@ exit 0
             CommitRequest {
                 message: "fix migration".to_string(),
                 base: Some(sha_a.clone()),
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![],
-                    edits: vec![crate::git::commit::Edit {
+                    edits: vec![crate::platform::commit::Edit {
                         path: "db/migrations/0002_bad.sql".to_string(),
                         old: "CREATE TABLE oops (;".to_string(),
                         new: "CREATE TABLE oops (id INTEGER);".to_string(),
@@ -8100,9 +8103,9 @@ exit 0
             CommitRequest {
                 message: "edit applied migration".to_string(),
                 base: Some(sha_a.clone()),
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![],
-                    edits: vec![crate::git::commit::Edit {
+                    edits: vec![crate::platform::commit::Edit {
                         path: "db/migrations/0001_init.sql".to_string(),
                         old: "CREATE TABLE item (id INTEGER);".to_string(),
                         new: "CREATE TABLE item (id TEXT);".to_string(),
@@ -8227,7 +8230,7 @@ exit 0
             &cfg,
             &sync,
             "grocery",
-            CommitRequest { message: "one database".to_string(), base: None, changes: crate::git::commit::CommitChanges { writes: vec![
+            CommitRequest { message: "one database".to_string(), base: None, changes: crate::platform::commit::CommitChanges { writes: vec![
                 write(
                     "dist/wrangler.json",
                     r#"{"name":"t","main":"index.js","compatibility_date":"2026-01-01","d1_databases":[{"binding":"DB","database_name":"app-db"}]}"#,
@@ -8292,7 +8295,7 @@ exit 0
             CommitRequest {
                 message: "first id".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         wrangler("db-id-1"),
                         write("pages/index.tsx", "export default () => <h1>hi</h1>;"),
@@ -8336,7 +8339,7 @@ exit 0
             CommitRequest {
                 message: "second id".to_string(),
                 base: Some(sha_a.clone()),
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![wrangler("db-id-2")],
                     edits: vec![],
                     deletes: vec![],
@@ -8498,7 +8501,7 @@ exit 0
             &cfg,
             &sync,
             "grocery",
-            CommitRequest { message: "seed".to_string(), base: None, changes: crate::git::commit::CommitChanges { writes: vec![
+            CommitRequest { message: "seed".to_string(), base: None, changes: crate::platform::commit::CommitChanges { writes: vec![
                 write("index.ts", "v1"),
                 write(
                     "wrangler.json",
@@ -8564,7 +8567,7 @@ exit 0
             &cfg,
             &sync,
             "grocery",
-            CommitRequest { message: "seed".to_string(), base: None, changes: crate::git::commit::CommitChanges { writes: vec![
+            CommitRequest { message: "seed".to_string(), base: None, changes: crate::platform::commit::CommitChanges { writes: vec![
                 write("index.ts", "v1"),
                 write(
                     "wrangler.json",
@@ -8618,7 +8621,7 @@ exit 0
             &cfg,
             &sync,
             "grocery",
-            CommitRequest { message: "seed".to_string(), base: None, changes: crate::git::commit::CommitChanges { writes: vec![
+            CommitRequest { message: "seed".to_string(), base: None, changes: crate::platform::commit::CommitChanges { writes: vec![
                 write("index.ts", "v1"),
                 write(
                     "wrangler.json",
@@ -8684,7 +8687,7 @@ exit 0
                 CommitRequest {
                     message: "seed".to_string(),
                     base: None,
-                    changes: crate::git::commit::CommitChanges {
+                    changes: crate::platform::commit::CommitChanges {
                         writes: vec![
                             write("index.ts", "v1"),
                             write(

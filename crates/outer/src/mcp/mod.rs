@@ -759,7 +759,13 @@ impl McpState {
             },
             egress: crate::fleet::egress::EgressFirewall::disabled(),
             purges: crate::deploy::pipeline::PurgeTasks::default(),
-            noite: None,
+            noite: {
+                let stub = crate::platform::noite_stub::spawn_sync();
+                Some(
+                    crate::platform::NoitePlatform::for_tests(&stub.base)
+                        .with_object_endpoint(&stub.base),
+                )
+            },
             hosted_only: false,
         }
     }

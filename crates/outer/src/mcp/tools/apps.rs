@@ -89,7 +89,6 @@ pub struct RenameAppInput {
 /// Everything `seed_app` needs beyond the shared state.
 struct SeedRequest<'a> {
     owner_id: &'a str,
-    owner_email: &'a str,
     slug: &'a str,
     name: Option<&'a str>,
     description: Option<&'a str>,
@@ -103,7 +102,6 @@ async fn seed_app(
 ) -> Result<(App, String, Vec<String>, Vec<String>), ToolError> {
     let SeedRequest {
         owner_id,
-        owner_email,
         slug,
         name,
         description,
@@ -150,123 +148,65 @@ async fn seed_app(
         nav = applied.nav;
     }
     let plan = super::plan_of(&ctx.state.pool, owner_id).await?;
-    // Hosted accounts (`OUTER_NOITE_DOGFOOD`, `*` for every account) never
-    // take a native identity: no uid, no ports, and no native git mirror or
-    // fleet below. Unflagged accounts take the native path unchanged —
-    // unless hosted-only mode is on, which puts every account on Noite and
-    // refuses any native fallback outright.
-    let hosted =
-        crate::platform::hosted_client(ctx.state.noite.as_ref(), ctx.state.hosted_only, owner_id);
-    if ctx.state.hosted_only && hosted.is_none() {
+    // Every app is created hosted on Noite now: no uid, no ports, and no
+    // native git mirror or fleet. Without a configured Noite client the
+    // create refuses outright — there is no native fallback.
+    let Some(noite) = ctx.state.noite.as_ref() else {
         return Err(ToolError::internal(format!(
             "hosted-only mode is on but no Noite client is configured: refusing to create a native app for {slug:?}"
         )));
-    }
-    let mut app = if hosted.is_some() {
-        apps::create_hosted(
-            &ctx.state.pool,
-            owner_id,
-            slug,
-            Some(&display_name),
-            super::app_limit(&plan),
-        )
-        .await
-    } else {
-        apps::create(
-            &ctx.state.pool,
-            owner_id,
-            slug,
-            Some(&display_name),
-            &ctx.state.alloc,
-            super::app_limit(&plan),
-        )
-        .await
-    }
+    };
+    let mut app = apps::create_hosted(
+        &ctx.state.pool,
+        owner_id,
+        slug,
+        Some(&display_name),
+        super::app_limit(&plan),
+    )
+    .await
     .map_err(|err| ToolError::from_create(err, &plan, &ctx.state.plans_url()))?;
-    let author = crate::ops::noreply_author(owner_id, owner_email, &ctx.state.domain);
     let seeded = async {
         let message = template.seed_message(&reference.sha);
-        // A hosted create is the Noite project plus one seed commit; it
-        // never admits a native git write, wipes local state, initializes a
-        // mirror or imports into one, so `/srv/outer/data/git/<slug>` and
-        // `fleets/<slug>` stay untouched.
-        if let Some(noite) = hosted {
-            // The seed is this app's first hosted write, exactly as it is the
-            // first source write on the native path: take the app's migration
-            // write lease before provisioning. A Purge/rename admitted first
-            // holds `lifecycle_operation_id`, so this refuses before any
-            // project exists (owner delete racing the create); a Purge that
-            // starts later refuses its hosted effect while this lease is live
-            // (see `apps::delete`). The clone lives to the end of the branch,
-            // so the lease covers provisioning and the seed commit.
-            let _admitted = ctx
-                .state
-                .sync
-                .admit(&ctx.state.pool, &app.id, "create-seed")
-                .await?;
-            // Provision first: on failure the cleanup below removes the row
-            // (and the project, once its id is known) and the slug stays
-            // claimable. The project create is idempotent on the owner and
-            // slug (Noite's `outer-create-{owner}-{slug}` key), so a retried
-            // attempt adopts the project the first one created.
-            crate::platform::provision_dogfood_project(&ctx.state.pool, noite, owner_id, &mut app)
-                .await?;
-            let hosted_id = app.noite_project_id.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("the hosted project has no id after provisioning")
-            })?;
-            let project = crate::platform::ProjectRef {
-                app_id: app.id.clone(),
-                slug: app.slug.clone(),
-                noite_project_id: Some(hosted_id.to_string()),
-            };
-            // The project starts empty: push the seed to its `main` now,
-            // before the first deploy and before the row can serve. A
-            // failure lands in the seed-failure cleanup below, so no app is
-            // left with an empty hosted repo (which would make the first
-            // `stage` fail and the first commit a root without the
-            // template). Deterministic idempotency keys make a retry replay
-            // rather than duplicate the root commit.
-            let hosted_sha =
-                crate::platform::seed_hosted_project(noite, &project, &tree, &message).await?;
-            return anyhow::Ok(Some(hosted_sha));
-        }
-        // The seed is this app's first source write: admit before the wipe,
-        // repo init and import, so a fenced app is never seeded or re-wiped.
-        let admitted = ctx
+        // The seed is this app's first hosted write: take the app's
+        // migration write lease before provisioning. A Purge/rename admitted
+        // first holds `lifecycle_operation_id`, so this refuses before any
+        // project exists (owner delete racing the create); a Purge that
+        // starts later refuses its hosted effect while this lease is live
+        // (see `apps::delete`). The clone lives to the end of the block, so
+        // the lease covers provisioning and the seed commit.
+        let _admitted = ctx
             .state
             .sync
             .admit(&ctx.state.pool, &app.id, "create-seed")
             .await?;
-        // Claim-point wipe: a crashed delete can leave local orphans behind
-        // under this now-unclaimed slug. The row insert above is the claim
-        // and nothing local is written yet, so wipe before `init_repo`. A
-        // wipe failure lands in the row-removing cleanup below (nobody ever
-        // saw the slug). The stale in-memory manifest seq goes too, or
-        // `ensure_synced` could read it as already-applied.
-        crate::apps::local::remove_local_state(
-            &ctx.state.delete_cfg.data_dir,
-            &ctx.state.git,
-            ctx.state.delete_cfg.cgroups.as_deref(),
-            slug,
-        )
-        .await?;
-        ctx.state.sync.forget(slug).await;
-        crate::git::manifest::init_repo(&ctx.state.store, &ctx.state.git, &admitted, slug).await?;
-        crate::git::commit::import_dir(
-            &ctx.state.store,
-            &ctx.state.git,
-            &admitted,
-            slug,
-            &tree,
-            &message,
-            &author,
-        )
-        .await?;
-        anyhow::Ok(None)
+        // Provision first: on failure the cleanup below removes the row
+        // (and the project, once its id is known) and the slug stays
+        // claimable. The project create is idempotent on the owner and
+        // slug (Noite's `outer-create-{owner}-{slug}` key), so a retried
+        // attempt adopts the project the first one created.
+        crate::platform::provision_dogfood_project(&ctx.state.pool, noite, owner_id, &mut app)
+            .await?;
+        let hosted_id = app
+            .noite_project_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("the hosted project has no id after provisioning"))?;
+        let project = crate::platform::ProjectRef {
+            app_id: app.id.clone(),
+            slug: app.slug.clone(),
+            noite_project_id: Some(hosted_id.to_string()),
+        };
+        // The project starts empty: push the seed to its `main` now,
+        // before the first deploy and before the row can serve. A failure
+        // lands in the seed-failure cleanup below, so no app is left with
+        // an empty hosted repo (which would make the first `stage` fail
+        // and the first commit a root without the template). Deterministic
+        // idempotency keys make a retry replay rather than duplicate the
+        // root commit.
+        crate::platform::seed_hosted_project(noite, &project, &tree, &message).await
     }
     .await;
-    let hosted_sha = match seeded {
-        Ok(hosted_sha) => hosted_sha,
+    let sha = match seeded {
+        Ok(sha) => sha,
         Err(err) => {
             if let Err(cleanup) = crate::apps::delete::cleanup_failed_create(
                 &ctx.state.pool,
@@ -288,62 +228,39 @@ async fn seed_app(
             ));
         }
     };
-    // A hosted app's identity is the Noite seed commit, never the local
-    // mirror: the deploy join and the returned sha must name an object the
-    // hosted repo actually has.
-    let sha = match hosted_sha {
-        Some(sha) => sha,
-        None => {
-            let bare = crate::git::manifest::ensure_synced(
-                &ctx.state.store,
-                &ctx.state.git,
-                &ctx.state.sync,
-                slug,
-            )
-            .await
-            .map_err(internal)?;
-            crate::git::manifest::head_of(&bare)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| ToolError::internal(format!("seeded {slug} has no commits")))?
-        }
-    };
     Ok((app, sha, added, nav))
 }
 
-/// The deploy behind `create_app`: hosted apps use Noite's production
-/// attempt only (the seed push already queued it), native apps keep the
-/// existing pipeline. The hosted branch joins the attempt driving the seed
-/// sha instead of triggering independently, so creation never deploys twice
-/// and never touches the local process/Cloudflare/store deploy path.
+/// The deploy behind `create_app`: Noite's production attempt only (the
+/// seed push already queued it). This joins the attempt driving the seed
+/// sha instead of triggering independently, so creation never deploys
+/// twice and never touches a local deploy path.
 async fn seed_deploy(ctx: &Ctx<'_>, app: &App, sha: &str, wait: bool) -> Result<Value, ToolError> {
-    use crate::platform::Backend;
     let backend = super::backend_for(ctx, app)?;
-    if let Backend::Noite(noite, project) = &backend {
-        super::check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
-        super::check_no_drain(ctx.state)?;
-        super::check_storage_writable(&ctx.state.pool, &ctx.state.plans_url(), app).await?;
-        let started = std::time::Instant::now();
-        let key = super::write_key_for("seed-deploy", &[&app.id, sha]);
-        let info = noite
-            .ensure_production_deploy(project, sha, &key, "mcp:create")
-            .await
-            .map_err(super::platform_err)?;
-        return super::await_noite_deploy(
-            ctx.state,
-            &backend,
-            noite,
-            project,
-            Some(ctx.state.app_url(&app.slug)),
-            sha,
-            &info.deploy_id,
-            wait,
-            "mcp:create",
-            started,
-        )
-        .await;
-    }
-    run_deploy(ctx.state, app, sha, wait).await
+    let project = backend.project();
+    let noite = backend.noite();
+    super::check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
+    super::check_no_drain(ctx.state)?;
+    super::check_storage_writable(&ctx.state.pool, &ctx.state.plans_url(), app).await?;
+    let started = std::time::Instant::now();
+    let key = super::write_key_for("seed-deploy", &[&app.id, sha]);
+    let info = noite
+        .ensure_production_deploy(&project, sha, &key, "mcp:create")
+        .await
+        .map_err(super::platform_err)?;
+    super::await_noite_deploy(
+        ctx.state,
+        &backend,
+        noite,
+        &project,
+        Some(ctx.state.app_url(&app.slug)),
+        sha,
+        &info.deploy_id,
+        wait,
+        "mcp:create",
+        started,
+    )
+    .await
 }
 
 pub async fn create_app(input: CreateAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
@@ -382,7 +299,6 @@ pub async fn create_app(input: CreateAppInput, ctx: &Ctx<'_>) -> Result<Value, T
         ctx,
         SeedRequest {
             owner_id: &caller.account_id,
-            owner_email: &caller.email,
             slug: &input.slug,
             name: input.name.as_deref(),
             description: input.description.as_deref(),
@@ -391,12 +307,6 @@ pub async fn create_app(input: CreateAppInput, ctx: &Ctx<'_>) -> Result<Value, T
         },
     )
     .await?;
-    // A native uid set changed: reinstall so the new uid's per-uid rules
-    // exist at once (best-effort; the sweep tick is the backstop). Hosted
-    // rows take no uid, so there is nothing to cover and nothing to read.
-    if app.platform == crate::platform::PlatformKind::Native {
-        ctx.state.egress.refresh(&ctx.state.pool).await;
-    }
     // The seed deploy carries the shared admission gate: a capped or frozen
     // app refuses here with the quota shape, and the `?` leaves the seeded
     // app row in place — the agent retries the deploy after the reset.

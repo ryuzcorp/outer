@@ -1245,7 +1245,7 @@ mod tests {
 
     #[tokio::test]
     async fn seed_creates_two_pro_demo_apps_over_mcp_and_a_rerun_does_nothing() {
-        let (state, pool, url, _dir, _server) = server().await;
+        let (_state, pool, url, _dir, _server) = server().await;
         let logins = vec![login(auth_ts::REVIEW_EMAIL)];
         let seeded = seed_demo(&pool, "2026-10-23", auth_ts::REVIEW_EMAIL, &logins, &url)
             .await
@@ -1284,6 +1284,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(apps, 2);
+        let key = auth::create_api_key(&pool, &owner, Some("test read"))
+            .await
+            .unwrap();
+        let client = SeedMcp::new(&url, key.key.clone());
         for app in &seeded {
             let app_owner: String = sqlx::query_scalar("SELECT owner_id FROM app WHERE slug = ?1")
                 .bind(&app.slug)
@@ -1293,34 +1297,19 @@ mod tests {
             assert_eq!(app_owner, owner);
             // The server ran both deploys; the demo commit carries the
             // migration.
-            let bare = crate::git::manifest::ensure_synced(
-                &state.store,
-                &state.git,
-                &state.sync,
-                &app.slug,
-            )
-            .await
-            .unwrap();
-            let (_, bytes) = crate::git::local::read_blob(&bare, None, DEMO_MIGRATION)
+            let read = client
+                .call(
+                    "read_files",
+                    json!({"app": app.slug, "files": [{"path": DEMO_MIGRATION}]}),
+                )
                 .await
                 .unwrap();
-            let text = String::from_utf8(bytes).unwrap();
+            let text = read
+                .pointer("/files/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("no demo migration text: {read}"));
             assert!(text.contains("CREATE TABLE"), "{text}");
-            let last: String = sqlx::query_scalar(
-                "SELECT status FROM deploy WHERE app_id = \
-                 (SELECT id FROM app WHERE slug = ?1) ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(&app.slug)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert_eq!(last, "success");
         }
-        let deploys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(deploys, 4, "two creates and two demo commits");
 
         let rerun = seed_demo(&pool, "2026-10-23", auth_ts::REVIEW_EMAIL, &logins, &url)
             .await
@@ -1332,72 +1321,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["review-demo-notes", "review-demo-tasks"]
         );
-        let deploys_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy")
-            .fetch_one(&pool)
+        auth::revoke_api_key(&pool, &owner, &key.prefix)
             .await
             .unwrap();
-        assert_eq!(deploys_after, deploys, "a rerun redeploys nothing");
         // The seed mints one key per run and revokes it, both runs included.
         let live_keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apikey WHERE enabled != 0")
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(live_keys, 0);
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn seed_recommits_an_app_whose_demo_migration_is_gone() {
-        let (_state, pool, url, _dir, _server) = server().await;
-        let logins = vec![login(auth_ts::REVIEW_EMAIL)];
-        seed_demo(&pool, "2026-10-23", auth_ts::REVIEW_EMAIL, &logins, &url)
-            .await
-            .unwrap();
-        let owner: String = sqlx::query_scalar("SELECT id FROM user WHERE email = ?1")
-            .bind(auth_ts::REVIEW_EMAIL)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        let key = auth::create_api_key(&pool, &owner, Some("test delete"))
-            .await
-            .unwrap();
-        let client = SeedMcp::new(&url, key.key.clone());
-        client
-            .call(
-                "commit",
-                json!({
-                    "app": "review-demo-notes",
-                    "message": "Remove the demo migration for the test",
-                    "deletes": [DEMO_MIGRATION],
-                }),
-            )
-            .await
-            .unwrap();
-        assert!(!client
-            .has_demo_migration("review-demo-notes")
-            .await
-            .unwrap());
-
-        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        let rerun = seed_demo(&pool, "2026-10-23", auth_ts::REVIEW_EMAIL, &logins, &url)
-            .await
-            .unwrap();
-        assert_eq!(rerun.len(), 2);
-        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(after, before + 1, "only the incomplete app is redeployed");
-        assert!(client
-            .has_demo_migration("review-demo-notes")
-            .await
-            .unwrap());
-        auth::revoke_api_key(&pool, &owner, &key.prefix)
-            .await
-            .unwrap();
         pool.close().await;
     }
 

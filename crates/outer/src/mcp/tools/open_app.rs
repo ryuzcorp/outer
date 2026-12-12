@@ -13,7 +13,6 @@ use super::{
     authed, change_limit, changes_used_today, check_rev, internal, latest_deploy, ok,
     resets_at_utc, visible_app, Ctx,
 };
-use crate::git::local;
 use crate::mcp::error::ToolError;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -709,16 +708,7 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
     let list_truncated = listing.truncated;
     // Line counts stay local: Noite has no per-file line-count endpoint,
     // so hosted apps report `lines: null` (same shape, no counts).
-    let counts: std::collections::HashMap<String, u64> = match &backend {
-        crate::platform::Backend::Native(n, _) => {
-            let bare = n.mirror_for(&app.slug).await.map_err(super::platform_err)?;
-            local::line_counts(&bare, Some(&head))
-                .await
-                .map(|(_, counts)| counts)
-                .map_err(internal)?
-        }
-        crate::platform::Backend::Noite(_, _) => std::collections::HashMap::new(),
-    };
+    let counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
 
     // `changed_since`: keep only files changed since that sha, with status.
     let mut statuses: Option<std::collections::HashMap<String, String>> = None;

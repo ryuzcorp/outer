@@ -248,8 +248,8 @@ mod tests {
     use super::*;
     use crate::auth::create_session;
     use crate::auth::test_support::{test_config, test_pool};
-    use crate::git::commit::{self, CommitRequest, FileWrite, WriteBody};
     use crate::mcp::McpState;
+    use crate::platform::commit::{FileWrite, WriteBody};
     use crate::store::snapshot::StateSync;
     use axum::body::Body;
     use axum::http::Request;
@@ -324,44 +324,41 @@ mod tests {
             .unwrap();
         }
         sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at) \
-             VALUES ('app-groceries', 'groceries', 'acct-ana@example.com', 300001, 18001, 18002, ?, ?)",
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) \
+             VALUES ('app-groceries', 'groceries', 'acct-ana@example.com', 300001, 18001, 18002, 'noite', 'h-groceries', ?, ?)",
         )
         .bind(now)
         .bind(now)
         .execute(&pool)
         .await
         .unwrap();
-        crate::git::manifest::init_repo(&mcp.store, &mcp.git, &mcp.sync, "groceries")
+        let row = crate::apps::get_by_slug(&pool, "groceries")
             .await
+            .unwrap()
             .unwrap();
-        let c1 = commit::commit(
-            &mcp.store,
-            &mcp.git,
-            &mcp.sync,
-            "groceries",
-            CommitRequest {
-                message: "first groceries".to_string(),
-                base: None,
-                changes: crate::git::commit::CommitChanges {
-                    writes: vec![FileWrite {
-                        path: "pages/app.tsx".to_string(),
-                        body: WriteBody::Text("export default function App() {}\n".to_string()),
-                        expect_blob: None,
-                    }],
-                    edits: vec![],
-                    deletes: vec![],
-                    moves: vec![],
-                    ..Default::default()
+        let backend = crate::platform::backend_for(&mcp, &row).unwrap();
+        let c1 = backend
+            .commit_direct(
+                crate::platform::PendingCommit {
+                    message: "first groceries".to_string(),
+                    base: None,
+                    author_name: "ana".to_string(),
+                    author_email: "ana@example.com".to_string(),
+                    changes: crate::platform::commit::CommitChanges {
+                        writes: vec![FileWrite {
+                            path: "pages/app.tsx".to_string(),
+                            body: WriteBody::Text("export default function App() {}\n".to_string()),
+                            expect_blob: None,
+                        }],
+                        ..Default::default()
+                    },
+                    idempotency_key: "admin-code-c1".to_string(),
                 },
-                author: commit::Author {
-                    name: "ana".to_string(),
-                    email: "ana@example.com".to_string(),
-                },
-            },
-        )
-        .await
-        .unwrap();
+                "test:admin-code",
+            )
+            .await
+            .unwrap()
+            .sha;
         sqlx::query(
             "INSERT INTO deploy (id, app_id, sha, status, created_at, finished_at) VALUES ('dep-one', 'app-groceries', ?, 'success', ?, ?)",
         )

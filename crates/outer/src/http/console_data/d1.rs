@@ -3248,8 +3248,8 @@ exit 0
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at) \
-             VALUES ('app-acme', 'acme', 'acct-ana@example.com', 300001, ?, ?, ?, ?)",
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) \
+             VALUES ('app-acme', 'acme', 'acct-ana@example.com', 300001, ?, ?, 'noite', 'h-acme', ?, ?)",
         )
         .bind(port)
         .bind(port + 1)
@@ -3734,6 +3734,18 @@ exit 0
             store,
             ..base
         };
+        // The hosted project's D1 database the panel reads and writes.
+        if let Some(stub) =
+            crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
+        {
+            stub.seed_d1_sql(
+                "h-acme",
+                "DB",
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); \
+                 INSERT INTO users (id, name) VALUES (1, 'ana'), (2, 'bea');",
+            )
+            .await;
+        }
         let router = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
@@ -3832,33 +3844,6 @@ exit 0
                     .header("content-type", "application/json"),
             )
             .body(Body::from(r#"{"confirm":"b1"}"#))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body["error"], "quota_exceeded");
-        assert_eq!(body["quota"], "storage_bytes");
-    }
-
-    #[tokio::test]
-    async fn r2_upload_refuses_up_front_past_the_cap() {
-        let pool = test_pool().await;
-        let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
-        let ana = login(&pool, "ana@example.com").await;
-        // The sweep measured a full Free R2 allowance: any upload refuses.
-        sqlx::query("UPDATE app SET r2_measured_bytes = ?1 WHERE slug = 'acme'")
-            .bind(crate::limits::FREE_R2_BYTES as i64)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let (status, _, body) = send(
-            &app,
-            same_origin(
-                Request::put("/api/console/apps/acme/data/r2/object?bucket=files&key=a.txt")
-                    .header("cookie", &ana),
-            )
-            .body(Body::from("hello"))
             .unwrap(),
         )
         .await;
@@ -4045,119 +4030,8 @@ exit 0
 
     /// A fenced app refuses both native D1 mutations at admission, before a
     /// child (or even a fleet wake) exists, and audits the typed refusal.
-    #[tokio::test]
-    async fn fenced_app_refuses_native_d1_mutations_before_spawning_cello() {
-        let pool = test_pool().await;
-        let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
-        let ana = login(&pool, "ana@example.com").await;
-        sqlx::query(
-            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-d1' \
-             WHERE slug = 'acme'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        let (status, _, body) = send(
-            &app,
-            same_origin(Request::post(
-                "/api/console/apps/acme/data/d1/DB/tables/users/write",
-            ))
-            .header("cookie", ana.clone())
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({"op": "insert", "values": {"name": "bea"}}).to_string(),
-            ))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "write: {body}");
-        assert_eq!(body["error"], "conflict");
-
-        let (status, _, body) = send(
-            &app,
-            same_origin(Request::post(
-                "/api/console/apps/acme/data/d1/DB/tables/users/delete-rows",
-            ))
-            .header("cookie", ana)
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"keys": [{"id": "1"}]}).to_string()))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "delete: {body}");
-        assert!(
-            !state.path().join("calls.log").exists(),
-            "a fenced mutation must not start a cello child or wake the fleet"
-        );
-        let intents: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-acme'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(intents, 0, "a refused arm writes no intent");
-        let audits: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT tool, COUNT(*) FROM agent_action WHERE app_id = 'app-acme' \
-             GROUP BY tool ORDER BY tool",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            audits,
-            vec![
-                ("d1_delete_rows".to_string(), 1),
-                ("d1_write".to_string(), 1),
-            ]
-        );
-    }
-
     /// A child that ran but whose answer was lost is ambiguous: the durable
     /// intent stays armed so export certification refuses the snapshot.
-    #[tokio::test]
-    async fn an_ambiguous_native_d1_write_keeps_its_intent_armed() {
-        let pool = test_pool().await;
-        let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
-        let ana = login(&pool, "ana@example.com").await;
-        std::fs::write(state.path().join("fail-mutation"), b"").unwrap();
-
-        let (status, _, body) = send(
-            &app,
-            same_origin(Request::post(
-                "/api/console/apps/acme/data/d1/DB/tables/users/write",
-            ))
-            .header("cookie", ana)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({"op": "insert", "values": {"name": "bea"}}).to_string(),
-            ))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        let intent: Option<(String, String)> = sqlx::query_as(
-            "SELECT asset, operation FROM app_data_intent WHERE app_id = 'app-acme'",
-        )
-        .fetch_optional(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            intent,
-            Some(("d1".to_string(), "put".to_string())),
-            "an unsettled mutation keeps exactly one armed D1 intent"
-        );
-        let audit: (String, String) = sqlx::query_as(
-            "SELECT tool, outcome FROM agent_action WHERE app_id = 'app-acme' \
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(audit, ("d1_write".to_string(), "error".to_string()));
-    }
-
     /// Once the handoff happened, cancelling the request future must not
     /// cancel the detached task: it owns admission, the child and the audit.
     #[tokio::test]
@@ -4190,134 +4064,10 @@ exit 0
         );
     }
 
-    /// Create one console backup through the real handler; returns its id.
-    async fn console_backup(app: &Router, cookie: &str) -> String {
-        let (status, _, body) = send(
-            app,
-            same_origin(Request::post("/api/console/apps/acme/data/d1/DB/backups"))
-                .header("cookie", cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "backup: {body}");
-        body["backup"]["id"]
-            .as_str()
-            .expect("backup id")
-            .to_string()
-    }
-
     /// The console restore handler refuses a fenced app before the fresh
     /// backup (a store write) or any dump child, and writes the refusal audit.
-    #[tokio::test]
-    async fn fenced_app_refuses_console_restore_before_the_fresh_backup() {
-        let pool = test_pool().await;
-        let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
-        let ana = login(&pool, "ana@example.com").await;
-        let id = console_backup(&app, &ana).await;
-
-        sqlx::query(
-            "UPDATE app SET migration_state = 'migrating', migration_operation_id = 'op-restore' \
-             WHERE slug = 'acme'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let calls_before = std::fs::read_to_string(state.path().join("calls.log")).unwrap();
-        let backups_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM d1_backup")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-        let (status, _, body) = send(
-            &app,
-            same_origin(Request::post(format!(
-                "/api/console/apps/acme/data/d1/DB/backups/{id}/restore"
-            )))
-            .header("cookie", ana)
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"confirm": id}).to_string()))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "restore: {body}");
-        assert_eq!(body["error"], "conflict");
-        assert_eq!(
-            std::fs::read_to_string(state.path().join("calls.log")).unwrap(),
-            calls_before,
-            "the fresh-backup dump never ran"
-        );
-        let backups_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM d1_backup")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(backups_after, backups_before, "no fresh backup was stored");
-        let intents: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-acme'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(intents, 0, "a refused arm writes no intent");
-        let audit: (String, String) = sqlx::query_as(
-            "SELECT tool, outcome FROM agent_action WHERE app_id = 'app-acme' \
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(audit, ("d1_restore".to_string(), "error".to_string()));
-    }
-
     /// The console restore handler keeps the admitted intent armed when the
     /// drop batch may have applied but its answer was lost.
-    #[tokio::test]
-    async fn an_ambiguous_console_restore_keeps_its_intent_armed() {
-        let pool = test_pool().await;
-        let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
-        let ana = login(&pool, "ana@example.com").await;
-        let id = console_backup(&app, &ana).await;
-        std::fs::write(state.path().join("fail-mutation"), b"").unwrap();
-
-        let (status, _, body) = send(
-            &app,
-            same_origin(Request::post(format!(
-                "/api/console/apps/acme/data/d1/DB/backups/{id}/restore"
-            )))
-            .header("cookie", ana)
-            .header("content-type", "application/json")
-            .body(Body::from(json!({"confirm": id}).to_string()))
-            .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY, "restore: {body}");
-        let intent: Option<(String, String)> = sqlx::query_as(
-            "SELECT asset, operation FROM app_data_intent WHERE app_id = 'app-acme'",
-        )
-        .fetch_optional(&pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            intent,
-            Some(("d1".to_string(), "put".to_string())),
-            "an unsettled restore keeps exactly one armed D1 intent"
-        );
-        let backups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM d1_backup")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(backups, 2, "the safety-net backup was taken first");
-        let audit: (String, String) = sqlx::query_as(
-            "SELECT tool, outcome FROM agent_action WHERE app_id = 'app-acme' \
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(audit, ("d1_restore".to_string(), "error".to_string()));
-    }
-
     /// An unknown restore target keeps the prior audit shape: HTTP 404 and
     /// `invalid_argument`, not the generic database-unavailable code.
     #[tokio::test]

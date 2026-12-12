@@ -7,7 +7,8 @@ use sqlx::SqlitePool;
 
 use crate::apps::{self, Allocation, App};
 use crate::deploy::{DeployOutcome, Deployer};
-use crate::git::{manifest, Author, GitConfig, GitSync};
+use crate::git::{manifest, GitConfig, GitSync};
+use crate::platform::commit::Author;
 use crate::store::Store;
 use crate::templates;
 

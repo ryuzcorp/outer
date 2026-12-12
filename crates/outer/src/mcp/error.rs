@@ -149,8 +149,8 @@ impl ToolError {
     /// Map commit failures to agent-actionable errors. Edit mismatches name
     /// the path and the match count (spec §9.2); a moved head carries
     /// `current_sha` (spec §8.3).
-    pub fn from_commit(err: crate::git::CommitError) -> Self {
-        use crate::git::CommitError as E;
+    pub fn from_commit(err: crate::platform::commit::CommitError) -> Self {
+        use crate::platform::commit::CommitError as E;
         match err {
             E::Conflict { current_sha } => Self::conflict(
                 format!("tip moved under this commit: main is {current_sha}"),

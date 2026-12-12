@@ -1155,14 +1155,14 @@ impl NoitePlatform {
         new_ref: bool,
         label: &str,
     ) -> Result<(Materialized, Option<String>), PlatformError> {
-        use crate::git::commit::{CommitError, CommitRequest};
+        use crate::platform::commit::{CommitError, CommitRequest};
         // Shape validation first, with no IO: message, caps, paths and
         // single-file rules fail exactly like the native commit.
         let creq = CommitRequest {
             message: req.message.clone(),
             base: req.base.clone(),
             changes: req.changes.clone(),
-            author: crate::git::commit::Author {
+            author: crate::platform::commit::Author {
                 name: req.author_name.clone(),
                 email: req.author_email.clone(),
             },
@@ -1170,11 +1170,11 @@ impl NoitePlatform {
         let (_message, mut files) = crate::git::commit::validate_request(&creq)
             .map_err(|err| PlatformError::Commit(Box::new(err)))?;
         let mut deletes = req.changes.deletes.clone();
-        let mut moves: Vec<crate::git::commit::Move> = req
+        let mut moves: Vec<crate::platform::commit::Move> = req
             .changes
             .moves
             .iter()
-            .map(|m| crate::git::Move {
+            .map(|m| crate::platform::commit::Move {
                 from: m.from.clone(),
                 to: m.to.clone(),
             })

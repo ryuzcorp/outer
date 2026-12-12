@@ -271,6 +271,28 @@ pub async fn restore_backup(
     if let Some((noite, project)) =
         crate::platform::data::backend(ctx.state, &app).map_err(crate::platform::data::tool_err)?
     {
+        // The hosted restore takes the same migration write lease the
+        // native path admits before its fresh backup: a fenced app
+        // refuses with the typed conflict, never a half-resolved binding.
+        let admitted = match ctx
+            .state
+            .sync
+            .admit(&ctx.state.pool, &app.id, "restore-backup")
+            .await
+        {
+            Ok(admitted) => admitted,
+            Err(crate::apps::migration::WriteDenied::Migrating { .. }) => {
+                return Err(ToolError::new(
+                    "conflict",
+                    "this app is being moved; database mutations are refused until the operation ends",
+                )
+                .with_user(
+                    "This app is being moved. Database changes are paused until the move finishes.",
+                ));
+            }
+            Err(denied) => return Err(super::source_refusal(denied)),
+        };
+        let _admitted = admitted;
         let binding = resolve_noite_binding(
             &noite,
             &project,

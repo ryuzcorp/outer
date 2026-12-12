@@ -1110,8 +1110,9 @@ fn truncate_utf8(s: &str, cap: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::commit::{self, Author, CommitRequest, FileWrite, WriteBody};
+    use crate::git::commit;
     use crate::git::manifest::{self, GitSync};
+    use crate::platform::commit::{Author, CommitRequest, FileWrite, WriteBody};
     use crate::store::Store;
 
     fn author() -> Author {
@@ -1145,7 +1146,7 @@ mod tests {
         let first = CommitRequest {
             message: "first".to_string(),
             base: None,
-            changes: crate::git::commit::CommitChanges {
+            changes: crate::platform::commit::CommitChanges {
                 writes: vec![
                     write("pages/index.tsx", "<h1>Groceries</h1>\n"),
                     write("pages/about.ts", "about\n"),
@@ -1205,7 +1206,7 @@ mod tests {
             CommitRequest {
                 message: "deps".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![write("bun.lock", "lockfile-content\n")],
                     edits: vec![],
                     deletes: vec![],
@@ -1288,7 +1289,7 @@ mod tests {
         let (dir, cfg, store, sync) = seed().await;
         // 12 files of ~144 KiB, every line matching: ~1.7 MiB of grep
         // output, far past the 1 MiB stream cap.
-        let big: Vec<crate::git::commit::FileWrite> = (0..12)
+        let big: Vec<crate::platform::commit::FileWrite> = (0..12)
             .map(|i| write(&format!("big{i}.txt"), &"match me\n".repeat(16_000)))
             .collect();
         commit::commit(
@@ -1299,7 +1300,7 @@ mod tests {
             CommitRequest {
                 message: "flood".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: big,
                     edits: vec![],
                     deletes: vec![],
@@ -1373,9 +1374,9 @@ mod tests {
         let second = CommitRequest {
             message: "second".to_string(),
             base: None,
-            changes: crate::git::commit::CommitChanges {
+            changes: crate::platform::commit::CommitChanges {
                 writes: vec![write("pages/new.txt", "new\n")],
-                edits: vec![crate::git::commit::Edit {
+                edits: vec![crate::platform::commit::Edit {
                     path: "pages/index.tsx".to_string(),
                     old: "<h1>Groceries</h1>\n".to_string(),
                     new: "<h1>Groceries</h1>\n<p>fresh</p>\n".to_string(),
@@ -1458,7 +1459,7 @@ mod tests {
             CommitRequest {
                 message: "blobs".to_string(),
                 base: None,
-                changes: crate::git::commit::CommitChanges {
+                changes: crate::platform::commit::CommitChanges {
                     writes: vec![
                         FileWrite {
                             path: "img.bin".to_string(),

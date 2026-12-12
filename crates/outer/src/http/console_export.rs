@@ -157,8 +157,8 @@ mod tests {
 
     use crate::auth::test_support::{test_config, test_pool};
     use crate::auth::{create_session, AuthState};
-    use crate::git::commit::{self, Author, CommitRequest, FileWrite, WriteBody};
     use crate::mcp::McpState;
+    use crate::platform::commit::{Author, FileWrite, WriteBody};
     use crate::store::snapshot::StateSync;
 
     const PEER: &str = "127.0.0.1:43123";
@@ -218,41 +218,41 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at) \
-             VALUES ('app-groceries', 'groceries', 'acct-ana@example.com', 300001, 18001, 18002, ?, ?)",
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) \
+             VALUES ('app-groceries', 'groceries', 'acct-ana@example.com', 300001, 18001, 18002, 'noite', 'h-groceries', ?, ?)",
         )
         .bind(now)
         .bind(now)
         .execute(pool)
         .await
         .unwrap();
-        crate::git::manifest::init_repo(&mcp.store, &mcp.git, &mcp.sync, "groceries")
+        let row = crate::apps::get_by_slug(pool, "groceries")
             .await
+            .unwrap()
             .unwrap();
-        let sha = commit::commit(
-            &mcp.store,
-            &mcp.git,
-            &mcp.sync,
-            "groceries",
-            CommitRequest {
-                message: "groceries".to_string(),
-                base: None,
-                changes: crate::git::commit::CommitChanges {
-                    writes: vec![FileWrite {
-                        path: "pages/index.tsx".to_string(),
-                        body: WriteBody::Text("<h1>Groceries</h1>\n".to_string()),
-                        expect_blob: None,
-                    }],
-                    edits: vec![],
-                    deletes: vec![],
-                    moves: vec![],
-                    ..Default::default()
+        let backend = crate::platform::backend_for(mcp, &row).unwrap();
+        let sha = backend
+            .commit_direct(
+                crate::platform::PendingCommit {
+                    message: "groceries".to_string(),
+                    base: None,
+                    author_name: author().name,
+                    author_email: author().email,
+                    changes: crate::platform::commit::CommitChanges {
+                        writes: vec![FileWrite {
+                            path: "pages/index.tsx".to_string(),
+                            body: WriteBody::Text("<h1>Groceries</h1>\n".to_string()),
+                            expect_blob: None,
+                        }],
+                        ..Default::default()
+                    },
+                    idempotency_key: "export-c1".to_string(),
                 },
-                author: author(),
-            },
-        )
-        .await
-        .unwrap();
+                "test:export",
+            )
+            .await
+            .unwrap()
+            .sha;
         let session = create_session(pool, "acct-ana@example.com").await.unwrap();
         (format!("__Host-outer_sid={session}"), sha)
     }
@@ -290,8 +290,9 @@ mod tests {
         assert_eq!(body["sha"], serde_json::json!(sha));
         assert!(body["bytes"].as_u64().unwrap() > 0, "{body}");
         let url = body["url"].as_str().unwrap();
-        assert!(url.contains("response-content-disposition="), "{url}");
-        assert!(url.contains("attachment"), "{url}");
+        // Hosted archives are served by Noite (not an S3 presign), so the
+        // URL addresses the exported commit rather than a disposition query.
+        assert!(url.contains(&sha), "the export addresses the commit: {url}");
         assert!(body["expires_at"].as_str().is_some(), "{body}");
 
         // The version picker passes a sha through; an unknown one 400s.
@@ -307,7 +308,9 @@ mod tests {
             post(path, &cookie, serde_json::json!({"sha": "deadbeef"})),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        // An unknown commit is a 404 on the hosted archive, the same
+        // answer the MCP export tool gives.
+        assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
 
         // Every attempt audited under the MCP tool name, client "Console".
         let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
@@ -322,8 +325,11 @@ mod tests {
             "{rows:?}"
         );
         assert!(rows.iter().any(|(_, outcome, _)| outcome == "ok"));
-        assert!(rows.iter().any(|(_, outcome, code)| outcome == "error"
-            && *code == Some("invalid_argument".to_string())));
+        assert!(
+            rows.iter()
+                .any(|(_, outcome, code)| outcome == "error"
+                    && *code == Some("not_found".to_string()))
+        );
     }
 
     fn json_sha(sha: &str) -> serde_json::Value {

@@ -118,6 +118,14 @@ async fn set_one(
         )));
     }
     if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        // The migration fence refuses hosted writes exactly like the
+        // native sealed-store path below (admission lease held to return).
+        let _admitted = ctx
+            .state
+            .sync
+            .admit(&ctx.state.pool, &app.id, "set-secret")
+            .await
+            .map_err(super::source_refusal)?;
         // Noite caps nothing per app, so the product cap is enforced here;
         // the adapter serializes check-and-set per project (native's insert
         // is atomic the same way).
@@ -167,6 +175,12 @@ async fn set_one(
 async fn unset_one(ctx: &Ctx<'_>, app: &crate::apps::App, key: &str) -> Result<Value, ToolError> {
     secrets::check_name(key).map_err(ToolError::invalid_argument)?;
     if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
+        let _admitted = ctx
+            .state
+            .sync
+            .admit(&ctx.state.pool, &app.id, "set-secret")
+            .await
+            .map_err(super::source_refusal)?;
         let existing = hosted
             .list_env("mcp:set_secret")
             .await

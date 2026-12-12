@@ -1736,18 +1736,6 @@ pub(crate) mod test_seam {
         ARMS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Register an app's before-arm gate. The detached task pauses here until
-    /// the test allows it, so the test can take the DB write lock after the
-    /// handoff but before admission starts.
-    pub(crate) fn arm(app_id: &str) -> Arc<Gate> {
-        let gate = Arc::new(Gate {
-            entered: Notify::new(),
-            allow: Notify::new(),
-        });
-        map().insert(app_id.to_string(), gate.clone());
-        gate
-    }
-
     /// Signal the handoff point, then wait for the test to hold admission.
     pub(crate) async fn before_arm(app_id: &str) {
         let gate = map().get(app_id).cloned();
@@ -1755,11 +1743,6 @@ pub(crate) mod test_seam {
             gate.entered.notify_one();
             gate.allow.notified().await;
         }
-    }
-
-    /// Drop the registration so later tests never see this app's event.
-    pub(crate) fn disarm(app_id: &str) {
-        map().remove(app_id);
     }
 }
 

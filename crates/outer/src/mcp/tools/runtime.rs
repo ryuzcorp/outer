@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{await_row, deploy_by, latest_deploy, ok, ok_untrusted, visible_app, Ctx};
+use super::{ok, ok_untrusted, visible_app, Ctx};
 use crate::mcp::error::ToolError;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -222,90 +222,9 @@ async fn noite_deploy_answer(
 
 pub async fn deploy_status(input: DeployStatusInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
-    let kind = kind_for(input.preview);
     let backend = super::backend_for(ctx, &app)?;
-    if let crate::platform::Backend::Noite(noite, project) = &backend {
-        return noite_deploy_status(ctx, &app, &backend, noite, project, &input).await;
-    }
-    if let Some(deploy_id) = input.deploy_id.as_deref() {
-        if deploy_by(&ctx.state.pool, &app.id, Some(deploy_id), kind)
-            .await?
-            .is_none()
-        {
-            return Err(ToolError::not_found(format!("no deploy {deploy_id:?}")));
-        }
-    }
-    let deploy = await_row(
-        ctx.state,
-        &app,
-        input.deploy_id.as_deref(),
-        input.wait.unwrap_or(false),
-        kind,
-    )
-    .await?;
-    let status = deploy["status"].as_str().unwrap_or("").to_string();
-    if input.log.unwrap_or(false) {
-        return deploy_status_with_log(ctx, &app, &deploy, &status, kind).await;
-    }
-    Ok(super::ok_deploy(
-        format!("Deploy is {status}."),
-        &deploy.clone(),
-        deploy,
-    ))
-}
-
-/// The `log` branch: the resolved deploy plus its full build log. The log
-/// may hold visitor text, so the answer rides behind the §8.4 notice.
-async fn deploy_status_with_log(
-    ctx: &Ctx<'_>,
-    app: &crate::apps::App,
-    deploy: &Value,
-    status: &str,
-    kind: crate::deploy::DeployKind,
-) -> Result<Value, ToolError> {
-    let deploy_id = deploy["deploy_id"].as_str();
-    let row = deploy_by(&ctx.state.pool, &app.id, deploy_id, kind).await?;
-    let Some(row) = row else {
-        return Err(ToolError::not_found("no deploys for this app yet"));
-    };
-    let log = row.log_tail.unwrap_or_default();
-    let mut merged = deploy.clone();
-    merged["log"] = json!(log);
-    Ok(ok_untrusted(
-        format!("Deploy is {status}."),
-        if log.is_empty() {
-            "(empty log)".to_string()
-        } else {
-            log.clone()
-        },
-        merged,
-    ))
-}
-
-/// Live or preview runs, from the tool input flag.
-fn kind_for(preview: Option<bool>) -> crate::deploy::DeployKind {
-    if preview.unwrap_or(false) {
-        crate::deploy::DeployKind::Preview
-    } else {
-        crate::deploy::DeployKind::Main
-    }
-}
-
-/// Lines from the persisted `app_log` merged with the fleet's live ring on
-/// one `seq` cursor: the newest `limit` tail, or — when `since` is set —
-/// the OLDEST `limit` after that sequence number, so the next poll from the
-/// last returned seq continues without a gap. Persisted lines survive sleep
-/// and restart; the ring covers what the sweep has not flushed yet.
-/// Shared by the MCP `app_logs` tool and the console logs endpoint.
-pub async fn log_lines(
-    pool: &sqlx::SqlitePool,
-    fleets: &crate::fleet::manager::FleetManager,
-    app_id: &str,
-    slug: &str,
-    since: Option<u64>,
-    limit: usize,
-) -> Vec<Value> {
-    crate::observe::logs::read_merged(pool, fleets, app_id, slug, since, limit).await
+    let project = backend.project();
+    noite_deploy_status(ctx, &app, &backend, backend.noite(), &project, &input).await
 }
 
 pub async fn app_logs(input: AppLogsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
@@ -313,36 +232,32 @@ pub async fn app_logs(input: AppLogsInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
     let limit = input.limit.unwrap_or(100).clamp(1, 500) as usize;
     // Hosted apps read Noite's journal, never the local native tables: a
     // Noite failure is a tool error, not a silent stale read.
-    let lines: Vec<Value> = if let Some(backend) =
-        crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)?
-    {
-        let cursor = match input.since {
-            Some(seq) => crate::observe::logs::LogCursor::Since(seq),
-            None => crate::observe::logs::LogCursor::Tail,
+    let backend =
+        match crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)? {
+            Some(backend) => backend,
+            None => {
+                return Err(super::internal(anyhow::anyhow!(
+                    "hosted backend unavailable for {}",
+                    app.slug
+                )));
+            }
         };
-        crate::platform::observe::log_entries(
-            &backend,
-            &crate::observe::logs::LogFilter::default(),
-            cursor,
-            limit,
-            super::MCP_READ_LABEL,
-        )
-        .await
-        .map_err(super::platform_err)?
-        .iter()
-        .map(|l| json!({"seq": l.seq, "ts": l.ts, "stream": l.stream, "line": l.line}))
-        .collect()
-    } else {
-        log_lines(
-            &ctx.state.pool,
-            &ctx.state.fleets,
-            &app.id,
-            &app.slug,
-            input.since,
-            limit,
-        )
-        .await
+    let cursor = match input.since {
+        Some(seq) => crate::observe::logs::LogCursor::Since(seq),
+        None => crate::observe::logs::LogCursor::Tail,
     };
+    let lines: Vec<Value> = crate::platform::observe::log_entries(
+        &backend,
+        &crate::observe::logs::LogFilter::default(),
+        cursor,
+        limit,
+        super::MCP_READ_LABEL,
+    )
+    .await
+    .map_err(super::platform_err)?
+    .iter()
+    .map(|l| json!({"seq": l.seq, "ts": l.ts, "stream": l.stream, "line": l.line}))
+    .collect();
     let next_since = lines.last().and_then(|l| l["seq"].as_u64());
     let data = lines
         .iter()
@@ -394,42 +309,30 @@ pub async fn app_errors(input: AppErrorsInput, ctx: &Ctx<'_>) -> Result<Value, T
             )));
         }
     }
-    let (found, s5xx, last_deploy_sha) = if let Some(backend) =
-        crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)?
-    {
-        let (page, deploy) = tokio::try_join!(
-            crate::platform::observe::overview(
-                &backend,
-                input.status.as_deref(),
-                input.source.as_deref(),
-                super::MCP_READ_LABEL
-            ),
-            backend
-                .0
-                .latest_deployment_for(&backend.1, false, super::MCP_READ_LABEL),
-        )
-        .map_err(super::platform_err)?;
-        let (found, s5xx) = page.into_issues();
-        (found, s5xx, deploy.map(|info| info.sha))
-    } else {
-        let found = crate::observe::logs::issues(
-            &ctx.state.pool,
-            &app.id,
+    let backend =
+        match crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)? {
+            Some(backend) => backend,
+            None => {
+                return Err(super::internal(anyhow::anyhow!(
+                    "hosted backend unavailable for {}",
+                    app.slug
+                )));
+            }
+        };
+    let (page, deploy) = tokio::try_join!(
+        crate::platform::observe::overview(
+            &backend,
             input.status.as_deref(),
             input.source.as_deref(),
-        )
-        .await
-        .map_err(super::internal)?;
-        let s5xx =
-            crate::observe::logs::s5xx_last_hour(&ctx.state.pool, &app.id, crate::apps::now_ms())
-                .await
-                .map_err(super::internal)?;
-        let sha = latest_deploy(&ctx.state.pool, &app.id)
-            .await
-            .map_err(super::internal)?
-            .map(|row| row.sha);
-        (found, s5xx, sha)
-    };
+            super::MCP_READ_LABEL
+        ),
+        backend
+            .0
+            .latest_deployment_for(&backend.1, false, super::MCP_READ_LABEL),
+    )
+    .map_err(super::platform_err)?;
+    let (found, s5xx) = page.into_issues();
+    let last_deploy_sha = deploy.map(|info| info.sha);
     let items: Vec<Value> = found
         .iter()
         .map(|issue| {
