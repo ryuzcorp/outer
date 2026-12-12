@@ -37,6 +37,9 @@
 //! ownership transfer but delivered after it is therefore charged to the new
 //! owner. Noite's feed carries no event-time owner, so this must be fixed
 //! upstream before hosted build quotas can be enforced on transferred apps.
+//! Registry rows for deleted apps are pruned only after the same
+//! `RETAIN_DAYS` horizon as the usage records they attribute; deleting
+//! one at app-delete time would strand a late record unmapped.
 //!
 //! `resumeCursor` (the last emitted row, present on every non-empty page
 //! including the final one) is the only cursor the consumer synthesizes
@@ -528,6 +531,17 @@ async fn apply_page(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM noite_usage_page WHERE applied_at < ?1")
+        .bind(now_ms.saturating_sub(RETAIN_DAYS * 86_400_000))
+        .execute(&mut *tx)
+        .await?;
+    // Project-owner registry rows outlive their app by design (see the
+    // attribution note in `apply_page`): a record delivered after the app
+    // is gone still charges the last owner. Bound that retention to the
+    // same horizon as the records it attributes. Live rows were refreshed
+    // to `now_ms` by the upsert above, so anything older names a project
+    // with no live app for a full retention window — past the feed's
+    // lookback and tail, a late row could no longer land.
+    sqlx::query("DELETE FROM noite_project_owner WHERE updated_at < ?1")
         .bind(now_ms.saturating_sub(RETAIN_DAYS * 86_400_000))
         .execute(&mut *tx)
         .await?;
@@ -1712,5 +1726,59 @@ mod tests {
         assert_eq!(build_ms, 600_000);
         let totals = requests_month_by_owner(&pool, "2026-12").await.unwrap();
         assert_eq!(totals.get("u1"), Some(&42));
+    }
+
+    /// The registry row deliberately outlives its app (a late record must
+    /// still charge the last owner), but only within the retention
+    /// horizon: a row stale past `RETAIN_DAYS` is pruned by the next page,
+    /// a fresh orphan is kept, and a live row is refreshed before the
+    /// prune so it is never collected from under its app.
+    #[tokio::test]
+    async fn stale_project_owner_rows_are_pruned_after_the_retention_window() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let day_ms = 86_400_000;
+        // Register the owner with an old stamp, then prove a live page
+        // refreshes it instead of pruning it.
+        apply(&pool, &[], now - 40 * day_ms, 2, None).await;
+        apply(&pool, &[], now, 2, None).await;
+        let live_stamp: i64 = sqlx::query_scalar(
+            "SELECT updated_at FROM noite_project_owner WHERE project_id = 'hosted-a1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live_stamp, now, "live rows refresh before the prune");
+        // The app goes away: its (fresh) registry row must survive so a
+        // late record can still be attributed. Stale and fresh synthetic
+        // orphans bracket the retention horizon.
+        sqlx::query("DELETE FROM app WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (project, stamp) in [
+            ("hosted-stale", now - 40 * day_ms),
+            ("hosted-fresh", now - day_ms),
+        ] {
+            sqlx::query(
+                "INSERT INTO noite_project_owner (project_id, app_id, owner_id, updated_at) \
+                 VALUES (?1, 'gone', 'u1', ?2)",
+            )
+            .bind(project)
+            .bind(stamp)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        apply(&pool, &[], now, 2, None).await;
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT project_id FROM noite_project_owner ORDER BY project_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, ["hosted-a1", "hosted-fresh"]);
     }
 }
