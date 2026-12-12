@@ -17,6 +17,7 @@ puts every account, including future sign-ups, on Noite.
 | `OUTER_NOITE_API` | Hosted Noite `/v2` base (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. |
 | `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (default unset: native-only). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, or `*` for every account; default empty: no hosted apps). With `*`, `outer app create` refuses every account (use MCP/console, which seed the hosted repo and join the production deploy). Do not flip `*` before the hosted activation blockers below clear: storage caps and billing metering are not authoritative yet, so it is a rollout decision, not just a matcher change. |
+| `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`, and native creation refuses instead of falling back. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
@@ -27,7 +28,7 @@ puts every account, including future sign-ups, on Noite.
 | `OUTER_PUBLISH_GATE_LISTEN` | The publish-gate hook's loopback HTTP address, e.g. `127.0.0.1:8788` (loopback IP and explicit port only). Paired with `OUTER_PUBLISH_GATE_SECRET`; one without the other refuses to boot. |
 | `OUTER_PUBLISH_GATE_SECRET` | HMAC-SHA256 secret shared with Noite's `NOITE_PUBLISH_GATE_SECRET` (32-512 bytes, no whitespace). Never logged. |
 
-Setting `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD`,
+Setting `OUTER_HOSTED_ONLY=1`, `OUTER_NOITE_API`, `OUTER_NOITE_DOGFOOD`,
 `OUTER_NOITE_OBJECT_ENDPOINT` or `OUTER_NOITE_CNAME_TARGET` without the
 grant file refuses to boot: a half-configured Noite backend must fail
 loudly, never silently run unscoped. A non-loopback `OUTER_NOITE_API`

@@ -152,8 +152,16 @@ async fn seed_app(
     let plan = super::plan_of(&ctx.state.pool, owner_id).await?;
     // Hosted accounts (`OUTER_NOITE_DOGFOOD`, `*` for every account) never
     // take a native identity: no uid, no ports, and no native git mirror or
-    // fleet below. Unflagged accounts take the native path unchanged.
-    let hosted = crate::platform::dogfood_client(ctx.state.noite.as_ref(), owner_id);
+    // fleet below. Unflagged accounts take the native path unchanged —
+    // unless hosted-only mode is on, which puts every account on Noite and
+    // refuses any native fallback outright.
+    let hosted =
+        crate::platform::hosted_client(ctx.state.noite.as_ref(), ctx.state.hosted_only, owner_id);
+    if ctx.state.hosted_only && hosted.is_none() {
+        return Err(ToolError::internal(format!(
+            "hosted-only mode is on but no Noite client is configured: refusing to create a native app for {slug:?}"
+        )));
+    }
     let mut app = if hosted.is_some() {
         apps::create_hosted(
             &ctx.state.pool,

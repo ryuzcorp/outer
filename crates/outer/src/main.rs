@@ -502,6 +502,7 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
         domain: config.domain.clone(),
         egress,
         noite: build_noite(config)?,
+        hosted_only: config.hosted_only,
     })
 }
 
@@ -1971,6 +1972,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         purges: purges.clone(),
         egress: egress.clone(),
         noite: build_noite(&config)?,
+        hosted_only: config.hosted_only,
         secrets_key: secrets_key.clone(),
         unsub_key: config.outer_secret.as_bytes().to_vec(),
         billing: outer::billing::BillingState::from_config(

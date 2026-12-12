@@ -608,6 +608,11 @@ pub struct McpState {
     /// dogfood `create_app` path provisions through it; every other tool
     /// ignores it (slice 1).
     pub noite: Option<crate::platform::NoitePlatform>,
+    /// Hosted-only creation (`OUTER_HOSTED_ONLY`): when on, `create_app`
+    /// creates every account's apps hosted on Noite (the dogfood set no
+    /// longer decides) and refuses instead of ever falling back to a
+    /// native create. Off (default) is today's dogfood/native routing.
+    pub hosted_only: bool,
 }
 impl McpState {
     /// `https://<slug>.outer.now`, or the localhost equivalent in dev.
@@ -755,6 +760,7 @@ impl McpState {
             egress: crate::fleet::egress::EgressFirewall::disabled(),
             purges: crate::deploy::pipeline::PurgeTasks::default(),
             noite: None,
+            hosted_only: false,
         }
     }
 

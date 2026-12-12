@@ -32,6 +32,10 @@ pub struct Platform {
     /// dogfood create path provisions through it (see
     /// [`crate::platform::provision_dogfood_project`]).
     pub noite: Option<crate::platform::NoitePlatform>,
+    /// Hosted-only creation (`OUTER_HOSTED_ONLY`): when on, the operator
+    /// CLI refuses every create (see [`create_app`]) rather than falling
+    /// back to a native app.
+    pub hosted_only: bool,
 }
 
 pub fn noreply_author(account_id: &str, email: &str, domain: &str) -> Author {
@@ -56,6 +60,16 @@ pub async fn create_app(
     description: Option<&str>,
     template: templates::Template,
 ) -> anyhow::Result<(App, DeployOutcome)> {
+    // Hosted-only mode creates every new app on Noite, and a hosted
+    // create must seed the hosted repo and join its single production
+    // deploy (the MCP `create_app` path). The operator CLI has no such
+    // join, so refuse it outright instead of provisioning an empty
+    // hosted project or silently creating a native one.
+    if p.hosted_only {
+        anyhow::bail!(
+            "{slug:?} cannot be created by the operator CLI while OUTER_HOSTED_ONLY is on: hosted-only mode creates every new app on Noite; use the MCP create_app tool (or the console), which seeds the hosted repo and joins its production deploy; the operator CLI cannot do that yet"
+        );
+    }
     let scratch = tempfile::tempdir().context("template scratch dir")?;
     let tree = scratch.path().join("tree");
     let reference = templates::materialize(&p.store, template, &tree).await?;
@@ -301,6 +315,7 @@ mod tests {
             domain: "outer.localhost".to_string(),
             egress: crate::fleet::egress::EgressFirewall::disabled(),
             noite: None,
+            hosted_only: false,
         };
         let (app, outcome) = create_app(
             &p,
@@ -320,6 +335,84 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(flag, 1);
+        drop(p);
+        pool.close().await;
+    }
+
+    /// Hosted-only mode refuses the operator CLI create outright: the CLI
+    /// cannot seed the hosted repo and join its production deploy, so it
+    /// must never fall back to a native row (and leaves nothing behind).
+    #[tokio::test]
+    async fn hosted_only_refuses_cli_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
+            .await
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let settings = DeploySettings {
+            data_dir: data.path().to_path_buf(),
+            cello_bin: "/bin/true".to_string(),
+            esbuild_bin: None,
+            bun_bin: "/bin/true".to_string(),
+            storage: FleetStorage {
+                endpoint: "http://127.0.0.1:19000".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "outer-hosted-only-test".to_string(),
+                credentials: crate::store::credentials::CredentialSource::Static {
+                    access_key_id: "outeraccess".to_string(),
+                    secret_access_key: "outersecretoutersecretoutersecret12".to_string(),
+                },
+            },
+            step_timeout: std::time::Duration::from_secs(120),
+            cgroups: None,
+            build_cpu_max: "200000 100000".to_string(),
+            apps_domain: "outer.localhost".to_string(),
+            domain: "outer.localhost".to_string(),
+            cache_purge: None,
+            jev: None,
+            wake: None,
+            secrets_key: crate::secrets::SecretsKey::test_key(),
+            notify_platform_url: None,
+        };
+        let p = Platform {
+            pool: pool.clone(),
+            store: Store::memory(),
+            git: GitConfig::new(data.path().join("git"), None),
+            sync: GitSync::default(),
+            deployer: Deployer::new(settings, 1),
+            alloc: Allocation {
+                uid_range: (210000, 210003),
+                port_range: (18000, 18003),
+            },
+            data_dir: data.path().to_path_buf(),
+            cgroups: None,
+            domain: "outer.localhost".to_string(),
+            egress: crate::fleet::egress::EgressFirewall::disabled(),
+            noite: None,
+            hosted_only: true,
+        };
+        let err = create_app(
+            &p,
+            "ana@example.com",
+            "gated-shop",
+            None,
+            None,
+            crate::templates::Template::App,
+        )
+        .await
+        .expect_err("hosted-only must refuse the CLI create");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("OUTER_HOSTED_ONLY") && message.contains("MCP create_app"),
+            "refusal must name hosted-only mode and the MCP path: {message}"
+        );
+        assert!(
+            crate::apps::get_by_slug(&pool, "gated-shop")
+                .await
+                .unwrap()
+                .is_none(),
+            "the refused create left no app row"
+        );
         drop(p);
         pool.close().await;
     }

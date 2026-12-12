@@ -10932,6 +10932,104 @@ async fn hosted_create_takes_no_native_identity_or_git() {
     assert_eq!(stub.state.projects_created(), 1, "native never dials Noite");
 }
 
+/// Hosted-only mode (`OUTER_HOSTED_ONLY`) forces every account's create
+/// hosted — the dogfood set is empty here — with no native identity or
+/// git, and a residual native create (gate on, no client configured)
+/// refuses instead of falling back.
+#[tokio::test]
+async fn hosted_only_create_forces_hosted_for_every_account() {
+    let (mut state, _) = setup().await;
+    let email = "ana@example.com";
+    let token = api_key_for(&state, email).await;
+    let stub = crate::platform::noite_stub::spawn().await;
+    // No dogfood accounts at all: the gate alone decides.
+    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
+    state.hosted_only = true;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "hosted-gated", "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "hosted-only create failed: {body}"
+    );
+    let app = crate::apps::get_by_slug(&state.pool, "hosted-gated")
+        .await
+        .unwrap()
+        .expect("created app row");
+    assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
+    assert_eq!((app.uid, app.port, app.internal_port), (None, None, None));
+    assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
+    assert!(
+        state.store.list("git/").await.unwrap().is_empty(),
+        "a hosted-only create must not write a native git prefix"
+    );
+    assert!(
+        !state.git.repos_dir.join("hosted-gated.git").exists(),
+        "a hosted-only create must not initialize a native mirror"
+    );
+    assert_eq!(stub.state.projects_created(), 1);
+    assert_eq!(stub.state.commits(), 1);
+
+    // A second, also-unflagged account is hosted too: the gate, not the
+    // dogfood set, put it there.
+    let bob = api_key_for(&state, "bob@example.com").await;
+    let (_, body) = call(
+        &state,
+        Some(&bob),
+        "create_app",
+        json!({"slug": "hosted-gated-two", "wait": false}),
+    )
+    .await;
+    assert!(
+        !result(&body)["isError"].as_bool().unwrap_or(false),
+        "second hosted-only create failed: {body}"
+    );
+    let second = crate::apps::get_by_slug(&state.pool, "hosted-gated-two")
+        .await
+        .unwrap()
+        .expect("created app row");
+    assert_eq!(second.platform, crate::platform::PlatformKind::Noite);
+    assert_eq!(
+        (second.uid, second.port, second.internal_port),
+        (None, None, None)
+    );
+    assert_eq!(stub.state.projects_created(), 2);
+
+    // Gate on but no client (boot refuses this; the create path still
+    // refuses rather than silently creating native).
+    state.noite = None;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "native-refused", "wait": false}),
+    )
+    .await;
+    assert!(
+        result(&body)["isError"].as_bool().unwrap_or(false),
+        "a native create under hosted-only must refuse: {body}"
+    );
+    let message = result(&body)["structuredContent"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        message.contains("hosted-only"),
+        "refusal must name hosted-only mode: {body}"
+    );
+    assert!(
+        crate::apps::get_by_slug(&state.pool, "native-refused")
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused create left no app row"
+    );
+    assert!(state.store.list("git/").await.unwrap().is_empty());
+}
+
 /// A hosted seed failure removes the row and the just-created project, leaves
 /// no native artifacts, and leaves the slug claimable for a retry that does
 /// not duplicate the project.

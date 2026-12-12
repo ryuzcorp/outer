@@ -769,6 +769,25 @@ pub fn dogfood_client<'a>(
 ) -> Option<&'a NoitePlatform> {
     noite.filter(|n| n.dogfood_for(owner_id))
 }
+
+/// The Noite client for a hosted create: the configured client when
+/// hosted-only mode is on (every account, dogfood set aside), else the
+/// dogfood client for `owner_id`. `None` in hosted-only mode means the
+/// caller must refuse rather than fall back to a native create (boot
+/// already refuses that combination; this keeps any residual native
+/// create path honest).
+pub fn hosted_client<'a>(
+    noite: Option<&'a NoitePlatform>,
+    hosted_only: bool,
+    owner_id: &str,
+) -> Option<&'a NoitePlatform> {
+    if hosted_only {
+        noite
+    } else {
+        dogfood_client(noite, owner_id)
+    }
+}
+
 /// True when the app has deploy history: any row in `deploy` for it, or a
 /// recorded tip sha. The phase-4 mover is the only path that switches such
 /// an app, so `outer admin platform` refuses them (see [`refuse_switch`]).
