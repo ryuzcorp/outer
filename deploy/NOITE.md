@@ -331,6 +331,21 @@ in the Noite service environment (a test fixture may override them for
 verification). To disable, remove/clear the Noite variables and restart
 Noite before removing the Outer pair, or every deploy fails closed.
 
+## Hosted errors
+
+Before deploying this client, upgrade the hosted runner to a build with
+`PATCH /v2/projects/{id}/errors`. Console and MCP send the selection as one
+operation with a project-scoped `project:deploy` grant. This updates only
+production issues. Failed calls never write to Outer's historical issue
+table. If the response is lost, check issue status before retrying.
+
+The same runner must support `status=all`, `source=server`, trailing-hour
+5xx counts and timestamped hourly series on project error reads. Console and
+MCP read production issues under `project:read`; a missing hosted backend is
+an error, never a request to read stale local history. The trailing-hour
+counter fills from upgrade onward. The detail panel shows the latest
+occurrence's trace and frames, using its event time for the whole trace.
+
 ## Hosted after-live crawl
 
 `OUTER_CRAWL_HOSTED=1` also puts hosted apps into the periodic after-live

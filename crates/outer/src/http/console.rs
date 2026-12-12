@@ -1053,6 +1053,23 @@ async fn api_errors(
             );
         }
     }
+    let hosted = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => Some(
+            crate::platform::observe::overview(&backend, status, source, "console:errors").await,
+        ),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    };
+    if let Some(result) = hosted {
+        return match result {
+            Ok(page) => ok_json(page.console()),
+            Err(_) => nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load errors right now",
+            ),
+        };
+    }
     let found = match crate::observe::logs::issues(&mcp.pool, &app.id, status, source).await {
         Ok(found) => found,
         Err(_) => {
@@ -3281,6 +3298,45 @@ mod tests {
             .find(|a| a["tool"] == "triage_error")
             .expect("console triage is in the action log");
         assert_eq!(reopened["by"], "Console");
+    }
+
+    #[tokio::test]
+    async fn hosted_triage_never_reads_or_updates_stale_local_issues_when_noite_is_missing() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_issue(&pool, "fp1", "open", None, now, "server").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
+            .execute(&pool).await.unwrap();
+        let session = login(&pool, "ana@example.com").await;
+        for uri in [
+            "/api/console/apps/groceries/errors",
+            "/api/console/apps/groceries/errors/fp1",
+        ] {
+            let (status, _, body) = send(&app, authed(uri, &session)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!body.contains("fp1"));
+        }
+        let (status, _, _) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/errors/bulk",
+                &session,
+                serde_json::json!({"action":"resolve", "fingerprints":["fp1"]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let issue: String = sqlx::query_scalar(
+            "SELECT status FROM error_issue WHERE app_id='app-groceries' AND fingerprint='fp1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(issue, "open");
+        let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_action WHERE app_id='app-groceries' AND tool='triage_error'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(audits, 0);
     }
 
     #[tokio::test]
