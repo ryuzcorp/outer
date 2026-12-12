@@ -17,7 +17,7 @@
 //! Read-only. Role-scoped like the console app endpoints and the MCP read
 //! tools (spec §7.4: owners and collaborators read code and history): a
 //! slug the caller has no role on answers 404 like a missing one. Every read goes through
-//! the same [`crate::git::local`] functions the MCP `list_files`/`read_files`
+//! the hosted platform backend, the same one the MCP `list_files`/`read_files`
 //! tools use — no second implementation, same bounds (256 KiB blob cap,
 //! 64 KiB patch/text caps) and the same binary detection.
 
@@ -33,8 +33,8 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::console::{guard, nostore_json, ok_json};
-use crate::git::local;
 use crate::mcp::McpState;
+use crate::platform::git::local;
 
 pub fn routes() -> Router<super::AppState> {
     Router::new()
@@ -130,11 +130,11 @@ fn plat_err(err: crate::platform::PlatformError, missing: &str) -> Box<Response>
         )
         .into(),
         crate::platform::PlatformError::Internal(err) => {
-            if crate::git::local::is_unknown_rev(&err) {
+            if crate::platform::git::local::is_unknown_rev(&err) {
                 return nostore_json(StatusCode::NOT_FOUND, "not_found", missing).into();
             }
             let msg = err.to_string();
-            // `diff_range`/`show` report unknown revs as a message, not
+            // Hosted reads report unknown revs as a message, not
             // the `UnknownRev` type.
             if msg.contains("unknown commit")
                 || msg.contains("not found")

@@ -1,11 +1,13 @@
 # Hosted Noite backend (stack spec §7 phase 3)
 
-Outer keeps every app on the local fleet/git/store by default (`native`).
-Setting `OUTER_NOITE_GRANT_FILE` opts into the hosted Noite backend for
-the configured accounts: their new apps are created on Noite
-(`platform='noite'`) through the loopback `/v2` API, while anyone outside
-the set stays native with zero behaviour change. `OUTER_NOITE_DOGFOOD=*`
-puts every account, including future sign-ups, on Noite.
+The native fleet/git/store backend was deleted (stack spec §6): apps are
+created and served only through the hosted Noite backend
+(`platform='noite'`) over the loopback `/v2` API, and platform dispatch
+refuses any legacy `native` row. `OUTER_NOITE_GRANT_FILE` configures that
+backend; `OUTER_NOITE_DOGFOOD` selects which accounts' new apps are
+created hosted, and `OUTER_HOSTED_ONLY=1` forces every new app onto
+Noite. The phase-by-phase notes below record how the hosted path was
+built and activated.
  
 ## Configure
 
@@ -15,13 +17,13 @@ puts every account, including future sign-ups, on Noite.
 | Variable | Meaning |
 |---|---|
 | `OUTER_NOITE_API` | Hosted Noite `/v2` base (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. |
-| `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (default unset: native-only). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
+| `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (unset: no hosted Noite client configured). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, or `*` for every account; default empty: no hosted apps). With `*`, `outer app create` refuses every account (use MCP/console, which seed the hosted repo and join the production deploy). Do not flip `*` before the hosted activation blockers below clear: storage caps and billing metering are not authoritative yet, so it is a rollout decision, not just a matcher change. |
-| `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`, and native creation refuses instead of falling back. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
+| `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
-| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
-| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and outside `OUTER_APP_UID_RANGE`; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
+| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a hosted app closed. |
+| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and dedicated to the connector; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
 | `OUTER_NOITE_EDGE_SOCKET` | Optional root-Outer transport: the dedicated non-root connector's Unix socket (absolute, mode 0600 in a 0700 parent the connector owns). Requires `OUTER_NOITE_EDGE` and `OUTER_NOITE_EDGE_TRUSTED_UID` (the connector uid). Once set, every edge dial uses the verified socket and never retries TCP. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
 | `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |
@@ -292,47 +294,34 @@ Outer answers from the local database, never from a client header:
   app's `app_hosted_policy` generation must equal its ready generation. An
   unknown project, a native row, a stale slug or an in-flight reconcile is
   a generic `deny`.
-- **Decision**: the manifest's excerpts go through the same extraction and
-  Jev predicates as a native pre-live gate (`moderation::gate`), adding the
-  app slug/name chunks. Clean answers `allow`; profanity, harmful content,
-  over-caps and a Jev outage answer `deny` with the same owner-facing
-  sentence a native block writes. A denial writes the durable
-  `moderation_check` row (stage `gate`, deploy id and sha) and leaves the
-  previous version serving; no fleet or Cloudflare effect runs on this path.
+- **Decision**: Outer checks the file inventory, sizes and hashes before
+  extracting reviewable text. Jev reviews it along with the app slug and
+  name. A content denial records a `moderation_check` (stage `gate`,
+  deploy ID and SHA). A failed check leaves the previous version serving.
 - **Never emitted yet**: the wire also defines `hold`; Outer's moderation
   predicates only block activation (`deny`) or let it proceed (`allow`), so
-  a held/suspended app keeps its state and a clean crawl or admin action
-  lifts it, exactly like native.
+  a held or suspended app keeps its state.
 
-**Sampled coverage, not native parity.** Noite's `build_text_manifest`
-sends all file coordinates up to 2,000 entries, but text excerpts only for
-UTF-8 files under 64 KiB, capped at 4 KiB per file and 128 KiB total;
-`node_modules`, `.git`, `target`, `.hg` and `.svn` are skipped. Outer runs
-the native `classify`/extractor set over exactly those excerpts, so it
-reviews the same reviewable classes (scripts, HTML, markdown/text, public
-JSON, SVG text, SQL) but only their first 4 KiB and only while Noite's
-budget lasts. It is not equivalent to the native gate reading the whole
-worktree, and it does not replace the after-live crawl for visitor-written
-content. Do not enable this hook for public apps until the hosted crawl and
-manifest-completeness work are in place.
+**Use a hosted runner with complete manifests.** The earlier sampled
+runner is incompatible. The inventory is limited to 3,000 files, excluding
+vendored and VCS trees. Reviewable files must be valid text, at most
+256 KiB each and 8 MiB together; the signed JSON request must fit 16 MiB.
+Exceeding a limit stops the deploy rather than sending a partial review.
+The gate covers the build output, not content written by visitors.
 
-Unset on either side means no hook: Noite deploys exactly as before. The
-listener is not part of the public router and must stay on loopback, so no
-tenant request can reach it. On outer-vps Outer and the hosted Noite edge
-share the host network namespace (loopback); the shared deployment guard
-still admits only Outer's uid to Noite's edge port, and the hook listener is
-separate from it.
+The hook is disabled when Noite has no gate URL. If Noite points at a
+missing listener, deploys fail closed. Keep the listener on loopback,
+outside the public router, and use a separate key from edge authorization.
 
-**Enable order and fail-closed policy.** Set Outer's `LISTEN`+`SECRET`
-first (the listener must accept before Noite points at it), then set
-Noite's `NOITE_PUBLISH_GATE_URL` and the same secret and restart Noite.
-Keep `NOITE_PUBLISH_GATE_ON_ERROR=deny` (the default): a transport,
-timeout, signature or parse failure then fails the deploy and leaves the
-live version untouched. The hosted Noite compose does not yet pass managed
-`NOITE_PUBLISH_GATE_*` env through explicitly, so operators must set them
-in the Noite service environment (a test fixture may override them for
-verification). To disable, remove/clear the Noite variables and restart
-Noite before removing the Outer pair, or every deploy fails closed.
+**Enable order.** Configure AI Gateway, `OUTER_CRAWL_HOSTED=1`,
+`OUTER_PUBLISH_GATE_LISTEN=127.0.0.1:8788` and `OUTER_PUBLISH_GATE_SECRET`
+in Outer. Verify the listener is available and the edge ingress proof is
+fresh. Then set `NOITE_PUBLISH_GATE_URL` and `NOITE_PUBLISH_GATE_SECRET`
+in `noite.env` and recreate the Noite service. Hosted compose pins
+`NOITE_PUBLISH_GATE_ON_ERROR=deny`. Verify a clean deploy and a denied
+deploy on a disposable project; the latter must leave the clean version
+live. To disable, clear the Noite pair and recreate Noite before removing
+the Outer listener.
 
 ## Hosted errors
 
@@ -370,10 +359,8 @@ pages (native reads the fleet directly and is not gated). A Noite state page
 or an edge-auth refusal is never read as clean evidence: no pass check, lift
 or email is produced from it. A hosted hold is admin-only — a crawl or
 `request_review` cannot lift it until a Noite look-token/internal content
-read exists. A hosted deploy also runs no
-post-deploy crawl: the publish gate reviews the new content before
-activation, while the periodic sweep (public apps daily while awake) or an
-abuse report covers runtime changes.
+read exists. With hosted crawling enabled, the MCP deploy follow-up,
+periodic sweep and abuse reports can all trigger checks of the live app.
 
 ## Real-wire fixture
 
@@ -396,7 +383,7 @@ Use the **exact tag+digest** from the `noite-edge-contract` job in
 one-time look tokens and browser telemetry. For example:
 
 ```sh
-OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:8dc7523@sha256:ed839bf6edee6ef586e097c9544a263c5382e1b25f3e87911a1caacc483a0879 \
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:c276a25@sha256:997bdd93f5249ec443bbaf9d53556ac2f527adaa7199c2c458cfe241a53857d8 \
   e2e/noite-edge-fixture.sh up
 source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
 cargo test --locked --test noite_edge_contract -- --ignored --nocapture

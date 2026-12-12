@@ -62,7 +62,7 @@ pub async fn app_metrics(input: AppMetricsInput, ctx: &Ctx<'_>) -> Result<Value,
         .take(MAX_TOP_PATHS)
         .map(|p| json!({"path": p.path, "requests": p.requests, "errors": p.s5xx}))
         .collect();
-    let to_entries = |entries: Vec<crate::observe::metrics::TrafficEntry>| {
+    let to_entries = |entries: Vec<crate::platform::observe::TrafficEntry>| {
         entries
             .into_iter()
             .map(|e| json!({"key": e.key, "pageviews": e.pageviews, "visitors": e.visitors}))
@@ -150,9 +150,6 @@ const MAX_QUERY_ROWS: usize = 200;
 /// Longest string value kept per cell (characters); longer values are cut.
 const MAX_VALUE_CHARS: usize = 5000;
 /// The rows JSON stays under this many bytes; trailing rows drop first.
-/// (`cello d1 execute` kills the child past
-/// [`crate::http::console_data::d1::D1_TIMEOUT`], so a runaway query always
-/// answers in time.)
 const MAX_RESULT_BYTES: usize = 250_000;
 /// The read-only refusal: names the allowed shapes and where writes live.
 fn read_only_msg() -> ToolError {

@@ -1,6 +1,6 @@
 # Outer: agent working agreement
 
-Outer is a personal software forge for AI agents. An agent talks MCP to Outer, Outer builds the user's Ilha + Void app and runs it on [Cello](https://cello.ryuz.eu), and serves it at `https://<slug>.outer.now`.
+Outer is a personal software forge for AI agents. An agent talks MCP to Outer, Outer builds the user's Ilha + Void app and runs it on the co-located hosted Noite (fleets and builds are Noite's; Cello runs underneath Noite), and serves it at `https://<slug>.outer.now`. Outer itself owns accounts, billing, moderation, templates and the consumer MCP — never processes, fleets or app traffic bytes (stack spec §6: the native fleet/deploy backend and Outer's Cello pin are deleted).
 
 - **Design record:** the maintainer's spec at `~/Developer/vault/outer/spec.md` (not in this repo). Read it before changing behavior, and say so when a change departs from it.
 - **Status:** live at `outer.now` (M0 done); milestone M1 (owner alpha) in progress.
@@ -26,48 +26,47 @@ docker run --rm --network host \
   --region us-east-1 s3 mb s3://outer
 OUTER_STORE=r2 OUTER_R2_ENDPOINT=http://127.0.0.1:9000 \
   R2_ACCESS_KEY_ID=localouter R2_SECRET_ACCESS_KEY=localouter-secret-01 \
-  OUTER_DATA=/tmp/outer-local/data OUTER_EGRESS_FIREWALL=off \
-  cargo run -- serve
+  OUTER_DATA=/tmp/outer-local/data cargo run -- serve
 # then: curl -H "Host: outer.localhost" http://127.0.0.1:8080/health → ok
 ```
 (RustFS rejects the `auto` location constraint on bucket creation, hence
 `--region us-east-1` there; signing still uses the default `auto` region.)
-Localhost `serve` warns and runs without the per-app nft egress policy
-(`table inet outer` needs root + `CAP_NET_ADMIN`); `OUTER_EGRESS_FIREWALL=off`
-above silences it. Production refuses to boot without the policy.
+Apps never run in Outer: without `OUTER_NOITE_GRANT_FILE` no hosted Noite
+client is configured and legacy `native` rows are refused by platform
+dispatch. Run the hosted stack from `deploy/noite.compose.yaml` locally,
+or use the CI contract fixtures under `e2e/`.
 
 CI (`.github/workflows/ci.yml`) runs those checks on every push to `main` and
 on PRs. Pre-commit checks staged Rust and shell blobs, scans the staged diff
 for secrets, and runs migration/pin/landing checks when those paths are staged.
 Web console unit tests: `cd web && bun test pages/console` (also in CI's docs job).
 
-## Hostile suite (spec §12.7 beta gate)
+## Hosted Noite contract gates (stack spec §4)
 
-Hostile fixtures live in `e2e/hostile/` (`manifest.json` names every probe;
-`worker.js` + `build-probe.mjs` + `r2-probe.mjs` try to escape). The harness
-is `crates/outer/tests/hostile.rs`, in two layers:
+Outer has no hostile harness of its own anymore: the native fleet/deploy
+backend that needed one is deleted, and hostile-tenancy enforcement and
+its tests live in Noite (`NOITE_TENANCY=hosted`, stack spec §4.4). What
+Outer gates on is the real contract with that hosted Noite, in CI
+(`.github/workflows/ci.yml`), against pinned Noite images:
 
-- **Safe** (`cargo test --locked hostile`, runs in CI on PRs and pushes to
-  `main` touching `fleet/`, `deploy/`, `store/credentials.rs` or the Dockerfile):
-  generated sandbox config for each fixture category — nft ruleset, cgroup
-  limits, the fleet's two credential grants (read-write state prefixes,
-  read-only `deploy/` + `deploy-blobs/`, so no fleet credential can publish),
-  reserved-env filter, loopback-only fleet command, data-dir layout.
-- **Privileged** (`cargo test --locked -- --ignored hostile`, VPS only via
-  `sudo scripts/hostile-suite.sh` — or, where no cargo exists,
-  `scripts/hostile-probe-vps.sh` as root inside the container): runs the
-  real fixtures through `run_sandboxed` as an app uid in a real cgroup leaf
-  with the nft table installed, plus the R2 scope check with scoped creds
-  (`--r2`). Needs root, cgroup v2 with delegation, nft and bun/node;
-  anything missing skips loudly instead of passing. The build-probe uids
-  come from inside the configured app range (`HOSTILE_UID_BASE`, default
-  the top of `OUTER_APP_UID_RANGE`, so they never collide with real apps),
-  and the harness refuses to pass unless the installed `inet outer` table
-  covers the probe uid.
+- **`noite-contract`** — platform lifecycle and the data round trip
+  against a hosted Noite from `e2e/noite-contract.compose.yml`
+  (`crates/outer/tests/noite_contract.rs`, `#[ignore]`d outside CI).
+- **`noite-edge-contract`** — real-wire edge authorization plus the
+  unprivileged Unix `edge-connector` transport (runs the built test
+  binary as root; `OUTER_NOITE_EDGE_CONNECTOR_REQUIRED=1`).
+- **`noite-app-contract`** — a product-created app shipped to hosted
+  Noite and served through Outer's proxy over the real edge connector.
+- **`noite-publish-gate-contract`** — the real Noite → Outer publish
+  gate on deploys (clean activates, flagged refused).
 
-The `worker.js` `/probes` check needs a live Cello fleet with a deployed app
-and stays a manual VPS step (see the script header). A PR that changes escape
-relevant behavior adds a fixture probe first, then the containment.
+All four are required by `deploy/release.sh` (with `rust`, `docs`,
+`shell`): a missing, skipped, pending or failed job refuses the release.
+`e2e/noite-hosted-canary.sh` (workflow `noite-hosted-canary.yml`) is the
+separate, non-gating boot proof for the pinned `deploy/noite.compose.yaml`
+stack. A change to the hosted contract adds or extends the matching
+`#[ignore]`d probe under `crates/outer/tests/noite_*.rs` plus its `e2e/`
+fixture first, then the adapter.
 
 ## Layout
 
@@ -76,17 +75,16 @@ relevant behavior adds a fixture probe first, then the containment.
 | `crates/outer/src/main.rs` | Boot: config → store → snapshot restore → db → HTTP, then graceful shutdown |
 | `crates/outer/src/config.rs` | The one `Config`, read from env. Every variable has one name, and `validate` lists all problems |
 | `crates/outer/src/db/`, `crates/outer/migrations/` | SQLite pool and append-only migrations (never edit a shipped migration; names are `NNNN_snake_case.sql` in one contiguous `0001..N` sequence, enforced by `scripts/check-migrations.sh` in CI) |
-| `crates/outer/src/http/` | Axum router: operator probes on the platform host, app proxy fallback for app hosts |
+| `crates/outer/src/http/` | Axum router: operator probes on the platform host, console on the platform host, hosted-app proxy fallback (forwards to Noite's loopback edge) for app hosts |
 | `crates/outer/src/store/` | `Store` (R2 over S3, or in-memory) and the SQLite snapshot to the bucket |
-| `crates/outer/src/git/` | Each app's repo: a bucket WAL (tip bundle + `MANIFEST.json`) and worktree-free commits |
-| `crates/outer/src/fleet/` | Sandboxed processes, cgroup v2 leaves, nft egress rules, the Cello supervisor |
-| `e2e/hostile/`, `crates/outer/tests/hostile.rs` | Hostile suite (§12.7): fixtures, manifest, two-layer harness |
-| `scripts/hostile-suite.sh` | Integrator entry for the privileged hostile layer (VPS) |
+| `crates/outer/src/platform/` | The Noite backend: `/v2` client, hosted commits/deploys/data, `platform/git/` (each app's repo: a bucket WAL (tip bundle + `MANIFEST.json`) and worktree-free commits), edge authorization + connector, publish gate, policy/usage/observe adapters. Native dispatch refuses legacy rows |
+| `e2e/noite-*.compose.yml`, `e2e/noite-*.sh`, `crates/outer/tests/noite_*.rs` | Hosted contract fixtures and `#[ignore]`d live probes (see "Hosted Noite contract gates" above) |
+| `deploy/noite.compose.yaml` | The co-located hosted Noite (headless, loopback) pinned for prod; `deploy/compose.yaml` is Outer + the non-root edge connector |
 ## Rules
 
 - **Borrowed code.** Outer lifts specific functions from Noite (`github.com/ryuzcorp/noite`, `apps/runner/src/host/`). A lifted file starts with `// Derived from noite apps/runner/src/host/<file>.rs @ <sha> (Apache-2.0).` and one line saying what changed. Lift a function, not a feature: anything Outer's spec doesn't have stays in Noite.
 - **No global state.** Modules take explicit dependencies (`&Store`, paths, small config structs). `crates/outer/src/config.rs` is the only place that reads the environment.
-- **Errors.** `anyhow` inside modules. Typed `thiserror` enums where a caller must branch (for example `git::commit::CommitError`).
+- **Errors.** `anyhow` inside modules. Typed `thiserror` enums where a caller must branch (for example `platform::commit::CommitError`).
 - **Style** (Noite's "ryu" dialect): `let … else` over `?` inside expressions, positional `format!` arguments, early returns.
-- **Tests.** Deterministic, no network, no root. Privileged paths (uid drop, real cgroupfs, nft) are `#[ignore]` with a reason. Test behavior a caller would notice, never wiring.
-- **Git.** Maintainers push routine changes directly to `main` (one commit per item; PRs for outside contributors and risky changes). Enable the local hooks once per clone: `git config core.hooksPath .githooks` (shared across worktrees). `deploy/release.sh` requires green `ci` for that exact SHA's push to `main`; `OUTER_RELEASE_UNVERIFIED=1` overrides in an emergency.
+- **Tests.** Deterministic, no network, no root. Live-Noite contract probes are `#[ignore]` with a reason and run only in their CI fixture jobs. Test behavior a caller would notice, never wiring.
+- **Git.** Maintainers push routine changes directly to `main` (one commit per item; PRs for outside contributors and risky changes). Enable the local hooks once per clone: `git config core.hooksPath .githooks` (shared across worktrees). `deploy/release.sh` requires green `ci` for that exact SHA's push to `main` — `rust`, `docs`, `shell` and all four Noite contract jobs, with no skipped acceptance; `OUTER_RELEASE_UNVERIFIED=1` overrides in an emergency.

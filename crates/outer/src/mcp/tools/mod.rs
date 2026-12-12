@@ -35,7 +35,6 @@ use super::error::ToolError;
 use super::McpState;
 use crate::apps::App;
 use crate::auth::Principal;
-use crate::deploy::DeployOutcome;
 
 /// Empty input: the tool takes no arguments (missing or `{}` both work).
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -75,12 +74,11 @@ pub fn internal(err: impl Into<anyhow::Error>) -> ToolError {
     tracing::warn!("tool internal: {err:#}");
     ToolError::internal("something failed on our side; try again in a minute")
 }
-/// A `resolve_rev` failure as a tool error: a well-formed but unknown sha
+/// An unknown-rev failure as a tool error: a well-formed but unknown sha
 /// is the caller's bug (`not_found`, "unknown commit"); anything else is
-/// infrastructure (`internal`). `None`-revision calls resolve through the
-/// mirror head and never produce `UnknownRev`.
+/// infrastructure (`internal`).
 pub fn rev_err(err: anyhow::Error) -> ToolError {
-    if crate::git::local::is_unknown_rev(&err) {
+    if crate::platform::git::local::is_unknown_rev(&err) {
         ToolError::not_found("unknown commit")
     } else {
         internal(err)
@@ -114,11 +112,11 @@ pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
         },
         E::Transport(detail) => internal(anyhow::anyhow!("{detail}")),
         E::Internal(err) => {
-            if crate::git::local::is_unknown_rev(&err) {
+            if crate::platform::git::local::is_unknown_rev(&err) {
                 return ToolError::not_found("unknown commit");
             }
             let msg = err.to_string();
-            // `diff_range`/`show` report unknown revs as a message, not
+            // Hosted reads report unknown revs as a message, not
             // the `UnknownRev` type: both are the caller's bug.
             if msg.contains("unknown commit")
                 || msg.contains("not found")
@@ -892,7 +890,7 @@ pub async fn refund_rollback(pool: &sqlx::SqlitePool, app_id: &str) -> anyhow::R
 /// caller's bug (`invalid_argument`), and no git error path can leak a
 /// server path. The value echoed back is agent-supplied, never a path.
 pub fn check_rev(label: &str, rev: &str) -> Result<(), ToolError> {
-    crate::git::local::validate_sha(rev).map_err(|_| {
+    crate::platform::git::local::validate_sha(rev).map_err(|_| {
         ToolError::invalid_argument(format!("{label} is not a commit sha: {rev:?}"))
     })?;
     Ok(())
@@ -952,12 +950,33 @@ pub struct DeployRow {
     pub finished_at: Option<i64>,
 }
 
+/// Which deploy row a lookup or run targets: the live deploy or the
+/// preview trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployKind {
+    Main,
+    Preview,
+}
+
+impl DeployKind {
+    pub fn sql(self) -> &'static str {
+        match self {
+            DeployKind::Main => "main",
+            DeployKind::Preview => "preview",
+        }
+    }
+
+    pub fn is_preview(self) -> bool {
+        matches!(self, DeployKind::Preview)
+    }
+}
+
 /// The latest live (`kind = 'main'`) deploy, if any.
 pub async fn latest_deploy(
     pool: &sqlx::SqlitePool,
     app_id: &str,
 ) -> Result<Option<DeployRow>, ToolError> {
-    deploy_by(pool, app_id, None, crate::deploy::DeployKind::Main).await
+    deploy_by(pool, app_id, None, DeployKind::Main).await
 }
 
 /// The latest preview (`kind = 'preview'`) deploy, if any.
@@ -965,14 +984,14 @@ pub async fn latest_preview_deploy(
     pool: &sqlx::SqlitePool,
     app_id: &str,
 ) -> Result<Option<DeployRow>, ToolError> {
-    deploy_by(pool, app_id, None, crate::deploy::DeployKind::Preview).await
+    deploy_by(pool, app_id, None, DeployKind::Preview).await
 }
 
 pub async fn deploy_by(
     pool: &sqlx::SqlitePool,
     app_id: &str,
     deploy_id: Option<&str>,
-    kind: crate::deploy::DeployKind,
+    kind: DeployKind,
 ) -> Result<Option<DeployRow>, ToolError> {
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -1127,55 +1146,6 @@ fn blocked_user_message(row: &DeployRow) -> Option<String> {
     Some(crate::moderation::user_message_for(category, path, line))
 }
 
-/// The `commit`/`create_app`/`rollback` deploy object from a live outcome.
-/// `preview` selects the preview host for the success URL instead of the
-/// live one.
-pub fn outcome_json(state: &McpState, app: &App, outcome: &DeployOutcome, preview: bool) -> Value {
-    let mut out = json!({
-        "status": outcome.status,
-        "deploy_id": outcome.deploy_id,
-        "sha": outcome.sha,
-    });
-    if outcome.status == "success" {
-        out["url"] = if preview {
-            json!(crate::preview::preview_url(
-                &state.app_scheme,
-                &app.slug,
-                &state.apps_domain,
-                &state.app_port_suffix
-            ))
-        } else {
-            json!(state.app_url(&app.slug))
-        };
-    }
-    let duration_ms: u64 = outcome.steps.iter().map(|s| s.ms).sum();
-    out["duration_ms"] = json!(duration_ms);
-    out["steps"] = json!(outcome.steps);
-    if let Some(step) = &outcome.failed_step {
-        out["failed_step"] = json!(step);
-    }
-    if let Some(error) = &outcome.error {
-        out["error"] = json!(error);
-    }
-    if let Some(reason) = &outcome.reason {
-        out["reason"] = json!(reason);
-    }
-    if !outcome.findings.is_empty() {
-        out["findings"] = json!(outcome.findings);
-    }
-    if let Some(user_message) = &outcome.user_message {
-        out["user_message"] = json!(user_message);
-    }
-    if outcome.status == "failed" {
-        out["log_tail"] = json!(tail_8k(&outcome.log_tail));
-        // Structured errors (§1.6): the same parsed diagnostics `check`
-        // returns, so agents fix builds without re-reading the raw log.
-        let diagnostics = diagnostics::parse_diagnostics(&outcome.log_tail);
-        out["diagnostics"] = json!(diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>());
-    }
-    out
-}
-
 /// The grant label redeploys and preview deploys mint under.
 pub const MCP_DEPLOY_LABEL: &str = "mcp:deploy";
 
@@ -1189,7 +1159,7 @@ pub async fn run_deploy(
     sha: &str,
     wait: bool,
 ) -> Result<Value, ToolError> {
-    run_deploy_inner(state, app, sha, wait, crate::deploy::DeployKind::Main).await
+    run_deploy_inner(state, app, sha, wait, DeployKind::Main).await
 }
 
 /// The preview counterpart: the pipeline runs under the preview identity
@@ -1202,7 +1172,7 @@ pub async fn run_preview_deploy(
     sha: &str,
     wait: bool,
 ) -> Result<Value, ToolError> {
-    run_deploy_inner(state, app, sha, wait, crate::deploy::DeployKind::Preview).await
+    run_deploy_inner(state, app, sha, wait, DeployKind::Preview).await
 }
 
 async fn run_deploy_inner(
@@ -1210,7 +1180,7 @@ async fn run_deploy_inner(
     app: &App,
     sha: &str,
     wait: bool,
-    kind: crate::deploy::DeployKind,
+    kind: DeployKind,
 ) -> Result<Value, ToolError> {
     // Plan admission lives HERE, not at the callers: every redeploy path —
     // seed deploys, promotes, renames, rollbacks, commits and the admin
@@ -1243,7 +1213,7 @@ async fn run_deploy_inner(
     let noite = backend.noite().clone();
     let started = std::time::Instant::now();
     let (deploy_id, url) = match kind {
-        crate::deploy::DeployKind::Main => {
+        DeployKind::Main => {
             let key = write_key_for("deploy", &[&app.id, sha]);
             let info = noite
                 .ensure_production_deploy(&project, sha, &key, MCP_DEPLOY_LABEL)
@@ -1251,7 +1221,7 @@ async fn run_deploy_inner(
                 .map_err(platform_err)?;
             (info.deploy_id, Some(state.app_url(&app.slug)))
         }
-        crate::deploy::DeployKind::Preview => {
+        DeployKind::Preview => {
             let launch = noite
                 .preview_create(&project, sha, MCP_DEPLOY_LABEL)
                 .await
@@ -1272,7 +1242,6 @@ async fn run_deploy_inner(
         let crawl_jev = state.jev.clone();
         let crawl_cfg = state.crawl.clone();
         let crawl_apps_domain = state.apps_domain.clone();
-        let crawl_purge = state.delete_cfg.cache_purge.clone();
         let crawl_hosted = state.hosted_crawl.clone();
         let preview = kind.is_preview();
         tokio::spawn(async move {
@@ -1298,7 +1267,6 @@ async fn run_deploy_inner(
                 crawl_jev,
                 crawl_cfg,
                 crawl_apps_domain,
-                crawl_purge,
                 crawl_hosted,
             )
             .await;
@@ -1329,7 +1297,6 @@ async fn run_deploy_inner(
             state.jev.clone(),
             state.crawl.clone(),
             state.apps_domain.clone(),
-            state.delete_cfg.cache_purge.clone(),
             state.hosted_crawl.clone(),
         )
         .await;
@@ -1369,7 +1336,6 @@ async fn deploy_followup(
     jev: Option<crate::moderation::JevClient>,
     cfg: crate::config::CrawlConfig,
     apps_domain: String,
-    purge: Option<crate::cloudflare::CachePurge>,
     hosted: Option<crate::moderation::crawl::HostedCrawl>,
 ) {
     if info.status == "failed" {
@@ -1424,7 +1390,6 @@ async fn deploy_followup(
                 let deps = crate::moderation::crawl::EffectDeps {
                     sender: sender.clone(),
                     apps_domain,
-                    purge,
                 };
                 crate::moderation::crawl::apply_effects(&deps, &app, &effects).await;
             }
@@ -1443,7 +1408,7 @@ pub async fn await_row(
     app: &App,
     deploy_id: Option<&str>,
     wait: bool,
-    kind: crate::deploy::DeployKind,
+    kind: DeployKind,
 ) -> Result<Value, ToolError> {
     let deadline = tokio::time::Instant::now() + state.tool_wait;
     loop {
@@ -1477,7 +1442,7 @@ pub async fn await_row(
 async fn recent_deploys(
     pool: &sqlx::SqlitePool,
     app_id: &str,
-    kind: crate::deploy::DeployKind,
+    kind: DeployKind,
 ) -> Result<Value, ToolError> {
     #[derive(sqlx::FromRow)]
     struct Recent {

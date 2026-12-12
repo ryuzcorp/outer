@@ -23,9 +23,11 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::code::{EditInput, FileWriteInput, InsertInput, LineEditInput, MoveInput};
-use crate::git::{DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite};
 use crate::mcp::error::ToolError;
 use crate::ops::noreply_author;
+use crate::platform::git::{
+    DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StageInput {

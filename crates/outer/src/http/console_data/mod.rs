@@ -169,12 +169,6 @@ pub(crate) async fn console_app(
     }
 }
 
-/// The single live-manifest reader (see `deploy::manifest`): the deploy
-/// pointer cello publishes per upload plus the manifest it points at. R2, DO
-/// and D1 parse their own binding sections out of it; the pipeline reads the
-/// live D1 declarations out of it for the migrate/upload order.
-pub(crate) use crate::deploy::manifest::deployed_manifest;
-
 // Console writes audit through `mcp::actions::record_console` (both ids
 // NULL, which the action log labels client "Console"): there is exactly one
 // audit path for every console mutation.

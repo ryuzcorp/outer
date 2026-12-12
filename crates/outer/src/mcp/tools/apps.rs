@@ -721,7 +721,6 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
     let deps = EffectDeps {
         sender: ctx.state.auth.config.email.clone(),
         apps_domain: ctx.state.apps_domain.clone(),
-        purge: ctx.state.delete_cfg.cache_purge.clone(),
     };
     crawl::apply_effects(&deps, &app, &effects).await;
     let current = crate::apps::get_by_id(&ctx.state.pool, &app.id)
@@ -792,12 +791,6 @@ pub(crate) async fn apply_visibility(
         }
         settings::ApplyError::Platform(err) => platform_err(err),
     })?;
-    // Visibility changes `X-Robots-Tag` and `/robots.txt`, which the edge
-    // caches (robots.txt for hours): purge the host so the new answer is
-    // what crawlers see. Outer's proxy still fronts hosted app hosts until
-    // the ingress slice moves, so this stays for both backends.
-    let host = format!("{}.{}", app.slug, ctx.state.delete_cfg.apps_domain);
-    crate::cloudflare::purge_host_cache(ctx.state.delete_cfg.cache_purge.as_ref(), &host).await;
     Ok(ok(
         format!("{} is now {}.", app.slug, visibility.as_str()),
         json!({"visibility": visibility.as_str()}),
@@ -1050,8 +1043,6 @@ pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result
         pool: &ctx.state.pool,
         store: &ctx.state.store,
         data_dir: &ctx.state.delete_cfg.data_dir,
-        apps_domain: &ctx.state.delete_cfg.apps_domain,
-        cache_purge: ctx.state.delete_cfg.cache_purge.as_ref(),
     };
     let out = match crate::apps::rename::rename_app(&deps, &input.app, &input.slug, locks).await {
         Ok(out) => out,

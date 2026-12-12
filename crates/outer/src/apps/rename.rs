@@ -106,10 +106,6 @@ pub struct RenameDeps<'a> {
     pub store: &'a Store,
     /// Platform data dir: `work/`, `cache/`, `fleets/`, `secret-sidecars/`.
     pub data_dir: &'a Path,
-    /// Apps live at `<slug>.<apps_domain>`; the purge targets both hosts.
-    pub apps_domain: &'a str,
-    /// Edge cache purge. `None` skips the purge with a warn (localhost dev).
-    pub cache_purge: Option<&'a crate::apps::delete::CachePurge>,
 }
 
 /// What a finished rename hands back.
@@ -271,7 +267,7 @@ fn cleanup_slug(prefix: &str) -> Option<&str> {
         .or_else(|| prefix.strip_prefix("git/"))
         .or_else(|| {
             prefix
-                .strip_prefix(crate::d1_backup::BACKUP_ROOT)
+                .strip_prefix(crate::apps::BACKUP_ROOT)
                 .and_then(|rest| rest.strip_prefix('/'))
         })?;
     rest.strip_suffix("/")
@@ -422,11 +418,9 @@ pub async fn rename_app_with_hooks(
         pool,
         store,
         data_dir,
-        apps_domain,
-        cache_purge,
     } = deps;
     let (pool, store) = (*pool, *store);
-    let (data_dir, apps_domain, cache_purge) = (*data_dir, *apps_domain, *cache_purge);
+    let data_dir = *data_dir;
     if old_slug == new_slug {
         return Err(RenameError::SameSlug(old_slug.to_string()));
     }
@@ -702,8 +696,8 @@ pub async fn rename_app_with_hooks(
     }
     tx.commit().await.map_err(internal)?;
 
-    // 6. Post-commit: delete the old prefixes, then their cleanup rows, then
-    // purge both hosts' edge caches. Every step is warn-and-continue — the
+    // 6. Post-commit: delete the old prefixes, then their cleanup rows.
+    // Every step is warn-and-continue — the
     // rename is committed, and `drain_prefix_cleanup` (startup and the
     // maintenance loop) finishes whatever is left. Nothing here can fail
     // the rename, so any error above means "never happened" and the caller
@@ -712,13 +706,6 @@ pub async fn rename_app_with_hooks(
         for prefix in [&from_git, &from_fleets, &old_exports, &from_backups] {
             delete_prefix_and_row(pool, store, prefix).await;
         }
-    }
-    crate::cloudflare::purge_host_cache(cache_purge, &format!("{old_slug}.{apps_domain}")).await;
-    crate::cloudflare::purge_host_cache(cache_purge, &format!("{new_slug}.{apps_domain}")).await;
-    // Custom hosts ride on the app id, which the rename keeps — no row
-    // touch needed — but their cached pages are stale under either name.
-    for host in super::domains::active_hosts(pool, &app.id).await {
-        crate::cloudflare::purge_host_cache(cache_purge, &host).await;
     }
 
     let app = super::get_by_id(pool, &app.id)
@@ -820,8 +807,6 @@ mod tests {
             pool: &fx.pool,
             store: &fx.store,
             data_dir: &fx.data,
-            apps_domain: "outer.localhost",
-            cache_purge: None,
         };
         rename_app_with_hooks(
             &deps,

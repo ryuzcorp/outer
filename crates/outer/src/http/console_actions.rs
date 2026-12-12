@@ -222,8 +222,8 @@ async fn api_visibility(
     .await
 }
 
-/// The domain call plus the edge purge, shared by the visibility endpoint's
-/// two valid inputs.
+/// The visibility change, shared by the visibility endpoint's two valid
+/// inputs. Noite purges its edge cache on the policy reconcile.
 async fn set_app_visibility(
     mcp: &McpState,
     app: &crate::apps::App,
@@ -246,11 +246,6 @@ async fn set_app_visibility(
         }
         settings::ApplyError::Platform(err) => platform_err(err),
     })?;
-    // Same purge as the MCP tool: visibility changes `X-Robots-Tag` and
-    // `/robots.txt`, which the edge caches for hours. Outer's proxy still
-    // fronts hosted app hosts until the ingress slice moves.
-    let host = format!("{}.{}", app.slug, mcp.delete_cfg.apps_domain);
-    crate::cloudflare::purge_host_cache(mcp.delete_cfg.cache_purge.as_ref(), &host).await;
     Ok(json!({"visibility": visibility.as_str()}))
 }
 
@@ -321,22 +316,11 @@ async fn set_app_access(
     secret: Option<&str>,
 ) -> Result<serde_json::Value, ToolError> {
     let plan = plan_of(&mcp.pool, &app.owner_id).await?;
-    let (mode, changed) = crate::access::set_access(&mcp.pool, &app.id, mode, secret, &plan)
+    let (mode, _changed) = crate::access::set_access(&mcp.pool, &app.id, mode, secret, &plan)
         .await
         .map_err(|err| {
             crate::mcp::tools::access::access_tool_error(&app.slug, err, &mcp.plans_url())
         })?;
-    // Same purge as the MCP tool: a real change evicts anything cached
-    // before the lock (or unlock) on every host serving the app.
-    if changed {
-        crate::access::spawn_gate_purge(
-            mcp.delete_cfg.cache_purge.clone(),
-            mcp.pool.clone(),
-            mcp.delete_cfg.apps_domain.clone(),
-            app.id.clone(),
-            app.slug.clone(),
-        );
-    }
     Ok(json!({"access": mode.as_str()}))
 }
 
@@ -380,20 +364,9 @@ async fn set_app_adults_only(
     app: &crate::apps::App,
     adults_only: bool,
 ) -> Result<serde_json::Value, ToolError> {
-    let changed = crate::age::set_adults_only(&mcp.pool, &app.id, adults_only)
+    let _changed = crate::age::set_adults_only(&mcp.pool, &app.id, adults_only)
         .await
         .map_err(crate::mcp::tools::internal)?;
-    // Same purge as the MCP tool: a real change evicts anything cached
-    // before the flag flipped on every host serving the app.
-    if changed {
-        crate::access::spawn_gate_purge(
-            mcp.delete_cfg.cache_purge.clone(),
-            mcp.pool.clone(),
-            mcp.delete_cfg.apps_domain.clone(),
-            app.id.clone(),
-            app.slug.clone(),
-        );
-    }
     Ok(json!({"adults_only": adults_only}))
 }
 
@@ -670,29 +643,14 @@ async fn set_app_secret(
                 crate::secrets::MAX_SECRETS_PER_APP
             )));
         };
-        return Ok(json!({
+        Ok(json!({
             "name": row.name,
             "updated_at": row.updated_at,
             "applies": "next deploy",
-        }));
+        }))
+    } else {
+        Err(ToolError::internal("the native backend was removed"))
     }
-    let blob = crate::secrets::encrypt(&mcp.secrets_key, &app.id, name, value.as_bytes());
-    let now = crate::apps::now_ms();
-    let capped = match crate::secrets::set(&mcp.pool, &app.id, name, &blob, now)
-        .await
-        .map_err(crate::mcp::tools::source_refusal)?
-    {
-        crate::secrets::SetOutcome::Stored => false,
-        crate::secrets::SetOutcome::Capped => true,
-    };
-    if capped {
-        return Err(ToolError::invalid_argument(format!(
-            "{} already has the maximum {} secrets; unset one first",
-            app.slug,
-            crate::secrets::MAX_SECRETS_PER_APP
-        )));
-    }
-    Ok(json!({"name": name, "updated_at": now, "applies": "next deploy"}))
 }
 
 /// `DELETE /api/console/apps/:slug/secrets/:name`: the MCP `set_secret`
@@ -725,22 +683,10 @@ async fn api_secret_delete(
                 .delete_secret(&name, "console:set_secret")
                 .await
                 .map_err(platform_err)?;
-            return Ok(json!({"name": name, "applies": "next deploy"}));
+            Ok(json!({"name": name, "applies": "next deploy"}))
+        } else {
+            Err(ToolError::internal("the native backend was removed"))
         }
-        let removed = match crate::secrets::unset(&mcp.pool, &app.id, &name)
-            .await
-            .map_err(crate::mcp::tools::source_refusal)?
-        {
-            crate::secrets::UnsetOutcome::Removed => true,
-            crate::secrets::UnsetOutcome::Absent => false,
-        };
-        if !removed {
-            return Err(ToolError::not_found(format!(
-                "no secret {name:?} on {}",
-                app.slug
-            )));
-        }
-        Ok(json!({"name": name, "applies": "next deploy"}))
     }
     .await;
     audited(mcp, &account, &app, admin, "set_secret", &summary, result).await
@@ -1038,8 +984,6 @@ async fn api_rename(
         pool: &mcp.pool,
         store: &mcp.store,
         data_dir: &mcp.delete_cfg.data_dir,
-        apps_domain: &mcp.delete_cfg.apps_domain,
-        cache_purge: mcp.delete_cfg.cache_purge.as_ref(),
     };
     let out = match crate::apps::rename::rename_app(&deps, &slug, &new_slug, locks).await {
         Ok(out) => out,

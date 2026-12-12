@@ -1,4 +1,4 @@
-# Production wipe runbook (Cello 0.2.0 clean break)
+# Production wipe runbook (native-backend deletion clean break)
 
 Outer has no real users yet: production restarts from a wiped database,
 a wiped bucket, and a fresh `outer.env`. There is no rollback after a
@@ -6,10 +6,10 @@ wipe — `OUTER_PREVIOUS_IMAGE` points at a build that cannot read the new
 DB/snapshot, and the pre-wipe SQLite copy below is kept only until the
 new prod has taken its first snapshot + backup cycle.
 
-Do not run any of this until the Cello 0.2.0 image pin is in
-(`docker/Dockerfile`: `CELLO_VERSION`/`CELLO_DIGEST`); the box must boot
-the renamed build first time up. Nothing here is automated on purpose:
-every step is an explicit operator command.
+Do not run any of this until the build without the native backend is the
+one being released (`docker/Dockerfile` carries no Cello pin; apps run on
+the co-located hosted Noite, stack spec §6). Nothing here is automated
+on purpose: every step is an explicit operator command.
 
 ## What gets deleted, what stays
 
@@ -20,19 +20,17 @@ Live state (verified against `config.rs`, `compose.yaml`, `store/*`):
   `data_dir` + `"outer.sqlite"`).
 - Handoff flag: `/srv/outer/data/handoff` (`handoff.sh` `HANDOFF_FILE`,
   `handoff.rs` `FLAG` under the data dir).
-- Local fleet/work state, rebuilt from the bucket: everything else under
-  `/srv/outer/data` (fleet dirs `fleets/{slug}`, worktrees, mirrors,
-  caches). List first; keep the dir itself.
+- Everything else under `/srv/outer/data` (platform git mirrors and other
+  derived state; app fleets and builds are Noite's, in its own compose
+  project and bucket). List first; keep the dir itself.
 - Bucket `outer` (`OUTER_R2_BUCKET`, default `outer`): prefixes
-  `fleets/` (live app state + `fleets/{slug}--preview/` previews),
-  `git/` (repo WAL/bundles), `outer/state/` (snapshot `outer.sqlite.zst`
-  + `outer.sqlite.meta.json` + `owner.json` claim + `history/`),
-  `outer/backups/` (per-app D1 dumps under `outer/backups/{slug}/`),
-  `outer/exports/` (Pro code exports under `outer/exports/{slug}/`).
-  No other bucket is used by Outer itself.
-- Minted R2 credentials (default TTL 7 d, `OUTER_R2_CREDENTIAL_TTL_S`)
-  are orphaned by the wipe; stopping the container kills the fleets that
-  hold them, and the fresh boot mints new ones.
+  `outer/state/` (snapshot `outer.sqlite.zst` + `outer.sqlite.meta.json`
+  + `owner.json` claim + `history/` release backups),
+  `outer/exports/` (Pro code exports under `outer/exports/{slug}/`), and
+  the legacy native prefixes `fleets/`, `git/` and `outer/backups/`
+  (per-app D1 dumps) when present. No other bucket is used by Outer
+  itself. Noite's own bucket and project data are wiped separately
+  under `deploy/noite.compose.yaml`, not here.
 
 Kept untouched:
 
@@ -56,12 +54,12 @@ Kept untouched:
    Keep until the new prod has snapshotted + backed up once.
 3. Stop the world. Stop the compose service, and also `outer-next`, which a
    failed earlier handoff can leave running with the data mount and bucket
-   access. Stop here if any command fails:
+   access. (Noite's containers keep running; its projects are recreated on
+   the hosted stack separately.) Stop here if any command fails:
    ```
    docker compose --env-file /srv/outer/release.env -f /srv/outer/compose.yaml stop -t 900 outer
    docker stop -t 900 outer-next 2>/dev/null || true
    docker ps --filter name=outer --format '{{.Names}}'   # must print nothing
-   ps aux | grep '[c]ello'                               # must print nothing
    ```
 4. Wipe the bucket (`outer`, via the S3-compatible endpoint in
    `OUTER_R2_ENDPOINT`; `EP` = that endpoint, credentials from the
@@ -73,9 +71,7 @@ Kept untouched:
    done
    ```
 5. Wipe host state. Everything under `/srv/outer/data` is state or derived
-   from it: the DB, the handoff flag, `fleets/`, `work/`, `cache/`, `git/`
-   (repo mirrors), `maps/` (tenant sourcemaps), `checks/` (build scratch),
-   `examples/`, and `secret-sidecars/` (transient plaintext secret files).
+   from it: the DB, the handoff flag, and platform git mirrors/caches.
    Empty the directory itself; secrets (`/srv/outer/tls`, review-logins) and
    env live outside it:
    ```
@@ -83,7 +79,7 @@ Kept untouched:
    ls -A /srv/outer/data   # must print nothing
    ```
 
-6. Cut the code: from a clean tree at the renamed commit,
+6. Cut the code: from a clean tree at the release commit,
    `deploy/release.sh <ssh-target> --fresh-install`. The flag requires
    the remote DB to be absent (refuses if it exists) and skips the
    migration-checksum gate, which cannot read a prod DB that does not
@@ -95,8 +91,8 @@ Kept untouched:
    - `/health` + `/ready` (200 once the fresh DB and bucket answer; the
      first snapshot writes a fresh `owner.json` claim under `outer/state/`).
    - `docs` tool lists the `cello` spellings throughout; `outer check-config` clean.
-   - Create one scratch app, deploy, `GET /.well-known/cello/health`
-     (synthetic, no wake), stop the fleet, delete the app (exercises the
-     `fleets/`, `git/`, `outer/backups/`, `outer/exports/` delete paths),
-     confirm the bucket prefixes are empty again; delete the scratch data.
+   - Create one scratch app through MCP/console (hosted on Noite), deploy
+     it, load its page through the edge, then delete the app (exercises the
+     platform delete path); confirm the Outer bucket prefixes above are
+     empty again and the Noite project is gone.
    - Purge the Cloudflare cache for the test host if one was used.

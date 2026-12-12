@@ -69,10 +69,6 @@ pub(crate) fn tool_error(err: domains::DomainError, plans_url: &str) -> ToolErro
     }
 }
 
-fn cf(ctx: &Ctx<'_>) -> Option<crate::cloudflare::CustomHostnames> {
-    crate::cloudflare::CustomHostnames::from_purge(ctx.state.delete_cfg.cache_purge.as_ref())
-}
-
 fn domain_json(view: &domains::DomainView) -> Value {
     json!({
         "hostname": view.hostname,
@@ -250,72 +246,10 @@ pub(crate) async fn domain_data(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result
                 dns_help(v)
             ),
         };
-        return Ok(ok(summary, json!({"domains": out})));
+        Ok(ok(summary, json!({"domains": out})))
+    } else {
+        Err(ToolError::internal("the native backend was removed"))
     }
-    let view =
-        match domains::refresh_domain(&ctx.state.pool, cf(ctx).as_ref(), &ctx.state.domain, app)
-            .await
-        {
-            Ok(view) => Some(view),
-            Err(domains::DomainError::NotFound(_, _)) => None,
-            Err(domains::DomainError::Unavailable(_)) => {
-                match domains::list_domains(&ctx.state.pool, &ctx.state.domain, app).await {
-                    Ok(rows) => rows.into_iter().next(),
-                    Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
-                }
-            }
-            Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
-        };
-    let out: Vec<Value> = view.iter().map(domain_json).collect();
-    let summary = match view.as_ref() {
-        None => format!("{} has no custom domain.", app.slug),
-        Some(v) => format!(
-            "{}: {} ({}). {}",
-            app.slug,
-            v.hostname,
-            v.status,
-            dns_help(v)
-        ),
-    };
-    Ok(ok(summary, json!({"domains": out})))
-}
-
-async fn add_one(
-    ctx: &Ctx<'_>,
-    app: &crate::apps::App,
-    hostname: &str,
-) -> Result<Value, ToolError> {
-    if let Some(hosted) = settings::for_app(ctx.state, app).map_err(platform_err)? {
-        return set_hosted_domain(ctx, app, &hosted, hostname).await;
-    }
-    let plan = plan_of(&ctx.state.pool, &app.owner_id).await?;
-    let view = match domains::add_domain(
-        &ctx.state.pool,
-        cf(ctx).as_ref(),
-        &ctx.state.domain,
-        &ctx.state.apps_domain,
-        &plan,
-        app,
-        hostname,
-    )
-    .await
-    {
-        Ok(view) => view,
-        Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
-    };
-    // The POST may omit validation records, so one GET fills them in: the
-    // agent relays the full DNS setup word for word.
-    let summary = format!(
-        "{} now points at {} ({}). {}",
-        view.hostname,
-        app.slug,
-        view.status,
-        dns_help(&view)
-    );
-    Ok(ok(
-        summary.clone(),
-        json!({"domains": [domain_json(&view)], "user_message": summary}),
-    ))
 }
 
 async fn remove_one(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
@@ -336,28 +270,13 @@ async fn remove_one(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, Tool
             .await
             .map_err(platform_err)?;
         let message = format!("{hostname} no longer serves {}.", app.slug);
-        return Ok(ok(
+        Ok(ok(
             message.clone(),
             json!({"removed": hostname, "user_message": message}),
-        ));
+        ))
+    } else {
+        Err(ToolError::internal("the native backend was removed"))
     }
-    let hostname = match domains::remove_domain(
-        &ctx.state.pool,
-        cf(ctx).as_ref(),
-        ctx.state.delete_cfg.cache_purge.as_ref(),
-        app,
-        None,
-    )
-    .await
-    {
-        Ok(hostname) => hostname,
-        Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
-    };
-    let message = format!("{hostname} no longer serves {}.", app.slug);
-    Ok(ok(
-        message.clone(),
-        json!({"removed": hostname, "user_message": message}),
-    ))
 }
 
 pub async fn set_domain(input: SetDomainInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
@@ -373,32 +292,7 @@ pub async fn set_domain(input: SetDomainInput, ctx: &Ctx<'_>) -> Result<Value, T
     if let Some(hosted) = settings::for_app(ctx.state, &app).map_err(platform_err)? {
         return set_hosted_domain(ctx, &app, &hosted, &hostname).await;
     }
-    // One domain per app: a string while a different hostname is set is
-    // refused before anything is applied — set null first.
-    let current =
-        match domains::refresh_domain(&ctx.state.pool, cf(ctx).as_ref(), &ctx.state.domain, &app)
-            .await
-        {
-            Ok(view) => Some(view),
-            Err(domains::DomainError::NotFound(_, _)) => None,
-            Err(domains::DomainError::Unavailable(_)) => {
-                match domains::list_domains(&ctx.state.pool, &ctx.state.domain, &app).await {
-                    Ok(rows) => rows.into_iter().next(),
-                    Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
-                }
-            }
-            Err(err) => return Err(tool_error(err, &ctx.state.plans_url())),
-        };
-    if let Some(view) = current {
-        if view.hostname != hostname {
-            return Err(ToolError::invalid_argument(format!(
-                "{} already serves {:?}: set hostname to null first to remove it, then add {:?}",
-                app.slug, view.hostname, hostname
-            )));
-        }
-        return domain_data(ctx, &app).await;
-    }
-    add_one(ctx, &app, &hostname).await
+    Err(ToolError::internal("the native backend was removed"))
 }
 
 #[cfg(test)]

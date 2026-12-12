@@ -877,7 +877,7 @@ async fn api_app(
         .into_response()
 }
 
-/// Parse the console logs query into a validated [`LogFilter`](crate::observe::logs::LogFilter)
+/// Parse the console logs query into a validated [`LogFilter`](crate::platform::observe::LogFilter)
 /// plus cursor. Bounds: `q` at most 200 chars, `limit` 1–500, `stream` one
 /// of `stdout|stderr`, `level` one of `error|warn|info`, `from`/`to` unix
 /// milliseconds, `before` a seq cursor for `Load older`. Anything else is
@@ -887,13 +887,13 @@ pub(crate) fn logs_query(
     query: &HashMap<String, String>,
 ) -> Result<
     (
-        crate::observe::logs::LogFilter,
-        crate::observe::logs::LogCursor,
+        crate::platform::observe::LogFilter,
+        crate::platform::observe::LogCursor,
         usize,
     ),
     Box<Response>,
 > {
-    use crate::observe::logs::{LogCursor, LogFilter};
+    use crate::platform::observe::{LogCursor, LogFilter};
     let bad =
         |message: &str| Box::new(nostore_json(StatusCode::BAD_REQUEST, "bad_filter", message));
     let q = match query.get("q") {
@@ -1180,14 +1180,9 @@ async fn api_secrets(
                 .map(|s| json!({"name": s.name, "updated_at": s.updated_at}))
                 .collect::<Vec<_>>()
         }),
-        Ok(None) => crate::secrets::list(&mcp.pool, &app.id)
-            .await
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|s| json!({"name": s.name, "updated_at": s.updated_at}))
-                    .collect::<Vec<_>>()
-            })
-            .map_err(crate::platform::PlatformError::Internal),
+        Ok(None) => Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
+            "the native backend was removed"
+        ))),
         Err(err) => Err(err),
     };
     match rows {

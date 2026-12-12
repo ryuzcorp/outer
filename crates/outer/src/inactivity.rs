@@ -540,7 +540,6 @@ mod tests {
                 delete_cfg: crate::apps::delete::DeleteConfig {
                     data_dir,
                     apps_domain: "outer.now".to_string(),
-                    cache_purge: None,
                 },
                 noite: None,
             },

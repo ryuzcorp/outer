@@ -5,6 +5,130 @@ use crate::{apps::App, mcp::McpState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// Most grouped issues one page carries (console errors + MCP `app_errors`).
+pub const MAX_ISSUES: usize = 50;
+
+/// Largest bulk-triage request the console accepts.
+pub const MAX_BULK_TRIAGE: usize = 100;
+
+/// One grouped issue of an app, newest first (hosted telemetry shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issue {
+    pub fingerprint: String,
+    pub message: String,
+    pub frame: Option<String>,
+    pub count: i64,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub status: String,
+    /// `server` or `browser` (the page beacon).
+    pub source: String,
+    pub resolved_at: Option<i64>,
+}
+
+/// One log line; `ts` is unix seconds in storage. [`LogLine::to_json`] is
+/// the console API boundary and emits milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub seq: u64,
+    pub ts: i64,
+    pub stream: String,
+    pub line: String,
+    pub fingerprint: Option<String>,
+    pub mapped: Option<String>,
+}
+
+impl LogLine {
+    pub fn to_json(&self) -> Value {
+        let mut out = json!({"seq": self.seq, "ts": self.ts.saturating_mul(1000), "stream": self.stream, "line": self.line});
+        if let Some(fp) = &self.fingerprint {
+            out["fingerprint"] = json!(fp);
+        }
+        if let Some(mapped) = &self.mapped {
+            out["mapped"] = json!(mapped);
+        }
+        out
+    }
+}
+
+/// Server-side log filter (console Logs view). Everything is optional;
+/// every bound is checked at the HTTP edge.
+#[derive(Debug, Clone, Default)]
+pub struct LogFilter {
+    pub q: Option<String>,
+    pub stream: Option<String>,
+    pub level: Option<String>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+/// What log reads page on: forward from `since`, backward from `before`,
+/// or the newest tail.
+#[derive(Debug, Clone, Copy)]
+pub enum LogCursor {
+    Since(u64),
+    Before(u64),
+    Tail,
+}
+
+/// One per-hour point of the console metrics view.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HourBucket {
+    pub hour: i64,
+    pub requests: i64,
+    pub s4xx: i64,
+    pub s5xx: i64,
+}
+
+/// One top path of the console metrics view.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PathStat {
+    pub path: String,
+    pub requests: i64,
+    pub s5xx: i64,
+}
+
+/// One top entry of a traffic dimension.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrafficEntry {
+    pub key: String,
+    pub pageviews: i64,
+    pub visitors: i64,
+}
+
+/// The six per-dimension top lists of the traffic view.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrafficTop {
+    pub page: Vec<TrafficEntry>,
+    pub referrer: Vec<TrafficEntry>,
+    pub utm_source: Vec<TrafficEntry>,
+    pub country: Vec<TrafficEntry>,
+    pub device: Vec<TrafficEntry>,
+    pub browser: Vec<TrafficEntry>,
+}
+
+/// Script-free visitor analytics over the window.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrafficSummary {
+    pub pageviews: i64,
+    pub visitors: i64,
+    pub top: TrafficTop,
+}
+
+/// The console metrics summary over the window (hosted telemetry shape).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Summary {
+    pub requests: i64,
+    pub visitors: i64,
+    pub s4xx: i64,
+    pub s5xx: i64,
+    pub p50_ms: u64,
+    pub p95_ms: u64,
+    pub buckets: Vec<HourBucket>,
+    pub top_paths: Vec<PathStat>,
+    pub traffic: TrafficSummary,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostedIssue {
@@ -21,14 +145,14 @@ struct HostedIssue {
 }
 
 impl HostedIssue {
-    fn into_issue(self) -> crate::observe::logs::Issue {
+    fn into_issue(self) -> crate::platform::observe::Issue {
         // On regression Noite's status stamp is the new occurrence, not
         // the prior resolution. Don't present it as a resolution date.
         let resolved_at = self
             .status_at_us
             .filter(|_| self.status != "open")
             .map(|us| us / 1000);
-        crate::observe::logs::Issue {
+        crate::platform::observe::Issue {
             fingerprint: self.fingerprint,
             message: self.message,
             frame: (!self.culprit.is_empty()).then_some(self.culprit),
@@ -82,7 +206,7 @@ impl Overview {
         })
     }
 
-    pub(crate) fn into_issues(self) -> (Vec<crate::observe::logs::Issue>, i64) {
+    pub(crate) fn into_issues(self) -> (Vec<crate::platform::observe::Issue>, i64) {
         (
             self.issues
                 .into_iter()
@@ -135,7 +259,7 @@ pub(crate) async fn overview(
         query.finish()
     };
     let mut page: Overview = read(backend, &suffix, label).await?;
-    page.issues.truncate(crate::observe::logs::MAX_ISSUES);
+    page.issues.truncate(crate::platform::observe::MAX_ISSUES);
     Ok(page)
 }
 
@@ -247,8 +371,8 @@ struct HostedLogEntry {
 }
 
 impl HostedLogEntry {
-    fn into_line(self) -> crate::observe::logs::LogLine {
-        crate::observe::logs::LogLine {
+    fn into_line(self) -> crate::platform::observe::LogLine {
+        crate::platform::observe::LogLine {
             seq: self.seq.max(0) as u64,
             // Native storage and the MCP shape carry unix seconds;
             // `LogLine::to_json` widens back to ms for the console.
@@ -267,12 +391,12 @@ impl HostedLogEntry {
 /// oldest first either way.
 pub(crate) async fn log_entries(
     backend: &data::NoiteBackend,
-    filter: &crate::observe::logs::LogFilter,
-    cursor: crate::observe::logs::LogCursor,
+    filter: &crate::platform::observe::LogFilter,
+    cursor: crate::platform::observe::LogCursor,
     limit: usize,
     label: &str,
-) -> Result<Vec<crate::observe::logs::LogLine>, PlatformError> {
-    use crate::observe::logs::LogCursor;
+) -> Result<Vec<crate::platform::observe::LogLine>, PlatformError> {
+    use crate::platform::observe::LogCursor;
     let suffix = {
         let mut query = url::form_urlencoded::Serializer::for_suffix(String::from("?"), 1);
         match cursor {
@@ -313,7 +437,7 @@ pub(crate) async fn log_entries(
 }
 
 /// Noite's `metrics/summary` wire shape (`camelCase`); converted field by
-/// field into Outer's native [`crate::observe::metrics::Summary`] so both
+/// field into Outer's native [`crate::platform::observe::Summary`] so both
 /// surfaces keep serving byte-identical JSON.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -376,10 +500,12 @@ struct HostedTrafficSummary {
     top: HostedTrafficTop,
 }
 
-fn traffic_entries(entries: Vec<HostedTrafficEntry>) -> Vec<crate::observe::metrics::TrafficEntry> {
+fn traffic_entries(
+    entries: Vec<HostedTrafficEntry>,
+) -> Vec<crate::platform::observe::TrafficEntry> {
     entries
         .into_iter()
-        .map(|e| crate::observe::metrics::TrafficEntry {
+        .map(|e| crate::platform::observe::TrafficEntry {
             key: e.key,
             pageviews: e.pageviews,
             visitors: e.visitors,
@@ -388,8 +514,8 @@ fn traffic_entries(entries: Vec<HostedTrafficEntry>) -> Vec<crate::observe::metr
 }
 
 impl HostedSummary {
-    fn into_summary(self) -> crate::observe::metrics::Summary {
-        crate::observe::metrics::Summary {
+    fn into_summary(self) -> crate::platform::observe::Summary {
+        crate::platform::observe::Summary {
             requests: self.requests,
             visitors: self.visitors,
             s4xx: self.s4xx,
@@ -399,7 +525,7 @@ impl HostedSummary {
             buckets: self
                 .buckets
                 .into_iter()
-                .map(|b| crate::observe::metrics::HourBucket {
+                .map(|b| crate::platform::observe::HourBucket {
                     hour: b.hour,
                     requests: b.requests,
                     s4xx: b.s4xx,
@@ -409,16 +535,16 @@ impl HostedSummary {
             top_paths: self
                 .top_paths
                 .into_iter()
-                .map(|p| crate::observe::metrics::PathStat {
+                .map(|p| crate::platform::observe::PathStat {
                     path: p.path,
                     requests: p.requests,
                     s5xx: p.s5xx,
                 })
                 .collect(),
-            traffic: crate::observe::metrics::TrafficSummary {
+            traffic: crate::platform::observe::TrafficSummary {
                 pageviews: self.traffic.pageviews,
                 visitors: self.traffic.visitors,
-                top: crate::observe::metrics::TrafficTop {
+                top: crate::platform::observe::TrafficTop {
                     page: traffic_entries(self.traffic.top.page),
                     referrer: traffic_entries(self.traffic.top.referrer),
                     utm_source: traffic_entries(self.traffic.top.utm_source),
@@ -437,7 +563,7 @@ pub(crate) async fn metrics_summary(
     backend: &data::NoiteBackend,
     hours: i64,
     label: &str,
-) -> Result<crate::observe::metrics::Summary, PlatformError> {
+) -> Result<crate::platform::observe::Summary, PlatformError> {
     let summary: HostedSummary = read_path(
         backend,
         &format!("metrics/summary?hours={hours}"),

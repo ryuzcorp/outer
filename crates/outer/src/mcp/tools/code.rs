@@ -464,7 +464,7 @@ async fn list_branch(
         Some(prefix)
     };
     if let Some(prefix) = prefix {
-        crate::git::local::validate_read_path(prefix)
+        crate::platform::git::local::validate_read_path(prefix)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
     if let Some(rev) = input.sha.as_deref() {
@@ -529,11 +529,10 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
         .await
         .map(|listing| listing.sha)
         .map_err(|e| match &e {
-            // The tree call resolves the rev exactly like `resolve_rev`
-            // did: an unknown sha is the caller's bug, and an empty repo
+            // An unknown sha is the caller's bug, and an empty repo
             // names the missing commits.
             crate::platform::PlatformError::Internal(err)
-                if crate::git::local::is_unknown_rev(err) =>
+                if crate::platform::git::local::is_unknown_rev(err) =>
             {
                 ToolError::not_found("unknown commit")
             }
@@ -670,7 +669,7 @@ async fn read_one(
             "symbol cannot be combined with start_line/end_line".to_string(),
         ));
     }
-    if let Err(e) = crate::git::local::validate_read_path(&entry.path) {
+    if let Err(e) = crate::platform::git::local::validate_read_path(&entry.path) {
         return Err(("invalid_argument", e.to_string()));
     }
     let content = backend
@@ -687,7 +686,7 @@ async fn read_one(
                 "{} is {} bytes, over the {}-byte read cap",
                 entry.path,
                 content.size,
-                crate::git::local::MAX_READ_BYTES
+                crate::platform::git::local::MAX_READ_BYTES
             ),
         ));
     }
@@ -706,7 +705,7 @@ async fn read_one(
     let total = text.lines().count() as u64;
     let blob = content.blob;
     if let Some(symbol) = entry.symbol.as_deref() {
-        let decl = crate::git::symbol::extract_symbol(&entry.path, &text, symbol)
+        let decl = crate::platform::git::symbol::extract_symbol(&entry.path, &text, symbol)
             .map_err(|e| ("invalid_argument", e.to_string()))?;
         let numbered = number_lines(&text, decl.start_line, decl.end_line);
         let file = json!({
@@ -797,7 +796,7 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
         paths: input.paths.clone().unwrap_or_default(),
         include_generated: input.include_generated.unwrap_or(false),
         context,
-        limit: crate::git::local::MAX_GREP_MATCHES,
+        limit: crate::platform::git::local::MAX_GREP_MATCHES,
     };
     let results = backend
         .search(None, &input.query, &opts, super::MCP_READ_LABEL)
@@ -820,8 +819,7 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
             }
             _ => super::platform_err(e),
         })?;
-    // Regroup the flat hits by file, in order — the shape `grep_search`
-    // used to return.
+    // Regroup the flat hits by file, in order.
     let mut files: Vec<(String, Vec<crate::platform::SearchHit>)> = Vec::new();
     for hit in results.hits {
         match files.last_mut() {
@@ -901,7 +899,7 @@ async fn search_symbol(
         {
             if !content.truncated && !content.binary && !content.bytes.contains(&0) {
                 if let Ok(text) = String::from_utf8(content.bytes) {
-                    if let Ok(decls) = crate::git::symbol::top_level_decls(path, &text) {
+                    if let Ok(decls) = crate::platform::git::symbol::top_level_decls(path, &text) {
                         decl_lines = decls
                             .iter()
                             .filter(|d| same(&d.name))
@@ -1397,7 +1395,7 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
     }
     let (app, _) = visible_app(ctx, &input.app).await?;
     if let Some(path) = input.path.as_deref() {
-        crate::git::local::validate_read_path(path)
+        crate::platform::git::local::validate_read_path(path)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
     let backend = super::backend_for(ctx, &app)?;
@@ -1474,7 +1472,7 @@ async fn show_commit_data(
     let (app, _) = visible_app(ctx, slug).await?;
     check_rev("sha", sha)?;
     for path in &paths {
-        crate::git::local::validate_read_path(path)
+        crate::platform::git::local::validate_read_path(path)
             .map_err(|e| ToolError::invalid_argument(e.to_string()))?;
     }
     let backend = super::backend_for(ctx, &app)?;

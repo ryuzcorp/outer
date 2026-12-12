@@ -7,11 +7,13 @@
 //! [`backend_for`], which refuses a native row or a missing client
 //! instead of falling back to a local implementation.
 
+pub mod artifact;
 pub mod commit;
 pub mod data;
 pub mod edge;
 pub mod edge_client;
 pub mod edge_connector;
+pub mod git;
 pub mod ingress;
 pub mod noite;
 #[cfg(test)]
@@ -118,8 +120,7 @@ pub struct TreeListing {
 /// `expect_blob` pin the write path takes back), the size, whether the
 /// server cut the blob at its read cap (bytes are then empty), whether it
 /// is binary, and the raw bytes. Text callers detect binary through
-/// `binary` (set by Noite) or the NUL scan (native, same as today) and
-/// decode UTF-8 themselves, exactly like the local `read_blob` callers do.
+/// `binary` (set by Noite) or the NUL scan and decode UTF-8 themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileContent {
     pub sha: String,
@@ -884,14 +885,14 @@ pub async fn seed_hosted_project(
     message: &str,
 ) -> anyhow::Result<String> {
     use crate::platform::commit::{FileWrite, WriteBody};
-    let files = crate::git::commit::collect_dir(seed_dir)?;
+    let files = crate::platform::git::commit::collect_dir(seed_dir)?;
     anyhow::ensure!(!files.is_empty(), "the template seed has no files");
     // Batch conservatively under the 25 MiB decoded cap: base64 inflates a
     // put by ~4/3, so 18 MiB of decoded bytes stays under Noite's 40 MiB
     // commit body even when every file is binary.
     const BATCH_BYTES: usize = 18 * 1024 * 1024;
-    let mut batches: Vec<Vec<crate::git::commit::RawFile>> = Vec::new();
-    let mut batch: Vec<crate::git::commit::RawFile> = Vec::new();
+    let mut batches: Vec<Vec<crate::platform::git::commit::RawFile>> = Vec::new();
+    let mut batch: Vec<crate::platform::git::commit::RawFile> = Vec::new();
     let mut batch_bytes = 0usize;
     for file in files {
         if !batch.is_empty() && (batch.len() >= 100 || batch_bytes + file.bytes.len() > BATCH_BYTES)

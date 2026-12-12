@@ -1368,9 +1368,9 @@ async fn write_check(
 ///
 /// | from → to | verdict | effects |
 /// | --- | --- | --- |
-/// | `ok` → `held` | Hold | purge, owner email |
-/// | `ok` → `suspended` | Suspend | stop, purge, owner email |
-/// | `held` → `ok` | Pass, native only | purge, owner email |
+/// | `ok` → `held` | Hold | owner email |
+/// | `ok` → `suspended` | Suspend | stop, owner email |
+/// | `held` → `ok` | Pass, native only | owner email |
 ///
 /// Anything else is a no-op: a suspended app never lifts by crawl (admin
 /// only), a held app stays held on Queue/Hold/Suspend/Error, and emails fire
@@ -1417,10 +1417,10 @@ async fn current_state(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option
 
 /// The native lift edge (`held → ok`): a crawl of the held app's own fleet
 /// came back clean. The CAS keeps a concurrent admin action authoritative;
-/// the edge purge drops the cached held page, and the owner gets one short
-/// mail. Suspended apps never take this edge (spec §15.2: an admin restores
-/// them), and a hosted app never takes it either: the caller only reaches
-/// here for a native row, because a hosted crawl cannot see behind the edge.
+/// and the owner gets one short mail. Suspended apps never take this edge
+/// (spec §15.2: an admin restores them), and a hosted app never takes it
+/// either: the caller only reaches here for a native row, because a hosted
+/// crawl cannot see behind the edge.
 async fn hold_lift(pool: &SqlitePool, app: &App) -> anyhow::Result<CrawlEffects> {
     let done = sqlx::query(
         "UPDATE app SET moderation_state = 'ok' WHERE id = ?1 AND moderation_state = 'held'",
@@ -1606,7 +1606,7 @@ pub async fn due_apps(pool: &SqlitePool, cfg: &CrawlConfig, now: i64) -> anyhow:
 }
 
 /// One sweep tick: crawl every due app, apply each verdict's effects
-/// (fleet stop, edge purge, owner email). Returns the apps crawled.
+/// (owner email; state travels through the hosted policy reconcile).
 pub async fn sweep_once(deps: &SweepDeps) -> anyhow::Result<Vec<(String, CrawlVerdict)>> {
     let now = crate::apps::now_ms();
     let mut done = Vec::new();
@@ -1681,13 +1681,12 @@ pub async fn prepare_deploy_crawl(pool: &SqlitePool, app: &App) -> App {
     }
 }
 
-/// What performing a crawl's side effects needs: the mailbox, the fleet
-/// handle and the edge. Shared by the sweep and the proxy's report path.
+/// What performing a crawl's side effects needs: the mailbox and the
+/// apps domain. Shared by the sweep and the proxy's report path.
 #[derive(Clone)]
 pub struct EffectDeps {
     pub sender: crate::auth::EmailSender,
     pub apps_domain: String,
-    pub purge: Option<crate::cloudflare::CachePurge>,
 }
 
 /// Everything one sweep tick needs: explicit dependencies, no globals.
@@ -2449,8 +2448,7 @@ mod tests {
     }
 
     /// The lift edge (spec §15.2): a clean crawl of a held app puts it back
-    /// to `ok`, purges the edge (the held page is cached) and mails the
-    /// owner once.
+    /// to `ok` and mails the owner once.
     #[tokio::test]
     async fn held_app_lifts_on_a_clean_crawl() {
         let (_dir, pool) = test_pool().await;

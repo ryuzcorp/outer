@@ -1,25 +1,15 @@
-//! MCP drafts (spec §1.5): staged changes that survive restarts.
+//! MCP draft shapes (spec §1.5): staged changes that survive restarts.
 //!
 //! A draft is per account per app: the ops (the full `commit` shapes,
-//! [`CommitChanges`]) plus the main head they were staged against, stored in
-//! the `draft` table so they survive restarts.
-//!
-//! Staging validates exactly like `commit`: the merged ops become a
-//! [`CommitRequest`] and run [`validate_request`] plus [`apply_changes`]
-//! against the current head, so a later `ship` cannot fail on shapes, stale
-//! blobs, ranges or patch rejects. Building the draft tree (for `diff_draft`,
-//! `check` and the `ship` rebase check) runs the same two functions against
-//! any head and commits the result with [`build_commit`] — the same code
-//! `commit_to_ref` runs, minus formatting, the gate and the publish. The
-//! draft tree is a dangling commit, never a ref, so mirror rehydrates simply
-//! drop it and it is rebuilt from the stored ops.
+//! [`CommitChanges`]) plus the main head they were staged against, stored
+//! in the `draft` table so they survive restarts. This module holds only
+//! the shapes and their fold/merge rules; staging itself happens against
+//! Noite's draft refs in `mcp::tools::drafts` (stack spec §4.6), and the
+//! old local-tree validation (`check_ops`/`build_draft_commit` against a
+//! bare mirror) was deleted with the native backend.
 
-use std::path::Path;
-
-use super::commit::{apply_changes, build_commit, validate_request};
 use crate::platform::commit::{
-    Author, CommitChanges, CommitError, CommitRequest, Edit, FileWrite, Insert, LineEdit, Move,
-    WriteBody,
+    CommitChanges, CommitError, Edit, FileWrite, Insert, LineEdit, Move, WriteBody,
 };
 
 /// One staged full-file write: exactly one of `content`, `base64`.
@@ -201,93 +191,27 @@ impl DraftOps {
     }
 }
 
-/// The stored row: the base head plus the staged ops.
-#[derive(Debug, Clone)]
-pub struct Draft {
-    pub base_sha: String,
-    pub ops: DraftOps,
-}
-
-/// Build the [`CommitRequest`] staging validates and the draft tree applies.
-/// The message is never published (the draft tree is dangling); the author
-/// seeds the commit-tree environment.
-fn to_request(ops: DraftOps, author: &Author) -> Result<CommitRequest, CommitError> {
-    Ok(CommitRequest {
-        message: "draft".to_string(),
-        base: None,
-        changes: ops.into_changes()?,
-        author: author.clone(),
-    })
-}
-
-/// Validate staged ops exactly like `commit` (shapes, caps, blob ids) and
-/// apply them against `base` without building anything: `stage` runs this,
-/// so whatever it stores, `ship` can commit.
-pub async fn check_ops(
-    bare: &Path,
-    base: &str,
-    ops: DraftOps,
-    author: &Author,
-) -> Result<(), CommitError> {
-    let req = to_request(ops, author)?;
-    let (_, mut files) = validate_request(&req)?;
-    let mut deletes = req.changes.deletes.clone();
-    let mut moves = req.changes.moves.clone();
-    apply_changes(
-        bare,
-        Some(base),
-        &req.changes,
-        &mut files,
-        &mut deletes,
-        &mut moves,
-    )
-    .await
-}
-
-/// Build the draft tree on `base` and return a dangling commit parented on
-/// it (no ref is touched). Applying against the current head is the rebase
-/// check: it succeeds exactly when the staged ops still apply cleanly.
-pub async fn build_draft_commit(
-    bare: &Path,
-    base: &str,
-    ops: DraftOps,
-    author: &Author,
-) -> Result<String, CommitError> {
-    let req = to_request(ops, author)?;
-    let (message, mut files) = validate_request(&req)?;
-    let mut deletes = req.changes.deletes.clone();
-    let mut moves = req.changes.moves.clone();
-    apply_changes(
-        bare,
-        Some(base),
-        &req.changes,
-        &mut files,
-        &mut deletes,
-        &mut moves,
-    )
-    .await?;
-    build_commit(
-        bare,
-        Some(base),
-        &req.author,
-        &message,
-        &files,
-        &moves,
-        &deletes,
-    )
-    .await
-    .map_err(CommitError::Internal)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::commit::validate_request;
     use super::*;
+    use crate::platform::commit::{Author, CommitRequest};
 
     fn author() -> Author {
         Author {
             name: "test".to_string(),
             email: "test@example.com".to_string(),
         }
+    }
+
+    /// Build the [`CommitRequest`] the merged ops validate as.
+    fn to_request(ops: DraftOps, author: &Author) -> Result<CommitRequest, CommitError> {
+        Ok(CommitRequest {
+            message: "draft".to_string(),
+            base: None,
+            changes: ops.into_changes()?,
+            author: author.clone(),
+        })
     }
 
     fn ops_write(path: &str, content: &str) -> DraftOps {

@@ -2,11 +2,11 @@
 //!
 //! `downgrade_account` (in `super`) owns the `user`-row transition; this
 //! module owns the 30-day stopped-app retention with its day-23 warning
-//! mail. Custom-domain stripping is not done here: the plan downgrade keeps
-//! every `app_domain` row in its transaction and runs the per-domain
-//! `strip_domains_for_demotion` after the commit (warn-only), so a
-//! Cloudflare or fence failure leaves the row and claim for a later retry
-//! instead of an unledgered remote delete.
+//! mail. Custom domains are not stripped here: the plan downgrade marks
+//! every hosted app demote-domains in its transaction
+//! (`platform::policy::mark_owner`), and the policy reconcile removes
+//! the Noite claims after the commit, so a Noite failure leaves the
+//! claim for the sweep to retry instead of an unledgered remote delete.
 //!
 //! The visitor gate (`access_mode`) is deliberately untouched: removing it
 //! would expose a private app, so a gated app stays gated and the owner can

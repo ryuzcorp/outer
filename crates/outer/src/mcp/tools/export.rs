@@ -8,9 +8,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{check_rev, ok, owner_app, Ctx};
-use crate::git::export;
 use crate::mcp::error::ToolError;
 use crate::mcp::McpState;
+use crate::platform::git::export;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ExportCodeInput {
@@ -47,7 +47,9 @@ pub(crate) async fn export_for_owner(
             "{} has no commits yet; nothing to export",
             app.slug
         )),
-        crate::platform::PlatformError::Internal(err) if crate::git::local::is_unknown_rev(err) => {
+        crate::platform::PlatformError::Internal(err)
+            if crate::platform::git::local::is_unknown_rev(err) =>
+        {
             ToolError::invalid_argument(format!("{rev:?} is not a commit on {}", app.slug))
         }
         _ => super::platform_err(e),

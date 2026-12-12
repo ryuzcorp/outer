@@ -23,7 +23,6 @@
 //! inactive (and is removed best-effort): a crashed release heals itself
 //! instead of refusing deploys forever. Recovery is `rm /data/handoff`.
 //!
-//! [`fail_interrupted`]: crate::deploy::fail_interrupted
 
 use anyhow::Context as _;
 use std::future::Future;
@@ -114,9 +113,7 @@ pub fn is_active(data_dir: &Path) -> bool {
 
 /// Deploy rows no terminal state has claimed (`queued`, `building`,
 /// `reviewing`, `deploying`, or any future non-terminal state): the same
-/// predicate [`fail_interrupted`] closes, inverted.
-///
-/// [`fail_interrupted`]: crate::deploy::fail_interrupted
+/// predicate that closes interrupted deploys, inverted.
 pub async fn in_flight(pool: &SqlitePool) -> anyhow::Result<u64> {
     let (count,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM deploy WHERE status NOT IN ('success', 'failed', 'blocked')",

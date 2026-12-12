@@ -20,14 +20,35 @@ use crate::apps;
 use crate::auth::limits;
 use crate::config::CrawlConfig;
 use crate::http::client_ip::{cf_connecting_ip, client_ip};
-use crate::look_tokens::{LookTokens, LOOK_HEADER};
 use crate::moderation::crawl::{self, EffectDeps};
 use crate::moderation::JevClient;
-use crate::observe::logs;
-use crate::observe::metrics::{
-    browser_of, country_of, device_of, is_bot_ua, referrer_of, truncate_bytes, utm_source_of,
-    MetricsAgg, PageviewDims, MAX_TRAFFIC_KEY_BYTES,
-};
+/// Substrings marking a bot or a non-browser fetch for the telemetry
+/// beacon. Matched case-insensitively; an empty UA is a bot too.
+const BOT_MARKERS: &[&str] = &[
+    "bot",
+    "crawl",
+    "spider",
+    "slurp",
+    "headless",
+    "lighthouse",
+    "preview",
+    "curl",
+    "wget",
+    "python-requests",
+    "go-http-client",
+    "httpclient",
+];
+
+fn is_bot_ua(user_agent: Option<&str>) -> bool {
+    let Some(ua) = user_agent else {
+        return true;
+    };
+    if ua.is_empty() {
+        return true;
+    }
+    let lower = ua.to_ascii_lowercase();
+    BOT_MARKERS.iter().any(|marker| lower.contains(marker))
+}
 /// other than the platform host.
 #[derive(Clone)]
 pub struct ProxyState {
@@ -44,13 +65,6 @@ pub struct ProxyState {
     /// Last `touch_request` write per app: `touch_request` writes at most
     /// [`TOUCH_EVERY_MS`] often per app.
     pub last_touch_ms: Arc<Mutex<HashMap<String, i64>>>,
-    /// Per-app request metrics (spec §13): owned here, flushed to SQLite by
-    /// the sweep task. Cloning shares the same counters, never global.
-    pub metrics: MetricsAgg,
-    /// Single-use console-capture tokens `look_at_app` mints: only a live
-    /// token for the request's own host arms the recorder injection below.
-    /// Shared with the MCP state, never global.
-    pub look_tokens: LookTokens,
     /// After-live moderation hooks (spec §15.2): the Jev client, crawl
     /// config and effect deps the `/.outer/report` path crawls with.
     /// `None` on localhost dev without the Cloudflare pair and in tests
@@ -96,20 +110,13 @@ pub struct ProxyState {
 impl ProxyState {
     /// Build the per-state upstream client and the per-state touch-throttle
     /// map alongside the state the integration owner already mounts.
-    pub fn new(
-        pool: sqlx::SqlitePool,
-        apps_domain: String,
-        behind_tunnel: bool,
-        metrics: MetricsAgg,
-    ) -> Self {
+    pub fn new(pool: sqlx::SqlitePool, apps_domain: String, behind_tunnel: bool) -> Self {
         Self {
             pool,
             apps_domain: apps_domain.clone(),
             behind_tunnel,
             edge_client: None,
             last_touch_ms: Arc::new(Mutex::new(HashMap::new())),
-            metrics,
-            look_tokens: LookTokens::new(),
             crawl_hooks: None,
             access_key: None,
             age_key: None,
@@ -223,17 +230,10 @@ impl ProxyState {
         self
     }
 
-    /// Wire the after-live moderation hooks (the integration owner calls this
-    /// once, like [`ProxyState::with_look_tokens`]).
+    /// Wire the after-live moderation hooks (the integration owner calls
+    /// this once, like [`ProxyState::with_access_key`]).
     pub fn with_crawl_hooks(mut self, hooks: CrawlHooks) -> Self {
         self.crawl_hooks = Some(hooks);
-        self
-    }
-
-    /// Share one console-capture token table with the MCP state (the
-    /// integration owner calls this once; tests that need tokens do too).
-    pub fn with_look_tokens(mut self, look_tokens: LookTokens) -> Self {
-        self.look_tokens = look_tokens;
         self
     }
 }
@@ -466,9 +466,8 @@ async fn forward_to_edge(
         if matches!(name.as_str(), "cf-connecting-ip" | "x-real-ip") {
             continue;
         }
-        if name.as_str() == LOOK_HEADER {
-            continue;
-        }
+        // `X-Noite-Look` is deliberately not stripped: Noite's edge is
+        // its only reader, and it must reach the edge untouched.
         if (is_hop_by_hop(name.as_str()) || nominated.iter().any(|t| t == name.as_str()))
             && !(upgrade
                 && (*name == axum::http::header::UPGRADE
@@ -641,36 +640,6 @@ fn origin_host_matches(origin: &str, bare_host: &str) -> bool {
     strip_port(authority).eq_ignore_ascii_case(bare_host)
 }
 
-/// Strip `?...` and `#...` off every URL-looking token (anything holding
-/// `://`): ids and tokens in messages and stacks must never carry the
-/// query or fragment.
-fn scrub_url_query(text: &str) -> String {
-    text.split_whitespace()
-        .map(|token| {
-            if !token.contains("://") && !token.starts_with('/') {
-                return token;
-            }
-            match token.find(|c| ['?', '#'].contains(&c)) {
-                Some(cut) => &token[..cut],
-                None => token,
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Keep the first `max` characters (never splitting mid-character).
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
-}
-
 /// `POST /_outer/b`: the browser telemetry beacon. Answered by the proxy,
 /// never forwarded, never metered. Returns 204 on every success path
 /// (recorded or dropped); 403 on a foreign origin, 401 on a gated app
@@ -782,69 +751,10 @@ async fn beacon_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
         Ok(event) => event,
         Err(_) => return text(StatusCode::BAD_REQUEST, "bad beacon"),
     };
-    match event.get("type").and_then(|kind| kind.as_str()) {
-        Some("error") => {
-            let message = event
-                .get("message")
-                .and_then(|message| message.as_str())
-                .unwrap_or("unknown error");
-            let message = truncate_chars(&scrub_url_query(message), 1000);
-            let frame = event
-                .get("stack")
-                .and_then(|stack| stack.as_str())
-                .map(|stack| truncate_chars(&scrub_url_query(stack), 4000));
-            if let Err(err) =
-                logs::record_browser_error(&state.pool, &app.id, &message, frame.as_deref(), now)
-                    .await
-            {
-                tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "browser error record failed");
-                return text(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-            }
-            beacon_no_content()
-        }
-        Some("pageview") => {
-            let path = event
-                .get("path")
-                .and_then(|path| path.as_str())
-                .unwrap_or("");
-            if !path.starts_with('/') {
-                return beacon_no_content();
-            }
-            let page = path.split(['?', '#']).next().unwrap_or("");
-            if page.is_empty()
-                || page == "/_outer"
-                || page.starts_with("/_outer/")
-                || page == "/.well-known/cello/health"
-            {
-                return beacon_no_content();
-            }
-            let referrer = referrer_of(
-                event
-                    .get("referrer")
-                    .and_then(|referrer| referrer.as_str())
-                    .filter(|referrer| !referrer.is_empty()),
-                &bare,
-            );
-            let ua = user_agent.unwrap_or("");
-            let dims = PageviewDims {
-                page: truncate_bytes(page.to_string(), MAX_TRAFFIC_KEY_BYTES),
-                referrer,
-                utm_source: utm_source_of(path),
-                country: country_of(
-                    headers
-                        .get("cf-ipcountry")
-                        .and_then(|value| value.to_str().ok()),
-                ),
-                device: device_of(ua).to_string(),
-                browser: browser_of(ua).to_string(),
-            };
-            state
-                .metrics
-                .record_pageview(&app.id, dims.with(now, validated_ip.as_deref()));
-            beacon_no_content()
-        }
-        _ => beacon_no_content(),
-    }
+    // Hosted telemetry lives on Noite: the beacon is answered (and rate
+    // limited above) but nothing is recorded locally any more.
+    let _ = &event;
+    beacon_no_content()
 }
 /// The `/.outer/` or `/_outer/` suffix of an app-host path, if any:
 /// proxy-owned pages (spec §4.2) and the browser-telemetry endpoints (F2)
@@ -1468,38 +1378,6 @@ mod tests {
                 }),
             )
             .route(
-                "/look-html",
-                axum::routing::get(|req: Request| async move {
-                    // Tells the test what the proxy forwarded: the encoding
-                    // it asked for, and whether the capture token leaked.
-                    let encoding = req
-                        .headers()
-                        .get(axum::http::header::ACCEPT_ENCODING)
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or("");
-                    let leaked = req.headers().contains_key(LOOK_HEADER);
-                    let page = format!(
-                        "<html><head><title>T</title></head><body>hi<!--ae:{encoding} leaked:{leaked}--></body></html>"
-                    );
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html; charset=utf-8")
-                        .body(Body::from(page))
-                        .unwrap()
-                }),
-            )
-            .route(
-                "/look-csp",
-                axum::routing::get(|| async {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header("content-security-policy", "script-src 'self'")
-                        .body(Body::from("<html><head></head><body>csp</body></html>"))
-                        .unwrap()
-                }),
-            )
-            .route(
                 "/telemetry-csp",
                 axum::routing::get(|| async {
                     Response::builder()
@@ -1532,37 +1410,9 @@ mod tests {
                         .header("content-type", "text/html")
                         .header(
                             "content-security-policy",
-                            axum::http::HeaderValue::from_bytes(b"script-src \xff")
-                                .unwrap(),
+                            axum::http::HeaderValue::from_bytes(b"script-src \xff").unwrap(),
                         )
                         .body(Body::from("<html><head></head><body>bin</body></html>"))
-                        .unwrap()
-                }),
-            )
-            .route(
-                "/look-csp-ok",
-                axum::routing::get(|| async {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header(
-                            "content-security-policy",
-                            "script-src 'self' 'unsafe-inline'",
-                        )
-                        .body(Body::from("<html><head></head><body>csp</body></html>"))
-                        .unwrap()
-                }),
-            )
-            .route(
-                "/look-gzip",
-                axum::routing::get(|| async {
-                    // Opaque bytes under a content-encoding: the proxy must
-                    // never edit encoded bodies, only pass them through.
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header("content-encoding", "gzip")
-                        .body(Body::from("opaque-not-really-gzip"))
                         .unwrap()
                 }),
             )
@@ -1579,7 +1429,9 @@ mod tests {
                             "sid=abc; Domain=outer.test; Path=/app; HttpOnly; SameSite=Lax",
                         )
                         .header("set-cookie", "__Host-x=1; Path=/; Secure")
-                        .body(Body::from("<html><head><title>C</title></head><body>cook</body></html>"))
+                        .body(Body::from(
+                            "<html><head><title>C</title></head><body>cook</body></html>",
+                        ))
                         .unwrap()
                 }),
             )
@@ -1647,9 +1499,7 @@ mod tests {
                     });
                     let rest = futures::stream::once(async {
                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
-                            b"-tail</body></html>",
-                        ))
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"-tail</body></html>"))
                     });
                     Response::builder()
                         .status(StatusCode::OK)
@@ -1672,9 +1522,7 @@ mod tests {
                     });
                     let rest = futures::stream::once(async {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
-                            b"-tail</body></html>",
-                        ))
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"-tail</body></html>"))
                     });
                     Response::builder()
                         .status(StatusCode::OK)
@@ -1699,7 +1547,11 @@ mod tests {
                 "/etag-html",
                 // A cacheable page: 304 when the client's validator matches.
                 axum::routing::get(|req: Request| async move {
-                    if req.headers().get("if-none-match").is_some_and(|v| v == "\"v1\"") {
+                    if req
+                        .headers()
+                        .get("if-none-match")
+                        .is_some_and(|v| v == "\"v1\"")
+                    {
                         return Response::builder()
                             .status(StatusCode::NOT_MODIFIED)
                             .header("etag", "\"v1\"")
@@ -1845,12 +1697,7 @@ mod tests {
     #[tokio::test]
     async fn host_routing_rejects_foreign_hosts_and_unknown_slugs() {
         let fix = fixture().await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         for host in [
             "shop.other.com",
             "outer.test",
@@ -1889,12 +1736,7 @@ mod tests {
             .execute(&fix.pool)
             .await
             .unwrap();
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         let req = Request::builder()
             .uri("/items?page=2")
             .header("host", "old.outer.test")
@@ -1919,12 +1761,7 @@ mod tests {
         let fix = fixture().await;
         let fleet = start_fake_fleet().await;
         insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         let req = Request::builder()
             .uri("/")
             .header("host", "shop--preview.outer.test")
@@ -1958,12 +1795,7 @@ mod tests {
             .execute(&fix.pool)
             .await
             .unwrap();
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         async fn get(state: &ProxyState, host: &str, uri: &str) -> (StatusCode, HeaderMap, String) {
             let req = Request::builder()
                 .uri(uri)
@@ -2011,12 +1843,7 @@ mod tests {
             .execute(&fix.pool)
             .await
             .unwrap();
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         async fn get(state: &ProxyState, host: &str, uri: &str) -> (StatusCode, HeaderMap, String) {
             let req = Request::builder()
                 .uri(uri)
@@ -2050,12 +1877,7 @@ mod tests {
         add(&fix.pool, "shop.example.com", "active").await;
         add(&fix.pool, "soon.example.com", "pending").await;
         add(&fix.pool, "dead.example.com", "failed").await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         // Active: routes to the app and forwards to the edge, which refuses
         // here (no edge configured in this state).
         let req = Request::builder()
@@ -2136,12 +1958,7 @@ mod tests {
         let fix = fixture().await;
         let fleet = start_fake_fleet().await;
         insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         sqlx::query("UPDATE app SET moderation_state = 'held' WHERE id = 'app-shop'")
             .execute(&fix.pool)
             .await
@@ -2183,12 +2000,7 @@ mod tests {
         let fix = fixture().await;
         let fleet = start_fake_fleet().await;
         insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         sqlx::query("UPDATE app SET paused_reason = 'over quota' WHERE id = 'app-shop'")
             .execute(&fix.pool)
             .await
@@ -2207,12 +2019,7 @@ mod tests {
         let fix = fixture().await;
         let fleet = start_fake_fleet().await;
         insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         // A plan stop carries the downgrade stamp; a preview fleet and an
         // active custom domain are set up to prove every host kind reaches
         // the same gate.
@@ -2285,12 +2092,7 @@ mod tests {
         let fix = fixture().await;
         let fleet = start_fake_fleet().await;
         insert_app(&fix.pool, "app-shop", "shop", fleet.addr.port(), "public").await;
-        let state = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        );
+        let state = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false);
         let (status, _, body) = outer_get(&state, "shop.outer.test", "/.outer/report").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Report this app"), "{body}");
@@ -2432,17 +2234,6 @@ mod tests {
         assert!(!origin_host_matches("", "shop.outer.test"));
     }
 
-    #[test]
-    fn beacon_scrub_strips_query_and_fragment_from_url_tokens() {
-        let scrubbed = scrub_url_query("TypeError x at https://a.test/app.js?k=1#frag plain?x=1");
-        assert_eq!(scrubbed, "TypeError x at https://a.test/app.js plain?x=1");
-        // Path-only tokens scrub too: query and fragment never persist.
-        assert_eq!(
-            scrub_url_query("at /app.js:10:5?k=1 and /img.png#frag ok"),
-            "at /app.js:10:5 and /img.png ok"
-        );
-    }
-
     struct FakeEdge {
         addr: SocketAddr,
         hits: Arc<AtomicUsize>,
@@ -2526,16 +2317,11 @@ mod tests {
         let client = edge
             .as_deref()
             .and_then(|edge| crate::platform::edge_client::EdgeHttpClient::new(edge).ok());
-        ProxyState::new(
-            pool,
-            "outer.test".to_string(),
-            behind_tunnel,
-            MetricsAgg::new(),
-        )
-        .with_noite_edge(edge)
-        .with_edge_client(client)
-        .with_edge_ready(ready)
-        .with_edge_headers_timeout(timeout)
+        ProxyState::new(pool, "outer.test".to_string(), behind_tunnel)
+            .with_noite_edge(edge)
+            .with_edge_client(client)
+            .with_edge_ready(ready)
+            .with_edge_headers_timeout(timeout)
     }
 
     fn edge_request(
@@ -2581,7 +2367,7 @@ mod tests {
                 ("x-forwarded-for", "7.7.7.7"),
                 ("x-real-ip", "8.8.8.8"),
                 ("cookie", "session=app; __Host-outer-access=v1"),
-                (LOOK_HEADER, "console-token"),
+                ("x-noite-look", "one-time-token"),
             ],
             payload.clone(),
             "198.51.100.7:5555",
@@ -2603,9 +2389,10 @@ mod tests {
             echo["headers"].get("x-real-ip").is_none(),
             "no foreign forwarding header survives"
         );
-        assert!(
-            echo["headers"].get(LOOK_HEADER).is_none(),
-            "the console token never reaches the edge"
+        assert_eq!(
+            echo["headers"]["x-noite-look"], "one-time-token",
+            "the hosted look token reaches the edge untouched: it is the \
+             edge's credential to admit the look and inject the recorder"
         );
         assert_eq!(
             echo["headers"]["cookie"], "session=app; __Host-outer-access=v1",
@@ -2712,13 +2499,8 @@ mod tests {
         };
         // No proof handle at all: a wired edge without attestation is a boot
         // bug and must not forward.
-        let unarmed = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        )
-        .with_noite_edge(Some("http://127.0.0.1:9701".to_string()));
+        let unarmed = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false)
+            .with_noite_edge(Some("http://127.0.0.1:9701".to_string()));
         let (status, headers, text) = body_text(handle(unarmed, req()).await).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
         assert_eq!(
@@ -2737,14 +2519,9 @@ mod tests {
                 socket: None,
             },
         );
-        let unproven = ProxyState::new(
-            fix.pool.clone(),
-            "outer.test".to_string(),
-            false,
-            MetricsAgg::new(),
-        )
-        .with_noite_edge(Some("http://127.0.0.1:9701".to_string()))
-        .with_edge_ready(Some(unprobed));
+        let unproven = ProxyState::new(fix.pool.clone(), "outer.test".to_string(), false)
+            .with_noite_edge(Some("http://127.0.0.1:9701".to_string()))
+            .with_edge_ready(Some(unprobed));
         let (status, headers, text) = body_text(handle(unproven, req()).await).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
         assert_eq!(
@@ -2841,20 +2618,15 @@ mod tests {
         let expected = crate::platform::edge_client::parse_edge_origin(&edge)
             .expect("test edge origin")
             .addr;
-        ProxyState::new(
-            pool,
-            "outer.test".to_string(),
-            behind_tunnel,
-            MetricsAgg::new(),
-        )
-        .with_noite_edge(Some(edge))
-        .with_edge_ready(Some(ready))
-        .with_edge_socket(Some(crate::platform::edge_client::EdgeSocket {
-            path: socket,
-            peer_uid: unsafe { libc::geteuid() },
-            expected,
-        }))
-        .with_edge_headers_timeout(Duration::from_secs(5))
+        ProxyState::new(pool, "outer.test".to_string(), behind_tunnel)
+            .with_noite_edge(Some(edge))
+            .with_edge_ready(Some(ready))
+            .with_edge_socket(Some(crate::platform::edge_client::EdgeSocket {
+                path: socket,
+                peer_uid: unsafe { libc::geteuid() },
+                expected,
+            }))
+            .with_edge_headers_timeout(Duration::from_secs(5))
     }
 
     #[tokio::test]

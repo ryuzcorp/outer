@@ -1,7 +1,7 @@
-//! Delete an app (spec §7.6): stop the fleet, drop its custom domains at
-//! Cloudflare (spec §7.7), wipe its bucket prefixes and local state, drop
-//! its rows (the slug is claimable again immediately), and purge its edge
-//! cache (app host plus every custom hostname).
+//! Delete an app (spec §7.6): stop the fleet, wipe its bucket prefixes
+//! and local state, drop its rows (the slug is claimable again
+//! immediately). Hosted apps delete their Noite project (custom-domain
+//! claims included) through the hosted backend below.
 //!
 //! One function serves the MCP `delete_app` tool, `delete_account` (which
 //! deletes owned apps through this same path) and the operator CLI, so all
@@ -11,35 +11,21 @@
 //! bucket and local step, and every earlier step is idempotent — a failure
 //! keeps the row, so a retried `delete_app` finishes the job.
 //!
-//! Custom domains delete through the durable per-domain intent: each
-//! Cloudflare delete must be acknowledged (a 404 is success) and its exact
-//! row plus intent settle together. A failure keeps the row and intent and
-//! fails the delete, so the same purge resumes instead of orphaning a claim;
-//! collaborator notices (Pro, M2) don't exist yet: there is nothing to
-//! notify.
 
 use std::path::PathBuf;
 
 use sqlx::SqlitePool;
 
-use crate::cloudflare::purge_host_cache;
 use crate::store::Store;
 
-/// What deletion needs beyond the app row: dirs, the edge host, and the
-/// optional Cloudflare zone for the cache purge.
+/// What deletion needs beyond the app row: dirs and the app host.
 #[derive(Debug, Clone)]
 pub struct DeleteConfig {
     /// Platform data dir: worktrees, caches and fleet state live under it.
     pub data_dir: PathBuf,
-    /// Apps live at `<slug>.<apps_domain>`; the purge targets that host.
+    /// Apps live at `<slug>.<apps_domain>`.
     pub apps_domain: String,
-    /// Edge cache purge. `None` skips the purge with a warn (localhost dev).
-    pub cache_purge: Option<CachePurge>,
 }
-
-/// Cloudflare zone purge credentials (spec §4.5, §7.6). Shared with the
-/// deploy pipeline; see [`crate::cloudflare::CachePurge`].
-pub use crate::cloudflare::CachePurge;
 
 /// Proof the caller serialized this deletion against deploys, rollbacks and
 /// wakes. The MCP path holds all three; the operator CLI (its own process)
@@ -175,22 +161,6 @@ pub async fn delete_app(
         .await
         .map_err(internal)?;
 
-    // 1b. Custom domains (spec §7.7): delete the Cloudflare custom
-    // hostnames, drop the rows, and purge each host's edge cache — before
-    // the app row goes, while the app id still resolves them. Each row's
-    // Cloudflare delete must be acknowledged and its exact row + intent
-    // settle together; an unresolved row keeps the app and its lifecycle
-    // operation, so a retry resumes the same purge.
-    let custom = crate::cloudflare::CustomHostnames::from_purge(cfg.cache_purge.as_ref());
-    super::domains::remove_all_for_app(
-        pool,
-        custom.as_ref(),
-        cfg.cache_purge.as_ref(),
-        &app.id,
-        &operation.operation_id,
-    )
-    .await
-    .map_err(|err| internal(anyhow::anyhow!("custom domains: {err}")))?;
     // 2. Bucket: the repo WAL under `git/{slug}/`, and deploys, D1 data and
     // assets under `fleets/{slug}/`, Pro code exports under
     // `outer/exports/{slug}/` (spec §7.5), and the D1 dumps under
@@ -213,7 +183,7 @@ pub async fn delete_app(
         .await
         .map_err(internal)?;
     store
-        .delete_prefix(&crate::d1_backup::backup_prefix(slug))
+        .delete_prefix(&crate::apps::backup_prefix(slug))
         .await
         .map_err(internal)?;
     store
@@ -316,15 +286,6 @@ pub async fn delete_app(
         // won. Report it as gone, not as deleted.
         return Err(DeleteError::NotFound(slug.to_string()));
     }
-
-    // 5. Edge cache: a cached page must not outlive the deletion. Best
-    // effort — the row is already gone, so a failure warns instead of
-    // failing; the entry expires on its own.
-    purge_host_cache(
-        cfg.cache_purge.as_ref(),
-        &format!("{slug}.{}", cfg.apps_domain),
-    )
-    .await;
 
     Ok(DeleteOutput {
         slug: slug.to_string(),
@@ -446,7 +407,6 @@ mod tests {
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
             apps_domain: "outer.localhost".to_string(),
-            cache_purge: None,
         };
         let err = delete_app(
             &deps,
@@ -527,7 +487,6 @@ mod tests {
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
             apps_domain: "outer.localhost".to_string(),
-            cache_purge: None,
         };
         let err = delete_app(
             &deps,
@@ -617,7 +576,6 @@ mod tests {
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
             apps_domain: "outer.localhost".to_string(),
-            cache_purge: None,
         };
         delete_app(
             &deps,
@@ -677,7 +635,6 @@ mod tests {
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
             apps_domain: "outer.localhost".to_string(),
-            cache_purge: None,
         };
         let err = delete_app(
             &deps,
@@ -864,7 +821,6 @@ mod tests {
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
             apps_domain: "outer.localhost".to_string(),
-            cache_purge: None,
         };
         let out = delete_app(
             &deps,
@@ -884,65 +840,5 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-    }
-
-    /// A delete with an armed add intent resolves the tagged claim and
-    /// clears the intent before the app row (and the explicit child scrub)
-    /// goes away.
-    #[tokio::test]
-    async fn delete_resolves_an_armed_add_intent_and_its_tagged_claim() {
-        let (dir, pool, store) = setup().await;
-        let app = make_app(&pool, "groceries").await;
-        let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
-        let purge = CachePurge::new("zone-1".to_string(), "token-1".to_string())
-            .with_api_base(fake.base_url.clone());
-        let cf = fake.cf();
-        let _intent = crate::apps::data_intent::arm_domain(
-            &pool,
-            &app.id,
-            crate::apps::data_intent::DomainOperation::Add,
-            "shop.example.com",
-            None,
-        )
-        .await
-        .unwrap();
-        cf.create("shop.example.com", &app.id).await.unwrap();
-        let deploy = std::sync::Arc::new(tokio::sync::Mutex::new(()))
-            .lock_owned()
-            .await;
-        let deps = DeleteDeps {
-            pool: &pool,
-            store: &store,
-            noite: None,
-        };
-        let cfg = DeleteConfig {
-            data_dir: dir.path().to_path_buf(),
-            apps_domain: "outer.localhost".to_string(),
-            cache_purge: Some(purge),
-        };
-        delete_app(
-            &deps,
-            &cfg,
-            "groceries",
-            "groceries",
-            DeleteLocks {
-                deploy: &deploy,
-                rollback: None,
-                wake: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(crate::apps::get_by_slug(&pool, "groceries")
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            crate::apps::data_intent::unsettled_domain(&pool, &app.id)
-                .await
-                .unwrap(),
-            0
-        );
-        assert_eq!(fake.calls("DELETE").len(), 1);
     }
 }

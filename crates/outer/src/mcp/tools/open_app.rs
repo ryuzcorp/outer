@@ -693,7 +693,7 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
         .await
         .map_err(|e| match &e {
             crate::platform::PlatformError::Internal(err)
-                if crate::git::local::is_unknown_rev(err) =>
+                if crate::platform::git::local::is_unknown_rev(err) =>
             {
                 ToolError::not_found("unknown commit")
             }

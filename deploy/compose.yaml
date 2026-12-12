@@ -9,8 +9,8 @@
 # policy (deploy/firewall.sh) drops every inbound connection, so nothing
 # reaches the origin from outside; cloudflared (a host process) proxies the
 # tunnel to 127.0.0.1:8443 on loopback, and the OUTPUT hook admits only uid
-# 0 and cloudflared there. The fleet loopback ports (OUTER_FLEET_PORTS)
-# stay on host loopback either way.
+# 0 and cloudflared there. App fleets are Noite's, in its own compose
+# project on the same host (deploy/noite.compose.yaml).
 name: outer
 
 services:
@@ -23,28 +23,21 @@ services:
     pull_policy: never
     network_mode: host
     # Above outer's stop budget: on SIGTERM outer refuses new deploys and
-    # waits out the in-flight ones (a release handoff drains this way), and
-    # only then stops fleets concurrently (each at most ~20 s: StopGrace is
-    # 15 s SIGTERM + 5 s SIGKILL) and writes the final state snapshot. Stops
-    # with no in-flight deploys exit at once; the grace period is a cap, not
-    # a delay. `docker stop -t` on the command line overrides this per stop.
+    # waits out the in-flight ones (a release handoff drains this way),
+    # then writes the final state snapshot. Stops with no in-flight
+    # deploys exit at once; the grace period is a cap, not a delay.
+    # `docker stop -t` on the command line overrides this per stop.
     stop_grace_period: 15m
-    # Tenant isolation: dropping to the app/fleet uids, owning worktrees, the
-    # nft egress policy (needs NET_ADMIN), and per-fleet cgroup leaves.
-    # The cgroup leaves need a writable cgroupfs mount: CAP_SYS_ADMIN lets
-    # outer remount its own cgroup subtree writable at boot, and the
-    # apparmor lift is required because Docker's default profile denies
-    # mount(2) outright on Ubuntu. No `cgroup:` compose knob exists for this:
-    # outer anchors its groups under its own placement (a private cgroup
-    # namespace reports `/`, which is already outer's cgroup); it only needs
-    # the mount writable, which these two grants provide.
-    cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
-    security_opt: [apparmor:unconfined]
+    # No extra capabilities: Outer no longer spawns fleets or builds, installs
+    # an egress nft table, or remounts cgroupfs (all Noite's on this host).
+    # Root is kept for the loopback origin port shared with the handoff and
+    # for binding the edge-auth socket in the shared root-owned directory;
+    # Docker's default capability set is unchanged.
     env_file:
       - /srv/outer/outer.env
     volumes:
-      # SQLite, git mirrors, worktrees, caches: the bucket can rebuild all of
-      # it via the snapshot restore, but the live DB lives here.
+      # SQLite and platform git mirrors/state: the bucket can rebuild it via
+      # the snapshot restore, but the live DB lives here.
       - /srv/outer/data:/data
       # Review-logins file (OUTER_REVIEW_LOGINS_FILE). Read-only: the
       # container never writes secrets.

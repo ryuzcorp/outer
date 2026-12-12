@@ -349,17 +349,48 @@ async fn head_tree(
     bare: &std::path::Path,
     inputs: &[crate::examples::apply::ExampleInput],
 ) -> Result<(String, BTreeMap<String, String>), ToolError> {
+    // Test-only bare-repo reads via the shared git subprocess helpers
+    // (production reads go through Noite): resolve HEAD, list the
+    // migrations prefix, then cat-file each needed path at that sha.
+    use std::time::Duration;
+
+    use crate::platform::git::manifest::{run_git, run_git_raw};
+
+    let git_dir = format!("--git-dir={}", bare.display());
+    let head = run_git(
+        &[git_dir.as_str(), "rev-parse", "HEAD"],
+        &[],
+        Duration::from_secs(15),
+    )
+    .await
+    .map(|sha| sha.trim().to_string())
+    .map_err(|err| {
+        if err.to_string().contains("unknown revision") {
+            ToolError::not_found("app has no commits yet")
+        } else {
+            internal(err)
+        }
+    })?;
     // Migration numbers only: renumbered writes never collide with them.
-    let (head, migrations, _) =
-        crate::git::local::list_files(bare, None, Some("db/migrations"), usize::MAX)
-            .await
-            .map_err(|err| {
-                if err.to_string().contains("no commits") {
-                    ToolError::not_found("app has no commits yet")
-                } else {
-                    internal(err)
-                }
-            })?;
+    let migrations = run_git(
+        &[
+            git_dir.as_str(),
+            "ls-tree",
+            "-r",
+            "--name-only",
+            head.as_str(),
+            "--",
+            "db/migrations",
+        ],
+        &[],
+        Duration::from_secs(15),
+    )
+    .await
+    .map_err(internal)?
+    .lines()
+    .filter(|line| !line.is_empty())
+    .map(str::to_string)
+    .collect::<Vec<String>>();
     let mut need: BTreeSet<&str> = BTreeSet::new();
     for input in inputs {
         for (path, _) in &input.files {
@@ -386,13 +417,15 @@ async fn head_tree(
         // fail every apply, while a missing lockfile simply skips (the
         // engine falls back to the package.json range). Any other read
         // error is never treated as "no lockfile": it fails loudly.
-        let read = if path == "bun.lock" {
-            crate::git::local::read_blob_uncapped(bare, Some(&head), path).await
-        } else {
-            crate::git::local::read_blob(bare, Some(&head), path).await
-        };
+        let spec = format!("{head}:{path}");
+        let read = run_git_raw(
+            &[git_dir.as_str(), "cat-file", "blob", spec.as_str()],
+            &[],
+            Duration::from_secs(15),
+        )
+        .await;
         match read {
-            Ok((_, bytes)) => match String::from_utf8(bytes) {
+            Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => {
                     tree.insert(path.to_string(), text);
                 }
@@ -403,14 +436,14 @@ async fn head_tree(
                 }
             },
             Err(err) => {
-                if !err.to_string().contains("not found") {
+                if !err.to_string().contains("does not exist") {
                     return Err(super::rev_err(err));
                 }
             }
         }
     }
-    for entry in migrations {
-        tree.entry(entry.path).or_insert_with(String::new);
+    for path in migrations {
+        tree.entry(path).or_insert_with(String::new);
     }
     Ok((head, tree))
 }
@@ -452,7 +485,7 @@ mod tests {
         let lock = format!(
             "{{\"lockfileVersion\": 1, \"packages\": {{{lock_packages}}}, \"pad\": \"{pad}\"}}"
         );
-        assert!(lock.len() > crate::git::local::MAX_READ_BYTES);
+        assert!(lock.len() > crate::platform::git::local::MAX_READ_BYTES);
         std::fs::write(
             work.join("package.json"),
             "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.2\"}}\n",
