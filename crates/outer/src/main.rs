@@ -207,17 +207,6 @@ fn jev_client(config: &Config) -> anyhow::Result<Option<outer::moderation::JevCl
     )?))
 }
 
-/// What deploys, rollbacks and deletes purge from the edge cache: the zone
-/// plus the API token. `None` skips the purge at debug (localhost dev
-/// without `CLOUDFLARE_ZONE_ID`).
-fn cache_purge(config: &Config) -> Option<outer::cloudflare::CachePurge> {
-    config.cloudflare.as_ref().and_then(|cf| {
-        cf.zone_id
-            .clone()
-            .map(|zone_id| outer::cloudflare::CachePurge::new(zone_id, cf.api_token.clone()))
-    })
-}
-
 /// What `look_at_app` renders through: the account plus the API token
 /// (needs `Browser Rendering Write`). `None` skips the tool at debug
 /// (localhost dev without the Cloudflare pair).
@@ -238,11 +227,15 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
         domain: config.domain.clone(),
         noite: build_noite(config)?,
         hosted_only: config.hosted_only,
+        data_dir: config.data_dir.clone(),
+        jev: jev_client(config)?,
+        tool_wait: config.tool_wait,
+        plans_url: format!("{}/account/plans", platform_url(config)),
     })
 }
 
 /// The hosted Noite client when `OUTER_NOITE_GRANT_FILE` is set, else
-/// `None` (native-only). The bearer is read from the file here, at boot,
+/// `None` for commands that don't need project access. Read once at boot,
 /// and never appears in logs or errors (see `platform::noite`).
 fn build_noite(config: &Config) -> anyhow::Result<Option<outer::platform::NoitePlatform>> {
     config
@@ -462,7 +455,6 @@ async fn app_delete(config: Config, slug: String) -> anyhow::Result<()> {
     let cfg = outer::apps::delete::DeleteConfig {
         data_dir: config.data_dir.clone(),
         apps_domain: config.runtime.apps_domain.clone(),
-        cache_purge: cache_purge(&config),
     };
     let out = ops::delete_app(&p, &cfg, &slug, &slug, locks).await?;
     println!(
@@ -956,7 +948,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         delete_cfg: outer::apps::delete::DeleteConfig {
             data_dir: config.data_dir.clone(),
             apps_domain: rt.apps_domain.clone(),
-            cache_purge: cache_purge(&config),
         },
         noite: build_noite(&config)?,
         hosted_only: config.hosted_only,
@@ -970,12 +961,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     };
     // After-live moderation (spec §15.2): the proxy's report path and the
     // periodic sweep share the Jev client, the crawl config and the effect
-    // deps (mailbox, edge purge). The sweep itself starts in the waiter
+    // deps (mailbox and app domain). The sweep itself starts in the waiter
     // below; the hooks serve requests from boot.
     let crawl_effects = outer::moderation::crawl::EffectDeps {
         sender: mcp.auth.config.email.clone(),
         apps_domain: rt.apps_domain.clone(),
-        purge: cache_purge(&config),
     };
     let crawl_hooks = http::proxy::CrawlHooks {
         jev: mcp.jev.clone(),
