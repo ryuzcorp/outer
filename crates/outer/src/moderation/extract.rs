@@ -724,6 +724,25 @@ fn looks_like_class_list(s: &str) -> bool {
     }) && tokens.iter().any(|t| t.contains(['-', ':', '.', '[']))
 }
 
+/// Compiled StyleX recipes and theme switches store class names as JS
+/// strings. Match only whole lists of `x` + compact base-36 u32 hashes,
+/// and only in class properties or compiled `$$css` recipe objects.
+fn generated_classes(value: &str) -> bool {
+    let mut tokens = value.split_ascii_whitespace().peekable();
+    tokens.peek().is_some()
+        && tokens.all(|token| {
+            let Some(hash) = token.strip_prefix('x') else {
+                return false;
+            };
+            (5..=7).contains(&hash.len())
+                && !hash.starts_with('0')
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && u32::from_str_radix(hash, 36).is_ok()
+        })
+}
+
 /// JSX text, string literals and template quasis via `oxc_parser`, with
 /// line numbers. Comments and identifiers never reach the visitor;
 /// import/export sources are recorded and skipped.
@@ -772,6 +791,37 @@ impl Strings {
 }
 
 impl<'a> Visit<'a> for Strings {
+    fn visit_object_expression(&mut self, it: &ObjectExpression<'a>) {
+        let recipe = it.properties.iter().any(|entry| {
+            matches!(entry, ObjectPropertyKind::ObjectProperty(p)
+                if !p.computed && p.key.static_name().is_some_and(|name| name.as_str() == Some("$$css")))
+        });
+        for entry in &it.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = entry {
+                if !p.computed
+                    && (recipe
+                        || p.key.static_name().is_some_and(|name| {
+                            matches!(name.as_str(), Some("class" | "className"))
+                        }))
+                {
+                    let value = match &p.value {
+                        Expression::StringLiteral(s) => s.value.as_str(),
+                        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
+                            .quasis
+                            .first()
+                            .and_then(|q| q.value.cooked.as_ref()?.as_str()),
+                        _ => None,
+                    };
+                    if value.is_some_and(generated_classes) {
+                        self.visit_property_key(&p.key);
+                        continue;
+                    }
+                }
+            }
+            self.visit_object_property_kind(entry);
+        }
+    }
+
     fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
         if !self.skipped(it.span) {
             self.raw.push((
@@ -847,6 +897,33 @@ mod tests {
             .iter()
             .map(|c| (c.path.as_str(), c.line, c.text.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn bundled_stylex_classes_are_not_copy_but_nearby_words_are() {
+        let chunks = script_chunks(
+            "ssr/index.js",
+            r#"const theme = {class:`xdchxe9 x1bhdr65`};
+const sizeDefault = {kg3NbH:"xnxx81d", other:"xahocic", $$css:!0};
+const layout = {className:"x78zum5 xahocic xnxx81d x18g2hj5"};
+const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x1bXy3", "xenial", "xnxx81d"];"#,
+        );
+        assert_eq!(
+            chunks.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            [
+                "xnxx81d click here",
+                "xylophone",
+                "xab12345678",
+                "xzzzzzz9",
+                "x1bXy3",
+                "xenial",
+                "xnxx81d",
+            ]
+        );
+        let visible = script_chunks("page.tsx", "const el = <p>xnxx81d</p>;");
+        assert_eq!(visible[0].text, "xnxx81d");
+        assert!(generated_classes("x1z141z3"));
+        assert!(!generated_classes("x1z141z4"));
     }
 
     #[test]
