@@ -5,12 +5,10 @@
 //! publish_gate.rs`): it POSTs the deploy coordinates plus an extracted
 //! text manifest over loopback, signed HMAC-SHA256 over
 //! `<timestamp>.<body>` with the shared secret. Outer answers
-//! `{"decision":"allow"|"deny"|"hold","reason":…}` with the native
 //! reviewable-class Jev predicates ([`crate::moderation::gate`]) over the
-//! sampled excerpt manifest Noite sends; a block, an over-caps manifest and
-//! a Jev outage all answer `deny`, so Noite never activates content this
-//! side did not review. The manifest is sampled (see `deploy/NOITE.md`),
-//! not the native whole-tree read.
+//! full reviewable text Noite sends for the built tree; a block, an
+//! incomplete or over-caps manifest and a Jev outage all answer `deny`, so
+//! Noite never activates content this side did not review.
 //!
 //! Trust boundary:
 //!   - The listener is a loopback TCP port (`OUTER_PUBLISH_GATE_LISTEN`,
@@ -25,8 +23,8 @@
 //!     an in-flight generation is a refusal, never an allow.
 //!   - The hook never fetches a URL from the body, never follows a
 //!     redirect and never returns app bytes: the manifest is reviewed in
-//!     place with bounded excerpts, and denials carry only the same
-//!     owner-facing sentence a native gate writes.
+//!     place, and denials carry only the same owner-facing sentence a
+//!     native gate writes.
 //!
 //! Default off: without the listen+secret pair there is no listener and
 //! nothing changes. A denial writes the durable `moderation_check` row the
@@ -45,6 +43,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use hmac::{Hmac, KeyInit, Mac};
+use serde::de::{self, Visitor};
 use serde::Deserialize;
 use sha2::Sha256;
 use sqlx::SqlitePool;
@@ -63,12 +62,15 @@ pub const PATH: &str = "/v1/publish-gate";
 const TIMESTAMP_WINDOW_SECS: i64 = 60;
 const REPLAY_WINDOW_SECS: i64 = 120;
 const REPLAY_MAX: usize = 2048;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// Noite caps one manifest at 2,000 files and 128 KiB of excerpts; the
-/// bounds below refuse a manifest that could only come from a buggy caller.
-const MAX_FILES: usize = 2_000;
+/// Bounds the buffered request body: the 8 MiB reviewable-text cap plus
+/// file-coordinate overhead for up to 3,000 files, with headroom for JSON
+/// escaping. Anything larger is refused before parsing completes.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// One manifest mirrors the moderation caps in
+/// [`extract::validate_hosted_manifest`]: at most 3,000 files, 256 KiB per
+/// reviewable file and 8 MiB of reviewable text, never silently truncated.
+const MAX_FILES: usize = extract::MAX_FILES;
 const MAX_PATH_BYTES: usize = 1_024;
-const MAX_TEXT_BYTES: usize = 256 * 1024;
 const VERIFY_PERMITS: usize = 4;
 /// A generic refusal for identity/policy mismatches: never confirms which
 /// project id, slug or generation differed.
@@ -84,6 +86,41 @@ struct ManifestFile {
     sha256: String,
 }
 
+/// The `text` map, deserialized fail-closed: a duplicate key is a parse
+/// error rather than a silent last-wins, so no entry can shadow another.
+#[derive(Debug, Default)]
+struct TextMap(BTreeMap<String, String>);
+
+impl<'de> Deserialize<'de> for TextMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TextVisitor;
+        impl<'de> Visitor<'de> for TextVisitor {
+            type Value = TextMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of path to full file text")
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<TextMap, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut map = BTreeMap::new();
+                while let Some((path, content)) = access.next_entry::<String, String>()? {
+                    if map.insert(path, content).is_some() {
+                        return Err(de::Error::custom("duplicate text path"));
+                    }
+                }
+                Ok(TextMap(map))
+            }
+        }
+        deserializer.deserialize_map(TextVisitor)
+    }
+}
+
 /// Noite's pinned request body (see its `GateRequest`). `deny_unknown_fields`
 /// keeps a widened caller from smuggling fields past validation.
 #[derive(Debug, Deserialize)]
@@ -96,7 +133,20 @@ struct Payload {
     target: String,
     files: Vec<ManifestFile>,
     #[serde(default)]
-    text: BTreeMap<String, String>,
+    text: TextMap,
+}
+
+impl Payload {
+    fn hosted_files(&self) -> Vec<extract::HostedFile<'_>> {
+        self.files
+            .iter()
+            .map(|file| extract::HostedFile {
+                path: &file.path,
+                bytes: file.bytes,
+                sha256: &file.sha256,
+            })
+            .collect()
+    }
 }
 
 impl Payload {
@@ -122,7 +172,6 @@ impl Payload {
         if self.files.len() > MAX_FILES {
             return Err("manifest files");
         }
-        let mut paths = HashMap::with_capacity(self.files.len());
         for file in &self.files {
             if !valid_manifest_path(&file.path) {
                 return Err("manifest path");
@@ -130,27 +179,11 @@ impl Payload {
             if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("manifest hash");
             }
-            if paths.insert(file.path.as_str(), file.bytes).is_some() {
-                return Err("duplicate manifest path");
-            }
         }
-        let mut total = 0usize;
-        for (path, excerpt) in &self.text {
-            let Some(size) = paths.get(path.as_str()) else {
-                return Err("text outside the manifest");
-            };
-            if excerpt.len() as u64 > *size {
-                return Err("excerpt exceeds its file");
-            }
-            total = total.saturating_add(excerpt.len());
-            if total > MAX_TEXT_BYTES {
-                return Err("manifest text");
-            }
-            if excerpt.contains('\0') {
-                return Err("manifest text");
-            }
-        }
-        Ok(())
+        // Completeness: every reviewable file carries its full text, hashed
+        // and within caps; nothing else carries text. No silent truncation,
+        // sampling or budget exhaustion reaches the reviewer.
+        extract::validate_hosted_manifest(&self.hosted_files(), &self.text.0)
     }
 }
 
@@ -358,7 +391,7 @@ async fn decide(state: &GateState, payload: &Payload) -> anyhow::Result<Verdict>
     let Some(app) = resolve_app(&state.pool, payload).await? else {
         return Ok(Verdict::Deny(DENIED.to_string()));
     };
-    let mut chunks = match extract::from_text_manifest(&payload.text) {
+    let mut chunks = match extract::extract_validated_text(&payload.text.0) {
         Ok(chunks) => chunks,
         Err(too_large) => {
             // Same durable row and sentence as the native over-caps block.
@@ -576,13 +609,14 @@ mod tests {
     }
 
     fn manifest_body(slug: &str, text: &[(&str, &str)]) -> Vec<u8> {
+        use sha2::Digest as _;
         let files: Vec<serde_json::Value> = text
             .iter()
             .map(|(path, content)| {
                 serde_json::json!({
                     "path": path,
                     "bytes": content.len(),
-                    "sha256": "a".repeat(64),
+                    "sha256": hex::encode(Sha256::digest(content.as_bytes())),
                 })
             })
             .collect();
@@ -811,6 +845,72 @@ mod tests {
         let (status, json) = send_signed(&url, &raw, SECRET, &timestamp()).await;
         assert_eq!(status, 400, "over the manifest bound refuses at validation");
         assert_eq!(json["decision"], "deny");
+    }
+
+    #[tokio::test]
+    async fn missing_partial_and_binary_reviewable_text_are_refused_before_review() {
+        let (_dir, pool) = pool().await;
+        let url = serve(pool.clone(), None).await;
+
+        // Missing: the reviewable file carries no text entry at all.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&manifest_body("shop", &[("pages/index.tsx", "hello")]))
+                .unwrap();
+        value["text"] = serde_json::json!({});
+        let raw = serde_json::to_vec(&value).unwrap();
+        let (status, json) = send_signed(&url, &raw, SECRET, &timestamp()).await;
+        assert_eq!((status, json["decision"].as_str()), (400, Some("deny")));
+
+        // Partial: text shorter than the signed byte count (and hash).
+        let mut value: serde_json::Value = serde_json::from_slice(&manifest_body(
+            "shop",
+            &[("pages/index.tsx", "hello world")],
+        ))
+        .unwrap();
+        value["text"]["pages/index.tsx"] = serde_json::json!("hello");
+        let raw = serde_json::to_vec(&value).unwrap();
+        let (status, json) = send_signed(&url, &raw, SECRET, &timestamp()).await;
+        assert_eq!((status, json["decision"].as_str()), (400, Some("deny")));
+
+        // Binary: a NUL inside otherwise complete, correctly hashed text.
+        let raw = manifest_body("shop", &[("pages/index.tsx", "he\0llo")]);
+        let (status, json) = send_signed(&url, &raw, SECRET, &timestamp()).await;
+        assert_eq!((status, json["decision"].as_str()), (400, Some("deny")));
+
+        let checks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM moderation_check")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            checks, 0,
+            "incomplete manifests are refused before any review row"
+        );
+    }
+
+    #[tokio::test]
+    async fn built_json_is_reviewed_and_flagged_content_denies() {
+        let (_dir, pool) = pool().await;
+        let fake = FakeJev::start(clear_responder()).await;
+        let url = serve(pool.clone(), Some(client(&fake.base_url))).await;
+        // Built JSON at the deploy root (no public/ prefix) is reviewable.
+        let body = manifest_body("shop", &[("data.json", "{\"note\": \"PROFANE\"}")]);
+        let (status, json) = send_signed(&url, &body, SECRET, &timestamp()).await;
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(
+            json["decision"], "deny",
+            "built JSON must reach the reviewer: {json}"
+        );
+    }
+
+    #[test]
+    fn duplicate_text_keys_are_a_parse_error() {
+        let raw = r#"{
+            "deploy_id": "d1", "project_id": "p1", "slug": "shop",
+            "sha": "abc123", "target": "production",
+            "files": [{"path": "index.html", "bytes": 8, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+            "text": {"index.html": "<p>a</p>", "index.html": "<p>b</p>"}
+        }"#;
+        assert!(serde_json::from_str::<Payload>(raw).is_err());
     }
     #[tokio::test]
     async fn gate_listener_coexists_across_a_handoff_rebind() {

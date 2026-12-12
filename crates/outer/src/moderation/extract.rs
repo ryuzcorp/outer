@@ -17,12 +17,14 @@
 //!
 //! Files are visited in sorted path order, so findings are deterministic.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::Visit;
 use oxc_span::{SourceType, Span};
+use sha2::{Digest, Sha256};
 
 /// One reviewable string: the deploying file, 1-based line, raw text.
 #[derive(Debug, Clone)]
@@ -117,40 +119,180 @@ pub fn collect(work: &Path, slug: &str, name: Option<&str>) -> Result<Vec<Chunk>
     Ok(chunks)
 }
 
-/// Extract from Noite's publish-gate text manifest (`path → excerpt`, stack
-/// spec §4.6) with the native classifiers and extractors. The input is the
-/// manifest's own bounded excerpts (Noite caps each file at 4 KiB and the
-/// whole text at 128 KiB), not the whole worktree, so this is sampled
-/// coverage; a path that is not reviewable here is skipped exactly like it
-/// would be on a native deploy, and the caps still bound a hostile/buggy
-/// manifest. Deterministic: the caller passes a path-ordered map.
-pub fn from_text_manifest(
+/// One file's coordinates in a hosted publish-gate manifest: the wire
+/// `files[]` entry (`path`, `bytes`, `sha256`) borrowed for validation.
+pub struct HostedFile<'a> {
+    pub path: &'a str,
+    pub bytes: u64,
+    pub sha256: &'a str,
+}
+
+fn is_credential_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    for segment in lower.split('/') {
+        if matches!(
+            segment,
+            ".env"
+                | ".envrc"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | "credentials"
+                | "credentials.json"
+        ) || segment.starts_with(".env.")
+            || segment.ends_with(".env")
+            || segment.starts_with("id_rsa")
+            || segment.starts_with("id_ed25519")
+            || segment.starts_with("id_dsa")
+            || segment.starts_with("id_ecdsa")
+        {
+            return true;
+        }
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
+        .iter()
+        .any(|ext| base.ends_with(ext))
+}
+
+/// Hosted classification: the native [`classify`] classes over the built
+/// deploy root, plus built JSON anywhere and built-tree files under any
+/// `dist/` prefix. Credential paths, dot-paths (`.env`, `.git/`, …),
+/// vendored directories and test scripts are never reviewable, so
+/// environment files and credentials are never sent to the reviewer and
+/// never required in the text map.
+fn classify_hosted(display: &str) -> Option<Kind> {
+    if is_credential_path(display) {
+        return None;
+    }
+    let lower = display.to_ascii_lowercase();
+    if lower
+        .split('/')
+        .any(|segment| segment.starts_with('.') || segment == "node_modules")
+    {
+        return None;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if base == "manifest.webmanifest" {
+        return Some(Kind::Json);
+    }
+    if lower.ends_with(".svg") {
+        return Some(Kind::Svg);
+    }
+    if lower.ends_with(".sql") {
+        return Some(Kind::Sql);
+    }
+    if lower.ends_with(".html") {
+        return Some(Kind::Html);
+    }
+    if lower.ends_with(".md") {
+        return Some(Kind::Markdown);
+    }
+    if lower.ends_with(".txt") {
+        return Some(Kind::Text);
+    }
+    if lower.ends_with(".json") {
+        return Some(Kind::Json);
+    }
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    if SCRIPT_EXTS.contains(&ext) && !is_test_file(&lower) {
+        return Some(Kind::Script);
+    }
+    None
+}
+
+/// Whether a hosted-build path carries reviewable text.
+pub fn is_hosted_reviewable(display: &str) -> bool {
+    classify_hosted(display).is_some()
+}
+
+fn is_binary_text(content: &str) -> bool {
+    content
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
+}
+
+/// Fail-closed completeness check for a hosted manifest. Every reviewable
+/// file in `files` must carry its full UTF-8 text in `text` — present, not
+/// partial (`len == bytes`), within the per-file and total caps, not binary,
+/// and hashing to the signed `sha256` — and `text` must carry nothing else:
+/// no text for unreviewable, environment or credential paths, no duplicates,
+/// no entries outside `files`. Error strings are internal labels only; the
+/// caller answers with a generic refusal.
+pub fn validate_hosted_manifest(
+    files: &[HostedFile<'_>],
+    text: &std::collections::BTreeMap<String, String>,
+) -> Result<(), &'static str> {
+    if files.len() > MAX_FILES {
+        return Err("manifest files");
+    }
+    let mut by_path: HashMap<&str, &HostedFile<'_>> = HashMap::with_capacity(files.len());
+    for file in files {
+        if by_path.insert(file.path, file).is_some() {
+            return Err("duplicate manifest path");
+        }
+    }
+    let mut total: u64 = 0;
+    for file in files {
+        if classify_hosted(file.path).is_none() {
+            continue;
+        }
+        if file.bytes > MAX_FILE_BYTES {
+            return Err("reviewable file too large");
+        }
+        total = total.checked_add(file.bytes).ok_or("manifest text")?;
+        if total > MAX_TEXT_BYTES {
+            return Err("manifest text too large");
+        }
+        let Some(content) = text.get(file.path) else {
+            return Err("missing reviewable text");
+        };
+        if content.len() as u64 != file.bytes {
+            return Err("partial reviewable text");
+        }
+        if is_binary_text(content) {
+            return Err("binary reviewable text");
+        }
+        let digest = hex::encode(Sha256::digest(content.as_bytes()));
+        if !digest.eq_ignore_ascii_case(file.sha256) {
+            return Err("reviewable text hash mismatch");
+        }
+    }
+    for path in text.keys() {
+        if !by_path.contains_key(path.as_str()) {
+            return Err("text outside the manifest");
+        }
+        if !is_hosted_reviewable(path) {
+            return Err("text for an unreviewable file");
+        }
+    }
+    Ok(())
+}
+
+/// The request handler has already verified the full inventory and hashes.
+pub(crate) fn extract_validated_text(
     text: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<Chunk>, TooLarge> {
     let mut chunks = Vec::new();
     let mut bytes: u64 = 0;
-    let mut files = 0usize;
-    for (path, content) in text {
-        if files >= MAX_FILES {
-            return Err(TooLarge { files, bytes });
-        }
-        let display = path.replace('\\', "/");
-        let Some(kind) = classify(&display) else {
-            continue;
+    for (index, (path, content)) in text.iter().enumerate() {
+        let Some(kind) = classify_hosted(path) else {
+            return Err(TooLarge {
+                files: text.len(),
+                bytes,
+            });
         };
-        files += 1;
-        let size = content.len() as u64;
-        if size > MAX_FILE_BYTES {
-            return Err(TooLarge { files, bytes });
-        }
-        if content.contains('\0') {
-            continue;
-        }
-        let mut file_chunks = extract_file(&display, kind, content);
+        let mut file_chunks = extract_file(path, kind, content);
         for c in &file_chunks {
-            bytes += c.text.len() as u64;
+            bytes = bytes.saturating_add(c.text.len() as u64);
             if bytes > MAX_TEXT_BYTES {
-                return Err(TooLarge { files, bytes });
+                return Err(TooLarge {
+                    files: index + 1,
+                    bytes,
+                });
             }
         }
         chunks.append(&mut file_chunks);
@@ -818,5 +960,212 @@ mod tests {
         let refs: Vec<(&str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let dir = worktree(&refs);
         assert!(collect(dir.path(), "s", None).is_err());
+    }
+
+    struct Manifest {
+        entries: Vec<(String, u64, String)>,
+        text: std::collections::BTreeMap<String, String>,
+    }
+
+    impl Manifest {
+        fn new(specs: &[(&str, &str)]) -> Self {
+            Self {
+                entries: specs
+                    .iter()
+                    .map(|(path, content)| {
+                        (
+                            path.to_string(),
+                            content.len() as u64,
+                            hex::encode(Sha256::digest(content.as_bytes())),
+                        )
+                    })
+                    .collect(),
+                text: specs
+                    .iter()
+                    .map(|(p, c)| (p.to_string(), c.to_string()))
+                    .collect(),
+            }
+        }
+
+        fn files(&self) -> Vec<HostedFile<'_>> {
+            self.entries
+                .iter()
+                .map(|(path, bytes, sha256)| HostedFile {
+                    path,
+                    bytes: *bytes,
+                    sha256,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn hosted_manifest_reviews_built_json_and_built_tree_files() {
+        let manifest = Manifest::new(&[
+            ("data.json", "{\"note\": \"built copy\"}"),
+            ("assets/app.js", "const label = 'built script';"),
+            ("dist/chunk.js", "const extra = 'dist script';"),
+            ("index.html", "<html><body><p>built page</p></body></html>"),
+            ("notes.md", "# Built title"),
+            ("seed.sql", "INSERT INTO t VALUES ('sql copy');"),
+            ("icon.svg", "<svg><text>svg copy</text></svg>"),
+            ("logo.png", "not really a png"),
+        ]);
+        // The binary coordinate needs no text entry and is never reviewed.
+        let mut text = manifest.text.clone();
+        text.remove("logo.png");
+        validate_hosted_manifest(&manifest.files(), &text).unwrap();
+        let chunks = extract_validated_text(&text).unwrap();
+        let got = texts(&chunks);
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "data.json" && t.contains("built copy")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "assets/app.js" && t.contains("built script")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "dist/chunk.js" && t.contains("dist script")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "index.html" && t.contains("built page")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "notes.md" && t.contains("Built title")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "seed.sql" && t.contains("sql copy")),
+            "{got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| *p == "icon.svg" && t.contains("svg copy")),
+            "{got:?}"
+        );
+        assert!(!got.iter().any(|(p, _, _)| *p == "logo.png"), "{got:?}");
+    }
+
+    #[test]
+    fn hosted_manifest_denies_missing_partial_binary_and_mismatched_text() {
+        let specs: &[(&str, &str)] = &[("pages/index.tsx", "const a = 'hello';")];
+        let manifest = Manifest::new(specs);
+        let files = manifest.files();
+        assert!(
+            validate_hosted_manifest(&files, &std::collections::BTreeMap::new()).is_err(),
+            "missing"
+        );
+
+        let mut partial = manifest.text.clone();
+        partial.get_mut("pages/index.tsx").unwrap().truncate(5);
+        assert!(
+            validate_hosted_manifest(&files, &partial).is_err(),
+            "partial"
+        );
+
+        let binary = Manifest::new(&[("pages/index.tsx", "const a = 'he\0llo';")]);
+        assert!(
+            validate_hosted_manifest(&binary.files(), &binary.text).is_err(),
+            "binary"
+        );
+
+        let zero = "0".repeat(64);
+        let wrong = [HostedFile {
+            path: "pages/index.tsx",
+            bytes: specs[0].1.len() as u64,
+            sha256: &zero,
+        }];
+        assert!(
+            validate_hosted_manifest(&wrong, &manifest.text).is_err(),
+            "hash mismatch"
+        );
+    }
+
+    #[test]
+    fn hosted_manifest_denies_env_text_duplicates_and_overlimits() {
+        let manifest =
+            Manifest::new(&[(".env", "SECRET=do-not-send"), ("index.html", "<p>ok</p>")]);
+        let files = manifest.files();
+        assert!(
+            validate_hosted_manifest(&files, &manifest.text).is_err(),
+            "env text must not be reviewed"
+        );
+        let mut no_env_text = manifest.text.clone();
+        no_env_text.remove(".env");
+        let creds = Manifest::new(&[("credentials.json", "{\"token\": \"x\"}")]);
+        assert!(
+            validate_hosted_manifest(&creds.files(), &creds.text).is_err(),
+            "credential text must not be reviewed"
+        );
+        assert!(
+            validate_hosted_manifest(&creds.files(), &std::collections::BTreeMap::new()).is_ok(),
+            "credential coordinate needs no text"
+        );
+        assert!(
+            validate_hosted_manifest(&files, &no_env_text).is_ok(),
+            "env coordinate needs no text"
+        );
+
+        let hash = "a".repeat(64);
+        let dup = [
+            HostedFile {
+                path: "index.html",
+                bytes: 9,
+                sha256: &hash,
+            },
+            HostedFile {
+                path: "index.html",
+                bytes: 9,
+                sha256: &hash,
+            },
+        ];
+        assert!(
+            validate_hosted_manifest(&dup, &no_env_text).is_err(),
+            "duplicate files"
+        );
+
+        // Over the per-file cap, even with complete matching text.
+        let big = "y".repeat(300 * 1024);
+        let manifest = Manifest::new(&[("big.txt", &big)]);
+        assert!(
+            validate_hosted_manifest(&manifest.files(), &manifest.text).is_err(),
+            "per-file cap"
+        );
+
+        // Over the total cap: 33 files just under the per-file cap.
+        let owned: Vec<(String, String)> = (0..33)
+            .map(|i| (format!("f{i}.txt"), "z".repeat(256 * 1024)))
+            .collect();
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let manifest = Manifest::new(&refs);
+        assert!(
+            validate_hosted_manifest(&manifest.files(), &manifest.text).is_err(),
+            "total cap"
+        );
+
+        // Over the file-count cap.
+        let names: Vec<String> = (0..=MAX_FILES).map(|i| format!("p{i}.txt")).collect();
+        let hash = "a".repeat(64);
+        let refs: Vec<HostedFile<'_>> = names
+            .iter()
+            .map(|path| HostedFile {
+                path,
+                bytes: 0,
+                sha256: &hash,
+            })
+            .collect();
+        assert!(validate_hosted_manifest(&refs, &std::collections::BTreeMap::new()).is_err());
     }
 }

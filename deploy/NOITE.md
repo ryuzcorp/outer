@@ -294,47 +294,34 @@ Outer answers from the local database, never from a client header:
   app's `app_hosted_policy` generation must equal its ready generation. An
   unknown project, a native row, a stale slug or an in-flight reconcile is
   a generic `deny`.
-- **Decision**: the manifest's excerpts go through the same extraction and
-  Jev predicates as a native pre-live gate (`moderation::gate`), adding the
-  app slug/name chunks. Clean answers `allow`; profanity, harmful content,
-  over-caps and a Jev outage answer `deny` with the same owner-facing
-  sentence a native block writes. A denial writes the durable
-  `moderation_check` row (stage `gate`, deploy id and sha) and leaves the
-  previous version serving; no fleet or Cloudflare effect runs on this path.
+- **Decision**: Outer checks the file inventory, sizes and hashes before
+  extracting reviewable text. Jev reviews it along with the app slug and
+  name. A content denial records a `moderation_check` (stage `gate`,
+  deploy ID and SHA). A failed check leaves the previous version serving.
 - **Never emitted yet**: the wire also defines `hold`; Outer's moderation
   predicates only block activation (`deny`) or let it proceed (`allow`), so
-  a held/suspended app keeps its state and a clean crawl or admin action
-  lifts it, exactly like native.
+  a held or suspended app keeps its state.
 
-**Sampled coverage, not native parity.** Noite's `build_text_manifest`
-sends all file coordinates up to 2,000 entries, but text excerpts only for
-UTF-8 files under 64 KiB, capped at 4 KiB per file and 128 KiB total;
-`node_modules`, `.git`, `target`, `.hg` and `.svn` are skipped. Outer runs
-the native `classify`/extractor set over exactly those excerpts, so it
-reviews the same reviewable classes (scripts, HTML, markdown/text, public
-JSON, SVG text, SQL) but only their first 4 KiB and only while Noite's
-budget lasts. It is not equivalent to the native gate reading the whole
-worktree, and it does not replace the after-live crawl for visitor-written
-content. Do not enable this hook for public apps until the hosted crawl and
-manifest-completeness work are in place.
+**Use a hosted runner with complete manifests.** The earlier sampled
+runner is incompatible. The inventory is limited to 3,000 files, excluding
+vendored and VCS trees. Reviewable files must be valid text, at most
+256 KiB each and 8 MiB together; the signed JSON request must fit 16 MiB.
+Exceeding a limit stops the deploy rather than sending a partial review.
+The gate covers the build output, not content written by visitors.
 
-Unset on either side means no hook: Noite deploys exactly as before. The
-listener is not part of the public router and must stay on loopback, so no
-tenant request can reach it. On outer-vps Outer and the hosted Noite edge
-share the host network namespace (loopback); the shared deployment guard
-still admits only Outer's uid to Noite's edge port, and the hook listener is
-separate from it.
+The hook is disabled when Noite has no gate URL. If Noite points at a
+missing listener, deploys fail closed. Keep the listener on loopback,
+outside the public router, and use a separate key from edge authorization.
 
-**Enable order and fail-closed policy.** Set Outer's `LISTEN`+`SECRET`
-first (the listener must accept before Noite points at it), then set
-Noite's `NOITE_PUBLISH_GATE_URL` and the same secret and restart Noite.
-Keep `NOITE_PUBLISH_GATE_ON_ERROR=deny` (the default): a transport,
-timeout, signature or parse failure then fails the deploy and leaves the
-live version untouched. The hosted Noite compose does not yet pass managed
-`NOITE_PUBLISH_GATE_*` env through explicitly, so operators must set them
-in the Noite service environment (a test fixture may override them for
-verification). To disable, remove/clear the Noite variables and restart
-Noite before removing the Outer pair, or every deploy fails closed.
+**Enable order.** Configure AI Gateway, `OUTER_CRAWL_HOSTED=1`,
+`OUTER_PUBLISH_GATE_LISTEN=127.0.0.1:8788` and `OUTER_PUBLISH_GATE_SECRET`
+in Outer. Verify the listener is available and the edge ingress proof is
+fresh. Then set `NOITE_PUBLISH_GATE_URL` and `NOITE_PUBLISH_GATE_SECRET`
+in `noite.env` and recreate the Noite service. Hosted compose pins
+`NOITE_PUBLISH_GATE_ON_ERROR=deny`. Verify a clean deploy and a denied
+deploy on a disposable project; the latter must leave the clean version
+live. To disable, clear the Noite pair and recreate Noite before removing
+the Outer listener.
 
 ## Hosted errors
 
@@ -372,10 +359,8 @@ pages (native reads the fleet directly and is not gated). A Noite state page
 or an edge-auth refusal is never read as clean evidence: no pass check, lift
 or email is produced from it. A hosted hold is admin-only — a crawl or
 `request_review` cannot lift it until a Noite look-token/internal content
-read exists. A hosted deploy also runs no
-post-deploy crawl: the publish gate reviews the new content before
-activation, while the periodic sweep (public apps daily while awake) or an
-abuse report covers runtime changes.
+read exists. With hosted crawling enabled, the MCP deploy follow-up,
+periodic sweep and abuse reports can all trigger checks of the live app.
 
 ## Real-wire fixture
 
