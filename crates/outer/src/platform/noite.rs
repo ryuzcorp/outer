@@ -581,9 +581,10 @@ pub struct NoitePlatform {
     /// Expected origin for presigned snapshot downloads (Noite's
     /// `S3_PUBLIC_ENDPOINT`), or `None`: unset refuses downloads.
     object_endpoint: Option<reqwest::Url>,
-    /// The CNAME target custom domains point at (`OUTER_NOITE_CNAME_TARGET`).
-    /// Noite's `/v2` domain projection does not carry it yet (gap G-domain-dns,
-    /// see `platform::settings`), so the operator configures it once.
+    /// Fallback CNAME target for custom domains
+    /// (`OUTER_NOITE_CNAME_TARGET`): used when a domain row carries no
+    /// server `cnameTarget` (older pin, or no `NOITE_CF_FALLBACK_HOST`
+    /// upstream; see `platform::settings`). Empty when unset.
     pub(crate) cname_target: String,
     dogfood_accounts: HashSet<String>,
     grants: Arc<tokio::sync::Mutex<GrantCache>>,

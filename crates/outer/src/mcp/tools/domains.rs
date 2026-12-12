@@ -160,7 +160,9 @@ async fn set_hosted_domain(
             // The TXT record is not visible yet: that is the expected
             // pending state, not a failed tool call. Re-claiming our own
             // pending hostname is idempotent and brings its token back
-            // (gap G-domain-token: a plain read cannot see it).
+            // (on older pins a plain read cannot see it; gap
+            // G-domain-token — the manager listing carries it on the
+            // 3493685 pin, where the re-claim is a harmless no-op).
             Err(PlatformError::Api {
                 status: 400,
                 message,

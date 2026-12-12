@@ -21,7 +21,7 @@ built and activated.
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, or `*` for every account; default empty: no hosted apps). With `*`, `outer app create` refuses every account (use MCP/console, which seed the hosted repo and join the production deploy). Do not flip `*` before the hosted activation blockers below clear: storage caps and billing metering are not authoritative yet, so it is a rollout decision, not just a matcher change. |
 | `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
-| `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
+| `OUTER_NOITE_CNAME_TARGET` | Fallback CNAME target for pending custom domains (e.g. `domains.noite.now`). A 3493685 domain row's server-provided `cnameTarget` (from `NOITE_CF_FALLBACK_HOST`) wins when present; this value covers older pins (e.g. a beta.3 rollback) and rows without one. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a hosted app closed. |
 | `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and dedicated to the connector; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
 | `OUTER_NOITE_EDGE_SOCKET` | Optional root-Outer transport: the dedicated non-root connector's Unix socket (absolute, mode 0600 in a 0700 parent the connector owns). Requires `OUTER_NOITE_EDGE` and `OUTER_NOITE_EDGE_TRUSTED_UID` (the connector uid). Once set, every edge dial uses the verified socket and never retries TCP. |
@@ -510,11 +510,24 @@ native; only the backend changes:
   (`instance:domains` is not mintable). Pro and one-per-app stay Outer
   rules. A hosted claim is `pending` with `_noite-challenge.<host>` TXT
   ownership; `verified` maps to the card's `active`. Console Refresh and a
-  repeated `set_domain` re-run verification, surfacing Noite's DNS hint. A
-  plain domain read cannot see the TXT token yet (see gaps), so the console
-  keeps the add response's instructions and Refresh re-fetches them with
-  the idempotent re-claim; the extra call goes away when the API carries
-  the token to the read.
+  repeated `set_domain` re-run verification, surfacing Noite's DNS hint.
+  The domain listing (`NoiteSettings::list_domains`) is manager-first:
+  on the 3493685 pin the service bearer's `instance:domains` scope
+  satisfies the read gate and the rows carry the pending token plus
+  the server DNS hints (`challengeName`, and `cnameTarget` when
+  `NOITE_CF_FALLBACK_HOST` is configured), which Outer prefers over
+  its derived/local values. That listing only ever serves owner-gated
+  callers (console `owner_app`, MCP `set_domain` and the `open_app`
+  domain include) and the internal policy reconcile, which never
+  renders tokens — a collaborator never receives the manager token,
+  and Outer must not reuse the listing for a collaborator-facing read.
+  On older pins (beta.3 and earlier, e.g. a rollback) the manager
+  read is refused (403: the gate there is `project:read` only), and
+  the listing falls back to the pre-existing per-project
+  `project:read` mint — no wider grant, claim without token, hints
+  derived locally. Only that 403 falls back; every other refusal
+  propagates. Refresh's idempotent re-claim on a failed verify stays
+  as the older pins' way to re-show the instructions.
 - **Visibility / keep-warm** (`configure_app`): `unlisted` maps to
   `indexPolicy: noindex`, `public` to `index`; keep-warm on is
   `sleepAfterS: 0`, off is Free 15 min / the Noite platform default on Pro.
@@ -537,18 +550,77 @@ response is reported, not retried blindly.
 
 Current Noite `/v2` gaps, with the narrow fix requested upstream:
 
-- `SettingsDomain` has no CNAME target or DNS instructions
-  (`_noite-challenge.<host>` is derived from `service/domains.rs`). Add
-  `cnameTarget` and `txtRecord {name, value}` (or a per-host instructions
-  route). `GET .../domains` also requires `project:read` while the token is
-  projected only to `instance:domains`, so the service principal cannot see
-  a pending token on a plain read; let `instance:domains` satisfy that read
-  gate.
+- Domain DNS hints and the manager domain read landed in the
+  3493685 pin (Noite `10994b58`: `instance:domains` satisfies
+  `GET .../domains`, rows carry `challengeName` and optional
+  `cnameTarget`). Outer consumes them on that pin and
+  derives/falls back on older pins (see Custom domains above); no
+  further upstream change is requested for domains.
 - `AddDomainBody`, `SetEnvBody`, `PutLimitsBody`, `PutStateBody` have no
   `idempotencyKey` field. Accept one on each body.
 - `CreateProjectBody` has no initial limits/state (Noite's `NoiteInitPolicy`
   adds it on a later pin). Until that pin lands, Outer reconciles with a
   separate read-then-`PUT`.
+
+## Custom-domain Cloudflare prerequisites (operator)
+
+Custom-domain CF registration is Noite-side and optional. Until the
+operator sets the pair below, Noite keeps the TXT-proof flow, registers
+no CF custom hostname and purges nothing — exactly today's production
+behavior. Configure in `/srv/outer-noite/noite.env` (see
+`deploy/noite.env.example`), then recreate the runner (compose renders
+empty strings for unset values, and Noite treats empty as unset):
+
+- `NOITE_CF_API_TOKEN` + `NOITE_CF_ZONE_ID` — set together or not at
+  all (Noite refuses to boot with only one). The token is scoped to
+  ONE zone with exactly two permissions: Zone → Custom Hostnames →
+  Edit and Zone → Cache Purge → Edit. No DNS Edit (Noite never edits
+  DNS records; the app owner publishes the CNAME/TXT at their own
+  provider), no Account permissions, no global API key. Capabilities
+  used: create/poll/delete `custom_hostnames` on the zone, and
+  `purge_cache` by hostname on state changes (best-effort, warn-only).
+- `NOITE_CF_FALLBACK_HOST` — the fallback-origin hostname custom
+  hostnames CNAME to (a bare DNS hostname; Noite refuses to boot on a
+  malformed set value). Prerequisites on the zone: Cloudflare for SaaS
+  is configured with that fallback origin, and its DNS record exists
+  pointing at the host's loopback edge. The 3493685 pin consumes this
+  variable and serves it as `cnameTarget`; older pins ignore it, so
+  keep `OUTER_NOITE_CNAME_TARGET` set in Outer's env as the fallback
+  (it is harmless once the server value proves out — the server value
+  always wins when present).
+
+**Instance master key backup.** Sealed env secrets are encrypted under
+the instance master key the runner generates at `<data dir>/master.key`
+(`noite-data` volume, mode `0600`) unless `NOITE_MASTER_KEY` is set in
+the env. Do not set it in the hosted compose env: back the generated
+file up *with* the volume (encrypted, offline). Losing or replacing it
+after secrets are sealed strands every sealed row — Noite fails closed
+(`MissingKey`/`KeyChanged`) rather than silently generating a fresh
+key. Restores must bring the SQLite DB and `master.key` back together.
+
+## Sidecar pin sync
+
+`deploy/release.sh` releases Outer only; it does **not** sync
+`deploy/noite.compose.yaml` to outer-vps. The repo file is the source
+of truth and the host copy (`/srv/outer-noite/noite.compose.yaml`) is
+installed by hand:
+
+```sh
+install -m 0644 deploy/noite.compose.yaml /srv/outer-noite/noite.compose.yaml
+docker compose --env-file /srv/outer-noite/noite.env \
+  -f /srv/outer-noite/noite.compose.yaml pull
+docker compose --env-file /srv/outer-noite/noite.env \
+  -f /srv/outer-noite/noite.compose.yaml up -d
+```
+
+Every pin bump (compose image tag+digest, mirrored in the
+`OUTER_NOITE_EDGE_IMAGE`/canary env in `deploy/NOITE-HEADLESS.md` and
+CI) and every env/compose wiring change must be re-copied this way, or
+the sidecar silently keeps running the old pin/env. The CF variables
+above are wired into the repo compose now but only take effect on the
+host after this sync; the repo pin (3493685) already consumes them,
+while a host still running beta.3 ignores `NOITE_CF_FALLBACK_HOST`
+until it syncs and pulls.
 
 ## Hosted lifecycle policy
 

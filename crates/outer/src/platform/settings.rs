@@ -23,21 +23,27 @@
 //!
 //! ## Known Noite `/v2` gaps (route evidence, narrow fix)
 //!
-//! - **G-domain-dns:** `SettingsDomain` (`api/farol_ops.rs:167-174`, same in
-//!   `openapi/v2.json`) carries `hostname`, `status`, `verifiedAt` and
-//!   `verificationToken`, but no CNAME target and no DNS instructions. The
-//!   direct-Caddy challenge name is `_noite-challenge.<hostname>`
-//!   (`service/domains.rs`), which Outer derives while the fix is pending;
-//!   the CNAME target comes from `OUTER_NOITE_CNAME_TARGET`.
-//!   Narrow fix: add `cnameTarget` plus `txtRecord {name, value}` (or a
-//!   `GET .../domains/{hostname}/instructions` route) to the projection.
-//! - **G-domain-token:** `GET .../domains` requires `project:read`, while
-//!   `SettingsDomain.verificationToken` is projected only to a caller that
-//!   holds `instance:domains` (`api/farol_ops.rs:1533-1549`). A minted
-//!   project grant cannot carry an instance scope and the service grant
-//!   cannot carry `project:read`, so a plain read never sees the token; it
-//!   survives only on the `add`/`verify` responses. Narrow fix: let
-//!   `instance:domains` satisfy the domains read gate.
+//! - **G-domain-dns (fixed upstream in the 3493685 pin):** Noite
+//!   (`10994b58`, pinned by #333) projects `challengeName` (the exact
+//!   TXT name `verify` looks up) and, when `NOITE_CF_FALLBACK_HOST` is
+//!   configured, `cnameTarget` on every `SettingsDomain` row. Older
+//!   pins (0.3.0-beta.3 and earlier, e.g. a rollback) predate them, so
+//!   this adapter consumes the hints when present and derives
+//!   `_noite-challenge.<hostname>` / reads `OUTER_NOITE_CNAME_TARGET`
+//!   otherwise — identical output on those pins, no invented target
+//!   on the new one.
+//! - **G-domain-token (fixed upstream in the 3493685 pin):** Noite
+//!   lets `instance:domains` satisfy the `GET .../domains` gate, so
+//!   the service bearer listing carries pending tokens; `project:read`
+//!   listings still never do. On older pins (beta.3 and earlier) the
+//!   manager listing is refused (403: the gate is `project:read`
+//!   only), and
+//!   [`NoiteSettings::list_domains`] falls back to the pre-existing
+//!   per-project `project:read` mint — no wider grant, and any other
+//!   refusal propagates instead of being hidden. The manager listing
+//!   is authorized-only (owner-gated callers plus the internal policy
+//!   reconcile, which never renders tokens); it must never serve a
+//!   collaborator-facing read.
 //! - **G-idempotency:** §4.2 promises an idempotency key on every mutation,
 //!   but `AddDomainBody`, `SetEnvBody`, `PutLimitsBody` and `PutStateBody`
 //!   have no such field. The operations themselves are naturally idempotent
@@ -79,8 +85,9 @@ use super::noite::{check_ok, trim_transport, NoitePlatform};
 use super::{Platform, PlatformError, ProjectRef};
 
 /// The TXT label Noite's direct-Caddy verifier reads
-/// (`service/domains.rs`: `_noite-challenge.<hostname>`). Part of the
-/// current proof flow but not yet projected by `/v2` (gap G-domain-dns).
+/// (`service/domains.rs`: `_noite-challenge.<hostname>`). Used only when
+/// a row carries no server-provided `challengeName` (older pins;
+/// gap G-domain-dns).
 pub const CHALLENGE_LABEL: &str = "_noite-challenge";
 
 /// One env/secrets row as Outer reports it: names and set times only. The
@@ -103,6 +110,16 @@ pub struct DomainClaim {
     /// Only pending claims carry it, and only to a grant that can manage
     /// domains (the instance bearer here).
     pub verification_token: Option<String>,
+    /// Server-provided TXT name verification looks up (`challengeName`,
+    /// 3493685 and later). `None` on older pins, where
+    /// [`DomainClaim::view`] derives it from [`CHALLENGE_LABEL`]. Not
+    /// secret: every listing reader sees it server-side.
+    pub challenge_name: Option<String>,
+    /// Server-provided CNAME target (`cnameTarget`: the instance's
+    /// configured `NOITE_CF_FALLBACK_HOST`). Absent when unset there
+    /// and on older pins; [`DomainClaim::view`] then falls back to
+    /// Outer's configured target instead of inventing one.
+    pub cname_target: Option<String>,
 }
 
 impl std::fmt::Debug for DomainClaim {
@@ -115,6 +132,8 @@ impl std::fmt::Debug for DomainClaim {
                 "verification_token",
                 &self.verification_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("challenge_name", &self.challenge_name)
+            .field("cname_target", &self.cname_target)
             .finish()
     }
 }
@@ -126,7 +145,10 @@ impl DomainClaim {
 
     /// The shared [`DomainView`] the MCP tool and console already format:
     /// Noite's `verified` becomes Outer's `active`; a pending claim carries
-    /// the ownership TXT record and the configured CNAME target.
+    /// the ownership TXT record and the CNAME target. Server-provided
+    /// hints win when present (`challengeName` verbatim, `cnameTarget`
+    /// over the `cname_target` fallback argument — Outer's configured
+    /// target on older pins); an empty server hint counts as absent.
     pub fn view(&self, cname_target: &str) -> DomainView {
         let mut txt_records = Vec::new();
         if !self.is_verified() {
@@ -136,7 +158,12 @@ impl DomainClaim {
                 .filter(|token| !token.is_empty())
             {
                 txt_records.push(TxtRecord {
-                    name: format!("{CHALLENGE_LABEL}.{}", self.hostname),
+                    name: self
+                        .challenge_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{CHALLENGE_LABEL}.{}", self.hostname)),
                     value: token.to_string(),
                 });
             }
@@ -151,7 +178,12 @@ impl DomainClaim {
             // Noite does not project a certificate state yet; leave the
             // badge tooltip empty instead of inventing one.
             ssl_status: String::new(),
-            cname_target: cname_target.to_string(),
+            cname_target: self
+                .cname_target
+                .as_deref()
+                .filter(|target| !target.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| cname_target.to_string()),
             txt_records,
             reason: None,
         }
@@ -407,8 +439,9 @@ impl NoiteSettings {
         &self.client
     }
 
-    /// The visible CNAME target for a pending claim; empty when the
-    /// operator has not configured one (gap G-domain-dns).
+    /// The fallback CNAME target for a claim whose row carries no
+    /// server `cnameTarget` (older pin, or no `NOITE_CF_FALLBACK_HOST`
+    /// upstream); empty when the operator has not configured one.
     pub fn cname_target(&self) -> &str {
         &self.cname_target
     }
@@ -590,17 +623,39 @@ impl NoiteSettings {
         Ok(())
     }
 
-    /// `GET .../domains` is a project read (`project:read`). The pending
-    /// token is projected only to a credential that can also manage
-    /// domains (`instance:domains`), which a read-only project grant never
-    /// carries, so a plain read shows the claim without its TXT value; the
-    /// `add`/`verify` responses do carry it (gap G-domain-token).
+    /// `GET .../domains`, manager-first: the 3493685 pin admits the
+    /// service bearer's `instance:domains` scope on this read and
+    /// projects the pending token plus the DNS hints
+    /// (`challengeName`, optional `cnameTarget`) only to a domain
+    /// manager. This listing is authorized-only — every user-facing
+    /// caller is owner-gated
+    /// (console `owner_app`, MCP `set_domain`/`open_app` domain
+    /// include) and the internal policy reconcile never renders
+    /// tokens — so a collaborator never receives the manager token
+    /// through it. Do not reuse it for a collaborator-facing read.
+    ///
+    /// Older pins (0.3.0-beta.3 and earlier, e.g. a rollback) predate
+    /// the manager read: their gate is `project:read` only, so the
+    /// service listing answers 403 and this falls back to the
+    /// pre-existing per-project `project:read` mint (claim listed, no
+    /// token, hints derived in [`DomainClaim::view`]). Only that 403
+    /// falls back — the fallback grants nothing wider, and every other
+    /// refusal (including a failed fallback mint/read) propagates
+    /// unhidden.
     pub async fn list_domains(&self, label: &str) -> Result<Vec<DomainClaim>, PlatformError> {
         let id = self.id()?;
-        let bearer = self.minted_bearer(&["project:read"], label).await?;
-        let rows: Vec<DomainWire> = self
-            .get_json(&format!("/v2/projects/{id}/domains"), &bearer)
-            .await?;
+        let manager = self
+            .get_json::<Vec<DomainWire>>(&format!("/v2/projects/{id}/domains"), self.service())
+            .await;
+        let rows = match manager {
+            Ok(rows) => rows,
+            Err(PlatformError::Api { status: 403, .. }) => {
+                let bearer = self.minted_bearer(&["project:read"], label).await?;
+                self.get_json(&format!("/v2/projects/{id}/domains"), &bearer)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         Ok(rows.into_iter().map(DomainWire::into_claim).collect())
     }
 
@@ -1134,6 +1189,12 @@ struct DomainWire {
     verified_at: Option<String>,
     #[serde(default)]
     verification_token: Option<String>,
+    /// Present on the 3493685 pin and later; absent on older pins.
+    #[serde(default)]
+    challenge_name: Option<String>,
+    /// Present on the 3493685 pin with `NOITE_CF_FALLBACK_HOST` set.
+    #[serde(default)]
+    cname_target: Option<String>,
 }
 
 impl DomainWire {
@@ -1143,6 +1204,8 @@ impl DomainWire {
             status: self.status,
             verified_at: self.verified_at,
             verification_token: self.verification_token,
+            challenge_name: self.challenge_name,
+            cname_target: self.cname_target,
         }
     }
 }
@@ -1255,6 +1318,10 @@ mod tests {
         path: &'static str,
         status: u16,
         body: String,
+        /// Exact `Authorization` header to match (`Bearer ...`), or
+        /// `None` for any credential. Auth-specific routes win over
+        /// agnostic ones for the same method/path.
+        auth: Option<&'static str>,
     }
 
     fn route(method: &'static str, path: &'static str, body: &str) -> Route {
@@ -1263,6 +1330,23 @@ mod tests {
             path,
             status: 200,
             body: body.to_string(),
+            auth: None,
+        }
+    }
+
+    fn route_auth(
+        method: &'static str,
+        path: &'static str,
+        status: u16,
+        body: &str,
+        auth: &'static str,
+    ) -> Route {
+        Route {
+            method,
+            path,
+            status,
+            body: body.to_string(),
+            auth: Some(auth),
         }
     }
 
@@ -1355,13 +1439,22 @@ mod tests {
                     sink.lock().unwrap().push(Recorded {
                         method: method.clone(),
                         path: path.clone(),
-                        auth,
+                        auth: auth.clone(),
                         idempotency,
                         body,
                     });
+                    let credentialed = |r: &Route| {
+                        r.method == method
+                            && path.starts_with(r.path)
+                            && r.auth == Some(auth.as_str())
+                    };
+                    let agnostic = |r: &Route| {
+                        r.method == method && path.starts_with(r.path) && r.auth.is_none()
+                    };
                     let found = routes
                         .iter()
-                        .find(|r| r.method == method && path.starts_with(r.path));
+                        .find(|r| credentialed(r))
+                        .or_else(|| routes.iter().find(|r| agnostic(r)));
                     let (status, body) = match found {
                         Some(r) => (r.status, r.body.clone()),
                         None => (
@@ -1523,7 +1616,7 @@ mod tests {
             route(
                 "POST",
                 "/v2/projects/p-1/domains",
-                r#"[{"hostname":"shop.example.com","status":"pending","verificationToken":"tok-1"}]"#,
+                r#"[{"hostname":"shop.example.com","status":"pending","verificationToken":"tok-1","challengeName":"_proof.shop.example.com","cnameTarget":"fallback.cf.test"}]"#,
             ),
         ])
         .await;
@@ -1533,11 +1626,18 @@ mod tests {
         assert_eq!(view.status, "pending");
         assert_eq!(view.txt_records.len(), 1);
         assert_eq!(
-            view.txt_records[0].name,
-            "_noite-challenge.shop.example.com"
+            view.txt_records[0].name, "_proof.shop.example.com",
+            "the server-provided challengeName is used verbatim, not derived"
         );
         assert_eq!(view.txt_records[0].value, "tok-1");
-        assert_eq!(view.cname_target, "domains.noite.test");
+        assert_eq!(
+            view.cname_target, "fallback.cf.test",
+            "the server cnameTarget wins over Outer's configured fallback"
+        );
+        assert!(
+            !format!("{:?}", pending[0]).contains("tok-1"),
+            "the pending token stays redacted in Debug"
+        );
         let verified = hosted.verify_domain("shop.example.com").await.unwrap();
         let view = verified[0].view(hosted.cname_target());
         assert_eq!(view.status, "active");
@@ -1564,6 +1664,143 @@ mod tests {
         );
     }
 
+    /// The 3493685 pin: the manager (instance) listing carries the
+    /// token and DNS hints. The service bearer spends it directly —
+    /// no project grant is minted, so no wider credential is created
+    /// for a read.
+    #[tokio::test]
+    async fn domain_listing_manager_read_carries_token_and_hints() {
+        let (addr, seen, server) = spawn_stub(vec![route_auth(
+            "GET",
+            "/v2/projects/p-1/domains",
+            200,
+            r#"[{"hostname":"shop.example.com","status":"pending","verificationToken":"tok-9","challengeName":"_noite-challenge.shop.example.com","cnameTarget":"fallback.cf.test"}]"#,
+            "Bearer outer-test-bearer",
+        )])
+        .await;
+        let hosted = settings_at(addr);
+        let claims = hosted.list_domains("console:domains").await.unwrap();
+        server.abort();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].verification_token.as_deref(), Some("tok-9"));
+        assert_eq!(
+            claims[0].challenge_name.as_deref(),
+            Some("_noite-challenge.shop.example.com")
+        );
+        assert_eq!(claims[0].cname_target.as_deref(), Some("fallback.cf.test"));
+        let recorded = seen.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            "the manager listing must not mint a project grant: {:?}",
+            recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+        );
+        let get = recorded
+            .iter()
+            .find(|r| r.method == "GET" && r.path == "/v2/projects/p-1/domains")
+            .unwrap();
+        assert_eq!(get.auth, "Bearer outer-test-bearer");
+    }
+
+    /// An older pin (beta.3 and earlier): the manager listing is
+    /// refused (its gate is `project:read` only), so the pre-existing
+    /// minted `project:read` read takes over. The claim lists without
+    /// a token and without hints; `view` derives the challenge name
+    /// and uses Outer's configured CNAME target, exactly as before.
+    #[tokio::test]
+    async fn domain_listing_falls_back_to_project_read_on_the_old_pin() {
+        let (addr, seen, server) = spawn_stub(vec![
+            route_auth(
+                "GET",
+                "/v2/projects/p-1/domains",
+                403,
+                r#"{"code":"forbidden","message":"grant does not allow this operation"}"#,
+                "Bearer outer-test-bearer",
+            ),
+            route("POST", "/v2/grants", MINT),
+            route_auth(
+                "GET",
+                "/v2/projects/p-1/domains",
+                200,
+                r#"[{"hostname":"shop.example.com","status":"pending"}]"#,
+                "Bearer minted-bearer",
+            ),
+        ])
+        .await;
+        let hosted = settings_at(addr);
+        let claims = hosted.list_domains("console:domains").await.unwrap();
+        server.abort();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].verification_token, None);
+        assert_eq!(claims[0].challenge_name, None);
+        assert_eq!(claims[0].cname_target, None);
+        let view = claims[0].view(hosted.cname_target());
+        assert!(view.txt_records.is_empty(), "no token, no TXT record");
+        assert_eq!(view.cname_target, "domains.noite.test");
+        assert_eq!(view.status, "pending");
+        // The old pin's other token-bearing rows (add response) carry
+        // no `challengeName` either: derivation still applies there.
+        let derived = DomainClaim {
+            verification_token: Some("tok-old".to_string()),
+            ..claims[0].clone()
+        }
+        .view(hosted.cname_target());
+        assert_eq!(
+            derived.txt_records[0].name,
+            "_noite-challenge.shop.example.com"
+        );
+        let recorded = seen.lock().unwrap();
+        let mint = recorded
+            .iter()
+            .find(|r| r.path == "/v2/grants")
+            .expect("the old-pin fallback mints the pre-existing read grant");
+        let grant: serde_json::Value = serde_json::from_str(&mint.body).unwrap();
+        assert_eq!(grant["scopes"], serde_json::json!(["project:read"]));
+        let gets: Vec<&Recorded> = recorded
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == "/v2/projects/p-1/domains")
+            .collect();
+        assert_eq!(gets.len(), 2, "manager attempt, then the fallback read");
+        assert_eq!(gets[0].auth, "Bearer outer-test-bearer");
+        assert_eq!(gets[1].auth, "Bearer minted-bearer");
+    }
+
+    /// A manager-listing refusal other than the old pin's 403 is a real
+    /// error: it propagates typed and no fallback grant is minted to
+    /// mask it (and none is granted wider either).
+    #[tokio::test]
+    async fn domain_listing_non_403_refusal_propagates_without_fallback() {
+        let (addr, seen, server) = spawn_stub(vec![route_auth(
+            "GET",
+            "/v2/projects/p-1/domains",
+            500,
+            r#"{"code":"internal","message":"stub: down"}"#,
+            "Bearer outer-test-bearer",
+        )])
+        .await;
+        let hosted = settings_at(addr);
+        let err = hosted.list_domains("console:domains").await.unwrap_err();
+        server.abort();
+        match err {
+            PlatformError::Api { status, message } => {
+                assert_eq!(status, 500);
+                assert!(message.contains("stub: down"), "{message}");
+            }
+            other => panic!("expected a typed 500, got {other}"),
+        }
+        let recorded = seen.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            "a non-403 refusal must not fall back to a minted grant"
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|r| r.method == "GET" && r.path == "/v2/projects/p-1/domains")
+                .count(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn verify_failure_keeps_noites_actionable_hint() {
         let (addr, _seen, server) = spawn_stub(vec![Route {
@@ -1571,6 +1808,7 @@ mod tests {
             path: "/v2/projects/p-1/domains/verify",
             status: 400,
             body: r#"{"code":"bad_request","message":"no TXT record at _noite-challenge.shop.example.com yet — create it, then verify again"}"#.to_string(),
+            auth: None,
         }])
         .await;
         let hosted = settings_at(addr);
@@ -1881,6 +2119,7 @@ mod tests {
                 path: "/v2/projects/p-1/limits",
                 status: 500,
                 body: r#"{"code":"internal","message":"stub: down"}"#.to_string(),
+                auth: None,
             },
         ])
         .await;
@@ -2223,6 +2462,7 @@ mod tests {
             status: 403,
             body: r#"{"code":"forbidden","message":"grant does not allow this operation"}"#
                 .to_string(),
+            auth: None,
         }])
         .await;
         let hosted = settings_at(addr);

@@ -335,10 +335,12 @@ async fn api_refresh(
                     .unwrap_or(serde_json::Value::Null);
                 super::console::ok_json(json!({"domain": out}))
             }
-            // No TXT yet: a plain read cannot see the token (gap
-            // G-domain-token), so re-claim our own pending hostname (an
-            // idempotent no-op server-side) and show the instructions
-            // instead of an error.
+            // No TXT yet: on older pins a plain read cannot see the
+            // token (gap G-domain-token), so re-claim our own pending
+            // hostname (an idempotent no-op server-side) and show the
+            // instructions instead of an error. On the 3493685 pin the
+            // manager listing already carries it; the re-claim stays
+            // harmless either way.
             Err(crate::platform::PlatformError::Api { status: 400, .. }) => {
                 match hosted
                     .add_domain_tracked(&state.mcp.pool, &existing.hostname)

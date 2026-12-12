@@ -21,7 +21,11 @@
 #     -f /srv/outer-noite/noite.compose.yaml up -d
 #
 # See deploy/NOITE-HEADLESS.md for the exact checks, the readiness/proof
-# boundary and rollback. This file is not used by deploy/release.sh.
+# boundary and rollback. This file is not used by deploy/release.sh:
+# the host copy at /srv/outer-noite/noite.compose.yaml is installed by
+# hand (`install -m 0644`, deploy/NOITE.md "Sidecar pin sync") and must
+# be re-copied on every pin/env change here, or the sidecar silently
+# keeps running the old pin.
 #
 # Host networking is deliberate: the edge and RustFS must be reachable on
 # Outer's loopback in the same network namespace. Consequently there must be
@@ -90,6 +94,22 @@ services:
       # 120s, not Noite's 10s default: the default fail-closes legitimately
       # chunky apps (measured ~13s gate classification for a 14k-chunk app).
       NOITE_PUBLISH_GATE_TIMEOUT_SECS: "120"
+      # Custom domains via Cloudflare for SaaS (optional, all-or-nothing
+      # pair): set NOITE_CF_API_TOKEN + NOITE_CF_ZONE_ID together in
+      # /srv/outer-noite/noite.env to let Noite register/poll/delete CF
+      # custom hostnames and purge by hostname on state changes. Unset
+      # (the default render) keeps the TXT-proof flow and skips purges.
+      # The token is least-privilege for ONE zone: Custom Hostnames
+      # Edit + Cache Purge Edit, nothing else (deploy/NOITE.md).
+      # NOITE_CF_FALLBACK_HOST is the fallback-origin hostname custom
+      # hostnames CNAME to: the 3493685 pin serves it on domain rows as
+      # cnameTarget (Outer then prefers it over
+      # OUTER_NOITE_CNAME_TARGET); older pins ignore it. Empty =
+      # unset on every pin (Noite validates a set value as a hostname
+      # and refuses to boot on a malformed one).
+      NOITE_CF_API_TOKEN: ${NOITE_CF_API_TOKEN:-}
+      NOITE_CF_ZONE_ID: ${NOITE_CF_ZONE_ID:-}
+      NOITE_CF_FALLBACK_HOST: ${NOITE_CF_FALLBACK_HOST:-}
       NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
       # Stack contract tenancy: hostile strangers get one uid per project
