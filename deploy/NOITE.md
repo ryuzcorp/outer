@@ -1,11 +1,13 @@
 # Hosted Noite backend (stack spec §7 phase 3)
 
-Outer keeps every app on the local fleet/git/store by default (`native`).
-Setting `OUTER_NOITE_GRANT_FILE` opts into the hosted Noite backend for
-the configured accounts: their new apps are created on Noite
-(`platform='noite'`) through the loopback `/v2` API, while anyone outside
-the set stays native with zero behaviour change. `OUTER_NOITE_DOGFOOD=*`
-puts every account, including future sign-ups, on Noite.
+The native fleet/git/store backend was deleted (stack spec §6): apps are
+created and served only through the hosted Noite backend
+(`platform='noite'`) over the loopback `/v2` API, and platform dispatch
+refuses any legacy `native` row. `OUTER_NOITE_GRANT_FILE` configures that
+backend; `OUTER_NOITE_DOGFOOD` selects which accounts' new apps are
+created hosted, and `OUTER_HOSTED_ONLY=1` forces every new app onto
+Noite. The phase-by-phase notes below record how the hosted path was
+built and activated.
  
 ## Configure
 
@@ -15,13 +17,13 @@ puts every account, including future sign-ups, on Noite.
 | Variable | Meaning |
 |---|---|
 | `OUTER_NOITE_API` | Hosted Noite `/v2` base (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. |
-| `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (default unset: native-only). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
+| `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (unset: no hosted Noite client configured). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, or `*` for every account; default empty: no hosted apps). With `*`, `outer app create` refuses every account (use MCP/console, which seed the hosted repo and join the production deploy). Do not flip `*` before the hosted activation blockers below clear: storage caps and billing metering are not authoritative yet, so it is a rollout decision, not just a matcher change. |
-| `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`, and native creation refuses instead of falling back. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
+| `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Optional CNAME target for pending custom domains (e.g. `domains.noite.now`). Noite's `/v2` domain projection does not carry one yet, so the console shows this value while a claim waits on DNS. |
-| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a noite-flagged app closed; a native app never uses it. |
-| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and outside `OUTER_APP_UID_RANGE`; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
+| `OUTER_NOITE_EDGE` | Noite's loopback edge origin for phase-3 forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails a hosted app closed. |
+| `OUTER_NOITE_EDGE_TRUSTED_UID` | Required with `OUTER_NOITE_EDGE`: the only uid the shared deployment guard admits to the loopback edge. Non-root and dedicated to the connector; a tenant/build uid must never reach the edge, or trusted `CF-Connecting-IP`/`X-Forwarded-For` attestation is spoofable. Direct TCP also requires it to equal Outer's euid; with `OUTER_NOITE_EDGE_SOCKET` it is the connector uid instead. |
 | `OUTER_NOITE_EDGE_SOCKET` | Optional root-Outer transport: the dedicated non-root connector's Unix socket (absolute, mode 0600 in a 0700 parent the connector owns). Requires `OUTER_NOITE_EDGE` and `OUTER_NOITE_EDGE_TRUSTED_UID` (the connector uid). Once set, every edge dial uses the verified socket and never retries TCP. |
 | `OUTER_EDGE_AUTH_SOCKET` | The decision-server Unix socket Noite's edge calls, e.g. `/run/edge-auth/edge.sock`. Paired with `OUTER_EDGE_AUTH_SECRET`; one without the other refuses to boot. |
 | `OUTER_EDGE_AUTH_SECRET` | HMAC-SHA256 secret shared with Noite's edge (32-512 bytes, no whitespace). Never logged. |

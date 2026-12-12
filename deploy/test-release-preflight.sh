@@ -83,7 +83,10 @@ export STUB_LOG="$LOG"
 # podman/docker can never leak in and the cases control engine presence by
 # installing stubs.
 for tool in bash git sha384sum cut grep sed head mktemp rm mkdir chmod cp cat dirname sort jq; do
-    ln -s "$(command -v "$tool")" "$BIN/$tool"
+    # `type -P` finds the PATH binary even when the invoking shell shadows
+    # the name with a function/builtin (`command -v` would print the bare
+    # name and create a self-loop symlink under an embedded bash).
+    ln -s "$(type -P "$tool")" "$BIN/$tool"
 done
 export PATH="$BIN"
 
@@ -124,8 +127,9 @@ run_release_fresh() {
 # --- CI gate fixtures (release.sh refuses a commit without green CI) -------
 # The gate binds to the `ci` workflow's latest push-to-main run for HEAD
 # (the gh stub emits that row from the fixture HEAD) and reads the jobs of
-# its latest attempt from $GH_JOBS_JSON. Every required job (rust,
-# hostile-gates, docs, shell) must be completed/success. The scratch repo
+# its latest attempt from $GH_JOBS_JSON. Every required job (rust, docs,
+# shell and all four Noite contract jobs) must be completed/success: a
+# missing, pending, failed or skipped job refuses. The scratch repo
 # gets a fake origin so the on-origin/main check passes, and reset_case
 # selects the green jobs file, so cases 1-12 run the real gate path; the
 # CI cases below swap it.
@@ -134,55 +138,93 @@ git -C "$FIX" remote add origin "$TMP/origin.git"
 git -C "$FIX" -c user.email=t@t -c user.name=t push -q origin HEAD:refs/heads/main
 cat >"$TMP/jobs-green.json" <<'JSON'
 {
-  "total_count": 4,
+  "total_count": 7,
   "jobs": [
     {"name": "rust", "status": "completed", "conclusion": "success"},
-    {"name": "hostile-gates", "status": "completed", "conclusion": "success"},
     {"name": "docs", "status": "completed", "conclusion": "success"},
-    {"name": "shell", "status": "completed", "conclusion": "success"}
+    {"name": "shell", "status": "completed", "conclusion": "success"},
+    {"name": "noite-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-edge-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-app-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-publish-gate-contract", "status": "completed", "conclusion": "success"}
   ]
 }
 JSON
 cat >"$TMP/jobs-pending.json" <<'JSON'
 {
-  "total_count": 4,
+  "total_count": 7,
   "jobs": [
     {"name": "rust", "status": "in_progress", "conclusion": null},
-    {"name": "hostile-gates", "status": "completed", "conclusion": "success"},
     {"name": "docs", "status": "completed", "conclusion": "success"},
-    {"name": "shell", "status": "completed", "conclusion": "success"}
+    {"name": "shell", "status": "completed", "conclusion": "success"},
+    {"name": "noite-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-edge-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-app-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-publish-gate-contract", "status": "completed", "conclusion": "success"}
   ]
 }
 JSON
 cat >"$TMP/jobs-failed.json" <<'JSON'
 {
-  "total_count": 4,
+  "total_count": 7,
   "jobs": [
     {"name": "rust", "status": "completed", "conclusion": "success"},
-    {"name": "hostile-gates", "status": "completed", "conclusion": "success"},
     {"name": "docs", "status": "completed", "conclusion": "success"},
-    {"name": "shell", "status": "completed", "conclusion": "failure"}
+    {"name": "shell", "status": "completed", "conclusion": "failure"},
+    {"name": "noite-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-edge-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-app-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-publish-gate-contract", "status": "completed", "conclusion": "success"}
   ]
 }
 JSON
 cat >"$TMP/jobs-missing.json" <<'JSON'
 {
-  "total_count": 3,
+  "total_count": 2,
   "jobs": [
     {"name": "rust", "status": "completed", "conclusion": "success"},
-    {"name": "hostile-gates", "status": "completed", "conclusion": "success"},
     {"name": "docs", "status": "completed", "conclusion": "success"}
+  ]
+}
+JSON
+cat >"$TMP/jobs-missing-hosted.json" <<'JSON'
+{
+  "total_count": 6,
+  "jobs": [
+    {"name": "rust", "status": "completed", "conclusion": "success"},
+    {"name": "docs", "status": "completed", "conclusion": "success"},
+    {"name": "shell", "status": "completed", "conclusion": "success"},
+    {"name": "noite-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-edge-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-publish-gate-contract", "status": "completed", "conclusion": "success"}
+  ]
+}
+JSON
+cat >"$TMP/jobs-skipped-hosted.json" <<'JSON'
+{
+  "total_count": 7,
+  "jobs": [
+    {"name": "rust", "status": "completed", "conclusion": "success"},
+    {"name": "docs", "status": "completed", "conclusion": "success"},
+    {"name": "shell", "status": "completed", "conclusion": "success"},
+    {"name": "noite-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-edge-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-app-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-publish-gate-contract", "status": "completed", "conclusion": "skipped"}
   ]
 }
 JSON
 cat >"$TMP/jobs-rerun-red.json" <<'JSON'
 {
-  "total_count": 4,
+  "total_count": 7,
   "jobs": [
     {"name": "rust", "status": "in_progress", "conclusion": null},
-    {"name": "hostile-gates", "status": "completed", "conclusion": "success"},
     {"name": "docs", "status": "completed", "conclusion": "success"},
-    {"name": "shell", "status": "completed", "conclusion": "cancelled"}
+    {"name": "shell", "status": "completed", "conclusion": "cancelled"},
+    {"name": "noite-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-edge-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-app-contract", "status": "completed", "conclusion": "success"},
+    {"name": "noite-publish-gate-contract", "status": "completed", "conclusion": "success"}
   ]
 }
 JSON
@@ -463,5 +505,28 @@ code="$(run_release)"
 grep -q "CI workflow run .* has not completed successfully" "$LOG/err.log" || fail "workflow refusal is unclear"
 [[ ! -f "$LOG/engine.log" && ! -f "$LOG/ssh.log" ]] || fail "release ran after a cancelled workflow"
 echo "case 24 ok: cancelled workflow refuses before build or SSH (exit $code)"
+
+# --- case 25: a missing hosted job refuses ----------------------------------
+# All four Noite contract jobs are required: an attempt whose jobs list
+# omits noite-app-contract (renamed, dropped or never scheduled) refuses
+# by name, never passes on the remaining green jobs.
+reset_case "docker,podman"
+export GH_JOBS_JSON="$TMP/jobs-missing-hosted.json"
+code="$(run_release)"
+[[ "$code" != 0 ]] || fail "missing-hosted-job CI exited 0 (expected refuse)"
+grep -q "CI check 'noite-app-contract' has no run" "$LOG/err.log" || fail "missing-hosted refusal does not name the missing check"
+[[ ! -f "$LOG/scp.log" ]] || fail "scp upload ran after a refused CI gate"
+echo "case 25 ok: missing hosted job refuses before any upload (exit $code)"
+
+# --- case 26: a skipped hosted job refuses ----------------------------------
+# Skipped is not accepted: a gated-off noite-publish-gate-contract (its
+# image variable unset) must refuse by name, not slip the release through.
+reset_case "docker,podman"
+export GH_JOBS_JSON="$TMP/jobs-skipped-hosted.json"
+code="$(run_release)"
+[[ "$code" != 0 ]] || fail "skipped-hosted-job CI exited 0 (expected refuse)"
+grep -q "CI check 'noite-publish-gate-contract' concluded 'skipped'" "$LOG/err.log" || fail "skipped-hosted refusal does not name the skipped check"
+[[ ! -f "$LOG/scp.log" ]] || fail "scp upload ran after a refused CI gate"
+echo "case 26 ok: skipped hosted job refuses before any upload (exit $code)"
 
 echo "test-release-preflight: all cases passed"

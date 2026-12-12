@@ -89,6 +89,10 @@ services:
       NOITE_EDGE_AUTH_SECRET: ${NOITE_EDGE_AUTH_SECRET:?set NOITE_EDGE_AUTH_SECRET in /srv/outer-noite/noite.env (same value as Outer's OUTER_EDGE_AUTH_SECRET)}
       NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
       NOITE_EDGE_AUTH_REPORT_PATH: /.outer/report
+      # Start Outer's loopback listener before enabling this pair.
+      NOITE_PUBLISH_GATE_URL: ${NOITE_PUBLISH_GATE_URL:-}
+      NOITE_PUBLISH_GATE_SECRET: ${NOITE_PUBLISH_GATE_SECRET:-}
+      NOITE_PUBLISH_GATE_ON_ERROR: deny
       NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
       # Stack contract tenancy: hostile strangers get one uid per project

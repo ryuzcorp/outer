@@ -170,11 +170,10 @@ handoff_to() {
     wait_for_idle_deploys
     handoff_heartbeat_start
     docker rm -f outer-next >/dev/null 2>&1 || true
-    # Same volumes, env, caps and host network as the compose service
+    # Same volumes, env and host network as the compose service
     # (deploy/compose.yaml): the newcomer is the service, started by hand.
+    # No extra caps, matching compose: fleets/builds/nft/cgroups are Noite's.
     docker run -d --pull=never --name outer-next --network host --log-opt max-size=50m --log-opt max-file=5 \
-        --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add SYS_ADMIN \
-        --security-opt apparmor:unconfined \
         --env-file /srv/outer/outer.env \
         -v /srv/outer/data:/data \
         -v /srv/outer/tls:/tls:ro \

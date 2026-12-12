@@ -144,8 +144,9 @@ if [[ ! -e /sys/fs/cgroup/cgroup.controllers ]]; then
     echo "provision.sh: no cgroup v2 controllers at /sys/fs/cgroup (need Ubuntu 24.04+ unified hierarchy)" >&2
     exit 1
 fi
-# No host-wide vm.overcommit/swap tuning: spec §12.2 bounds each fleet with
-# memory.swap.max=0 in-container; nothing host-wide is asked for.
+# No host-wide vm.overcommit/swap tuning: Noite bounds each hosted fleet
+# with memory.swap.max=0 in its own containers on this host; nothing
+# host-wide is asked for.
 
 # --- 7. cloudflared (skipped by the lockdown phase) ------------------------------
 if [[ "$PHASE" != "lockdown" ]]; then

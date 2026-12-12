@@ -10,12 +10,12 @@
 # nothing listens on any external interface anymore. The old Cloudflare
 # IP-range fetch and the weekly refresh timer are gone with direct ingress.
 #
-# Outbound policy stays accept, with one exception (defense in depth on top
-# of the per-app `inet outer` egress table): the platform origin listens on
-# loopback only (OUTER_LISTEN=127.0.0.1:8443, plain HTTP behind
+# Outbound policy stays accept, with one exception: the platform origin
+# listens on loopback only (OUTER_LISTEN=127.0.0.1:8443, plain HTTP behind
 # cloudflared), and only uid 0 (outer itself, operator checks) and the
 # cloudflared service user may open connections to it. Anything else local
-# — a compromised app uid first of all — gets a reject, never a hang.
+# — a compromised tenant or connector-side uid first of all — gets a
+# reject, never a hang. (Hosted app egress itself is enforced by Noite.)
 # nft resolves the username at load; the user must exist (provision.sh
 # creates it) or this file fails closed at `nft --check`.
 add table inet outer_fw

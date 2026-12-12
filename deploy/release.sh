@@ -19,7 +19,10 @@
 #   it; compose and `docker load` run there).
 #
 #   Refuses a dirty tree and a commit without green CI on main (required
-#   jobs rust, hostile-gates, docs, shell; OUTER_RELEASE_UNVERIFIED=1
+#   jobs: rust, docs, shell and all four Noite contract jobs —
+#   noite-contract, noite-edge-contract, noite-app-contract,
+#   noite-publish-gate-contract; a skipped, missing, pending or failed
+#   job refuses, never passes; OUTER_RELEASE_UNVERIFIED=1
 #   overrides in an emergency). Builds the image, streams it with save|load
 #   (no registry), then runs the new image's own `outer check-config` on the host
 #   — as a `docker run --rm` one-off with exactly the environment and mounts
@@ -79,15 +82,17 @@ FULL_SHA="$(git rev-parse HEAD)"
 # CI gate: refuse a commit without green CI, before any build or ssh work.
 # The gate binds to the real `ci` workflow run for this exact commit: the
 # latest push-to-main run with head_sha == HEAD, then the jobs of its latest
-# attempt. Every required job (rust, hostile-gates, docs, shell) in that
-# attempt must be status=completed with conclusion=success. Binding by
+# attempt. Every required job (rust, docs, shell and the four Noite
+# contract jobs) in that attempt must be status=completed with
+# conclusion=success — skipped is a refusal, not an acceptance.
+# Binding by
 # head_sha (not by check name alone) keeps a green run on another commit
 # from releasing this one, and reading the latest attempt keeps a stale
 # green attempt from hiding a red rerun. HEAD must also be on origin/main:
 # CI cannot have run on an unpushed commit. OUTER_RELEASE_UNVERIFIED=1 is
 # the sole override; it skips the whole gate with a loud warning and is
 # for emergencies only.
-REQUIRED_CI_CHECKS=(rust hostile-gates docs shell)
+REQUIRED_CI_CHECKS=(rust docs shell noite-contract noite-edge-contract noite-app-contract noite-publish-gate-contract)
 
 # ci_verdict <jobs-json-file> <full-sha>: exit 0 when every required job
 # has at least one row in the attempt and every row for it is
