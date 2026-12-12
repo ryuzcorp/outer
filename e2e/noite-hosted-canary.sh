@@ -28,7 +28,7 @@
 # Never prints a bearer or store key.
 set -Eeuo pipefail
 
-readonly PIN='ghcr.io/ryuzcorp/noite:0.3.0-beta.3@sha256:ef9ba8302df9ef17d3512e64fcdb635bb13b31c2d967ac726ea7561a1c94e1e0'
+readonly PIN='ghcr.io/ryuzcorp/noite:3493685@sha256:359552791da841366ce372a04baf4e83807eec79fc4cccd9ecccf147396d76e2'
 readonly RUSTFS_PIN='docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74'
 readonly BASE_DOMAIN='canary.localhost'
 readonly PROJECT='outer-noite'
