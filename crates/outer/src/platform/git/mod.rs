@@ -1,5 +1,9 @@
-//! One app is one repo with one live ref (`refs/heads/main`) plus one trial
-//! ref (`refs/heads/preview`, Pro preview deploys), changed only by Outer.
+//! Git-adjacent helpers for the hosted commit path. Noite owns app
+//! repositories (stack spec §4.6); these modules hold only what Outer
+//! still does locally: change-set validation/application against a
+//! scratch repo (`commit`), staged-draft shapes (`drafts`), the exported
+//! archive outcome (`export`), read-input validators (`local`), git
+//! subprocess plumbing (`manifest`), and symbol extraction (`symbol`).
 
 pub mod commit;
 pub mod drafts;
@@ -7,5 +11,4 @@ pub mod export;
 pub mod local;
 pub mod manifest;
 pub mod symbol;
-pub use drafts::{Draft, DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite};
-pub use manifest::{GitConfig, GitSync, Manifest, ManifestRef, MAIN_REF, PREVIEW_REF};
+pub use drafts::{DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite};

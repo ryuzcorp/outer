@@ -529,8 +529,7 @@ pub async fn read_files(input: ReadFilesInput, ctx: &Ctx<'_>) -> Result<Value, T
         .await
         .map(|listing| listing.sha)
         .map_err(|e| match &e {
-            // The tree call resolves the rev exactly like `resolve_rev`
-            // did: an unknown sha is the caller's bug, and an empty repo
+            // An unknown sha is the caller's bug, and an empty repo
             // names the missing commits.
             crate::platform::PlatformError::Internal(err)
                 if crate::platform::git::local::is_unknown_rev(err) =>
@@ -820,8 +819,7 @@ pub async fn search_code(input: SearchCodeInput, ctx: &Ctx<'_>) -> Result<Value,
             }
             _ => super::platform_err(e),
         })?;
-    // Regroup the flat hits by file, in order — the shape `grep_search`
-    // used to return.
+    // Regroup the flat hits by file, in order.
     let mut files: Vec<(String, Vec<crate::platform::SearchHit>)> = Vec::new();
     for hit in results.hits {
         match files.last_mut() {

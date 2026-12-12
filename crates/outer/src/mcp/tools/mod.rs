@@ -74,10 +74,9 @@ pub fn internal(err: impl Into<anyhow::Error>) -> ToolError {
     tracing::warn!("tool internal: {err:#}");
     ToolError::internal("something failed on our side; try again in a minute")
 }
-/// A `resolve_rev` failure as a tool error: a well-formed but unknown sha
+/// An unknown-rev failure as a tool error: a well-formed but unknown sha
 /// is the caller's bug (`not_found`, "unknown commit"); anything else is
-/// infrastructure (`internal`). `None`-revision calls resolve through the
-/// mirror head and never produce `UnknownRev`.
+/// infrastructure (`internal`).
 pub fn rev_err(err: anyhow::Error) -> ToolError {
     if crate::platform::git::local::is_unknown_rev(&err) {
         ToolError::not_found("unknown commit")
@@ -117,7 +116,7 @@ pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
                 return ToolError::not_found("unknown commit");
             }
             let msg = err.to_string();
-            // `diff_range`/`show` report unknown revs as a message, not
+            // Hosted reads report unknown revs as a message, not
             // the `UnknownRev` type: both are the caller's bug.
             if msg.contains("unknown commit")
                 || msg.contains("not found")

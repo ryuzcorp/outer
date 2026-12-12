@@ -447,8 +447,7 @@ struct NoiteBuildLog {
 }
 
 /// A `git diff --name-status` letter for a Noite lowercase status word.
-/// Unknown words are not an error: they surface as `modified`, the same
-/// bucket the local `changed_paths` mapping falls back to.
+/// Unknown words are not an error: they surface as `modified`.
 fn status_letter(status: &str) -> char {
     match status {
         "added" => 'A',

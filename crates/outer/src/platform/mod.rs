@@ -121,8 +121,7 @@ pub struct TreeListing {
 /// `expect_blob` pin the write path takes back), the size, whether the
 /// server cut the blob at its read cap (bytes are then empty), whether it
 /// is binary, and the raw bytes. Text callers detect binary through
-/// `binary` (set by Noite) or the NUL scan (native, same as today) and
-/// decode UTF-8 themselves, exactly like the local `read_blob` callers do.
+/// `binary` (set by Noite) or the NUL scan and decode UTF-8 themselves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileContent {
     pub sha: String,

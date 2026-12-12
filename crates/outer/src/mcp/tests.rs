@@ -6358,55 +6358,6 @@ async fn export_code_is_owner_only() {
     assert_eq!(is_error(&body)["error"], "not_found");
 }
 
-#[tokio::test]
-async fn export_prune_deletes_only_exports_older_than_a_day() {
-    use crate::platform::git::export::prune_exports;
-    let (state, _) = setup().await;
-    pro_app(&state, "ana@example.com", "groceries").await;
-    let app_id = app_id(&state, "groceries").await;
-    let now = crate::apps::now_ms();
-    for (key, age_ms) in [
-        ("outer/exports/groceries/abc1234-aaaa.zip", 25 * 3_600_000),
-        ("outer/exports/groceries/abc1234-bbbb.zip", 3_600_000),
-    ] {
-        state.store.put(key, b"zip".to_vec()).await.unwrap();
-        sqlx::query(
-            "INSERT INTO app_export (key, app_id, sha, bytes, created_at) VALUES (?1, ?2, 'abc', 3, ?3)",
-        )
-        .bind(key)
-        .bind(&app_id)
-        .bind(now - age_ms)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    }
-    let pruned = prune_exports(&state.pool, &state.store, now).await.unwrap();
-    assert_eq!(pruned, 1);
-    assert!(
-        state
-            .store
-            .get("outer/exports/groceries/abc1234-aaaa.zip")
-            .await
-            .unwrap()
-            .is_none(),
-        "old export survives the sweep"
-    );
-    assert!(
-        state
-            .store
-            .get("outer/exports/groceries/abc1234-bbbb.zip")
-            .await
-            .unwrap()
-            .is_some(),
-        "fresh export pruned too early"
-    );
-    let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM app_export ORDER BY key")
-        .fetch_all(&state.pool)
-        .await
-        .unwrap();
-    assert_eq!(keys, vec!["outer/exports/groceries/abc1234-bbbb.zip"]);
-}
-
 async fn make_pro(state: &McpState, email: &str) {
     sqlx::query("UPDATE user SET plan = 'pro' WHERE email = ?1")
         .bind(email)
