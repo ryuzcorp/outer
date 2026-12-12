@@ -305,7 +305,7 @@ Outer answers from the local database, never from a client header:
 **Use a hosted runner with complete manifests.** The earlier sampled
 runner is incompatible. The inventory is limited to 3,000 files, excluding
 vendored and VCS trees. Reviewable files must be valid text, at most
-256 KiB each and 8 MiB together; the signed JSON request must fit 16 MiB.
+1 MiB each and 8 MiB together; the signed JSON request must fit 16 MiB.
 Exceeding a limit stops the deploy rather than sending a partial review.
 The gate covers the build output, not content written by visitors.
 

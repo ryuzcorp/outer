@@ -12,7 +12,7 @@ La revisión lee lo que los visitantes pueden leer: el texto de las páginas, lo
 - El lenguaje fuertemente soez, los insultos discriminatorios, la ortografía enmascarada y el contenido más grave bloquean el despliegue. Las expresiones leves ("damn", "hell", "crap") pasan.
 - Un despliegue bloqueado mantiene la versión anterior en producción. Corrige las líneas marcadas y haz un commit de nuevo.
 - Un despliegue bloqueado cuenta como cambio de código. Nunca es un objetivo de reversión.
-- Por encima de los límites de revisión (3000 archivos, 256 KiB cada uno, 8 MiB en total), el despliegue se bloquea como `too_large_to_review`.
+- Por encima de los límites de revisión (3000 archivos, 1 MiB cada uno, 8 MiB en total), el despliegue se bloquea como `too_large_to_review`.
 - Cuando el clasificador no está disponible, el despliegue falla en modo cerrado y la versión anterior sigue sirviendo.
 
 ## Mantén tu aplicación limpia tras publicar [#stay-clean-after-going-live]
