@@ -311,15 +311,38 @@ pub async fn log_lines(
 pub async fn app_logs(input: AppLogsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     let limit = input.limit.unwrap_or(100).clamp(1, 500) as usize;
-    let lines: Vec<Value> = log_lines(
-        &ctx.state.pool,
-        &ctx.state.fleets,
-        &app.id,
-        &app.slug,
-        input.since,
-        limit,
-    )
-    .await;
+    // Hosted apps read Noite's journal, never the local native tables: a
+    // Noite failure is a tool error, not a silent stale read.
+    let lines: Vec<Value> = if let Some(backend) =
+        crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)?
+    {
+        let cursor = match input.since {
+            Some(seq) => crate::observe::logs::LogCursor::Since(seq),
+            None => crate::observe::logs::LogCursor::Tail,
+        };
+        crate::platform::observe::log_entries(
+            &backend,
+            &crate::observe::logs::LogFilter::default(),
+            cursor,
+            limit,
+            super::MCP_READ_LABEL,
+        )
+        .await
+        .map_err(super::platform_err)?
+        .iter()
+        .map(|l| json!({"seq": l.seq, "ts": l.ts, "stream": l.stream, "line": l.line}))
+        .collect()
+    } else {
+        log_lines(
+            &ctx.state.pool,
+            &ctx.state.fleets,
+            &app.id,
+            &app.slug,
+            input.since,
+            limit,
+        )
+        .await
+    };
     let next_since = lines.last().and_then(|l| l["seq"].as_u64());
     let data = lines
         .iter()

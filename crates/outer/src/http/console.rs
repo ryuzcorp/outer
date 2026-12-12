@@ -975,6 +975,38 @@ async fn api_logs(
         Ok(parsed) => parsed,
         Err(res) => return *res,
     };
+    // Hosted apps read Noite's journal, never the local native tables: a
+    // Noite failure is a 503, not a silent stale 200 (same rule as errors).
+    let hosted = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => Some(
+            crate::platform::observe::log_entries(&backend, &filter, cursor, limit, "console:logs")
+                .await,
+        ),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    };
+    if let Some(result) = hosted {
+        return match result {
+            Ok(lines) => {
+                let next_since = lines.last().map(|l| l.seq);
+                let lines: Vec<serde_json::Value> = lines.iter().map(|l| l.to_json()).collect();
+                (
+                    StatusCode::OK,
+                    [
+                        ("cache-control", "no-store"),
+                        ("content-type", "application/json"),
+                    ],
+                    json!({"lines": lines, "next_since": next_since}).to_string(),
+                )
+                    .into_response()
+            }
+            Err(_) => nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load logs right now",
+            ),
+        };
+    }
     let mut lines = crate::observe::logs::read_filtered(
         &mcp.pool,
         &mcp.fleets,
@@ -1384,6 +1416,27 @@ async fn api_metrics(
             );
         }
     };
+    // Hosted apps read Noite's summary, never the local native tables: a
+    // Noite failure is a 503, not a silent stale 200 (same rule as errors).
+    let hosted = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => Some(
+            crate::platform::observe::metrics_summary(&backend, hours, "console:metrics")
+                .await
+                .map_err(|_| ()),
+        ),
+        Ok(None) => None,
+        Err(_) => Some(Err(())),
+    };
+    if let Some(result) = hosted {
+        return match result {
+            Ok(summary) => ok_json(serde_json::to_value(summary).unwrap_or(json!({}))),
+            Err(_) => nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load metrics right now",
+            ),
+        };
+    }
     match crate::observe::metrics::summary(&mcp.pool, &app.id, hours).await {
         Ok(summary) => ok_json(serde_json::to_value(summary).unwrap_or(json!({}))),
         Err(_) => nostore_json(
@@ -1951,6 +2004,29 @@ mod tests {
         let missing = std::path::Path::new("/nonexistent-site");
         // The fully wired platform router: also pins that the console
         // routes win over the site fallback and the auth router.
+        let app = super::super::router(super::super::AppState {
+            pool: pool.clone(),
+            sync: StateSync::new("test"),
+            auth,
+            mcp,
+            site: crate::http::site::SiteDir::new(missing),
+            legal: crate::http::legal::LegalDir::missing(),
+        });
+        (app, pool)
+    }
+
+    /// `app_with_config` with a stub-backed Noite client, for the hosted
+    /// observe reads (logs/metrics/stream).
+    async fn hosted_test_app(base: &str) -> (Router, SqlitePool) {
+        let (config, _) = test_config();
+        let pool = test_pool().await;
+        let auth = AuthState {
+            pool: pool.clone(),
+            config,
+        };
+        let mut mcp = McpState::for_tests(pool.clone(), auth.clone());
+        mcp.noite = Some(crate::platform::NoitePlatform::for_tests(base));
+        let missing = std::path::Path::new("/nonexistent-site");
         let app = super::super::router(super::super::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
@@ -3337,6 +3413,118 @@ mod tests {
         let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_action WHERE app_id='app-groceries' AND tool='triage_error'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(audits, 0);
+    }
+
+    /// A hosted app's console logs/metrics/stream read Noite (same JSON
+    /// shapes as native), never the local rows seeded alongside.
+    #[tokio::test]
+    async fn hosted_logs_metrics_and_stream_read_noite_never_local_rows() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let (app, pool) = hosted_test_app(&stub.base).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_log(&pool, 0, now / 1000, "stdout", "local stale line").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
+            .execute(&pool).await.unwrap();
+        let session = login(&pool, "ana@example.com").await;
+
+        let (status, _, body) = send(
+            &app,
+            authed("/api/console/apps/groceries/logs?limit=2", &session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            !body.contains("local stale line"),
+            "never the native row: {body}"
+        );
+        let page: serde_json::Value = body.parse().unwrap();
+        let lines = page["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["line"], "ERROR hosted boom");
+        assert_eq!(lines[0]["ts"], 1_700_000_012_000i64);
+        assert_eq!(lines[1]["line"], "hosted tail");
+        assert_eq!(page["next_since"], 13);
+
+        let (status, _, body) = send(
+            &app,
+            authed("/api/console/apps/groceries/metrics?hours=24", &session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let page: serde_json::Value = body.parse().unwrap();
+        assert_eq!(page["requests"], 120);
+        assert_eq!(page["p50_ms"], 42);
+        assert_eq!(page["p95_ms"], 180);
+        assert_eq!(page["top_paths"][0]["path"], "/");
+        assert_eq!(page["traffic"]["top"]["utm_source"][0]["key"], "news");
+
+        // The SSE follow polls `sinceSeq` from the seed cursor and emits
+        // the same `{lines}` pages (ms timestamps, no local rows).
+        let mut stream_body = open_stream(
+            &app,
+            "/api/console/apps/groceries/logs/stream?since=11",
+            &session,
+        )
+        .await;
+        use http_body_util::BodyExt as _;
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), stream_body.frame())
+            .await
+            .expect("first hosted SSE tick")
+            .expect("frame ok")
+            .expect("first frame");
+        let chunk = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+        assert!(
+            chunk.contains("ERROR hosted boom"),
+            "hosted line streams: {chunk}"
+        );
+        assert!(
+            chunk.contains("hosted tail"),
+            "hosted tail streams: {chunk}"
+        );
+        assert!(
+            !chunk.contains("local stale line"),
+            "never the native row: {chunk}"
+        );
+    }
+
+    /// Noite down on the hosted arm: logs/metrics/stream answer 503 at
+    /// open instead of silently serving stale native rows.
+    #[tokio::test]
+    async fn hosted_logs_metrics_and_stream_503_when_noite_is_down() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        stub.state.fail_observe();
+        let (app, pool) = hosted_test_app(&stub.base).await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        seed_log(&pool, 0, now / 1000, "stdout", "local stale line").await;
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
+            .execute(&pool).await.unwrap();
+        let session = login(&pool, "ana@example.com").await;
+        for uri in [
+            "/api/console/apps/groceries/logs",
+            "/api/console/apps/groceries/metrics?hours=24",
+        ] {
+            let (status, _, body) = send(&app, authed(uri, &session)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+            assert!(!body.contains("local stale line"), "{uri}: {body}");
+        }
+        // The bare tail seeds through Noite at open, so it 503s there too;
+        // a `since`-seeded stream opens but ends on its first failed poll
+        // (EventSource then reconnects) instead of serving local rows.
+        let (status, _, _) = send(
+            &app,
+            authed("/api/console/apps/groceries/logs/stream", &session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _, body) = send(
+            &app,
+            authed("/api/console/apps/groceries/logs/stream?since=11", &session),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("local stale line"), "stream: {body}");
     }
 
     #[tokio::test]

@@ -6195,6 +6195,105 @@ async fn look_at_app_hosted_quota_failure_mints_and_renders_nothing() {
     assert!(fake.calls().is_empty(), "no render runs past the quota");
 }
 
+/// A hosted app's `app_logs` reads Noite's journal through the same
+/// `{lines, next_since}` shape (seconds `ts`, `since` continues the
+/// cursor), never the local native tables.
+#[tokio::test]
+async fn app_logs_hosted_reads_noite_entries() {
+    let (state, stub, token, _account) = hosted_look_setup("hosted-logs").await;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "app_logs",
+        json!({"app": "hosted-logs", "limit": 2}),
+    )
+    .await;
+    let out = result(&body);
+    assert!(out.get("isError").is_none(), "hosted logs read: {body}");
+    let sc = &out["structuredContent"];
+    let lines = sc["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2, "tail limit 2: {sc}");
+    assert_eq!(lines[0]["seq"], 12);
+    assert_eq!(lines[0]["ts"], 1_700_000_012);
+    assert_eq!(lines[0]["stream"], "stderr");
+    assert_eq!(lines[0]["line"], "ERROR hosted boom");
+    assert_eq!(lines[1]["line"], "hosted tail");
+    assert_eq!(sc["next_since"], 13);
+
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "app_logs",
+        json!({"app": "hosted-logs", "since": 12}),
+    )
+    .await;
+    let sc = &result(&body)["structuredContent"];
+    let lines = sc["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "since continues past the cursor: {sc}");
+    assert_eq!(lines[0]["line"], "hosted tail");
+    assert_eq!(sc["next_since"], 13);
+    assert!(
+        stub.state
+            .observe_queries()
+            .await
+            .iter()
+            .any(|q| q.contains("sinceSeq")),
+        "the cursor rides Noite's sinceSeq"
+    );
+}
+
+/// A hosted app's `app_metrics` maps Noite's `metrics/summary` onto the
+/// exact native snapshot shape the Console tab reads.
+#[tokio::test]
+async fn app_metrics_hosted_reads_noite_summary() {
+    let (state, _stub, token, _account) = hosted_look_setup("hosted-metrics").await;
+    let (_, body) = call(
+        &state,
+        Some(&token),
+        "app_metrics",
+        json!({"app": "hosted-metrics", "hours": 168}),
+    )
+    .await;
+    let out = result(&body);
+    assert!(out.get("isError").is_none(), "hosted metrics read: {body}");
+    let sc = &out["structuredContent"];
+    assert_eq!(sc["requests"], 120);
+    assert_eq!(sc["visitors"], 30);
+    assert_eq!(sc["errors"], 6);
+    assert_eq!(sc["s4xx"], 5);
+    assert_eq!(sc["s5xx"], 6);
+    assert!((sc["error_rate"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+    assert_eq!(sc["p50_ms"], 42);
+    assert_eq!(sc["p95_ms"], 180);
+    let top = sc["top_paths"].as_array().unwrap();
+    assert_eq!(top.len(), 2);
+    assert_eq!(top[0]["path"], "/");
+    assert_eq!(top[0]["errors"], 6);
+    assert_eq!(sc["traffic"]["pageviews"], 90);
+    assert_eq!(sc["traffic"]["top"]["page"][0]["key"], "/");
+    assert_eq!(sc["traffic"]["top"]["referrer"][0]["key"], "(direct)");
+    assert_eq!(sc["traffic"]["top"]["utm_source"][0]["key"], "news");
+}
+
+/// A Noite failure on the hosted arm is a tool error for both reads —
+/// never a silent fall back to (empty/stale) native rows.
+#[tokio::test]
+async fn hosted_logs_and_metrics_never_fall_back_to_native_on_noite_failure() {
+    let (state, stub, token, _account) = hosted_look_setup("hosted-observe-fail").await;
+    stub.state.fail_observe();
+    for (tool, args) in [
+        ("app_logs", json!({"app": "hosted-observe-fail"})),
+        ("app_metrics", json!({"app": "hosted-observe-fail"})),
+    ] {
+        let (_, body) = call(&state, Some(&token), tool, args).await;
+        assert!(
+            result(&body)["isError"].as_bool().unwrap_or(false),
+            "{tool} must error when Noite fails: {body}"
+        );
+        assert!(!body.to_string().contains("hello hosted"), "{tool}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn look_at_app_refuses_without_browser_and_on_render_failure() {
     let (state, _) = setup().await;
