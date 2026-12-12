@@ -271,10 +271,8 @@ mod tests {
     }
 
     /// Stub-backed state: guard and allowlist paths run fully against the
-    /// hosted stub; no cello runs.
-    async fn test_state(
-        _cello_bin: &str,
-    ) -> (
+    /// hosted Noite stub.
+    async fn test_state() -> (
         axum::Router,
         sqlx::SqlitePool,
         std::path::PathBuf,
@@ -349,65 +347,9 @@ mod tests {
         format!("__Host-outer_sid={id}")
     }
 
-    fn fake_cello(exit: i32) -> std::path::PathBuf {
-        fake_cello_script(&format!("#!/bin/sh\nexit {exit}\n"))
-    }
-
-    fn fake_cello_script(script: &str) -> std::path::PathBuf {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("cello");
-        // Atomic install (write tmp, chmod, rename): an exec racing a direct
-        // write fails ETXTBSY under the parallel suite.
-        let tmp = bin.with_extension("tmp");
-        std::fs::write(&tmp, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        std::fs::rename(&tmp, &bin).unwrap();
-        std::mem::forget(dir);
-        bin
-    }
-
-    async fn seed_manifest(store: &crate::store::Store, slug: &str) {
-        let prefix = "deploy/test/abc123";
-        store
-            .put(
-                &format!("fleets/{slug}/deploy/current.json"),
-                serde_json::json!({"script_name": slug, "version": "abc123", "prefix": prefix})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .await
-            .unwrap();
-        // `vars` rides along like production (injected secrets included):
-        // the endpoints must never return it.
-        store
-            .put(
-                &format!("fleets/{slug}/{prefix}/manifest.json"),
-                serde_json::json!({
-                    "raw_metadata": {
-                        "bindings": [
-                            {"type": "r2_bucket", "name": "FILES", "bucket_name": "files"},
-                            {"type": "r2_bucket", "name": "AVATARS", "bucket_name": "avatars"},
-                            {"type": "d1", "name": "DB", "database_name": "app-db"},
-                        ],
-                        "vars": {"SECRET": "should-never-leak"},
-                    },
-                    "do_classes": ["Counter", "RateLimiter", "__D1Database"],
-                    "sqlite_classes": [],
-                })
-                .to_string()
-                .into_bytes(),
-            )
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn data_endpoints_need_session_and_same_origin() {
-        let (app, pool, _, _) = test_state("cello").await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;
@@ -436,7 +378,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_endpoints_hide_foreign_apps() {
-        let (app, pool, _, _) = test_state("cello").await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "bob@example.com", "bakery", now).await;
@@ -455,7 +397,7 @@ mod tests {
     }
     #[tokio::test]
     async fn data_panels_stay_owner_only_for_collaborators() {
-        let (app, pool, _, _) = test_state("cello").await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         // Collaborators count only while the owner is Pro (spec §7.4): the
@@ -513,12 +455,10 @@ mod tests {
 
     #[tokio::test]
     async fn r2_put_and_delete_audit_console_rows() {
-        let bin = fake_cello(0);
-        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;
-        seed_manifest(&store, "groceries").await;
         let (status, _, body) = send(
             &app,
             Request::put("/api/console/apps/groceries/data/r2/object?bucket=files&key=a%2Fb.txt")
@@ -557,31 +497,14 @@ mod tests {
         assert!(rows.iter().all(|r| r.2.is_none() && r.3.is_none()));
     }
 
-    /// A fenced app is refused at the choke point before any `cello r2` child
-    /// exists; the typed `WriteDenied` becomes a 409, not a store failure.
-    /// A request cancelled after handoff while the detached task's SQLx
-    /// admission is waiting on a held `BEGIN IMMEDIATE` must not strand the
-    /// intent: the task owns the commit, then runs and clears on success.
-    /// The same held-DB cancellation, but the app is fenced: the detached
-    /// task observes the typed refusal, writes exactly one refusal audit and
-    /// leaves no intent and no child.
-    /// A successful child clears the intent; a non-zero exit leaves it armed.
-    /// A missing `cello` binary proves nothing was sent: the intent is cleared.
-    /// Dropping the HTTP request after admission must not forget the write:
-    /// the detached worker keeps running, its result is still unknown here,
-    /// and the intent stays armed while the child is pending.
     /// A request dropped before admission (while the body is still arriving)
-    /// never arms an intent and never starts a child.
+    /// never arms an intent and never writes an audit row or object.
     #[tokio::test]
     async fn a_disconnect_before_admission_starts_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("started");
-        let bin = fake_cello_script(&format!("#!/bin/sh\n: > {}\nexit 0\n", marker.display()));
-        let (app, pool, _, store) = test_state(bin.to_str().unwrap()).await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;
-        seed_manifest(&store, "groceries").await;
 
         // One chunk, then no EOF: the handler is still reading the body and
         // has not reached admission when the request is dropped.
@@ -602,10 +525,6 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         handle.abort();
         let _ = handle.await;
-        assert!(
-            !marker.exists(),
-            "a pre-admission disconnect must not start cello"
-        );
         let intents: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM app_data_intent WHERE app_id = 'app-groceries'",
         )
@@ -613,18 +532,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(intents, 0, "nothing was admitted, so nothing is armed");
+        let audits: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agent_action WHERE app_id = 'app-groceries'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audits, 0, "no mutation audit row was written");
     }
 
-    /// After a disconnect the detached worker still finishes the child and
-    /// writes its success audit and intent clear; the request being gone must
-    /// not turn a definitive success into a latched row.
     #[tokio::test]
     async fn do_classes_list_and_unknown_class_is_400() {
-        let (app, pool, _, store) = test_state("cello").await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;
-        seed_manifest(&store, "groceries").await;
         let (status, _, body) = send(
             &app,
             authed("/api/console/apps/groceries/data/do/classes", &cookie)
@@ -668,7 +589,7 @@ mod tests {
 
     #[tokio::test]
     async fn do_probe_is_best_effort_null() {
-        let (app, pool, _, _) = test_state("cello").await;
+        let (app, pool, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;

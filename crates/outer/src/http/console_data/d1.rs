@@ -917,53 +917,7 @@ mod tests {
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
-    const DEPLOY_PREFIX: &str = "deploy/outer-app/fd031dff832ad90a";
-
-    /// The live manifest cello published for this app: two D1 bindings (one
-    /// with an id, one plain), plus non-D1 binding types and a top-level
-    /// `vars` map carrying a would-be secret — all of which the panel must
-    /// ignore, never echoing the secret anywhere.
-    fn seed_manifest() -> serde_json::Value {
-        serde_json::json!({
-            "schema_version": 2,
-            "script_name": "outer-app",
-            "main_module": "index.js",
-            "raw_metadata": {
-                "bindings": [
-                    {"type": "d1", "name": "DB", "database_name": "app-db", "database_id": "abc-123"},
-                    {"type": "d1", "name": "PLAIN", "database_name": "plain-db"},
-                    {"type": "kv_namespace", "name": "CACHE", "namespace_id": "kv-1"},
-                    {"type": "assets", "name": "ASSETS"},
-                    {"type": "plain_text", "name": "PUBLIC_KEY", "text": "pk-1"}
-                ],
-                "compatibility_date": "2026-09-01",
-                "compatibility_flags": ["nodejs_als"],
-                "main_module": "index.js"
-            },
-            "vars": {"SECRET": "super-secret-value"}
-        })
-    }
-
-    /// Pointer plus manifest, as `cello deploy` leaves them in the bucket.
-    async fn seed_deployed(store: &crate::store::Store) {
-        store
-            .put(
-                "fleets/acme/deploy/current.json",
-                format!("{{\"script_name\":\"outer-app\",\"version\":\"fd031dff832ad90a\",\"prefix\":\"{DEPLOY_PREFIX}\"}}")
-                    .into_bytes(),
-            )
-            .await
-            .unwrap();
-        store
-            .put(
-                &format!("fleets/acme/{DEPLOY_PREFIX}/manifest.json"),
-                serde_json::to_vec(&seed_manifest()).unwrap(),
-            )
-            .await
-            .unwrap();
-    }
-
-    async fn seed_app(pool: &sqlx::SqlitePool, port: i64) {
+    async fn seed_app(pool: &sqlx::SqlitePool) {
         let now = crate::auth::now_ms();
         sqlx::query(
             "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)",
@@ -978,42 +932,13 @@ mod tests {
         .unwrap();
         sqlx::query(
             "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) \
-             VALUES ('app-acme', 'acme', 'acct-ana@example.com', 300001, ?, ?, 'noite', 'h-acme', ?, ?)",
+             VALUES ('app-acme', 'acme', 'acct-ana@example.com', 300001, 18100, 18101, 'noite', 'h-acme', ?, ?)",
         )
-        .bind(port)
-        .bind(port + 1)
         .bind(now)
         .bind(now)
         .execute(pool)
         .await
         .unwrap();
-    }
-
-    /// A stub fleet health gate: answers 200 on every connection so
-    /// `ensure_awake`'s pre-spawn probe counts the fleet awake and no
-    /// `cello` spawn ever runs. Loopback-only; the task dies with the test.
-    /// Returns the bound port (each router test takes its own).
-    async fn stub_health() -> (u16, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
-                    let _ = sock
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                        )
-                        .await;
-                });
-            }
-        });
-        (port, handle)
     }
 
     // --- HTTP guard + audit tests ------------------------------------------
@@ -1061,21 +986,14 @@ mod tests {
         (status, body)
     }
 
-    async fn router_app(
-        pool: &SqlitePool,
-        _state: &tempfile::TempDir,
-    ) -> (Router, tokio::task::JoinHandle<()>) {
+    async fn router_app(pool: &SqlitePool, _state: &tempfile::TempDir) -> Router {
         let (config, _codes) = test_config();
         let auth = AuthState {
             pool: pool.clone(),
             config,
         };
-        let store = crate::store::Store::memory();
-        seed_deployed(&store).await;
-        let (port, health) = stub_health().await;
-        seed_app(pool, port as i64).await;
-        let base = McpState::for_tests(pool.clone(), auth.clone());
-        let mcp = McpState { store, ..base };
+        seed_app(pool).await;
+        let mcp = McpState::for_tests(pool.clone(), auth.clone());
         // The hosted project's D1 database the panel reads and writes.
         if let Some(stub) =
             crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
@@ -1088,15 +1006,14 @@ mod tests {
             )
             .await;
         }
-        let router = crate::http::router(crate::http::AppState {
+        crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,
             mcp,
             site: crate::http::site::SiteDir::new(std::path::Path::new("/nonexistent-site")),
             legal: crate::http::legal::LegalDir::missing(),
-        });
-        (router, health)
+        })
     }
 
     async fn login(pool: &SqlitePool, email: &str) -> String {
@@ -1110,7 +1027,7 @@ mod tests {
     async fn guards_owner_and_same_origin() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         // A second owner with their own app: cross-owner reads are 404.
         let now = crate::auth::now_ms();
         sqlx::query(
@@ -1167,7 +1084,7 @@ mod tests {
     async fn frozen_restore_refuses_before_touching_backups() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         sqlx::query(
             "UPDATE app SET storage_frozen_at = 1, storage_frozen_detail = 'D1 over cap' \
@@ -1198,7 +1115,7 @@ mod tests {
     async fn d1_stays_owner_only_for_collaborators() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         // Collaborators count only while the owner is Pro (spec §7.4): the
         // 403 below is the owner check, not a missing role.
         sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
@@ -1259,7 +1176,7 @@ mod tests {
     async fn tables_round_trip_through_router() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         let (status, body) =
             authed_get(&app, "/api/console/apps/acme/data/d1/databases", &ana).await;
@@ -1285,7 +1202,7 @@ mod tests {
     async fn writes_audit_with_console_client() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         let write = |body: serde_json::Value| {
             let app = &app;
@@ -1350,7 +1267,7 @@ mod tests {
     async fn bulk_delete_audits_and_caps() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
             &app,
@@ -1380,7 +1297,7 @@ mod tests {
     async fn an_unknown_console_restore_audits_invalid_argument_and_404() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let (app, _health) = router_app(&pool, &state).await;
+        let app = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
             &app,

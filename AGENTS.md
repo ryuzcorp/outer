@@ -2,7 +2,7 @@
 
 Outer is a personal software forge for AI agents. An agent talks MCP to Outer, Outer builds the user's Ilha + Void app and runs it on the co-located hosted Noite (fleets and builds are Noite's; Cello runs underneath Noite), and serves it at `https://<slug>.outer.now`. Outer itself owns accounts, billing, moderation, templates and the consumer MCP — never processes, fleets or app traffic bytes (stack spec §6: the native fleet/deploy backend and Outer's Cello pin are deleted).
 
-- **Design record:** the maintainer's spec at `~/Developer/vault/outer/spec.md` (not in this repo). Read it before changing behavior, and say so when a change departs from it.
+- **Design record:** the maintainer's spec at `~/Developer/vault/projects/outer/spec.md` (not in this repo). Read it before changing behavior, and say so when a change departs from it.
 - **Status:** live at `outer.now` (M0 done); milestone M1 (owner alpha) in progress.
 
 ## Commands
@@ -13,8 +13,8 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-Local dev `serve` needs an S3-compatible bucket (cello has no in-memory
-store, so `OUTER_STORE=memory` boots but apps never run). RustFS fills it:
+Local dev `serve` uses an S3-compatible bucket for SQLite snapshots and
+platform state (`OUTER_STORE=memory` boots for local UI/API tests). RustFS fills it:
 ```bash
 docker run -d --name outer-rustfs -p 127.0.0.1:9000:9000 \
   -v outer-rustfs:/data rustfs/rustfs:latest server /data \

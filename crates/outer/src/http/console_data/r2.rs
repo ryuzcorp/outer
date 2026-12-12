@@ -1,24 +1,10 @@
 //! Console R2 object browser backend.
 //!
-//! Ported from Noite `apps/runner/src/host/storage/r2.rs` @ 58a977a
-//! (Apache-2.0): the `r2_encode`/`r2_decode` key form, the key/header
-//! validators, and the read/write split are verbatim. Adapted to Outer:
-//! reads use Outer's [`crate::store::s3::S3Backend`] with per-request scoped
-//! credentials (`fleets/{slug}/`), writes and deletes shell out to `cello r2
-//! put` / `cello r2 delete` with the same scoped env the deploy pipeline
-//! uses, and the bucket allowlist comes from the app's declared
-//! `r2_buckets` instead of the runner's app registry.
-//!
-//! Reads work on a sleeping fleet (S3 + bucket-direct cello calls need no
-//! running node). Every write is audited (`r2_put`, `r2_delete`) and every
-//! native write passes one admission choke point: a durable
-//! [`crate::apps::data_intent`] row is armed before the `cello r2` child
-//! starts, so a fenced app is refused and an unsettled remote write blocks a
-//! later export certification. After preparation and a bounded-permit
-//! handoff, a detached task owns the durable arm, the spool or delete argv,
-//! the child deadline, the intent and its audit/measurement effects, so an
-//! HTTP disconnect cannot interrupt the SQLx admission, cancel a running
-//! write, or abandon its cleanup. Hosted apps keep their Noite path uncoupled.
+//! Every hosted R2 read, write, and delete routes through the Noite data API
+//! ([`crate::platform::data`]); Outer enforces console auth/same-origin,
+//! plan storage caps, and writes audit rows (`r2_put`, `r2_delete`).
+//! The key encoding and header/bucket validators stay shared with the
+//! Noite/Cello R2 naming rules.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -323,62 +309,6 @@ pub fn find_bucket<'a>(buckets: &'a [R2Bucket], name: &str) -> anyhow::Result<&'
         .iter()
         .find(|b| b.bucket == name)
         .ok_or_else(|| anyhow::anyhow!("unknown R2 bucket {name:?}"))
-}
-
-/// The exact argv for `cello r2 put`, built pure so tests pin it: key and
-/// bucket travel positionally (both pre-validated, never starting with
-/// `-`), and `--bucket` carries the fleet bucket URL.
-pub fn cello_put_argv(
-    bucket_url: &str,
-    endpoint: &str,
-    region: &str,
-    bucket: &str,
-    key: &str,
-    spool: &str,
-    content_type: Option<&str>,
-) -> Vec<String> {
-    let mut args = vec![
-        "r2".to_string(),
-        "put".to_string(),
-        bucket.to_string(),
-        key.to_string(),
-        "--path".to_string(),
-        spool.to_string(),
-    ];
-    if let Some(ct) = content_type {
-        args.push("--content-type".to_string());
-        args.push(ct.to_string());
-    }
-    args.extend([
-        "--bucket".to_string(),
-        bucket_url.to_string(),
-        "--endpoint".to_string(),
-        endpoint.to_string(),
-        "--region".to_string(),
-        region.to_string(),
-    ]);
-    args
-}
-
-/// The exact argv for `cello r2 delete`, built pure so tests pin it.
-pub fn cello_delete_argv(
-    bucket_url: &str,
-    endpoint: &str,
-    region: &str,
-    bucket: &str,
-    keys: &[String],
-) -> Vec<String> {
-    let mut args = vec!["r2".to_string(), "delete".to_string(), bucket.to_string()];
-    args.extend(keys.iter().cloned());
-    args.extend([
-        "--bucket".to_string(),
-        bucket_url.to_string(),
-        "--endpoint".to_string(),
-        endpoint.to_string(),
-        "--region".to_string(),
-        region.to_string(),
-    ]);
-    args
 }
 
 /// The raw-download response: the stored media type, an inline filename, no
@@ -1172,61 +1102,6 @@ mod tests {
         }
         assert!(object_key("my-app", &bucket, "../escape").is_err());
         assert!(object_key("my-app", &bucket, "/abs").is_err());
-    }
-
-    #[test]
-    fn cello_argv_pins_bucket_url_and_positions() {
-        let put = cello_put_argv(
-            "s3://bucket/fleets/my-app",
-            "https://ep",
-            "auto",
-            "files",
-            "a/b.txt",
-            "/tmp/spool",
-            Some("image/png"),
-        );
-        assert_eq!(
-            put,
-            vec![
-                "r2",
-                "put",
-                "files",
-                "a/b.txt",
-                "--path",
-                "/tmp/spool",
-                "--content-type",
-                "image/png",
-                "--bucket",
-                "s3://bucket/fleets/my-app",
-                "--endpoint",
-                "https://ep",
-                "--region",
-                "auto",
-            ]
-        );
-        let delete = cello_delete_argv(
-            "s3://bucket/fleets/my-app",
-            "https://ep",
-            "auto",
-            "files",
-            &["a.txt".to_string(), "b.txt".to_string()],
-        );
-        assert_eq!(
-            delete,
-            vec![
-                "r2",
-                "delete",
-                "files",
-                "a.txt",
-                "b.txt",
-                "--bucket",
-                "s3://bucket/fleets/my-app",
-                "--endpoint",
-                "https://ep",
-                "--region",
-                "auto",
-            ]
-        );
     }
 
     #[test]
