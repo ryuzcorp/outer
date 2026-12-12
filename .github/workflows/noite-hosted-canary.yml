@@ -70,6 +70,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the edge-contract probe (unprivileged)
         run: |
+          # Cargo embeds an absolute CARGO_BIN_EXE_outer in the test. The
+          # non-login connector uid cannot traverse the runner's home.
+          # Keep artifacts in a fresh directory, not the private checkout.
+          export CARGO_TARGET_DIR="$(mktemp -d /tmp/outer-canary-build.XXXXXXXX)"
+          chmod 0711 "$CARGO_TARGET_DIR"
+          umask 022
           cargo test --locked --test noite_edge_contract --no-run --message-format=json \
             > "$RUNNER_TEMP/noite-edge-contract-artifacts.json"
           bin="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "noite_edge_contract" and .executable != null) | .executable' \
