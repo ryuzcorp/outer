@@ -27,7 +27,7 @@ each: states, writer, known gap.
   and domain writes refresh the cache with the fresh response.
 - Mutations refresh the cache, never read stale through it: domain and
   collaborator writes go through the fresh response; secrets writes reload
-  forced; renames/deletes drop the app's cache prefix; sign-out clears it.
+  forced; deletes drop the app's cache prefix; sign-out clears it.
 - Gaps: admin panels still use bare `epoch` checks for landing, not keys.
 - Admin Users and Apps destinations (`loading|loadingMore|error`, `pending`
   action slot in `views/admin-users.tsx`, filter drafts in

@@ -341,7 +341,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool::<configure_inputs::ConfigureAppInput>(
             "configure_app",
-            "Change app settings in one call: visibility (unlisted, or public on Pro), always_on (keep warm on Pro), access (the visitor gate {mode, secret?}; pin and password are a Pro feature), adults_only, slug (rename, applied last; counts one code change and redeploys a running app), request_review (re-crawl a held app or queue a blocked deploy or suspended app). Owner only; at least one field. Every field is validated before any is applied, then applied in a fixed order with per-field results.",
+            "Change app settings in one call: visibility (unlisted, or public on Pro), always_on (keep warm on Pro), access (the visitor gate {mode, secret?}; pin and password are a Pro feature), adults_only, slug (rename a native app, applied last; counts one code change and redeploys a running app — hosted apps keep their slug and refuse the rename), request_review (re-crawl a held app or queue a blocked deploy or suspended app). Owner only; at least one field. Every field is validated before any is applied, then applied in a fixed order with per-field results.",
             Account, false,
         ),
         tool::<app_inputs::DeleteAppInput>(

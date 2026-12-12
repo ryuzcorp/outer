@@ -7,7 +7,7 @@
 // cache only ever holds the last good response per request URL.
 //
 // Bounded (LRU, 100 entries) and never shared across sign-out: the shell
-// clears it on sign-out and drops an app's prefix on rename/delete.
+// clears it on sign-out and drops an app's prefix on delete.
 export interface SwrCache {
   get<T>(key: string): T | null;
   set<T>(key: string, value: T): void;

@@ -972,7 +972,8 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
 /// someone claims it. D1 and Durable Object data survive: the fleet's
 /// bucket prefix moves with the app. Counts one code change; a running app
 /// redeploys under the new name. A slug the caller has no role on answers
-/// `not_found`, exactly like a missing one.
+/// `not_found`, exactly like a missing one. Hosted (Noite) apps refuse:
+/// their slug is their hosted project's identity, so they keep it.
 pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     // `not_found` first: a foreign slug never reaches validation or quota.
     let app = owner_app(ctx, &input.app).await?;
@@ -989,6 +990,14 @@ pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result
     apps::check_slug_profanity(ctx.state.jev.as_ref(), &input.slug, None, None)
         .await
         .map_err(ToolError::from_profanity)?;
+    // Hosted apps keep their slug: refuse before the quota claim, so a
+    // refused rename costs nothing. (`configure_app` validation refuses
+    // earlier; this guards direct callers too.)
+    if app.platform == crate::platform::PlatformKind::Noite {
+        return Err(ToolError::from_rename(
+            crate::apps::rename::RenameError::HostedNotRenamable(app.slug.clone()),
+        ));
+    }
     // Claimed before the move; refunded on any error. The domain rename
     // never fails post-commit (post-commit steps are warn-and-continue, and
     // the maintenance drain finishes them), so an error always means the

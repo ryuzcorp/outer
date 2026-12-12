@@ -122,7 +122,7 @@ export function Palette(props: PaletteProps) {
       props.onClose();
       const focus = FOCUS[item.action.name];
       if (focus) {
-        focusWhenReady(focus.selectors, focus.clickText);
+        focusWhenReady(focus.selectors);
       }
       return;
     }

@@ -23,6 +23,6 @@ Custom domains are Pro, one per app, and owner-only. The proxy routes the hostna
 
 1. Manage domains as the app owner only, via `set_domain` (pass `hostname: null` to remove).
 2. Expect downgrading to Free or deleting the app to remove the domain.
-3. Keep the domain across renames; the binding follows the app, not the slug.
+3. Hosted apps keep their slug (a rename refuses), so the domain stays bound to the same app address.
 
 For the person-side walkthrough, see [Use a custom domain](/deploy/custom-domains).

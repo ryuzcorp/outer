@@ -1608,8 +1608,7 @@ export function Console() {
     }
   }
 
-  // rollback change what the detail carries, rename changes the slug, and
-  // delete changes the rail.
+  // rollback changes what the detail carries, and delete changes the rail.
   function refreshDetail(): void {
     const r = route();
     if (r.app && !isAccountView(r.view)) {
@@ -1628,16 +1627,6 @@ export function Console() {
     }
   }
 
-  // After a rename: refresh the rail, then move to the new slug.
-  function afterRename(newSlug: string): void {
-    const gone = route().app;
-    if (gone) {
-      swr.invalidatePrefix(`/api/console/apps/${encodeURIComponent(gone)}`);
-    }
-    void reloadApps().then(() => {
-      navigate({ app: newSlug, view: "settings" });
-    });
-  }
 
   // After a delete: refresh the rail, then move to the next app (or clear
   // the app, which renders the no-apps state).
@@ -2217,7 +2206,6 @@ export function Console() {
                     onRetry={reload}
                     onSecretsChanged={reloadFresh}
                     onRefreshDetail={refreshDetail}
-                    onRenamed={afterRename}
                     onDeleted={afterDelete}
                     plan={plan()}
                     onCollaboratorsChanged={() => {
@@ -2518,7 +2506,6 @@ function ViewBody(props: {
   onRetry: () => void;
   onSecretsChanged: () => void;
   onRefreshDetail: () => void;
-  onRenamed: (slug: string) => void;
   onDeleted: () => void;
   /** Switch the current app's view (ViewBody is outside `navigate`'s scope). */
   onView: (view: ViewId) => void;
@@ -2607,7 +2594,6 @@ function ViewBody(props: {
           app={props.app}
           plan={props.plan}
           onRefresh={props.onRefreshDetail}
-          onRenamed={props.onRenamed}
           onDeleted={props.onDeleted}
           collaborators={props.collaborators}
           onCollaboratorsRetry={props.onRetry}

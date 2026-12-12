@@ -60,7 +60,6 @@ export interface ActionTarget {
 
 const ACTION_TARGETS: Record<string, ActionTarget> = {
   set_visibility: { view: "settings" },
-  rename_app: { view: "settings" },
   delete_app: { view: "settings" },
   add_collaborator: { view: "settings" },
   remove_collaborator: { view: "settings" },
@@ -117,15 +116,10 @@ export function actionView(action: AnyAction): ViewId {
 }
 
 /** After navigating, focus the field the action needs. Polled: the view renders after its data loads. */
-export function focusWhenReady(selectors: string[], clickText?: string): void {
+export function focusWhenReady(selectors: string[]): void {
   let tries = 0;
   const tick = (): void => {
     tries += 1;
-    if (clickText && !document.querySelector('[role="dialog"][aria-label="Change name"]')) {
-      const buttons = Array.from(document.querySelectorAll("button"));
-      const opener = buttons.find((b) => b.textContent?.includes(clickText));
-      opener?.click();
-    }
     for (const select of selectors) {
       const element = document.querySelector(select);
       if (element instanceof HTMLElement) {
@@ -140,13 +134,9 @@ export function focusWhenReady(selectors: string[], clickText?: string): void {
   window.setTimeout(tick, 50);
 }
 
-export const FOCUS: Record<string, { selectors: string[]; clickText?: string }> = {
+export const FOCUS: Record<string, { selectors: string[] }> = {
   set_secret: {
     selectors: ['section[aria-label="Add secret"] input[placeholder="API_KEY"]'],
-  },
-  rename_app: {
-    selectors: ['[role="dialog"][aria-label="Change name"] input'],
-    clickText: "Change name",
   },
   add_domain: {
     selectors: ['section[aria-label="Custom domain"] input[placeholder="shop.example.com"]'],
