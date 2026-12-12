@@ -28,7 +28,14 @@
 # Never prints a bearer or store key.
 set -Eeuo pipefail
 
-readonly PIN='ghcr.io/ryuzcorp/noite:3493685@sha256:359552791da841366ce372a04baf4e83807eec79fc4cccd9ecccf147396d76e2'
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+pin_file="$repo_root/deploy/noite.pin"
+PIN=$(sed -n 's/^NOITE_IMAGE=//p' "$pin_file" | head -n1)
+if [[ ! "$PIN" =~ ^ghcr\.io/ryuzcorp/noite:[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+  echo "invalid or missing NOITE_IMAGE in $pin_file: '$PIN'" >&2
+  exit 1
+fi
+readonly PIN
 readonly RUSTFS_PIN='docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74'
 readonly BASE_DOMAIN='canary.localhost'
 readonly PROJECT='outer-noite'
@@ -37,7 +44,6 @@ readonly FLEET_UID_RANGE=1024
 readonly FLEET_PORT_LO=30000
 readonly FLEET_PORT_HI=32767
 
-repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 compose_file="$repo_root/deploy/noite.compose.yaml"
 
 scratch=

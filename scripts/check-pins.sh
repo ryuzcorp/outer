@@ -34,4 +34,27 @@ if grep -Eq '^ARG CELLO_(VERSION|DIGEST|IMAGE)=' docker/Dockerfile; then
   status=1
 fi
 
+# Hosted Noite image pin: deploy/noite.pin is the single source of truth;
+# every compose file and CI workflow pin must match it byte-for-byte.
+noite_pin=$(sed -n 's/^NOITE_IMAGE=//p' deploy/noite.pin 2>/dev/null | head -n1)
+if ! printf '%s\n' "$noite_pin" | grep -Eq '^ghcr\.io/ryuzcorp/noite:[^@[:space:]]+@sha256:[0-9a-f]{64}$'; then
+  echo "deploy/noite.pin must declare NOITE_IMAGE=ghcr.io/ryuzcorp/noite:<tag>@sha256:<64hex>" >&2
+  status=1
+else
+  for target in deploy/noite.compose.yaml e2e/noite-contract.compose.yml .github/workflows/ci.yml; do
+    refs=$(grep -oE 'ghcr\.io/ryuzcorp/noite:[^[:space:]"'\'']+' "$target" || true)
+    if [ -z "$refs" ]; then
+      echo "$target has no ghcr.io/ryuzcorp/noite pin (expected $noite_pin)" >&2
+      status=1
+      continue
+    fi
+    for ref in $refs; do
+      if [ "$ref" != "$noite_pin" ]; then
+        echo "Noite pin drift in $target: found '$ref', expected '$noite_pin' (deploy/noite.pin)" >&2
+        status=1
+      fi
+    done
+  done
+fi
+
 exit "$status"
