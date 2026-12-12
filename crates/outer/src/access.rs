@@ -754,21 +754,17 @@ pub async fn gate_hosts(
     hosts
 }
 
-/// Purge every host serving the app after a gate change, through the same
-/// detached edge-purge mechanism the deploy pipeline uses
-/// ([`crate::deploy::pipeline::PurgeTasks`] + [`crate::cloudflare`]): a slow
-/// Cloudflare never holds up the `set_access` response, and the process
-/// owner drains the purge before exiting. `None` skips at debug (localhost
-/// dev without `CLOUDFLARE_ZONE_ID`).
+/// Purge every host serving the app after a gate change, detached: a slow
+/// Cloudflare never holds up the `set_access` response. `None` skips at
+/// debug (localhost dev without `CLOUDFLARE_ZONE_ID`).
 pub fn spawn_gate_purge(
-    purges: &crate::deploy::pipeline::PurgeTasks,
     purge: Option<crate::cloudflare::CachePurge>,
     pool: SqlitePool,
     apps_domain: String,
     app_id: String,
     slug: String,
 ) {
-    purges.spawn(async move {
+    tokio::spawn(async move {
         for host in gate_hosts(&pool, &apps_domain, &app_id, &slug).await {
             crate::cloudflare::purge_host_cache(purge.as_ref(), &host).await;
         }
@@ -1243,16 +1239,13 @@ mod tests {
         let fake = crate::cloudflare::fake::FakePurge::start().await;
         let purge = crate::cloudflare::CachePurge::new("zone-1".to_string(), "token-1".to_string())
             .with_api_base(fake.base_url.clone());
-        let purges = crate::deploy::pipeline::PurgeTasks::default();
         spawn_gate_purge(
-            &purges,
             Some(purge),
             pool,
             "outer.test".to_string(),
             "app1".to_string(),
             "grocery".to_string(),
         );
-        purges.drain().await;
         assert_eq!(fake.wait_for(3, std::time::Duration::from_secs(5)).await, 3);
         let recorded = fake.requests.lock().unwrap();
         let mut hosts: Vec<_> = recorded

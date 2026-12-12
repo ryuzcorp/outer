@@ -23,8 +23,6 @@ use std::path::PathBuf;
 use sqlx::SqlitePool;
 
 use crate::cloudflare::purge_host_cache;
-use crate::fleet::manager::FleetManager;
-use crate::git::{manifest, GitConfig, GitSync};
 use crate::store::Store;
 
 /// What deletion needs beyond the app row: dirs, the edge host, and the
@@ -33,8 +31,6 @@ use crate::store::Store;
 pub struct DeleteConfig {
     /// Platform data dir: worktrees, caches and fleet state live under it.
     pub data_dir: PathBuf,
-    /// Cgroup anchor when containment is active, else `None` (dev).
-    pub cgroups: Option<PathBuf>,
     /// Apps live at `<slug>.<apps_domain>`; the purge targets that host.
     pub apps_domain: String,
     /// Edge cache purge. `None` skips the purge with a warn (localhost dev).
@@ -117,9 +113,6 @@ const CHILD_TABLES: &[&str] = &[
 pub struct DeleteDeps<'a> {
     pub pool: &'a SqlitePool,
     pub store: &'a Store,
-    pub git: &'a GitConfig,
-    pub sync: &'a GitSync,
-    pub fleets: Option<&'a FleetManager>,
     /// Hosted backend for `platform = 'noite'` rows: deleted best-effort
     /// (warn, never fail) once local state is gone. `None` deletes the
     /// local row anyway and warns that the hosted project may linger.
@@ -135,15 +128,8 @@ pub async fn delete_app(
     confirm: &str,
     _locks: DeleteLocks<'_>,
 ) -> Result<DeleteOutput, DeleteError> {
-    let DeleteDeps {
-        pool,
-        store,
-        git,
-        sync,
-        fleets,
-        noite,
-    } = deps;
-    let (pool, store, git, sync, fleets, noite) = (*pool, *store, *git, *sync, *fleets, *noite);
+    let DeleteDeps { pool, store, noite } = deps;
+    let (pool, store, noite) = (*pool, *store, *noite);
     let app = crate::apps::get_by_slug(pool, slug)
         .await
         .map_err(internal)?
@@ -188,16 +174,6 @@ pub async fn delete_app(
     crate::preview::clear_preview_row(pool, &app.id)
         .await
         .map_err(internal)?;
-    // 1. Stop the fleet first: nothing may serve or write while its state
-    // goes away. Missing is a no-op (already asleep or never woken); the
-    // cached scoped credentials for the prefix go with it.
-    if let Some(fleets) = fleets {
-        fleets.stop_tracked(slug).await;
-        // The preview fleet (if any) tracks under its own key with its own
-        // cached prefix grant; the row (and its preview columns) goes away
-        // below, so stop it here while the slug still names it.
-        fleets.stop_preview(slug).await;
-    }
 
     // 1b. Custom domains (spec §7.7): delete the Cloudflare custom
     // hostnames, drop the rows, and purge each host's edge cache — before
@@ -219,8 +195,7 @@ pub async fn delete_app(
     // assets under `fleets/{slug}/`, Pro code exports under
     // `outer/exports/{slug}/` (spec §7.5), and the D1 dumps under
     // `outer/backups/{slug}/`. Trailing slashes keep a sibling slug
-    // (`{slug}-2`) out of the prefix. `manifest::purge` also drops the local
-    // bare mirror and the sync generation marker.
+    // (`{slug}-2`) out of the prefix.
     store
         .delete_prefix(&format!("fleets/{slug}/"))
         .await
@@ -241,25 +216,10 @@ pub async fn delete_app(
         .delete_prefix(&crate::d1_backup::backup_prefix(slug))
         .await
         .map_err(internal)?;
-    manifest::purge(store, git, sync, slug)
+    store
+        .delete_prefix(&format!("git/{slug}/"))
         .await
         .map_err(internal)?;
-
-    // 3. Local state: the mirror, the worktree and its sidecars, the
-    // install cache, the fleet's state dir, the secret sidecars, and the
-    // fleet cgroup leaf. All idempotent (missing is done). The preview
-    // fleet owns the same shapes under its own key, removed the same way.
-    crate::apps::local::remove_local_state(&cfg.data_dir, git, cfg.cgroups.as_deref(), slug)
-        .await
-        .map_err(internal)?;
-    crate::apps::local::remove_local_state(
-        &cfg.data_dir,
-        git,
-        cfg.cgroups.as_deref(),
-        &crate::preview::preview_key(slug),
-    )
-    .await
-    .map_err(internal)?;
 
     // 3b. Hosted project: `platform = 'noite'` rows name a Noite project.
     // Delete it best-effort once local state is gone: a failure (or a
@@ -379,9 +339,7 @@ pub async fn delete_app(
 /// operation if anything else ever removes the row.
 pub async fn cleanup_failed_create(
     pool: &SqlitePool,
-    store: &Store,
-    git: &GitConfig,
-    sync: &GitSync,
+    _store: &Store,
     data_dir: &std::path::Path,
     noite: Option<&crate::platform::NoitePlatform>,
     app: &crate::apps::App,
@@ -408,14 +366,8 @@ pub async fn cleanup_failed_create(
     };
     let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)?;
     crate::platform::cleanup_hosted_project(noite, app).await;
-    // A hosted create never initialized a native mirror, wrote a `git/`
-    // prefix or touched the local git dir, so its compensation must not
-    // either: the Noite project above is its whole footprint. A native
-    // failed create keeps the best-effort prefix purge (never before
-    // admission).
-    if app.platform == crate::platform::PlatformKind::Native {
-        let _ = manifest::purge(store, git, sync, &app.slug).await;
-    }
+    // A hosted create's whole footprint is the Noite project above; there
+    // is no native mirror or prefix to purge.
     crate::apps::delete_row_admitted(pool, &app.id, &operation.operation_id).await?;
     Ok(())
 }
@@ -424,15 +376,13 @@ pub async fn cleanup_failed_create(
 mod tests {
     use super::*;
 
-    async fn setup() -> (tempfile::TempDir, SqlitePool, Store, GitConfig, GitSync) {
+    async fn setup() -> (tempfile::TempDir, SqlitePool, Store) {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::open(&dir.path().join("outer.sqlite"))
             .await
             .unwrap();
         let store = Store::memory();
-        let git = GitConfig::new(dir.path().join("git"), None);
-        let sync = GitSync::default();
-        (dir, pool, store, git, sync)
+        (dir, pool, store)
     }
 
     async fn make_app(pool: &SqlitePool, slug: &str) -> crate::apps::App {
@@ -461,7 +411,7 @@ mod tests {
     /// typed refusal and skips instead of purging.
     #[tokio::test]
     async fn delete_refuses_retained_source_before_any_effect() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         store
             .put("fleets/groceries/cell/1", b"state".to_vec())
@@ -491,14 +441,10 @@ mod tests {
         let deps = DeleteDeps {
             pool: &pool,
             store: &store,
-            git: &git,
-            sync: &sync,
-            fleets: None,
             noite: None,
         };
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
-            cgroups: None,
             apps_domain: "outer.localhost".to_string(),
             cache_purge: None,
         };
@@ -543,7 +489,7 @@ mod tests {
     /// finishes the job once the seed ends.
     #[tokio::test]
     async fn delete_refuses_a_live_seed_before_the_hosted_effect_and_resumes() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let owner = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
             .unwrap();
@@ -576,14 +522,10 @@ mod tests {
         let deps = DeleteDeps {
             pool: &pool,
             store: &store,
-            git: &git,
-            sync: &sync,
-            fleets: None,
             noite: Some(&noite),
         };
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
-            cgroups: None,
             apps_domain: "outer.localhost".to_string(),
             cache_purge: None,
         };
@@ -652,7 +594,7 @@ mod tests {
     /// slug because the row is still present until the operation completes.
     #[tokio::test]
     async fn delete_resumes_the_exact_suspended_operation() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         let admitted = crate::apps::lifecycle::admit(
             &pool,
@@ -670,14 +612,10 @@ mod tests {
         let deps = DeleteDeps {
             pool: &pool,
             store: &store,
-            git: &git,
-            sync: &sync,
-            fleets: None,
             noite: None,
         };
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
-            cgroups: None,
             apps_domain: "outer.localhost".to_string(),
             cache_purge: None,
         };
@@ -710,7 +648,7 @@ mod tests {
     /// durable key resume.
     #[tokio::test]
     async fn concurrent_delete_retry_is_refused_until_the_run_guard_drops() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         store
             .put("fleets/groceries/cell/1", b"state".to_vec())
@@ -734,14 +672,10 @@ mod tests {
         let deps = DeleteDeps {
             pool: &pool,
             store: &store,
-            git: &git,
-            sync: &sync,
-            fleets: None,
             noite: None,
         };
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
-            cgroups: None,
             apps_domain: "outer.localhost".to_string(),
             cache_purge: None,
         };
@@ -796,7 +730,7 @@ mod tests {
     /// it refuse instead of bypassing that ownership with a raw delete.
     #[tokio::test]
     async fn create_compensation_refuses_another_lifecycle_owner() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         store
             .put("fleets/groceries/cell/1", b"state".to_vec())
@@ -812,7 +746,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+        let err = cleanup_failed_create(&pool, &store, dir.path(), None, &app)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("different lifecycle operation"));
@@ -833,7 +767,7 @@ mod tests {
     /// and leaves the row, op and prefix untouched.
     #[tokio::test]
     async fn create_compensation_never_adopts_a_suspended_purge() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         store
             .put("fleets/groceries/cell/1", b"state".to_vec())
@@ -853,7 +787,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let err = cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+        let err = cleanup_failed_create(&pool, &store, dir.path(), None, &app)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("different lifecycle operation"));
@@ -874,35 +808,12 @@ mod tests {
             .is_some());
     }
 
-    /// A native failed create keeps its compensation unchanged: the row goes
-    /// and the best-effort git prefix purge runs.
-    #[tokio::test]
-    async fn native_create_compensation_still_purges_the_native_prefix() {
-        let (dir, pool, store, git, sync) = setup().await;
-        let app = make_app(&pool, "groceries").await;
-        store
-            .put("git/groceries/MANIFEST.json", b"manifest".to_vec())
-            .await
-            .unwrap();
-        cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
-            .await
-            .unwrap();
-        assert!(
-            store.list("git/").await.unwrap().is_empty(),
-            "a native compensation still purges its git prefix"
-        );
-        assert!(crate::apps::get_by_slug(&pool, "groceries")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
     /// A hosted failed create's compensation deletes the row and the Noite
     /// project only: it never initialized a native mirror, so there is no
     /// `git/` prefix to purge and no local git dir to touch.
     #[tokio::test]
     async fn hosted_create_compensation_leaves_native_paths_alone() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let owner = crate::apps::ensure_account(&pool, "ana@example.com")
             .await
             .unwrap();
@@ -916,17 +827,13 @@ mod tests {
             .put("git/hosted/MANIFEST.json", b"irrelevant".to_vec())
             .await
             .unwrap();
-        cleanup_failed_create(&pool, &store, &git, &sync, dir.path(), None, &app)
+        cleanup_failed_create(&pool, &store, dir.path(), None, &app)
             .await
             .unwrap();
         assert_eq!(
             store.list("git/").await.unwrap(),
             vec!["git/hosted/MANIFEST.json".to_string()],
             "the native git prefix is untouched"
-        );
-        assert!(
-            !git.repos_dir.join("hosted.git").exists(),
-            "the compensation must not initialize or remove a native mirror"
         );
         assert!(crate::apps::get_by_slug(&pool, "hosted")
             .await
@@ -939,7 +846,7 @@ mod tests {
     /// delete. No client at all warns and moves on.
     #[tokio::test]
     async fn delete_app_removes_a_hosted_row_without_a_client() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1")
             .bind(&app.id)
@@ -952,14 +859,10 @@ mod tests {
         let deps = DeleteDeps {
             pool: &pool,
             store: &store,
-            git: &git,
-            sync: &sync,
-            fleets: None,
             noite: None,
         };
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
-            cgroups: None,
             apps_domain: "outer.localhost".to_string(),
             cache_purge: None,
         };
@@ -988,7 +891,7 @@ mod tests {
     /// goes away.
     #[tokio::test]
     async fn delete_resolves_an_armed_add_intent_and_its_tagged_claim() {
-        let (dir, pool, store, git, sync) = setup().await;
+        let (dir, pool, store) = setup().await;
         let app = make_app(&pool, "groceries").await;
         let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
         let purge = CachePurge::new("zone-1".to_string(), "token-1".to_string())
@@ -1010,14 +913,10 @@ mod tests {
         let deps = DeleteDeps {
             pool: &pool,
             store: &store,
-            git: &git,
-            sync: &sync,
-            fleets: None,
             noite: None,
         };
         let cfg = DeleteConfig {
             data_dir: dir.path().to_path_buf(),
-            cgroups: None,
             apps_domain: "outer.localhost".to_string(),
             cache_purge: Some(purge),
         };

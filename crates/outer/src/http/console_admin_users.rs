@@ -620,10 +620,7 @@ async fn api_delete(
     let deps = crate::accounts::DeleteAccountDeps {
         pool: &mcp.pool,
         store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: &mcp.fleets,
-        deploys: &mcp.deploys,
+        locks: &mcp.locks,
         rollback_locks: &mcp.rollback_locks,
         delete_cfg: &mcp.delete_cfg,
         billing: &mcp.billing,
@@ -676,9 +673,6 @@ async fn api_delete(
             "could not record the admin action right now",
         );
     }
-    // Owned apps (and their uids) are gone: reinstall at once (best-effort;
-    // the sweep tick is the backstop), like self-deletion does.
-    mcp.egress.refresh(&mcp.pool).await;
     ok_json(json!({
         "deleted": true,
         "email": out.email,

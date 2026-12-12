@@ -469,15 +469,9 @@ pub(crate) async fn triage(
     label: &str,
 ) -> Result<u64, PlatformError> {
     let Some((client, project)) = data::backend(state, app)? else {
-        return crate::observe::logs::set_status(
-            &state.pool,
-            &app.id,
-            fingerprints,
-            status,
-            crate::apps::now_ms(),
-        )
-        .await
-        .map_err(PlatformError::Internal);
+        return Err(PlatformError::Internal(anyhow::anyhow!(
+            "no hosted backend for this app"
+        )));
     };
     let id = NoitePlatform::hosted_id(&project)?;
     let grant = client

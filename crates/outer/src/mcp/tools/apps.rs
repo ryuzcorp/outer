@@ -174,11 +174,14 @@ async fn seed_app(
         // starts later refuses its hosted effect while this lease is live
         // (see `apps::delete`). The clone lives to the end of the block, so
         // the lease covers provisioning and the seed commit.
-        let _admitted = ctx
-            .state
-            .sync
-            .admit(&ctx.state.pool, &app.id, "create-seed")
-            .await?;
+        let _admitted = crate::apps::migration::WriteLeaseGuard::acquire(
+            &ctx.state.pool,
+            &app.id,
+            &format!("outer-create-seed-{}", std::process::id()),
+            "create-seed",
+            std::time::Duration::from_secs(300),
+        )
+        .await?;
         // Provision first: on failure the cleanup below removes the row
         // (and the project, once its id is known) and the slug stays
         // claimable. The project create is idempotent on the owner and
@@ -211,8 +214,6 @@ async fn seed_app(
             if let Err(cleanup) = crate::apps::delete::cleanup_failed_create(
                 &ctx.state.pool,
                 &ctx.state.store,
-                &ctx.state.git,
-                &ctx.state.sync,
                 &ctx.state.delete_cfg.data_dir,
                 ctx.state.noite.as_ref(),
                 &app,
@@ -682,15 +683,6 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
             ));
         }
     }
-    if app.platform == crate::platform::PlatformKind::Native {
-        ctx.state
-            .fleets
-            .ensure_awake(&ctx.state.pool, &app)
-            .await
-            .map_err(internal)?;
-    }
-    // The crawl's clock starts after the wake, so its watermark reflects
-    // when the pages were actually read.
     let now = crate::apps::now_ms();
     let app = crate::apps::get_by_id(&ctx.state.pool, &app.id)
         .await
@@ -729,7 +721,6 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
     let deps = EffectDeps {
         sender: ctx.state.auth.config.email.clone(),
         apps_domain: ctx.state.apps_domain.clone(),
-        fleets: ctx.state.fleets.clone(),
         purge: ctx.state.delete_cfg.cache_purge.clone(),
     };
     crawl::apply_effects(&deps, &app, &effects).await;
@@ -932,8 +923,8 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
     // on its guard instead of failing, while a deploy or wake holds its own
     // lock and runs to a state the idempotent steps tolerate.
     let rollback = ctx.state.rollback_locks.lock(&app.id).await;
-    let deploy = ctx.state.deploys.app_lock(&app.id).lock_owned().await;
-    let wake_key = ctx.state.fleets.wake_lock(&app.slug).await;
+    let deploy = ctx.state.locks.app_lock(&app.id).lock_owned().await;
+    let wake_key = ctx.state.locks.wake_lock(&app.slug);
     let wake = wake_key.lock_owned().await;
     let locks = crate::apps::delete::DeleteLocks {
         deploy: &deploy,
@@ -943,9 +934,6 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
     let deps = crate::apps::delete::DeleteDeps {
         pool: &ctx.state.pool,
         store: &ctx.state.store,
-        git: &ctx.state.git,
-        sync: &ctx.state.sync,
-        fleets: Some(&ctx.state.fleets),
         noite: ctx.state.noite.as_ref(),
     };
     let out = crate::apps::delete::delete_app(
@@ -975,9 +963,6 @@ pub async fn delete_app(input: DeleteAppInput, ctx: &Ctx<'_>) -> Result<Value, T
         crate::apps::delete::DeleteError::Internal(err) => internal(err),
     })?;
     let host = format!("{}.{}", out.slug, ctx.state.delete_cfg.apps_domain);
-    // The uid set changed: reinstall so the deleted uid's per-uid rules go
-    // away at once (best-effort; the sweep tick is the backstop).
-    ctx.state.egress.refresh(&ctx.state.pool).await;
     let user_message = format!("{host} is deleted. The name is free to claim again.");
     Ok(ok(
         user_message.clone(),
@@ -1040,15 +1025,15 @@ pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result
     // Serialize against a racing rollback, deploy and wake, on both slugs:
     // the wake pair sorts by slug so two renames can never ABBA.
     let rollback = ctx.state.rollback_locks.lock(&app.id).await;
-    let deploy = ctx.state.deploys.app_lock(&app.id).lock_owned().await;
+    let deploy = ctx.state.locks.app_lock(&app.id).lock_owned().await;
     let (first, second) = if input.app.as_str() <= input.slug.as_str() {
         (&input.app, &input.slug)
     } else {
         (&input.slug, &input.app)
     };
-    let wake_first_key = ctx.state.fleets.wake_lock(first).await;
+    let wake_first_key = ctx.state.locks.wake_lock(first);
     let wake_first = wake_first_key.lock_owned().await;
-    let wake_second_key = ctx.state.fleets.wake_lock(second).await;
+    let wake_second_key = ctx.state.locks.wake_lock(second);
     let wake_second = wake_second_key.lock_owned().await;
     let (wake_old, wake_new) = if first == &input.app {
         (&wake_first, &wake_second)
@@ -1064,11 +1049,7 @@ pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result
     let deps = crate::apps::rename::RenameDeps {
         pool: &ctx.state.pool,
         store: &ctx.state.store,
-        git: &ctx.state.git,
-        sync: &ctx.state.sync,
-        fleets: Some(&ctx.state.fleets),
         data_dir: &ctx.state.delete_cfg.data_dir,
-        cgroups: ctx.state.delete_cfg.cgroups.as_deref(),
         apps_domain: &ctx.state.delete_cfg.apps_domain,
         cache_purge: ctx.state.delete_cfg.cache_purge.as_ref(),
     };

@@ -23,16 +23,9 @@ use axum::routing::get;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 
-use super::{console_app, ok, scoped_creds, unavailable};
+use super::{console_app, ok, unavailable};
 use crate::platform::data as pdata;
 
-/// `cello cell list` reads the bucket directly; 30 s like Noite's.
-const CELLO_TIMEOUT: Duration = Duration::from_secs(30);
-/// The app's own `?read=1` handler gets 5 s; anything slower or absent
-/// leaves the preview blank rather than failing the list.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The probe body is a preview, not a dump.
-const PROBE_MAX_CHARS: usize = 2000;
 /// A list names every instance; bound the parse so a pathological class
 /// cannot grow the response without limit.
 const MAX_INSTANCES: usize = 2000;
@@ -238,18 +231,6 @@ pub(crate) fn parse_manifest_do(manifest: &serde_json::Value) -> Vec<DoBinding> 
     out
 }
 
-async fn declared_classes(state: &super::AppState, slug: &str) -> anyhow::Result<Vec<DoBinding>> {
-    // The bucket manifest is authoritative whenever present; the local
-    // build artifact is only the fallback when it is missing.
-    if let Some(manifest) = super::deployed_manifest(&state.mcp.store, slug).await? {
-        return Ok(parse_manifest_do(&manifest));
-    }
-    let Some(value) = super::built_config_value(state, slug)? else {
-        return Ok(Vec::new());
-    };
-    durable_objects(&value)
-}
-
 async fn api_classes(
     Path(slug): Path<String>,
     headers: HeaderMap,
@@ -274,11 +255,7 @@ async fn api_classes(
                 Err(err) => unavailable(format!("{err:#}")),
             };
         }
-        Ok(None) => {}
-    }
-    match declared_classes(&state, &app.slug).await {
-        Ok(bindings) => ok(serde_json::json!({"classes": bindings})),
-        Err(err) => unavailable(format!("{err:#}")),
+        Ok(None) => return unavailable("no hosted backend for this app".to_string()),
     }
 }
 
@@ -323,49 +300,8 @@ async fn api_instances(
                 }
             };
         }
-        Ok(None) => {}
+        Ok(None) => return unavailable("no hosted backend for this app".to_string()),
     }
-    match instances_inner(&state, &app.slug, &query).await {
-        Ok(instances) => ok(serde_json::json!({
-            "class_name": query.class,
-            "instances": instances,
-        })),
-        Err(err) => {
-            let msg = format!("{err:#}");
-            if msg.contains("unknown Durable Object class") {
-                super::bad_request(msg)
-            } else {
-                unavailable(msg)
-            }
-        }
-    }
-}
-
-async fn instances_inner(
-    state: &super::AppState,
-    slug: &str,
-    query: &InstancesQuery,
-) -> anyhow::Result<Vec<DoInstance>> {
-    let bindings = declared_classes(state, slug).await?;
-    let binding = find_class(&bindings, &query.class)?;
-    let settings = super::deploy_settings(state)?;
-    let storage = &settings.storage;
-    let creds = scoped_creds(state, slug).await?;
-    let args = cell_list_argv(
-        &storage.bucket_url(slug),
-        &storage.endpoint,
-        &storage.region,
-        &binding.class,
-    );
-    let output = super::run_cello(
-        state,
-        &args,
-        &super::cello_env(storage, &creds),
-        CELLO_TIMEOUT,
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("cello cell list failed: {e:#}"))?;
-    Ok(parse_cell_list(&output))
 }
 
 async fn api_probe(
@@ -388,16 +324,8 @@ async fn api_probe(
         // A flagged row without a client is an internal error; the probe
         // still answers its best-effort contract rather than a 500.
         Err(_) => return ok(serde_json::json!({"scope": query.scope, "preview": null})),
-        Ok(None) => {}
+        Ok(None) => return ok(serde_json::json!({"scope": query.scope, "preview": null})),
     }
-    // Best-effort by contract: a sleeping fleet, a missing handler, or any
-    // failure answers `preview: null`, never an error. A hosted row has no
-    // native listener to probe (it returned above); `null` is the answer.
-    let Some(internal_port) = app.internal_port else {
-        return ok(serde_json::json!({"scope": query.scope, "preview": null}));
-    };
-    let preview = probe_instance(internal_port, &query.scope).await;
-    ok(serde_json::json!({"scope": query.scope, "preview": preview}))
 }
 
 /// One instance's preview, found across the declared classes (or the named
@@ -422,36 +350,6 @@ async fn hosted_preview(
         }
     }
     None
-}
-
-/// `GET /do/{scope}?read=1` on the fleet's internal listener, capped and
-/// best-effort. The app's own handler decides what the preview says —
-///
-/// there is no generic storage read for a Durable Object outside the worker
-/// itself. A fleet that is asleep refuses the connection and the preview
-/// stays blank; the list endpoint never wakes it.
-async fn probe_instance(internal_port: u16, scope: &str) -> Option<String> {
-    if scope.is_empty() || scope.len() > 1024 || scope.chars().any(char::is_control) {
-        return None;
-    }
-    let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{internal_port}/do/")).ok()?;
-    url.path_segments_mut()
-        .ok()?
-        .pop_if_empty()
-        .push(scope)
-        .pop_if_empty();
-    url.set_query(Some("read=1"));
-    let body = reqwest::Client::new()
-        .get(url)
-        .timeout(PROBE_TIMEOUT)
-        .send()
-        .await
-        .ok()?;
-    if !body.status().is_success() {
-        return None;
-    }
-    let text = body.text().await.ok()?;
-    Some(text.chars().take(PROBE_MAX_CHARS).collect())
 }
 
 #[cfg(test)]

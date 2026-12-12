@@ -26,7 +26,7 @@ use crate::apps::data_intent::{self, Operation as IntentOperation};
 use crate::apps::migration::WriteDenied;
 use crate::deploy::manifest::manifest_dbs;
 use crate::deploy::migrate::D1Database;
-use crate::fleet::manager::{FleetManager, FleetStorage};
+use crate::fleet::manager::FleetStorage;
 use crate::http::console::guard;
 use crate::platform::data as pdata;
 use crate::store::Store;
@@ -648,8 +648,8 @@ pub fn batch_tag_collides(schema: &TableSchema) -> bool {
 // cello plumbing
 // ---------------------------------------------------------------------------
 
-/// What a D1 operation needs beyond the request. Built from `AppState` in the
-/// handlers; built by hand in tests with a fake `cello`.
+/// What a D1 operation needs beyond the request: the backup engine's
+/// cello plumbing (built by hand in tests with a fake `cello`).
 #[derive(Clone)]
 pub struct D1Ctx {
     pub cello_bin: String,
@@ -659,22 +659,6 @@ pub struct D1Ctx {
     /// Derives the fleet's `CELLO_OPERATOR_TOKEN` for every `cello d1`
     /// invocation (the internal listener requires it once fleets set it).
     pub secrets_key: crate::secrets::SecretsKey,
-    /// Wakes the fleet before `d1 execute` (D1 goes through a running node).
-    /// `None` in tests with a fake `cello`, where no fleet can be woken.
-    pub wake: Option<FleetManager>,
-}
-
-impl D1Ctx {
-    pub fn from_state(state: &crate::http::AppState) -> Self {
-        Self {
-            cello_bin: state.mcp.fleets.cello_bin(),
-            storage: state.mcp.fleets.storage().clone(),
-            pool: state.mcp.pool.clone(),
-            store: state.mcp.store.clone(),
-            secrets_key: state.mcp.secrets_key.clone(),
-            wake: Some(state.mcp.fleets.clone()),
-        }
-    }
 }
 
 /// A D1 failure, typed so handlers map it to the right status code and the
@@ -1109,27 +1093,8 @@ fn hex(bytes: &[u8]) -> String {
 // Operations (shared by the handlers and, in tests, the fake cello)
 // ---------------------------------------------------------------------------
 
-/// Wake the fleet when the server runs one (D1 goes through a live node),
-/// then hand back the manifest-derived state for the project dir.
+/// Hand back the manifest-derived state for the project dir.
 async fn ready_config(ctx: &D1Ctx, app: &crate::apps::App) -> Result<DeployedState, D1Error> {
-    if let Some(wake) = &ctx.wake {
-        if let Err(error) = wake.ensure_awake(&ctx.pool, app).await {
-            // The serving wake refuses a fenced app with a concrete typed
-            // `WriteDenied`. Surface that race as the same typed refusal the
-            // arm would give; every other wake failure stays `AppStarting`.
-            return Err(match error.downcast_ref::<WriteDenied>() {
-                Some(WriteDenied::Migrating {
-                    app_id,
-                    operation_id,
-                }) => D1Error::Migrating {
-                    app_id: app_id.clone(),
-                    operation_id: operation_id.clone(),
-                },
-                Some(WriteDenied::UnknownApp(app_id)) => D1Error::UnknownApp(app_id.clone()),
-                _ => D1Error::AppStarting,
-            });
-        }
-    }
     deployed_state(ctx, &app.slug).await
 }
 
@@ -2158,14 +2123,9 @@ async fn api_databases(
                 })).collect::<Vec<_>>(),
             }));
         }
-        let ctx = D1Ctx::from_state(&state);
-        let state = deployed_state(&ctx, &app.slug).await?;
-        Ok(json!({
-            "databases": state.dbs.iter().map(|db| json!({
-                "binding": db.binding,
-                "database_name": db.database_name,
-            })).collect::<Vec<_>>(),
-        }))
+        Err(D1Error::Unavailable(anyhow::anyhow!(
+            "no hosted backend for this app"
+        )))
     }
     .await;
     d1_response(result)
@@ -2214,13 +2174,9 @@ async fn api_tables(
                 })).collect::<Vec<_>>(),
             }));
         }
-        let ctx = D1Ctx::from_state(&state);
-        let (identity, tables) = list_tables(&ctx, &app, &binding).await?;
-        Ok(json!({
-            "binding": binding,
-            "database": identity,
-            "tables": tables,
-        }))
+        Err(D1Error::Unavailable(anyhow::anyhow!(
+            "no hosted backend for this app"
+        )))
     }
     .await;
     d1_response(result)
@@ -2280,16 +2236,9 @@ async fn api_schema(
                 "sql": schema.sql,
             }));
         }
-        let ctx = D1Ctx::from_state(&state);
-        let schema = table_schema(&ctx, &app, &binding, &table).await?;
-        Ok(json!({
-            "binding": schema.binding,
-            "table": schema.table,
-            "columns": schema.columns,
-            "foreign_keys": schema.foreign_keys,
-            "indexes": schema.indexes,
-            "sql": schema.sql,
-        }))
+        Err(D1Error::Unavailable(anyhow::anyhow!(
+            "no hosted backend for this app"
+        )))
     }
     .await;
     d1_response(result)
@@ -2360,16 +2309,9 @@ async fn api_rows(
                 "page_size": rows.page_size,
             }));
         }
-        let ctx = D1Ctx::from_state(&state);
-        let rows = table_rows(&ctx, &app, &binding, &table, &body).await?;
-        Ok(json!({
-            "table": rows.table,
-            "columns": rows.columns,
-            "rows": rows.rows,
-            "total": rows.total,
-            "page": rows.page,
-            "page_size": rows.page_size,
-        }))
+        Err(D1Error::Unavailable(anyhow::anyhow!(
+            "no hosted backend for this app"
+        )))
     }
     .await;
     d1_response(result)
@@ -2423,27 +2365,10 @@ async fn api_write(
             finish_write(&state, &app.id, &account, admin, op, &table, outcome).await
         }
         Ok(None) => {
-            // The task owns admission, the child and the audit: a client
-            // disconnect cannot abandon an armed intent or lose the result.
-            let task_state = state.clone();
-            let app_id = app.id.clone();
-            let account = account.clone();
-            let task_table = table.clone();
-            spawn_owned(async move {
-                let ctx = D1Ctx::from_state(&task_state);
-                let outcome = write_row(&ctx, &app, &binding, &task_table, &body).await;
-                finish_write(
-                    &task_state,
-                    &app_id,
-                    &account,
-                    admin,
-                    op,
-                    &task_table,
-                    outcome,
-                )
-                .await
-            })
-            .await
+            let outcome = Err(D1Error::Unavailable(anyhow::anyhow!(
+                "no hosted backend for this app"
+            )));
+            finish_write(&state, &app.id, &account, admin, op, &table, outcome).await
         }
     };
     owned_response(result)
@@ -2483,25 +2408,10 @@ async fn api_delete_rows(
             finish_delete(&state, &app.id, &account, admin, &table, keys, outcome).await
         }
         Ok(None) => {
-            let task_state = state.clone();
-            let app_id = app.id.clone();
-            let account = account.clone();
-            let task_table = table.clone();
-            spawn_owned(async move {
-                let ctx = D1Ctx::from_state(&task_state);
-                let outcome = delete_rows(&ctx, &app, &binding, &task_table, &body.keys).await;
-                finish_delete(
-                    &task_state,
-                    &app_id,
-                    &account,
-                    admin,
-                    &task_table,
-                    keys,
-                    outcome,
-                )
-                .await
-            })
-            .await
+            let outcome = Err(D1Error::Unavailable(anyhow::anyhow!(
+                "no hosted backend for this app"
+            )));
+            finish_delete(&state, &app.id, &account, admin, &table, keys, outcome).await
         }
     };
     owned_response(result)
@@ -3170,7 +3080,6 @@ exit 0
             pool: pool.clone(),
             store,
             secrets_key: crate::secrets::SecretsKey::test_key(),
-            wake: None,
         }
     }
 
@@ -3704,36 +3613,12 @@ exit 0
             pool: pool.clone(),
             config,
         };
-        let script = install_fake_cello(state.path());
         let store = Store::memory();
         seed_deployed(&store).await;
-        // The wake probe hits this stub and counts the fleet awake, so no
-        // cello spawn ever runs in router tests.
         let (port, health) = stub_health().await;
         seed_app(pool, port as i64).await;
-        let mut storage = test_storage();
-        storage.bucket = state.path().to_string_lossy().into_owned();
-        let fleets = FleetManager::new(crate::fleet::manager::ManagerSettings {
-            data_dir: state.path().join("fleets"),
-            cello_bin: script.to_string_lossy().into_owned(),
-            storage,
-            cgroups: None,
-            memory_max_bytes: 0,
-            cpu_max: String::new(),
-            sleep_after: Duration::from_secs(1800),
-            credential_refresh_after: Duration::from_secs(86400),
-            wake_timeout: Duration::from_secs(1),
-            wake_concurrency: 1,
-            secrets_key: crate::secrets::SecretsKey::test_key(),
-            always_on_max: 10,
-            preview_max: 20,
-        });
         let base = McpState::for_tests(pool.clone(), auth.clone());
-        let mcp = McpState {
-            fleets,
-            store,
-            ..base
-        };
+        let mcp = McpState { store, ..base };
         // The hosted project's D1 database the panel reads and writes.
         if let Some(stub) =
             crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())

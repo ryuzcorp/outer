@@ -977,71 +977,37 @@ async fn api_logs(
     };
     // Hosted apps read Noite's journal, never the local native tables: a
     // Noite failure is a 503, not a silent stale 200 (same rule as errors).
-    let hosted = match crate::platform::data::backend(mcp, &app) {
-        Ok(Some(backend)) => Some(
+    let result = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => {
             crate::platform::observe::log_entries(&backend, &filter, cursor, limit, "console:logs")
-                .await,
-        ),
-        Ok(None) => None,
-        Err(error) => Some(Err(error)),
-    };
-    if let Some(result) = hosted {
-        return match result {
-            Ok(lines) => {
-                let next_since = lines.last().map(|l| l.seq);
-                let lines: Vec<serde_json::Value> = lines.iter().map(|l| l.to_json()).collect();
-                (
-                    StatusCode::OK,
-                    [
-                        ("cache-control", "no-store"),
-                        ("content-type", "application/json"),
-                    ],
-                    json!({"lines": lines, "next_since": next_since}).to_string(),
-                )
-                    .into_response()
-            }
-            Err(_) => nostore_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "could not load logs right now",
-            ),
-        };
-    }
-    let mut lines = crate::observe::logs::read_filtered(
-        &mcp.pool,
-        &mcp.fleets,
-        &app.id,
-        &app.slug,
-        &filter,
-        cursor,
-        limit,
-    )
-    .await;
-    // Symbolicate at the edge: stored lines stay raw (and fingerprints stay
-    // stable); each line maps against its own deploy's maps, and anything
-    // without a map renders raw.
-    let shas = crate::observe::sourcemaps::deploy_shas(&mcp.pool, &app.id).await;
-    let mut sym = crate::observe::sourcemaps::Symbolicator::new(
-        mcp.deploys.deploy_settings().map(|s| s.data_dir.as_path()),
-        &app.slug,
-        &shas,
-    );
-    for line in &mut lines {
-        if let Some(s) = sym.as_mut() {
-            line.mapped = s.mapped_line(line.ts, &line.line);
+                .await
         }
+        Ok(None) => Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
+            "no hosted backend for app {}",
+            app.slug
+        ))),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(lines) => {
+            let next_since = lines.last().map(|l| l.seq);
+            let lines: Vec<serde_json::Value> = lines.iter().map(|l| l.to_json()).collect();
+            (
+                StatusCode::OK,
+                [
+                    ("cache-control", "no-store"),
+                    ("content-type", "application/json"),
+                ],
+                json!({"lines": lines, "next_since": next_since}).to_string(),
+            )
+                .into_response()
+        }
+        Err(_) => nostore_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "could not load logs right now",
+        ),
     }
-    let next_since = lines.last().map(|l| l.seq);
-    let lines: Vec<serde_json::Value> = lines.iter().map(|l| l.to_json()).collect();
-    (
-        StatusCode::OK,
-        [
-            ("cache-control", "no-store"),
-            ("content-type", "application/json"),
-        ],
-        json!({"lines": lines, "next_since": next_since}).to_string(),
-    )
-        .into_response()
 }
 
 /// `GET /api/console/apps/:slug/errors?status=&source=`: the app's grouped
@@ -1085,86 +1051,24 @@ async fn api_errors(
             );
         }
     }
-    let hosted = match crate::platform::data::backend(mcp, &app) {
-        Ok(Some(backend)) => Some(
-            crate::platform::observe::overview(&backend, status, source, "console:errors").await,
+    let result = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => {
+            crate::platform::observe::overview(&backend, status, source, "console:errors").await
+        }
+        Ok(None) => Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
+            "no hosted backend for app {}",
+            app.slug
+        ))),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(page) => ok_json(page.console()),
+        Err(_) => nostore_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "could not load errors right now",
         ),
-        Ok(None) => None,
-        Err(error) => Some(Err(error)),
-    };
-    if let Some(result) = hosted {
-        return match result {
-            Ok(page) => ok_json(page.console()),
-            Err(_) => nostore_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "could not load errors right now",
-            ),
-        };
     }
-    let found = match crate::observe::logs::issues(&mcp.pool, &app.id, status, source).await {
-        Ok(found) => found,
-        Err(_) => {
-            return nostore_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "unavailable",
-                "could not load errors right now",
-            );
-        }
-    };
-    let s5xx = match crate::observe::logs::s5xx_last_hour(&mcp.pool, &app.id, crate::apps::now_ms())
-        .await
-    {
-        Ok(s5xx) => s5xx,
-        Err(_) => {
-            return nostore_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "unavailable",
-                "could not load errors right now",
-            );
-        }
-    };
-    let (open, resolved, ignored) =
-        match crate::observe::logs::status_counts(&mcp.pool, &app.id).await {
-            Ok(counts) => counts,
-            Err(_) => {
-                return nostore_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unavailable",
-                    "could not load errors right now",
-                );
-            }
-        };
-    // One sha query for the whole list; each issue's frame maps against its
-    // own deploy, and shares the parsed maps with the other issues.
-    let shas = crate::observe::sourcemaps::deploy_shas(&mcp.pool, &app.id).await;
-    let mut sym = crate::observe::sourcemaps::Symbolicator::new(
-        mcp.deploys.deploy_settings().map(|s| s.data_dir.as_path()),
-        &app.slug,
-        &shas,
-    );
-    ok_json(json!({
-        "issues": found.iter().map(|issue| {
-            let mapped_frame = sym.as_mut().and_then(|s| {
-                s.mapped_frame(issue.last_seen.saturating_div(1000), issue.frame.as_deref())
-            });
-            json!({
-                "fingerprint": issue.fingerprint,
-                "message": issue.message,
-                "frame": issue.frame,
-                "mapped_frame": mapped_frame,
-                "count": issue.count,
-                "first_seen": issue.first_seen,
-                "last_seen": issue.last_seen,
-                "status": issue.status,
-                "resolved_at": issue.resolved_at,
-                "source": issue.source,
-                "regressed": crate::observe::logs::is_regressed(issue),
-            })
-        }).collect::<Vec<_>>(),
-        "counts": {"open": open, "resolved": resolved, "ignored": ignored},
-        "s5xx_last_hour": s5xx,
-    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1418,29 +1322,19 @@ async fn api_metrics(
     };
     // Hosted apps read Noite's summary, never the local native tables: a
     // Noite failure is a 503, not a silent stale 200 (same rule as errors).
-    let hosted = match crate::platform::data::backend(mcp, &app) {
-        Ok(Some(backend)) => Some(
+    let result = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => {
             crate::platform::observe::metrics_summary(&backend, hours, "console:metrics")
                 .await
-                .map_err(|_| ()),
-        ),
-        Ok(None) => None,
-        Err(_) => Some(Err(())),
+                .map_err(|_| ())
+        }
+        Ok(None) => Err(()),
+        Err(_) => Err(()),
     };
-    if let Some(result) = hosted {
-        return match result {
-            Ok(summary) => ok_json(serde_json::to_value(summary).unwrap_or(json!({}))),
-            Err(_) => nostore_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "could not load metrics right now",
-            ),
-        };
-    }
-    match crate::observe::metrics::summary(&mcp.pool, &app.id, hours).await {
+    match result {
         Ok(summary) => ok_json(serde_json::to_value(summary).unwrap_or(json!({}))),
         Err(_) => nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
             "could not load metrics right now",
         ),

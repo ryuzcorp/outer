@@ -459,10 +459,7 @@ async fn api_delete_account(
     let deps = accounts::DeleteAccountDeps {
         pool: &mcp.pool,
         store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: &mcp.fleets,
-        deploys: &mcp.deploys,
+        locks: &mcp.locks,
         rollback_locks: &mcp.rollback_locks,
         delete_cfg: &mcp.delete_cfg,
         billing: &mcp.billing,
@@ -471,28 +468,23 @@ async fn api_delete_account(
         noite: mcp.noite.as_ref(),
     };
     match accounts::delete_account(&deps, &account.id, &confirm).await {
-        Ok(out) => {
-            // Owned apps (and their uids) are gone: reinstall at once
-            // (best-effort; the sweep tick is the backstop).
-            mcp.egress.refresh(&mcp.pool).await;
-            (
-                StatusCode::OK,
-                [
-                    ("cache-control", "no-store"),
-                    ("content-type", "application/json"),
-                    ("set-cookie", &auth::clear_session_cookie() as &str),
-                ],
-                json!({
-                    "deleted": true,
-                    "email": out.email,
-                    "deleted_apps": out.deleted_apps,
-                   "transferred_apps": out.transferred_apps,
-                    "signed_out_sessions": out.signed_out_sessions,
-                })
-                .to_string(),
-            )
-                .into_response()
-        }
+        Ok(out) => (
+            StatusCode::OK,
+            [
+                ("cache-control", "no-store"),
+                ("content-type", "application/json"),
+                ("set-cookie", &auth::clear_session_cookie() as &str),
+            ],
+            json!({
+                "deleted": true,
+                "email": out.email,
+                "deleted_apps": out.deleted_apps,
+               "transferred_apps": out.transferred_apps,
+                "signed_out_sessions": out.signed_out_sessions,
+            })
+            .to_string(),
+        )
+            .into_response(),
         Err(err) => err_json(err),
     }
 }

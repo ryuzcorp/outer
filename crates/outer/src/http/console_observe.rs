@@ -249,7 +249,13 @@ async fn api_logs_stream(
             )
             .await;
         }
-        Ok(None) => {}
+        Ok(None) => {
+            return nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load logs right now",
+            );
+        }
         Err(_) => {
             return nostore_json(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -258,112 +264,6 @@ async fn api_logs_stream(
             );
         }
     }
-    let seed = match cursor {
-        crate::observe::logs::LogCursor::Since(seq) => seq,
-        // `before` and the bare tail both mean "only what arrives next":
-        // seed the cursor past the current newest line.
-        _ => {
-            let tail = crate::observe::logs::read_filtered(
-                &mcp.pool,
-                &mcp.fleets,
-                &app.id,
-                &app.slug,
-                &filter,
-                crate::observe::logs::LogCursor::Tail,
-                1,
-            )
-            .await;
-            tail.last().map(|l| l.seq).unwrap_or(0)
-        }
-    };
-    let data_dir = mcp.deploys.deploy_settings().map(|s| s.data_dir.clone());
-    let stream = futures::stream::unfold(
-        (
-            mcp.pool.clone(),
-            mcp.fleets.clone(),
-            mcp.auth.clone(),
-            session,
-            authz.admin,
-            app.id.clone(),
-            app.slug.clone(),
-            filter,
-            seed,
-            true,
-            data_dir,
-        ),
-        move |(
-            pool,
-            fleets,
-            auth,
-            session,
-            admin,
-            app_id,
-            slug,
-            filter,
-            mut cursor,
-            mut first,
-            data_dir,
-        )| async move {
-            // Re-verified every tick: a revoked or expired session, or a
-            // ban, ends the stream for everyone (reopening signs in
-            // again). Admin streams additionally re-check the step-up
-            // window, the admin flag, and that the app still exists: the
-            // step-up was only checked at open, and must not leak future
-            // lines past its lapse.
-            loop {
-                tokio::time::sleep(Duration::from_secs(FOLLOW_POLL_SECS)).await;
-                if !stream_entitled(&pool, &auth, &session, admin, &slug).await {
-                    return None;
-                }
-                let mut lines = crate::observe::logs::read_filtered(
-                    &pool,
-                    &fleets,
-                    &app_id,
-                    &slug,
-                    &filter,
-                    crate::observe::logs::LogCursor::Since(cursor),
-                    FOLLOW_PAGE,
-                )
-                .await;
-                // Edge symbolication like the plain Logs view: one sha
-                // query per page, each line against its own deploy.
-                let shas = crate::observe::sourcemaps::deploy_shas(&pool, &app_id).await;
-                let mut sym = crate::observe::sourcemaps::Symbolicator::new(
-                    data_dir.as_deref(),
-                    &slug,
-                    &shas,
-                );
-                for line in &mut lines {
-                    if let Some(s) = sym.as_mut() {
-                        line.mapped = s.mapped_line(line.ts, &line.line);
-                    }
-                }
-                if let Some(last) = lines.last() {
-                    cursor = last.seq;
-                }
-                if !lines.is_empty() || first {
-                    first = false;
-                    let data = json!({
-                        "lines": lines.iter().map(|l| l.to_json()).collect::<Vec<_>>(),
-                    })
-                    .to_string();
-                    let state = (
-                        pool, fleets, auth, session, admin, app_id, slug, filter, cursor, first,
-                        data_dir,
-                    );
-                    return Some((Ok::<Event, Infallible>(Event::default().data(data)), state));
-                }
-            }
-        },
-    );
-    let mut res = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response();
-    res.headers_mut().insert(
-        "cache-control",
-        "no-store".parse().expect("static header parses"),
-    );
-    res
 }
 
 /// `GET .../errors/{fingerprint}`: one issue with its sparkline and the
@@ -387,76 +287,23 @@ async fn api_error_detail(
     if fingerprint.is_empty() || fingerprint.len() > 64 {
         return not_found();
     }
-    let hosted = match crate::platform::data::backend(mcp, &app) {
-        Ok(Some(backend)) => Some(crate::platform::observe::detail(&backend, &fingerprint).await),
-        Ok(None) => None,
-        Err(error) => Some(Err(error)),
+    let result = match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => crate::platform::observe::detail(&backend, &fingerprint).await,
+        Ok(None) => Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
+            "no hosted backend for app {}",
+            app.slug
+        ))),
+        Err(error) => Err(error),
     };
-    if let Some(result) = hosted {
-        return match result {
-            Ok(detail) => ok_json(detail),
-            Err(error) if error.is_not_found() => not_found(),
-            Err(_) => nostore_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "could not load the error right now",
-            ),
-        };
+    match result {
+        Ok(detail) => ok_json(detail),
+        Err(error) if error.is_not_found() => not_found(),
+        Err(_) => nostore_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "could not load the error right now",
+        ),
     }
-    let mut detail = match crate::observe::logs::issue_detail(
-        &mcp.pool,
-        &app.id,
-        &fingerprint,
-        crate::apps::now_ms(),
-    )
-    .await
-    {
-        Ok(Some(detail)) => detail,
-        Ok(None) => return not_found(),
-        Err(_) => {
-            return nostore_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "unavailable",
-                "could not load the error right now",
-            );
-        }
-    };
-    // Same edge symbolication as the issues list: the frame against its
-    // own deploy, each recent line against its own.
-    let shas = crate::observe::sourcemaps::deploy_shas(&mcp.pool, &app.id).await;
-    let mut sym = crate::observe::sourcemaps::Symbolicator::new(
-        mcp.deploys.deploy_settings().map(|s| s.data_dir.as_path()),
-        &app.slug,
-        &shas,
-    );
-    let mapped_frame = sym.as_mut().and_then(|s| {
-        s.mapped_frame(
-            detail.issue.last_seen.saturating_div(1000),
-            detail.issue.frame.as_deref(),
-        )
-    });
-    for line in &mut detail.recent {
-        if let Some(s) = sym.as_mut() {
-            line.mapped = s.mapped_line(line.ts, &line.line);
-        }
-    }
-    ok_json(json!({
-        "issue": {
-            "fingerprint": detail.issue.fingerprint,
-            "message": detail.issue.message,
-            "frame": detail.issue.frame,
-            "mapped_frame": mapped_frame,
-            "count": detail.issue.count,
-            "first_seen": detail.issue.first_seen,
-            "last_seen": detail.issue.last_seen,
-            "status": detail.issue.status,
-            "resolved_at": detail.issue.resolved_at,
-            "source": detail.issue.source,
-            "regressed": crate::observe::logs::is_regressed(&detail.issue),
-        },
-        "sparkline": detail.sparkline.iter().map(|b| json!({"start": b.start, "count": b.count})).collect::<Vec<_>>(),
-        "recent": detail.recent.iter().map(|l| l.to_json()).collect::<Vec<_>>(),
-    }))
 }
 
 /// Move one issue (or a bulk list) to a new status through the same

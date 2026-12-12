@@ -629,7 +629,7 @@ pub fn source_refusal(denied: crate::apps::migration::WriteDenied) -> ToolError 
 /// [`claim_change`]; the [`run_deploy`] gate backstops paths that reach a
 /// deploy another way (seed deploys, promotes, rollbacks, console retries).
 pub fn check_no_drain(state: &McpState) -> Result<(), ToolError> {
-    if state.deploys.is_draining() {
+    if state.is_draining() {
         return Err(ToolError::rate_limited(
             "outer is handing off to a new release; retry shortly",
             crate::handoff::DRAIN_RETRY_AFTER_S,
@@ -1176,6 +1176,9 @@ pub fn outcome_json(state: &McpState, app: &App, outcome: &DeployOutcome, previe
     out
 }
 
+/// The grant label redeploys and preview deploys mint under.
+pub const MCP_DEPLOY_LABEL: &str = "mcp:deploy";
+
 /// Run the deploy for `sha`: `wait` blocks up to `tool_wait`, otherwise the
 /// deploy runs in the background and the caller polls `deploy_status`.
 /// The spawned task always runs to a terminal row, so a timed-out wait can
@@ -1220,169 +1223,216 @@ async fn run_deploy_inner(
     // already exists when this refuses, and the error names the reset).
     check_build_quota(&state.pool, &state.plans_url(), &app.owner_id).await?;
     // Release handoff or SIGTERM drain: the last backstop before a deploy
-    // row is written or a build is spawned, retryably. Callers that claim
-    // quota check [`check_no_drain`] first, so this usually fires for
-    // claim-free paths (seed deploys, promotes, rollbacks, console retries).
-    // Covers MCP and console alike: both funnel through here.
-    if state.deploys.is_draining() {
+    // is triggered, retryably. Callers that claim quota check
+    // [`check_no_drain`] first, so this usually fires for claim-free paths
+    // (seed deploys, promotes, rollbacks, console retries). Covers MCP and
+    // console alike: both funnel through here.
+    if state.is_draining() {
         return Err(ToolError::rate_limited(
             "outer is handing off to a new release; retry shortly",
             crate::handoff::DRAIN_RETRY_AFTER_S,
         ));
     }
     check_storage_writable(&state.pool, &state.plans_url(), app).await?;
-    let deploys = state.deploys.clone();
-    let pool = state.pool.clone();
-    let store = state.store.clone();
-    let git = state.git.clone();
-    let sync = state.sync.clone();
-    let app_owned = app.clone();
-    let sha_owned = sha.to_string();
-    let sender = state.auth.config.email.clone();
-    let issuer = state.auth.config.issuer.clone();
-    let unsub_key = state.unsub_key.clone();
-    // The after-live crawl (spec §15.2) runs right after a successful live
-    // deploy, in its own detached task: the deploy response must never wait
-    // on the crawl, and a Jev outage fails the crawl open (logged, retried
-    // by the sweep) without touching the just-deployed app.
-    let crawl_jev = state.jev.clone();
-    let crawl_cfg = state.crawl.clone();
-    let crawl_sender = state.auth.config.email.clone();
-    let crawl_fleets = state.fleets.clone();
-    let crawl_apps_domain = state.apps_domain.clone();
-    let crawl_purge = state.delete_cfg.cache_purge.clone();
-    let crawl_pool = state.pool.clone();
-    let crawl_hosted = state.hosted_crawl.clone();
-    let handle = tokio::spawn(async move {
-        let outcome = match kind {
-            crate::deploy::DeployKind::Main => {
-                deploys
-                    .deploy(&pool, &store, &git, &sync, &app_owned, &sha_owned)
-                    .await
-            }
-            crate::deploy::DeployKind::Preview => {
-                deploys
-                    .deploy_preview(&pool, &store, &git, &sync, &app_owned, &sha_owned)
-                    .await
-            }
-        };
-        // Email the app owner on failure (alerts #2): the spawned task
-        // always runs to a terminal row, so this fires for background
-        // deploys too. Never raises: a dead mailer must not fail deploys.
-        if let Ok(done) = &outcome {
-            if done.status == "failed" {
-                crate::alerts::notify_deploy_failed(
-                    &crate::alerts::Ctx {
-                        pool: &pool,
-                        sender: &sender,
-                        issuer: &issuer,
-                        key: &unsub_key,
-                    },
-                    &app_owned,
-                    done.failed_step.as_deref(),
-                    done.error.as_deref(),
-                    crate::auth::now_ms(),
-                )
-                .await;
-            }
+    // Hosted deploy: join (or trigger) the one Noite production attempt
+    // for this sha, or create the preview target for a preview run. A
+    // native row or a missing Noite client is an internal error, never a
+    // local pipeline fallback.
+    let backend = crate::platform::backend_for(state, app).map_err(platform_err)?;
+    let project = backend.project();
+    let noite = backend.noite().clone();
+    let started = std::time::Instant::now();
+    let (deploy_id, url) = match kind {
+        crate::deploy::DeployKind::Main => {
+            let key = write_key_for("deploy", &[&app.id, sha]);
+            let info = noite
+                .ensure_production_deploy(&project, sha, &key, MCP_DEPLOY_LABEL)
+                .await
+                .map_err(platform_err)?;
+            (info.deploy_id, Some(state.app_url(&app.slug)))
         }
-        // Crawl the fresh deploy (spec §15.2): live apps only, in a detached
-        // task so the deploy response above never waits on it.
-        if !kind.is_preview() {
-            if let Ok(done) = &outcome {
-                if done.status == "success" {
-                    let pool = crawl_pool.clone();
-                    let app = app_owned.clone();
-                    let jev = crawl_jev.clone();
-                    let cfg = crawl_cfg.clone();
-                    let sender = crawl_sender.clone();
-                    let fleets = crawl_fleets.clone();
-                    let apps_domain = crawl_apps_domain.clone();
-                    let purge = crawl_purge.clone();
-                    let hosted = crawl_hosted.clone();
-                    tokio::spawn(async move {
-                        // A held native app was blocked from waking since the
-                        // hold; wake it and re-read the row so the crawl can
-                        // lift the hold on a clean result. A hosted app has
-                        // no local fleet to wake, and is never crawled
-                        // through an app port.
-                        let app = if app.platform == crate::platform::PlatformKind::Native {
-                            crate::moderation::crawl::prepare_deploy_crawl(&pool, &fleets, &app)
-                                .await
-                        } else {
-                            app
-                        };
-                        let Some((fetch, page_root)) = crate::moderation::crawl::fetch_for(
-                            &app,
-                            hosted.as_ref(),
-                            cfg.page_timeout,
-                        ) else {
-                            tracing::warn!(
-                                slug = %app.slug,
-                                "post-deploy crawl: no fetcher (hosted ingress unproven or native port unavailable)"
-                            );
-                            return;
-                        };
-                        let now = crate::apps::now_ms();
-                        match crate::moderation::crawl::crawl_app_at(
-                            &pool,
-                            &app,
-                            &fetch,
-                            jev.as_ref(),
-                            &cfg,
-                            now,
-                            &page_root,
-                        )
-                        .await
-                        {
-                            Ok((_result, effects)) => {
-                                let deps = crate::moderation::crawl::EffectDeps {
-                                    sender,
-                                    apps_domain,
-                                    fleets,
-                                    purge,
-                                };
-                                crate::moderation::crawl::apply_effects(&deps, &app, &effects)
-                                    .await;
-                            }
-                            Err(err) => {
-                                tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "post-deploy crawl failed");
-                            }
-                        }
-                    });
-                }
-            }
+        crate::deploy::DeployKind::Preview => {
+            let launch = noite
+                .preview_create(&project, sha, MCP_DEPLOY_LABEL)
+                .await
+                .map_err(platform_err)?;
+            (launch.deploy_id, Some(launch.url))
         }
-        (app_owned, outcome)
-    });
+    };
     if !wait {
+        // Background follow-up: poll to terminal so the failure email and
+        // the post-deploy crawl still fire for background deploys (the
+        // native spawned pipeline did the same). Bounded ten minutes,
+        // far past any real build.
+        let pool = state.pool.clone();
+        let sender = state.auth.config.email.clone();
+        let issuer = state.auth.config.issuer.clone();
+        let unsub_key = state.unsub_key.clone();
+        let app_owned = app.clone();
+        let crawl_jev = state.jev.clone();
+        let crawl_cfg = state.crawl.clone();
+        let crawl_apps_domain = state.apps_domain.clone();
+        let crawl_purge = state.delete_cfg.cache_purge.clone();
+        let crawl_hosted = state.hosted_crawl.clone();
+        let preview = kind.is_preview();
+        tokio::spawn(async move {
+            let Ok(info) = poll_noite_deploy(
+                &noite,
+                &project,
+                &deploy_id,
+                std::time::Duration::from_secs(600),
+                MCP_DEPLOY_LABEL,
+            )
+            .await
+            else {
+                return;
+            };
+            deploy_followup(
+                &pool,
+                &sender,
+                &issuer,
+                &unsub_key,
+                &app_owned,
+                &info,
+                preview,
+                crawl_jev,
+                crawl_cfg,
+                crawl_apps_domain,
+                crawl_purge,
+                crawl_hosted,
+            )
+            .await;
+        });
         return Ok(json!({
             "status": "building",
             "sha": sha,
             "next": "call deploy_status with wait: true",
         }));
     }
-    match tokio::time::timeout(state.tool_wait, handle).await {
-        Ok(Ok((finished_app, Ok(outcome)))) => Ok(outcome_json(
-            state,
-            &finished_app,
-            &outcome,
+    let info = poll_noite_deploy(
+        &noite,
+        &project,
+        &deploy_id,
+        state.tool_wait,
+        MCP_DEPLOY_LABEL,
+    )
+    .await?;
+    if crate::platform::is_terminal_deploy_status(&info.status) {
+        deploy_followup(
+            &state.pool,
+            &state.auth.config.email,
+            &state.auth.config.issuer,
+            &state.unsub_key,
+            app,
+            &info,
             kind.is_preview(),
-        )),
-        Ok(Ok((_, Err(e)))) if e.is::<crate::deploy::DrainRefused>() => {
-            Err(ToolError::rate_limited(
-                "outer is handing off to a new release; retry shortly",
-                crate::handoff::DRAIN_RETRY_AFTER_S,
-            ))
-        }
-        Ok(Ok((_, Err(e)))) => Err(internal(e)),
-        Ok(Err(e)) => Err(internal(anyhow::Error::new(e))),
-        Err(_) => Ok(json!({
-            "status": "building",
-            "sha": sha,
-            "next": "call deploy_status with wait: true",
-        })),
+            state.jev.clone(),
+            state.crawl.clone(),
+            state.apps_domain.clone(),
+            state.delete_cfg.cache_purge.clone(),
+            state.hosted_crawl.clone(),
+        )
+        .await;
     }
+    let log = if info.status == "failed" {
+        Some(
+            backend
+                .deployment_log(&deploy_id, false, MCP_DEPLOY_LABEL)
+                .await
+                .map_err(platform_err)?,
+        )
+    } else {
+        None
+    };
+    Ok(noite_deploy_value(
+        url,
+        &info,
+        log.as_deref(),
+        started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+    ))
+}
+
+/// After a hosted deploy reaches a terminal status: email the owner on
+/// failure (alerts #2, never raises — a dead mailer must not fail the
+/// deploy response) and crawl a successful live deploy (spec §15.2, in
+/// its own detached task so the deploy response never waits on it; a Jev
+/// outage fails the crawl open, logged and retried by the sweep).
+#[allow(clippy::too_many_arguments)]
+async fn deploy_followup(
+    pool: &sqlx::SqlitePool,
+    sender: &crate::auth::EmailSender,
+    issuer: &str,
+    unsub_key: &[u8],
+    app: &App,
+    info: &crate::platform::DeploymentInfo,
+    preview: bool,
+    jev: Option<crate::moderation::JevClient>,
+    cfg: crate::config::CrawlConfig,
+    apps_domain: String,
+    purge: Option<crate::cloudflare::CachePurge>,
+    hosted: Option<crate::moderation::crawl::HostedCrawl>,
+) {
+    if info.status == "failed" {
+        crate::alerts::notify_deploy_failed(
+            &crate::alerts::Ctx {
+                pool,
+                sender,
+                issuer,
+                key: unsub_key,
+            },
+            app,
+            None,
+            info.error.as_deref(),
+            crate::auth::now_ms(),
+        )
+        .await;
+    }
+    if preview || info.status != "success" {
+        return;
+    }
+    let app = app.clone();
+    let pool_owned = pool.clone();
+    let sender_owned = sender.clone();
+    tokio::spawn(async move {
+        let pool = &pool_owned;
+        let sender = &sender_owned;
+        // Hosted apps have no local fleet to wake; prepare re-reads the
+        // row so the crawl sees the current state.
+        let app = crate::moderation::crawl::prepare_deploy_crawl(pool, &app).await;
+        let Some((fetch, page_root)) =
+            crate::moderation::crawl::fetch_for(&app, hosted.as_ref(), cfg.page_timeout)
+        else {
+            tracing::warn!(
+                slug = %app.slug,
+                "post-deploy crawl: no fetcher (hosted ingress unproven or native port unavailable)"
+            );
+            return;
+        };
+        let now = crate::apps::now_ms();
+        match crate::moderation::crawl::crawl_app_at(
+            pool,
+            &app,
+            &fetch,
+            jev.as_ref(),
+            &cfg,
+            now,
+            &page_root,
+        )
+        .await
+        {
+            Ok((_result, effects)) => {
+                let deps = crate::moderation::crawl::EffectDeps {
+                    sender: sender.clone(),
+                    apps_domain,
+                    purge,
+                };
+                crate::moderation::crawl::apply_effects(&deps, &app, &effects).await;
+            }
+            Err(err) => {
+                tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "post-deploy crawl failed");
+            }
+        }
+    });
 }
 
 /// `deploy_status` with `wait`: poll the row to a terminal state or the

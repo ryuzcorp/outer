@@ -330,10 +330,7 @@ pub async fn sign_out_others(
 pub struct DeleteAccountDeps<'a> {
     pub pool: &'a SqlitePool,
     pub store: &'a crate::store::Store,
-    pub git: &'a crate::git::GitConfig,
-    pub sync: &'a crate::git::GitSync,
-    pub fleets: &'a crate::fleet::manager::FleetManager,
-    pub deploys: &'a crate::mcp::Deploys,
+    pub locks: &'a crate::mcp::AppLocks,
     pub rollback_locks: &'a crate::mcp::RollbackLocks,
     pub delete_cfg: &'a crate::apps::delete::DeleteConfig,
     pub billing: &'a crate::billing::BillingState,
@@ -681,12 +678,6 @@ async fn transfer_app_to_heir(
         )
         .await;
     }
-    if over && platform == "native" {
-        // `stop_tracked`: the caller holds the slug's wake lock across the
-        // transfer (like `delete_app` does across a deletion), so the
-        // lock-taking `stop_app` would deadlock on it.
-        deps.fleets.stop_tracked(slug).await;
-    }
     let stopped = over;
     let subject = format!("You now own {slug} on Outer");
     let text = if stopped {
@@ -766,8 +757,8 @@ pub async fn delete_account(
     let mut transferred_apps = Vec::new();
     for (app_id, slug) in &owned {
         let rollback = deps.rollback_locks.lock(app_id).await;
-        let deploy = deps.deploys.app_lock(app_id).lock_owned().await;
-        let wake_key = deps.fleets.wake_lock(slug).await;
+        let deploy = deps.locks.app_lock(app_id).lock_owned().await;
+        let wake_key = deps.locks.wake_lock(slug);
         let wake = wake_key.lock_owned().await;
         // An app with an heir survives: it moves to the oldest live,
         // unbanned collaborator instead of deleting. Anything without an
@@ -802,9 +793,6 @@ pub async fn delete_account(
         let app_deps = crate::apps::delete::DeleteDeps {
             pool: deps.pool,
             store: deps.store,
-            git: deps.git,
-            sync: deps.sync,
-            fleets: Some(deps.fleets),
             noite: deps.noite,
         };
         let locks = crate::apps::delete::DeleteLocks {

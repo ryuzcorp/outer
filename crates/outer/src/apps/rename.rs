@@ -83,8 +83,6 @@ use anyhow::Context as _;
 use sqlx::SqlitePool;
 
 use super::{check_slug_preclaim, cleanup_prefixes, now_ms, App, CreateError};
-use crate::fleet::manager::FleetManager;
-use crate::git::{GitConfig, GitSync};
 use crate::store::Store;
 
 /// Proof the caller serialized this rename against deploys, rollbacks and
@@ -106,13 +104,8 @@ pub struct RenameLocks<'g> {
 pub struct RenameDeps<'a> {
     pub pool: &'a SqlitePool,
     pub store: &'a Store,
-    pub git: &'a GitConfig,
-    pub sync: &'a GitSync,
-    pub fleets: Option<&'a FleetManager>,
     /// Platform data dir: `work/`, `cache/`, `fleets/`, `secret-sidecars/`.
     pub data_dir: &'a Path,
-    /// Cgroup anchor when containment is active, else `None` (dev).
-    pub cgroups: Option<&'a Path>,
     /// Apps live at `<slug>.<apps_domain>`; the purge targets both hosts.
     pub apps_domain: &'a str,
     /// Edge cache purge. `None` skips the purge with a warn (localhost dev).
@@ -268,55 +261,6 @@ async fn delete_prefix_and_row(pool: &SqlitePool, store: &Store, prefix: &str) {
     }
 }
 
-/// Move one local path for the rename, wiping the target first — but only
-/// when the source still exists. A crashed delete can leave orphans behind
-/// under the now-unclaimed target, so the wipe keeps an existing
-/// destination from reading as already-moved. When the source is gone the
-/// move already happened (a retry after a pre-commit crash): the target is
-/// left untouched, so the retry never wipes moved content and then no-ops.
-/// Each `rename(2)` is atomic; a missing source means never-existed or
-/// already-moved. Returns whether the move ran.
-async fn move_local_path(src: &Path, dst: &Path) -> anyhow::Result<bool> {
-    match tokio::fs::symlink_metadata(src).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(anyhow::anyhow!("cannot stat {}: {e:#}", src.display()));
-        }
-    }
-    remove_local_path(dst).await?;
-    if let Some(parent) = dst.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    tokio::fs::rename(src, dst)
-        .await
-        .with_context(|| format!("moving {} to {}", src.display(), dst.display()))?;
-    Ok(true)
-}
-
-/// Remove a local path that may be a dir, a file, or already missing.
-async fn remove_local_path(path: &Path) -> anyhow::Result<()> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) if meta.file_type().is_dir() => {
-            tokio::fs::remove_dir_all(path)
-                .await
-                .with_context(|| format!("removing local dir {}", path.display()))?;
-        }
-        Ok(_) => {
-            tokio::fs::remove_file(path)
-                .await
-                .with_context(|| format!("removing local file {}", path.display()))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(anyhow::anyhow!("cannot stat {}: {e:#}", path.display()));
-        }
-    }
-    Ok(())
-}
-
 /// The slug a cleanup row belongs to: `fleets/{slug}/`, `git/{slug}/` or
 /// `outer/backups/{slug}/`. Anything else is a corrupt row the drain only
 /// deletes by raw prefix when the prefix is still a safe scope (non-empty,
@@ -347,7 +291,7 @@ fn cleanup_slug(prefix: &str) -> Option<&str> {
 pub async fn drain_prefix_cleanup(
     pool: &SqlitePool,
     store: &Store,
-    fleets: Option<&FleetManager>,
+    locks: &crate::mcp::AppLocks,
 ) -> anyhow::Result<u64> {
     let prefixes: Vec<String> =
         sqlx::query_scalar("SELECT prefix FROM prefix_cleanup ORDER BY prefix")
@@ -388,10 +332,7 @@ pub async fn drain_prefix_cleanup(
         removed += 1;
     }
     for (slug, _) in by_slug {
-        let _wake = match fleets {
-            Some(fleets) => Some(fleets.wake_lock(&slug).await.lock_owned().await),
-            None => None,
-        };
+        let _wake = locks.wake_lock(&slug).lock_owned().await;
         let [fleets_prefix, git_prefix, backups_prefix] = cleanup_prefixes(&slug);
         let pending: Vec<String> = sqlx::query_scalar(
             "SELECT prefix FROM prefix_cleanup WHERE prefix IN (?1, ?2, ?3) ORDER BY prefix",
@@ -480,17 +421,12 @@ pub async fn rename_app_with_hooks(
     let RenameDeps {
         pool,
         store,
-        git,
-        sync,
-        fleets,
         data_dir,
-        cgroups,
         apps_domain,
         cache_purge,
     } = deps;
-    let (pool, store, git, sync, fleets) = (*pool, *store, *git, *sync, *fleets);
-    let (data_dir, cgroups, apps_domain, cache_purge) =
-        (*data_dir, *cgroups, *apps_domain, *cache_purge);
+    let (pool, store) = (*pool, *store);
+    let (data_dir, apps_domain, cache_purge) = (*data_dir, *apps_domain, *cache_purge);
     if old_slug == new_slug {
         return Err(RenameError::SameSlug(old_slug.to_string()));
     }
@@ -541,12 +477,6 @@ pub async fn rename_app_with_hooks(
     // the same durable key resumes.
     let _run = crate::apps::lifecycle::RunGuard::acquire(data_dir, &operation.operation_id)?;
 
-    // 1. Stop the fleet first: nothing may serve or write while the bucket
-    // prefixes and local dirs move. The cached scoped credentials for the
-    // old prefix go with it. Missing is a no-op.
-    if let Some(fleets) = fleets {
-        fleets.stop_tracked(old_slug).await;
-    }
     let was_running = app.asleep_since.is_none();
     let redeploy_sha = if was_running {
         app.last_deploy_sha.clone()
@@ -638,97 +568,6 @@ pub async fn rename_app_with_hooks(
         .await
         .map_err(internal)?;
 
-    // 4. Local state: the bare mirror, the worktree and its sidecars, the
-    // install cache, the fleet's state dir, and the fleet cgroup leaf (empty:
-    // the fleet is stopped — the next wake recreates it under the new name).
-    // The mirror moves first, so its presence means a fresh attempt: no move
-    // has completed yet, everything under the target is an abandoned orphan
-    // (a crashed delete's leftovers — even under paths the old slug never
-    // had), and the whole target is wiped before the moves. Its absence
-    // means a retry after the moves started: per path, a present source is
-    // wiped-then-moved, while a missing source means already-moved and the
-    // target is left alone — so moved content is never wiped into a no-op
-    // move. An abandoned target's leftovers stay unclaimable behind their
-    // cleanup rows until the drain proves them empty, and `create_app` keeps
-    // its own claim-time wipe, so no stale state is ever inherited.
-    // The manifest generation marker follows the repo; the old slug's lock
-    // and wake map entries leak one idle mutex each (bounded by renames).
-    let mirror_src = crate::git::manifest::mirror_path(git, old_slug);
-    let fresh = tokio::fs::symlink_metadata(&mirror_src).await.is_ok();
-    if fresh {
-        super::local::remove_local_state(data_dir, git, cgroups, new_slug)
-            .await
-            .map_err(internal)?;
-        sync.forget(new_slug).await;
-    }
-    let mirror_dst = crate::git::manifest::mirror_path(git, new_slug);
-    let mirror_moved = move_local_path(&mirror_src, &mirror_dst)
-        .await
-        .map_err(internal)?;
-    let work = PathBuf::from(data_dir).join("work");
-    move_local_path(&work.join(old_slug), &work.join(new_slug))
-        .await
-        .map_err(internal)?;
-    for sidecar in ["index", "install-hash"] {
-        move_local_path(
-            &work.join(format!("{old_slug}.{sidecar}")),
-            &work.join(format!("{new_slug}.{sidecar}")),
-        )
-        .await
-        .map_err(internal)?;
-    }
-    move_local_path(
-        &PathBuf::from(data_dir).join("cache").join(old_slug),
-        &PathBuf::from(data_dir).join("cache").join(new_slug),
-    )
-    .await
-    .map_err(internal)?;
-    move_local_path(
-        &PathBuf::from(data_dir).join("maps").join(old_slug),
-        &PathBuf::from(data_dir).join("maps").join(new_slug),
-    )
-    .await
-    .map_err(internal)?;
-    move_local_path(
-        &PathBuf::from(data_dir).join("fleets").join(old_slug),
-        &PathBuf::from(data_dir).join("fleets").join(new_slug),
-    )
-    .await
-    .map_err(internal)?;
-    let sidecars = PathBuf::from(data_dir).join("secret-sidecars");
-    for ext in ["orig", "target"] {
-        move_local_path(
-            &sidecars.join(format!("{old_slug}.{ext}")),
-            &sidecars.join(format!("{new_slug}.{ext}")),
-        )
-        .await
-        .map_err(internal)?;
-    }
-    if let Some(anchor) = cgroups {
-        let old_leaf = anchor.join(crate::fleet::cgroups::fleet_dir_name(old_slug));
-        if tokio::fs::symlink_metadata(&old_leaf).await.is_ok() {
-            // A fresh attempt carries abandoned orphans away with it; after
-            // the moves the leaf is already gone and stays gone.
-            crate::fleet::cgroups::remove_fleet_cgroup(
-                &anchor.join(crate::fleet::cgroups::fleet_dir_name(new_slug)),
-            );
-        }
-        crate::fleet::cgroups::remove_fleet_cgroup(&old_leaf);
-    }
-    // The in-memory manifest seq follows the repo: it moves only while the
-    // repo move is still pending (`mirror_moved`) or the old value is still
-    // here (a crash between the mirror move and this transfer). A retry
-    // after the transfer finds neither and keeps the moved value; a stale
-    // target value never survives a fresh attempt (`set_applied_seq` only
-    // moves forward, so the stale value goes first).
-    let old_seq = sync.applied_seq(old_slug).await;
-    if mirror_moved || old_seq.is_some() {
-        sync.forget(new_slug).await;
-        if let Some(seq) = old_seq {
-            sync.set_applied_seq(new_slug, seq).await;
-        }
-    }
-    sync.forget(old_slug).await;
     fail_if(hooks, RenameFailStep::BeforeCommit)?;
 
     // 5. The point of no return, in one transaction: drop our target rows
@@ -907,8 +746,6 @@ mod tests {
         _dir: tempfile::TempDir,
         pool: SqlitePool,
         store: Store,
-        git: GitConfig,
-        sync: GitSync,
         data: PathBuf,
     }
 
@@ -918,13 +755,10 @@ mod tests {
             .await
             .unwrap();
         let data = dir.path().join("data");
-        let git = GitConfig::new(data.join("git"), None);
         Fx {
             _dir: dir,
             pool,
             store: Store::memory(),
-            git,
-            sync: GitSync::default(),
             data,
         }
     }
@@ -965,9 +799,6 @@ mod tests {
         tokio::fs::create_dir_all(fx.data.join(format!("fleets/{slug}")))
             .await
             .unwrap();
-        tokio::fs::create_dir_all(fx.git.repos_dir.join(format!("{slug}.git")))
-            .await
-            .unwrap();
     }
 
     async fn run(
@@ -987,11 +818,7 @@ mod tests {
         let deps = RenameDeps {
             pool: &fx.pool,
             store: &fx.store,
-            git: &fx.git,
-            sync: &fx.sync,
-            fleets: None,
             data_dir: &fx.data,
-            cgroups: None,
             apps_domain: "outer.localhost",
             cache_purge: None,
         };
@@ -1357,219 +1184,6 @@ mod tests {
             .is_empty());
     }
 
-    /// Abandoned local state under the target (a crashed delete's orphans):
-    /// stale markers under every local path for `slug`.
-    async fn plant_stale_target(fx: &Fx, slug: &str) {
-        tokio::fs::create_dir_all(fx.data.join(format!("work/{slug}")))
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join(format!("work/{slug}/leftover")), b"stale")
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join(format!("work/{slug}.index")), b"stale")
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join(format!("work/{slug}.install-hash")), b"stale")
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(fx.data.join(format!("cache/{slug}")))
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join(format!("cache/{slug}/leftover")), b"stale")
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(fx.data.join(format!("fleets/{slug}")))
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join(format!("fleets/{slug}/leftover")), b"stale")
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(fx.data.join("secret-sidecars"))
-            .await
-            .unwrap();
-        tokio::fs::write(
-            fx.data.join(format!("secret-sidecars/{slug}.orig")),
-            b"stale",
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            fx.data.join(format!("secret-sidecars/{slug}.target")),
-            b"stale",
-        )
-        .await
-        .unwrap();
-        tokio::fs::create_dir_all(fx.git.repos_dir.join(format!("{slug}.git")))
-            .await
-            .unwrap();
-        tokio::fs::write(
-            fx.git.repos_dir.join(format!("{slug}.git/leftover")),
-            b"stale",
-        )
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn target_orphans_are_wiped_before_the_local_moves() {
-        let fx = fx().await;
-        seed_app(&fx, "groceries").await;
-        // Distinct old-slug content that must move over to the target.
-        tokio::fs::write(fx.data.join("work/groceries/treasure"), b"old")
-            .await
-            .unwrap();
-        tokio::fs::write(fx.git.repos_dir.join("groceries.git/oldfile"), b"old")
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(fx.data.join("secret-sidecars"))
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join("secret-sidecars/groceries.orig"), b"old")
-            .await
-            .unwrap();
-        // A crashed delete's orphans under the unclaimed target, plus a
-        // stale in-memory manifest seq for it.
-        plant_stale_target(&fx, "pantry").await;
-        fx.sync.set_applied_seq("pantry", 99).await;
-
-        let out = run(&fx, "groceries", "pantry", RenameHooks::default())
-            .await
-            .unwrap();
-        assert_eq!(out.app.slug, "pantry");
-        // The old dirs moved in over the wiped target.
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry/treasure"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry.index"))
-                .await
-                .unwrap(),
-            b"i"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry.install-hash"))
-                .await
-                .unwrap(),
-            b"h"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.git.repos_dir.join("pantry.git/oldfile"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.data.join("secret-sidecars/pantry.orig"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        // Every stale marker is gone; the stale seq went with them.
-        for stale in [
-            "work/pantry/leftover",
-            "cache/pantry/leftover",
-            "fleets/pantry/leftover",
-            "secret-sidecars/pantry.target",
-        ] {
-            assert!(!fx.data.join(stale).exists(), "{stale} survived the wipe");
-        }
-        assert!(!fx.git.repos_dir.join("pantry.git/leftover").exists());
-        assert_eq!(fx.sync.applied_seq("pantry").await, None);
-        // The old slug's paths are gone.
-        assert!(!fx.data.join("work/groceries").exists());
-        assert!(!fx.git.repos_dir.join("groceries.git").exists());
-    }
-    #[tokio::test]
-    async fn crash_after_moves_retries_without_wiping_moved_state() {
-        let fx = fx().await;
-        seed_app(&fx, "groceries").await;
-        // Distinct old-slug content that must survive the retry.
-        tokio::fs::write(fx.data.join("work/groceries/treasure"), b"old")
-            .await
-            .unwrap();
-        tokio::fs::write(fx.git.repos_dir.join("groceries.git/oldfile"), b"old")
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(fx.data.join("secret-sidecars"))
-            .await
-            .unwrap();
-        tokio::fs::write(fx.data.join("secret-sidecars/groceries.orig"), b"old")
-            .await
-            .unwrap();
-        fx.sync.set_applied_seq("groceries", 7).await;
-        // Crash after the local moves, before the flip: the row still names
-        // the old slug but every local path already moved.
-        let err = run(
-            &fx,
-            "groceries",
-            "pantry",
-            RenameHooks {
-                fail_at: Some(RenameFailStep::BeforeCommit),
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, RenameError::Internal(_)));
-        assert!(!fx.data.join("work/groceries").exists());
-        assert!(!fx.git.repos_dir.join("groceries.git").exists());
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry/treasure"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        // The same-target retry keeps the moved content: per path, a missing
-        // source means already-moved, so the target is left alone.
-        let out = run(&fx, "groceries", "pantry", RenameHooks::default())
-            .await
-            .unwrap();
-        assert_eq!(out.app.slug, "pantry");
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry/treasure"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry.index"))
-                .await
-                .unwrap(),
-            b"i"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.data.join("work/pantry.install-hash"))
-                .await
-                .unwrap(),
-            b"h"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.git.repos_dir.join("pantry.git/oldfile"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        assert_eq!(
-            tokio::fs::read(fx.data.join("secret-sidecars/pantry.orig"))
-                .await
-                .unwrap(),
-            b"old"
-        );
-        assert_eq!(fx.sync.applied_seq("pantry").await, Some(7));
-        assert_eq!(fx.sync.applied_seq("groceries").await, None);
-        // The old slug's paths are still gone, and the bucket data the copy
-        // re-converged on is intact.
-        assert!(!fx.data.join("work/groceries").exists());
-        assert!(!fx.git.repos_dir.join("groceries.git").exists());
-        assert_eq!(
-            fx.store.get("fleets/pantry/cells/d1.sqlite").await.unwrap(),
-            Some(b"D1DATA".to_vec())
-        );
-        assert!(cleanup_rows(&fx).await.is_empty(), "no jobs left behind");
-    }
-
     #[tokio::test]
     async fn crash_after_copy_refuses_another_target_and_resumes_same() {
         let fx = fx().await;
@@ -1688,7 +1302,7 @@ mod tests {
         // The old slug is not claimable while the job is pending.
         assert!(!claimable(&fx, "groceries").await);
         // The next maintenance pass drains the prefixes and the rows.
-        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, None)
+        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, &crate::mcp::AppLocks::default())
             .await
             .unwrap();
         assert_eq!(drained, 4);
@@ -1763,7 +1377,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.app.slug, "pantry");
-        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, None)
+        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, &crate::mcp::AppLocks::default())
             .await
             .unwrap();
         assert_eq!(drained, 0, "the successful retry left no rows behind");
@@ -1816,7 +1430,7 @@ mod tests {
         );
         // The maintenance drain deletes the leftover prefix and the row,
         // and the slug is claimable immediately after — no waiting out a window.
-        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, None)
+        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, &crate::mcp::AppLocks::default())
             .await
             .unwrap();
         assert_eq!(drained, 1);
@@ -1853,7 +1467,7 @@ mod tests {
         .execute(&fx.pool)
         .await
         .unwrap();
-        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, None)
+        let drained = drain_prefix_cleanup(&fx.pool, &fx.store, &crate::mcp::AppLocks::default())
             .await
             .unwrap();
         assert_eq!(drained, 1, "only the safe raw row drains");

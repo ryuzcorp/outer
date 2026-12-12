@@ -18,8 +18,6 @@ pub mod d1;
 pub mod durable;
 pub mod r2;
 
-use std::time::Duration;
-
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
@@ -171,163 +169,11 @@ pub(crate) async fn console_app(
     }
 }
 
-/// The deploy work dir the built wrangler config is read from at request
-/// time: `dist/wrangler.json`, then `wrangler.jsonc`, then `wrangler.json`
-/// (same discovery and symlink refusal as the deploy pipeline).
-pub(crate) fn deploy_settings(
-    state: &super::AppState,
-) -> anyhow::Result<&crate::deploy::pipeline::DeploySettings> {
-    state
-        .mcp
-        .deploys
-        .deploy_settings()
-        .ok_or_else(|| anyhow::anyhow!("storage panels are unavailable in this build"))
-}
-
 /// The single live-manifest reader (see `deploy::manifest`): the deploy
 /// pointer cello publishes per upload plus the manifest it points at. R2, DO
 /// and D1 parse their own binding sections out of it; the pipeline reads the
 /// live D1 declarations out of it for the migrate/upload order.
 pub(crate) use crate::deploy::manifest::deployed_manifest;
-
-/// The deploy work dir the built wrangler config is read from at request
-/// time: `dist/wrangler.json`, then `wrangler.jsonc`, then `wrangler.json`
-/// (same discovery and symlink refusal as the deploy pipeline). Fallback
-/// only: the bucket manifest above is authoritative whenever present.
-pub(crate) fn built_config_value(
-    state: &super::AppState,
-    slug: &str,
-) -> anyhow::Result<Option<serde_json::Value>> {
-    let settings = deploy_settings(state)?;
-    let work = settings.data_dir.join("work").join(slug);
-    let Some(path) = crate::deploy::pipeline::find_deploy_config(&work)? else {
-        return Ok(None);
-    };
-    Ok(Some(crate::deploy::pipeline::read_config_file(&path)?))
-}
-
-pub(crate) async fn scoped_s3(
-    state: &super::AppState,
-    slug: &str,
-) -> anyhow::Result<crate::store::s3::S3Backend> {
-    let settings = deploy_settings(state)?;
-    let storage = &settings.storage;
-    let creds = storage
-        .credentials
-        .for_prefix(&crate::fleet::manager::FleetStorage::fleet_prefix(slug))
-        .await?;
-    crate::store::s3::S3Backend::new(&crate::store::S3Config {
-        endpoint: storage.endpoint.clone(),
-        region: storage.region.clone(),
-        bucket: storage.bucket.clone(),
-        access_key_id: creds.access_key_id.clone(),
-        secret_access_key: creds.secret_access_key.clone(),
-        session_token: creds.session_token.clone(),
-    })
-}
-
-pub(crate) fn cello_env(
-    storage: &crate::fleet::manager::FleetStorage,
-    creds: &crate::store::credentials::ScopedCredentials,
-) -> Vec<(String, String)> {
-    let mut env = vec![
-        ("AWS_ACCESS_KEY_ID".to_string(), creds.access_key_id.clone()),
-        (
-            "AWS_SECRET_ACCESS_KEY".to_string(),
-            creds.secret_access_key.clone(),
-        ),
-        ("AWS_REGION".to_string(), storage.region.clone()),
-        ("AWS_EC2_METADATA_DISABLED".to_string(), "true".to_string()),
-        ("S3_ENDPOINT".to_string(), storage.endpoint.clone()),
-    ];
-    if let Some(token) = creds.session_token.as_ref() {
-        env.push(("AWS_SESSION_TOKEN".to_string(), token.clone()));
-    }
-    env
-}
-
-pub(crate) async fn scoped_creds(
-    state: &super::AppState,
-    slug: &str,
-) -> anyhow::Result<crate::store::credentials::ScopedCredentials> {
-    let settings = deploy_settings(state)?;
-    let storage = &settings.storage;
-    storage
-        .credentials
-        .for_prefix(&crate::fleet::manager::FleetStorage::fleet_prefix(slug))
-        .await
-}
-
-/// A `cello` child that never started: no request left this process, so an
-/// armed R2 mutation intent may be cleared.
-#[derive(Debug)]
-pub(crate) struct CelloNotStarted(std::io::Error);
-
-impl std::fmt::Display for CelloNotStarted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cello did not start: {}", self.0)
-    }
-}
-
-impl std::error::Error for CelloNotStarted {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
-/// True only for the one backend failure that proves nothing was sent: the
-/// child could not be spawned. A timeout, signal, non-zero exit, cancellation,
-/// lost response or restart all stay ambiguous.
-pub(crate) fn provably_not_started(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.downcast_ref::<CelloNotStarted>().is_some())
-}
-
-/// Run one `cello` storage subcommand against the fleet's own bucket.
-/// `args` after the binary; `env` carries the scoped grant. Request-scoped
-/// with a short timeout — no fleet wake, no sandboxing: the credential
-/// prefix (`fleets/{slug}/`) is the isolation.
-pub(crate) async fn run_cello(
-    state: &super::AppState,
-    args: &[String],
-    env: &[(String, String)],
-    timeout: Duration,
-) -> anyhow::Result<String> {
-    let cello_bin = deploy_settings(state)?.cello_bin.clone();
-    let mut cmd = tokio::process::Command::new(&cello_bin);
-    cmd.args(args);
-    // Like `d1.rs` and the fleet supervisor: start from an empty env so the
-    // server's own environment (parent bucket keys included) never reaches
-    // the child, then add only the PATH and the caller's scoped grant.
-    cmd.env_clear();
-    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
-    // Spawn outside the timeout so a failure here is provably "not started";
-    // an error from `wait_with_output` happens after the child existed and is
-    // therefore ambiguous.
-    let child = cmd
-        .spawn()
-        .map_err(|error| anyhow::Error::new(CelloNotStarted(error)))?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "cello {} timed out",
-                args.first().map(String::as_str).unwrap_or("?")
-            )
-        })?
-        .map_err(|e| anyhow::anyhow!("waiting for cello: {e:#}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
-        anyhow::bail!("cello failed: {tail}");
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
 
 // Console writes audit through `mcp::actions::record_console` (both ids
 // NULL, which the action log labels client "Console"): there is exactly one
@@ -396,10 +242,7 @@ mod tests {
     use super::*;
     use crate::auth::test_support::{test_config, test_pool};
     use crate::auth::AuthState;
-    use crate::deploy::pipeline::{DeploySettings, Deployer};
-    use crate::fleet::manager::FleetStorage;
-    use crate::mcp::{Deploys, McpState};
-    use crate::store::credentials::CredentialSource;
+    use crate::mcp::McpState;
     use crate::store::snapshot::StateSync;
     use axum::body::Body;
     use axum::extract::ConnectInfo;
@@ -433,11 +276,10 @@ mod tests {
             .header("cookie", cookie)
     }
 
-    /// Live deploys with a fake `cello` and static credentials: guard and
-    /// allowlist paths run fully; only S3 reads would touch the network,
-    /// and no test below reaches them.
+    /// Stub-backed state: guard and allowlist paths run fully against the
+    /// hosted stub; no cello runs.
     async fn test_state(
-        cello_bin: &str,
+        _cello_bin: &str,
     ) -> (
         axum::Router,
         sqlx::SqlitePool,
@@ -450,39 +292,11 @@ mod tests {
             pool: pool.clone(),
             config,
         };
-        let mut mcp = McpState::for_tests(pool.clone(), auth.clone());
+        let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let store = mcp.store.clone();
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().to_path_buf();
         std::mem::forget(dir);
-        mcp.deploys = Deploys::live(Deployer::new(
-            DeploySettings {
-                data_dir: data_dir.clone(),
-                cello_bin: cello_bin.to_string(),
-                esbuild_bin: None,
-                bun_bin: "bun".to_string(),
-                storage: FleetStorage {
-                    endpoint: "http://127.0.0.1:1".to_string(),
-                    region: "auto".to_string(),
-                    bucket: "outer-test".to_string(),
-                    credentials: CredentialSource::Static {
-                        access_key_id: "testaccess".to_string(),
-                        secret_access_key: "testsecret".to_string(),
-                    },
-                },
-                step_timeout: Duration::from_secs(30),
-                cgroups: None,
-                build_cpu_max: "200000 100000".to_string(),
-                apps_domain: "example.com".to_string(),
-                domain: "example.com".to_string(),
-                cache_purge: None,
-                jev: None,
-                wake: None,
-                secrets_key: crate::secrets::SecretsKey::test_key(),
-                notify_platform_url: None,
-            },
-            1,
-        ));
         // The hosted project's Durable Object classes the DO panel lists.
         if let Some(stub) =
             crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
@@ -880,32 +694,5 @@ mod tests {
         let body: serde_json::Value = body.parse().unwrap();
         assert_eq!(body["scope"], "room-1");
         assert!(body["preview"].is_null());
-    }
-
-    #[test]
-    fn cello_env_carries_the_scoped_grant() {
-        let storage = FleetStorage {
-            endpoint: "https://ep".to_string(),
-            region: "auto".to_string(),
-            bucket: "outer-test".to_string(),
-            credentials: CredentialSource::Static {
-                access_key_id: "id".to_string(),
-                secret_access_key: "secret".to_string(),
-            },
-        };
-        let creds = crate::store::credentials::ScopedCredentials {
-            access_key_id: "scoped-id".to_string(),
-            secret_access_key: "scoped-secret".to_string(),
-            session_token: Some("token".to_string()),
-            minted_at: None,
-            reused: false,
-        };
-        let env = cello_env(&storage, &creds);
-        let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-        assert_eq!(get("AWS_ACCESS_KEY_ID").as_deref(), Some("scoped-id"));
-        assert_eq!(get("S3_ENDPOINT").as_deref(), Some("https://ep"));
-        assert_eq!(get("AWS_SESSION_TOKEN").as_deref(), Some("token"));
-        assert_eq!(get("AWS_REGION").as_deref(), Some("auto"));
-        assert_eq!(get("AWS_EC2_METADATA_DISABLED").as_deref(), Some("true"));
     }
 }

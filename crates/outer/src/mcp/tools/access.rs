@@ -62,7 +62,6 @@ pub(crate) async fn apply_access(input: SetAccessInput, ctx: &Ctx<'_>) -> Result
     // the live host, the preview host and every active custom domain.
     if changed {
         crate::access::spawn_gate_purge(
-            &ctx.state.purges,
             ctx.state.delete_cfg.cache_purge.clone(),
             ctx.state.pool.clone(),
             ctx.state.delete_cfg.apps_domain.clone(),

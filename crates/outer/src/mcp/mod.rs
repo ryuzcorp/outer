@@ -29,12 +29,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use crate::apps::{Allocation, App};
+use crate::apps::App;
 use crate::auth::{AuthState, Principal};
-use crate::deploy::{DeployOutcome, Deployer};
-use crate::fleet::manager::FleetManager;
-use crate::git::GitConfig;
-use crate::git::GitSync;
 use crate::store::Store;
 
 /// Protocol revisions the handler speaks. The server answers the client's
@@ -62,451 +58,37 @@ pub const SERVER_DESCRIPTION: &str =
 /// Largest `POST /mcp` body: one `commit` at the caps fits (spec §8.1).
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// How the MCP layer runs deploys. Production wraps the real pipeline;
-/// tests substitute a fake that writes terminal deploy rows without
-/// touching cello or the network.
-#[derive(Clone)]
-pub struct Deploys {
-    inner: Arc<DeploysInner>,
+/// Per-app serialization shared by deploys, rollbacks, deletes, renames
+/// and wakes. One map, two namespaces: the app deploy lock (by app id,
+/// taken across a whole delete/rename so no deploy can start mid-flight)
+/// and the slug wake lock (by slug; hosted apps have no local fleet to
+/// wake, but the lock still serializes slug-keyed lifecycle work such as
+/// rename prefix cleanup against a racing delete/rename).
+#[derive(Debug, Clone, Default)]
+pub struct AppLocks {
+    inner: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
-enum DeploysInner {
-    Live(Box<Deployer>),
-    #[cfg(test)]
-    Fake(Box<FakeDeploys>),
-}
-
-impl Deploys {
-    /// Run real deploys through the pipeline.
-    pub fn live(deployer: Deployer) -> Self {
-        Self {
-            inner: Arc::new(DeploysInner::Live(Box::new(deployer))),
-        }
-    }
-
-    /// A fake that answers every deploy with `outcome`, for tests. The fake
-    /// `check` answers every step skipped until `set_fake_check` says more.
-    #[cfg(test)]
-    pub fn fake(outcome: FakeOutcome) -> Self {
-        let (finished, _) = tokio::sync::watch::channel(Vec::new());
-        Self {
-            inner: Arc::new(DeploysInner::Fake(Box::new(FakeDeploys {
-                outcome: std::sync::Mutex::new(outcome),
-                check: std::sync::Mutex::new(crate::deploy::CheckOutput {
-                    steps: ["install", "build", "typecheck", "lint", "tests"]
-                        .iter()
-                        .map(|name| crate::deploy::CheckStep {
-                            name: name.to_string(),
-                            ms: 1,
-                            skipped: true,
-                            ok: true,
-                        })
-                        .collect(),
-                    log: "fake check ok".to_string(),
-                    lockfile_refreshed: false,
-                }),
-                locks: std::sync::Mutex::new(HashMap::new()),
-                finished,
-            }))),
-        }
-    }
-
-    /// Change what the fake `check` answers (tests drive pass/fail paths).
-    #[cfg(test)]
-    pub fn set_fake_check(&self, output: crate::deploy::CheckOutput) {
-        if let DeploysInner::Fake(fake) = &*self.inner {
-            *fake.check.lock().expect("fake check poisoned") = output;
-        }
-    }
-
-    /// Change what the fake answers (tests drive blocked/failed paths).
-    #[cfg(test)]
-    pub fn set_fake(&self, outcome: FakeOutcome) {
-        if let DeploysInner::Fake(fake) = &*self.inner {
-            *fake.outcome.lock().expect("fake outcome poisoned") = outcome;
-        }
-    }
-
-    /// How many fake deploys have finished so far (test-only). Capture it
-    /// before a deploy-producing call and pass it to
-    /// [`Deploys::finished_deploy`].
-    #[cfg(test)]
-    pub fn deploys_finished(&self) -> usize {
-        match &*self.inner {
-            DeploysInner::Live(_) => 0,
-            #[cfg(test)]
-            DeploysInner::Fake(fake) => fake.finished.borrow().len(),
-        }
-    }
-
-    /// Wait for the fake deploy of `sha` that finishes after the first
-    /// `after` deploys, and return how it ended (test-only). No deadline:
-    /// every fake deploy exit records one entry, so this resolves as soon as
-    /// the deploy the caller started ends, however long the scheduler took
-    /// to run it. A wall-clock cap would fire spuriously when the whole
-    /// runtime stalls under load. `wait_for` checks the current value before
-    /// sleeping, so a deploy that already finished returns at once.
-    #[cfg(test)]
-    pub async fn finished_deploy(&self, after: usize, sha: &str) -> Result<DeployOutcome, String> {
-        let mut rx = match &*self.inner {
-            DeploysInner::Live(_) => panic!("finished_deploy needs the fake"),
-            #[cfg(test)]
-            DeploysInner::Fake(fake) => fake.finished.subscribe(),
-        };
-        let finished = rx
-            .wait_for(|done| done.iter().skip(after).any(|r| r.sha == sha))
-            .await
-            .expect("fake deploys outlive every test");
-        finished
-            .iter()
-            .skip(after)
-            .find(|r| r.sha == sha)
-            .map(|r| r.result.clone())
-            .expect("wait_for saw the record")
-    }
-
-    /// The per-app deploy mutex. Live runs serialize on the pipeline's own
-    /// lock; the fake has no pipeline, so it keeps an equivalent map.
-    /// `delete_app` holds it across the whole deletion so no deploy can
-    /// start mid-delete.
-    pub(crate) fn app_lock(&self, app_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => deployer.app_lock(app_id),
-            #[cfg(test)]
-            DeploysInner::Fake(fake) => fake.app_lock(app_id),
-        }
-    }
-
-    /// The live pipeline's settings, for the console data panels (scoped
-    /// storage reads, cello calls, work-dir config reads). `None` for the
-    /// test fake, which has no pipeline — those endpoints answer
-    /// "unavailable" there.
-    pub(crate) fn deploy_settings(&self) -> Option<&crate::deploy::pipeline::DeploySettings> {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => Some(deployer.settings()),
-            #[cfg(test)]
-            DeploysInner::Fake(_) => None,
-        }
-    }
-
-    pub async fn deploy(
-        &self,
-        pool: &SqlitePool,
-        store: &Store,
-        git: &GitConfig,
-        sync: &GitSync,
-        app: &App,
-        sha: &str,
-    ) -> anyhow::Result<DeployOutcome> {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => deployer.deploy(pool, store, git, sync, app, sha).await,
-            #[cfg(test)]
-            DeploysInner::Fake(fake) => fake.deploy(pool, app, sha).await,
-        }
-    }
-
-    /// The `check` counterpart: steps over a draft tree in the check dir,
-    /// never deploying. `pool` charges nothing here; the caller charges the
-    /// elapsed wall time to build minutes so the fake path charges too.
-    pub async fn check(
-        &self,
-        pool: &SqlitePool,
-        git: &GitConfig,
-        app: &App,
-        draft_sha: &str,
-    ) -> anyhow::Result<crate::deploy::CheckOutput> {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => deployer.check_tree(pool, git, app, draft_sha).await,
-            #[cfg(test)]
-            DeploysInner::Fake(fake) => fake.check(),
-        }
-    }
-
-    /// The preview counterpart: the row lands as `kind = 'preview'` and a
-    /// success never touches `last_deploy_sha`. `app` is the base app; the
-    /// fake resolves the preview row the same way the pipeline does.
-    pub async fn deploy_preview(
-        &self,
-        pool: &SqlitePool,
-        store: &Store,
-        git: &GitConfig,
-        sync: &GitSync,
-        app: &App,
-        sha: &str,
-    ) -> anyhow::Result<DeployOutcome> {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => {
-                deployer
-                    .deploy_preview(pool, store, git, sync, app, sha)
-                    .await
-            }
-            #[cfg(test)]
-            DeploysInner::Fake(fake) => fake.deploy_preview(pool, app, sha).await,
-        }
-    }
-
-    /// True while this process drains (SIGTERM) or a release handoff is
-    /// open: [`run_deploy`] refuses new deploys retryably up front. The
-    /// test fake never drains.
-    ///
-    /// [`run_deploy`]: crate::mcp::tools::run_deploy
-    pub fn is_draining(&self) -> bool {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => deployer.is_draining(),
-            #[cfg(test)]
-            DeploysInner::Fake(_) => false,
-        }
-    }
-
-    /// The live pipeline's drain flag for the shutdown path (`None` for the
-    /// test fake, which never drains).
-    pub fn drain_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
-        match &*self.inner {
-            DeploysInner::Live(deployer) => Some(deployer.drain_handle()),
-            #[cfg(test)]
-            DeploysInner::Fake(_) => None,
-        }
-    }
-}
-/// What the fake deploy answers with.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub struct FakeOutcome {
-    pub status: &'static str,
-    pub failed_step: Option<&'static str>,
-    pub error: Option<&'static str>,
-    pub reason: Option<&'static str>,
-    pub findings: Vec<crate::moderation::gate::Finding>,
-    pub user_message: Option<&'static str>,
-    /// Answer only after this long (timeout-path tests).
-    pub delay: Duration,
-    /// The build log the fake persists and returns. `None` keeps the stock
-    /// "fake deploy ok" line; tests set it to exercise log parsing.
-    pub log_tail: Option<&'static str>,
-    /// Fail the deploy itself instead of answering an outcome (the pipeline
-    /// blew up): `deploy` answers `Err`, so callers take their
-    /// infrastructure-failure path.
-    pub transport_error: bool,
-}
-#[cfg(test)]
-impl FakeOutcome {
-    pub fn success() -> Self {
-        Self {
-            status: "success",
-            failed_step: None,
-            error: None,
-            reason: None,
-            findings: Vec::new(),
-            user_message: None,
-            delay: Duration::ZERO,
-            transport_error: false,
-            log_tail: None,
-        }
-    }
-
-    /// A successful deploy that answers only after 30 s: longer than any
-    /// test `tool_wait`, so awaited calls take the in-progress path.
-    pub fn slow() -> Self {
-        Self {
-            delay: Duration::from_secs(30),
-            ..Self::success()
-        }
-    }
-
-    pub fn failed() -> Self {
-        Self {
-            status: "failed",
-            failed_step: Some("build"),
-            error: Some("bun run build failed"),
-            reason: None,
-            findings: Vec::new(),
-            user_message: None,
-            delay: Duration::ZERO,
-            transport_error: false,
-            log_tail: None,
-        }
-    }
-
-    pub fn blocked() -> Self {
-        Self {
-            status: "blocked",
-            failed_step: Some("gate"),
-            error: Some("profanity"),
-            reason: Some("profanity"),
-            findings: vec![crate::moderation::gate::Finding {
-                path: "pages/index.tsx".to_string(),
-                line: 42,
-                excerpt: "this list is fucking awesome".to_string(),
-                category: "profanity",
-                signal: "jev",
-                score: 0.93,
-            }],
-            user_message: Some(
-                "Outer didn't publish this change because the page text has strong profanity (pages/index.tsx, line 42). Your app still shows the previous version.",
-            ),
-            delay: Duration::ZERO,
-            transport_error: false,
-            log_tail: None,
-        }
-    }
-
-    /// The pipeline itself failed: `deploy` answers `Err` instead of an
-    /// outcome, so callers take their infrastructure-failure path.
-    pub fn transport_error() -> Self {
-        Self {
-            transport_error: true,
-            ..Self::success()
-        }
-    }
-}
-
-#[cfg(test)]
-/// How one fake deploy ended: its terminal outcome, or the infrastructure
-/// error that replaced it.
-struct RecordedDeploy {
-    sha: String,
-    result: Result<DeployOutcome, String>,
-}
-
-#[cfg(test)]
-struct FakeDeploys {
-    outcome: std::sync::Mutex<FakeOutcome>,
-    check: std::sync::Mutex<crate::deploy::CheckOutput>,
-    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// How every fake deploy ended, in completion order. A `watch` so
-    /// [`Deploys::finished_deploy`] can await an entry without polling.
-    finished: tokio::sync::watch::Sender<Vec<RecordedDeploy>>,
-}
-
-#[cfg(test)]
-impl FakeDeploys {
-    fn app_lock(&self, app_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks
+impl AppLocks {
+    fn slot(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner
             .lock()
-            .expect("fake deploy locks poisoned")
-            .entry(app_id.to_string())
+            .expect("app locks poisoned")
+            .entry(key.to_string())
             .or_default()
             .clone()
     }
 
-    fn check(&self) -> anyhow::Result<crate::deploy::CheckOutput> {
-        Ok(self.check.lock().expect("fake check poisoned").clone())
+    /// The app's deploy mutex: `delete_app` and rename hold it across the
+    /// whole operation so no deploy can start mid-delete/-rename.
+    pub fn app_lock(&self, app_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.slot(&format!("app:{app_id}"))
     }
 
-    /// File how one fake deploy ended, `Ok` or `Err` alike: every exit of
-    /// `deploy`/`deploy_preview` passes through here, so a waiter on
-    /// [`Deploys::finished_deploy`] never sleeps past a finished deploy.
-    /// `send_modify` updates the value even with no live receiver.
-    fn record(&self, sha: &str, result: &anyhow::Result<DeployOutcome>) {
-        let entry = RecordedDeploy {
-            sha: sha.to_string(),
-            result: match result {
-                Ok(outcome) => Ok(outcome.clone()),
-                Err(err) => Err(format!("{err:#}")),
-            },
-        };
-        self.finished.send_modify(|done| done.push(entry));
-    }
-
-    async fn deploy(
-        &self,
-        pool: &SqlitePool,
-        app: &App,
-        sha: &str,
-    ) -> anyhow::Result<DeployOutcome> {
-        let result = self.deploy_inner(pool, app, sha, "main", true).await;
-        self.record(sha, &result);
-        result
-    }
-
-    async fn deploy_preview(
-        &self,
-        pool: &SqlitePool,
-        app: &App,
-        sha: &str,
-    ) -> anyhow::Result<DeployOutcome> {
-        let result = self.deploy_preview_inner(pool, app, sha).await;
-        self.record(sha, &result);
-        result
-    }
-
-    async fn deploy_preview_inner(
-        &self,
-        pool: &SqlitePool,
-        app: &App,
-        sha: &str,
-    ) -> anyhow::Result<DeployOutcome> {
-        // The pipeline resolves the preview identity (ports, bucket prefix)
-        // from the row; a deploy without preview state is a caller bug, not
-        // a deploy failure. Pinning it here keeps the fake honest.
-        let preview: Option<String> =
-            sqlx::query_scalar("SELECT preview_sha FROM app WHERE id = ?1")
-                .bind(&app.id)
-                .fetch_optional(pool)
-                .await?;
-        if preview.is_none() {
-            return Err(anyhow::anyhow!("fake preview deploy without preview state"));
-        }
-        self.deploy_inner(pool, app, sha, "preview", false).await
-    }
-
-    async fn deploy_inner(
-        &self,
-        pool: &SqlitePool,
-        app: &App,
-        sha: &str,
-        kind: &str,
-        touches_live: bool,
-    ) -> anyhow::Result<DeployOutcome> {
-        let outcome = self.outcome.lock().expect("fake outcome poisoned").clone();
-        if outcome.transport_error {
-            return Err(anyhow::anyhow!("fake deploy transport failure"));
-        }
-        if !outcome.delay.is_zero() {
-            tokio::time::sleep(outcome.delay).await;
-        }
-        let deploy_id = uuid::Uuid::new_v4().to_string();
-        let now = crate::apps::now_ms();
-        let steps_json = r#"[{"name":"fake","ms":1,"skipped":false}]"#;
-        let findings_json = serde_json::to_string(&outcome.findings)?;
-        let log_tail = outcome.log_tail.unwrap_or("fake deploy ok").to_string();
-        sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, kind, status, steps, error, findings, log_tail, created_at, finished_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
-        )
-        .bind(&deploy_id)
-        .bind(&app.id)
-        .bind(sha)
-        .bind(kind)
-        .bind(outcome.status)
-        .bind(steps_json)
-        .bind(outcome.error)
-        .bind(if outcome.findings.is_empty() { None } else { Some(findings_json) })
-        .bind(&log_tail)
-        .bind(now)
-        .execute(pool)
-        .await?;
-        if touches_live && outcome.status == "success" {
-            crate::apps::set_last_deploy(pool, &app.id, sha).await?;
-        }
-        Ok(DeployOutcome {
-            deploy_id,
-            sha: sha.to_string(),
-            status: outcome.status,
-            failed_step: outcome.failed_step.map(str::to_string),
-            error: outcome.error.map(str::to_string),
-            reason: outcome.reason.map(str::to_string),
-            findings: outcome.findings,
-            user_message: outcome.user_message.map(str::to_string),
-            steps: vec![crate::deploy::Step {
-                name: "fake".to_string(),
-                ms: 1,
-                skipped: false,
-            }],
-            log_tail,
-            version: None,
-            reloaded: false,
-        })
+    /// The slug's wake mutex (formerly the fleet manager's): no wake,
+    /// rename or delete lifecycle step for this slug interleaves another.
+    pub fn wake_lock(&self, slug: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.slot(&format!("slug:{slug}"))
     }
 }
 
@@ -546,11 +128,12 @@ pub struct McpState {
     pub pool: SqlitePool,
     pub auth: AuthState,
     pub store: Store,
-    pub git: GitConfig,
-    pub sync: GitSync,
-    pub deploys: Deploys,
-    pub fleets: FleetManager,
-    pub alloc: Allocation,
+    /// Per-app deploy locks and per-slug wake locks (see [`AppLocks`]).
+    pub locks: AppLocks,
+    /// Set on the first shutdown signal (and by a release handoff): new
+    /// deploys refuse retryably while the process drains. Shared with the
+    /// shutdown path in `main.rs`.
+    pub draining: Arc<std::sync::atomic::AtomicBool>,
     /// AES-256-GCM key for app secrets, derived from `OUTER_SECRET` at boot.
     pub secrets_key: crate::secrets::SecretsKey,
     /// HMAC key for alert unsubscribe tokens, `OUTER_SECRET` bytes: the
@@ -597,13 +180,6 @@ pub struct McpState {
     pub billing: crate::billing::BillingState,
     /// What `delete_app` wipes and purges: dirs, edge host, zone.
     pub delete_cfg: crate::apps::delete::DeleteConfig,
-    /// The installed per-app egress policy: app create/delete refreshes it
-    /// so the new uid set is covered at once.
-    pub egress: crate::fleet::egress::EgressFirewall,
-    /// Detached edge purges (the deploy pipeline's mechanism): the access
-    /// gate change path enqueues host purges here so a slow Cloudflare never
-    /// holds up the `set_access` response.
-    pub purges: crate::deploy::pipeline::PurgeTasks,
     /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only. The
     /// dogfood `create_app` path provisions through it; every other tool
     /// ignores it (slice 1).
@@ -639,6 +215,17 @@ impl McpState {
     /// that explains plans, never a checkout or an upgrade call to action.
     pub fn plans_url(&self) -> String {
         format!("{}/account/plans", self.platform_url())
+    }
+    /// True while this process drains (SIGTERM) or a release handoff is
+    /// open: deploy paths refuse new deploys retryably up front.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The shared drain flag for the shutdown path, which sets it on the
+    /// first signal and waits for in-flight requests to finish.
+    pub fn drain_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.draining.clone()
     }
 }
 
@@ -693,47 +280,18 @@ fn rpc_result(id: Value, result: Value) -> Response {
 
 #[cfg(test)]
 impl McpState {
-    /// A live state for tests: memory store, temp dirs, fake deploys, no
-    /// network. The data dir is leaked so mirrors survive the whole test.
+    /// A live state for tests: memory store, temp dirs, the hosted stub,
+    /// no network. The data dir is leaked so local state survives the test.
     pub fn for_tests(pool: SqlitePool, auth: AuthState) -> Self {
         let dir = tempfile::tempdir().expect("mcp test dir");
         let data_dir = dir.path().to_path_buf();
         std::mem::forget(dir);
-        let fleets = FleetManager::new(crate::fleet::manager::ManagerSettings {
-            data_dir: data_dir.clone(),
-            cello_bin: "cello".to_string(),
-            storage: crate::fleet::manager::FleetStorage {
-                endpoint: "http://127.0.0.1:1".to_string(),
-                region: "us-east-1".to_string(),
-                bucket: "outer-mcp-test".to_string(),
-                credentials: crate::store::credentials::CredentialSource::Static {
-                    access_key_id: "outeraccess".to_string(),
-                    secret_access_key: "outersecretoutersecretoutersecret12".to_string(),
-                },
-            },
-            cgroups: None,
-            memory_max_bytes: 512 * 1024 * 1024,
-            cpu_max: "50000 100000".to_string(),
-            sleep_after: Duration::from_secs(1800),
-            credential_refresh_after: Duration::from_secs(6 * 86400),
-            wake_timeout: Duration::from_secs(30),
-            wake_concurrency: 4,
-            secrets_key: crate::secrets::SecretsKey::test_key(),
-            always_on_max: 10,
-            preview_max: 20,
-        });
         Self {
             pool,
             auth,
             store: Store::memory(),
-            git: GitConfig::new(data_dir.join("git"), None),
-            sync: GitSync::default(),
-            deploys: Deploys::fake(FakeOutcome::success()),
-            fleets,
-            alloc: Allocation {
-                uid_range: (210000, 210003),
-                port_range: (18000, 18003),
-            },
+            locks: AppLocks::default(),
+            draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             secrets_key: crate::secrets::SecretsKey::test_key(),
             unsub_key: b"outer-test-unsub-key".to_vec(),
             domain: "outer.localhost".to_string(),
@@ -753,12 +311,9 @@ impl McpState {
             },
             delete_cfg: crate::apps::delete::DeleteConfig {
                 data_dir: data_dir.clone(),
-                cgroups: None,
                 apps_domain: "outer.localhost".to_string(),
                 cache_purge: None,
             },
-            egress: crate::fleet::egress::EgressFirewall::disabled(),
-            purges: crate::deploy::pipeline::PurgeTasks::default(),
             noite: {
                 let stub = crate::platform::noite_stub::spawn_sync();
                 Some(

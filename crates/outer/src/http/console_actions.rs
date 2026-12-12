@@ -330,7 +330,6 @@ async fn set_app_access(
     // before the lock (or unlock) on every host serving the app.
     if changed {
         crate::access::spawn_gate_purge(
-            &mcp.purges,
             mcp.delete_cfg.cache_purge.clone(),
             mcp.pool.clone(),
             mcp.delete_cfg.apps_domain.clone(),
@@ -388,7 +387,6 @@ async fn set_app_adults_only(
     // before the flag flipped on every host serving the app.
     if changed {
         crate::access::spawn_gate_purge(
-            &mcp.purges,
             mcp.delete_cfg.cache_purge.clone(),
             mcp.pool.clone(),
             mcp.delete_cfg.apps_domain.clone(),
@@ -534,8 +532,8 @@ async fn api_delete(
     // Same lock trio as the MCP tool: serialize against a racing rollback,
     // deploy and wake.
     let rollback = mcp.rollback_locks.lock(&app.id).await;
-    let deploy = mcp.deploys.app_lock(&app.id).lock_owned().await;
-    let wake_key = mcp.fleets.wake_lock(&app.slug).await;
+    let deploy = mcp.locks.app_lock(&app.id).lock_owned().await;
+    let wake_key = mcp.locks.wake_lock(&app.slug);
     let wake = wake_key.lock_owned().await;
     let locks = crate::apps::delete::DeleteLocks {
         deploy: &deploy,
@@ -545,18 +543,12 @@ async fn api_delete(
     let deps = crate::apps::delete::DeleteDeps {
         pool: &mcp.pool,
         store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: Some(&mcp.fleets),
         noite: mcp.noite.as_ref(),
     };
     match crate::apps::delete::delete_app(&deps, &mcp.delete_cfg, &app.slug, &body.confirm, locks)
         .await
     {
         Ok(out) => {
-            // The uid set changed: reinstall at once (best-effort; the
-            // sweep tick is the backstop).
-            mcp.egress.refresh(&mcp.pool).await;
             let host = format!("{}.{}", out.slug, mcp.delete_cfg.apps_domain);
             ok_json(json!({
                 "deleted": true,
@@ -1021,15 +1013,15 @@ async fn api_rename(
     // Same locks as the MCP tool, in the same order (deploy, rollback, then
     // the wake pair sorted by slug so two renames can never ABBA).
     let rollback = mcp.rollback_locks.lock(&app.id).await;
-    let deploy = mcp.deploys.app_lock(&app.id).lock_owned().await;
+    let deploy = mcp.locks.app_lock(&app.id).lock_owned().await;
     let (first, second) = if slug.as_str() <= new_slug.as_str() {
         (&slug, &new_slug)
     } else {
         (&new_slug, &slug)
     };
-    let wake_first_key = mcp.fleets.wake_lock(first).await;
+    let wake_first_key = mcp.locks.wake_lock(first);
     let wake_first = wake_first_key.lock_owned().await;
-    let wake_second_key = mcp.fleets.wake_lock(second).await;
+    let wake_second_key = mcp.locks.wake_lock(second);
     let wake_second = wake_second_key.lock_owned().await;
     let (wake_old, wake_new) = if first == &slug {
         (&wake_first, &wake_second)
@@ -1045,11 +1037,7 @@ async fn api_rename(
     let deps = crate::apps::rename::RenameDeps {
         pool: &mcp.pool,
         store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: Some(&mcp.fleets),
         data_dir: &mcp.delete_cfg.data_dir,
-        cgroups: mcp.delete_cfg.cgroups.as_deref(),
         apps_domain: &mcp.delete_cfg.apps_domain,
         cache_purge: mcp.delete_cfg.cache_purge.as_ref(),
     };

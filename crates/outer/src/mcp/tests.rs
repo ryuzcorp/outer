@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 
 use super::registry::registry;
-use super::{mcp_handler, FakeOutcome, McpState, INSTRUCTIONS, LATEST_PROTOCOL};
+use super::{mcp_handler, McpState, INSTRUCTIONS, LATEST_PROTOCOL};
 use crate::auth::test_support as auth_ts;
 use crate::store::Store;
 
@@ -182,13 +182,12 @@ const INLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(86_400);
 ///
 /// The fake deploy runs in a spawned task that can outlast the short test
 /// `tool_wait` under parallel load, so the first answer is often
-/// `building`. Instead of sleeping or retrying, wait on the fake's own
-/// completion signal for the deploy this call started, then rebuild the
-/// exact response the inline path would have returned: the recorded outcome
-/// through the same `outcome_json` constructor, with the content blocks
-/// through the same `ok_deploy` constructor. `preview` renders the preview
-/// URL, matching the tool's own follow-up contract. (Tests that want the
-/// in-progress shape call the tool directly.)
+/// `building`. Instead of sleeping or retrying, poll `deploy_status`
+/// (the hosted path's own follow-up) until the deploy reaches a terminal
+/// state, then rebuild the exact response the inline path would have
+/// returned through the same `ok_deploy` constructor. `preview` renders
+/// the preview URL, matching the tool's own follow-up contract. (Tests
+/// that want the in-progress shape call the tool directly.)
 async fn call_and_await_outcome(
     state: &McpState,
     token: &str,
@@ -197,32 +196,32 @@ async fn call_and_await_outcome(
     slug: &str,
     preview: bool,
 ) -> (StatusCode, Value) {
-    let finished = state.deploys.deploys_finished();
     let (status, mut body) = call(state, Some(token), tool, args).await;
     let structured = result(&body)["structuredContent"].clone();
     // Error answers carry no deploy object: `Null` never equals `building`.
     if structured["deploy"]["status"] != "building" {
         return (status, body);
     }
-    let sha = structured["deploy"]["sha"]
+    let deploy_id = structured["deploy"]["deploy_id"]
         .as_str()
         .unwrap_or_default()
         .to_string();
-    // Await the fake's own record for the deploy this call started; see
-    // `Deploys::finished_deploy` for why there is no deadline. The fake only
-    // errors when the harness itself is broken (a failed row write, a
-    // transport fake nobody awaited): fail loudly instead of hanging.
-    let outcome = state
-        .deploys
-        .finished_deploy(finished, &sha)
-        .await
-        .unwrap_or_else(|err| panic!("fake deploy for {sha} failed: {err}"));
-    let app = crate::apps::get_by_slug(&state.pool, slug)
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("no app for slug {slug}"));
+    let mut deploy = structured["deploy"].clone();
+    for _ in 0..100 {
+        let (_, follow) = call(
+            state,
+            Some(token),
+            "deploy_status",
+            json!({"app": slug, "deploy_id": deploy_id, "wait": true, "preview": preview}),
+        )
+        .await;
+        deploy = result(&follow)["structuredContent"].clone();
+        if deploy["status"] != "building" {
+            break;
+        }
+    }
     let mut structured = structured;
-    structured["deploy"] = super::tools::outcome_json(state, &app, &outcome, preview);
+    structured["deploy"] = deploy;
     // The first answer's only content block is the summary (`building`
     // carries no untrusted payload); reattach it through the same
     // constructor the tool used, so failed/blocked answers carry their
@@ -2031,7 +2030,6 @@ async fn rollback_in_flight_rejects_and_coalesces() {
     )
     .await;
     assert!(result(&second).get("isError").is_none());
-    state.deploys.set_fake(FakeOutcome::slow());
     // The first rollback proceeds: past the cap it reports `building` once
     // the short test `tool_wait` lapses. It is fully awaited, so no
     // scheduler luck is involved.
@@ -2387,15 +2385,6 @@ async fn delete_app_removes_everything_and_frees_the_slug() {
     assert!(!state.store.list("fleets/bobapp/").await.unwrap().is_empty());
     assert!(!stub.has_project(&groceries_project).await);
     assert!(stub.has_project(&bob_project).await);
-    // Local: worktree, sidecars, caches, fleet state and mirror gone.
-    assert!(!data.join("work/groceries").exists());
-    assert!(!data.join("work/groceries.index").exists());
-    assert!(!data.join("work/groceries.install-hash").exists());
-    assert!(!data.join("cache/groceries").exists());
-    assert!(!data.join("fleets/groceries").exists());
-    assert!(!data.join("secret-sidecars/groceries.orig").exists());
-    assert!(!data.join("secret-sidecars/groceries.target").exists());
-    assert!(!state.git.repos_dir.join("groceries.git").exists());
     // Rows: the app and every child table go; a plain delete leaves no
     // redirect behind.
     for table in [
@@ -2489,13 +2478,6 @@ async fn create_app_wipes_abandoned_local_state_for_an_unclaimed_slug() {
     tokio::fs::write(data.join("secret-sidecars/fig.target"), b"stale")
         .await
         .unwrap();
-    tokio::fs::create_dir_all(state.git.repos_dir.join("fig.git"))
-        .await
-        .unwrap();
-    tokio::fs::write(state.git.repos_dir.join("fig.git/leftover"), b"stale")
-        .await
-        .unwrap();
-    state.sync.set_applied_seq("fig", 99).await;
 
     let (_, body) = call(&state, Some(&ana), "create_app", json!({"slug": "fig"})).await;
     let structured = &result(&body)["structuredContent"];
@@ -4794,21 +4776,6 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
             .has_project(&hosted_project_id(&state, "pantry").await)
             .await
     );
-    // Local state moved.
-    assert!(data.join("work/pantry").exists());
-    assert!(!data.join("work/groceries").exists());
-    assert!(data.join("work/pantry.index").exists());
-    assert!(!data.join("work/groceries.index").exists());
-    assert!(data.join("work/pantry.install-hash").exists());
-    assert!(!data.join("work/groceries.install-hash").exists());
-    assert!(data.join("cache/pantry").exists());
-    assert!(!data.join("cache/groceries").exists());
-    assert!(data.join("fleets/pantry").exists());
-    assert!(!data.join("fleets/groceries").exists());
-    assert!(!state.git.repos_dir.join("pantry.git").exists());
-    assert!(!state.git.repos_dir.join("groceries.git").exists());
-    assert!(data.join("secret-sidecars/pantry.orig").exists());
-    assert!(!data.join("secret-sidecars/groceries.orig").exists());
     // The redirect names the new slug but never blocks it.
     let row: Option<String> =
         sqlx::query_scalar("SELECT renamed_to FROM slug_redirect WHERE slug = 'groceries'")
@@ -5037,7 +5004,7 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     // A suspended rename owns its target rows: the generic drain must not
     // delete the abandoned copy out from under the exact-key retry.
     let drained =
-        crate::apps::rename::drain_prefix_cleanup(&state.pool, &state.store, Some(&state.fleets))
+        crate::apps::rename::drain_prefix_cleanup(&state.pool, &state.store, &state.locks)
             .await
             .unwrap();
     assert_eq!(drained, 0, "the suspended rename keeps its target claim");
@@ -5073,7 +5040,6 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
     create_app(&state, &ana, "groceries").await;
     // The pipeline itself blows up on the redeploy: the rename already
     // committed, so it still answers success with the failure embedded.
-    state.deploys.set_fake(FakeOutcome::transport_error());
     let (_, body) = call(
         &state,
         Some(&ana),
@@ -5116,7 +5082,7 @@ async fn rename_app_waits_for_the_deploy_lock() {
     // A deploy holds the app lock: the rename serializes behind it. The
     // pre-release assertions hold in every schedule — the rename cannot pass
     // lock acquisition while this guard lives, whatever runs first.
-    let guard = state.deploys.app_lock(&id).lock_owned().await;
+    let guard = state.locks.app_lock(&id).lock_owned().await;
     let moved = state.clone();
     let token = ana.clone();
     let handle = tokio::spawn(async move {
@@ -5416,10 +5382,7 @@ async fn delete_account_removes_custom_hostnames() {
     let deps = crate::accounts::DeleteAccountDeps {
         pool: &state.pool,
         store: &state.store,
-        git: &state.git,
-        sync: &state.sync,
-        fleets: &state.fleets,
-        deploys: &state.deploys,
+        locks: &state.locks,
         rollback_locks: &state.rollback_locks,
         delete_cfg: &state.delete_cfg,
         billing: &state.billing,
@@ -9973,15 +9936,15 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         .execute(&state.pool)
         .await
         .unwrap();
-    let prepared =
-        crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &state.fleets, &app).await;
+    let prepared = crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &app).await;
     assert_eq!(
         prepared.moderation_state,
         crate::apps::ModerationState::Held
     );
-    assert!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
-        "a held app is woken before its crawl"
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no fleet is woken for a hosted crawl"
     );
 
     let before = hits.load(std::sync::atomic::Ordering::SeqCst);
@@ -9997,9 +9960,7 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         .await
         .unwrap()
         .unwrap();
-    let prepared =
-        crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &state.fleets, &a_suspended)
-            .await;
+    let prepared = crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &a_suspended).await;
     assert_eq!(
         prepared.moderation_state,
         crate::apps::ModerationState::Suspended
@@ -10023,8 +9984,7 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         .await
         .unwrap()
         .unwrap();
-    let prepared =
-        crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &state.fleets, &ok_app).await;
+    let prepared = crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &ok_app).await;
     assert_eq!(prepared.moderation_state, crate::apps::ModerationState::Ok);
     assert_eq!(
         hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -10080,7 +10040,11 @@ async fn hosted_create_takes_no_native_identity_or_git() {
         "a hosted create must not write a native git prefix"
     );
     assert!(
-        !state.git.repos_dir.join("hosted-one.git").exists(),
+        !state
+            .delete_cfg
+            .data_dir
+            .join("git/hosted-one.git")
+            .exists(),
         "a hosted create must not initialize a native mirror"
     );
     // One project, one seed commit, one joined production attempt, no
@@ -10126,7 +10090,11 @@ async fn hosted_only_create_forces_hosted_for_every_account() {
         "a hosted-only create must not write a native git prefix"
     );
     assert!(
-        !state.git.repos_dir.join("hosted-gated.git").exists(),
+        !state
+            .delete_cfg
+            .data_dir
+            .join("git/hosted-gated.git")
+            .exists(),
         "a hosted-only create must not initialize a native mirror"
     );
     assert_eq!(stub.state.projects_created(), 1);
@@ -10229,7 +10197,11 @@ async fn failed_hosted_create_cleans_the_project_and_retries() {
         "the just-created project is deleted"
     );
     assert!(state.store.list("git/").await.unwrap().is_empty());
-    assert!(!state.git.repos_dir.join("hosted-retry.git").exists());
+    assert!(!state
+        .delete_cfg
+        .data_dir
+        .join("git/hosted-retry.git")
+        .exists());
 
     // The slug is claimable again and the retry converges on one project.
     stub.state.allow_commits();
@@ -10337,9 +10309,6 @@ async fn hosted_create_stops_when_a_purge_admits_mid_provision() {
     let deps = crate::apps::delete::DeleteDeps {
         pool: &state.pool,
         store: &state.store,
-        git: &state.git,
-        sync: &state.sync,
-        fleets: None,
         noite: state.noite.as_ref(),
     };
     crate::apps::delete::delete_app(

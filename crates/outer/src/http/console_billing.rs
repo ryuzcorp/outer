@@ -236,7 +236,6 @@ async fn api_webhook(
         saas: crate::cloudflare::CustomHostnames::from_purge(mcp.delete_cfg.cache_purge.as_ref()),
         purge: mcp.delete_cfg.cache_purge.clone(),
         apps_domain: mcp.delete_cfg.apps_domain.clone(),
-        egress: mcp.egress.clone(),
     };
     match crate::billing::apply_event(
         &ctx,
@@ -262,9 +261,6 @@ async fn api_webhook(
             account_id,
             stopped,
         }) => {
-            for slug in &stopped {
-                mcp.fleets.stop_app(slug).await;
-            }
             if let Some(account_id) = account_id.as_deref() {
                 let pool = mcp.pool.clone();
                 let noite = mcp.noite.clone();
@@ -1629,7 +1625,6 @@ mod tests {
             saas: None,
             purge: None,
             apps_domain: "outer.now".to_string(),
-            egress: crate::fleet::egress::EgressFirewall::disabled(),
         };
         let outcome = crate::billing::apply_event(
             &ctx,

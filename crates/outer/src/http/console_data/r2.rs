@@ -20,21 +20,15 @@
 //! HTTP disconnect cannot interrupt the SQLx admission, cancel a running
 //! write, or abandon its cleanup. Hosted apps keep their Noite path uncoupled.
 
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
-
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::Router;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
 
-use super::{cello_env, console_app, run_cello, scoped_creds, scoped_s3};
-use crate::apps::data_intent::{self, Operation};
+use super::console_app;
 use crate::apps::migration::WriteDenied;
 use crate::platform::data as pdata;
 
@@ -55,18 +49,6 @@ const R2_PREVIEW_CAP: usize = 262_144;
 const R2_HEAD_CONCURRENCY: usize = 8;
 /// Largest upload the browser may send (spooled, never buffered twice).
 const R2_UPLOAD_CAP: usize = 67_108_864;
-/// `cello r2 put` gets a generous timeout: a full 64 MiB upload on a slow
-/// link must fail on stall, not on a fixed wall.
-const CELLO_PUT_TIMEOUT: Duration = Duration::from_secs(300);
-const CELLO_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Bound on detached native R2 mutations. Each task owns a spool file, a
-/// `cello r2` child, its deadline and the durable intent until it clears, so
-/// a disconnected client can neither leave unbounded children behind nor
-/// block new admissions forever.
-const NATIVE_MUTATION_CONCURRENCY: usize = 8;
-static NATIVE_MUTATION_PERMITS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(NATIVE_MUTATION_CONCURRENCY)));
 
 /// Content types a browser renders as a document: served inline like the
 /// rest, but under a sandbox, so a direct visit to the raw URL cannot run
@@ -570,18 +552,6 @@ pub(crate) fn parse_manifest_r2(manifest: &serde_json::Value) -> Vec<R2Bucket> {
     out
 }
 
-async fn declared_buckets(state: &super::AppState, slug: &str) -> anyhow::Result<Vec<R2Bucket>> {
-    // The bucket manifest is authoritative whenever present; the local
-    // build artifact is only the fallback when it is missing.
-    if let Some(manifest) = super::deployed_manifest(&state.mcp.store, slug).await? {
-        return Ok(parse_manifest_r2(&manifest));
-    }
-    let Some(value) = super::built_config_value(state, slug)? else {
-        return Ok(Vec::new());
-    };
-    r2_buckets(&value)
-}
-
 /// Backend failures (S3/cello) answer 500 with the failure's detail in
 /// `message` for the owner to act on, but `user_message` stays the friendly
 /// constant the caller passes: raw store XML must never reach the UI.
@@ -641,14 +611,12 @@ async fn api_buckets(
                 ),
             };
         }
-        Ok(None) => {}
-    }
-    match declared_buckets(&state, &app.slug).await {
-        Ok(buckets) => super::ok(serde_json::json!({"buckets": buckets})),
-        Err(err) => super::unavailable_friendly(
-            format!("{err:#}"),
-            "Couldn't load the buckets right now. Try again.",
-        ),
+        Ok(None) => {
+            return super::unavailable_friendly(
+                "no hosted backend for this app".to_string(),
+                "Couldn't load the buckets right now. Try again.",
+            );
+        }
     }
 }
 
@@ -726,66 +694,13 @@ async fn api_list(
                 ),
             };
         }
-        Ok(None) => {}
-    }
-    match list_inner(&state, &app.slug, &query).await {
-        Ok(preview) => super::ok(serde_json::to_value(&preview).unwrap_or_default()),
-        Err(err) => status_for(
-            &format!("{err:#}"),
-            "Couldn't list this bucket right now. Try again.",
-        ),
-    }
-}
-
-async fn list_inner(
-    state: &super::AppState,
-    slug: &str,
-    query: &ListQuery,
-) -> anyhow::Result<R2Preview> {
-    let buckets = declared_buckets(state, slug).await?;
-    let bucket = find_bucket(&buckets, &query.bucket)?;
-    if !r2_prefix_ok(&query.prefix) {
-        anyhow::bail!("invalid prefix");
-    }
-    let prefix = normalize_prefix(&query.prefix);
-    let base = data_prefix(slug, &bucket.bucket);
-    let s3_prefix = format!("{base}{}", r2_encode_prefix(&prefix));
-    let s3 = scoped_s3(state, slug).await?;
-    let page = s3
-        .list_delimited_page(&s3_prefix, "/", R2_PAGE_LIMIT, query.cursor.as_deref())
-        .await?;
-    let (folders, mut objects) = split_page(&s3_prefix, &prefix, &page.prefixes, &page.objects);
-
-    // The listing carries no media type, so ask each visible object for its
-    // record — a page is bounded, head requests are cheap and they run in
-    // parallel. A failure leaves the type unknown rather than failing the page.
-    let full_keys: Vec<String> = objects
-        .iter()
-        .map(|object| format!("{base}{}", r2_encode(&object.key)))
-        .collect();
-    let heads: Vec<Option<crate::store::s3::S3Head>> =
-        futures::stream::iter(full_keys.into_iter().map(|full| {
-            let s3 = &s3;
-            async move { s3.head(&full).await }
-        }))
-        .buffered(R2_HEAD_CONCURRENCY)
-        .collect::<Vec<anyhow::Result<Option<crate::store::s3::S3Head>>>>()
-        .await
-        .into_iter()
-        .map(|r| r.unwrap_or(None))
-        .collect();
-    for (object, head) in objects.iter_mut().zip(heads) {
-        if let Some(head) = head {
-            object.content_type = head.content_type;
+        Ok(None) => {
+            return super::unavailable_friendly(
+                "no hosted backend for this app".to_string(),
+                "Couldn't list this bucket right now. Try again.",
+            );
         }
     }
-    Ok(R2Preview {
-        bucket: bucket.bucket.clone(),
-        prefix,
-        folders,
-        objects,
-        next_cursor: page.next,
-    })
 }
 
 async fn api_file(
@@ -828,48 +743,13 @@ async fn api_file(
                 ),
             };
         }
-        Ok(None) => {}
+        Ok(None) => {
+            return super::unavailable_friendly(
+                "no hosted backend for this app".to_string(),
+                "Couldn't open this object right now. Try again.",
+            );
+        }
     }
-    match file_inner(&state, &app.slug, &query).await {
-        Ok(file) => super::ok(serde_json::to_value(&file).unwrap_or_default()),
-        Err(err) => status_for(
-            &format!("{err:#}"),
-            "Couldn't open this object right now. Try again.",
-        ),
-    }
-}
-
-async fn file_inner(
-    state: &super::AppState,
-    slug: &str,
-    query: &KeyQuery,
-) -> anyhow::Result<R2File> {
-    let buckets = declared_buckets(state, slug).await?;
-    let bucket = find_bucket(&buckets, &query.bucket)?;
-    let full = object_key(slug, bucket, &query.key)?;
-    let s3 = scoped_s3(state, slug).await?;
-    let Some(head) = s3.head(&full).await? else {
-        anyhow::bail!("object not found");
-    };
-    if head.size > R2_PREVIEW_FETCH_CAP {
-        return Ok(R2File {
-            key: query.key.clone(),
-            size: head.size,
-            truncated: true,
-            content_type: head.content_type,
-            text: None,
-        });
-    }
-    let bytes = s3.get(&full).await?.unwrap_or_default();
-    let truncated = bytes.len() > R2_PREVIEW_CAP;
-    let preview = &bytes[..bytes.len().min(R2_PREVIEW_CAP)];
-    Ok(R2File {
-        key: query.key.clone(),
-        size: head.size,
-        truncated,
-        content_type: head.content_type,
-        text: String::from_utf8(preview.to_vec()).ok(),
-    })
 }
 
 async fn api_raw(
@@ -909,35 +789,13 @@ async fn api_raw(
                 ),
             };
         }
-        Ok(None) => {}
+        Ok(None) => {
+            return super::unavailable_friendly(
+                "no hosted backend for this app".to_string(),
+                "Couldn't download this object right now. Try again.",
+            );
+        }
     }
-    match raw_inner(&state, &app.slug, &query).await {
-        Ok(res) => res,
-        Err(err) => status_for(
-            &format!("{err:#}"),
-            "Couldn't download this object right now. Try again.",
-        ),
-    }
-}
-
-async fn raw_inner(
-    state: &super::AppState,
-    slug: &str,
-    query: &KeyQuery,
-) -> anyhow::Result<Response> {
-    let buckets = declared_buckets(state, slug).await?;
-    let bucket = find_bucket(&buckets, &query.bucket)?;
-    let full = object_key(slug, bucket, &query.key)?;
-    let s3 = scoped_s3(state, slug).await?;
-    let Some(head) = s3.head(&full).await? else {
-        anyhow::bail!("object not found");
-    };
-    if head.size > R2_RAW_CAP {
-        anyhow::bail!("object too large to download");
-    }
-    let bytes = s3.get(&full).await?.unwrap_or_default();
-    let filename = query.key.rsplit('/').next().unwrap_or(&query.key);
-    Ok(raw_response(head.content_type.as_deref(), filename, bytes))
 }
 
 /// Whether an upload of `size` bytes would pass the plan's R2 cap on top of
@@ -1101,15 +959,6 @@ async fn api_put(
             );
         }
     };
-    // The prospective cap reads Outer's own `fleets/{slug}/r2/` measurement,
-    // which hosted apps do not have; skip it there (their bytes are Noite's,
-    // and the usage-feed cutover owns hosted metering). The freeze refusal
-    // above still applies to both.
-    if hosted.is_none() {
-        if let Some(res) = refuse_r2_over_cap(&state.mcp, &app, bytes.len() as u64).await {
-            return res;
-        }
-    }
     let content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -1178,361 +1027,10 @@ async fn api_put(
                 }
             }
         }
-        None => {
-            put_native(
-                &state,
-                &app,
-                &query,
-                content_type.as_deref(),
-                &bytes,
-                &account,
-                admin,
-            )
-            .await
-        }
-    }
-}
-
-/// The one choke point every native console R2 mutation goes through.
-///
-/// The request prepares everything the child needs (the spooled upload, or the
-/// delete argv and env), acquires a bounded permit, and arms the durable
-/// intent while this request future still owns cancellation. The handoff to a
-/// detached task then happens with no intervening await: once `arm` returned,
-/// the spawn below cannot be cancelled by the client. The task owns the armed
-/// intent, the permit, the child deadline and every resource, so an HTTP
-/// disconnect cannot kill a running `cello` child or abandon its cleanup.
-///
-/// A definitive success clears the intent and writes the normal audit and
-/// measurement update even when the caller is already gone. A spawn failure
-/// (provably nothing sent) clears it too. Every other failure leaves the row
-/// armed on purpose; the detached task's death without a definitive result is
-/// treated the same way by the certifier.
-struct OwnedMutation {
-    app_id: String,
-    operation: Operation,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    timeout: Duration,
-    success: NativeSuccess,
-    audit: MutationAudit,
-    /// Keep the spooled upload alive for exactly as long as the child needs
-    /// it; the request no longer owns the file after the handoff.
-    _spool: Option<tempfile::NamedTempFile>,
-}
-
-/// What a definitive success records and answers.
-enum NativeSuccess {
-    Put { size: usize },
-    Delete { keys: usize },
-}
-
-impl NativeSuccess {
-    fn count(&self) -> usize {
-        match self {
-            NativeSuccess::Put { size } => *size,
-            NativeSuccess::Delete { keys } => *keys,
-        }
-    }
-}
-
-/// The audit fields one native mutation uses on both outcomes. The worker
-/// carries them so a success after the client disconnected still records the
-/// row the connected path always wrote.
-#[derive(Clone)]
-struct MutationAudit {
-    tool: &'static str,
-    ok_summary: String,
-    err_summary: String,
-    account: crate::auth::AccountRow,
-    admin: bool,
-}
-
-/// Why a native mutation did not produce a success response.
-enum NativeFailure {
-    /// Preparation failed before the handoff, so no task existed. The handler
-    /// writes the one refusal audit.
-    Unaudited(anyhow::Error),
-    /// The detached task wrote exactly one refusal audit (fence denial or a
-    /// child failure); the handler must not write another.
-    Audited(anyhow::Error),
-    /// A successful write whose admin audit failed; answer this response.
-    Response(Box<Response>),
-}
-
-/// Hand one prepared native mutation to a bounded detached task.
-///
-/// Only the bounded permit is awaited here. Once it is acquired, the handoff
-/// to `tokio::spawn` is synchronous: a client that disconnects while the lane
-/// is full starts nothing, and a disconnect after the handoff cannot stop the
-/// task. The task owns everything from `data_intent::arm` onward, including
-/// the SQLx commit dispatch, so it is the task — not the request — that
-/// observes a typed fence denial or continues to the child.
-async fn start_owned_mutation(
-    state: &super::AppState,
-    job: OwnedMutation,
-) -> Result<usize, NativeFailure> {
-    let permit = NATIVE_MUTATION_PERMITS
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("the native R2 mutation semaphore is never closed");
-    let handle = tokio::spawn(run_owned_mutation(state.clone(), permit, job));
-    match handle.await {
-        Ok(result) => result,
-        Err(join) => Err(NativeFailure::Unaudited(anyhow::anyhow!(
-            "the owned R2 mutation task ended without a result: {join}"
-        ))),
-    }
-}
-
-/// The detached half: arm the durable intent, run the child, clear or latch
-/// the intent, and write the same measurement/audit effects the connected path
-/// used to write. Holding `_permit` until this task ends is what bounds how
-/// many detached children and spool files can exist.
-///
-/// The arm runs here, not in the request future: `SqlitePool` may dispatch a
-/// commit to its worker and the request may be dropped before the reply is
-/// observed. A detached task is not cancelled by that disconnect, so a typed
-/// fence refusal and its single audit are always delivered, and a successful
-/// arm is never stranded without the child following it.
-async fn run_owned_mutation(
-    state: super::AppState,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    job: OwnedMutation,
-) -> Result<usize, NativeFailure> {
-    let _permit = permit;
-    #[cfg(test)]
-    test_seam::before_arm(&job.app_id).await;
-    let intent = match data_intent::arm(&state.mcp.pool, &job.app_id, job.operation).await {
-        Ok(intent) => intent,
-        Err(denied) => {
-            // A fenced or vanished app is refused before a child exists. This
-            // is the one audit for that outcome; the handler adds none.
-            super::super::console::audit_console_refusal(
-                &state.mcp.pool,
-                &job.app_id,
-                &job.audit.account,
-                job.audit.tool,
-                &job.audit.err_summary,
-                None,
-                0,
-                job.audit.admin,
-            )
-            .await;
-            return Err(NativeFailure::Audited(denied.into()));
-        }
-    };
-    let result = run_cello(&state, &job.args, &job.env, job.timeout).await;
-    match result {
-        Ok(_) => {
-            if let Err(error) = data_intent::clear(&state.mcp.pool, &intent).await {
-                tracing::warn!(
-                    app = intent.app_id(),
-                    error = %error,
-                    "R2 mutation acknowledged but its durable intent could not be cleared; it stays armed"
-                );
-            }
-            match &job.success {
-                NativeSuccess::Put { size } => {
-                    adjust_r2_measured(&state.mcp.pool, &job.app_id, *size as i64).await;
-                }
-                NativeSuccess::Delete { .. } => {
-                    clear_r2_measured(&state.mcp.pool, &job.app_id).await;
-                }
-            }
-            if let Err(res) = super::super::console::audit_mutation(
-                &state.mcp.pool,
-                &job.app_id,
-                &job.audit.account,
-                job.audit.tool,
-                &job.audit.ok_summary,
-                "ok",
-                None,
-                0,
-                job.audit.admin,
-            )
-            .await
-            {
-                return Err(NativeFailure::Response(res));
-            }
-            Ok(job.success.count())
-        }
-        Err(error) => {
-            if super::provably_not_started(&error) {
-                if let Err(clear_error) = data_intent::clear(&state.mcp.pool, &intent).await {
-                    tracing::warn!(
-                        app = intent.app_id(),
-                        error = %clear_error,
-                        "R2 mutation never started but its durable intent could not be cleared; it stays armed"
-                    );
-                }
-            } else {
-                // Timeout, signal, non-zero exit or a truncated response: the
-                // store may already have the write. Keep the row armed; only
-                // an operator resolution can settle it. No key or body is logged.
-                tracing::warn!(
-                    app = intent.app_id(),
-                    "R2 mutation result is unsettled; its durable intent stays armed"
-                );
-            }
-            super::super::console::audit_console_refusal(
-                &state.mcp.pool,
-                &job.app_id,
-                &job.audit.account,
-                job.audit.tool,
-                &job.audit.err_summary,
-                None,
-                0,
-                job.audit.admin,
-            )
-            .await;
-            Err(NativeFailure::Audited(error))
-        }
-    }
-}
-
-/// Turn a native failure into the same response shape the connected handler
-/// always answered, auditing only pre-handoff failures. The detached task is
-/// the sole audit writer for a fence denial or a child failure.
-async fn native_failure_response(
-    state: &super::AppState,
-    app_id: &str,
-    audit: &MutationAudit,
-    failure: NativeFailure,
-    user_message: &str,
-) -> Response {
-    match failure {
-        NativeFailure::Response(res) => *res,
-        NativeFailure::Unaudited(err) => {
-            super::super::console::audit_console_refusal(
-                &state.mcp.pool,
-                app_id,
-                &audit.account,
-                audit.tool,
-                &audit.err_summary,
-                None,
-                0,
-                audit.admin,
-            )
-            .await;
-            let msg = format!("{err:#}");
-            mutation_refusal(&err).unwrap_or_else(|| status_for(&msg, user_message))
-        }
-        NativeFailure::Audited(err) => {
-            let msg = format!("{err:#}");
-            mutation_refusal(&err).unwrap_or_else(|| status_for(&msg, user_message))
-        }
-    }
-}
-
-/// Everything the child needs, built while the request is still alive.
-struct PreparedMutation {
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-    spool: Option<tempfile::NamedTempFile>,
-}
-
-async fn prepare_put(
-    state: &super::AppState,
-    app: &crate::apps::App,
-    query: &KeyQuery,
-    content_type: Option<&str>,
-    bytes: &[u8],
-) -> anyhow::Result<PreparedMutation> {
-    let buckets = declared_buckets(state, &app.slug).await?;
-    let bucket = find_bucket(&buckets, &query.bucket)?;
-    // Validated before anything is staged or passed to cello.
-    let _full = object_key(&app.slug, bucket, &query.key)?;
-    if let Some(ct) = content_type {
-        if !r2_header_ok(ct) {
-            anyhow::bail!("invalid content type");
-        }
-    }
-    // Spool to a file: `cello r2 put` reads `--path`, and the body must not
-    // sit buffered twice for a 64 MiB upload.
-    let spool = tempfile::NamedTempFile::new()?;
-    tokio::fs::write(spool.path(), bytes).await?;
-    let spool_path = spool.path().to_string_lossy().into_owned();
-    let settings = super::deploy_settings(state)?;
-    let storage = &settings.storage;
-    let creds = scoped_creds(state, &app.slug).await?;
-    let args = cello_put_argv(
-        &storage.bucket_url(&app.slug),
-        &storage.endpoint,
-        &storage.region,
-        &bucket.bucket,
-        &query.key,
-        &spool_path,
-        content_type,
-    );
-    Ok(PreparedMutation {
-        args,
-        env: cello_env(storage, &creds),
-        spool: Some(spool),
-    })
-}
-
-async fn put_native(
-    state: &super::AppState,
-    app: &crate::apps::App,
-    query: &KeyQuery,
-    content_type: Option<&str>,
-    bytes: &[u8],
-    account: &crate::auth::AccountRow,
-    admin: bool,
-) -> Response {
-    let size = bytes.len();
-    let audit = MutationAudit {
-        tool: "r2_put",
-        ok_summary: super::super::console::audit_summary(
-            account,
-            &format!("r2_put {} {} ({} bytes)", query.bucket, query.key, size),
-            admin,
+        None => super::unavailable_friendly(
+            "no hosted backend for this app".to_string(),
+            "Couldn't upload right now. Try again.",
         ),
-        err_summary: super::super::console::audit_summary(
-            account,
-            &format!("r2_put {} {}", query.bucket, query.key),
-            admin,
-        ),
-        account: account.clone(),
-        admin,
-    };
-    let prepared = match prepare_put(state, app, query, content_type, bytes).await {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            return native_failure_response(
-                state,
-                &app.id,
-                &audit,
-                NativeFailure::Unaudited(err),
-                "Couldn't upload right now. Try again.",
-            )
-            .await
-        }
-    };
-    let job = OwnedMutation {
-        app_id: app.id.clone(),
-        operation: Operation::Put,
-        args: prepared.args,
-        env: prepared.env,
-        timeout: CELLO_PUT_TIMEOUT,
-        success: NativeSuccess::Put { size },
-        audit: audit.clone(),
-        _spool: prepared.spool,
-    };
-    match start_owned_mutation(state, job).await {
-        Ok(size) => super::ok(serde_json::json!({"key": query.key, "size": size})),
-        Err(failure) => {
-            native_failure_response(
-                state,
-                &app.id,
-                &audit,
-                failure,
-                "Couldn't upload right now. Try again.",
-            )
-            .await
-        }
     }
 }
 
@@ -1617,135 +1115,12 @@ async fn api_delete(
                 }
             }
         }
-        None => delete_native(&state, &app, &body, &account, admin).await,
-    }
-}
-
-async fn prepare_delete(
-    state: &super::AppState,
-    app: &crate::apps::App,
-    body: &DeleteBody,
-) -> anyhow::Result<PreparedMutation> {
-    let buckets = declared_buckets(state, &app.slug).await?;
-    let bucket = find_bucket(&buckets, &body.bucket)?;
-    if body.keys.is_empty() || body.keys.len() > R2_DELETE_LIMIT {
-        anyhow::bail!("select 1 to {R2_DELETE_LIMIT} objects");
-    }
-    for key in &body.keys {
-        if !r2_key_ok(key) {
-            anyhow::bail!("invalid key");
-        }
-    }
-    let settings = super::deploy_settings(state)?;
-    let storage = &settings.storage;
-    let creds = scoped_creds(state, &app.slug).await?;
-    let args = cello_delete_argv(
-        &storage.bucket_url(&app.slug),
-        &storage.endpoint,
-        &storage.region,
-        &bucket.bucket,
-        &body.keys,
-    );
-    Ok(PreparedMutation {
-        args,
-        env: cello_env(storage, &creds),
-        spool: None,
-    })
-}
-
-async fn delete_native(
-    state: &super::AppState,
-    app: &crate::apps::App,
-    body: &DeleteBody,
-    account: &crate::auth::AccountRow,
-    admin: bool,
-) -> Response {
-    let keys = body.keys.len();
-    let audit = MutationAudit {
-        tool: "r2_delete",
-        ok_summary: super::super::console::audit_summary(
-            account,
-            &format!("r2_delete {} ({} keys)", body.bucket, keys),
-            admin,
+        None => super::unavailable_friendly(
+            "no hosted backend for this app".to_string(),
+            "Couldn't delete right now. Try again.",
         ),
-        err_summary: super::super::console::audit_summary(
-            account,
-            &format!("r2_delete {}", body.bucket),
-            admin,
-        ),
-        account: account.clone(),
-        admin,
-    };
-    let prepared = match prepare_delete(state, app, body).await {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            return native_failure_response(
-                state,
-                &app.id,
-                &audit,
-                NativeFailure::Unaudited(err),
-                "Couldn't delete right now. Try again.",
-            )
-            .await
-        }
-    };
-    let job = OwnedMutation {
-        app_id: app.id.clone(),
-        operation: Operation::Delete,
-        args: prepared.args,
-        env: prepared.env,
-        timeout: CELLO_TIMEOUT,
-        success: NativeSuccess::Delete { keys },
-        audit: audit.clone(),
-        _spool: None,
-    };
-    match start_owned_mutation(state, job).await {
-        Ok(count) => super::ok(serde_json::json!({"deleted": count})),
-        Err(failure) => {
-            native_failure_response(
-                state,
-                &app.id,
-                &audit,
-                failure,
-                "Couldn't delete right now. Try again.",
-            )
-            .await
-        }
     }
 }
-
-/// A test-only event before the detached task's durable arm. The held-DB
-/// handoff tests use it to know the request has handed off, while a separate
-/// `BEGIN IMMEDIATE` keeps admission waiting; aborting the request then proves
-/// the task, not the request, owns the arm.
-#[cfg(test)]
-pub(crate) mod test_seam {
-    use std::collections::HashMap;
-    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-    use tokio::sync::Notify;
-
-    pub(crate) struct Gate {
-        pub(crate) entered: Notify,
-        pub(crate) allow: Notify,
-    }
-
-    static ARMS: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    fn map() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Gate>>> {
-        ARMS.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Signal the handoff point, then wait for the test to hold admission.
-    pub(crate) async fn before_arm(app_id: &str) {
-        let gate = map().get(app_id).cloned();
-        if let Some(gate) = gate {
-            gate.entered.notify_one();
-            gate.allow.notified().await;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
