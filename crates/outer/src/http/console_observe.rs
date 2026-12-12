@@ -112,11 +112,11 @@ async fn hosted_logs_stream(
     session: String,
     admin: bool,
     app: crate::apps::App,
-    filter: crate::observe::logs::LogFilter,
-    cursor: crate::observe::logs::LogCursor,
+    filter: crate::platform::observe::LogFilter,
+    cursor: crate::platform::observe::LogCursor,
     backend: crate::platform::data::NoiteBackend,
 ) -> Response {
-    use crate::observe::logs::LogCursor;
+    use crate::platform::observe::LogCursor;
     let seed = match cursor {
         LogCursor::Since(seq) => seq,
         _ => {
@@ -436,7 +436,7 @@ async fn api_errors_bulk(
         }
     };
     if body.fingerprints.is_empty()
-        || body.fingerprints.len() > crate::observe::logs::MAX_BULK_TRIAGE
+        || body.fingerprints.len() > crate::platform::observe::MAX_BULK_TRIAGE
     {
         return nostore_json(
             StatusCode::BAD_REQUEST,

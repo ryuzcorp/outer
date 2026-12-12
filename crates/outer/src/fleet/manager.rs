@@ -253,8 +253,8 @@ async fn flush_ring_before_stop(
     if crate::preview::strip_preview_key(slug).is_some() {
         return;
     }
-    let tail = crate::observe::logs::ring_snapshot(logs).await;
-    if let Err(err) = crate::observe::logs::flush_fleet(pool, app_id, &tail).await {
+    let tail = crate::fleet::logs::ring_snapshot(logs).await;
+    if let Err(err) = crate::fleet::logs::flush_fleet(pool, app_id, &tail).await {
         tracing::warn!(slug = %slug, error = %format!("{err:#}"), "pre-stop flush failed; tail lines lost");
     }
 }
@@ -519,7 +519,7 @@ impl FleetManager {
         // falls back to 0 rather than failing the wake: colliding new
         // lines are then dropped by the flush's INSERT OR IGNORE, a
         // bounded loss only in a path where SQLite already errored.
-        let log_seq_start = crate::observe::logs::max_seq(pool, &app.id)
+        let log_seq_start = crate::fleet::logs::max_seq(pool, &app.id)
             .await
             .map(|max| max.unwrap_or(-1).saturating_add(1).max(0) as u64)
             .unwrap_or(0);
@@ -1247,7 +1247,7 @@ impl FleetManager {
                 // Batched and off the hot path: every tracked fleet's new
                 // ring lines persist to `app_log` and group into
                 // `error_issue` once a tick.
-                if let Err(err) = crate::observe::logs::flush_all(&pool, &this).await {
+                if let Err(err) = crate::fleet::logs::flush_all(&pool, &this).await {
                     tracing::warn!(error = %format!("{err:#}"), "log flush failed");
                 }
                 // A crashed rename's leftover bucket prefixes: the drain is
@@ -1346,7 +1346,7 @@ async fn prune_retention(pool: &SqlitePool, store: &crate::store::Store) {
     if let Err(err) = crate::deploy::prune_old(pool).await {
         tracing::warn!(error = %format!("{err:#}"), "deploy prune failed");
     }
-    if let Err(err) = crate::observe::logs::prune_errors(pool, now).await {
+    if let Err(err) = crate::fleet::logs::prune_errors(pool, now).await {
         tracing::warn!(error = %format!("{err:#}"), "error_issue prune failed");
     }
     if let Err(err) = crate::git::export::prune_exports(pool, store, now).await {
@@ -1649,7 +1649,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(lines.len(), 2, "both unflushed lines persist");
-        let issues = crate::observe::logs::issues(&pool, "app1", None, None)
+        let issues = crate::fleet::logs::issues(&pool, "app1", None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1690,7 +1690,7 @@ mod tests {
                 .unwrap();
         assert!(lines.is_empty(), "preview lines are dropped: {lines:?}");
         assert!(
-            crate::observe::logs::issues(&pool, "app1", None, None)
+            crate::fleet::logs::issues(&pool, "app1", None, None)
                 .await
                 .unwrap()
                 .is_empty(),

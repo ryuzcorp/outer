@@ -31,7 +31,6 @@ pub mod look_tokens;
 pub mod mcp;
 pub mod moderation;
 pub mod notify;
-pub mod observe;
 pub mod ops;
 pub mod ops_alerts;
 pub mod platform;

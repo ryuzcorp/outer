@@ -243,12 +243,12 @@ pub async fn app_logs(input: AppLogsInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
             }
         };
     let cursor = match input.since {
-        Some(seq) => crate::observe::logs::LogCursor::Since(seq),
-        None => crate::observe::logs::LogCursor::Tail,
+        Some(seq) => crate::platform::observe::LogCursor::Since(seq),
+        None => crate::platform::observe::LogCursor::Tail,
     };
     let lines: Vec<Value> = crate::platform::observe::log_entries(
         &backend,
-        &crate::observe::logs::LogFilter::default(),
+        &crate::platform::observe::LogFilter::default(),
         cursor,
         limit,
         super::MCP_READ_LABEL,

@@ -1818,13 +1818,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             );
         });
     }
-    // Request metrics (spec §13): owned by the proxy state, flushed to
-    // SQLite every few seconds by the sweep below (and once more on
-    // shutdown), pruned per plan by the same sweep. Runs from boot, handoff
-    // or not: recording is a local SQLite write, never a double-acting
-    // external effect.
-    let metrics = outer::observe::metrics::MetricsAgg::new();
-    let metrics_sweep = outer::observe::metrics::spawn_sweep(pool.clone(), metrics.clone());
     // The drain flag refuses new deploys from here on: the shutdown path
     // sets it on the first signal and waits out the in-flight ones before
     // exiting, so a release handoff never kills an agent deploy mid-flight.
@@ -1874,21 +1867,16 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             },
             legal: http::legal::LegalDir::new(config.legal_dir.as_deref()),
         },
-        http::proxy::ProxyState::new(
-            pool.clone(),
-            rt.apps_domain.clone(),
-            !config.is_local(),
-            metrics.clone(),
-        )
-        .with_look_tokens(look_tokens)
-        .with_crawl_hooks(crawl_hooks)
-        .with_access_key(access_key)
-        .with_age_key(age_key)
-        .with_platform_domain(config.domain.clone())
-        .with_edge_policy(config.edge_auth.is_some())
-        .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone()))
-        .with_edge_ready(edge_ready.clone())
-        .with_edge_client(edge_client),
+        http::proxy::ProxyState::new(pool.clone(), rt.apps_domain.clone(), !config.is_local())
+            .with_look_tokens(look_tokens)
+            .with_crawl_hooks(crawl_hooks)
+            .with_access_key(access_key)
+            .with_age_key(age_key)
+            .with_platform_domain(config.domain.clone())
+            .with_edge_policy(config.edge_auth.is_some())
+            .with_noite_edge(config.noite.as_ref().and_then(|n| n.edge_base.clone()))
+            .with_edge_ready(edge_ready.clone())
+            .with_edge_client(edge_client),
         config.domain.clone(),
     );
     tracing::info!(
@@ -1919,12 +1907,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     served?;
 
     tracing::info!("shutting down: writing the final state snapshot");
-    // The sweep may be mid-flush; aborting it is safe (its transaction
-    // rolls back) and the drain below re-ships the same deltas.
-    metrics_sweep.abort();
-    if let Err(err) = metrics.flush(&pool).await {
-        tracing::warn!(error = %err, "final metrics flush failed; counts stay in memory only");
-    }
     store::snapshot::final_snapshot(&sync, &pool, &store, &snapshot_cfg).await;
     pool.close().await;
     Ok(())

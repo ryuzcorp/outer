@@ -62,7 +62,7 @@ pub async fn app_metrics(input: AppMetricsInput, ctx: &Ctx<'_>) -> Result<Value,
         .take(MAX_TOP_PATHS)
         .map(|p| json!({"path": p.path, "requests": p.requests, "errors": p.s5xx}))
         .collect();
-    let to_entries = |entries: Vec<crate::observe::metrics::TrafficEntry>| {
+    let to_entries = |entries: Vec<crate::platform::observe::TrafficEntry>| {
         entries
             .into_iter()
             .map(|e| json!({"key": e.key, "pageviews": e.pageviews, "visitors": e.visitors}))

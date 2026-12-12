@@ -4,6 +4,7 @@
 pub mod cgroups;
 pub mod egress;
 pub mod health;
+pub mod logs;
 pub mod manager;
 pub mod nft;
 pub mod sandbox;

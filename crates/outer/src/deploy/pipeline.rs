@@ -1552,7 +1552,7 @@ impl Deployer {
         // Worker map (`.sourcemap-<deploy_id>.map`) lives in the work dir,
         // outside the deploy root, and is untouched by this walk.
         let client_collect =
-            crate::observe::sourcemaps::collect_client_maps(&deploy_root.root).await;
+            crate::deploy::sourcemaps::collect_client_maps(&deploy_root.root).await;
         // Mint platform secrets before decrypting: every deploy carries a
         // Better Auth secret (stored value wins, then the deploy config's
         // own value, then a fresh mint; Noite provisions the same name), so
@@ -1599,9 +1599,9 @@ impl Deployer {
                 // The current row is still `building`, so the success-only
                 // sha list cannot name it: keep it explicitly, or the prune
                 // would drop the maps just stored.
-                let mut keep = crate::observe::sourcemaps::deploy_shas(pool, &app.id).await;
+                let mut keep = crate::deploy::sourcemaps::deploy_shas(pool, &app.id).await;
                 keep.push((sha.to_string(), i64::MAX));
-                let map_line = crate::observe::sourcemaps::store_worker_map(
+                let map_line = crate::deploy::sourcemaps::store_worker_map(
                     &self.settings.data_dir,
                     &app.slug,
                     sha,
@@ -1615,7 +1615,7 @@ impl Deployer {
                     log.push_str(&note);
                     log.push('\n');
                 }
-                let client_line = crate::observe::sourcemaps::store_client_maps(
+                let client_line = crate::deploy::sourcemaps::store_client_maps(
                     &self.settings.data_dir,
                     &app.slug,
                     sha,
@@ -2166,7 +2166,7 @@ impl Deployer {
         app: &App,
         deploy_id: &str,
         deploy_root: &DeployRoot,
-    ) -> anyhow::Result<(String, Option<String>, crate::observe::sourcemaps::MapRead)> {
+    ) -> anyhow::Result<(String, Option<String>, crate::deploy::sourcemaps::MapRead)> {
         let prefix = FleetStorage::fleet_prefix(&app.slug);
         let creds = self
             .settings
@@ -2231,7 +2231,7 @@ impl Deployer {
         // into the next deploy's worktree. The read refuses symlinks and
         // non-regular files and caps the bytes (the worktree belongs to the
         // app uid, which can replace the path while cello runs).
-        let map_read = crate::observe::sourcemaps::read_map_file(&map_path).await;
+        let map_read = crate::deploy::sourcemaps::read_map_file(&map_path).await;
         let _ = tokio::fs::remove_file(&map_path).await;
         let out = out?;
         let parsed: serde_json::Value = serde_json::from_str(out.trim())

@@ -67,7 +67,6 @@ use outer::config::{CrawlConfig, EdgeAuthConfig, NoiteConfig};
 use outer::http::proxy::{self, ProxyState};
 use outer::moderation::crawl::{self, HostedCrawl};
 use outer::moderation::jev::{JevClient, JevConfig};
-use outer::observe::metrics::MetricsAgg;
 use outer::platform::edge;
 use outer::platform::edge_client::{EdgeHttpClient, EdgeSocket};
 use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
@@ -1696,17 +1695,12 @@ async fn real_wire_app_delivery() {
 
     // The actual product proxy, wired exactly like `serve`: the shared
     // verified connector socket and the live ingress proof from `setup`.
-    let state = ProxyState::new(
-        f.pool.clone(),
-        f.base_domain.clone(),
-        false,
-        MetricsAgg::new(),
-    )
-    .with_noite_edge(Some(f.edge_http.clone()))
-    .with_edge_socket(Some(edge_socket))
-    .with_edge_ready(Some(f.ingress.clone()))
-    .with_edge_policy(true)
-    .with_edge_headers_timeout(Duration::from_secs(30));
+    let state = ProxyState::new(f.pool.clone(), f.base_domain.clone(), false)
+        .with_noite_edge(Some(f.edge_http.clone()))
+        .with_edge_socket(Some(edge_socket))
+        .with_edge_ready(Some(f.ingress.clone()))
+        .with_edge_policy(true)
+        .with_edge_headers_timeout(Duration::from_secs(30));
     // Serve the product proxy handler over a real loopback listener: the
     // request is a genuine HTTP/1 GET with the app host in `Host`, and axum
     // supplies the real peer `ConnectInfo` the proxy's address rules read.
