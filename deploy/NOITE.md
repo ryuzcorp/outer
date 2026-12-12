@@ -385,7 +385,7 @@ Use the **exact tag+digest** from the `noite-edge-contract` job in
 one-time look tokens and browser telemetry. For example:
 
 ```sh
-OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:0.3.0-beta.3@sha256:ef9ba8302df9ef17d3512e64fcdb635bb13b31c2d967ac726ea7561a1c94e1e0 \
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:3493685@sha256:359552791da841366ce372a04baf4e83807eec79fc4cccd9ecccf147396d76e2 \
   e2e/noite-edge-fixture.sh up
 source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
 cargo test --locked --test noite_edge_contract -- --ignored --nocapture
@@ -450,7 +450,7 @@ closed rather than being served by mistake) and do not arm the Noite hook.
 **Hosted storage and request caps are enforced.** The hourly sweep
 (`check_storage`, `crates/outer/src/limits.rs`, hosted branch) consumes
 Noite's usage feed for hosted apps and never sizes their local paths.
-At the `0.3.0-beta.3` pin both storage gauges exist: `d1_bytes` is the
+At the `3493685` pin both storage gauges exist: `d1_bytes` is the
 authoritative logical D1 size (background sample, trusted only while
 its `sampledAt` is fresh within 2 h — `fresh_gauge`/`FRESH_MS` in
 `crates/outer/src/platform/usage.rs`) and `r2_bytes` is the live
