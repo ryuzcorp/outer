@@ -180,6 +180,7 @@ handoff_to() {
         -v /srv/outer/tls:/tls:ro \
         -v /srv/outer/legal:/legal:ro \
         -v /run/outer-edge:/run/outer-edge \
+        -v /run/edge-auth:/run/edge-auth \
         "$image" serve >/dev/null
     old="$(docker compose --env-file /srv/outer/release.env \
         -f /srv/outer/compose.yaml ps -q outer)"

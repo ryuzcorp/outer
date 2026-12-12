@@ -278,6 +278,9 @@ preflight_vols="$(echo "$preflight_line" | grep -o -- '-v /srv/outer/[^ ]*' | se
 [[ -n "$preflight_vols" ]] || fail "no preflight -v mounts found in $RELEASE_SH"
 [[ "$compose_vols" == "$preflight_vols" ]] || fail "compose volumes != preflight mounts: [$compose_vols] vs [$preflight_vols]"
 if echo "$preflight_line" | grep -o -- '-v /srv/outer/[^ ]*' | grep -vq ':ro$'; then fail "a preflight mount is not read-only"; fi
+grep -q -- '- /run/edge-auth:/run/edge-auth' "$SCRIPT_DIR/compose.yaml" || fail "compose.yaml lost the edge-auth mount"
+grep -q -- '-v /run/edge-auth:/run/edge-auth' "$RELEASE_SH" || fail "release.sh lost the edge-auth mount"
+grep -q -- '-v /run/edge-auth:/run/edge-auth' "$SCRIPT_DIR/handoff.sh" || fail "handoff.sh lost the edge-auth mount"
 echo "case 8 ok: compose and preflight agree on service identity and mounts"
 # --- case 9: --fresh-install refuses when the remote DB exists --------------
 # A fresh release over live state would orphan it: the DB-absent gate is the

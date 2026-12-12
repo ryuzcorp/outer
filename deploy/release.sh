@@ -279,8 +279,14 @@ fi
 # untouched: past aborts this must catch are a malformed OUTER_REVIEW_LOGINS
 # PHC, a review-logins path missing its /tls mount, a legal dir missing its
 # /legal mount, and STRIPE_* missing off localhost.
+# The edge-auth socket parent must exist 0700 root-owned on the host
+# before preflight mounts it: check-config validates the parent when
+# OUTER_EDGE_AUTH_SOCKET is set, and a docker-auto-created bind source
+# would be 0755. The tmpfiles drop-in (also re-asserted in the rollout
+# below) recreates it on boot.
+ssh "$TARGET" 'install -d -m 0700 -o root -g root /run/edge-auth && printf "d /run/edge-auth 0700 root root -\n" > /etc/tmpfiles.d/edge-auth.conf && systemd-tmpfiles --create /etc/tmpfiles.d/edge-auth.conf && chmod 0700 /run/edge-auth'
 if ! ssh "$TARGET" docker run --rm --pull=never --log-opt max-size=50m --log-opt max-file=5 --env-file /srv/outer/outer.env \
-    -v /srv/outer/tls:/tls:ro -v /srv/outer/legal:/legal:ro -v /srv/outer/data:/data:ro "$IMAGE" check-config; then
+    -v /srv/outer/tls:/tls:ro -v /srv/outer/legal:/legal:ro -v /srv/outer/data:/data:ro -v /run/edge-auth:/run/edge-auth "$IMAGE" check-config; then
     echo "release.sh: preflight check-config on $IMAGE failed; release aborted, prod untouched (fix the config or the image, then release again)" >&2
     exit 1
 fi
@@ -357,7 +363,7 @@ source /srv/outer/handoff.sh
 # /legal (the Terms and Privacy files).
 # --pull=never: the image is local-only (same as the preflight above).
 docker run --rm --pull=never --log-opt max-size=50m --log-opt max-file=5 --env-file /srv/outer/outer.env -v /srv/outer/tls:/tls:ro \
-    -v /srv/outer/legal:/legal:ro \
+    -v /srv/outer/legal:/legal:ro -v /run/edge-auth:/run/edge-auth:ro \
     "outer:$SHA" state release-backup --sha "$SHA"
 if [[ "$FRESH_INSTALL" == 1 ]]; then
     # Fresh box: no old container to drain and no handoff heartbeat. Re-check
