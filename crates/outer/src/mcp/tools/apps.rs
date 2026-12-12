@@ -1043,7 +1043,6 @@ pub(crate) async fn rename_inner(input: RenameAppInput, ctx: &Ctx<'_>) -> Result
         pool: &ctx.state.pool,
         store: &ctx.state.store,
         data_dir: &ctx.state.delete_cfg.data_dir,
-        apps_domain: &ctx.state.delete_cfg.apps_domain,
     };
     let out = match crate::apps::rename::rename_app(&deps, &input.app, &input.slug, locks).await {
         Ok(out) => out,

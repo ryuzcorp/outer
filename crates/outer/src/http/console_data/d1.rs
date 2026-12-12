@@ -913,6 +913,7 @@ mod tests {
     use crate::store::snapshot::StateSync;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use sqlx::SqlitePool;
     use std::net::SocketAddr;
     use tower::ServiceExt;
 

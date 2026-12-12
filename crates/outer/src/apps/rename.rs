@@ -106,8 +106,6 @@ pub struct RenameDeps<'a> {
     pub store: &'a Store,
     /// Platform data dir: `work/`, `cache/`, `fleets/`, `secret-sidecars/`.
     pub data_dir: &'a Path,
-    /// Apps live at `<slug>.<apps_domain>`.
-    pub apps_domain: &'a str,
 }
 
 /// What a finished rename hands back.
@@ -420,10 +418,9 @@ pub async fn rename_app_with_hooks(
         pool,
         store,
         data_dir,
-        apps_domain,
     } = deps;
     let (pool, store) = (*pool, *store);
-    let (data_dir, apps_domain) = (*data_dir, *apps_domain);
+    let data_dir = *data_dir;
     if old_slug == new_slug {
         return Err(RenameError::SameSlug(old_slug.to_string()));
     }
@@ -810,7 +807,6 @@ mod tests {
             pool: &fx.pool,
             store: &fx.store,
             data_dir: &fx.data,
-            apps_domain: "outer.localhost",
         };
         rename_app_with_hooks(
             &deps,

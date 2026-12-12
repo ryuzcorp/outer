@@ -1786,7 +1786,6 @@ pub(crate) async fn require_existing(
 
 /// `<mode> <sha>` of the blob at `path` in `rev`, or `None` when there is none.
 struct TreeEntry {
-    mode: String,
     kind: String,
     sha: String,
 }
@@ -1799,11 +1798,10 @@ async fn tree_entry(git_dir: &str, rev: &str, path: &str) -> anyhow::Result<Opti
     )
     .await?;
     let mut fields = listing.split_whitespace();
-    let Some(mode) = fields.next() else {
+    let Some(_) = fields.next() else {
         return Ok(None);
     };
     Ok(Some(TreeEntry {
-        mode: mode.to_string(),
         kind: fields.next().unwrap_or_default().to_string(),
         sha: fields.next().unwrap_or_default().to_string(),
     }))

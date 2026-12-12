@@ -984,7 +984,6 @@ async fn api_rename(
         pool: &mcp.pool,
         store: &mcp.store,
         data_dir: &mcp.delete_cfg.data_dir,
-        apps_domain: &mcp.delete_cfg.apps_domain,
     };
     let out = match crate::apps::rename::rename_app(&deps, &slug, &new_slug, locks).await {
         Ok(out) => out,
