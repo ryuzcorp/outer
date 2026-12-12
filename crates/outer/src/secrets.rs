@@ -1,7 +1,4 @@
-//! Secret name validation and the platform key material tests and
-//! notify tokens derive from. Stored per-app secrets live on Noite
-//! (hosted settings); the native sealed store was removed with the
-//! native backend.
+//! Validate hosted secret names and derive the key used by notify tokens.
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -16,7 +13,7 @@ pub const MAX_SECRETS_PER_APP: u64 = 50;
 /// Values are API keys and short config strings, not files.
 pub const MAX_VALUE_BYTES: usize = 4096;
 
-/// The AES-256-GCM key. `Debug` redacts: the key must never reach a log.
+/// Key material for notify tokens. Never include it in logs.
 #[derive(Clone)]
 pub struct SecretsKey([u8; 32]);
 
@@ -133,34 +130,6 @@ pub fn check_platform_notify(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Better Auth's signing secret. Noite provisions the same name per fleet;
-/// The fleet internal-listener token, derived — never stored, never
-/// injected into Worker vars. HKDF over the server key and the slug keeps
-/// it stable per app across restarts and renames rebuild the fleet anyway;
-/// rotation rides `OUTER_SECRET` rotation like every other derived value.
-pub fn operator_token(key: &SecretsKey, slug: &str) -> String {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    let mut info = b"outer operator token v1\x00".to_vec();
-    info.extend_from_slice(slug.as_bytes());
-    let hk = Hkdf::<Sha256>::new(None, &key.0);
-    let mut token = [0u8; 32];
-    hk.expand(&info, &mut token)
-        .expect("HKDF-SHA256 expands to 32 bytes");
-    hex::encode(token)
-}
-
-/// The (`CELLO_OPERATOR_TOKEN`, token) pair for a cello invocation or
-/// fleet env. `CELLO_*` names are platform-reserved: users cannot set or
-/// see this, and secret injection skips it, so it never reaches Worker
-/// vars.
-pub fn operator_token_env(key: &SecretsKey, slug: &str) -> (String, String) {
-    (
-        "CELLO_OPERATOR_TOKEN".to_string(),
-        operator_token(key, slug),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,19 +206,5 @@ mod tests {
         assert!(check_reserved("BUN_FOO").is_err());
         assert!(check_reserved("BUN_INSTALL_CACHE_DIR").is_err());
         assert!(check_reserved("MY_KEY").is_ok());
-    }
-
-    #[test]
-    fn operator_token_is_stable_per_slug_and_scoped() {
-        let key = SecretsKey::test_key();
-        let (name, token) = operator_token_env(&key, "grocery");
-        assert_eq!(name, "CELLO_OPERATOR_TOKEN");
-        assert_eq!(token, operator_token(&key, "grocery"));
-        assert_eq!(token.len(), 64);
-        assert_ne!(token, operator_token(&key, "other"));
-        assert_ne!(
-            token,
-            operator_token(&SecretsKey::derive("different"), "grocery")
-        );
     }
 }

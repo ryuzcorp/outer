@@ -174,7 +174,7 @@ fn build_store(config: &Config) -> anyhow::Result<Store> {
     match &config.store {
         StoreKind::Memory => {
             tracing::warn!(
-                "OUTER_STORE=memory: bucket objects (git bundles, snapshots) vanish on restart; only the SQLite file in OUTER_DATA persists (local development only)"
+                "OUTER_STORE=memory: snapshots vanish on restart; only the SQLite file in OUTER_DATA persists (local development only)"
             );
             Ok(Store::memory())
         }
@@ -189,14 +189,13 @@ fn build_store(config: &Config) -> anyhow::Result<Store> {
     }
 }
 
-/// The app-operation context for CLI commands: the same DB and bucket
-/// `serve` uses. Commands never restore or claim the snapshot; that's
-/// `serve`'s job.
-/// The pre-live gate classifies through Jev on AI Gateway with the same
-/// Cloudflare pair that mints R2 credentials. Without the pair (localhost dev
-/// only; config refuses it elsewhere) the gate logs a warning and passes.
+/// Only local development can run without the moderation client.
 fn jev_client(config: &Config) -> anyhow::Result<Option<outer::moderation::JevClient>> {
     let Some(cf) = &config.cloudflare else {
+        anyhow::ensure!(
+            config.is_local(),
+            "hosted moderation requires Cloudflare AI Gateway credentials"
+        );
         return Ok(None);
     };
     Ok(Some(outer::moderation::JevClient::new(
@@ -794,21 +793,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // processes on one SQLite file) boots fine; a second server outside a
     // handoff refuses here instead of splitting the bucket lineage.
     let _db_lock = store::snapshot::DbLock::shared(&snapshot_cfg)?;
-    if !config.oxfmt_available() {
-        // An explicitly configured binary that isn't executable is a prod
-        // misconfiguration; the default path missing is the localhost case.
-        if config.oxfmt_bin_explicit {
-            tracing::error!(
-                "oxfmt binary {} explicitly set via OUTER_OXFMT_BIN but not executable: commits skip formatting",
-                config.oxfmt_bin.display(),
-            );
-        } else {
-            tracing::warn!(
-                "oxfmt binary {} missing or not executable: commits skip formatting (localhost/dev case)",
-                config.oxfmt_bin.display(),
-            );
-        }
-    }
     let store = build_store(&config)?;
 
     if store::snapshot::restore_if_missing(&store, &snapshot_cfg).await? {

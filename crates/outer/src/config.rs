@@ -40,9 +40,11 @@ impl std::fmt::Debug for R2Config {
     }
 }
 
-/// Cloudflare credentials for minting scoped R2 temporary credentials
-/// (spec §12.6). `None` means the parent R2 keys are used directly, which is
-/// allowed only on localhost dev.
+/// Cloudflare account credentials shared by the Jev moderation client,
+/// the email sender, browser rendering and the cache purge
+/// (`CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, with optional
+/// `CLOUDFLARE_ZONE_ID`). `None` is localhost dev only: off localhost
+/// `serve` refuses to boot without an email sender.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CloudflareConfig {
     /// `CLOUDFLARE_ACCOUNT_ID`.
@@ -52,11 +54,6 @@ pub struct CloudflareConfig {
     /// `CLOUDFLARE_ZONE_ID` (optional): cache purge and custom hostnames
     /// target this zone. `None` skips the purge with a warn (localhost dev).
     pub zone_id: Option<String>,
-    /// `OUTER_R2_CREDENTIAL_TTL_S`: minted credential lifetime.
-    pub credential_ttl: Duration,
-    /// `credential_ttl` minus one day, at least `credential_ttl / 2`: fleets
-    /// older than this restart with fresh credentials before they expire.
-    pub credential_refresh_after: Duration,
 }
 
 impl std::fmt::Debug for CloudflareConfig {
@@ -65,8 +62,6 @@ impl std::fmt::Debug for CloudflareConfig {
             .field("account_id", &self.account_id)
             .field("api_token", &"<redacted>")
             .field("zone_id", &self.zone_id)
-            .field("credential_ttl", &self.credential_ttl)
-            .field("credential_refresh_after", &self.credential_refresh_after)
             .finish()
     }
 }
@@ -302,7 +297,6 @@ impl std::fmt::Debug for Config {
             .field("oauth_access_ttl", &self.oauth_access_ttl)
             .field("oauth_refresh_ttl", &self.oauth_refresh_ttl)
             .field("stripe", &"<redacted>")
-            .field("oxfmt_bin", &self.oxfmt_bin)
             .field("log_filter", &self.log_filter)
             .field("runtime", &self.runtime)
             .field("crawl", &self.crawl)
@@ -336,8 +330,12 @@ pub struct Config {
     pub host_id: String,
     /// `OUTER_STORE=r2|memory` plus the R2 variables.
     pub store: StoreKind,
-    /// Cloudflare pair for scoped R2 credentials (`None` = parent keys
-    /// directly, localhost dev only). Read only with `OUTER_STORE=r2`.
+    /// Cloudflare pair (`CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_API_TOKEN`,
+    /// optional `CLOUDFLARE_ZONE_ID`) for Jev, email, browser rendering
+    /// and cache purge. Read only with `OUTER_STORE=r2`; `None` on
+    /// localhost dev (log-only email codes, Jev/browser/purge off) and
+    /// with the memory store. The snapshot store uses the parent R2
+    /// keys in [`StoreKind::R2`] directly.
     pub cloudflare: Option<CloudflareConfig>,
     /// `OUTER_SIGNUP=open|closed` (default closed): open admits anyone passing
     /// the abuse checks, closed admits only allowlisted and admin emails.
@@ -386,21 +384,13 @@ pub struct Config {
     pub oauth_refresh_ttl: Duration,
     /// `OUTER_TOOL_WAIT_S` (default 50): cap on one awaited tool call.
     pub tool_wait: Duration,
-    /// `OUTER_OXFMT_BIN` (default `/usr/local/bin/oxfmt`): the platform-owned
-    /// oxfmt binary that formats agent commits. Missing at runtime skips
-    /// formatting (commit still works); localhost dev has none.
-    pub oxfmt_bin: PathBuf,
-    /// True when `OUTER_OXFMT_BIN` was set explicitly: a missing binary is
-    /// a prod misconfiguration (`error!`), not the localhost default
-    /// (`warn!`).
-    pub oxfmt_bin_explicit: bool,
     /// Log filter directives (`RUST_LOG`, default `info`).
     pub log_filter: String,
     /// Stripe billing (`STRIPE_*`): `None` fields mean billing is disabled
     /// (localhost dev). Off localhost the secret, webhook secret and Pro
     /// price are required.
     pub stripe: StripeConfig,
-    /// Running apps: allocation ranges, binaries, limits, sleep.
+    /// Apps domain and inactivity windows (see [`RuntimeConfig`]).
     pub runtime: RuntimeConfig,
     /// After-live moderation crawl (spec §15.2): page budget, timeouts,
     /// re-crawl cadences, the bad-host list and the report rate limit.
@@ -499,8 +489,8 @@ pub struct NoiteConfig {
     /// with 503 instead of ever falling back to a native fleet.
     pub edge_base: Option<String>,
     /// The only uid allowed to dial the loopback Noite edge
-    /// (`OUTER_NOITE_EDGE_TRUSTED_UID`): must be this process's euid and
-    /// outside the tenant app uid range. The shared deployment guard (a
+    /// (`OUTER_NOITE_EDGE_TRUSTED_UID`): must be non-root and, for direct
+    /// TCP, this process's euid. The shared deployment guard (a
     /// netfilter owner allowlist or a private namespace) must enforce it;
     /// a tenant uid that reaches the edge could spoof the trusted
     /// forwarding headers. With [`Self::edge_socket`] this is the dedicated
@@ -530,73 +520,10 @@ impl NoiteConfig {
     }
 }
 
-/// Per-app egress firewall mode (`OUTER_EGRESS_FIREWALL`): `required`
-/// refuses non-localhost boot when `off`. Retained from the native fleet
-/// config for compatibility; hosted apps egress through Noite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EgressMode {
-    Required,
-    Off,
-}
-
-impl EgressMode {
-    /// Parse the env value. Empty/missing means the default (`required`).
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        match raw.map(str::trim).filter(|v| !v.is_empty()) {
-            None | Some("required") => Ok(EgressMode::Required),
-            Some("off") => Ok(EgressMode::Off),
-            Some(other) => Err(format!(
-                "OUTER_EGRESS_FIREWALL={other:?} is not one of: required, off"
-            )),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {
     /// Apps live at `<slug>.<apps_domain>` (`OUTER_APPS_DOMAIN`, default `OUTER_DOMAIN`).
     pub apps_domain: String,
-    /// Two loopback ports per app (`OUTER_FLEET_PORTS`, inclusive `lo-hi`).
-    pub fleet_ports: (u16, u16),
-    /// Per-app egress firewall (`OUTER_EGRESS_FIREWALL`, `required`|`off`,
-    /// default `required`): `required` installs `table inet outer` at boot
-    /// and refuses fleets and builds while it is missing; `off` skips it
-    /// and is refused for non-localhost domains below.
-    pub egress_firewall: EgressMode,
-    /// One uid per app (`OUTER_APP_UID_RANGE`, inclusive; the image pre-creates it).
-    pub app_uid_range: (u32, u32),
-    /// Idle time before an app's fleet is stopped (`OUTER_SLEEP_AFTER_S`).
-    pub sleep_after_secs: u64,
-    /// `OUTER_CELLO_BIN`, `OUTER_BUN_BIN`, `OUTER_ESBUILD_BIN` (passed to cello).
-    pub cello_bin: String,
-    pub bun_bin: String,
-    pub esbuild_bin: Option<String>,
-    /// Global build slots (`OUTER_BUILD_CONCURRENCY`, default half the CPUs).
-    pub build_concurrency: usize,
-    /// Concurrent cold starts (`OUTER_WAKE_CONCURRENCY`).
-    pub wake_concurrency: usize,
-    /// Per-fleet `memory.max` (`OUTER_FLEET_MEMORY_MB`) and `cpu.max` (`OUTER_FLEET_CPU_MAX`).
-    pub fleet_memory_mb: u64,
-    pub fleet_cpu_max: String,
-    /// Per-build-leaf `cpu.max` (`OUTER_BUILD_CPU_MAX`, default two CPUs):
-    /// builds run the tenant's install/bundling uncapped by the fleet quota
-    /// (half a core would stall them), but a hostile build still busy-loops
-    /// under this quota instead of starving neighbours.
-    pub build_cpu_max: String,
-    /// At most this many always-on fleets stay awake at once
-    /// (`OUTER_ALWAYS_ON_MAX`, default 10). Past the cap the oldest-idle
-    /// flagged apps may still sleep, and the warm-up stops waking.
-    /// Memory math (spec §12.1): ~11 GB awake budget; a Pro leaf caps at
-    /// 1 GiB but idles near ~100 MB RSS, so 10 always-on fleets cost ~1 GB
-    /// idle and leave headroom for on-demand wakes. The operator lowers it
-    /// if M0 numbers say otherwise; 0 disables the protection entirely.
-    pub always_on_max: usize,
-    /// At most this many apps hold preview state at once
-    /// (`OUTER_PREVIEW_MAX`, default 20). Preview fleets take the same
-    /// per-fleet `memory.max` as live fleets (same plan limits), so the
-    /// host cap is what bounds total preview memory; preview commits past
-    /// it refuse with a retryable error. 0 disables previews entirely.
-    pub preview_max: usize,
     /// Inactivity before a Free app stops with the `expired` page
     /// (`OUTER_INACTIVE_DAYS`, default 90, spec §7.8).
     pub inactive_days: u64,
@@ -610,15 +537,10 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 
 /// One guard for the phase-3 forwarder uid: it is the only uid Noite's
 /// external-ingress allowlist accepts on the loopback edge, so it must be
-/// non-root (Noite refuses root) and outside the tenant range. Direct TCP is
-/// dialed by this process, so it must also equal the euid; the Unix connector
-/// mode names the dedicated connector uid instead.
-fn edge_trusted_uid_problem(
-    uid: u32,
-    euid: u32,
-    (low, high): (u32, u32),
-    socket_mode: bool,
-) -> Option<String> {
+/// non-root (Noite refuses root). Direct TCP is dialed by this process, so
+/// it must also equal the euid; the Unix connector mode names the dedicated
+/// connector uid instead.
+fn edge_trusted_uid_problem(uid: u32, euid: u32, socket_mode: bool) -> Option<String> {
     if uid == 0 {
         return Some(
             "OUTER_NOITE_EDGE_TRUSTED_UID must be a non-root uid: Noite's external-ingress owner allowlist refuses root, and a root forwarder could impersonate any tenant"
@@ -631,11 +553,6 @@ fn edge_trusted_uid_problem(
     if !socket_mode && uid != euid {
         return Some(format!(
             "OUTER_NOITE_EDGE_TRUSTED_UID={uid} must equal this process's euid {euid} (the forwarder is the only admitted edge dialer)"
-        ));
-    }
-    if (low..=high).contains(&uid) {
-        return Some(format!(
-            "OUTER_NOITE_EDGE_TRUSTED_UID={uid} is inside OUTER_APP_UID_RANGE {low}-{high}: a tenant uid must never be trusted to dial the loopback edge"
         ));
     }
     None
@@ -721,42 +638,21 @@ impl Config {
             }
         };
 
-        // Scoped R2 credentials (spec §12.6): read only with OUTER_STORE=r2,
-        // so a stray CLOUDFLARE_* in a local memory-store env stays silent.
+        // Cloudflare pair for Jev/email/browser/purge: read only with
+        // OUTER_STORE=r2, so a stray CLOUDFLARE_* in a local memory-store
+        // env stays silent. The snapshot store uses the parent R2 keys
+        // directly; no scoped R2 credentials are minted anymore.
         let cloudflare = match &store {
             StoreKind::R2(_) => {
                 let account_id = get("CLOUDFLARE_ACCOUNT_ID").map(str::to_string);
                 let api_token = get("CLOUDFLARE_API_TOKEN").map(str::to_string);
-                let ttl_secs = parse_num(
-                    get("OUTER_R2_CREDENTIAL_TTL_S"),
-                    "OUTER_R2_CREDENTIAL_TTL_S",
-                    604_800u64,
-                    &mut problems,
-                );
-                if !(3600..=604_800).contains(&ttl_secs) {
-                    problems.push(format!(
-                        "OUTER_R2_CREDENTIAL_TTL_S={ttl_secs} must be between 3600 and 604800 (Cloudflare caps temporary-credential TTL at 7 days)"
-                    ));
-                }
-                let ttl = Duration::from_secs(ttl_secs);
                 match (account_id, api_token) {
                     (Some(account_id), Some(api_token)) => Some(CloudflareConfig {
                         account_id,
                         api_token,
                         zone_id: get("CLOUDFLARE_ZONE_ID").map(str::to_string),
-                        credential_ttl: ttl,
-                        credential_refresh_after: credential_refresh_after(ttl),
                     }),
-                    (None, None) => {
-                        if !is_local_domain(&domain) {
-                            for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"] {
-                                problems.push(format!(
-                                    "{name} is required when OUTER_STORE=r2 off localhost (fleets mint scoped R2 credentials; the parent keys never leave outer)"
-                                ));
-                            }
-                        }
-                        None
-                    }
+                    (None, None) => None,
                     _ => {
                         problems.push(
                             "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN must both be set or both be empty (got one of two)".to_string(),
@@ -846,77 +742,6 @@ impl Config {
             apps_domain: get("OUTER_APPS_DOMAIN")
                 .unwrap_or(domain.as_str())
                 .to_ascii_lowercase(),
-            fleet_ports: parse_range(
-                get("OUTER_FLEET_PORTS"),
-                "OUTER_FLEET_PORTS",
-                (20000, 29999),
-                &mut problems,
-            ),
-            app_uid_range: parse_range(
-                get("OUTER_APP_UID_RANGE"),
-                "OUTER_APP_UID_RANGE",
-                (200_000, 201_023),
-                &mut problems,
-            ),
-            egress_firewall: match EgressMode::parse(get("OUTER_EGRESS_FIREWALL")) {
-                Ok(mode) => mode,
-                Err(problem) => {
-                    problems.push(problem);
-                    EgressMode::Required
-                }
-            },
-            sleep_after_secs: parse_num(
-                get("OUTER_SLEEP_AFTER_S"),
-                "OUTER_SLEEP_AFTER_S",
-                1800,
-                &mut problems,
-            ),
-            cello_bin: resolve_bin(
-                get("OUTER_CELLO_BIN").unwrap_or("cello"),
-                vars.get("PATH").map(String::as_str).unwrap_or(""),
-            ),
-            bun_bin: resolve_bin(
-                get("OUTER_BUN_BIN").unwrap_or("bun"),
-                vars.get("PATH").map(String::as_str).unwrap_or(""),
-            ),
-            esbuild_bin: get("OUTER_ESBUILD_BIN")
-                .map(|bin| resolve_bin(bin, vars.get("PATH").map(String::as_str).unwrap_or(""))),
-            build_concurrency: parse_num(
-                get("OUTER_BUILD_CONCURRENCY"),
-                "OUTER_BUILD_CONCURRENCY",
-                std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
-                &mut problems,
-            ),
-            wake_concurrency: parse_num(
-                get("OUTER_WAKE_CONCURRENCY"),
-                "OUTER_WAKE_CONCURRENCY",
-                4,
-                &mut problems,
-            ),
-            fleet_memory_mb: parse_num(
-                get("OUTER_FLEET_MEMORY_MB"),
-                "OUTER_FLEET_MEMORY_MB",
-                512,
-                &mut problems,
-            ),
-            fleet_cpu_max: get("OUTER_FLEET_CPU_MAX")
-                .unwrap_or("50000 100000")
-                .to_string(),
-            build_cpu_max: get("OUTER_BUILD_CPU_MAX")
-                .unwrap_or("200000 100000")
-                .to_string(),
-            always_on_max: parse_num(
-                get("OUTER_ALWAYS_ON_MAX"),
-                "OUTER_ALWAYS_ON_MAX",
-                10,
-                &mut problems,
-            ),
-            preview_max: parse_num(
-                get("OUTER_PREVIEW_MAX"),
-                "OUTER_PREVIEW_MAX",
-                20,
-                &mut problems,
-            ),
             inactive_days: parse_num(
                 get("OUTER_INACTIVE_DAYS"),
                 "OUTER_INACTIVE_DAYS",
@@ -1330,11 +1155,6 @@ impl Config {
             oauth_access_ttl,
             oauth_refresh_ttl,
             tool_wait,
-            oxfmt_bin: PathBuf::from(resolve_bin(
-                get("OUTER_OXFMT_BIN").unwrap_or("/usr/local/bin/oxfmt"),
-                vars.get("PATH").map(String::as_str).unwrap_or(""),
-            )),
-            oxfmt_bin_explicit: get("OUTER_OXFMT_BIN").is_some(),
             log_filter,
             stripe,
             runtime,
@@ -1360,15 +1180,14 @@ impl Config {
         // edge must be reachable only by this authority uid, never a tenant
         // uid that could spoof the trusted forwarding headers. The shared
         // deployment guard owns the netfilter/namespace rule; here we fail
-        // closed unless the configured uid is this process and outside the
-        // tenant range (no advisory warning).
+        // closed unless the configured uid is non-root and (direct TCP)
+        // this process (no advisory warning).
         if let Some(noite) = &self.noite {
             if noite.edge_base.is_some() {
                 #[cfg(unix)]
                 {
                     // SAFETY: geteuid has no preconditions and cannot fail.
                     let euid = unsafe { libc::geteuid() };
-                    let range = self.runtime.app_uid_range;
                     match noite.edge_trusted_uid {
                         None => problems.push(
                             "OUTER_NOITE_EDGE is set without OUTER_NOITE_EDGE_TRUSTED_UID"
@@ -1376,8 +1195,7 @@ impl Config {
                         ),
                         Some(uid) => {
                             let socket_mode = noite.edge_socket.is_some();
-                            if let Some(problem) =
-                                edge_trusted_uid_problem(uid, euid, range, socket_mode)
+                            if let Some(problem) = edge_trusted_uid_problem(uid, euid, socket_mode)
                             {
                                 problems.push(problem);
                             }
@@ -1425,12 +1243,6 @@ impl Config {
         if self.store == StoreKind::Memory && !self.is_local() {
             problems.push(format!(
                 "OUTER_STORE=memory loses every app on restart and is refused for OUTER_DOMAIN={}; use r2",
-                self.domain
-            ));
-        }
-        if self.runtime.egress_firewall == EgressMode::Off && !self.is_local() {
-            problems.push(format!(
-                "OUTER_EGRESS_FIREWALL=off leaves app code unisolated and is refused for OUTER_DOMAIN={}; use required",
                 self.domain
             ));
         }
@@ -1675,44 +1487,12 @@ impl Config {
                 rt.apps_domain
             ));
         }
-        if rt.fleet_ports.1 - rt.fleet_ports.0 < 1 {
-            problems.push("OUTER_FLEET_PORTS must hold at least two ports (one app)".to_string());
-        }
-        if rt.build_concurrency == 0 || rt.wake_concurrency == 0 {
-            problems.push(
-                "OUTER_BUILD_CONCURRENCY and OUTER_WAKE_CONCURRENCY must be at least 1".to_string(),
-            );
-        }
-        if rt.fleet_memory_mb < 64 {
-            problems.push(format!(
-                "OUTER_FLEET_MEMORY_MB={} is below 64",
-                rt.fleet_memory_mb
-            ));
-        }
-        if !is_cpu_max(&rt.fleet_cpu_max) {
-            problems.push(format!(
-                "OUTER_FLEET_CPU_MAX={:?} must be cgroup v2 cpu.max syntax: \"<quota> <period>\" or \"max <period>\"",
-                rt.fleet_cpu_max
-            ));
-        }
-        if !is_cpu_max(&rt.build_cpu_max) {
-            problems.push(format!(
-                "OUTER_BUILD_CPU_MAX={:?} must be cgroup v2 cpu.max syntax: \"<quota> <period>\" or \"max <period>\"",
-                rt.build_cpu_max
-            ));
-        }
         problems
     }
 
     /// The `localhost` family: dev-only settings are allowed here and nowhere else.
     pub fn is_local(&self) -> bool {
         is_local_domain(&self.domain)
-    }
-
-    /// True when the platform oxfmt binary exists and is executable.
-    /// Formatting is skipped (commits still work) when this is false.
-    pub fn oxfmt_available(&self) -> bool {
-        is_executable(&self.oxfmt_bin)
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -1723,41 +1503,6 @@ impl Config {
 /// The `localhost` family: bare `localhost` plus anything under it.
 fn is_local_domain(domain: &str) -> bool {
     domain == "localhost" || domain.ends_with(".localhost")
-}
-
-/// How long after a fleet starts it restarts with fresh credentials: the
-/// minted TTL minus a day, floored at half the TTL so a short TTL still
-/// leaves a sane margin. Production: 604800 s − 86400 s = 518400 s (6 days).
-fn credential_refresh_after(ttl: Duration) -> Duration {
-    ttl.saturating_sub(Duration::from_secs(86400)).max(ttl / 2)
-}
-
-/// `lo-hi`, inclusive, `lo <= hi`. A malformed value is reported and the
-/// default used, so every other problem still gets reported in the same run.
-fn parse_range<T>(
-    raw: Option<&str>,
-    name: &str,
-    default: (T, T),
-    problems: &mut Vec<String>,
-) -> (T, T)
-where
-    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
-{
-    let Some(raw) = raw else { return default };
-    let parsed = raw
-        .split_once('-')
-        .and_then(|(lo, hi)| Some((lo.trim().parse::<T>().ok()?, hi.trim().parse::<T>().ok()?)))
-        .filter(|(lo, hi)| lo <= hi);
-    match parsed {
-        Some(range) => range,
-        None => {
-            problems.push(format!(
-                "{name}={raw:?} is not an inclusive range lo-hi (default {}-{})",
-                default.0, default.1
-            ));
-            default
-        }
-    }
 }
 
 fn parse_num<T>(raw: Option<&str>, name: &str, default: T, problems: &mut Vec<String>) -> T
@@ -1794,15 +1539,6 @@ fn canonical_or_absolute(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| absolutize(path.to_path_buf()))
 }
 
-fn is_cpu_max(s: &str) -> bool {
-    let mut parts = s.split_whitespace();
-    let (Some(quota), Some(period), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    (quota == "max" || quota.parse::<u64>().is_ok_and(|q| q > 0))
-        && period.parse::<u64>().is_ok_and(|p| p > 0)
-}
-
 fn is_hostname(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
@@ -1815,46 +1551,6 @@ fn is_hostname(s: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
-}
-
-/// Resolve `bin` against `path` (the `PATH` search list) at load: bare names
-/// become absolute when an executable is found, explicit paths pass through
-/// as given, and anything missing keeps its raw name so `check-config` and
-/// unit tests never depend on installed tools.
-fn resolve_bin(bin: &str, path: &str) -> String {
-    if bin.contains('/') {
-        return bin.to_string();
-    }
-    let search = if path.is_empty() {
-        "/usr/local/bin:/usr/bin:/bin".to_string()
-    } else {
-        path.to_string()
-    };
-    for dir in std::env::split_paths(&search) {
-        let candidate = dir.join(bin);
-        if is_executable(&candidate) {
-            return candidate.to_string_lossy().into_owned();
-        }
-    }
-    bin.to_string()
-}
-
-pub(crate) fn is_executable(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 #[cfg(test)]
@@ -2105,8 +1801,8 @@ mod tests {
             Some("http://127.0.0.1:8081")
         );
 
-        // The forwarder uid is a guard, not an advisory: missing, foreign or
-        // tenant-range uids refuse the boot.
+        // The forwarder uid is a guard, not an advisory: missing or
+        // foreign uids refuse the boot.
         let mut missing = base("http://127.0.0.1:8081");
         missing.remove("OUTER_NOITE_EDGE_TRUSTED_UID");
         let err = Config::from_vars(&missing).unwrap_err();
@@ -2122,13 +1818,6 @@ mod tests {
         );
         let err = Config::from_vars(&foreign).unwrap_err();
         assert!(err.iter().any(|p| p.contains("must equal")), "{err:?}");
-        let mut tenant = base("http://127.0.0.1:8081");
-        tenant.insert("OUTER_APP_UID_RANGE".to_string(), format!("{euid}-{euid}"));
-        let err = Config::from_vars(&tenant).unwrap_err();
-        assert!(
-            err.iter().any(|p| p.contains("inside OUTER_APP_UID_RANGE")),
-            "{err:?}"
-        );
 
         // Root is refused even when it is the process euid: Noite's
         // allowlist refuses root and a root forwarder can impersonate any
@@ -2138,14 +1827,14 @@ mod tests {
         let err = Config::from_vars(&root).unwrap_err();
         assert!(err.iter().any(|p| p.contains("non-root")), "{err:?}");
         assert_eq!(
-            edge_trusted_uid_problem(0, 0, (200000, 200999), false).as_deref(),
+            edge_trusted_uid_problem(0, 0, false).as_deref(),
             Some("OUTER_NOITE_EDGE_TRUSTED_UID must be a non-root uid: Noite's external-ingress owner allowlist refuses root, and a root forwarder could impersonate any tenant")
         );
-        assert!(edge_trusted_uid_problem(1000, 1000, (200000, 200999), false).is_none());
+        assert!(edge_trusted_uid_problem(1000, 1000, false).is_none());
         // The Unix connector mode is dialed by the dedicated uid, not Outer
         // root: that is the one allowed difference from the TCP rule.
-        assert!(edge_trusted_uid_problem(1001, 0, (200000, 200999), true).is_none());
-        assert!(edge_trusted_uid_problem(1001, 0, (200000, 200999), false).is_some());
+        assert!(edge_trusted_uid_problem(1001, 0, true).is_none());
+        assert!(edge_trusted_uid_problem(1001, 0, false).is_some());
 
         let err = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
@@ -2560,8 +2249,6 @@ mod tests {
             "OUTER_R2_BUCKET",
             "R2_ACCESS_KEY_ID",
             "R2_SECRET_ACCESS_KEY",
-            "CLOUDFLARE_ACCOUNT_ID",
-            "CLOUDFLARE_API_TOKEN",
         ] {
             assert!(
                 err.iter().any(|p| p.starts_with(name)),
@@ -2619,8 +2306,6 @@ mod tests {
         assert_eq!(r2.bucket, "outer");
         let cf = cfg.cloudflare.as_ref().expect("cloudflare pair set");
         assert_eq!(cf.account_id, "acct");
-        assert_eq!(cf.credential_ttl, Duration::from_secs(604_800));
-        assert_eq!(cf.credential_refresh_after, Duration::from_secs(518_400));
         assert_eq!(
             cfg.admin_emails,
             vec!["owner@example.com", "boss@example.com"]
@@ -2700,24 +2385,6 @@ mod tests {
     }
 
     #[test]
-    fn r2_off_localhost_without_cloudflare_refuses_to_boot() {
-        let err = Config::from_vars(&vars(&[
-            ("OUTER_DOMAIN", "outer.now"),
-            (
-                "OUTER_R2_ENDPOINT",
-                "https://acct.eu.r2.cloudflarestorage.com",
-            ),
-            ("OUTER_R2_BUCKET", "outer"),
-            ("R2_ACCESS_KEY_ID", "key"),
-            ("R2_SECRET_ACCESS_KEY", "secret"),
-        ]))
-        .unwrap_err();
-        for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"] {
-            assert!(err.iter().any(|p| p.starts_with(name)), "{err:?}");
-        }
-    }
-
-    #[test]
     fn cloudflare_half_pair_is_rejected() {
         for present in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"] {
             let pairs = vec![
@@ -2732,59 +2399,6 @@ mod tests {
                 err.iter()
                     .any(|p| p.contains("both be set or both be empty")),
                 "half pair with {present} set must be refused: {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn credential_ttl_defaults_and_derives_refresh() {
-        fn ttl_vars(ttl: Option<&str>) -> BTreeMap<String, String> {
-            let mut pairs = vec![
-                (
-                    "OUTER_R2_ENDPOINT".to_string(),
-                    "http://127.0.0.1:19000".to_string(),
-                ),
-                ("OUTER_R2_BUCKET".to_string(), "outer-dev".to_string()),
-                ("R2_ACCESS_KEY_ID".to_string(), "key".to_string()),
-                ("R2_SECRET_ACCESS_KEY".to_string(), "secret".to_string()),
-                ("CLOUDFLARE_ACCOUNT_ID".to_string(), "acct".to_string()),
-                ("CLOUDFLARE_API_TOKEN".to_string(), "token".to_string()),
-            ];
-            if let Some(ttl) = ttl {
-                pairs.push(("OUTER_R2_CREDENTIAL_TTL_S".to_string(), ttl.to_string()));
-            }
-            pairs.into_iter().collect()
-        }
-        // Default 7 days, refresh 6 days.
-        let cf = Config::from_vars(&ttl_vars(None))
-            .unwrap()
-            .cloudflare
-            .unwrap();
-        assert_eq!(cf.credential_ttl, Duration::from_secs(604_800));
-        assert_eq!(cf.credential_refresh_after, Duration::from_secs(518_400));
-        // Minimum TTL: a day no longer fits, so refresh floors at half.
-        let cf = Config::from_vars(&ttl_vars(Some("3600")))
-            .unwrap()
-            .cloudflare
-            .unwrap();
-        assert_eq!(cf.credential_refresh_after, Duration::from_secs(1800));
-        // A 1-day TTL refreshes at half a day; a 2-day TTL at a day.
-        let cf = Config::from_vars(&ttl_vars(Some("86400")))
-            .unwrap()
-            .cloudflare
-            .unwrap();
-        assert_eq!(cf.credential_refresh_after, Duration::from_secs(43_200));
-        let cf = Config::from_vars(&ttl_vars(Some("172800")))
-            .unwrap()
-            .cloudflare
-            .unwrap();
-        assert_eq!(cf.credential_refresh_after, Duration::from_secs(86_400));
-        // Out of range (and garbage) refuse to boot.
-        for bad in ["0", "3599", "604801", "9999999", "an-hour"] {
-            let err = Config::from_vars(&ttl_vars(Some(bad))).unwrap_err();
-            assert!(
-                err.iter().any(|p| p.contains("OUTER_R2_CREDENTIAL_TTL_S")),
-                "TTL {bad:?} must be refused: {err:?}"
             );
         }
     }
@@ -2827,133 +2441,22 @@ mod tests {
     }
 
     #[test]
-    fn runtime_defaults_match_the_image_and_ranges_parse() {
+    fn apps_domain_defaults_to_the_platform_domain_and_overrides() {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
         assert_eq!(cfg.runtime.apps_domain, "outer.localhost");
-        assert_eq!(
-            cfg.runtime.app_uid_range,
-            (200_000, 201_023),
-            "keep in step with docker/Dockerfile"
-        );
-        assert_eq!(cfg.runtime.fleet_ports, (20000, 29999));
 
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
-            ("OUTER_FLEET_PORTS", "30000-30009"),
             ("OUTER_APPS_DOMAIN", "apps.localhost"),
         ]))
         .unwrap();
-        assert_eq!(cfg.runtime.fleet_ports, (30000, 30009));
         assert_eq!(cfg.runtime.apps_domain, "apps.localhost");
-    }
-
-    #[test]
-    fn runtime_reports_bad_ranges_numbers_and_cpu_max_together() {
-        let err = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_FLEET_PORTS", "30010-30000"),
-            ("OUTER_APP_UID_RANGE", "lots"),
-            ("OUTER_SLEEP_AFTER_S", "-5"),
-            ("OUTER_FLEET_CPU_MAX", "half"),
-            ("OUTER_BUILD_CPU_MAX", "twice"),
-            ("OUTER_WAKE_CONCURRENCY", "0"),
-        ]))
-        .unwrap_err();
-        for name in [
-            "OUTER_FLEET_PORTS",
-            "OUTER_APP_UID_RANGE",
-            "OUTER_SLEEP_AFTER_S",
-            "OUTER_FLEET_CPU_MAX",
-            "OUTER_BUILD_CPU_MAX",
-            "OUTER_BUILD_CONCURRENCY and OUTER_WAKE_CONCURRENCY",
-        ] {
-            assert!(
-                err.iter().any(|p| p.starts_with(name)),
-                "missing {name} in {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn egress_firewall_defaults_to_required_and_off_is_local_only() {
-        let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
-        assert_eq!(cfg.runtime.egress_firewall, EgressMode::Required);
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_EGRESS_FIREWALL", "off"),
-        ]))
-        .unwrap();
-        assert_eq!(cfg.runtime.egress_firewall, EgressMode::Off);
-        let err = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_EGRESS_FIREWALL", "sometimes"),
-        ]))
-        .unwrap_err();
-        assert!(err.iter().any(|p| p.starts_with("OUTER_EGRESS_FIREWALL")));
-        let err = Config::from_vars(&vars(&[
-            ("OUTER_DOMAIN", "outer.now"),
-            ("OUTER_EGRESS_FIREWALL", "off"),
-            (
-                "OUTER_R2_ENDPOINT",
-                "https://acct.eu.r2.cloudflarestorage.com",
-            ),
-            ("OUTER_R2_BUCKET", "outer"),
-            ("R2_ACCESS_KEY_ID", "key"),
-            ("R2_SECRET_ACCESS_KEY", "s3cret"),
-            ("CLOUDFLARE_ACCOUNT_ID", "acct"),
-            ("CLOUDFLARE_API_TOKEN", "cf-token"),
-            ("OUTER_TERMS_VERSION", "2026-10-23"),
-            ("OUTER_SECRET", "test-outer-secret"),
-            ("STRIPE_SECRET_KEY", "sk_test_1"),
-            ("STRIPE_WEBHOOK_SECRET", "whsec_test"),
-            ("STRIPE_PRICE_PRO", "price_pro"),
-        ]))
-        .unwrap_err();
-        assert!(
-            err.iter()
-                .any(|p| p.starts_with("OUTER_EGRESS_FIREWALL=off")),
-            "off is refused for non-localhost domains: {err:?}"
-        );
-    }
-
-    #[test]
-    fn tool_bins_resolve_against_path_but_never_fail() {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = dir.path().join("bun");
-        // Atomic install (write tmp, chmod, rename): an exec racing a direct
-        // write fails ETXTBSY under the parallel suite.
-        let tmp = fake.with_extension("tmp");
-        std::fs::write(&tmp, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&tmp).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&tmp, perms).unwrap();
-        }
-        std::fs::rename(&tmp, &fake).unwrap();
-        let path = dir.path().to_string_lossy().into_owned();
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("PATH", path.as_str()),
-            ("OUTER_ESBUILD_BIN", "/opt/esbuild"),
-        ]))
-        .unwrap();
-        assert_eq!(cfg.runtime.bun_bin, fake.to_string_lossy().into_owned());
-        // Missing tools and explicit paths keep their raw names: config load
-        // (and check-config) never depends on installed tools.
-        assert_eq!(cfg.runtime.cello_bin, "cello");
-        assert_eq!(cfg.runtime.esbuild_bin.as_deref(), Some("/opt/esbuild"));
     }
 
     #[test]
     fn stale_tenant_names_are_ignored_after_the_wipe() {
         // No rename shims: a carried-over `CELLD_*` or `OUTER_CELLD_BIN`
-        // is dead config, not a refusal. (The runtime still refuses to
-        // start a fleet with `CELLD_*` set; that reservation lives in
-        // `fleet::sandbox`, not here.)
-        // Compare against the same config without the stale names: an
-        // installed /usr/local/bin/cello resolves either way.
+        // is dead config, not a refusal.
         let base = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
@@ -2961,24 +2464,7 @@ mod tests {
             ("OUTER_CELLD_BIN", "celld"),
         ]))
         .unwrap();
-        assert_eq!(cfg.runtime.cello_bin, base.runtime.cello_bin);
-    }
-
-    #[test]
-    fn cello_bin_defaults_to_cello() {
-        // An empty PATH: without one, resolve_bin falls back to the system
-        // PATH and finds an installed /usr/local/bin/cello.
-        let empty = tempfile::tempdir().unwrap();
-        let path = empty.path().to_string_lossy().into_owned();
-        let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory"), ("PATH", path.as_str())]))
-            .unwrap();
-        assert_eq!(cfg.runtime.cello_bin, "cello");
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_CELLO_BIN", "/opt/cello"),
-        ]))
-        .unwrap();
-        assert_eq!(cfg.runtime.cello_bin, "/opt/cello");
+        assert_eq!(cfg.runtime, base.runtime);
     }
 
     #[test]
@@ -3027,28 +2513,6 @@ mod tests {
             .unwrap();
             assert_eq!(cfg.listen.to_string(), listen);
         }
-    }
-
-    #[test]
-    fn oxfmt_bin_defaults_to_image_path_and_passes_through() {
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_DOMAIN", "apps.localhost"),
-            ("OUTER_STORE", "memory"),
-        ]))
-        .unwrap();
-        assert_eq!(cfg.oxfmt_bin, PathBuf::from("/usr/local/bin/oxfmt"));
-        assert!(!cfg.oxfmt_bin_explicit, "default path: localhost case");
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_DOMAIN", "apps.localhost"),
-            ("OUTER_STORE", "memory"),
-            ("OUTER_OXFMT_BIN", "/opt/oxfmt/oxfmt"),
-        ]))
-        .unwrap();
-        assert_eq!(cfg.oxfmt_bin, PathBuf::from("/opt/oxfmt/oxfmt"));
-        assert!(
-            cfg.oxfmt_bin_explicit,
-            "explicit path: missing means misconfig"
-        );
     }
 
     #[test]
