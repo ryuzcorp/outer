@@ -22,6 +22,14 @@ use super::{CreateProject, PreviewLaunch};
 /// (`MAX_GRANT_TTL_SECS`). Entries stay cached until that expiry and hand
 /// out the real remaining lifetime.
 const GRANT_TTL_SECS: i64 = 900;
+/// Stop serving a cached grant this long before its client-side expiry.
+/// The server starts its expiry clock when it mints, before the response
+/// reaches this client, so a bearer served up to the exact client expiry
+/// can already be server-expired — periodic callers whose interval aligns
+/// with the TTL (the 5-minute alerts sweep, every third tick) then eat a
+/// spurious 401 and skip that app until the next tick. The margin costs
+/// one extra mint per key per TTL at most.
+const GRANT_CACHE_MARGIN_SECS: u64 = 30;
 /// One user action, one label: the audit trail names what the grant was for.
 const LABEL_MAX_BYTES: usize = 64;
 
@@ -47,7 +55,9 @@ struct GrantCache {
 
 impl GrantCache {
     /// A live entry's bearer with its remaining lifetime, or `None` when
-    /// the key is unknown or the entry already reached its expiry.
+    /// the key is unknown or the entry is expired or inside
+    /// [`GRANT_CACHE_MARGIN_SECS`] of its client-side expiry (the server
+    /// may already consider it dead by then).
     fn get(&self, key: &GrantKey) -> Option<(&str, Duration)> {
         let entry = self.entries.get(key)?;
         let now = Instant::now();
@@ -57,7 +67,7 @@ impl GrantCache {
             .expires_at
             .min(entry.minted_at + Duration::from_secs(GRANT_TTL_SECS as u64))
             .saturating_duration_since(now);
-        if remaining.is_zero() {
+        if remaining <= Duration::from_secs(GRANT_CACHE_MARGIN_SECS) {
             return None;
         }
         Some((entry.bearer.as_str(), remaining))
@@ -2607,6 +2617,49 @@ mod tests {
             },
         );
         assert!(cache.get(&key).is_none(), "an expired entry must miss");
+    }
+
+    #[test]
+    fn cache_misses_a_grant_inside_the_safety_margin() {
+        // Regression: the server's expiry clock starts at mint, before the
+        // response reaches this client, so a bearer handed out in its last
+        // seconds can already be dead server-side (401 "Valid runner grant
+        // required"). Inside the margin the cache must miss so the caller
+        // remints; just outside it the entry still hits.
+        let mut cache = GrantCache::default();
+        let key = GrantKey {
+            project_id: "p1".to_string(),
+            scopes: vec!["project:read".to_string()],
+            label: "alerts:error_spike".to_string(),
+        };
+        let soon = Instant::now() - Duration::from_secs(GRANT_TTL_SECS as u64 - 2);
+        cache.entries.insert(
+            key.clone(),
+            CachedGrant {
+                bearer: "bearer-near-death".to_string(),
+                minted_at: soon,
+                expires_at: soon + Duration::from_secs(GRANT_TTL_SECS as u64),
+            },
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "an entry inside the safety margin must miss (remint, not 401)"
+        );
+        let later = Instant::now()
+            - Duration::from_secs(GRANT_TTL_SECS as u64 - GRANT_CACHE_MARGIN_SECS - 30);
+        cache.entries.insert(
+            key.clone(),
+            CachedGrant {
+                bearer: "bearer-live".to_string(),
+                minted_at: later,
+                expires_at: later + Duration::from_secs(GRANT_TTL_SECS as u64),
+            },
+        );
+        let (bearer, remaining) = cache
+            .get(&key)
+            .expect("an entry outside the safety margin must still hit");
+        assert_eq!(bearer, "bearer-live");
+        assert!(remaining > Duration::from_secs(GRANT_CACHE_MARGIN_SECS));
     }
 
     /// Every mint-test await sits under this: a stuck stub fails the test
