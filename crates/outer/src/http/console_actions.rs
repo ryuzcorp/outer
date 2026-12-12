@@ -670,29 +670,14 @@ async fn set_app_secret(
                 crate::secrets::MAX_SECRETS_PER_APP
             )));
         };
-        return Ok(json!({
+        Ok(json!({
             "name": row.name,
             "updated_at": row.updated_at,
             "applies": "next deploy",
-        }));
+        }))
+    } else {
+        Err(ToolError::internal("the native backend was removed"))
     }
-    let blob = crate::secrets::encrypt(&mcp.secrets_key, &app.id, name, value.as_bytes());
-    let now = crate::apps::now_ms();
-    let capped = match crate::secrets::set(&mcp.pool, &app.id, name, &blob, now)
-        .await
-        .map_err(crate::mcp::tools::source_refusal)?
-    {
-        crate::secrets::SetOutcome::Stored => false,
-        crate::secrets::SetOutcome::Capped => true,
-    };
-    if capped {
-        return Err(ToolError::invalid_argument(format!(
-            "{} already has the maximum {} secrets; unset one first",
-            app.slug,
-            crate::secrets::MAX_SECRETS_PER_APP
-        )));
-    }
-    Ok(json!({"name": name, "updated_at": now, "applies": "next deploy"}))
 }
 
 /// `DELETE /api/console/apps/:slug/secrets/:name`: the MCP `set_secret`
@@ -725,22 +710,10 @@ async fn api_secret_delete(
                 .delete_secret(&name, "console:set_secret")
                 .await
                 .map_err(platform_err)?;
-            return Ok(json!({"name": name, "applies": "next deploy"}));
+            Ok(json!({"name": name, "applies": "next deploy"}))
+        } else {
+            Err(ToolError::internal("the native backend was removed"))
         }
-        let removed = match crate::secrets::unset(&mcp.pool, &app.id, &name)
-            .await
-            .map_err(crate::mcp::tools::source_refusal)?
-        {
-            crate::secrets::UnsetOutcome::Removed => true,
-            crate::secrets::UnsetOutcome::Absent => false,
-        };
-        if !removed {
-            return Err(ToolError::not_found(format!(
-                "no secret {name:?} on {}",
-                app.slug
-            )));
-        }
-        Ok(json!({"name": name, "applies": "next deploy"}))
     }
     .await;
     audited(mcp, &account, &app, admin, "set_secret", &summary, result).await

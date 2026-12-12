@@ -10,20 +10,17 @@ publish = false
 
 [dependencies]
 argon2 = { version = "0.5", features = ["std", "password-hash"] }
-aes-gcm = "0.10"
 anyhow = "1"
 axum = "0.8"
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 constant_time_eq = "0.6"
-croner = "4.0.2"
 futures = "0.3"
 hex = "0.4"
 hkdf = "0.13"
 hmac = "0.13"
 http = "1"
-http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
@@ -57,7 +54,6 @@ sqlx = { version = "0.9", features = [
   "migrate",
   ] }
 socket2 = "0.6"
-sourcemap = "9"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

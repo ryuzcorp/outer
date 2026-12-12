@@ -1180,14 +1180,9 @@ async fn api_secrets(
                 .map(|s| json!({"name": s.name, "updated_at": s.updated_at}))
                 .collect::<Vec<_>>()
         }),
-        Ok(None) => crate::secrets::list(&mcp.pool, &app.id)
-            .await
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|s| json!({"name": s.name, "updated_at": s.updated_at}))
-                    .collect::<Vec<_>>()
-            })
-            .map_err(crate::platform::PlatformError::Internal),
+        Ok(None) => Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
+            "the native backend was removed"
+        ))),
         Err(err) => Err(err),
     };
     match rows {

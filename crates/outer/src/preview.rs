@@ -28,8 +28,6 @@ use crate::apps::App;
 /// Single source: [`outer_guards::PREVIEW_HOST_SUFFIX`].
 pub use outer_guards::PREVIEW_HOST_SUFFIX;
 
-/// A preview with no request for this long is discarded by the sweep.
-
 /// Default cap on apps with preview state at once (host memory budget).
 pub const DEFAULT_PREVIEW_MAX: usize = 20;
 

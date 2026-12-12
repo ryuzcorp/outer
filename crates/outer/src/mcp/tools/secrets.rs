@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{internal, ok, opt_opt_string, owner_app, platform_err, Ctx};
+use super::{ok, opt_opt_string, owner_app, platform_err, Ctx};
 use crate::mcp::error::ToolError;
 use crate::platform::settings;
 use crate::secrets;
@@ -80,21 +80,17 @@ impl std::fmt::Debug for SetSecretInput {
 /// The secrets list output for the `open_app` secrets include: names and
 /// set times, never values.
 pub(crate) async fn list_data(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<Value, ToolError> {
-    let out: Vec<Value> = match settings::for_app(ctx.state, app).map_err(platform_err)? {
-        Some(hosted) => hosted
-            .list_env("mcp:open_app")
-            .await
-            .map_err(platform_err)?
-            .iter()
-            .map(|v| json!({"name": v.name, "updated_at": v.updated_at}))
-            .collect(),
-        None => secrets::list(&ctx.state.pool, &app.id)
-            .await
-            .map_err(internal)?
-            .iter()
-            .map(|m| json!({"name": m.name, "updated_at": m.updated_at}))
-            .collect(),
+    let hosted = match settings::for_app(ctx.state, app).map_err(platform_err)? {
+        Some(hosted) => hosted,
+        None => return Err(ToolError::internal("the native backend was removed")),
     };
+    let out: Vec<Value> = hosted
+        .list_env("mcp:open_app")
+        .await
+        .map_err(platform_err)?
+        .iter()
+        .map(|v| json!({"name": v.name, "updated_at": v.updated_at}))
+        .collect();
     Ok(ok(
         format!("{} secret(s) on {}.", out.len(), app.slug),
         json!({"secrets": out}),
@@ -143,36 +139,16 @@ async fn set_one(
                 secrets::MAX_SECRETS_PER_APP
             )));
         }
-        return Ok(ok(
+        Ok(ok(
             format!(
                 "Secret {key:?} set on {}. Applies on next deploy.",
                 app.slug
             ),
             json!({"ok": true, "applies": "next deploy"}),
-        ));
+        ))
+    } else {
+        Err(ToolError::internal("the native backend was removed"))
     }
-    let blob = secrets::encrypt(&ctx.state.secrets_key, &app.id, key, value.as_bytes());
-    let capped = match secrets::set(&ctx.state.pool, &app.id, key, &blob, crate::apps::now_ms())
-        .await
-        .map_err(super::source_refusal)?
-    {
-        secrets::SetOutcome::Stored => false,
-        secrets::SetOutcome::Capped => true,
-    };
-    if capped {
-        return Err(ToolError::invalid_argument(format!(
-            "{} already has the maximum {} secrets; unset one first",
-            app.slug,
-            secrets::MAX_SECRETS_PER_APP
-        )));
-    }
-    Ok(ok(
-        format!(
-            "Secret {key:?} set on {}. Applies on next deploy.",
-            app.slug
-        ),
-        json!({"ok": true, "applies": "next deploy"}),
-    ))
 }
 
 async fn unset_one(ctx: &Ctx<'_>, app: &crate::apps::App, key: &str) -> Result<Value, ToolError> {
@@ -201,34 +177,16 @@ async fn unset_one(ctx: &Ctx<'_>, app: &crate::apps::App, key: &str) -> Result<V
             .delete_secret(key, "mcp:set_secret")
             .await
             .map_err(platform_err)?;
-        return Ok(ok(
+        Ok(ok(
             format!(
                 "Secret {key:?} removed from {}. Applies on next deploy.",
                 app.slug
             ),
             json!({"ok": true, "applies": "next deploy"}),
-        ));
+        ))
+    } else {
+        Err(ToolError::internal("the native backend was removed"))
     }
-    let removed = match secrets::unset(&ctx.state.pool, &app.id, key)
-        .await
-        .map_err(super::source_refusal)?
-    {
-        secrets::UnsetOutcome::Removed => true,
-        secrets::UnsetOutcome::Absent => false,
-    };
-    if !removed {
-        return Err(ToolError::not_found(format!(
-            "no secret {key:?} on {}",
-            app.slug
-        )));
-    }
-    Ok(ok(
-        format!(
-            "Secret {key:?} removed from {}. Applies on next deploy.",
-            app.slug
-        ),
-        json!({"ok": true, "applies": "next deploy"}),
-    ))
 }
 
 pub async fn set_secret(input: SetSecretInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {

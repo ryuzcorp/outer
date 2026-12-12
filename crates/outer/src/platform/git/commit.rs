@@ -1995,7 +1995,6 @@ fn author_env(author: &Author) -> [(&str, &str); 4] {
 
 /// Resolve a full or short sha to a commit sha. The string is validated before
 /// git sees it; an unknown ref is an error.
-
 /// Collect a directory tree into files with `/`-separated relative paths,
 /// skipping `.git` anywhere and anything that is not a regular file.
 pub(crate) fn collect_dir(dir: &Path) -> anyhow::Result<Vec<RawFile>> {

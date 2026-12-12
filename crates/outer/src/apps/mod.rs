@@ -25,7 +25,6 @@ pub use slug::{
 /// Bucket prefixes a slug owns. Shared by the claim check, the rename guard
 /// and the maintenance drain: a slug is its fleet state, its repo WAL, and
 /// its D1 backups (which live outside `fleets/` so app code can't touch them).
-
 /// Bucket scope for every D1 backup object. Not under `fleets/{slug}/` on
 /// purpose: app code must never reach its backups.
 pub(crate) const BACKUP_ROOT: &str = "outer/backups";

@@ -6,7 +6,7 @@
 //! reads these functions, never a second copy of the number:
 //! - apps/changes/build minutes/collaborators/storage: hard refusals
 //!   (`quota_exceeded`, §8.3) at the call sites in [`crate::mcp::tools`],
-//!   [`crate::apps`], [`crate::collaborators`], [`crate::deploy`] and the
+//!   [`crate::apps`], [`crate::collaborators`] and the
 //!   console data panels. Agent-surface refusals carry `plans_url`; the
 //!   console and owner emails still carry `upgrade_url`;
 //! - requests: soft caps, one owner email per month, the app keeps serving;
