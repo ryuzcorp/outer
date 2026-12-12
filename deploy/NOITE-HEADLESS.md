@@ -25,7 +25,7 @@ Never float the tag. A pin bump requires review and the host checks below.
 | Tenant fleet listeners | `127.0.0.1:<fleet port>` | reviewed #458; canary inspects actual binds |
 
 No public **control-plane** listener exists: no `:80`, `:443`, public
-API/git host, tunnel, dashboard, published `ports:` or Docker socket. The
+API/git host, runner-managed tunnel, dashboard, published `ports:` or Docker socket. The
 reviewed pin also binds tenant fleet listeners on loopback. The host firewall
 stays Outer's; Noite adds no host input firewall rule of its own, and no
 host-firewall change is a permitted workaround. Live projects are admitted;
@@ -145,8 +145,10 @@ outer_pid=$(docker inspect -f '{{.State.Pid}}' outer-outer-1)
 outer_ns=$(stat -Lc %i "/proc/$outer_pid/ns/net")
 test "$ready_ns" = "$host_ns"
 test "$ready_ns" = "$outer_ns"
-uid=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
-if getent passwd "$uid" >/dev/null; then echo "trusted uid $uid is a login user" >&2; exit 1; fi
+uids=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
+test "$uids" = "1001,$(id -u cloudflared)" || exit 1
+if getent passwd 1001 >/dev/null; then echo "connector uid is mapped" >&2; exit 1; fi
+getent passwd cloudflared | grep -Eq ':(/usr)?/s?bin/(nologin|false)$' || exit 1
 if ! docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$noite_id" \
   | grep -qx 'RUNNER_BIND=127.0.0.1:8080'; then echo "RUNNER_BIND is not loopback" >&2; exit 1; fi
 if ss -ltnH | awk '{n=split($4,a,":"); p=a[n]+0; if (p==8080) print $4}' \
@@ -156,7 +158,7 @@ test "$(printf '%s\n' "$local_range" | awk '{print $1}')" -gt 32767
 ```
 
 `NetworkMode` must be exactly `host` for both services, and the three netns
-inodes must match. The trusted uid must have no login entry, and the runner
+inodes must match. Neither trusted uid may have a login shell, and the runner
 API must be pinned to `127.0.0.1:8080` in both env and the live listener. A
 bridge/private namespace or a Noite-to-itself comparison fails this gate;
 `PortBindings` alone is vacuous on a non-host namespace.
@@ -447,11 +449,13 @@ At minimum, with a disposable project and a short-lived grant:
    after the uid/netns proof matches; then verify one dogfood request through
    Outer and one direct dial from a non-trusted uid is refused.
 
-If any step is missing, fails or is skipped, leave `OUTER_NOITE_EDGE` unset,
-keep the ingress rule with Outer, and do not move app traffic. A failed
-authenticated proof means live routing is **not** enabled; it is never a
-reason to relax the check. Do not substitute a host firewall rule or a
-bypass reproduction for any failed step.
+For an in-place update, save the previous compose and env, verify the
+connector and Tunnel uids, then install the reviewed compose. Validate
+with `config -q` and recreate only `noite` with `up -d --no-deps noite`.
+Expect a brief interruption. Verify `/ready`, nft, signed decisions and
+the report form before changing any Tunnel rules. A failed gate means
+stop the cutover or restore the last working hosted configuration. Never
+send tenants to a stale native fleet or bypass authorization.
 
 ## #455 and transfer scratch
 

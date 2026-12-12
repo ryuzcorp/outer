@@ -8,11 +8,10 @@
 # rollback. Do not reproduce hostile reachability or add host-firewall rules.
 #
 # One independent stack: the real Noite runner plus the bundled RustFS
-# store, pinned by tag *and* digest. It boots offline as far as Outer is
-# concerned: no public control-plane listener, no tunnel, no dashboard, no
-# Docker socket, no tenant app, no Outer volume and no Outer env. Outer's
-# existing compose project is `outer`; this one is `outer-noite` and shares
-# nothing with it.
+# store, pinned by tag *and* digest. No public control-plane listener,
+# dashboard, Docker socket or Outer data volume. The host's Tunnel sends
+# tenant requests to the loopback edge; the `outer` and `outer-noite`
+# compose projects share the decision socket directory and its HMAC key.
 #
 #   install -d -m 0700 /srv/outer-noite
 #   install -m 0600 deploy/noite.env.example /srv/outer-noite/noite.env

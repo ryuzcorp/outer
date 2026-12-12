@@ -112,9 +112,9 @@ listens on loopback and trusts `X-Forwarded-For`/`CF-Connecting-IP` from that
 peer set. Every tenant/build uid in the Noite container shares loopback, so
 without a guard any tenant process could dial the edge directly and spoof
 the visitor address. Noite installs a strict nft OUTPUT owner allowlist on
-the exact edge `ip:port` (trusted uid accept, then a global reject, v4 and
+the exact edge `ip:port` (trusted uids first, then a global reject, v4 and
 v6) and its `/ready` live-reads that chain, publishing
-`edge_ingress{mode, bind, trusted_uid, policy, netns}`.
+`edge_ingress{mode, bind, trusted_uid, trusted_uids, policy, netns}`.
 
 Outer consumes that proof, not the environment:
 - At boot with `OUTER_NOITE_EDGE` set it probes `{OUTER_NOITE_API}/ready`
@@ -126,7 +126,7 @@ Outer consumes that proof, not the environment:
   outlives the guard it trusts. `/ready` is never fetched per visitor.
 - The match is exact: `mode=external`, `policy=owner-match`, Noite
   `tenancy=hosted`, `bind` equal to `OUTER_NOITE_EDGE`'s canonical
-  `host:port`, `trusted_uid` equal to `OUTER_NOITE_EDGE_TRUSTED_UID` (Outer's
+  `host:port`, `trusted_uids` containing `OUTER_NOITE_EDGE_TRUSTED_UID` (Outer's
   non-root euid in direct TCP, the connector uid with a socket), and
   `netns` equal to this process's own `/proc/self/ns/net` inode. The socket
   handshake also requires the connector's netns to equal Outer's, so the
@@ -174,7 +174,7 @@ its expected address, and the reported netns equals Outer's own. Hyper never
 sees the connection on any mismatch, so no HTTP byte or trusted forwarding
 header reaches a wrong endpoint. The same handshake runs on every fresh
 dial, and the readiness probe runs it afresh too; nothing is cached. The
-`/ready` proof is still exact (`mode/tenancy/bind/trusted_uid/netns`), and a
+`/ready` proof still requires the same uid membership and namespace, and a
 failed handshake clears it, keeping hosted routes at 503.
 
 The proxy, the hosted crawl and the move route probe all use this one
