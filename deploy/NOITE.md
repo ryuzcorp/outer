@@ -445,17 +445,32 @@ verified on the affected hosts:
 Until the gate passes, keep `OUTER_NOITE_EDGE` unset (noite apps then fail
 closed rather than being served by mistake) and do not arm the Noite hook.
 
-**Hosted storage caps are partial.** The hourly sweep now consumes Noite's
-usage feed for hosted apps and never sizes their local paths. `r2_bytes` is
-authoritative and can raise a freeze. Noite does not yet expose a `d1_bytes`
-kind: `durable_bytes` covers every non-R2 fleet-prefix byte (D1 SQLite files
-plus DO/engine state), so it is not a D1 size and never drives the cap. A
-hosted freeze is therefore only cleared after both a real D1 sample and a
-real R2 sample are at or under the plan caps; until Noite ships `d1_bytes`,
-a freeze stays in place. Required Noite field: usage kind `d1_bytes`, the
-complete logical D1 size per project from the live serving deployment
-(versioned sample, omissions not zero). Requests/build admission metering
-and full billing remain follow-ups; they are activation blockers below.
+**Hosted storage and request caps are enforced.** The hourly sweep
+(`check_storage`, `crates/outer/src/limits.rs`, hosted branch) consumes
+Noite's usage feed for hosted apps and never sizes their local paths.
+At the `c276a25` pin both storage gauges exist: `d1_bytes` is the
+authoritative logical D1 size (background sample, trusted only while
+its `sampledAt` is fresh within 2 h — `fresh_gauge`/`FRESH_MS` in
+`crates/outer/src/platform/usage.rs`) and `r2_bytes` is the live
+current-hour R2 measurement. `durable_bytes` remains engine/DO and
+other non-R2 fleet bytes, never a D1 size, and is never read as D1.
+A fresh sample over its plan cap freezes storage. A freeze clears
+only when *both* fresh D1 and R2 samples are at or under the plan
+caps; when neither gauge yields a fresh sample the sweep preserves
+the current decision, so a stale or missing gauge neither clears a
+freeze nor raises one falsely. In-runtime writes are sweep-enforced,
+so they can burst past a cap within the hourly sweep window (at most
+about an hour) before the freeze lands. Request caps are enforced
+from Outer's plan: `plan_limits` in `crates/outer/src/platform/settings.rs`
+propagates `monthly_cap = requests_cap(plan)` to Noite, and the hourly
+`check_requests_caps` adds the hosted feed's monthly `requests` totals
+to the soft-cap email path. Build minutes are tracked in the feed
+(`build_ms`/`builderMs`, observational — see below); hosted
+build-minutes admission is not yet counted from that feed in this
+tree. Usage attribution deliberately keeps `noite_project_owner`
+rows after an app is deleted so a late record still charges its last
+owner; `apply_page` in `platform/usage.rs` prunes those rows on the
+same 35-day retention horizon as `app_usage_record`.
 
 **Hosted build measurements are observational.** On `feedVersion: 3` the
 usage consumer also reads the optional `builderMs` on a stable `build_ms`
@@ -574,9 +589,11 @@ is true, so tightening to `noindex` does not wait for Noite's route push.
 - The edge decision server with `authorize_host` must be deployed and
   live-proven; until then Outer's proxy is the only ingress and direct
   Noite hosts could bypass the policy.
-- Requests/build admission metering and full billing are follow-ups.
-- Noite `d1_bytes` is missing, so hosted D1 caps and freezes are not
-  authoritative (see above). Do not substitute `durable_bytes`.
+- Build-minutes admission and full billing for hosted apps are not yet
+  enforced from the usage feed (`build_ms`/`builderMs` are tracked
+  observationally; see above). Storage freezes from the `d1_bytes` and
+  `r2_bytes` gauges and the propagated request `monthly_cap` are
+  enforced.
 
 `OUTER_NOITE_DOGFOOD` gates automatic creation only. The admin command
 `outer admin platform <slug> noite` can move a never-deployed app outside
