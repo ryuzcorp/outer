@@ -538,7 +538,7 @@ fn hostile_data_dir_layout_isolates_apps() {
 async fn hostile_export_carries_no_secret_values() {
     use outer::git::commit::commit;
     use outer::git::export::{ExportCaps, ExportDeps, ExportParams};
-    use outer::git::{Author, CommitChanges, CommitRequest, FileWrite, WriteBody};
+    use outer::platform::commit::{Author, CommitChanges, CommitRequest, FileWrite, WriteBody};
     const CANARY: &str = "hostile-export-canary-9f31ac";
     let dir = tempfile::tempdir().expect("tempdir");
     let pool = outer::db::open(&dir.path().join("outer.sqlite"))

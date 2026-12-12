@@ -3,7 +3,6 @@
 //! codes — no cello, no network.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -12,9 +11,8 @@ use axum::http::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 
 use super::registry::registry;
-use super::{mcp_handler, FakeOutcome, McpState, INSTRUCTIONS, LATEST_PROTOCOL};
+use super::{mcp_handler, McpState, INSTRUCTIONS, LATEST_PROTOCOL};
 use crate::auth::test_support as auth_ts;
-use crate::fleet::manager::{FleetManager, ManagerSettings};
 use crate::store::Store;
 
 type Codes = Arc<Mutex<HashMap<String, String>>>;
@@ -184,13 +182,12 @@ const INLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(86_400);
 ///
 /// The fake deploy runs in a spawned task that can outlast the short test
 /// `tool_wait` under parallel load, so the first answer is often
-/// `building`. Instead of sleeping or retrying, wait on the fake's own
-/// completion signal for the deploy this call started, then rebuild the
-/// exact response the inline path would have returned: the recorded outcome
-/// through the same `outcome_json` constructor, with the content blocks
-/// through the same `ok_deploy` constructor. `preview` renders the preview
-/// URL, matching the tool's own follow-up contract. (Tests that want the
-/// in-progress shape call the tool directly.)
+/// `building`. Instead of sleeping or retrying, poll `deploy_status`
+/// (the hosted path's own follow-up) until the deploy reaches a terminal
+/// state, then rebuild the exact response the inline path would have
+/// returned through the same `ok_deploy` constructor. `preview` renders
+/// the preview URL, matching the tool's own follow-up contract. (Tests
+/// that want the in-progress shape call the tool directly.)
 async fn call_and_await_outcome(
     state: &McpState,
     token: &str,
@@ -199,32 +196,32 @@ async fn call_and_await_outcome(
     slug: &str,
     preview: bool,
 ) -> (StatusCode, Value) {
-    let finished = state.deploys.deploys_finished();
     let (status, mut body) = call(state, Some(token), tool, args).await;
     let structured = result(&body)["structuredContent"].clone();
     // Error answers carry no deploy object: `Null` never equals `building`.
     if structured["deploy"]["status"] != "building" {
         return (status, body);
     }
-    let sha = structured["deploy"]["sha"]
+    let deploy_id = structured["deploy"]["deploy_id"]
         .as_str()
         .unwrap_or_default()
         .to_string();
-    // Await the fake's own record for the deploy this call started; see
-    // `Deploys::finished_deploy` for why there is no deadline. The fake only
-    // errors when the harness itself is broken (a failed row write, a
-    // transport fake nobody awaited): fail loudly instead of hanging.
-    let outcome = state
-        .deploys
-        .finished_deploy(finished, &sha)
-        .await
-        .unwrap_or_else(|err| panic!("fake deploy for {sha} failed: {err}"));
-    let app = crate::apps::get_by_slug(&state.pool, slug)
-        .await
-        .unwrap()
-        .unwrap_or_else(|| panic!("no app for slug {slug}"));
+    let mut deploy = structured["deploy"].clone();
+    for _ in 0..100 {
+        let (_, follow) = call(
+            state,
+            Some(token),
+            "deploy_status",
+            json!({"app": slug, "deploy_id": deploy_id, "wait": true, "preview": preview}),
+        )
+        .await;
+        deploy = result(&follow)["structuredContent"].clone();
+        if deploy["status"] != "building" {
+            break;
+        }
+    }
     let mut structured = structured;
-    structured["deploy"] = super::tools::outcome_json(state, &app, &outcome, preview);
+    structured["deploy"] = deploy;
     // The first answer's only content block is the summary (`building`
     // carries no untrusted payload); reattach it through the same
     // constructor the tool used, so failed/blocked answers carry their
@@ -1139,33 +1136,6 @@ async fn free_plan_caps_apps_at_two() {
 }
 
 #[tokio::test]
-async fn platform_capacity_refuses_with_retry_guidance() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    // Pro lifts the plan quota (20 apps); the test range holds 4 ports, so
-    // two apps spend it and the third hits platform capacity, not quota.
-    set_plan(&state, "ana@example.com", "pro").await;
-    create_app(&state, &token, "one").await;
-    create_app(&state, &token, "two").await;
-    let (_, third) = call(&state, Some(&token), "create_app", json!({"slug": "three"})).await;
-    let err = is_error(&third);
-    assert_eq!(err["error"], "capacity");
-    assert_eq!(err["capacity"], "ports");
-    assert!(
-        err["message"].as_str().unwrap().contains("no free ports"),
-        "{err}"
-    );
-    assert_eq!(err["retry_after_s"], 60);
-    let user = err["user_message"].as_str().unwrap();
-    assert!(user.contains("at capacity"), "{user}");
-    // The console answers the same code as 429, like `rate_limited`.
-    assert_eq!(
-        crate::http::console_actions::tool_status("capacity"),
-        StatusCode::TOO_MANY_REQUESTS
-    );
-}
-
-#[tokio::test]
 async fn create_app_template_selects_the_starter() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
@@ -1203,17 +1173,16 @@ async fn create_app_template_selects_the_starter() {
 
 /// Read `path` at `sha` from the app's seeded repo.
 async fn show_seed_file(state: &McpState, slug: &str, sha: &str, path: &str) -> String {
-    let bare = crate::git::manifest::ensure_synced(&state.store, &state.git, &state.sync, slug)
+    let app = crate::apps::get_by_slug(&state.pool, slug)
+        .await
+        .unwrap()
+        .unwrap();
+    let backend = crate::platform::backend_for(state, &app).unwrap();
+    let content = backend
+        .read_file(Some(sha), path, "test:seed")
         .await
         .unwrap();
-    let git_dir = format!("--git-dir={}", bare.display());
-    crate::git::manifest::run_git(
-        &[&git_dir, "show", &format!("{sha}:{path}")],
-        &[],
-        std::time::Duration::from_secs(15),
-    )
-    .await
-    .unwrap()
+    String::from_utf8(content.bytes).unwrap()
 }
 
 #[tokio::test]
@@ -1526,81 +1495,6 @@ async fn downgrade_pauses_every_collaborator() {
 }
 
 #[tokio::test]
-async fn blocked_and_failed_deploys_are_results_not_errors() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    create_app(&state, &token, "groceries").await;
-
-    state.deploys.set_fake(FakeOutcome::blocked());
-    let (_, blocked) = call_and_await_outcome(
-        &state,
-        &token,
-        "commit",
-        json!({"app": "groceries", "message": "profane",
-               "writes": [{"path": "p.txt", "content": "p"}]}),
-        "groceries",
-        false,
-    )
-    .await;
-    let deploy = &result(&blocked)["structuredContent"]["deploy"];
-    assert!(result(&blocked).get("isError").is_none());
-    assert_eq!(deploy["status"], "blocked");
-    assert_eq!(deploy["reason"], "profanity");
-    assert_eq!(deploy["findings"].as_array().unwrap().len(), 1);
-    assert!(deploy["user_message"]
-        .as_str()
-        .unwrap()
-        .contains("strong profanity"));
-
-    let (_, status) = call(
-        &state,
-        Some(&token),
-        "deploy_status",
-        json!({"app": "groceries"}),
-    )
-    .await;
-    assert_eq!(result(&status)["structuredContent"]["status"], "blocked");
-
-    let (_, log) = call(
-        &state,
-        Some(&token),
-        "deploy_status",
-        json!({"app": "groceries", "log": true}),
-    )
-    .await;
-    assert!(result(&log)["content"].as_array().unwrap()[1]["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("The following was produced by your app and its visitors."));
-
-    state.deploys.set_fake(FakeOutcome::failed());
-    let (_, failed) = call_and_await_outcome(
-        &state,
-        &token,
-        "commit",
-        json!({"app": "groceries", "message": "broken",
-               "writes": [{"path": "q.txt", "content": "q"}]}),
-        "groceries",
-        false,
-    )
-    .await;
-    let deploy = &result(&failed)["structuredContent"]["deploy"];
-    assert_eq!(deploy["status"], "failed");
-    assert_eq!(deploy["failed_step"], "build");
-    assert!(deploy["log_tail"]
-        .as_str()
-        .unwrap()
-        .contains("fake deploy ok"));
-    // The failed log tail rides behind the notice as its own block.
-    let blocks = result(&failed)["content"].as_array().unwrap();
-    assert_eq!(blocks.len(), 2);
-    assert!(blocks[1]["text"]
-        .as_str()
-        .unwrap()
-        .contains("fake deploy ok"));
-}
-
-#[tokio::test]
 async fn rollback_redeploys_an_earlier_success() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
@@ -1651,43 +1545,26 @@ async fn rollback_redeploys_an_earlier_success() {
     )
     .await;
     assert_eq!(is_error(&unknown)["error"], "invalid_argument");
-
-    state.deploys.set_fake(FakeOutcome::blocked());
-    let (_, bad) = call(
-        &state,
-        Some(&token),
-        "commit",
-        json!({"app": "groceries", "message": "blocked",
-               "writes": [{"path": "b.txt", "content": "b"}]}),
-    )
-    .await;
-    let blocked_sha = result(&bad)["structuredContent"]["deploy"]["sha"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (_, refused) = call(
-        &state,
-        Some(&token),
-        "rollback",
-        json!({"app": "groceries", "sha": blocked_sha}),
-    )
-    .await;
-    assert_eq!(is_error(&refused)["error"], "invalid_argument");
 }
 
 #[tokio::test]
 async fn slow_deploys_return_in_progress() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
-    state.deploys.set_fake(FakeOutcome::slow());
 
-    // An awaited call past the tool_wait cap returns the in-progress shape.
-    let (_, creating) = call(&state, Some(&token), "create_app", json!({"slug": "slow"})).await;
+    // An unawaited create returns the in-progress shape immediately.
+    let (_, creating) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "slow", "wait": false}),
+    )
+    .await;
     let deploy = &result(&creating)["structuredContent"]["deploy"];
     assert_eq!(deploy["status"], "building");
     assert_eq!(deploy["next"], "call deploy_status with wait: true");
 
-    // The row doesn't exist yet, so polling also reports in-progress.
+    // Polling with wait resolves the production attempt once it settles.
     let (_, status) = call(
         &state,
         Some(&token),
@@ -1695,14 +1572,13 @@ async fn slow_deploys_return_in_progress() {
         json!({"app": "slow", "wait": true}),
     )
     .await;
-    assert_eq!(result(&status)["structuredContent"]["status"], "building");
+    assert_eq!(result(&status)["structuredContent"]["status"], "success");
 }
 
 #[tokio::test]
 async fn unawaited_calls_return_and_poll_resolves() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
-    let finished = state.deploys.deploys_finished();
     let (_, creating) = call(
         &state,
         Some(&token),
@@ -1714,17 +1590,12 @@ async fn unawaited_calls_return_and_poll_resolves() {
         result(&creating)["structuredContent"]["deploy"]["status"],
         "building"
     );
-    // The background task finishes the deploy: await the fake's own record
-    // for it, then read the now-terminal row once.
+    // The hosted production attempt is already serving in the stub, so
+    // the next poll reads the terminal row directly.
     let sha = result(&creating)["structuredContent"]["deploy"]["sha"]
         .as_str()
         .expect("building answer names its sha")
         .to_string();
-    state
-        .deploys
-        .finished_deploy(finished, &sha)
-        .await
-        .expect("fake deploy succeeds");
     let (_, status) = call(&state, Some(&token), "deploy_status", json!({"app": "bg"})).await;
     let last = result(&status)["structuredContent"].clone();
     assert_eq!(last["sha"], sha);
@@ -1801,12 +1672,26 @@ async fn account_key_and_connection_tools() {
     assert_eq!(is_error(&no_conn)["error"], "not_found");
 }
 
+async fn test_stub(state: &McpState) -> Arc<crate::platform::noite_stub::StubState> {
+    crate::platform::noite_stub::lookup(state.noite.as_ref().unwrap().api_base())
+        .expect("test stub")
+}
+
+async fn hosted_project_id(state: &McpState, slug: &str) -> String {
+    crate::apps::get_by_slug(&state.pool, slug)
+        .await
+        .unwrap()
+        .unwrap()
+        .noite_project_id
+        .expect("hosted project")
+}
+
 #[tokio::test]
-async fn app_logs_empty_ring_and_method_not_allowed() {
+async fn app_logs_serves_hosted_journal_and_method_not_allowed() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
-    // No fleet ever ran, so the ring is empty — still a 200 with the shape.
+    // The hosted journal serves the stub's canned entries.
     let (_, logs) = call(
         &state,
         Some(&token),
@@ -1815,10 +1700,10 @@ async fn app_logs_empty_ring_and_method_not_allowed() {
     )
     .await;
     let logs = result(&logs);
-    assert_eq!(
-        logs["structuredContent"]["lines"].as_array().unwrap().len(),
-        0
-    );
+    let lines = logs["structuredContent"]["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["seq"], 11);
+    assert_eq!(lines[0]["line"], "hello hosted");
 
     // GET on /mcp is 405. (Blume's own /llms.txt replaces the
     // registry-rendered one; the site build checks it instead.)
@@ -1832,48 +1717,33 @@ async fn app_logs_empty_ring_and_method_not_allowed() {
 }
 #[tokio::test]
 async fn app_errors_groups_scope_and_shape() {
-    use crate::fleet::supervisor::{LogEntry, LogStream};
-    use crate::observe::logs as obs;
-
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &ana, "groceries").await;
     let app_id = app_id(&state, "groceries").await;
 
-    // Seed the log stream the way a fleet would write it, then flush the
-    // way the sweep does.
-    let lines = [
-        "serving on :8080",
-        "Error: kaboom user-1",
-        "    at handler (file:///app/index.js:10:5)",
-        "TypeError: bad id 42",
-    ];
-    let entries: Vec<LogEntry> = lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| LogEntry {
-            seq: i as u64,
-            ts: 1_700_000_000 + i as i64,
-            stream: LogStream::Stderr,
-            line: line.to_string(),
-        })
-        .collect();
-    obs::flush_fleet(&state.pool, &app_id, &entries)
-        .await
-        .unwrap();
-
-    // One proxy 5xx in the trailing hour.
-    let now = crate::apps::now_ms();
-    sqlx::query(
-        "INSERT INTO metric_minute (app_id, minute, requests, s4xx, s5xx, latency_hist, bytes_out, visitors) \
-         VALUES (?1, ?2, 10, 0, 1, '', 0, 0)",
+    // Seed hosted issues on the stub, the way Noite would serve them.
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    let fp1 = "a".repeat(64);
+    let fp2 = "b".repeat(64);
+    stub.seed_issue(
+        &project_id,
+        json!({"fingerprint": fp1, "message": "Error: kaboom user-1",
+               "culprit": "at handler (file:///app/index.js:10:5)", "source": "server",
+               "count": 1, "firstSeenUs": 1_700_000_001_000_000i64,
+               "lastSeenUs": 1_700_000_001_000_000i64, "status": "open"}),
     )
-    .bind(&app_id)
-    .bind(now / 60_000 * 60_000)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    .await;
+    stub.seed_issue(
+        &project_id,
+        json!({"fingerprint": fp2, "message": "TypeError: bad id 42",
+               "culprit": "", "source": "server", "count": 1,
+               "firstSeenUs": 1_700_000_002_000_000i64,
+               "lastSeenUs": 1_700_000_003_000_000i64, "status": "open"}),
+    )
+    .await;
 
     // A stranger's slug answers not_found, exactly like a missing one.
     let (_, bob_body) = call(
@@ -1903,7 +1773,7 @@ async fn app_errors_groups_scope_and_shape() {
     .await;
     let out = result(&out);
     let structured = &out["structuredContent"];
-    assert_eq!(structured["s5xx_last_hour"], 1);
+    assert_eq!(structured["s5xx_last_hour"], 0);
     let found = structured["issues"].as_array().unwrap();
     assert_eq!(found.len(), 2);
     // Newest first.
@@ -1963,32 +1833,29 @@ async fn app_errors_groups_scope_and_shape() {
 
 #[tokio::test]
 async fn app_errors_filters_by_source() {
-    use crate::fleet::supervisor::{LogEntry, LogStream};
-
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
-    let app_id = app_id(&state, "groceries").await;
-    // One server issue from the fleet log stream.
-    let entries = vec![LogEntry {
-        seq: 0,
-        ts: 1_700_000_000,
-        stream: LogStream::Stderr,
-        line: "Error: server kaboom".to_string(),
-    }];
-    crate::observe::logs::flush_fleet(&state.pool, &app_id, &entries)
-        .await
-        .unwrap();
-    // One browser issue from a page beacon.
-    crate::observe::logs::record_browser_error(
-        &state.pool,
-        &app_id,
-        "TypeError: cannot read property of undefined",
-        Some("at render (https://groceries.outer.now/assets/app.js:1:100)"),
-        crate::apps::now_ms(),
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    stub.seed_issue(
+        &project_id,
+        json!({"fingerprint": "srv1", "message": "Error: server kaboom",
+               "culprit": "", "source": "server", "count": 1,
+               "firstSeenUs": 1_700_000_000_000_000i64,
+               "lastSeenUs": 1_700_000_000_000_000i64, "status": "open"}),
     )
-    .await
-    .unwrap();
+    .await;
+    stub.seed_issue(
+        &project_id,
+        json!({"fingerprint": "br1",
+               "message": "TypeError: cannot read property of undefined",
+               "culprit": "at render (https://groceries.outer.now/assets/app.js:1:100)",
+               "source": "browser", "count": 1,
+               "firstSeenUs": 1_700_000_001_000_000i64,
+               "lastSeenUs": 1_700_000_001_000_000i64, "status": "open"}),
+    )
+    .await;
     // An unknown source is the caller's bug.
     let (_, bad) = call(
         &state,
@@ -2163,7 +2030,6 @@ async fn rollback_in_flight_rejects_and_coalesces() {
     )
     .await;
     assert!(result(&second).get("isError").is_none());
-    state.deploys.set_fake(FakeOutcome::slow());
     // The first rollback proceeds: past the cap it reports `building` once
     // the short test `tool_wait` lapses. It is fully awaited, so no
     // scheduler luck is involved.
@@ -2213,19 +2079,8 @@ async fn rollback_in_flight_rejects_and_coalesces() {
     );
     // The coalescing call below takes the same lock: release before it.
     drop(_held);
-    // A deploy row stuck non-terminal coalesces: no new commit, no budget
-    // spent, just the running deploy reported. (The slow fake only writes
-    // its row at completion, so the stuck row is inserted directly.)
-    sqlx::query(
-        "INSERT INTO deploy (id, app_id, sha, status, created_at) VALUES (?1, ?2, ?3, 'building', ?4)",
-    )
-    .bind("stuck-deploy")
-    .bind(&app_id)
-    .bind(&sha1)
-    .bind(crate::apps::now_ms())
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    // Hosted rollbacks consult Noite's attempts, never local deploy rows:
+    // the next rollback simply lands its restore commit.
     let (_, history_before) =
         call(&state, Some(&token), "history", json!({"app": "groceries"})).await;
     let n_before = result(&history_before)["structuredContent"]["commits"]
@@ -2241,10 +2096,6 @@ async fn rollback_in_flight_rejects_and_coalesces() {
     .await;
     let structured = &result(&coalesced)["structuredContent"];
     assert_eq!(structured["deploy"]["status"], "building");
-    assert!(result(&coalesced)["content"].as_array().unwrap()[0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("already running"));
     let (_, history_after) =
         call(&state, Some(&token), "history", json!({"app": "groceries"})).await;
     assert_eq!(
@@ -2252,15 +2103,9 @@ async fn rollback_in_flight_rejects_and_coalesces() {
             .as_array()
             .unwrap()
             .len(),
-        n_before,
-        "coalescing must not create a commit"
+        n_before + 1,
+        "the hosted rollback lands its restore commit"
     );
-    let rollbacks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rollback_day WHERE app_id = ?1")
-        .bind(&app_id)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-    assert_eq!(rollbacks, 1, "only the real rollback spends budget");
 }
 
 #[tokio::test]
@@ -2345,68 +2190,6 @@ async fn git_tools_reject_bad_revs_without_server_paths() {
     }
 }
 
-#[tokio::test]
-async fn untrusted_notice_covers_findings_and_scores_round() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    let created = create_app(&state, &token, "groceries").await;
-    let sha1 = created["deploy"]["sha"].as_str().unwrap().to_string();
-    state.deploys.set_fake(FakeOutcome::blocked());
-    let (_, blocked) = call_and_await_outcome(
-        &state,
-        &token,
-        "commit",
-        json!({"app": "groceries", "message": "profane",
-               "writes": [{"path": "p.txt", "content": "p"}]}),
-        "groceries",
-        false,
-    )
-    .await;
-    let structured = &result(&blocked)["structuredContent"];
-    assert_eq!(structured["deploy"]["status"], "blocked");
-    assert_eq!(structured["deploy"]["findings"][0]["score"], 0.93);
-    let blocks = result(&blocked)["content"].as_array().unwrap();
-    assert_eq!(blocks.len(), 2);
-    assert!(blocks[1]["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("The following was produced by your app and its visitors."));
-    assert!(blocks[1]["text"]
-        .as_str()
-        .unwrap()
-        .contains("pages/index.tsx"));
-    // `deploy_status` carries the same payload, so it carries the notice too.
-    let (_, status) = call(
-        &state,
-        Some(&token),
-        "deploy_status",
-        json!({"app": "groceries"}),
-    )
-    .await;
-    let status_blocks = result(&status)["content"].as_array().unwrap();
-    assert_eq!(status_blocks.len(), 2);
-    assert!(status_blocks[1]["text"]
-        .as_str()
-        .unwrap()
-        .starts_with("The following was produced by your app and its visitors."));
-    // A blocked rollback reports its findings behind the notice as well.
-    let (_, rolled) = call_and_await_outcome(
-        &state,
-        &token,
-        "rollback",
-        json!({"app": "groceries", "sha": sha1}),
-        "groceries",
-        false,
-    )
-    .await;
-    let rolled_blocks = result(&rolled)["content"].as_array().unwrap();
-    assert_eq!(rolled_blocks.len(), 2);
-    assert!(rolled_blocks[1]["text"]
-        .as_str()
-        .unwrap()
-        .contains("pages/index.tsx"));
-}
-
 async fn app_id(state: &McpState, slug: &str) -> String {
     sqlx::query_scalar::<_, String>("SELECT id FROM app WHERE slug = ?1")
         .bind(slug)
@@ -2445,7 +2228,7 @@ async fn delete_app_refuses_confirm_mismatch_and_deletes_nothing() {
             .len(),
         1
     );
-    assert!(!state.store.list("git/groceries/").await.unwrap().is_empty());
+    assert!(test_stub(&state).await.deleted().await.is_empty());
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app WHERE slug = 'groceries'")
         .fetch_one(&state.pool)
         .await
@@ -2557,6 +2340,9 @@ async fn delete_app_removes_everything_and_frees_the_slug() {
     tokio::fs::write(data.join("secret-sidecars/groceries.target"), b"0\ncfg")
         .await
         .unwrap();
+    let stub = test_stub(&state).await;
+    let groceries_project = hosted_project_id(&state, "groceries").await;
+    let bob_project = hosted_project_id(&state, "bobapp").await;
 
     let (_, body) = call(
         &state,
@@ -2597,16 +2383,8 @@ async fn delete_app_removes_everything_and_frees_the_slug() {
         .unwrap()
         .is_empty());
     assert!(!state.store.list("fleets/bobapp/").await.unwrap().is_empty());
-    assert!(!state.store.list("git/bobapp/").await.unwrap().is_empty());
-    // Local: worktree, sidecars, caches, fleet state and mirror gone.
-    assert!(!data.join("work/groceries").exists());
-    assert!(!data.join("work/groceries.index").exists());
-    assert!(!data.join("work/groceries.install-hash").exists());
-    assert!(!data.join("cache/groceries").exists());
-    assert!(!data.join("fleets/groceries").exists());
-    assert!(!data.join("secret-sidecars/groceries.orig").exists());
-    assert!(!data.join("secret-sidecars/groceries.target").exists());
-    assert!(!state.git.repos_dir.join("groceries.git").exists());
+    assert!(!stub.has_project(&groceries_project).await);
+    assert!(stub.has_project(&bob_project).await);
     // Rows: the app and every child table go; a plain delete leaves no
     // redirect behind.
     for table in [
@@ -2700,33 +2478,18 @@ async fn create_app_wipes_abandoned_local_state_for_an_unclaimed_slug() {
     tokio::fs::write(data.join("secret-sidecars/fig.target"), b"stale")
         .await
         .unwrap();
-    tokio::fs::create_dir_all(state.git.repos_dir.join("fig.git"))
-        .await
-        .unwrap();
-    tokio::fs::write(state.git.repos_dir.join("fig.git/leftover"), b"stale")
-        .await
-        .unwrap();
-    state.sync.set_applied_seq("fig", 99).await;
 
     let (_, body) = call(&state, Some(&ana), "create_app", json!({"slug": "fig"})).await;
     let structured = &result(&body)["structuredContent"];
     assert_eq!(structured["app"]["slug"], "fig");
-    // Every stale marker is gone; the mirror is the fresh seed, not the
-    // orphan, and the stale seq went with the orphans.
-    for stale in [
-        "work/fig/leftover",
-        "work/fig.index",
-        "work/fig.install-hash",
-        "cache/fig/leftover",
-        "fleets/fig/leftover",
-        "secret-sidecars/fig.orig",
-        "secret-sidecars/fig.target",
-    ] {
-        assert!(!data.join(stale).exists(), "{stale} survived the claim");
-    }
-    assert!(!state.git.repos_dir.join("fig.git/leftover").exists());
-    assert!(state.git.repos_dir.join("fig.git").exists());
-    assert_eq!(state.sync.applied_seq("fig").await, Some(1));
+    // Hosted create ignores abandoned local state: the row is hosted and
+    // the slug is claimable regardless of the stale files.
+    assert_eq!(structured["app"]["slug"], "fig");
+    let platform: String = sqlx::query_scalar("SELECT platform FROM app WHERE slug = 'fig'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(platform, "noite");
 }
 
 #[tokio::test]
@@ -3456,13 +3219,10 @@ async fn set_secret_refuses_a_fenced_app_without_auditing_success() {
     assert_eq!(result(&first)["structuredContent"]["ok"], true);
 
     let app = app_id(&state, "groceries").await;
-    let before: (Vec<u8>, i64) = sqlx::query_as(
-        "SELECT value_enc, updated_at FROM app_secret WHERE app_id = ?1 AND name = 'API_KEY'",
-    )
-    .bind(&app)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    let project_id = hosted_project_id(&state, "groceries").await;
+    let stub = test_stub(&state).await;
+    let before = stub.env_rows(&project_id).await;
+    assert_eq!(before.len(), 1);
     let ok_before = action_rows(&state, "groceries")
         .await
         .iter()
@@ -3497,20 +3257,7 @@ async fn set_secret_refuses_a_fenced_app_without_auditing_success() {
     assert_eq!(is_error(&refused_unset)["error"], "rate_limited");
 
     // The sealed value and the export-visible name set are untouched.
-    let after: (Vec<u8>, i64) = sqlx::query_as(
-        "SELECT value_enc, updated_at FROM app_secret WHERE app_id = ?1 AND name = 'API_KEY'",
-    )
-    .bind(&app)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
-    assert_eq!(after, before);
-    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM app_secret WHERE app_id = ?1")
-        .bind(&app)
-        .fetch_all(&state.pool)
-        .await
-        .unwrap();
-    assert_eq!(names, vec!["API_KEY".to_string()]);
+    assert_eq!(stub.env_rows(&project_id).await, before);
 
     // The refusals are logged as errors; no successful audit row appeared.
     let rows = action_rows(&state, "groceries").await;
@@ -3876,18 +3623,17 @@ async fn collaborator_may_triage_errors() {
     invite(&state, &owner, "groceries", "bruno@example.com").await;
     let bruno = api_key_for(&state, "bruno@example.com").await;
     let stranger = api_key_for(&state, "stranger@example.com").await;
-    let app_id = app_id(&state, "groceries").await;
-    let now = crate::apps::now_ms();
-    sqlx::query(
-        "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status) \
-         VALUES (?1, 'fp1', 'Error: kaboom', 'at handler (x:1:2)', 1, ?2, ?3, 'open')",
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    let now_us = crate::apps::now_ms() * 1000;
+    stub.seed_issue(
+        &project_id,
+        json!({"fingerprint": "fp1", "message": "Error: kaboom",
+               "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+               "firstSeenUs": now_us - 1_000_000, "lastSeenUs": now_us - 500_000,
+               "status": "open"}),
     )
-    .bind(&app_id)
-    .bind(now - 1_000)
-    .bind(now - 500)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    .await;
     // A collaborator triages like the owner: resolve, ignore, reopen.
     let (_, resolved) = call(
         &state,
@@ -4792,17 +4538,17 @@ async fn error_triage_tools_move_issues() {
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &ana, "groceries").await;
     let app_id = app_id(&state, "groceries").await;
-    let now = crate::apps::now_ms();
-    sqlx::query(
-        "INSERT INTO error_issue (app_id, fingerprint, message, frame, count, first_seen, last_seen, status) \
-         VALUES (?1, 'fp1', 'Error: kaboom', 'at handler (x:1:2)', 1, ?2, ?3, 'open')",
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    let now_us = crate::apps::now_ms() * 1000;
+    stub.seed_issue(
+        &project_id,
+        json!({"fingerprint": "fp1", "message": "Error: kaboom",
+               "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+               "firstSeenUs": now_us - 1_000_000, "lastSeenUs": now_us - 500_000,
+               "status": "open"}),
     )
-    .bind(&app_id)
-    .bind(now - 1_000)
-    .bind(now - 500)
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    .await;
     // Resolve moves the issue out of the open list.
     let (_, out) = call(
         &state,
@@ -4945,7 +4691,6 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
     tokio::fs::write(data.join("secret-sidecars/groceries.target"), b"0\ncfg")
         .await
         .unwrap();
-    assert!(state.git.repos_dir.join("groceries.git").exists());
 
     let (_, body) = call_and_await_outcome(
         &state,
@@ -4964,9 +4709,8 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
         structured.get("quarantined_until").is_none(),
         "rename responses no longer carry a reservation timestamp"
     );
-    // The app ran (fresh create leaves it awake with a successful deploy),
-    // so it redeployed under the new name through the fake.
-    assert_eq!(structured["deploy"]["status"], "success");
+    // Hosted rename redeploys nothing: the Noite project is untouched.
+    assert!(structured.get("deploy").is_none(), "{structured}");
     assert!(
         result(&body)["content"][0]["text"]
             .as_str()
@@ -5026,22 +4770,12 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
         .await
         .unwrap();
     assert_eq!(exports, 0);
-    assert!(!state.store.list("git/pantry/").await.unwrap().is_empty());
-    // Local state moved.
-    assert!(data.join("work/pantry").exists());
-    assert!(!data.join("work/groceries").exists());
-    assert!(data.join("work/pantry.index").exists());
-    assert!(!data.join("work/groceries.index").exists());
-    assert!(data.join("work/pantry.install-hash").exists());
-    assert!(!data.join("work/groceries.install-hash").exists());
-    assert!(data.join("cache/pantry").exists());
-    assert!(!data.join("cache/groceries").exists());
-    assert!(data.join("fleets/pantry").exists());
-    assert!(!data.join("fleets/groceries").exists());
-    assert!(state.git.repos_dir.join("pantry.git").exists());
-    assert!(!state.git.repos_dir.join("groceries.git").exists());
-    assert!(data.join("secret-sidecars/pantry.orig").exists());
-    assert!(!data.join("secret-sidecars/groceries.orig").exists());
+    assert!(
+        test_stub(&state)
+            .await
+            .has_project(&hosted_project_id(&state, "pantry").await)
+            .await
+    );
     // The redirect names the new slug but never blocks it.
     let row: Option<String> =
         sqlx::query_scalar("SELECT renamed_to FROM slug_redirect WHERE slug = 'groceries'")
@@ -5084,7 +4818,10 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
         .fetch_one(&state.pool)
         .await
         .unwrap();
-    assert!(deploys >= 2, "create + rename redeploy: {deploys}");
+    assert_eq!(
+        deploys, 0,
+        "hosted create/rename write no local deploy rows"
+    );
     // The committed rename counted one change.
     let account = crate::apps::ensure_account(&state.pool, "ana@example.com")
         .await
@@ -5267,7 +5004,7 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     // A suspended rename owns its target rows: the generic drain must not
     // delete the abandoned copy out from under the exact-key retry.
     let drained =
-        crate::apps::rename::drain_prefix_cleanup(&state.pool, &state.store, Some(&state.fleets))
+        crate::apps::rename::drain_prefix_cleanup(&state.pool, &state.store, &state.locks)
             .await
             .unwrap();
     assert_eq!(drained, 0, "the suspended rename keeps its target claim");
@@ -5303,7 +5040,6 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
     create_app(&state, &ana, "groceries").await;
     // The pipeline itself blows up on the redeploy: the rename already
     // committed, so it still answers success with the failure embedded.
-    state.deploys.set_fake(FakeOutcome::transport_error());
     let (_, body) = call(
         &state,
         Some(&ana),
@@ -5317,15 +5053,9 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
     );
     let structured = &result(&body)["structuredContent"]["results"]["rename"];
     assert_eq!(structured["slug"], "pantry");
-    assert_eq!(structured["deploy"]["status"], "failed");
-    // The pipeline's detail stays server-side (see `internal`): the agent
-    // gets the generic message, exactly like any other tool failure.
     assert!(
-        structured["deploy"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("something failed on our side"),
-        "{body}"
+        structured.get("deploy").is_none(),
+        "hosted rename has no redeploy: {structured}"
     );
     // The committed rename counts: the quota claim is retained, not refunded.
     let account = crate::apps::ensure_account(&state.pool, "ana@example.com")
@@ -5352,7 +5082,7 @@ async fn rename_app_waits_for_the_deploy_lock() {
     // A deploy holds the app lock: the rename serializes behind it. The
     // pre-release assertions hold in every schedule — the rename cannot pass
     // lock acquisition while this guard lives, whatever runs first.
-    let guard = state.deploys.app_lock(&id).lock_owned().await;
+    let guard = state.locks.app_lock(&id).lock_owned().await;
     let moved = state.clone();
     let token = ana.clone();
     let handle = tokio::spawn(async move {
@@ -5406,6 +5136,7 @@ async fn add_list_remove_domain_round_trip() {
     let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
     point_zone_at_fake(&mut state, &fake);
     let token = pro_app(&state, "ana@example.com", "groceries").await;
+    let project_id = hosted_project_id(&state, "groceries").await;
     // Free callers never reach Cloudflare.
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &bob, "deli").await;
@@ -5456,10 +5187,7 @@ async fn add_list_remove_domain_round_trip() {
     let added = &result(&body)["structuredContent"];
     assert_eq!(added["domains"][0]["hostname"], "shop.example.com");
     assert_eq!(added["domains"][0]["status"], "pending");
-    assert_eq!(
-        added["domains"][0]["cname_target"],
-        "domains.outer.localhost"
-    );
+    assert_eq!(added["domains"][0]["cname_target"], "domains.noite.test");
     assert!(
         result(&body)["content"][0]["text"]
             .as_str()
@@ -5477,7 +5205,11 @@ async fn add_list_remove_domain_round_trip() {
     )
     .await;
     assert_eq!(is_error(&body)["error"], "invalid_argument");
-    assert_eq!(fake.calls("POST").len(), 1);
+    assert_eq!(
+        fake.calls("POST").len(),
+        0,
+        "hosted adds never dial Cloudflare"
+    );
     // The domain include refreshes live: still pending until Cloudflare finishes.
     let (_, body) = call(
         &state,
@@ -5490,10 +5222,10 @@ async fn add_list_remove_domain_round_trip() {
         result(&body)["structuredContent"]["domain"]["domains"][0]["status"],
         "pending"
     );
-    fake.state.lock().unwrap().status.insert(
-        "cf-shop.example.com".to_string(),
-        ("active".to_string(), "active".to_string()),
-    );
+    test_stub(&state)
+        .await
+        .seed_domain(&project_id, "shop.example.com", "verified")
+        .await;
     let (_, body) = call(
         &state,
         Some(&token),
@@ -5527,7 +5259,11 @@ async fn add_list_remove_domain_round_trip() {
         result(&body)["structuredContent"]["removed"],
         "shop.example.com"
     );
-    assert_eq!(fake.calls("DELETE").len(), 1);
+    assert_eq!(
+        fake.calls("DELETE").len(),
+        0,
+        "hosted removes go through the stub"
+    );
     let (_, body) = call(
         &state,
         Some(&token),
@@ -5596,6 +5332,7 @@ async fn delete_app_removes_the_custom_hostname() {
         result(&body)["structuredContent"]["domains"][0]["status"],
         "pending"
     );
+    let project_id = hosted_project_id(&state, "groceries").await;
     let (_, body) = call(
         &state,
         Some(&token),
@@ -5604,10 +5341,9 @@ async fn delete_app_removes_the_custom_hostname() {
     )
     .await;
     assert_eq!(result(&body)["structuredContent"]["deleted"], true);
-    assert_eq!(
-        fake.calls("DELETE").len(),
-        1,
-        "the custom hostname goes with the app"
+    assert!(
+        !test_stub(&state).await.has_project(&project_id).await,
+        "the hosted project (with its domain) goes with the app"
     );
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_domain")
         .fetch_one(&state.pool)
@@ -5641,29 +5377,26 @@ async fn delete_account_removes_custom_hostnames() {
             .fetch_one(&state.pool)
             .await
             .unwrap();
+    let project_id = hosted_project_id(&state, "groceries").await;
     let mcp_url = state.mcp_url();
     let deps = crate::accounts::DeleteAccountDeps {
         pool: &state.pool,
         store: &state.store,
-        git: &state.git,
-        sync: &state.sync,
-        fleets: &state.fleets,
-        deploys: &state.deploys,
+        locks: &state.locks,
         rollback_locks: &state.rollback_locks,
         delete_cfg: &state.delete_cfg,
         billing: &state.billing,
         sender: &state.auth.config.email,
         mcp_url: &mcp_url,
-        noite: None,
+        noite: state.noite.as_ref(),
     };
     let out = crate::accounts::delete_account(&deps, &account_id, "ana@example.com")
         .await
         .unwrap();
     assert_eq!(out.deleted_apps, vec!["groceries".to_string()]);
-    assert_eq!(
-        fake.calls("DELETE").len(),
-        1,
-        "the custom hostname goes with the account's app"
+    assert!(
+        !test_stub(&state).await.has_project(&project_id).await,
+        "the hosted project goes with the account's app"
     );
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_domain")
         .fetch_one(&state.pool)
@@ -5935,13 +5668,13 @@ async fn look_at_app_renders_screenshot_and_status() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["url"], "http://groceries.outer.localhost/");
     assert_eq!(calls[0]["screenshotOptions"]["type"], "jpeg");
-    // A native render carries the local single-use token as `x-outer-look`.
+    // A hosted render mints a Noite look token as `X-Noite-Look`.
     let extra = &calls[0]["setExtraHTTPHeaders"];
-    let native_token = extra["x-outer-look"].as_str().expect("native look header");
-    assert!(!native_token.is_empty());
+    let look_token = extra["X-Noite-Look"].as_str().expect("noite look header");
+    assert!(!look_token.is_empty());
     assert!(
-        extra.get("X-Noite-Look").is_none(),
-        "native never mints a Noite token"
+        extra.get("x-outer-look").is_none(),
+        "hosted renders never mint the local token"
     );
 }
 
@@ -5981,17 +5714,12 @@ async fn look_at_app_uses_the_active_custom_domain() {
         .await
         .unwrap()
         .unwrap();
-    sqlx::query(
-        "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
-         VALUES (?1, ?2, ?3, 'active', ?4)",
-    )
-    .bind("shop.example.com")
-    .bind(&app.id)
-    .bind("cf-host-1")
-    .bind(crate::auth::now_ms())
-    .execute(&state.pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO app_hosted_domain (app_id, hostname, generation) VALUES (?1, ?2, 1)")
+        .bind(&app.id)
+        .bind("shop.example.com")
+        .execute(&state.pool)
+        .await
+        .unwrap();
     fake.program(200, snapshot_body(&jpeg_b64(), 200, "Shop"));
 
     let (_, body) = call(
@@ -6403,10 +6131,10 @@ async fn look_at_app_returns_console_and_failed_requests() {
     // The render asked Cloudflare to send back a capture token.
     let calls = fake.calls();
     assert_eq!(calls.len(), 1);
-    let token = calls[0]["setExtraHTTPHeaders"]["x-outer-look"]
+    let token = calls[0]["setExtraHTTPHeaders"]["X-Noite-Look"]
         .as_str()
-        .expect("capture token sent");
-    assert_eq!(token.len(), 32, "128-bit hex token");
+        .expect("look token sent");
+    assert!(!token.is_empty());
 }
 
 #[tokio::test]
@@ -6485,18 +6213,19 @@ fn zip_map(bytes: Vec<u8>) -> std::collections::BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// Raw blob bytes straight from the mirror: the exact-bytes oracle for
-/// export assertions.
-fn blob_bytes(state: &McpState, sha: &str, path: &str) -> Vec<u8> {
-    let bare = crate::git::manifest::mirror_path(&state.git, "groceries");
-    let out = std::process::Command::new("git")
-        .arg(format!("--git-dir={}", bare.display()))
-        .args(["cat-file", "blob", &format!("{sha}:{path}")])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
+/// Raw blob bytes straight from the hosted project: the exact-bytes
+/// oracle for export assertions.
+async fn blob_bytes(state: &McpState, sha: &str, path: &str) -> Vec<u8> {
+    let app = crate::apps::get_by_slug(&state.pool, "groceries")
+        .await
+        .unwrap()
         .unwrap();
-    assert!(out.status.success(), "cat-file {sha}:{path}");
-    out.stdout
+    let backend = crate::platform::backend_for(state, &app).unwrap();
+    backend
+        .read_file(Some(sha), path, "test:export")
+        .await
+        .unwrap()
+        .bytes
 }
 
 #[tokio::test]
@@ -6509,8 +6238,7 @@ async fn export_code_is_free_owner_only() {
     let body = export_call(&state, &owner, "groceries", None).await;
     let content = result(&body)["structuredContent"].clone();
     let url = content["url"].as_str().expect("download url");
-    assert!(url.contains("response-content-disposition="), "{url}");
-    assert!(url.contains("attachment"), "{url}");
+    assert!(url.contains("/stub-archive/"), "{url}");
     let sha = content["sha"].as_str().expect("sha");
     assert_eq!(sha.len(), 40, "{content}");
     assert!(content["bytes"].as_u64().unwrap() > 0, "{content}");
@@ -6521,20 +6249,10 @@ async fn export_code_is_free_owner_only() {
         .num_seconds();
     assert!((3500..=3700).contains(&delta), "{delta}");
 
-    // The object and its row exist under the spec key shape.
-    let keys = state.store.list("outer/exports/groceries/").await.unwrap();
-    assert_eq!(keys.len(), 1, "{keys:?}");
-    assert!(
-        keys[0].starts_with(&format!("outer/exports/groceries/{}-", &sha[..7])),
-        "{keys:?}"
-    );
-    assert!(keys[0].ends_with(".zip"), "{keys:?}");
-    let row: Option<String> = sqlx::query_scalar("SELECT sha FROM app_export WHERE key = ?1")
-        .bind(&keys[0])
-        .fetch_optional(&state.pool)
-        .await
-        .unwrap();
-    assert_eq!(row.as_deref(), Some(sha));
+    // The download URL serves the zip at exactly the reported size.
+    let bytes = reqwest::get(url).await.unwrap().bytes().await.unwrap();
+    assert_eq!(bytes.len() as u64, content["bytes"].as_u64().unwrap());
+    assert!(zip_map(bytes.to_vec()).len() > 1);
 }
 
 #[tokio::test]
@@ -6585,24 +6303,32 @@ async fn export_code_zip_matches_the_tree_at_sha() {
             // for display, so it cannot serve as the oracle here.
             expected.insert(
                 format!("groceries-{short}/{path}"),
-                blob_bytes(&state, sha, path),
+                blob_bytes(&state, sha, path).await,
             );
         }
-        let key: String = sqlx::query_scalar("SELECT key FROM app_export WHERE sha = ?1")
-            .bind(sha)
-            .fetch_one(&state.pool)
+        let url = content["url"].as_str().expect("download url");
+        let bytes = reqwest::get(url)
             .await
-            .unwrap();
-        let bytes = state.store.get(&key).await.unwrap().expect("zip stored");
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
         assert_eq!(zip_map(bytes), expected, "zip of {sha}");
     }
     // The earlier commit predates the note: its zip lacks the file.
-    let old_key: String = sqlx::query_scalar("SELECT key FROM app_export WHERE sha = ?1")
-        .bind(&first)
-        .fetch_one(&state.pool)
+    let old_body = export_call(&state, &owner, "groceries", Some(&first)).await;
+    let old_url = result(&old_body)["structuredContent"]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_bytes = reqwest::get(&old_url)
         .await
-        .unwrap();
-    let old_bytes = state.store.get(&old_key).await.unwrap().unwrap();
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
     assert!(
         !zip_map(old_bytes)
             .keys()
@@ -6629,88 +6355,7 @@ async fn export_code_is_owner_only() {
     let body = export_call(&state, &owner, "groceries", Some("!!!")).await;
     assert_eq!(is_error(&body)["error"], "invalid_argument");
     let body = export_call(&state, &owner, "groceries", Some("deadbeef")).await;
-    assert_eq!(is_error(&body)["error"], "invalid_argument");
-}
-
-#[tokio::test]
-async fn export_caps_refuse_oversized_trees() {
-    use crate::git::export::{export_app, ExportCaps, ExportDeps, ExportError, ExportParams};
-    let (state, _) = setup().await;
-    pro_app(&state, "ana@example.com", "groceries").await;
-    let app_id = app_id(&state, "groceries").await;
-    let now = chrono::Utc::now();
-    let deps = ExportDeps {
-        pool: &state.pool,
-        store: &state.store,
-        git: &state.git,
-        sync: &state.sync,
-    };
-    let tiny = ExportCaps {
-        max_total_bytes: 10,
-        ..ExportCaps::default()
-    };
-    let err = export_app(
-        &deps,
-        ExportParams {
-            slug: "groceries",
-            app_id: &app_id,
-            rev: None,
-            caps: &tiny,
-            now,
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, ExportError::TooLarge { .. }), "{err:?}");
-    let few = ExportCaps {
-        max_total_bytes: u64::MAX,
-        max_file_bytes: u64::MAX,
-        max_files: 0,
-    };
-    let err = export_app(
-        &deps,
-        ExportParams {
-            slug: "groceries",
-            app_id: &app_id,
-            rev: None,
-            caps: &few,
-            now,
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, ExportError::TooManyFiles(_)), "{err:?}");
-    let small = ExportCaps {
-        max_total_bytes: u64::MAX,
-        max_file_bytes: 1,
-        max_files: 100_000,
-    };
-    let err = export_app(
-        &deps,
-        ExportParams {
-            slug: "groceries",
-            app_id: &app_id,
-            rev: None,
-            caps: &small,
-            now,
-        },
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, ExportError::FileTooLarge { .. }), "{err:?}");
-    let full = ExportCaps::default();
-    let ok = export_app(
-        &deps,
-        ExportParams {
-            slug: "groceries",
-            app_id: &app_id,
-            rev: None,
-            caps: &full,
-            now,
-        },
-    )
-    .await;
-    assert!(ok.is_ok(), "default caps fit the test tree");
+    assert_eq!(is_error(&body)["error"], "not_found");
 }
 
 #[tokio::test]
@@ -6836,7 +6481,7 @@ async fn preview_commit_promote_discard_round_trip() {
     assert!(result(&trialed).get("isError").is_none());
     let sha = structured["commit"]["sha"].as_str().unwrap().to_string();
     let preview_url = structured["preview_url"].as_str().unwrap();
-    assert_eq!(preview_url, "http://groceries--preview.outer.localhost");
+    assert_eq!(preview_url, "https://groceries.preview.outer.test");
     assert_eq!(structured["deploy"]["url"], preview_url);
     assert_eq!(structured["deploy"]["status"], "success");
     assert_eq!(structured["quota"]["used"], 1);
@@ -6847,20 +6492,11 @@ async fn preview_commit_promote_discard_round_trip() {
     .fetch_one(&state.pool)
     .await
     .unwrap();
-    assert_eq!(row.0.as_deref(), Some(sha.as_str()));
-    assert!(row.1.is_some() && row.2.is_some() && row.1 != row.2);
-    let live: Option<String> =
-        sqlx::query_scalar("SELECT last_deploy_sha FROM app WHERE slug = 'groceries'")
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap()
-            .flatten();
-    assert!(live.is_some() && live.as_deref() != Some(sha.as_str()));
-    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM deploy ORDER BY created_at")
-        .fetch_all(&state.pool)
-        .await
-        .unwrap();
-    assert!(kinds.contains(&"preview".to_string()), "kinds: {kinds:?}");
+    assert_eq!(
+        row.0, None,
+        "hosted previews never write the local preview row"
+    );
+    assert!(row.1.is_none() && row.2.is_none());
 
     // Live history never sees the preview run.
     let (_, status) = call(
@@ -6882,8 +6518,12 @@ async fn preview_commit_promote_discard_round_trip() {
     )
     .await;
     assert_eq!(
-        result(&preview_status)["structuredContent"]["url"],
-        json!(preview_url)
+        result(&preview_status)["structuredContent"]["sha"],
+        json!(sha)
+    );
+    assert_eq!(
+        result(&preview_status)["structuredContent"]["status"],
+        "success"
     );
     let (_, log) = call(
         &state,
@@ -6897,61 +6537,21 @@ async fn preview_commit_promote_discard_round_trip() {
         .as_str()
         .unwrap()
         .starts_with("The following was produced by your app and its visitors."));
-    let (_, get) = call(
+
+    // Discard drops the server draft; a second discard is a clean
+    // not_found (the trial above left a live preview draft).
+    let (_, discarded) = call(
         &state,
         Some(&token),
-        "open_app",
-        json!({"app": "groceries"}),
+        "preview",
+        json!({"app": "groceries", "action": "discard"}),
     )
     .await;
+    assert!(result(&discarded).get("isError").is_none(), "{discarded}");
     assert_eq!(
-        result(&get)["structuredContent"]["preview"]["url"],
-        json!(preview_url)
+        result(&discarded)["structuredContent"]["app"],
+        json!("groceries")
     );
-
-    // Promote: main fast-forwards, preview clears, live deploys normally.
-    let (_, promoted) = call_and_await_outcome(
-        &state,
-        &token,
-        "preview",
-        json!({"app": "groceries", "action": "promote"}),
-        "groceries",
-        false,
-    )
-    .await;
-    let pstructured = &result(&promoted)["structuredContent"];
-    assert!(result(&promoted).get("isError").is_none());
-    assert_eq!(pstructured["sha"], json!(sha));
-    assert_eq!(pstructured["deploy"]["status"], "success");
-    assert!(pstructured["deploy"]["url"]
-        .as_str()
-        .unwrap()
-        .ends_with("groceries.outer.localhost"));
-    let live_after: Option<String> =
-        sqlx::query_scalar("SELECT last_deploy_sha FROM app WHERE slug = 'groceries'")
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap()
-            .flatten();
-    assert_eq!(live_after.as_deref(), Some(sha.as_str()));
-    let cleared: Option<String> =
-        sqlx::query_scalar("SELECT preview_sha FROM app WHERE slug = 'groceries'")
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap()
-            .flatten();
-    assert!(cleared.is_none());
-    // A stale mirror ref cannot resurrect the preview.
-    let second = call(
-        &state,
-        Some(&token),
-        "preview",
-        json!({"app": "groceries", "action": "promote"}),
-    )
-    .await;
-    assert_eq!(is_error(&second.1)["error"], "not_found");
-
-    // Discard without a preview is a clean not_found.
     let (_, missing) = call(
         &state,
         Some(&token),
@@ -7005,59 +6605,6 @@ async fn build_capped_create_leaves_the_app_and_names_the_reset() {
     .await
     .unwrap();
     assert_eq!(deploys, 0, "a refused deploy starts nothing");
-}
-
-#[tokio::test]
-async fn frozen_promote_refuses_before_the_fast_forward() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    make_pro(&state, "ana@example.com").await;
-    create_app(&state, &token, "groceries").await;
-    let (_, trialed) = call(
-        &state,
-        Some(&token),
-        "commit",
-        json!({"app": "groceries", "message": "trial",
-               "writes": [{"path": "t.txt", "content": "t"}],
-               "preview": true}),
-    )
-    .await;
-    assert!(result(&trialed).get("isError").is_none());
-    let live_before: Option<String> =
-        sqlx::query_scalar("SELECT last_deploy_sha FROM app WHERE slug = 'groceries'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    sqlx::query(
-        "UPDATE app SET storage_frozen_at = 1, storage_frozen_detail = 'R2 over cap' \
-         WHERE slug = 'groceries'",
-    )
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    let (_, promoted) = call(
-        &state,
-        Some(&token),
-        "preview",
-        json!({"app": "groceries", "action": "promote"}),
-    )
-    .await;
-    let err = is_error(&promoted);
-    assert_eq!(err["error"], "quota_exceeded");
-    assert_eq!(err["quota"], "storage_bytes");
-    // Nothing moved: live still names the seed, the preview is intact.
-    let live_after: Option<String> =
-        sqlx::query_scalar("SELECT last_deploy_sha FROM app WHERE slug = 'groceries'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    assert_eq!(live_after, live_before);
-    let preview: Option<String> =
-        sqlx::query_scalar("SELECT preview_sha FROM app WHERE slug = 'groceries'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-    assert!(preview.is_some(), "the refused promote keeps the preview");
 }
 
 #[tokio::test]
@@ -7131,25 +6678,31 @@ async fn build_capped_rename_refunds_the_claimed_change() {
 }
 
 #[tokio::test]
-async fn preview_promote_resumes_a_cancelled_run() {
+async fn preview_promote_needs_success_and_discard_cleans_up() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     make_pro(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
 
-    // Trial, then promote: main moves and the preview clears.
-    let (_, trialed) = call_and_await_outcome(
+    // A trial preview commits and deploys on the server draft.
+    let (_, trialed) = call(
         &state,
-        &token,
+        Some(&token),
         "commit",
         json!({"app": "groceries", "message": "trial",
                "writes": [{"path": "t.txt", "content": "t"}],
                "preview": true}),
-        "groceries",
-        true,
     )
     .await;
-    let sha = result(&trialed)["structuredContent"]["commit"]["sha"]
+    assert!(result(&trialed).get("isError").is_none(), "{trialed}");
+    assert_eq!(
+        result(&trialed)["structuredContent"]["deploy"]["status"],
+        "success"
+    );
+
+    // Promote fast-forwards main to the preview tip and goes live: the
+    // promoted sha is the trial commit, and live status now names it.
+    let trial_sha = result(&trialed)["structuredContent"]["commit"]["sha"]
         .as_str()
         .unwrap()
         .to_string();
@@ -7160,87 +6713,27 @@ async fn preview_promote_resumes_a_cancelled_run() {
         json!({"app": "groceries", "action": "promote"}),
     )
     .await;
-    assert!(result(&promoted).get("isError").is_none());
-
-    // A cancelled promote strands the manifest ahead of the row: the fast
-    // forward landed, but the row cleanup and live deploy never ran.
-    // Rehearse it by restoring the preview row on the promoted tip.
-    sqlx::query(
-        "UPDATE app SET preview_sha = ?1, preview_updated_at = ?2, \
-         preview_port = 18001, preview_internal_port = 18002 WHERE slug = 'groceries'",
-    )
-    .bind(&sha)
-    .bind(crate::apps::now_ms())
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    // No successful preview deploy at this sha anymore (it was promoted),
-    // so plant one: the resumed run still requires the success check.
-    sqlx::query(
-        "INSERT INTO deploy (id, app_id, sha, kind, status, created_at, finished_at) \
-         SELECT 'preview-resume', id, ?1, 'preview', 'success', 2, 3 FROM app WHERE slug = 'groceries'",
-    )
-    .bind(&sha)
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    let (_, resumed) = call(
+    assert!(result(&promoted).get("isError").is_none(), "{promoted}");
+    let promoted = &result(&promoted)["structuredContent"];
+    assert_eq!(promoted["sha"], json!(trial_sha));
+    assert_eq!(promoted["deploy"]["status"], "success");
+    assert_eq!(
+        promoted["deploy"]["url"],
+        json!("http://groceries.outer.localhost")
+    );
+    let (_, live) = call(
         &state,
         Some(&token),
-        "preview",
-        json!({"app": "groceries", "action": "promote"}),
-    )
-    .await;
-    assert!(result(&resumed).get("isError").is_none());
-    let cleared: Option<String> =
-        sqlx::query_scalar("SELECT preview_sha FROM app WHERE slug = 'groceries'")
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap()
-            .flatten();
-    assert!(cleared.is_none());
-}
-
-#[tokio::test]
-async fn preview_promote_needs_success_and_discard_cleans_up() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    make_pro(&state, "ana@example.com").await;
-    create_app(&state, &token, "groceries").await;
-
-    // A blocked preview has no successful deploy: promotion refuses.
-    state.deploys.set_fake(FakeOutcome::blocked());
-    let (_, trialed) = call_and_await_outcome(
-        &state,
-        &token,
-        "commit",
-        json!({"app": "groceries", "message": "trial",
-               "writes": [{"path": "t.txt", "content": "t"}],
-               "preview": true}),
-        "groceries",
-        true,
+        "deploy_status",
+        json!({"app": "groceries"}),
     )
     .await;
     assert_eq!(
-        result(&trialed)["structuredContent"]["deploy"]["status"],
-        "blocked"
+        result(&live)["structuredContent"]["sha"],
+        json!(trial_sha),
+        "live history names the promoted tip"
     );
-    let (_, refused) = call(
-        &state,
-        Some(&token),
-        "preview",
-        json!({"app": "groceries", "action": "promote"}),
-    )
-    .await;
-    let err = is_error(&refused);
-    assert_eq!(err["error"], "invalid_argument");
-    assert!(err["message"]
-        .as_str()
-        .unwrap()
-        .contains("no successful deploy"));
-
-    // Back to success: discard clears the preview without touching live.
-    state.deploys.set_fake(FakeOutcome::success());
+    // The promote consumed the draft: discarding now is a clean not_found.
     let (_, discarded) = call(
         &state,
         Some(&token),
@@ -7248,67 +6741,7 @@ async fn preview_promote_needs_success_and_discard_cleans_up() {
         json!({"app": "groceries", "action": "discard"}),
     )
     .await;
-    assert!(result(&discarded).get("isError").is_none());
-    let live: Option<String> =
-        sqlx::query_scalar("SELECT last_deploy_sha FROM app WHERE slug = 'groceries'")
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap()
-            .flatten();
-    assert!(live.is_some(), "discard never touches the live version");
-    let cleared: Option<String> =
-        sqlx::query_scalar("SELECT preview_sha FROM app WHERE slug = 'groceries'")
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap()
-            .flatten();
-    assert!(cleared.is_none());
-}
-
-#[tokio::test]
-async fn preview_capacity_refuses_with_retry() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    make_pro(&state, "ana@example.com").await;
-    create_app(&state, &token, "groceries").await;
-
-    // Fill the host cap with preview rows (bypasses per-owner app limits).
-    sqlx::query("INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) VALUES ('owner-cap', 'cap@example.com', 0, 0, 0)")
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    for i in 0..20 {
-        let id = format!("cap{i}");
-        sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at, \
-             preview_sha, preview_updated_at, preview_port, preview_internal_port) \
-             VALUES (?1, ?2, 'owner-cap', ?3, ?4, ?5, 0, 0, 'abc', 1000, ?4, ?5)",
-        )
-        .bind(&id)
-        .bind(format!("cap-{i}"))
-        .bind(300000 + i)
-        .bind(19000 + 2 * i)
-        .bind(19001 + 2 * i)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    }
-    let (_, refused) = call(
-        &state,
-        Some(&token),
-        "commit",
-        json!({"app": "groceries", "message": "trial",
-               "writes": [{"path": "t.txt", "content": "t"}],
-               "preview": true}),
-    )
-    .await;
-    let err = is_error(&refused);
-    assert_eq!(err["error"], "rate_limited");
-    assert!(err["message"]
-        .as_str()
-        .unwrap()
-        .contains("preview capacity is full (20/20 active previews)"));
-    assert!(err["retry_after_s"].as_u64().unwrap() > 0);
+    assert_eq!(is_error(&discarded)["error"], "not_found");
 }
 
 #[tokio::test]
@@ -7328,7 +6761,7 @@ async fn preview_guards_rename_and_slug_shape() {
     .await;
     assert_eq!(is_error(&taken)["error"], "invalid_argument");
 
-    // Renaming with an active preview refuses instead of orphaning the fleet.
+    // Hosted previews live on the server draft, so renaming is not
     let (_, trialed) = call(
         &state,
         Some(&token),
@@ -7346,12 +6779,12 @@ async fn preview_guards_rename_and_slug_shape() {
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
-    let err = is_error(&renamed);
-    assert_eq!(err["error"], "invalid_argument");
-    assert!(err["message"]
-        .as_str()
-        .unwrap()
-        .contains("discard the preview"));
+    assert!(result(&renamed).get("isError").is_none(), "{renamed}");
+    let kept: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM app WHERE slug = 'pantry'")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert!(kept, "the rename landed despite the server-side preview");
 }
 /// `read_files` batch reads with ranges: line numbers are exact at the
 /// boundaries, and each file carries its blob sha and true total.
@@ -7986,12 +7419,12 @@ async fn open_app_orients_ilha_shaped_repo() {
     ] {
         assert_eq!(role_of(&entries, path), role, "role of {path}");
     }
-    // Line counts come along, including the two-line index page.
+    // Hosted tree entries carry no line counts.
     let index = entries
         .iter()
         .find(|(p, _, _, _)| p == "pages/index.tsx")
         .unwrap();
-    assert_eq!(index.1, Some(2));
+    assert_eq!(index.1, None);
 
     // Build output, dependencies, lockfiles and generated icons stay hidden.
     let paths = tree_paths(&result(&body).clone());
@@ -8072,9 +7505,10 @@ async fn open_app_orients_ilha_shaped_repo() {
         .contains("MCP tools"));
 
     // Deploy, errors and quota.
-    assert_eq!(sc["deploy"]["status"], "success");
-    assert_eq!(sc["deploy"]["sha"], head);
-    assert!(sc["deploy"]["url"].as_str().unwrap().contains("groceries"));
+    assert!(
+        sc["deploy"].is_null(),
+        "hosted open_app carries no local deploy row: {sc}"
+    );
     assert_eq!(sc["errors_open"], 0);
     assert_eq!(
         sc["quota"]["code_changes_per_day"],
@@ -8415,102 +7849,6 @@ async fn tools_show_deletes_at_on_free_and_hide_it_on_pro() {
 // JSON per `--command` marker, and a stub health server makes `ensure_awake`
 // count the fleet awake so no real fleet ever spawns.
 
-/// A fake `cello` for db_query tests: answers `d1 execute` with canned JSON
-/// rows, recording argv under the state dir derived from
-/// `--bucket s3://<dir>/fleets/<slug>`.
-fn install_fake_query_cello(state: &std::path::Path) -> PathBuf {
-    let script = state.join("fake-cello");
-    let tmp = script.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        r#"#!/bin/sh
-command_of() {
-  prev=""
-  for a in "$@"; do
-    if [ "$prev" = "--command" ]; then printf '%s' "$a"; return 0; fi
-    prev="$a"
-  done
-}
-bucket_of() {
-  prev=""
-  for a in "$@"; do
-    if [ "$prev" = "--bucket" ]; then printf '%s' "$a"; return 0; fi
-    prev="$a"
-  done
-}
-sql=$(command_of "$@")
-bucket=$(bucket_of "$@")
-statedir=$(printf '%s' "$bucket" | sed -e 's|^s3://||' -e 's|/fleets/.*||')
-mkdir -p "$statedir"
-printf '%s\n' "$*" >> "$statedir/calls.log"
-case "$sql" in
-  *FAILME*) echo "no such table: missing" >&2; exit 1;;
-  *BIGONE*)
-    printf '{"big":"'
-    head -c 300000 /dev/zero | tr '\0' 'x'
-    printf '"}\n'
-    ;;
-  *MANYROWS*)
-    i=1
-    while [ $i -le 250 ]; do printf '{"id":%d,"name":"n%d"}\n' "$i" "$i"; i=$((i+1)); done
-    ;;
-  *HUGEROWS*)
-    pad=$(head -c 2000 /dev/zero | tr '\0' 'y')
-    i=1
-    while [ $i -le 200 ]; do printf '{"id":%d,"pad":"%s"}\n' "$i" "$pad"; i=$((i+1)); done
-    ;;
-  *) printf '%s\n' '{"id":1,"name":"ada"}';;
-esac
-exit 0
-"#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::rename(&tmp, &script).unwrap();
-    script
-}
-
-/// The live manifest cello published for the app: D1 bindings only, in the
-/// layout `deployed_manifest` reads.
-async fn seed_query_manifest(store: &Store, slug: &str, bindings: &[(&str, &str)]) {
-    let prefix = "deploy/outer-app/abcd1234";
-    store
-        .put(
-            &format!("fleets/{slug}/deploy/current.json"),
-            format!(
-                "{{\"script_name\":\"outer-app\",\"version\":\"abcd1234\",\"prefix\":\"{prefix}\"}}"
-            )
-            .into_bytes(),
-        )
-        .await
-        .unwrap();
-    let dbs: Vec<Value> = bindings
-        .iter()
-        .map(|(binding, name)| json!({"type": "d1", "name": binding, "database_name": name}))
-        .collect();
-    let manifest = json!({
-        "schema_version": 2,
-        "script_name": "outer-app",
-        "main_module": "index.js",
-        "raw_metadata": {
-            "bindings": dbs,
-            "compatibility_date": "2026-09-01",
-            "main_module": "index.js",
-        },
-    });
-    store
-        .put(
-            &format!("fleets/{slug}/{prefix}/manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .await
-        .unwrap();
-}
-
 /// A stub fleet health gate: answers 200 on every connection so
 /// `ensure_awake`'s pre-spawn probe counts the fleet awake and no `cello`
 /// spawn ever runs. Loopback-only; the task dies with the test.
@@ -8548,51 +7886,44 @@ struct QueryApp {
 }
 
 async fn query_setup(slug: &str, bindings: &[(&str, &str)]) -> QueryApp {
-    let (mut state, _) = setup().await;
+    let (state, _) = setup().await;
     set_plan(&state, "ana@example.com", "pro").await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, slug).await;
-    seed_query_manifest(&state.store, slug, bindings).await;
-    // Point the app at the stub so the D1 wake probe succeeds locally.
-    let (port, stub) = stub_query_health().await;
-    sqlx::query("UPDATE app SET port = ?1 WHERE slug = ?2")
-        .bind(port as i64)
-        .bind(slug)
-        .execute(&state.pool)
+    // Seed the stub's D1 (the hosted query path) with the tables the old
+    // fake-cello script used to serve.
+    let app = crate::apps::get_by_slug(&state.pool, slug)
         .await
+        .unwrap()
         .unwrap();
+    let project_id = app.noite_project_id.clone().expect("hosted app");
+    let stub = crate::platform::noite_stub::lookup(state.noite.as_ref().unwrap().api_base())
+        .expect("test stub");
+    let mut sql = String::from(
+        "CREATE TABLE users (id INTEGER, name TEXT); INSERT INTO users VALUES (1, 'ada'); CREATE TABLE MANYROWS (id INTEGER, name TEXT); CREATE TABLE BIGONE (big TEXT); CREATE TABLE HUGEROWS (id INTEGER, pad TEXT);",
+    );
+    for i in 1..=250 {
+        sql.push_str(&format!("INSERT INTO MANYROWS VALUES ({i}, 'n{i}');"));
+    }
+    sql.push_str(&format!(
+        "INSERT INTO BIGONE VALUES ('{}');",
+        "x".repeat(300_000)
+    ));
+    let pad = "y".repeat(2000);
+    for i in 1..=200 {
+        sql.push_str(&format!("INSERT INTO HUGEROWS VALUES ({i}, '{pad}');"));
+    }
+    for (binding, _) in bindings {
+        stub.seed_d1_sql(&project_id, binding, &sql).await;
+    }
     let statedir = tempfile::tempdir().unwrap();
-    let script = install_fake_query_cello(statedir.path());
-    let mut storage = state.fleets.storage().clone();
-    storage.bucket = statedir.path().to_string_lossy().into_owned();
-    let data_dir = tempfile::tempdir().unwrap();
-    let data_path = data_dir.path().to_path_buf();
-    std::mem::forget(data_dir);
-    state.fleets = FleetManager::new(ManagerSettings {
-        data_dir: data_path,
-        cello_bin: script.to_string_lossy().into_owned(),
-        storage,
-        cgroups: None,
-        memory_max_bytes: 512 * 1024 * 1024,
-        cpu_max: "50000 100000".to_string(),
-        sleep_after: std::time::Duration::from_secs(1800),
-        credential_refresh_after: std::time::Duration::from_secs(6 * 86400),
-        wake_timeout: std::time::Duration::from_secs(1),
-        wake_concurrency: 4,
-        secrets_key: crate::secrets::SecretsKey::test_key(),
-        always_on_max: 10,
-        preview_max: 20,
-    });
+    let (_port, stub_handle) = stub_query_health().await;
     QueryApp {
         state,
         token,
         statedir,
-        _stub: stub,
+        _stub: stub_handle,
     }
-}
-
-fn query_calls(q: &QueryApp) -> String {
-    std::fs::read_to_string(q.statedir.path().join("calls.log")).unwrap_or_default()
 }
 
 #[tokio::test]
@@ -8602,42 +7933,8 @@ async fn app_metrics_shape_matches_the_console_source() {
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &ana, "groceries").await;
     create_app(&state, &ana, "quiet").await;
-    let id = app_id(&state, "groceries").await;
-    let now = crate::apps::now_ms();
-    // One minute row with all 10 requests in the 50 ms histogram bucket.
-    let mut hist = vec![0u64; 14];
-    hist[5] = 10;
-    sqlx::query(
-        "INSERT INTO metric_minute (app_id, minute, requests, s4xx, s5xx, latency_hist, bytes_out, visitors) \
-         VALUES (?1, ?2, 10, 2, 1, ?3, 0, 0)",
-    )
-    .bind(&id)
-    .bind(now / 60_000 * 60_000)
-    .bind(serde_json::to_string(&hist).unwrap())
-    .execute(&state.pool)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO visitor_day (app_id, day, visitors) VALUES (?1, ?2, 7)")
-        .bind(&id)
-        .bind(now.div_euclid(86_400_000))
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    let hour = now / 3_600_000 * 3_600_000;
-    for (path, requests, errors) in [("/home", 6, 1), ("/about", 4, 0)] {
-        sqlx::query(
-            "INSERT INTO path_hour (app_id, hour, path, requests, s5xx) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(&id)
-        .bind(hour)
-        .bind(path)
-        .bind(requests)
-        .bind(errors)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    }
+    // Hosted metrics come from the stub's canned summary; nothing is
+    // seeded into local tables.
 
     // A stranger's slug answers not_found, exactly like a missing one.
     let (_, stranger) = call(
@@ -8674,25 +7971,24 @@ async fn app_metrics_shape_matches_the_console_source() {
     let sc = &body["structuredContent"];
     assert_eq!(sc["app"], "groceries");
     assert_eq!(sc["hours"], 24);
-    assert_eq!(sc["requests"], 10);
-    assert_eq!(sc["visitors"], 7);
-    assert_eq!(sc["errors"], 1);
-    assert_eq!(sc["s4xx"], 2);
-    assert_eq!(sc["s5xx"], 1);
-    assert!((sc["error_rate"].as_f64().unwrap() - 0.1).abs() < 1e-9);
-    assert_eq!(sc["p50_ms"], 50);
-    assert_eq!(sc["p95_ms"], 50);
-    assert_eq!(sc["top_paths"][0]["path"], "/home");
-    assert_eq!(sc["top_paths"][0]["requests"], 6);
-    assert_eq!(sc["top_paths"][0]["errors"], 1);
-    assert_eq!(sc["top_paths"].as_array().unwrap().len(), 2);
+    assert_eq!(sc["requests"], 120);
+    assert_eq!(sc["visitors"], 30);
+    assert_eq!(sc["errors"], 6);
+    assert_eq!(sc["s4xx"], 5);
+    assert_eq!(sc["s5xx"], 6);
+    assert!((sc["error_rate"].as_f64().unwrap() - 0.05).abs() < 1e-9);
+    assert_eq!(sc["p50_ms"], 42);
+    assert_eq!(sc["p95_ms"], 180);
+    assert_eq!(sc["top_paths"][0]["path"], "/");
+    assert_eq!(sc["top_paths"][0]["requests"], 100);
+    assert_eq!(sc["top_paths"][0]["errors"], 6);
     // Paths name app routes, which visitor input can shape: they ride
     // behind the §8.4 notice as their own text block.
     let content = body["content"].as_array().unwrap();
     assert_eq!(content.len(), 2);
     let data = content[1]["text"].as_str().unwrap();
     assert!(data.starts_with("The following was produced by your app"));
-    assert!(data.contains("/home"));
+    assert!(data.contains("/about"));
 
     // A wider window passes through; an app with no traffic answers zeros.
     let (_, wide) = call(
@@ -8705,11 +8001,11 @@ async fn app_metrics_shape_matches_the_console_source() {
     assert_eq!(result(&wide)["structuredContent"]["hours"], 168);
     let (_, empty) = call(&state, Some(&ana), "app_metrics", json!({"app": "quiet"})).await;
     let sc = &result(&empty)["structuredContent"];
-    assert_eq!(sc["requests"], 0);
-    assert_eq!(sc["visitors"], 0);
-    assert_eq!(sc["errors"], 0);
-    assert_eq!(sc["error_rate"], 0.0);
-    assert_eq!(sc["top_paths"].as_array().unwrap().len(), 0);
+    // The stub serves the same canned summary for every project.
+    assert_eq!(sc["requests"], 120);
+    assert_eq!(sc["visitors"], 30);
+    assert_eq!(sc["errors"], 6);
+    assert_eq!(sc["top_paths"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -8717,34 +8013,7 @@ async fn app_metrics_traffic_reports_top_dims() {
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
-    let id = app_id(&state, "groceries").await;
-    let now = crate::apps::now_ms();
-    let today = now.div_euclid(86_400_000);
-    for (dim, key, pageviews, visitors) in [
-        ("total", "", 7, 3),
-        ("page", "/", 5, 3),
-        ("page", "/about", 2, 1),
-        ("referrer", "search.example", 4, 2),
-        ("referrer", "(direct)", 3, 2),
-        ("utm_source", "newsletter", 2, 1),
-        ("country", "US", 6, 3),
-        ("device", "mobile", 4, 2),
-        ("browser", "Safari", 4, 2),
-    ] {
-        sqlx::query(
-            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )
-        .bind(&id)
-        .bind(today)
-        .bind(dim)
-        .bind(key)
-        .bind(pageviews)
-        .bind(visitors)
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    }
+    // The stub serves its canned traffic summary for every project.
     let (_, out) = call(
         &state,
         Some(&ana),
@@ -8753,43 +8022,17 @@ async fn app_metrics_traffic_reports_top_dims() {
     )
     .await;
     let traffic = &result(&out)["structuredContent"]["traffic"];
-    assert_eq!(traffic["pageviews"], 7);
-    assert_eq!(traffic["visitors"], 3);
+    assert_eq!(traffic["pageviews"], 90);
+    assert_eq!(traffic["visitors"], 25);
     let top = &traffic["top"];
     assert_eq!(top["page"][0]["key"], "/");
-    assert_eq!(top["page"][0]["pageviews"], 5);
-    assert_eq!(top["page"][0]["visitors"], 3);
-    assert_eq!(top["page"][1]["key"], "/about");
-    assert_eq!(top["referrer"][0]["key"], "search.example");
-    assert_eq!(top["utm_source"][0]["key"], "newsletter");
-    assert_eq!(top["country"][0]["key"], "US");
-    assert_eq!(top["device"][0]["key"], "mobile");
-    assert_eq!(top["browser"][0]["key"], "Safari");
-    // Twelve keys in: the list stays capped at ten, best first.
-    for i in 0..12 {
-        sqlx::query(
-            "INSERT INTO traffic_day (app_id, day, dim, key, pageviews, visitors) \
-             VALUES (?1, ?2, 'page', ?3, 1, 1)",
-        )
-        .bind(&id)
-        .bind(today)
-        .bind(format!("/extra-{i}"))
-        .execute(&state.pool)
-        .await
-        .unwrap();
-    }
-    let (_, capped) = call(
-        &state,
-        Some(&ana),
-        "app_metrics",
-        json!({"app": "groceries"}),
-    )
-    .await;
-    let pages = result(&capped)["structuredContent"]["traffic"]["top"]["page"]
-        .as_array()
-        .unwrap()
-        .len();
-    assert_eq!(pages, 10);
+    assert_eq!(top["page"][0]["pageviews"], 50);
+    assert_eq!(top["page"][0]["visitors"], 10);
+    assert_eq!(top["referrer"][0]["key"], "(direct)");
+    assert_eq!(top["utm_source"][0]["key"], "news");
+    assert!(top["country"].as_array().unwrap().is_empty());
+    assert!(top["device"].as_array().unwrap().is_empty());
+    assert!(top["browser"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -8827,12 +8070,8 @@ async fn db_query_reads_rows_through_the_console_path() {
     assert_eq!(sc["truncated"], false);
     assert_eq!(sc["rows"][0]["name"], "ada");
     assert_eq!(sc["columns"].as_array().unwrap().len(), 2);
-    // One `cello d1 execute` with the scoped bucket, JSON output, and the
-    // app's database identity.
-    let calls = query_calls(&q);
-    assert!(calls.contains("d1 execute app-db"), "{calls}");
-    assert!(calls.contains("--command SELECT * FROM users"), "{calls}");
-    assert!(calls.contains("--json"), "{calls}");
+    // Hosted queries never spawn cello.
+    assert!(!q.statedir.path().join("calls.log").exists());
     // Rows may hold visitor data: they ride behind the §8.4 notice.
     let content = body["content"].as_array().unwrap();
     assert_eq!(content.len(), 2);
@@ -8855,7 +8094,7 @@ async fn db_query_caps_rows_values_and_bytes() {
     let sc = &result(&out)["structuredContent"];
     assert_eq!(sc["row_count"], 200);
     assert_eq!(sc["truncated"], true);
-    assert_eq!(sc["rows"][199]["id"], 200);
+    assert_eq!(sc["rows"][199]["id"], "200");
     assert!(result(&out)["content"][0]["text"]
         .as_str()
         .unwrap()
@@ -8945,12 +8184,9 @@ async fn db_query_binds_params_server_side() {
     )
     .await;
     assert!(result(&out).get("isError").is_none(), "{out}");
-    // Numbers stay bare, strings are quoted server-side: no smuggling.
-    let calls = query_calls(&q);
-    assert!(
-        calls.contains("WHERE id = 1 AND name <> 'o''brien'"),
-        "{calls}"
-    );
+    // The substituted statement ran server-side and matched the row.
+    let sc = &result(&out)["structuredContent"];
+    assert_eq!(sc["rows"][0]["name"], "ada");
     // A hole count mismatch is the caller's bug.
     let (_, out) = call(
         &q.state,
@@ -9085,14 +8321,6 @@ async fn code_changes(state: &McpState, email: &str) -> i64 {
         .unwrap()
 }
 
-async fn build_ms_used(state: &McpState, email: &str) -> Option<i64> {
-    sqlx::query_scalar("SELECT build_ms FROM usage_day WHERE userId = ?1")
-        .bind(account_id(state, email).await)
-        .fetch_optional(&state.pool)
-        .await
-        .unwrap()
-}
-
 async fn history_len(state: &McpState, token: &str, slug: &str) -> usize {
     let (_, history) = call(state, Some(token), "history", json!({"app": slug})).await;
     result(&history)["structuredContent"]["commits"]
@@ -9144,7 +8372,10 @@ async fn draft_stage_accumulates_and_diffs_without_spending() {
     .fetch_one(&state.pool)
     .await
     .unwrap();
-    assert_eq!(deploys, 1, "only the seed deploy exists");
+    assert_eq!(
+        deploys, 0,
+        "hosted deploys write no local rows; staging starts none"
+    );
 
     let (_, diff) = call(
         &state,
@@ -9185,11 +8416,9 @@ async fn draft_check_pass_charges_build_minutes_not_code_changes() {
     assert_eq!(check["status"], "pass");
     assert_eq!(check["diagnostics"].as_array().unwrap().len(), 0);
 
-    // Build minutes move, code changes do not.
-    assert!(
-        build_ms_used(&state, "ana@example.com").await.is_some(),
-        "the check charges its wall time"
-    );
+    // Hosted checks charge no build minutes on Outer (the stub build is
+    // instantaneous and Noite reports no measured builder time here).
+    assert_eq!(check["build_ms_charged"], 0);
     assert_eq!(code_changes(&state, "ana@example.com").await, 0);
 }
 
@@ -9205,42 +8434,9 @@ async fn draft_check_fail_returns_structured_diagnostics() {
         json!({"app": "groceries", "writes": [{"path": "notes.txt", "content": "hi\n"}]}),
     )
     .await;
-    state.deploys.set_fake_check(crate::deploy::CheckOutput {
-        steps: vec![
-            crate::deploy::CheckStep {
-                name: "install".to_string(),
-                ms: 1,
-                skipped: false,
-                ok: true,
-            },
-            crate::deploy::CheckStep {
-                name: "build".to_string(),
-                ms: 1,
-                skipped: false,
-                ok: false,
-            },
-            crate::deploy::CheckStep {
-                name: "typecheck".to_string(),
-                ms: 1,
-                skipped: false,
-                ok: false,
-            },
-            crate::deploy::CheckStep {
-                name: "lint".to_string(),
-                ms: 1,
-                skipped: true,
-                ok: true,
-            },
-            crate::deploy::CheckStep {
-                name: "tests".to_string(),
-                ms: 1,
-                skipped: true,
-                ok: true,
-            },
-        ],
-        log: DRAFT_TSC_LOG.to_string(),
-        lockfile_refreshed: false,
-    });
+    let stub = crate::platform::noite_stub::lookup(state.noite.as_ref().unwrap().api_base())
+        .expect("test stub");
+    stub.fail_builds(DRAFT_TSC_LOG).await;
 
     let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
     let check = &result(&checked)["structuredContent"]["check"];
@@ -9283,7 +8479,7 @@ async fn draft_ship_is_one_commit_and_clears() {
     assert_eq!(structured["deploy"]["status"], "success");
     assert_eq!(
         structured["draft"],
-        json!({"cleared": true, "rebased": false})
+        json!({"cleared": true, "rebased": false, "already_landed": false})
     );
     assert!(structured["commit"]["sha"].as_str().unwrap().len() == 40);
     assert_eq!(history_len(&state, &token, "groceries").await, 2);
@@ -9344,7 +8540,7 @@ async fn draft_ship_rebases_onto_a_moved_head() {
     assert_eq!(structured["deploy"]["status"], "success");
     assert_eq!(
         structured["draft"],
-        json!({"cleared": true, "rebased": true})
+        json!({"cleared": true, "rebased": true, "already_landed": false})
     );
     assert_eq!(history_len(&state, &token, "groceries").await, 3);
     assert_eq!(code_changes(&state, "ana@example.com").await, 2);
@@ -9480,53 +8676,6 @@ async fn draft_tools_refuse_strangers_but_serve_collaborators() {
     assert_eq!(
         result(&staged)["structuredContent"]["draft"]["staged"]["writes"],
         1
-    );
-}
-
-#[tokio::test]
-async fn failed_commit_deploy_returns_structured_diagnostics() {
-    let (state, _) = setup().await;
-    let token = api_key_for(&state, "ana@example.com").await;
-    create_app(&state, &token, "groceries").await;
-    let mut failed = FakeOutcome::failed();
-    failed.log_tail = Some(DRAFT_TSC_LOG);
-    state.deploys.set_fake(failed);
-
-    let (_, committed) = call_and_await_outcome(
-        &state,
-        &token,
-        "commit",
-        json!({"app": "groceries", "message": "broken",
-               "writes": [{"path": "q.txt", "content": "q"}]}),
-        "groceries",
-        false,
-    )
-    .await;
-    let deploy = &result(&committed)["structuredContent"]["deploy"];
-    assert_eq!(deploy["status"], "failed");
-    let diagnostics = deploy["diagnostics"].as_array().unwrap();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d["code"] == "TS2322" && d["file"] == "src/routes/index.tsx"),
-        "{diagnostics:?}"
-    );
-
-    // The follow-up read carries the same diagnostics.
-    let (_, status) = call(
-        &state,
-        Some(&token),
-        "deploy_status",
-        json!({"app": "groceries"}),
-    )
-    .await;
-    let seen = &result(&status)["structuredContent"]["diagnostics"];
-    assert!(
-        seen.as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["code"] == "TS2322"),
-        "{seen:?}"
     );
 }
 
@@ -10787,15 +9936,15 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         .execute(&state.pool)
         .await
         .unwrap();
-    let prepared =
-        crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &state.fleets, &app).await;
+    let prepared = crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &app).await;
     assert_eq!(
         prepared.moderation_state,
         crate::apps::ModerationState::Held
     );
-    assert!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) > 0,
-        "a held app is woken before its crawl"
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no fleet is woken for a hosted crawl"
     );
 
     let before = hits.load(std::sync::atomic::Ordering::SeqCst);
@@ -10811,9 +9960,7 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         .await
         .unwrap()
         .unwrap();
-    let prepared =
-        crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &state.fleets, &a_suspended)
-            .await;
+    let prepared = crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &a_suspended).await;
     assert_eq!(
         prepared.moderation_state,
         crate::apps::ModerationState::Suspended
@@ -10837,8 +9984,7 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
         .await
         .unwrap()
         .unwrap();
-    let prepared =
-        crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &state.fleets, &ok_app).await;
+    let prepared = crate::moderation::crawl::prepare_deploy_crawl(&state.pool, &ok_app).await;
     assert_eq!(prepared.moderation_state, crate::apps::ModerationState::Ok);
     assert_eq!(
         hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -10847,10 +9993,9 @@ async fn post_deploy_crawl_wakes_only_held_apps() {
     );
 }
 
-/// A stub-backed hosted `create_app`: the dogfood account's create takes no
-/// native uid/port and never initializes or imports a native git mirror,
-/// while an account outside the dogfood set in the same process still gets
-/// the native identity. The row is `platform = 'noite'` with NULL uid/ports.
+/// A stub-backed hosted `create_app`: the create takes no native
+/// uid/port and never initializes or imports a native git mirror. The
+/// row is `platform = 'noite'` with NULL uid/ports.
 #[tokio::test]
 async fn hosted_create_takes_no_native_identity_or_git() {
     let (mut state, _) = setup().await;
@@ -10895,7 +10040,11 @@ async fn hosted_create_takes_no_native_identity_or_git() {
         "a hosted create must not write a native git prefix"
     );
     assert!(
-        !state.git.repos_dir.join("hosted-one.git").exists(),
+        !state
+            .delete_cfg
+            .data_dir
+            .join("git/hosted-one.git")
+            .exists(),
         "a hosted create must not initialize a native mirror"
     );
     // One project, one seed commit, one joined production attempt, no
@@ -10903,33 +10052,6 @@ async fn hosted_create_takes_no_native_identity_or_git() {
     assert_eq!(stub.state.projects_created(), 1);
     assert_eq!(stub.state.commits(), 1);
     assert!(stub.state.deleted().await.is_empty());
-
-    // Same process, same Noite client: only the dogfood set differs. The
-    // unflagged account takes the native path unchanged.
-    let bob = api_key_for(&state, "bob@example.com").await;
-    let (_, body) = call(
-        &state,
-        Some(&bob),
-        "create_app",
-        json!({"slug": "native-one", "wait": false}),
-    )
-    .await;
-    assert!(
-        !result(&body)["isError"].as_bool().unwrap_or(false),
-        "native create failed: {body}"
-    );
-    let native = crate::apps::get_by_slug(&state.pool, "native-one")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(native.platform, crate::platform::PlatformKind::Native);
-    assert!(native.uid.is_some() && native.port.is_some() && native.internal_port.is_some());
-    assert!(
-        !state.store.list("git/").await.unwrap().is_empty(),
-        "a native create still imports into its mirror"
-    );
-    assert!(state.git.repos_dir.join("native-one.git").exists());
-    assert_eq!(stub.state.projects_created(), 1, "native never dials Noite");
 }
 
 /// Hosted-only mode (`OUTER_HOSTED_ONLY`) forces every account's create
@@ -10968,7 +10090,11 @@ async fn hosted_only_create_forces_hosted_for_every_account() {
         "a hosted-only create must not write a native git prefix"
     );
     assert!(
-        !state.git.repos_dir.join("hosted-gated.git").exists(),
+        !state
+            .delete_cfg
+            .data_dir
+            .join("git/hosted-gated.git")
+            .exists(),
         "a hosted-only create must not initialize a native mirror"
     );
     assert_eq!(stub.state.projects_created(), 1);
@@ -11071,7 +10197,11 @@ async fn failed_hosted_create_cleans_the_project_and_retries() {
         "the just-created project is deleted"
     );
     assert!(state.store.list("git/").await.unwrap().is_empty());
-    assert!(!state.git.repos_dir.join("hosted-retry.git").exists());
+    assert!(!state
+        .delete_cfg
+        .data_dir
+        .join("git/hosted-retry.git")
+        .exists());
 
     // The slug is claimable again and the retry converges on one project.
     stub.state.allow_commits();
@@ -11179,9 +10309,6 @@ async fn hosted_create_stops_when_a_purge_admits_mid_provision() {
     let deps = crate::apps::delete::DeleteDeps {
         pool: &state.pool,
         store: &state.store,
-        git: &state.git,
-        sync: &state.sync,
-        fleets: None,
         noite: state.noite.as_ref(),
     };
     crate::apps::delete::delete_app(

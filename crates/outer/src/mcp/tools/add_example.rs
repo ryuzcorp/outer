@@ -9,9 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     authed, check_build_quota, check_storage_writable, claim_change, internal, ok_deploy,
-    refund_change, run_deploy, visible_app, Ctx,
+    refund_change, visible_app, Ctx,
 };
-use crate::git;
 use crate::mcp::error::ToolError;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -89,13 +88,13 @@ async fn noite_add_example(
         base: Some(head),
         author_name: author.name,
         author_email: author.email,
-        changes: crate::git::CommitChanges {
+        changes: crate::platform::commit::CommitChanges {
             writes: plan
                 .writes
                 .iter()
-                .map(|(path, text)| crate::git::FileWrite {
+                .map(|(path, text)| crate::platform::commit::FileWrite {
                     path: path.clone(),
-                    body: crate::git::WriteBody::Text(text.clone()),
+                    body: crate::platform::commit::WriteBody::Text(text.clone()),
                     expect_blob: None,
                 })
                 .collect(),
@@ -265,7 +264,7 @@ async fn noite_head_tree(
 pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     let caller = authed(ctx)?;
-    let author = crate::ops::noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
+    let _author = crate::ops::noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
     let data_dir = &ctx.state.delete_cfg.data_dir;
     // Load the closure before claiming anything: an unknown name refuses
     // before the app is touched.
@@ -287,109 +286,19 @@ pub async fn add_example(input: AddExampleInput, ctx: &Ctx<'_>) -> Result<Value,
     super::check_no_drain(ctx.state)?;
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
-    if let crate::platform::Backend::Noite(noite, project) = &backend {
-        return noite_add_example(
-            ctx, &app, &backend, noite, project, input.name, inputs, input.wait, claim,
-        )
-        .await;
-    }
-    let admitted = match ctx
-        .state
-        .sync
-        .admit(&ctx.state.pool, &app.id, "add-example")
-        .await
-    {
-        Ok(admitted) => admitted,
-        Err(denied) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("add_example refund failed: {refund:#}");
-            }
-            return Err(super::source_refusal(denied));
-        }
-    };
-    let planned = async {
-        let bare = super::code::mirror_for(ctx, &app.slug).await?;
-        let (head, tree) = head_tree(&bare, &inputs).await?;
-        // The app's template is what the tree shows: the app starter owns
-        // `pages/_nav.ts`, the website starter has no nav file.
-        let app_template = if tree.contains_key("pages/_nav.ts") {
-            "app"
-        } else {
-            "website"
-        };
-        crate::examples::apply::plan_apply(&tree, app_template, &inputs, &[input.name.as_str()])
-            .map(|plan| (head, plan))
-            .map_err(|refusal| ToolError::invalid_argument(refusal.to_string()))
-    }
-    .await;
-    let (head, plan) = match planned {
-        Ok(planned) => planned,
-        Err(err) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("add_example refund failed: {refund:#}");
-            }
-            return Err(err);
-        }
-    };
-    let request = git::CommitRequest {
-        message: format!("add_example: {}", plan.added.join(", ")),
-        // Full-file writes planned from `head`: a commit that landed since
-        // would be silently overwritten, so the CAS refuses with `conflict`
-        // (current sha included) and the agent re-runs add_example.
-        base: Some(head),
-        changes: git::CommitChanges {
-            writes: plan
-                .writes
-                .iter()
-                .map(|(path, text)| git::FileWrite {
-                    path: path.clone(),
-                    body: git::WriteBody::Text(text.clone()),
-                    expect_blob: None,
-                })
-                .collect(),
-            ..Default::default()
-        },
-        author,
-    };
-    let outcome = match git::commit::commit_with_outcome(
-        &ctx.state.store,
-        &ctx.state.git,
-        &admitted,
-        &app.slug,
-        request,
+    let project = backend.project();
+    noite_add_example(
+        ctx,
+        &app,
+        &backend,
+        backend.noite(),
+        &project,
+        input.name,
+        inputs,
+        input.wait,
+        claim,
     )
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("add_example refund failed: {refund:#}");
-            }
-            return Err(ToolError::from_commit(e));
-        }
-    };
-    drop(admitted);
-    let sha = outcome.sha;
-    let url = ctx.state.app_url(&app.slug);
-    let deploy = run_deploy(ctx.state, &app, &sha, input.wait.unwrap_or(true)).await?;
-    super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
-    let quota =
-        json!({"limit": claim.limit, "used": claim.used, "resets_at": super::resets_at_utc()});
-    let summary = add_summary(&input.app, &plan, &deploy, &url);
-    let structured = json!({
-        "commit": {"sha": sha},
-        "added": plan.added,
-        "files": plan.files,
-        "nav": plan.nav,
-        "deploy": deploy,
-        "quota": quota,
-        "next": "Customise the copy with commit; check with look_at_app.",
-    });
-    Ok(ok_deploy(
-        summary,
-        &structured["deploy"].clone(),
-        structured,
-    ))
 }
 
 fn add_summary(
@@ -435,6 +344,7 @@ fn add_summary(
 /// input declares minimum versions, read uncapped. Every read pins the sha
 /// the listing resolved, so the plan and the commit's CAS base are the same
 /// commit.
+#[cfg(test)]
 async fn head_tree(
     bare: &std::path::Path,
     inputs: &[crate::examples::apply::ExampleInput],

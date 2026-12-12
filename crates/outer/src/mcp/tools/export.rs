@@ -20,33 +20,6 @@ pub struct ExportCodeInput {
     pub sha: Option<String>,
 }
 
-/// An [`export::ExportError`] as the MCP [`ToolError`] the tool and the
-/// console endpoint report (same codes, same user message).
-pub(crate) fn tool_error(app: &str, err: export::ExportError) -> ToolError {
-    use export::ExportError as E;
-    match err {
-        E::NoRepo => {
-            ToolError::invalid_argument(format!("{app} has no commits yet; nothing to export"))
-        }
-        E::UnknownRev(rev) => {
-            ToolError::invalid_argument(format!("{rev:?} is not a commit on {app}"))
-        }
-        E::TooManyFiles(count) => ToolError::invalid_argument(format!(
-            "{app} has {count} files at that commit, over the export cap"
-        )),
-        E::FileTooLarge { path, size } => {
-            ToolError::invalid_argument(format!("{path} is {size} bytes, over the export file cap"))
-        }
-        E::TooLarge { bytes } => ToolError::invalid_argument(format!(
-            "that commit's tree is {bytes} bytes, over the export cap"
-        )),
-        E::Internal(err) => {
-            tracing::warn!("export_code internal: {err:#}");
-            ToolError::internal("the export failed on our side; try again in a minute")
-        }
-    }
-}
-
 /// The zip build, shared by the `export_code` tool and the console
 /// `POST /api/console/apps/:slug/export` endpoint (same caps, same
 /// messages). Export is available on every plan (owner-only stays): the
@@ -65,49 +38,27 @@ pub(crate) async fn export_for_owner(
         check_rev("sha", rev)?;
     }
     let backend = crate::platform::backend_for(state, app).map_err(super::platform_err)?;
-    match backend {
-        crate::platform::Backend::Native(_, project) => export::export_app(
-            &export::ExportDeps {
-                pool: &state.pool,
-                store: &state.store,
-                git: &state.git,
-                sync: &state.sync,
-            },
-            export::ExportParams {
-                slug: &project.slug,
-                app_id: &project.app_id,
-                rev,
-                caps: &export::ExportCaps::default(),
-                now,
-            },
-        )
-        .await
-        .map_err(|err| tool_error(&project.slug, err)),
-        crate::platform::Backend::Noite(_, _) => {
-            let info = backend.archive(rev, label).await.map_err(|e| match &e {
-                crate::platform::PlatformError::Api {
-                    status: 404,
-                    message,
-                } if message.contains("no commits yet") => ToolError::not_found(format!(
-                    "{} has no commits yet; nothing to export",
-                    app.slug
-                )),
-                crate::platform::PlatformError::Internal(err)
-                    if crate::git::local::is_unknown_rev(err) =>
-                {
-                    ToolError::invalid_argument(format!("{rev:?} is not a commit on {}", app.slug))
-                }
-                _ => super::platform_err(e),
-            })?;
-            Ok(export::ExportOutcome {
-                sha: info.sha,
-                key: String::new(),
-                bytes: info.size_bytes,
-                url: info.url,
-                expires_at: info.expires_at,
-            })
+    let _ = now;
+    let info = backend.archive(rev, label).await.map_err(|e| match &e {
+        crate::platform::PlatformError::Api {
+            status: 404,
+            message,
+        } if message.contains("no commits yet") => ToolError::not_found(format!(
+            "{} has no commits yet; nothing to export",
+            app.slug
+        )),
+        crate::platform::PlatformError::Internal(err) if crate::git::local::is_unknown_rev(err) => {
+            ToolError::invalid_argument(format!("{rev:?} is not a commit on {}", app.slug))
         }
-    }
+        _ => super::platform_err(e),
+    })?;
+    Ok(export::ExportOutcome {
+        sha: info.sha,
+        key: String::new(),
+        bytes: info.size_bytes,
+        url: info.url,
+        expires_at: info.expires_at,
+    })
 }
 
 pub async fn export_code(input: ExportCodeInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {

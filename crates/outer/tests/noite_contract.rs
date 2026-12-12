@@ -1361,7 +1361,7 @@ async fn wait_for_production_attempt(
 #[tokio::test]
 #[ignore]
 async fn writes_commit_preview_promote_ship_rollback_round_trip() {
-    use outer::git::commit::{CommitChanges, FileWrite, WriteBody};
+    use outer::platform::commit::{CommitChanges, FileWrite, WriteBody};
     use outer::platform::{PendingCommit, Platform as _};
 
     let Some(client) = contract_client() else {

@@ -264,7 +264,6 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
         inactivity_notices: i64,
         expired_at: Option<i64>,
         downgraded_stopped_at: Option<i64>,
-        platform: String,
         #[sqlx(rename = "lastActiveAt")]
         owner_last_active: i64,
     }
@@ -272,7 +271,7 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
         "SELECT a.id AS id, a.slug AS slug, a.owner_id AS owner_id, u.email AS email, \
                 u.plan AS plan, u.banned AS banned, a.last_activity_at AS last_activity_at, \
                 a.inactivity_notices AS inactivity_notices, a.expired_at AS expired_at, \
-                a.downgraded_stopped_at AS downgraded_stopped_at, a.platform AS platform, \
+                a.downgraded_stopped_at AS downgraded_stopped_at, \
                 u.lastActiveAt AS lastActiveAt \
          FROM app AS a JOIN user AS u ON u.id = a.owner_id",
     )
@@ -372,14 +371,6 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
             crate::platform::policy::mark_pool_best_effort(pool, &row.id, false, now_ms).await;
             // A hosted app has no local fleet or native edge cache: only the
             // effective Noite state changes.
-            if row.platform == "native" {
-                deps.retention.fleets.stop_app(&row.slug).await;
-                crate::cloudflare::purge_host_cache(
-                    deps.retention.delete_cfg.cache_purge.as_ref(),
-                    &format!("{}.{}", row.slug, deps.retention.delete_cfg.apps_domain),
-                )
-                .await;
-            }
             if now_ms >= deadline.saturating_add(windows.grace_ms) {
                 if counts.purged >= MAX_PURGES_PER_PASS {
                     tracing::error!(
@@ -544,39 +535,10 @@ mod tests {
             unsub_key: b"test-unsub-key".to_vec(),
             retention: RetentionDeps {
                 store: crate::store::Store::memory(),
-                git: crate::git::GitConfig::new(data_dir.join("git"), None),
-                sync: crate::git::GitSync::default(),
-                fleets: crate::fleet::manager::FleetManager::new(
-                    crate::fleet::manager::ManagerSettings {
-                        data_dir: data_dir.clone(),
-                        cello_bin: "cello".to_string(),
-                        storage: crate::fleet::manager::FleetStorage {
-                            endpoint: "http://127.0.0.1:1".to_string(),
-                            region: "us-east-1".to_string(),
-                            bucket: "outer-inactivity-test".to_string(),
-                            credentials: crate::store::credentials::CredentialSource::Static {
-                                access_key_id: "outeraccess".to_string(),
-                                secret_access_key: "outersecretoutersecretoutersecret12"
-                                    .to_string(),
-                            },
-                        },
-                        cgroups: None,
-                        memory_max_bytes: 0,
-                        cpu_max: "50000 100000".to_string(),
-                        sleep_after: std::time::Duration::ZERO,
-                        credential_refresh_after: std::time::Duration::from_secs(6 * 86400),
-                        wake_timeout: std::time::Duration::from_secs(2),
-                        wake_concurrency: 1,
-                        secrets_key: crate::secrets::SecretsKey::test_key(),
-                        always_on_max: 1,
-                        preview_max: 1,
-                    },
-                ),
-                deploys: crate::mcp::Deploys::fake(crate::mcp::FakeOutcome::success()),
+                locks: crate::mcp::AppLocks::default(),
                 rollback_locks: crate::mcp::RollbackLocks::default(),
                 delete_cfg: crate::apps::delete::DeleteConfig {
                     data_dir,
-                    cgroups: None,
                     apps_domain: "outer.now".to_string(),
                     cache_purge: None,
                 },

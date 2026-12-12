@@ -22,8 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::code::{CommitInput, EditInput, FileWriteInput, InsertInput, LineEditInput, MoveInput};
-use super::diagnostics::parse_diagnostics;
+use super::code::{EditInput, FileWriteInput, InsertInput, LineEditInput, MoveInput};
 use crate::git::{DraftEdit, DraftInsert, DraftLineEdit, DraftMove, DraftOps, DraftWrite};
 use crate::mcp::error::ToolError;
 use crate::ops::noreply_author;
@@ -142,14 +141,6 @@ async fn clear_draft(pool: &SqlitePool, app_id: &str, account_id: &str) -> Resul
     Ok(rows > 0)
 }
 
-/// The mirror head, or `not_found` when the app has no commits yet.
-async fn draft_head(bare: &std::path::Path) -> Result<String, ToolError> {
-    crate::git::manifest::head_of(bare)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| ToolError::not_found("app has no commits yet"))
-}
-
 fn ops_summary(ops: &DraftOps) -> Value {
     let mut files: Vec<String> = ops.writes.iter().map(|w| w.path.clone()).collect();
     files.extend(ops.edits.iter().map(|e| e.path.clone()));
@@ -236,104 +227,6 @@ fn stage_ops(input: StageInput) -> DraftOps {
     }
 }
 
-/// Map staged ops back onto a commit input for `ship`.
-fn ship_input(
-    app: &str,
-    message: String,
-    base: String,
-    ops: &DraftOps,
-    wait: Option<bool>,
-) -> CommitInput {
-    CommitInput {
-        app: app.to_string(),
-        message,
-        base: Some(base),
-        writes: if ops.writes.is_empty() {
-            None
-        } else {
-            Some(
-                ops.writes
-                    .iter()
-                    .map(|w| FileWriteInput {
-                        path: w.path.clone(),
-                        content: w.content.clone(),
-                        base64: w.base64.clone(),
-                        expect_blob: w.expect_blob.clone(),
-                    })
-                    .collect(),
-            )
-        },
-        edits: if ops.edits.is_empty() {
-            None
-        } else {
-            Some(
-                ops.edits
-                    .iter()
-                    .map(|e| EditInput {
-                        path: e.path.clone(),
-                        old: e.old.clone(),
-                        new: e.new.clone(),
-                        replace_all: Some(e.replace_all),
-                        expect_blob: e.expect_blob.clone(),
-                    })
-                    .collect(),
-            )
-        },
-        line_edits: if ops.line_edits.is_empty() {
-            None
-        } else {
-            Some(
-                ops.line_edits
-                    .iter()
-                    .map(|e| LineEditInput {
-                        path: e.path.clone(),
-                        start_line: e.start_line,
-                        end_line: e.end_line,
-                        new: e.new.clone(),
-                        expect_blob: e.expect_blob.clone(),
-                    })
-                    .collect(),
-            )
-        },
-        inserts: if ops.inserts.is_empty() {
-            None
-        } else {
-            Some(
-                ops.inserts
-                    .iter()
-                    .map(|i| InsertInput {
-                        path: i.path.clone(),
-                        after_line: i.after_line,
-                        insert: i.text.clone(),
-                        expect_blob: i.expect_blob.clone(),
-                    })
-                    .collect(),
-            )
-        },
-        patch: ops.patch.clone(),
-        deletes: if ops.deletes.is_empty() {
-            None
-        } else {
-            Some(ops.deletes.clone())
-        },
-        moves: if ops.moves.is_empty() {
-            None
-        } else {
-            Some(
-                ops.moves
-                    .iter()
-                    .map(|m| MoveInput {
-                        from: m.from.clone(),
-                        to: m.to.clone(),
-                    })
-                    .collect(),
-            )
-        },
-        wait,
-        preview: None,
-    }
-}
-
 /// Stage changes into the caller's draft: no deploy, no code change. The
 /// merged ops validate and apply exactly like a commit against the draft's
 /// base, so `ship` later cannot fail on shapes, stale blobs, ranges or patch
@@ -352,48 +245,7 @@ pub async fn stage(input: StageInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
         ));
     }
     let backend = super::backend_for(ctx, &app)?;
-    if matches!(backend, crate::platform::Backend::Noite(..)) {
-        return noite_stage(ctx, &app, &backend, caller, staged).await;
-    }
-    let bare = crate::git::manifest::ensure_synced(
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        &app.slug,
-    )
-    .await
-    .map_err(internal)?;
-    let head = draft_head(&bare).await?;
-    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
-    let existing = load_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
-    // The base pins at the first stage: later stages accumulate onto it, and
-    // the merged ops apply against it (not the moved head), so `ship` rebases
-    // when the head moved underneath.
-    let base = existing
-        .as_ref()
-        .map(|d| d.base_sha.clone())
-        .unwrap_or(head);
-    let mut ops = existing.map(|d| d.ops).unwrap_or_default();
-    ops.append(staged).map_err(ToolError::from_commit)?;
-    crate::git::drafts::check_ops(&bare, &base, ops.clone(), &author)
-        .await
-        .map_err(ToolError::from_commit)?;
-    save_draft(&ctx.state.pool, &app.id, &caller.account_id, &base, &ops).await?;
-    let summary = format!(
-        "Staged {} file(s) in the draft for {}.",
-        ops_summary(&ops)["files"]
-            .as_array()
-            .map(Vec::len)
-            .unwrap_or(0),
-        app.slug,
-    );
-    Ok(ok(
-        summary,
-        json!({
-            "draft": {"app": app.slug, "base": base, "staged": ops_summary(&ops)},
-            "next": "check {app, diff: true} shows the staged diff; check {app} verifies it; ship {app, message} deploys it as one commit",
-        }),
-    ))
+    noite_stage(ctx, &app, &backend, caller, staged).await
 }
 
 /// The `check` build for Noite apps: queue one non-serving build of the
@@ -427,17 +279,19 @@ async fn noite_check_inner(
         .await
     {
         Ok(build) => build,
-        Err(crate::platform::PlatformError::Api { status: 404 | 405, .. }) => {
+        Err(crate::platform::PlatformError::Api {
+            status: 404 | 405, ..
+        }) => {
             return Err(ToolError::new(
                 "unsupported",
                 "the pinned Noite has no non-serving build endpoint yet; Outer refuses to publish draft code as a preview. Re-pin Noite to run check.",
-            ))
+            ));
         }
         Err(crate::platform::PlatformError::Api { status: 410, .. }) => {
             return Err(ToolError::new(
                 "conflict",
                 "the previous check receipt expired; run check again",
-            ))
+            ));
         }
         Err(err) => return Err(super::platform_err(err)),
     };
@@ -453,12 +307,12 @@ async fn noite_check_inner(
                 return Err(ToolError::new(
                     "conflict",
                     "the check receipt expired; run check again",
-                ))
+                ));
             }
             Err(err) if err.is_not_found() => {
                 return Err(ToolError::not_found(
                     "the check build expired; run check again",
-                ))
+                ));
             }
             Err(err) => return Err(super::platform_err(err)),
         };
@@ -478,12 +332,12 @@ async fn noite_check_inner(
                 return Err(ToolError::new(
                     "conflict",
                     "the check receipt expired; run check again",
-                ))
+                ));
             }
             Err(err) if err.is_not_found() => {
                 return Err(ToolError::not_found(
                     "the check build log expired; run check again",
-                ))
+                ));
             }
             Err(err) => return Err(super::platform_err(err)),
         };
@@ -554,59 +408,6 @@ async fn noite_check_inner(
 /// commit superseded this one; it is never a pass.
 fn build_status_is_terminal(status: &str) -> bool {
     matches!(status, "success" | "failed" | "stale")
-}
-
-/// The staged unified diff, base head to draft tree: the `check`
-/// `{diff: true}` branch. Returns the draft summary, the structured
-/// draft object and the patch text (untrusted: it may hold visitor text).
-async fn diff_data(
-    ctx: &Ctx<'_>,
-    app: &crate::apps::App,
-    caller: &crate::auth::Principal,
-) -> Result<(String, Value, String), ToolError> {
-    let draft = load_draft(&ctx.state.pool, &app.id, &caller.account_id)
-        .await?
-        .ok_or_else(|| ToolError::not_found(format!("no draft for {:?}", app.slug)))?;
-    let bare = crate::git::manifest::ensure_synced(
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        &app.slug,
-    )
-    .await
-    .map_err(internal)?;
-    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
-    let draft_sha =
-        crate::git::drafts::build_draft_commit(&bare, &draft.base_sha, draft.ops, &author)
-            .await
-            .map_err(ToolError::from_commit)?;
-    let (from, to, stats, patch, truncated) =
-        crate::git::local::diff_range(&bare, &draft.base_sha, &draft_sha)
-            .await
-            .map_err(internal)?;
-    let files: Vec<Value> = stats
-        .iter()
-        .map(|s| {
-            json!({
-                "path": s.path,
-                "status": s.status.to_string(),
-                "added": s.added,
-                "removed": s.removed,
-            })
-        })
-        .collect();
-    Ok((
-        format!("Draft for {}: {} file(s) changed.", app.slug, files.len()),
-        json!({
-            "app": app.slug,
-            "base": from,
-            "tree": to,
-            "files": files,
-            "patch": patch,
-            "truncated": truncated,
-        }),
-        patch,
-    ))
 }
 
 /// The staged unified diff for Noite apps: base head to server draft tip.
@@ -708,127 +509,51 @@ pub async fn check(input: CheckInput, ctx: &Ctx<'_>) -> Result<Value, ToolError>
     // check spends the same plan build minutes once Noite meters them.
     check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
-    if let crate::platform::Backend::Noite(noite, project) = &backend {
-        let diff_requested = input.diff.unwrap_or(false);
-        let diff = if diff_requested {
-            Some(noite_diff_data(&backend, noite, project, &app, &draft.base_sha, caller).await?)
-        } else {
-            None
-        };
-        // The approved build-only endpoint (`POST …/builds`): a real
-        // install/build/typecheck/test run that never creates a preview
-        // target and never moves the serving tip. A pinned Noite without
-        // the route answers 404/405 and is reported as unsupported.
-        match noite_check_inner(ctx, &app, noite, project, &caller.account_id).await {
-            Ok((summary, check_json, next)) => {
-                if let Some((diff_summary, draft_json, patch)) = diff {
-                    return Ok(ok_untrusted(
-                        format!("{summary} {diff_summary}"),
-                        patch,
-                        json!({"check": check_json, "draft": draft_json, "next": next}),
-                    ));
-                }
-                return Ok(ok(summary, json!({"check": check_json, "next": next})));
-            }
-            Err(err) if err.code == "unsupported" && diff.is_some() => {
-                let (diff_summary, draft_json, patch) = diff.expect("checked is_some");
+    let project = backend.project();
+    let noite = backend.noite();
+    let diff_requested = input.diff.unwrap_or(false);
+    let diff = if diff_requested {
+        Some(noite_diff_data(&backend, noite, &project, &app, &draft.base_sha, caller).await?)
+    } else {
+        None
+    };
+    // The approved build-only endpoint (`POST …/builds`): a real
+    // install/build/typecheck/test run that never creates a preview
+    // target and never moves the serving tip. A pinned Noite without
+    // the route answers 404/405 and is reported as unsupported.
+    match noite_check_inner(ctx, &app, noite, &project, &caller.account_id).await {
+        Ok((summary, check_json, next)) => {
+            if let Some((diff_summary, draft_json, patch)) = diff {
                 return Ok(ok_untrusted(
-                    format!("{diff_summary} {}", err.message),
+                    format!("{summary} {diff_summary}"),
                     patch,
-                    json!({
-                        "check": {
-                            "app": app.slug,
-                            "status": "unsupported",
-                            "steps": [],
-                            "diagnostics": [],
-                            "log_tail": "",
-                            "build_ms_charged": 0,
-                            "lockfile_refreshed": false,
-                        },
-                        "draft": draft_json,
-                        "next": "review the diff; re-pin Noite to a build-only-capable image to run check",
-                    }),
+                    json!({"check": check_json, "draft": draft_json, "next": next}),
                 ));
             }
-            Err(err) => return Err(err),
+            Ok(ok(summary, json!({"check": check_json, "next": next})))
         }
-    }
-    let bare = crate::git::manifest::ensure_synced(
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        &app.slug,
-    )
-    .await
-    .map_err(internal)?;
-    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
-    let draft_sha =
-        crate::git::drafts::build_draft_commit(&bare, &draft.base_sha, draft.ops, &author)
-            .await
-            .map_err(ToolError::from_commit)?;
-    let started = std::time::Instant::now();
-    let output = ctx
-        .state
-        .deploys
-        .check(&ctx.state.pool, &ctx.state.git, &app, &draft_sha)
-        .await
-        .map_err(internal)?;
-    let charged_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    // Accounting never fails the check: a lost charge only warns, exactly
-    // like the pipeline's own build-minute charge.
-    if let Err(err) = crate::limits::add_build_ms(&ctx.state.pool, &app.owner_id, charged_ms).await
-    {
-        tracing::warn!("check build-minute charge failed: {err:#}");
-    }
-    let diagnostics = parse_diagnostics(&output.log);
-    let status = if output.steps.iter().any(|s| !s.skipped && !s.ok) {
-        "fail"
-    } else {
-        "pass"
-    };
-    let summary = if status == "pass" {
-        format!(
-            "Check passed for {} ({} diagnostic(s)).",
-            app.slug,
-            diagnostics.len()
-        )
-    } else {
-        format!(
-            "Check failed for {} ({} diagnostic(s)): fix them, stage again, re-check.",
-            app.slug,
-            diagnostics.len()
-        )
-    };
-    let check_json = json!({
-        "app": app.slug,
-        "status": status,
-        "steps": output.steps,
-        "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
-        "log_tail": crate::mcp::tools::tail_8k(&output.log),
-        "build_ms_charged": charged_ms,
-        "lockfile_refreshed": output.lockfile_refreshed,
-    });
-    let next = if status == "pass" {
-        if output.lockfile_refreshed {
-            "ship {app, message} deploys the draft as one commit; the deploy commits the refreshed bun.lock".to_string()
-        } else {
-            "ship {app, message} deploys the draft as one commit".to_string()
+        Err(err) if err.code == "unsupported" && diff.is_some() => {
+            let (diff_summary, draft_json, patch) = diff.expect("checked is_some");
+            Ok(ok_untrusted(
+                format!("{diff_summary} {}", err.message),
+                patch,
+                json!({
+                    "check": {
+                        "app": app.slug,
+                        "status": "unsupported",
+                        "steps": [],
+                        "diagnostics": [],
+                        "log_tail": "",
+                        "build_ms_charged": 0,
+                        "lockfile_refreshed": false,
+                    },
+                    "draft": draft_json,
+                    "next": "review the diff; re-pin Noite to a build-only-capable image to run check",
+                }),
+            ))
         }
-    } else {
-        "read the diagnostics, stage corrections, check again; ship {app, discard: true} drops it"
-            .to_string()
-    };
-    // The diff rides behind the §8.4 notice: the patch may hold visitor
-    // text. The plain answer stays trusted, like the old tool.
-    if input.diff.unwrap_or(false) {
-        let (diff_summary, draft_json, patch) = diff_data(ctx, &app, caller).await?;
-        return Ok(ok_untrusted(
-            format!("{summary} {diff_summary}"),
-            patch,
-            json!({"check": check_json, "draft": draft_json, "next": next}),
-        ));
+        Err(err) => Err(err),
     }
-    Ok(ok(summary, json!({"check": check_json, "next": next})))
 }
 
 /// The `ship` path for Noite apps: promote the server draft to main, then
@@ -1180,59 +905,19 @@ pub async fn ship(input: ShipInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
         .await?
         .ok_or_else(|| ToolError::not_found(format!("no draft for {:?}", app.slug)))?;
     let backend = super::backend_for(ctx, &app)?;
-    if let crate::platform::Backend::Noite(noite, project) = &backend {
-        return noite_ship(
-            ctx,
-            &app,
-            &backend,
-            noite,
-            project,
-            caller,
-            draft,
-            message,
-            input.wait.unwrap_or(true),
-        )
-        .await;
-    }
-    let bare = crate::git::manifest::ensure_synced(
-        &ctx.state.store,
-        &ctx.state.git,
-        &ctx.state.sync,
-        &app.slug,
+    let project = backend.project();
+    noite_ship(
+        ctx,
+        &app,
+        &backend,
+        backend.noite(),
+        &project,
+        caller,
+        draft,
+        message,
+        input.wait.unwrap_or(true),
     )
     .await
-    .map_err(internal)?;
-    let head = draft_head(&bare).await?;
-    // The rebase check: the ops must still apply cleanly on the current
-    // head. A moved head with stale ops is a conflict; the draft stays so the
-    // agent can diff, fix and ship again.
-    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
-    if let Err(e) =
-        crate::git::drafts::build_draft_commit(&bare, &head, draft.ops.clone(), &author).await
-    {
-        if head == draft.base_sha {
-            return Err(ToolError::from_commit(e));
-        }
-        return Err(ToolError::conflict(
-            format!(
-                "the draft no longer applies cleanly: main moved to {head}; diff the draft, stage a fix and ship again"
-            ),
-            &head,
-        )
-        .with_user(format!(
-            "Someone changed the code since this draft was staged. Read the latest files, stage a fix and ship again with base {head}."
-        )));
-    }
-    let rebased = head != draft.base_sha;
-    let commit_input = ship_input(&app.slug, message, head, &draft.ops, input.wait);
-    let mut result = super::code::commit(commit_input, ctx).await?;
-    // The commit exists now (the deploy may still have failed): clear the
-    // draft exactly once, so a retry ships nothing twice.
-    clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
-    if let Some(structured) = result.get_mut("structuredContent") {
-        structured["draft"] = json!({"cleared": true, "rebased": rebased});
-    }
-    Ok(result)
 }
 
 /// Drop the caller's draft without deploying. Always allowed; idempotent.
@@ -1241,13 +926,14 @@ async fn discard_data(ctx: &Ctx<'_>, slug: &str) -> Result<Value, ToolError> {
     let caller = authed(ctx)?;
     // Noite apps hold the draft on the server too: drop it there first. A
     // missing server draft reads as done, like the cleared local row.
-    if let crate::platform::Backend::Noite(noite, project) = &super::backend_for(ctx, &app)? {
-        let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
-        noite
-            .delete_draft(project, &draft_id, super::MCP_SHIP_LABEL)
-            .await
-            .map_err(super::platform_err)?;
-    }
+    let backend = super::backend_for(ctx, &app)?;
+    let project = backend.project();
+    let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
+    backend
+        .noite()
+        .delete_draft(&project, &draft_id, super::MCP_SHIP_LABEL)
+        .await
+        .map_err(super::platform_err)?;
     let dropped = clear_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
     Ok(ok(
         if dropped {
@@ -1265,8 +951,10 @@ async fn discard_data(ctx: &Ctx<'_>, slug: &str) -> Result<Value, ToolError> {
 /// Staged draft ops in commit shapes: the materializer takes the same
 /// `CommitChanges` the commit path validates, so staging validates
 /// exactly like a commit.
-fn draft_to_changes(ops: DraftOps) -> crate::git::commit::CommitChanges {
-    use crate::git::commit::{CommitChanges, Edit, FileWrite, Insert, LineEdit, Move, WriteBody};
+fn draft_to_changes(ops: DraftOps) -> crate::platform::commit::CommitChanges {
+    use crate::platform::commit::{
+        CommitChanges, Edit, FileWrite, Insert, LineEdit, Move, WriteBody,
+    };
     CommitChanges {
         writes: ops
             .writes
@@ -1338,11 +1026,9 @@ async fn noite_stage(
     staged: DraftOps,
 ) -> Result<Value, ToolError> {
     use super::{MovedHint, MCP_STAGE_LABEL};
-    let crate::platform::Backend::Noite(noite, project) = backend else {
-        return Err(internal(anyhow::anyhow!(
-            "backend switched under this stage; retry"
-        )));
-    };
+    let project = backend.project();
+    let project = &project;
+    let noite = backend.noite();
     let draft_id = crate::platform::NoitePlatform::draft_id_for(&app.id, &caller.account_id);
     let existing = load_draft(&ctx.state.pool, &app.id, &caller.account_id).await?;
     // The base pins at the first stage like the native path; an empty
@@ -1369,6 +1055,16 @@ async fn noite_stage(
             .map_err(super::platform_err)?;
     }
     let mut ops = existing.map(|d| d.ops).unwrap_or_default();
+    // A staged patch applies alone, exactly like the native draft: mixing
+    // it with pending ops (or folding two patches) refuses before any
+    // server write, since each stage ships only its own delta.
+    if (ops.patch.is_some() && (staged.patch.is_some() || staged.has_non_patch()))
+        || (ops.has_non_patch() && staged.patch.is_some())
+    {
+        return Err(ToolError::from_commit(
+            crate::platform::commit::CommitError::MixedPatch,
+        ));
+    }
     let delta = staged.clone();
     ops.append(staged).map_err(ToolError::from_commit)?;
     let count = ops_summary(&ops)["files"]

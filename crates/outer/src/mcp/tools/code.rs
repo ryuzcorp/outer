@@ -7,13 +7,13 @@ use serde_json::{json, Value};
 
 use super::{
     authed, check_build_quota, check_rev, check_storage_writable, claim_change, internal, ok,
-    ok_deploy, ok_untrusted, refund_change, run_deploy, visible_app, Ctx,
+    ok_deploy, ok_untrusted, refund_change, visible_app, Ctx,
 };
 use crate::apps::App;
-use crate::git::{self, CommitError};
 use crate::mcp::error::ToolError;
 use crate::mcp::McpState;
 use crate::ops::noreply_author;
+use crate::platform::commit::CommitError;
 
 /// One file inside a `read_files` call. Weak models send a bare path string;
 /// that means the whole file. The JSON Schema stays canonical (always an
@@ -444,19 +444,6 @@ pub struct RollbackInput {
     pub sha: String,
     /// Wait for the deploy (default true).
     pub wait: Option<bool>,
-}
-
-/// The synced bare mirror for `slug`, or `not_found` when the app has no
-/// repo yet (a brand-new app whose seed is still running).
-async fn mirror(ctx: &Ctx<'_>, slug: &str) -> Result<std::path::PathBuf, ToolError> {
-    crate::git::manifest::ensure_synced(&ctx.state.store, &ctx.state.git, &ctx.state.sync, slug)
-        .await
-        .map_err(internal)
-}
-
-/// The synced bare mirror for `slug`, shared with `add_example`.
-pub(crate) async fn mirror_for(ctx: &Ctx<'_>, slug: &str) -> Result<std::path::PathBuf, ToolError> {
-    mirror(ctx, slug).await
 }
 
 /// The `list` branch: the old `list_files` output, one entry per file
@@ -965,13 +952,13 @@ async fn search_symbol(
 
 fn to_commit_request(
     input: &CommitInput,
-    author: git::Author,
-) -> Result<git::CommitRequest, ToolError> {
+    author: crate::platform::commit::Author,
+) -> Result<crate::platform::commit::CommitRequest, ToolError> {
     let mut writes = Vec::new();
     for w in input.writes.as_deref().unwrap_or(&[]) {
         let body = match (&w.content, &w.base64) {
-            (Some(text), None) => git::WriteBody::Text(text.clone()),
-            (None, Some(encoded)) => git::WriteBody::Base64(encoded.clone()),
+            (Some(text), None) => crate::platform::commit::WriteBody::Text(text.clone()),
+            (None, Some(encoded)) => crate::platform::commit::WriteBody::Base64(encoded.clone()),
             _ => {
                 return Err(ToolError::invalid_argument(format!(
                     "write to {:?} needs exactly one of content, base64",
@@ -979,7 +966,7 @@ fn to_commit_request(
                 )));
             }
         };
-        writes.push(git::FileWrite {
+        writes.push(crate::platform::commit::FileWrite {
             path: w.path.clone(),
             body,
             expect_blob: w.expect_blob.clone(),
@@ -987,7 +974,7 @@ fn to_commit_request(
     }
     let mut edits = Vec::new();
     for e in input.edits.as_deref().unwrap_or(&[]) {
-        edits.push(git::Edit {
+        edits.push(crate::platform::commit::Edit {
             path: e.path.clone(),
             old: e.old.clone(),
             new: e.new.clone(),
@@ -997,7 +984,7 @@ fn to_commit_request(
     }
     let mut line_edits = Vec::new();
     for e in input.line_edits.as_deref().unwrap_or(&[]) {
-        line_edits.push(git::LineEdit {
+        line_edits.push(crate::platform::commit::LineEdit {
             path: e.path.clone(),
             start_line: e.start_line,
             end_line: e.end_line,
@@ -1007,17 +994,17 @@ fn to_commit_request(
     }
     let mut inserts = Vec::new();
     for i in input.inserts.as_deref().unwrap_or(&[]) {
-        inserts.push(git::Insert {
+        inserts.push(crate::platform::commit::Insert {
             path: i.path.clone(),
             after_line: i.after_line,
             text: i.insert.clone(),
             expect_blob: i.expect_blob.clone(),
         });
     }
-    Ok(git::CommitRequest {
+    Ok(crate::platform::commit::CommitRequest {
         message: input.message.clone(),
         base: input.base.clone(),
-        changes: git::CommitChanges {
+        changes: crate::platform::commit::CommitChanges {
             writes,
             edits,
             line_edits,
@@ -1029,7 +1016,7 @@ fn to_commit_request(
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .map(|m| git::Move {
+                .map(|m| crate::platform::commit::Move {
                     from: m.from.clone(),
                     to: m.to.clone(),
                 })
@@ -1063,85 +1050,24 @@ pub async fn commit(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolErro
     super::check_no_drain(ctx.state)?;
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
-    if let crate::platform::Backend::Noite(noite, project) = &backend {
-        return noite_commit(ctx, &app, &backend, noite, project, input, request, claim).await;
-    }
-    // Admission comes before the first ref/WAL effect and covers the whole
-    // git work. A fence either denies it here (the claim is refunded) or
-    // drains after this clone is dropped, before the deploy's own lease.
-    let admitted = match ctx
-        .state
-        .sync
-        .admit(&ctx.state.pool, &app.id, "commit")
-        .await
-    {
-        Ok(admitted) => admitted,
-        Err(denied) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("commit refund failed: {refund:#}");
-            }
-            return Err(super::source_refusal(denied));
-        }
-    };
-    let outcome = match git::commit::commit_with_outcome(
-        &ctx.state.store,
-        &ctx.state.git,
-        &admitted,
-        &app.slug,
+    let project = backend.project();
+    noite_commit(
+        ctx,
+        &app,
+        &backend,
+        backend.noite(),
+        &project,
+        input,
         request,
+        claim,
     )
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("commit refund failed: {refund:#}");
-            }
-            return Err(ToolError::from_commit(e));
-        }
-    };
-    drop(admitted);
-    let sha = outcome.sha;
-    let deploy = run_deploy(ctx.state, &app, &sha, input.wait.unwrap_or(true)).await?;
-    // Quota threshold emails (alerts #2), off the critical path.
-    super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
-    let quota =
-        json!({"limit": claim.limit, "used": claim.used, "resets_at": super::resets_at_utc()});
-    let mut summary = format!(
-        "Committed {} ({}).",
-        &sha[..12.min(sha.len())],
-        deploy["status"].as_str().unwrap_or("")
-    );
-    if !outcome.formatted.is_empty() {
-        summary.push_str(&format!(" Formatted {} file(s).", outcome.formatted.len()));
-    }
-    let mut commit = json!({"sha": sha, "formatted": outcome.formatted});
-    if !outcome.format_skipped.is_empty() {
-        commit["format_skipped"] = json!(outcome
-            .format_skipped
-            .iter()
-            .map(|s| json!({"path": s.path, "reason": s.reason}))
-            .collect::<Vec<_>>());
-    }
-    let structured = json!({"commit": commit, "deploy": deploy, "quota": quota});
-    Ok(ok_deploy(
-        summary,
-        &structured["deploy"].clone(),
-        structured,
-    ))
 }
 
-/// `commit {preview: true}` routes by backend: native keeps the fleet
-/// reservation flow, Noite commits to an ephemeral draft and builds it as
-/// a preview target. The Pro gate and quota apply on both.
+/// `commit {preview: true}`: commits to an ephemeral draft and builds it
+/// as a preview target. The Pro gate and quota apply.
 async fn commit_preview_routed(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
-    if !matches!(
-        super::backend_for(ctx, &app)?,
-        crate::platform::Backend::Noite(..)
-    ) {
-        return commit_to_preview(input, ctx).await;
-    }
     super::preview::require_pro(ctx, &app.owner_id, &app.slug, "preview deploys", "are").await?;
     let caller = authed(ctx)?;
     let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
@@ -1154,17 +1080,13 @@ async fn commit_preview_routed(input: CommitInput, ctx: &Ctx<'_>) -> Result<Valu
     super::check_no_drain(ctx.state)?;
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
-    let crate::platform::Backend::Noite(noite, project) = &backend else {
-        return Err(crate::mcp::error::ToolError::internal(
-            "backend switched under this preview commit; retry",
-        ));
-    };
+    let project = backend.project();
     noite_commit_preview(
         ctx,
         &app,
         &backend,
-        noite,
-        project,
+        backend.noite(),
+        &project,
         input.wait,
         request,
         claim,
@@ -1187,7 +1109,7 @@ async fn noite_commit(
     noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     input: CommitInput,
-    request: git::CommitRequest,
+    request: crate::platform::commit::CommitRequest,
     claim: super::Claim,
 ) -> Result<Value, ToolError> {
     use super::{MovedHint, MCP_COMMIT_LABEL};
@@ -1324,7 +1246,7 @@ async fn noite_commit_preview(
     noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     wait: Option<bool>,
-    request: git::CommitRequest,
+    request: crate::platform::commit::CommitRequest,
     claim: super::Claim,
     started: std::time::Instant,
 ) -> Result<Value, ToolError> {
@@ -1454,202 +1376,6 @@ async fn noite_commit_preview(
     ))
 }
 
-/// The `commit {preview: true}` path: the Pro gate, a host-cap fast check
-/// and the change claim all run BEFORE the git work (a refused preview burns
-/// no quota and writes nothing). The commit lands on the preview ref, the
-/// row names the fleet (reusing ports across refreshes of one preview
-/// lifetime; the cap is enforced again with the port reservation, rolling
-/// the git work back when a rival filled the last slot), and the deploy runs
-/// under the preview identity with a fresh data namespace. A failed deploy
-/// still counts the change, exactly like a live commit.
-async fn commit_to_preview(input: CommitInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
-    let (app, _) = visible_app(ctx, &input.app).await?;
-    super::preview::require_pro(ctx, &app.owner_id, &app.slug, "preview deploys", "are").await?;
-    let caller = authed(ctx)?;
-    let author = noreply_author(&caller.account_id, &caller.email, &ctx.state.domain);
-    let request = to_commit_request(&input, author)?;
-    if let Some(base) = input.base.as_deref() {
-        check_rev("base", base)?;
-    }
-    // One preview per app; the host cap bounds total preview fleets. A
-    // refresh of the existing preview needs no new slot.
-    if crate::preview::preview_of(&app).is_none() {
-        let max = ctx.state.fleets.preview_max();
-        let used = crate::preview::count_previews(&ctx.state.pool)
-            .await
-            .map_err(internal)?;
-        if used >= max as u64 {
-            let retry_after_s = crate::preview::oldest_preview_touch(&ctx.state.pool)
-                .await
-                .map_err(internal)?
-                .map(|oldest| {
-                    (oldest + crate::preview::PREVIEW_IDLE_TTL_MS - crate::apps::now_ms()).max(1)
-                        as u64
-                })
-                .unwrap_or(60);
-            return Err(ToolError::rate_limited(
-                format!("preview capacity is full ({used}/{max} active previews)"),
-                retry_after_s,
-            ));
-        }
-    }
-    check_build_quota(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
-    check_storage_writable(&ctx.state.pool, &ctx.state.plans_url(), &app).await?;
-    // A handoff refuses before the claim, so a retry costs no quota.
-    super::check_no_drain(ctx.state)?;
-    let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
-    // One admission covers the preview publish and its cap/port rollback:
-    // the rollback below must not take a second lease after this mutation
-    // was admitted.
-    let admitted = match ctx
-        .state
-        .sync
-        .admit(&ctx.state.pool, &app.id, "commit-preview")
-        .await
-    {
-        Ok(admitted) => admitted,
-        Err(denied) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("commit refund failed: {refund:#}");
-            }
-            return Err(super::source_refusal(denied));
-        }
-    };
-    let outcome = match git::commit::commit_preview(
-        &ctx.state.store,
-        &ctx.state.git,
-        &admitted,
-        &app.slug,
-        request,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                tracing::warn!("commit refund failed: {refund:#}");
-            }
-            return Err(ToolError::from_commit(e));
-        }
-    };
-    let sha = outcome.sha;
-    // Ports are claimed once per preview lifetime and reused across
-    // refreshes, so a running preview fleet's ports never churn under it.
-    // The reservation runs after the commit (the sha is an input) under one
-    // lock: the second of two racing first-time commits already sees the
-    // first's ports, and a cap filled in between rolls the git work back.
-    let (port, internal_port) = match crate::preview::preview_of(&app) {
-        Some(existing) => (existing.port, existing.internal_port),
-        None => {
-            let max = ctx.state.fleets.preview_max();
-            match crate::apps::claim_preview_ports(&ctx.state.pool, &ctx.state.alloc, &app.id, max)
-                .await
-            {
-                Ok(ports) => ports,
-                Err(e) if e.is::<crate::apps::PreviewCapFull>() => {
-                    // A rival preview took the last slot after the
-                    // pre-commit check: drop the just-published ref (it
-                    // names no row) and refuse without burning quota.
-                    let _ = crate::git::manifest::clear_preview(
-                        &ctx.state.store,
-                        &ctx.state.git,
-                        &admitted,
-                        &app.slug,
-                    )
-                    .await;
-                    if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                        tracing::warn!("commit refund failed: {refund:#}");
-                    }
-                    let retry_after_s = crate::preview::oldest_preview_touch(&ctx.state.pool)
-                        .await
-                        .map_err(internal)?
-                        .map(|oldest| {
-                            (oldest + crate::preview::PREVIEW_IDLE_TTL_MS - crate::apps::now_ms())
-                                .max(1) as u64
-                        })
-                        .unwrap_or(60);
-                    return Err(ToolError::rate_limited(e.to_string(), retry_after_s));
-                }
-                Err(e) if e.is::<crate::apps::CreateError>() => {
-                    // The fleet-port range filled between the commit and the
-                    // reservation: same rollback as a filled preview cap, but
-                    // the platform is out of ports, so this refuses with the
-                    // retryable `capacity` error instead of `rate_limited`.
-                    let _ = crate::git::manifest::clear_preview(
-                        &ctx.state.store,
-                        &ctx.state.git,
-                        &admitted,
-                        &app.slug,
-                    )
-                    .await;
-                    if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
-                        tracing::warn!("commit refund failed: {refund:#}");
-                    }
-                    let capacity = e.downcast::<crate::apps::CreateError>().map_err(internal)?;
-                    return Err(ToolError::from_create(
-                        capacity,
-                        "pro",
-                        &ctx.state.plans_url(),
-                    ));
-                }
-                Err(e) => return Err(internal(e)),
-            }
-        }
-    };
-    // The source mutation (publish, or its rollback) is over; the preview
-    // deploy takes its own lease from the pipeline.
-    drop(admitted);
-    let now = crate::apps::now_ms();
-    crate::preview::set_preview(&ctx.state.pool, &app.id, &sha, now, port, internal_port)
-        .await
-        .map_err(internal)?;
-    // Re-read: the deploy runs under the preview identity, which lives in
-    // the row this just wrote — the `app` above predates it.
-    let app = crate::apps::get_by_id(&ctx.state.pool, &app.id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| internal(anyhow::anyhow!("app {} vanished mid-commit", app.slug)))?;
-    let deploy =
-        super::run_preview_deploy(ctx.state, &app, &sha, input.wait.unwrap_or(true)).await?;
-    super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
-    let quota =
-        json!({"limit": claim.limit, "used": claim.used, "resets_at": super::resets_at_utc()});
-    let preview_url = crate::preview::preview_url(
-        &ctx.state.app_scheme,
-        &app.slug,
-        &ctx.state.apps_domain,
-        &ctx.state.app_port_suffix,
-    );
-    let mut summary = format!(
-        "Committed {} to the preview ({}). Live is untouched; try it at {}.",
-        &sha[..12.min(sha.len())],
-        deploy["status"].as_str().unwrap_or(""),
-        preview_url,
-    );
-    if !outcome.formatted.is_empty() {
-        summary.push_str(&format!(" Formatted {} file(s).", outcome.formatted.len()));
-    }
-    let mut commit = json!({"sha": sha, "formatted": outcome.formatted});
-    if !outcome.format_skipped.is_empty() {
-        commit["format_skipped"] = json!(outcome
-            .format_skipped
-            .iter()
-            .map(|s| json!({"path": s.path, "reason": s.reason}))
-            .collect::<Vec<_>>());
-    }
-    let structured = json!({
-        "commit": commit,
-        "deploy": deploy,
-        "quota": quota,
-        "preview_url": preview_url,
-    });
-    Ok(ok_deploy(
-        summary,
-        &structured["deploy"].clone(),
-        structured,
-    ))
-}
-
 pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     if let Some(sha) = input.sha.as_deref() {
         if input.path.is_some() {
@@ -1767,11 +1493,7 @@ async fn show_commit_data(
     // has no such filter, so narrow client-side there only. Path narrowing
     // is selection, never truncation: `truncated` answers only the backend
     // flag and the byte-budget cut below.
-    let (patch, cut) = select_patch(
-        &detail.patch,
-        &paths,
-        matches!(backend, crate::platform::Backend::Noite(..)),
-    );
+    let (patch, cut) = select_patch(&detail.patch, &paths, true);
     let truncated = detail.truncated || cut;
     let mut stat_lines = Vec::with_capacity(detail.files.len());
     let mut files = Vec::with_capacity(detail.files.len());
@@ -2099,14 +1821,14 @@ async fn noite_rollback_to(
             return Err(ToolError::invalid_argument(format!(
                 "{sha:?} is not a deployed commit of {:?}; preview builds never serve, so pick a sha from history whose production deploy succeeded",
                 app.slug
-            )))
+            )));
         }
         1 => matches.into_iter().next().expect("one match"),
         _ => {
             return Err(ToolError::invalid_argument(format!(
                 "{sha:?} matches more than one deployed commit of {:?}; give more of the sha",
                 app.slug
-            )))
+            )));
         }
     };
     // "Nothing serving" and "already serves" are decided from the
@@ -2243,133 +1965,20 @@ pub async fn rollback_to(
             30,
         )
     })?;
-    // Coalesce: a deploy already queued or running for this app wins over a
-    // new rollback commit. Report it (awaited or not) instead of building.
     let backend = crate::platform::backend_for(state, app).map_err(super::platform_err)?;
-    if let crate::platform::Backend::Noite(noite, project) = &backend {
-        return noite_rollback_to(
-            state, app, &backend, noite, project, account_id, email, sha, wait,
-        )
-        .await;
-    }
-    if let Some(row) = super::latest_deploy(&state.pool, &app.id).await? {
-        if !super::is_terminal(&row.status) {
-            let deploy = super::await_row(
-                state,
-                app,
-                Some(&row.deploy_id),
-                wait,
-                crate::deploy::DeployKind::Main,
-            )
-            .await?;
-            let structured = json!({"commit": {"sha": row.sha}, "deploy": deploy});
-            let summary = format!(
-                "A deploy is already running; reporting it instead of a new rollback ({}).",
-                structured["deploy"]["status"].as_str().unwrap_or("")
-            );
-            return Ok(ok_deploy(
-                summary,
-                &structured["deploy"].clone(),
-                structured,
-            ));
-        }
-    }
-    // The target must be an earlier successful deploy: its tree is known
-    // good, so review is a cache hit and the fleet can adopt it.
-    // Agents quote short shas from `history`: a prefix names the target when
-    // it matches exactly one successfully deployed commit. `check_rev` above
-    // already limited the input to hex, so it carries no LIKE wildcards.
-    let matches = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT sha FROM deploy \
-         WHERE app_id = ?1 AND status = 'success' AND sha LIKE ?2 || '%' LIMIT 2",
-    )
-    .bind(&app.id)
-    .bind(sha.to_ascii_lowercase())
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-    let target = match matches.as_slice() {
-        [one] => one.clone(),
-        [] => {
-            return Err(ToolError::invalid_argument(format!(
-                "{sha:?} is not a successfully deployed commit of {:?}; pick a sha from history whose deploy succeeded",
-                app.slug
-            )))
-        }
-        _ => {
-            return Err(ToolError::invalid_argument(format!(
-                "{sha:?} matches more than one deployed commit of {:?}; give more of the sha",
-                app.slug
-            )))
-        }
-    };
-    // Admission before the budget claim and any ref effect: a fenced app
-    // refuses without spending the rollback, and an admitted rollback drains
-    // before an export reads the repo.
-    let admitted = match state.sync.admit(&state.pool, &app.id, "rollback").await {
-        Ok(admitted) => admitted,
-        Err(denied) => return Err(super::source_refusal(denied)),
-    };
-    // The daily budget is claimed after the cheap checks and before the git
-    // work: a refused or redundant rollback costs nothing, and a rollback
-    // whose commit never happens gives the claim back.
-    // A handoff refuses before the budget claim, so a retry costs nothing.
-    super::check_no_drain(state)?;
-    super::claim_rollback(&state.pool, &app.id).await?;
-    // A refused build spends nothing: the rollback budget is refunded, so a
-    // capped account can still roll back after midnight.
-    if let Err(err) = super::check_build_quota(&state.pool, &state.plans_url(), &app.owner_id).await
-    {
-        if let Err(refund) = super::refund_rollback(&state.pool, &app.id).await {
-            tracing::warn!("rollback refund failed: {refund:#}");
-        }
-        return Err(err);
-    }
-    // A frozen app refuses the write like a capped build does: same refund.
-    if let Err(err) = super::check_storage_writable(&state.pool, &state.plans_url(), app).await {
-        if let Err(refund) = super::refund_rollback(&state.pool, &app.id).await {
-            tracing::warn!("rollback refund failed: {refund:#}");
-        }
-        return Err(err);
-    }
-    let author = noreply_author(account_id, email, &state.domain);
-    let sha = match git::commit::rollback(
-        &state.store,
-        &state.git,
-        &admitted,
-        &app.slug,
-        &target,
-        &author,
+    let project = backend.project();
+    noite_rollback_to(
+        state,
+        app,
+        &backend,
+        backend.noite(),
+        &project,
+        account_id,
+        email,
+        sha,
+        wait,
     )
     .await
-    {
-        Ok(sha) => sha,
-        Err(e) => {
-            if let Err(refund) = super::refund_rollback(&state.pool, &app.id).await {
-                tracing::warn!("rollback refund failed: {refund:#}");
-            }
-            return Err(match e {
-                CommitError::BadRollback { target, reason } => {
-                    ToolError::invalid_argument(format!("cannot roll back to {target}: {reason}"))
-                }
-                other => ToolError::from_commit(other),
-            });
-        }
-    };
-    drop(admitted);
-    // Rollbacks don't count as code changes (spec §14.1).
-    let deploy = run_deploy(state, app, &sha, wait).await?;
-    let summary = format!(
-        "Rolled back to {} ({}).",
-        &target[..12.min(target.len())],
-        deploy["status"].as_str().unwrap_or("")
-    );
-    let structured = json!({"commit": {"sha": sha}, "deploy": deploy});
-    Ok(ok_deploy(
-        summary,
-        &structured["deploy"].clone(),
-        structured,
-    ))
 }
 
 #[cfg(test)]
@@ -2434,8 +2043,7 @@ mod tests {
     const SPACE_PATCH: &str = "diff --git a/a b/name.ts b/a b/name.ts\n+++ b/a b/name.ts\n+hi\n\
          diff --git a/plain.ts b/plain.ts\n+++ b/plain.ts\n+yo\n";
     // "grüße.ts" as git C-quotes it with core.quotePath (the default).
-    const QUOTED_PATCH: &str =
-        "diff --git \"a/gr\\303\\274\\303\\237e.ts\" \"b/gr\\303\\274\\303\\237e.ts\"\n+++ b/gr.ts\n+hi\n\
+    const QUOTED_PATCH: &str = "diff --git \"a/gr\\303\\274\\303\\237e.ts\" \"b/gr\\303\\274\\303\\237e.ts\"\n+++ b/gr.ts\n+hi\n\
          diff --git a/plain.ts b/plain.ts\n+++ b/plain.ts\n+yo\n";
 
     #[test]

@@ -1649,15 +1649,6 @@ pub async fn apply_effects(deps: &EffectDeps, app: &App, effects: &CrawlEffects)
     // effective state travels through the hosted policy reconcile; reaching
     // Cloudflare or a local fleet here would be a side effect on the wrong
     // platform.
-    if app.platform == crate::platform::PlatformKind::Native {
-        if effects.stop_fleet {
-            deps.fleets.stop_app(&app.slug).await;
-        }
-        if effects.purge_host {
-            let host = format!("{}.{}", app.slug, deps.apps_domain);
-            crate::cloudflare::purge_host_cache(deps.purge.as_ref(), &host).await;
-        }
-    }
     if let (Some(to), Some(subject), Some(body)) = (
         &effects.email_to,
         &effects.email_subject,
@@ -1675,30 +1666,19 @@ pub async fn apply_effects(deps: &EffectDeps, app: &App, effects: &CrawlEffects)
 /// crawl sees the current state (the caller's `App` predates the deploy).
 /// `ok` apps keep today's behavior; suspended apps are not woken (a crawl
 /// never lifts a suspension).
-pub async fn prepare_deploy_crawl(
-    pool: &SqlitePool,
-    fleets: &crate::fleet::manager::FleetManager,
-    app: &App,
-) -> App {
-    let current = match crate::apps::get_by_id(pool, &app.id).await {
+pub async fn prepare_deploy_crawl(pool: &SqlitePool, app: &App) -> App {
+    // Hosted apps have no local fleet to wake: the crawl fetches through
+    // the hosted edge, so this only re-reads the row (the caller's `App`
+    // predates the deploy) so the crawl sees the current state. A reload
+    // failure keeps the caller's row.
+    match crate::apps::get_by_id(pool, &app.id).await {
         Ok(Some(current)) => current,
-        Ok(None) => return app.clone(),
+        Ok(None) => app.clone(),
         Err(err) => {
             tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "post-deploy crawl: app reload failed");
-            return app.clone();
+            app.clone()
         }
-    };
-    if current.moderation_state != ModerationState::Held {
-        return current;
     }
-    if let Err(err) = fleets.ensure_awake(pool, &current).await {
-        tracing::warn!(slug = %current.slug, error = %format!("{err:#}"), "post-deploy crawl: held app failed to wake");
-    }
-    crate::apps::get_by_id(pool, &app.id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(current)
 }
 
 /// What performing a crawl's side effects needs: the mailbox, the fleet
@@ -1707,7 +1687,6 @@ pub async fn prepare_deploy_crawl(
 pub struct EffectDeps {
     pub sender: crate::auth::EmailSender,
     pub apps_domain: String,
-    pub fleets: crate::fleet::manager::FleetManager,
     pub purge: Option<crate::cloudflare::CachePurge>,
 }
 

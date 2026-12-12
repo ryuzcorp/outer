@@ -423,16 +423,6 @@ impl EdgeIngress {
     }
 }
 
-#[cfg(test)]
-impl EdgeIngress {
-    /// Test hook: the same connector handshake and `/ready` cross-check
-    /// without the root-authority gate, for endpoint-mismatch tests that
-    /// cannot run as uid 0.
-    pub(crate) async fn fetch_without_authority_gate(&self) -> Result<IngressProof, String> {
-        self.fetch_ready().await
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct ReadyBody {
     ok: bool,

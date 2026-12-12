@@ -215,13 +215,12 @@ pub struct NoiteSettings {
     cname_target: String,
 }
 
-/// The settings adapter for `app`, or `None` for a native app. A `noite`
-/// row without a configured client or hosted id is an internal error, never
-/// a silent native fallback.
+/// The settings adapter for `app`. A native row, a missing client or
+/// hosted id is an internal error, never a silent fallback. The `Option`
+/// wrapper stays for the callers' match shape; it is always `Some` on
+/// success now.
 pub fn for_app(state: &McpState, app: &App) -> Result<Option<NoiteSettings>, PlatformError> {
-    let Some(project) = super::project_ref(app)? else {
-        return Ok(None);
-    };
+    let project = super::project_ref(app)?;
     let Some(noite) = state.noite.as_ref() else {
         return Err(PlatformError::Internal(anyhow::anyhow!(
             "app {} is flagged noite without a configured Noite client",

@@ -91,18 +91,18 @@ pub const LBL_MCP_BACKUP: &str = "mcp:backup";
 pub const LBL_MCP_RESTORE: &str = "mcp:restore";
 
 /// One hosted backend for an app: the shared client and the project it
-/// addresses. `None` (native app) means the caller keeps today's path.
+/// addresses.
 pub type NoiteBackend = (NoitePlatform, ProjectRef);
 
-/// The hosted backend for `app`, or `None` for a native app. A `noite` row
-/// without a configured client is an internal error, never a native read.
+/// The hosted backend for `app`. A native row, a missing hosted id, or a
+/// missing client is an internal error, never a native read. The `Option`
+/// wrapper stays for the callers' match shape; it is always `Some` on
+/// success now.
 pub fn backend(
     state: &crate::mcp::McpState,
     app: &crate::apps::App,
 ) -> Result<Option<NoiteBackend>, PlatformError> {
-    let Some(project) = super::project_ref(app)? else {
-        return Ok(None);
-    };
+    let project = super::project_ref(app)?;
     match &state.noite {
         Some(noite) => Ok(Some((noite.clone(), project))),
         None => Err(PlatformError::Internal(anyhow!(

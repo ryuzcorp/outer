@@ -462,8 +462,9 @@ mod tests {
             let i = i as i64;
             sqlx::query(
                 "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
-                                 moderation_state, last_activity_at, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                 moderation_state, platform, noite_project_id, \
+                                 last_activity_at, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'noite', ?, ?, ?)",
             )
             .bind(id)
             .bind(slug)
@@ -472,6 +473,7 @@ mod tests {
             .bind(18001 + (i * 2))
             .bind(18002 + (i * 2))
             .bind(moderation)
+            .bind(format!("h-{slug}"))
             .bind(created)
             .bind(created)
             .execute(&pool)
@@ -780,13 +782,17 @@ mod tests {
 
     #[tokio::test]
     async fn admin_secrets_stay_write_only() {
-        let (app, pool, admin, _, _) = harness().await;
-        sqlx::query(
-            "INSERT INTO app_secret (app_id, name, value_enc, updated_at) VALUES ('app-groceries', 'API_KEY', X'00', 1)",
+        let (app, _pool, admin, _, _) = harness().await;
+        let (status, _) = send(
+            &app,
+            same_origin(Request::put("/api/console/apps/groceries/secrets/API_KEY"))
+                .header("cookie", &admin)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"value":"sk-test"}"#))
+                .unwrap(),
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
+        assert_eq!(status, StatusCode::OK);
         let (status, body) =
             send(&app, authed("/api/console/apps/groceries/secrets", &admin)).await;
         assert_eq!(status, StatusCode::OK);

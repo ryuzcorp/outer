@@ -48,9 +48,7 @@ pub async fn app_metrics(input: AppMetricsInput, ctx: &Ctx<'_>) -> Result<Value,
             .await
             .map_err(super::platform_err)?
     } else {
-        crate::observe::metrics::summary(&ctx.state.pool, &app.id, hours)
-            .await
-            .map_err(super::internal)?
+        return Err(ToolError::internal("no hosted backend for this app"));
     };
     let error_rate = if summary.requests > 0 {
         summary.s5xx as f64 / summary.requests as f64
@@ -489,47 +487,6 @@ fn substitute(sql: &str, toks: &[Tok], params: &[Value]) -> Result<String, ToolE
     Ok(out)
 }
 
-fn map_d1(err: crate::http::console_data::d1::D1Error) -> ToolError {
-    use crate::http::console_data::d1::D1Error;
-    match err {
-        D1Error::BadQuery(message) => ToolError::invalid_argument(message),
-        D1Error::NoConfig => ToolError::invalid_argument(
-            "this app has no deployed database config yet; deploy once before querying",
-        ),
-        D1Error::UnknownDatabase(binding) => {
-            ToolError::invalid_argument(format!("unknown database {binding:?}"))
-        }
-        // The child ran and refused the statement — a missing table, a bad
-        // column — so the query, not the platform, is at fault. cello
-        // prints engine errors, bounded to a few lines.
-        D1Error::Cello(detail) => {
-            ToolError::invalid_argument(format!("the database refused the query: {detail}"))
-        }
-        D1Error::AppStarting => {
-            ToolError::internal("the app is still starting; try again in a minute")
-        }
-        D1Error::Timeout => ToolError::internal("the query timed out after 30 s; narrow it down"),
-        D1Error::Unavailable(source) => super::internal(source),
-        // Table/backup variants only arise from the curated grid paths,
-        // never from a free-text query; the engine names them instead.
-        D1Error::UnknownTable(table) => ToolError::invalid_argument(format!(
-            "the database refused the query: unknown table {table:?}"
-        )),
-        D1Error::UnknownBackup(id) => ToolError::internal(format!("unknown backup {id:?}")),
-        D1Error::TooLarge(detail) => {
-            ToolError::internal(format!("query result too large: {detail}"))
-        }
-        D1Error::NotStarted(source) => super::internal(source),
-        D1Error::Migrating { .. } => ToolError::new(
-            "conflict",
-            "this app is being moved; database mutations are refused until the operation ends",
-        ),
-        D1Error::UnknownApp(app_id) => {
-            ToolError::not_found(format!("app {app_id:?} does not exist"))
-        }
-    }
-}
-
 pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let (app, _) = visible_app(ctx, &input.app).await?;
     let sql = input.sql.trim();
@@ -548,7 +505,10 @@ pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
     // fleet or store; native apps keep the manifest + cello path.
     let backend =
         crate::platform::data::backend(ctx.state, &app).map_err(crate::platform::data::tool_err)?;
-    let binding = if let Some((noite, project)) = &backend {
+    let Some((noite, project)) = &backend else {
+        return Err(ToolError::internal("no hosted backend for this app"));
+    };
+    let binding = {
         let list = crate::platform::data::d1_databases(
             noite,
             project,
@@ -576,36 +536,11 @@ pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
                 )));
             }
         }
-    } else {
-        let bindings =
-            crate::http::console_data::d1::database_bindings(&ctx.state.store, &app.slug)
-                .await
-                .map_err(super::internal)?;
-        match (input.binding.as_deref(), bindings.as_slice()) {
-            (Some(want), list) if list.iter().any(|b| b == want) => want.to_string(),
-            (Some(want), _) => {
-                return Err(ToolError::invalid_argument(format!(
-                    "unknown database {want:?}"
-                )));
-            }
-            (None, [only]) => only.clone(),
-            (None, []) => {
-                return Err(ToolError::invalid_argument(
-                    "this app has no D1 database: declare d1_databases in void.config.ts and deploy first",
-                ));
-            }
-            (None, list) => {
-                let names = list.join(", ");
-                return Err(ToolError::invalid_argument(format!(
-                    "this app has several D1 databases ({names}): pass binding explicitly"
-                )));
-            }
-        }
     };
     // Hosted: one `/v2` raw query (Noite gates it as a write — see the
     // adapter's docs). Native: the Console cello path, reads only, so the
     // storage-freeze write guard does not apply.
-    let (mut columns, mut rows, mut truncated) = if let Some((noite, project)) = &backend {
+    let (mut columns, mut rows, mut truncated) = {
         let page = crate::platform::data::d1_query(
             noite,
             project,
@@ -634,34 +569,6 @@ pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
             })
             .collect::<Vec<_>>();
         (page.columns, rows, page.truncated)
-    } else {
-        let d1ctx = crate::http::console_data::d1::D1Ctx {
-            cello_bin: ctx.state.fleets.cello_bin(),
-            storage: ctx.state.fleets.storage().clone(),
-            pool: ctx.state.pool.clone(),
-            store: ctx.state.store.clone(),
-            secrets_key: ctx.state.secrets_key.clone(),
-            wake: Some(ctx.state.fleets.clone()),
-        };
-        let (identity, project) =
-            crate::http::console_data::d1::ready_backup(&d1ctx, &app, &binding)
-                .await
-                .map_err(map_d1)?;
-        let out = crate::http::console_data::d1::d1_exec(
-            &d1ctx,
-            &app.slug,
-            &identity,
-            &final_sql,
-            true,
-            project.path(),
-        )
-        .await
-        .map_err(map_d1)?;
-        let rows = crate::http::console_data::d1::parse_json_rows(&out)
-            .into_iter()
-            .map(Value::Object)
-            .collect::<Vec<_>>();
-        (Vec::new(), rows, false)
     };
     // Bounds: at most MAX_QUERY_ROWS rows, values cut past MAX_VALUE_CHARS,
     // trailing rows dropped past MAX_RESULT_BYTES. Every cut sets

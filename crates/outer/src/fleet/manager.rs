@@ -1255,8 +1255,12 @@ impl FleetManager {
                 // slug's wake lock, so it can never race a live rename's
                 // copy. Runs every tick — not just the daily prune — so an
                 // old slug unblocks within minutes, not a day.
-                if let Err(err) =
-                    crate::apps::rename::drain_prefix_cleanup(&pool, &store, Some(&this)).await
+                if let Err(err) = crate::apps::rename::drain_prefix_cleanup(
+                    &pool,
+                    &store,
+                    &crate::mcp::AppLocks::default(),
+                )
+                .await
                 {
                     tracing::warn!(error = %format!("{err:#}"), "prefix cleanup drain failed");
                 }

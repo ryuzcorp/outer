@@ -428,14 +428,14 @@ async fn an_in_flight_deploy_refuses_before_the_fence() {
 }
 
 #[tokio::test]
-async fn an_unsettled_console_r2_mutation_refuses_before_the_first_put() {
+async fn an_unsettled_console_d1_mutation_refuses_before_the_first_put() {
     let fx = fixture().await;
     seed_source(&fx).await;
-    // An admitted console upload whose `cello r2 put` outcome is unknown: the
+    // An admitted console D1 mutation whose outcome is unknown: the
     // durable intent is armed and never cleared. The fence is set by the
-    // export itself; because `arm` admits only a `none` marker, this row can
-    // only have been armed before the fence.
-    let intent = crate::apps::data_intent::arm(
+    // export itself; because `arm_d1` admits only a `none` marker, this row
+    // can only have been armed before the fence.
+    let intent = crate::apps::data_intent::arm_d1(
         &fx.pool,
         &fx.app.id,
         crate::apps::data_intent::Operation::Put,

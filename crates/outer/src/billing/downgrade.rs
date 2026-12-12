@@ -19,9 +19,7 @@ use sqlx::SqlitePool;
 use crate::apps::delete::{DeleteConfig, DeleteDeps, DeleteLocks};
 use crate::auth::EmailSender;
 use crate::billing::BillingState;
-use crate::fleet::manager::FleetManager;
-use crate::git::{GitConfig, GitSync};
-use crate::mcp::{Deploys, RollbackLocks};
+use crate::mcp::{AppLocks, RollbackLocks};
 use crate::store::Store;
 
 /// Warn this long after the downgrade stop (spec §3: "purged after an
@@ -61,10 +59,7 @@ pub enum Retention {
 #[derive(Clone)]
 pub struct RetentionDeps {
     pub store: Store,
-    pub git: GitConfig,
-    pub sync: GitSync,
-    pub fleets: FleetManager,
-    pub deploys: Deploys,
+    pub locks: AppLocks,
     pub rollback_locks: RollbackLocks,
     pub delete_cfg: DeleteConfig,
     /// Hosted backend for `platform = 'noite'` rows (see
@@ -218,8 +213,8 @@ pub(crate) async fn delete_retained(
     retention: Retention,
 ) -> anyhow::Result<bool> {
     let rollback = deps.rollback_locks.lock(app_id).await;
-    let deploy = deps.deploys.app_lock(app_id).lock_owned().await;
-    let wake_key = deps.fleets.wake_lock(slug).await;
+    let deploy = deps.locks.app_lock(app_id).lock_owned().await;
+    let wake_key = deps.locks.wake_lock(slug);
     let wake = wake_key.lock_owned().await;
     let locks = DeleteLocks {
         deploy: &deploy,
@@ -298,9 +293,6 @@ pub(crate) async fn delete_retained(
     let delete_deps = DeleteDeps {
         pool,
         store: &deps.store,
-        git: &deps.git,
-        sync: &deps.sync,
-        fleets: Some(&deps.fleets),
         noite: deps.noite.as_ref(),
     };
     match crate::apps::delete::delete_app(&delete_deps, &deps.delete_cfg, slug, slug, locks).await {

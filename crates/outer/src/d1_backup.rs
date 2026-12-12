@@ -735,21 +735,8 @@ pub async fn backup_binding(
     let sql = dump_database(ctx, app, binding).await?;
     let bytes = sql.into_bytes();
     let size_bytes = bytes.len() as i64;
-    // The store write and its row commit together under the slug's wake
-    // lock, which a rename (and a delete) holds across copy, commit and
-    // post-commit delete: a backup racing either one waits, then re-reads
-    // the slug, so its bytes and its row always agree on the prefix.
-    // `lock_owned` moves the `Arc` into the guard (a plain `lock` would
-    // borrow a temporary).
-    let _wake_guard = match &ctx.wake {
-        Some(wake) => Some(wake.wake_lock(&app.slug).await.lock_owned().await),
-        // Operation tests never wake; nothing else contends there.
-        None => None,
-    };
     let slug = match crate::apps::get_by_id(pool, &app.id).await {
         Ok(Some(current)) => current.slug,
-        // No wake lock, no contenders: the app is ours.
-        Ok(None) if ctx.wake.is_none() => app.slug.clone(),
         Ok(None) => {
             return Err(unavailable(anyhow::anyhow!(
                 "app {} was deleted during its backup",
@@ -935,7 +922,6 @@ pub async fn tick(
             pool: pool.clone(),
             store: store.clone(),
             secrets_key: secrets_key.clone(),
-            wake: Some(fleets.clone()),
         };
         let plan = match owner_plan(pool, &app.owner_id).await {
             Ok(plan) => plan,
@@ -1182,7 +1168,6 @@ exit 0
             pool: pool.clone(),
             store,
             secrets_key: crate::secrets::SecretsKey::test_key(),
-            wake: None,
         }
     }
 

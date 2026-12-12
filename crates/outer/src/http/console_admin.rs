@@ -254,10 +254,6 @@ async fn api_suspend(
             Err(err) => return tool_response(&err),
         };
     match crate::apps::get_by_id(&mcp.pool, &app_id).await {
-        Ok(Some(app)) if app.platform == crate::platform::PlatformKind::Native => {
-            mcp.fleets.stop_app(&slug).await;
-            purge_host_cache(mcp, &slug).await;
-        }
         Ok(Some(app)) => {
             let pool = mcp.pool.clone();
             let noite = mcp.noite.clone();
@@ -440,8 +436,8 @@ async fn api_delete(
     // Same lock trio as the MCP tool and the owner delete: serialize
     // against a racing rollback, deploy and wake.
     let rollback = mcp.rollback_locks.lock(&app_id).await;
-    let deploy = mcp.deploys.app_lock(&app_id).lock_owned().await;
-    let wake_key = mcp.fleets.wake_lock(&slug).await;
+    let deploy = mcp.locks.app_lock(&app_id).lock_owned().await;
+    let wake_key = mcp.locks.wake_lock(&slug);
     let wake = wake_key.lock_owned().await;
     let locks = crate::apps::delete::DeleteLocks {
         deploy: &deploy,
@@ -451,18 +447,10 @@ async fn api_delete(
     let deps = crate::apps::delete::DeleteDeps {
         pool: &mcp.pool,
         store: &mcp.store,
-        git: &mcp.git,
-        sync: &mcp.sync,
-        fleets: Some(&mcp.fleets),
         noite: mcp.noite.as_ref(),
     };
     match crate::apps::delete::delete_app(&deps, &mcp.delete_cfg, &slug, &confirm, locks).await {
-        Ok(out) => {
-            // The uid set changed: reinstall at once (best-effort; the
-            // sweep tick is the backstop), like the owner delete.
-            mcp.egress.refresh(&mcp.pool).await;
-            ok_json(json!({"deleted": true, "slug": out.slug}))
-        }
+        Ok(out) => ok_json(json!({"deleted": true, "slug": out.slug})),
         Err(err) => {
             // The audit row above was written before the delete, so a failed
             // delete records its own outcome: the log never claims a delete
@@ -504,11 +492,6 @@ async fn api_delete(
             })
         }
     }
-}
-
-async fn purge_host_cache(mcp: &McpState, slug: &str) {
-    let host = format!("{}.{}", slug, mcp.delete_cfg.apps_domain);
-    crate::cloudflare::purge_host_cache(mcp.delete_cfg.cache_purge.as_ref(), &host).await;
 }
 
 #[derive(Debug, Deserialize)]
@@ -614,9 +597,6 @@ async fn api_ban(
             Vec::new()
         }
     };
-    for slug in &native_slugs {
-        mcp.fleets.stop_app(slug).await;
-    }
     // Push the effective state/limits/labels for any hosted app now; the
     // durable policy row is the retry if Noite is unavailable.
     let sync_pool = mcp.pool.clone();
@@ -813,8 +793,8 @@ mod tests {
 
     async fn seed_app(pool: &SqlitePool, owner: &str, slug: &str, now: i64) {
         sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 'noite', ?, ?, ?)",
         )
         .bind(format!("app-{slug}"))
         .bind(slug)
@@ -822,6 +802,7 @@ mod tests {
         .bind(300_000 + slug.len() as i64)
         .bind(18_000 + slug.len() as i64)
         .bind(18_001 + slug.len() as i64)
+        .bind(format!("h-{slug}"))
         .bind(now)
         .bind(now)
         .execute(pool)
