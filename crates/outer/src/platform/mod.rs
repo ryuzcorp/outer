@@ -1279,11 +1279,6 @@ mod tests {
                             200u16,
                             "{\"monthlyCap\":0,\"logRetentionDays\":1,\"backupsKeep\":3,\"sleepAfterS\":900,\"indexPolicy\":\"noindex\"}",
                         )
-                    } else if first.starts_with("PUT /v2/projects/h-1/limits") {
-                        (
-                            200u16,
-                            "{\"monthlyCap\":0,\"logRetentionDays\":1,\"backupsKeep\":3,\"sleepAfterS\":900,\"indexPolicy\":\"noindex\"}",
-                        )
                     } else if first.starts_with("POST /v2/projects") {
                         (
                             201u16,

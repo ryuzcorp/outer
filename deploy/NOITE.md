@@ -463,9 +463,11 @@ the current decision, so a stale or missing gauge neither clears a
 freeze nor raises one falsely. In-runtime writes are sweep-enforced,
 so they can burst past a cap within the hourly sweep window (at most
 about an hour) before the freeze lands. The Console R2 upload additionally
-refuses prospectively when the fresh current-hour `r2_bytes` gauge plus
-the upload's net new bytes would pass the plan cap (a same-key
-replacement is credited its existing size). Request caps stay soft per
+refuses prospectively under the per-app mutation lock when an
+authoritative paginated listing of every bucket plus the upload's net
+new bytes would pass the plan cap (a same-key replacement is credited
+its existing size from the same scan; a failed plan read or listing
+returns a temporary error, never a guess). Request caps stay soft per
 spec §3 and are enforced Outer-side only: `plan_limits` in
 `crates/outer/src/platform/settings.rs` sends `monthlyCap: 0` to Noite —
 its edge treats `0` as uncapped, while a null would keep any previously

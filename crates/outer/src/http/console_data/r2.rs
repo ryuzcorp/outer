@@ -639,28 +639,83 @@ async fn api_raw(
     }
 }
 
-/// Projected R2 bytes after one upload, or `None` when no fresh gauge
-/// exists (the check stands down). A same-key replacement credits the
-/// existing object's size, so rewriting in place at the cap is admitted.
-fn r2_prospective_projected(
-    measured: Option<u64>,
-    upload_len: u64,
-    existing_same_key: u64,
-) -> Option<u64> {
-    measured.map(|value| {
-        value
-            .saturating_add(upload_len)
-            .saturating_sub(existing_same_key)
-    })
+/// Projected R2 bytes after one upload from an authoritative total:
+/// `total + upload_len - existing_same_key`. A same-key replacement
+/// credits the existing object's size, so rewriting in place at the cap
+/// is admitted.
+fn r2_prospective_projected(total: u64, upload_len: u64, existing_same_key: u64) -> u64 {
+    total
+        .saturating_add(upload_len)
+        .saturating_sub(existing_same_key)
 }
 
-/// Prospective R2 cap check for one hosted Console upload: the freshest
-/// current-hour `r2_bytes` gauge plus this upload's net new bytes must
-/// fit the owner's plan cap. Net new bytes credit a same-key replacement
-/// by the existing object's size, so rewriting an object in place is not
-/// charged twice. With no fresh gauge the check cannot know the current
-/// bytes and stands down — the sweep's frozen flag remains the hard
-/// enforcement (in-runtime writes are sweep-enforced either way).
+/// Page bound for the authoritative scan: a project listing past this
+/// many pages is refused temporarily rather than scanned unboundedly.
+const R2_SCAN_MAX_PAGES: usize = 10_000;
+
+/// Authoritative projected R2 bytes for one upload: sum every object's
+/// size across every bucket binding, paginating bucket by bucket and
+/// dropping each page as it is accumulated (bounded memory regardless of
+/// object count), capturing the exact-size credit for a same-key
+/// replacement in the same scan. Any listing failure is an error, never
+/// a zero credit or a partial total.
+async fn r2_scan_projected(
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    bucket: &str,
+    key: &str,
+    upload_len: u64,
+) -> anyhow::Result<u64> {
+    let buckets = pdata::r2_buckets(noite, project, pdata::LBL_CONSOLE_READ)
+        .await
+        .map_err(pdata::anyhow_mutation)?;
+    let mut total: u64 = 0;
+    let mut existing_same_key: u64 = 0;
+    for bucket_row in &buckets {
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > R2_SCAN_MAX_PAGES {
+                anyhow::bail!("r2 scan exceeded {R2_SCAN_MAX_PAGES} pages for a bucket");
+            }
+            let listing = pdata::r2_list(
+                noite,
+                project,
+                &bucket_row.binding,
+                None,
+                cursor.as_deref(),
+                pdata::LBL_CONSOLE_READ,
+            )
+            .await
+            .map_err(pdata::anyhow_mutation)?;
+            for object in &listing.objects {
+                total = total.saturating_add(object.size.max(0) as u64);
+                if bucket_row.binding == bucket && object.key == key {
+                    existing_same_key = object.size.max(0) as u64;
+                }
+            }
+            match listing.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok(r2_prospective_projected(
+        total,
+        upload_len,
+        existing_same_key,
+    ))
+}
+
+/// Prospective R2 cap check for one hosted Console upload, decided from
+/// an authoritative paginated listing ([`r2_scan_projected`]) taken
+/// under the per-app mutation guard in `api_put` — never from the lagged
+/// feed gauge, so a just-deleted object's bytes are really gone and a
+/// just-landed upload really counts. A failed plan read or listing is a
+/// temporary error, never a guessed cap or a zero credit. The hourly
+/// sweep's frozen flag stays the enforcement for in-runtime writes; this
+/// gate covers the Console upload path.
 async fn r2_prospective_refusal(
     state: &super::AppState,
     app: &crate::apps::App,
@@ -671,36 +726,25 @@ async fn r2_prospective_refusal(
     upload_len: u64,
 ) -> Option<Response> {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let measured =
-        crate::platform::usage::fresh_gauge(&state.mcp.pool, &app.id, "r2_bytes", now_ms)
-            .await
-            .ok()
-            .flatten()
-            .map(|sample| sample.value);
-    measured?;
-    let plan = crate::mcp::tools::plan_of(&state.mcp.pool, &app.owner_id)
-        .await
-        .unwrap_or_else(|_| "free".to_string());
-    let cap = crate::limits::r2_cap_bytes(&plan);
-    let existing: u64 = match pdata::r2_list(
-        noite,
-        project,
-        bucket,
-        Some(key),
-        None,
-        pdata::LBL_CONSOLE_READ,
-    )
-    .await
-    {
-        Ok(listing) => listing
-            .objects
-            .iter()
-            .find(|object| object.key == key)
-            .map(|object| object.size.max(0) as u64)
-            .unwrap_or(0),
-        Err(_) => 0,
+    let plan = match crate::mcp::tools::plan_of(&state.mcp.pool, &app.owner_id).await {
+        Ok(plan) => plan,
+        Err(err) => {
+            return Some(super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't upload right now. Try again.",
+            ));
+        }
     };
-    let projected = r2_prospective_projected(measured, upload_len, existing).unwrap_or(0);
+    let cap = crate::limits::r2_cap_bytes(&plan);
+    let projected = match r2_scan_projected(noite, project, bucket, key, upload_len).await {
+        Ok(projected) => projected,
+        Err(err) => {
+            return Some(super::unavailable_friendly(
+                format!("{err:#}"),
+                "Couldn't upload right now. Try again.",
+            ));
+        }
+    };
     if projected <= cap {
         return None;
     }
@@ -739,14 +783,15 @@ async fn api_put(
     if let Some(res) = super::storage_frozen_refusal(&state.mcp, &app).await {
         return res;
     }
-    // Prospective cap check, before anything is staged or uploaded: the
-    // fresh current-hour R2 gauge plus this upload's net new bytes (with a
-    // same-key replacement credited) must fit the plan cap — see
-    // `r2_prospective_refusal`. The hourly sweep flag stays the hard
-    // enforcement (in-runtime writes are sweep-enforced); this closes the
-    // within-the-hour burst window on the Console path without trusting a
-    // client-supplied length — the bytes are read first, then gated, then
-    // uploaded.
+    // Prospective cap check, before anything is staged or uploaded: an
+    // authoritative paginated listing of every bucket plus this upload's
+    // net new bytes (same-key replacement credited) must fit the plan
+    // cap — see `r2_prospective_refusal`, taken under the per-app
+    // mutation guard below. The hourly sweep flag stays the hard
+    // enforcement (in-runtime writes are sweep-enforced); this closes
+    // the within-the-hour burst window on the Console path without
+    // trusting a client-supplied length — the bytes are read first, then
+    // gated, then uploaded.
     let bytes = match axum::body::to_bytes(body, R2_UPLOAD_CAP + 1).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -777,6 +822,10 @@ async fn api_put(
         .map(str::to_string);
     match &hosted {
         Some((noite, project)) => {
+            // The per-app mutation guard serializes the prospective scan
+            // and the upload it admits: two concurrent uploads cannot
+            // both pass against the same pre-upload total.
+            let _mutation_guard = state.mcp.locks.app_lock(&app.id).lock_owned().await;
             if let Some(res) = r2_prospective_refusal(
                 &state,
                 &app,
@@ -1238,23 +1287,299 @@ mod tests {
         assert_eq!(json["user_message"], "invalid prefix");
     }
 
-    /// Prospective R2 gate arithmetic: a same-key replacement at the cap
-    /// is admitted, a net-new upload over the cap projects past it, and
-    /// an absent gauge stands the check down.
+    /// Prospective arithmetic on an authoritative total: a same-key
+    /// replacement at the cap projects exactly the cap (admitted), a
+    /// net-new byte over projects past it.
     #[test]
-    fn prospective_projection_credits_same_key_and_stands_down_without_gauge() {
+    fn prospective_projection_credits_same_key_replacement() {
         let cap = 1_000_000u64;
-        // At cap, replacing the same key with the same size: admitted.
-        let at_cap = r2_prospective_projected(Some(cap), 400_000, 400_000).unwrap();
-        assert_eq!(at_cap, cap);
-        assert!(at_cap <= cap, "in-place rewrite at the cap must pass");
-        // Over cap: net-new bytes past the cap project past it.
-        let over = r2_prospective_projected(Some(cap), 400_001, 400_000).unwrap();
-        assert_eq!(over, cap + 1);
-        assert!(over > cap, "net-new byte over the cap must refuse");
-        // New key (no existing credit) near the cap refuses too.
-        assert!(r2_prospective_projected(Some(cap - 10), 100, 0).unwrap() > cap);
-        // Absent gauge: no projection, the caller stands down.
-        assert_eq!(r2_prospective_projected(None, 100, 0), None);
+        assert_eq!(r2_prospective_projected(cap, 400_000, 400_000), cap);
+        assert_eq!(r2_prospective_projected(cap, 400_001, 400_000), cap + 1);
+        assert!(r2_prospective_projected(cap - 10, 100, 0) > cap);
+    }
+
+    #[derive(Clone, Default)]
+    struct ScanStub {
+        buckets: std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>>,
+            >,
+        >,
+        fail_list: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn scan_grants() -> axum::Json<serde_json::Value> {
+        axum::Json(
+            serde_json::json!({"bearer":"minted","grantId":"g-1","expiresAt":"2030-01-01T00:00:00Z"}),
+        )
+    }
+
+    async fn scan_buckets(
+        axum::extract::State(s): axum::extract::State<ScanStub>,
+    ) -> axum::Json<serde_json::Value> {
+        let buckets: Vec<String> = s.buckets.lock().unwrap().keys().cloned().collect();
+        axum::Json(serde_json::json!({"buckets": buckets}))
+    }
+
+    async fn scan_list(
+        axum::extract::State(s): axum::extract::State<ScanStub>,
+        axum::extract::Path(bucket): axum::extract::Path<String>,
+        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        if s.fail_list.load(std::sync::atomic::Ordering::SeqCst) {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"code":"internal","message":"boom"})),
+            )
+                .into_response();
+        }
+        let all: Vec<(String, i64)> = s
+            .buckets
+            .lock()
+            .unwrap()
+            .get(&bucket)
+            .map(|objects| objects.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default();
+        let offset: usize = q.get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+        let page: Vec<serde_json::Value> = all
+            .iter()
+            .skip(offset)
+            .take(2)
+            .map(|(key, size)| {
+                serde_json::json!({"key":key,"name":key,"size":size,"lastModified":"2026-12-10T00:00:00Z","contentType":null,"etag":null})
+            })
+            .collect();
+        let next = offset + page.len();
+        axum::Json(serde_json::json!({
+            "bucket": bucket, "prefix": "", "folders": [],
+            "objects": page,
+            "nextCursor": (next < all.len()).then(|| next.to_string()),
+        }))
+        .into_response()
+    }
+
+    async fn scan_put(
+        axum::extract::State(s): axum::extract::State<ScanStub>,
+        axum::extract::Path(bucket): axum::extract::Path<String>,
+        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+        body: axum::body::Bytes,
+    ) -> axum::Json<serde_json::Value> {
+        let key = q.get("key").cloned().unwrap_or_default();
+        let bytes = body.len() as i64;
+        s.buckets
+            .lock()
+            .unwrap()
+            .entry(bucket)
+            .or_default()
+            .insert(key.clone(), bytes);
+        axum::Json(serde_json::json!({"ok":true,"key":key,"bytes":bytes}))
+    }
+
+    async fn scan_delete(
+        axum::extract::State(s): axum::extract::State<ScanStub>,
+        axum::extract::Path(bucket): axum::extract::Path<String>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        let mut deleted = 0u64;
+        if let Some(keys) = body.get("keys").and_then(|k| k.as_array()) {
+            let mut guard = s.buckets.lock().unwrap();
+            if let Some(objects) = guard.get_mut(&bucket) {
+                for key in keys {
+                    if let Some(k) = key.as_str() {
+                        if objects.remove(k).is_some() {
+                            deleted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        axum::Json(serde_json::json!({"ok":true,"deleted":deleted}))
+    }
+
+    async fn spawn_scan_stub(stub: ScanStub) -> String {
+        let app = axum::Router::new()
+            .route("/v2/grants", axum::routing::post(scan_grants))
+            .route("/v2/projects/p-1/data/r2", axum::routing::get(scan_buckets))
+            .route(
+                "/v2/projects/p-1/data/r2/{bucket}",
+                axum::routing::get(scan_list),
+            )
+            .route(
+                "/v2/projects/p-1/data/r2/{bucket}/object",
+                axum::routing::put(scan_put),
+            )
+            .route(
+                "/v2/projects/p-1/data/r2/{bucket}/delete",
+                axum::routing::post(scan_delete),
+            )
+            .with_state(stub);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scan stub");
+        let addr = listener.local_addr().expect("scan stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn scan_project() -> crate::platform::ProjectRef {
+        crate::platform::ProjectRef {
+            app_id: "app1".to_string(),
+            slug: "shop".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        }
+    }
+
+    /// The scan is authoritative across buckets and pages, reflects a
+    /// landed upload on the next scan (consecutive uploads cannot reuse
+    /// headroom), reflects a delete (delete-then-reupload), and errors
+    /// instead of guessing when listing fails.
+    #[tokio::test]
+    async fn scan_reflects_consecutive_uploads_and_delete_reupload() {
+        let stub = ScanStub::default();
+        stub.buckets.lock().unwrap().insert(
+            "files".to_string(),
+            [
+                ("a".to_string(), 600_000),
+                ("b".to_string(), 400_000),
+                ("d".to_string(), 1),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        stub.buckets.lock().unwrap().insert(
+            "avatars".to_string(),
+            [("c".to_string(), 100_000)].into_iter().collect(),
+        );
+        let base = spawn_scan_stub(stub.clone()).await;
+        let noite = crate::platform::NoitePlatform::for_tests(&base);
+        let project = scan_project();
+        // Total 1_100_001 across buckets/pages; same-size replacement of
+        // `a` projects exactly the total.
+        assert_eq!(
+            r2_scan_projected(&noite, &project, "files", "a", 600_000)
+                .await
+                .unwrap(),
+            1_100_001
+        );
+        pdata::r2_upload(
+            &noite,
+            &project,
+            "files",
+            "e",
+            None,
+            vec![0u8; 100_000],
+            pdata::LBL_CONSOLE_WRITE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r2_scan_projected(&noite, &project, "files", "f", 100_000)
+                .await
+                .unwrap(),
+            1_300_001,
+            "the landed upload counts; headroom is not reused"
+        );
+        pdata::r2_delete(
+            &noite,
+            &project,
+            "files",
+            &["a".to_string()],
+            pdata::LBL_CONSOLE_WRITE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r2_scan_projected(&noite, &project, "files", "g", 600_000)
+                .await
+                .unwrap(),
+            1_200_001,
+            "delete-then-reupload: the deleted 600k is really gone"
+        );
+        stub.fail_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(r2_scan_projected(&noite, &project, "files", "g", 1)
+            .await
+            .is_err());
+    }
+
+    async fn refusal_state(pool: sqlx::SqlitePool) -> super::super::AppState {
+        let (config, _) = crate::auth::test_support::test_config();
+        let auth = crate::auth::AuthState {
+            pool: pool.clone(),
+            config,
+        };
+        let mcp = crate::mcp::McpState::for_tests(pool.clone(), auth.clone());
+        super::super::AppState {
+            pool,
+            sync: crate::store::snapshot::StateSync::new("test"),
+            auth,
+            mcp,
+            site: crate::http::site::SiteDir::new(std::path::Path::new("/nonexistent-site")),
+            legal: crate::http::legal::LegalDir::missing(),
+        }
+    }
+
+    /// Gate decisions: over-cap refuses with quota_exceeded, an at-cap
+    /// same-key replacement is admitted, a listing failure is a
+    /// temporary error (never quota), and a failed plan read is a
+    /// temporary error (never the Free fallback).
+    #[tokio::test]
+    async fn prospective_gate_refuses_over_cap_and_temporary_errors() {
+        let pool = crate::auth::test_support::test_pool().await;
+        sqlx::query("INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) VALUES ('acct1','a@example.com','free',0,0,0)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO app (id, slug, owner_id, uid, port, internal_port, platform, noite_project_id, last_activity_at, created_at) VALUES ('app1','shop','acct1',300001,20001,20002,'noite','p-1',0,0)")
+            .execute(&pool).await.unwrap();
+        let app = crate::apps::get_by_slug(&pool, "shop")
+            .await
+            .unwrap()
+            .unwrap();
+        let state = refusal_state(pool.clone()).await;
+        let stub = ScanStub::default();
+        let cap = crate::limits::r2_cap_bytes("free") as i64;
+        stub.buckets.lock().unwrap().insert(
+            "files".to_string(),
+            [("big".to_string(), cap + 1)].into_iter().collect(),
+        );
+        let base = spawn_scan_stub(stub.clone()).await;
+        let noite = crate::platform::NoitePlatform::for_tests(&base);
+        let project = scan_project();
+        // Over cap: quota refusal.
+        let res = r2_prospective_refusal(&state, &app, &noite, &project, "files", "new", 1)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("quota_exceeded"));
+        // At cap, same-key same-size replacement: admitted.
+        stub.buckets.lock().unwrap().insert(
+            "files".to_string(),
+            [("big".to_string(), cap)].into_iter().collect(),
+        );
+        assert!(
+            r2_prospective_refusal(&state, &app, &noite, &project, "files", "big", cap as u64)
+                .await
+                .is_none()
+        );
+        // Listing failure: temporary error, not quota.
+        stub.fail_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let res = r2_prospective_refusal(&state, &app, &noite, &project, "files", "big", 1)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        stub.fail_list
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Plan failure (closed pool): temporary error, never Free fallback.
+        pool.close().await;
+        let res = r2_prospective_refusal(&state, &app, &noite, &project, "files", "big", 1)
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
