@@ -85,8 +85,8 @@ services:
     pull_policy: never
     restart: unless-stopped
     network_mode: host
-    # Must equal Noite's NOITE_EXTERNAL_INGRESS_UID; 1001 is provisioned by
-    # deploy/release.sh as a dedicated non-login host id.
+    # Must be first in Noite's NOITE_EXTERNAL_INGRESS_UID list; 1001 is
+    # provisioned by deploy/release.sh as a dedicated non-login host id.
     user: "1001:1001"
     command: ["edge-connector"]
     environment:

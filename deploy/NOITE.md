@@ -81,8 +81,9 @@ environment:
   # Required: the challenge path must sit under the state prefix.
   NOITE_STATE_PATH_PREFIX: /.outer
   NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
-  NOITE_EDGE_AUTH_SECRET: ${OUTER_EDGE_AUTH_SECRET}
+  NOITE_EDGE_AUTH_SECRET: ${NOITE_EDGE_AUTH_SECRET:?must match Outer's OUTER_EDGE_AUTH_SECRET}
   NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
+  NOITE_EDGE_AUTH_REPORT_PATH: /.outer/report
   NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
   # Only when Caddy's euid differs from the parent owner (root-run image:
   # leave it unset). Otherwise set Outer's uid.
@@ -137,9 +138,10 @@ Outer consumes that proof, not the environment:
   denies every request. Native apps never consult this state.
 - The two containers must share the network namespace
   (`network_mode: host`) and Noite must run with `NOITE_INGRESS=external`
-  and `NOITE_EXTERNAL_INGRESS_UID` equal to the non-root forwarder uid:
+  and `NOITE_EXTERNAL_INGRESS_UID` listing the non-root forwarder first:
   Outer's euid in direct TCP, or the connector uid with
-  `OUTER_NOITE_EDGE_SOCKET`.
+  `OUTER_NOITE_EDGE_SOCKET`. Include the cloudflared uid for direct Tunnel
+  traffic (`1001,999` on outer-vps).
 
 Activation still needs the external gate below; readiness proves the hop,
 not edge caching or the public CDN.
@@ -382,7 +384,7 @@ socket, and Outer's real decision server bound by the test. Nothing is
 fake — not Caddy, not the HMAC, not the socket, not `/ready`.
 
 The fixture runs the production profile (`NOITE_TENANCY=hosted`,
-`NOITE_INGRESS=external`, `NOITE_EXTERNAL_INGRESS_UID` = the authority uid)
+`NOITE_INGRESS=external`, only the authority uid since there's no Tunnel)
 and hands out Noite's flat canonical preview host
 (`<slug-prefix>-p-<hash8>.<base>`, SPEC-V2 §5.3). Custom claims stay pending
 offline, so the lane proves the flat preview surface; Outer's custom-domain

@@ -77,9 +77,7 @@ services:
       NOITE_EDGE_AUTH_TIMEOUT_MS: "2000"
       NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
-      # Test-profile only: the operator abuse report rides the same signed
-      # hook, so the real-wire lane can prove the paired GET/POST dispatch.
-      # Production deploy configs do not set this.
+      # Same signed abuse-report route as the production runner.
       NOITE_EDGE_AUTH_REPORT_PATH: /.outer/report
       NOITE_EDGE_AUTH_OWNER: ${OUTER_EDGE_AUTH_OWNER:?fixture uid allowed to own the socket parent (root is always accepted)}
     cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
