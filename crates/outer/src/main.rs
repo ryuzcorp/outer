@@ -863,9 +863,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // UTC month's 3,000 cap, and the sender refuses past it with a
     // retry-next-month message (sign-in codes flow until the hard cap).
     auth.config.email = auth.config.email.with_budget(pool.clone());
-    // Console-capture tokens: `look_at_app` mints into this table, the app
-    // proxy claims from it. One table shared by both states, never global.
-    let look_tokens = outer::look_tokens::LookTokens::new();
     // Hosted ingress attestation (stack spec §4.1/§4.5): with the phase-3
     // edge origin configured, no hosted route is forwarded and no hosted
     // decision is allowed until Noite's live `/ready` proof matches the
@@ -972,7 +969,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         crawl: config.crawl.clone(),
         hosted_crawl: hosted_crawl.clone(),
         browser: browser_render(&config),
-        look_tokens: look_tokens.clone(),
         delete_cfg: outer::apps::delete::DeleteConfig {
             data_dir: config.data_dir.clone(),
             apps_domain: rt.apps_domain.clone(),
@@ -1190,7 +1186,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             legal: http::legal::LegalDir::new(config.legal_dir.as_deref()),
         },
         http::proxy::ProxyState::new(pool.clone(), rt.apps_domain.clone(), !config.is_local())
-            .with_look_tokens(look_tokens)
             .with_crawl_hooks(crawl_hooks)
             .with_access_key(access_key)
             .with_age_key(age_key)

@@ -48,35 +48,20 @@ fn check_path(path: &str) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// The host the browser fetches: the app's active custom domain when it
-/// has one, else its `<slug>.<apps_domain>` host. Both come from our own
-/// rows, never from caller input, so the browser can only ever reach the
-/// caller's own visible apps (unlisted apps work: Cloudflare fetches the
-/// public URL from outside).
-async fn render_host(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<String, ToolError> {
-    let stored = crate::apps::domains::stored_for_app(&ctx.state.pool, &app.id)
-        .await
-        .map_err(|err| {
-            tracing::warn!("look host lookup failed: {err:#}");
-            ToolError::internal("looking at the app failed on our side; try again in a minute")
-        })?;
-    if stored.as_ref().is_some_and(|row| row.status == "active") {
-        return Ok(stored.map(|row| row.hostname).unwrap_or_default());
-    }
-    Ok(format!("{}.{}", app.slug, ctx.state.apps_domain))
-}
-
 /// The header a hosted render presents to Noite's edge: the edge consumes
 /// the one-time token it carried, then tells our decision server
 /// `look: true`. The grant bearer behind the mint never appears here.
 const NOITE_LOOK_HEADER: &str = "X-Noite-Look";
 
-/// The host a hosted browser fetches: the app's custom claim recorded at
+/// The host the browser fetches: the app's custom claim recorded at
 /// the ready policy generation when it has one, else its
 /// `<slug>.<apps_domain>` host. A claim from an older (or a not-yet-ready)
 /// generation never selects the render host — the edge hook would refuse
-/// it as a wrong host, so the slug host is the honest fallback.
-async fn hosted_render_host(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<String, ToolError> {
+/// it as a wrong host, so the slug host is the honest fallback. Both come
+/// from our own rows, never caller input, so the browser can only ever
+/// reach the caller's own visible apps (unlisted apps work: Cloudflare
+/// fetches the public URL from outside).
+async fn render_host(ctx: &Ctx<'_>, app: &crate::apps::App) -> Result<String, ToolError> {
     let claim: Option<String> = sqlx::query_scalar(
         "SELECT d.hostname FROM app_hosted_domain d \
          JOIN app_hosted_policy p ON p.app_id = d.app_id \
@@ -112,9 +97,11 @@ fn render_error(err: crate::browser::RenderError, url: &str) -> ToolError {
 /// Render the app page and return the screenshot as an MCP image block
 /// plus the navigation status/title, console errors and failed requests.
 /// Untrusted like `read_files`: the pixels and the console entries render
-/// app or visitor content. The recorder runs only on the tokened navigation
-/// (see `look_tokens`); when it cannot run, the answer says exactly why
-/// and points at `app_logs` / `app_errors` for server-side failures.
+/// app or visitor content. The recorder runs only on the tokened hosted
+/// navigation: Noite's edge consumes the one-time token, tells our
+/// decision server `look: true`, and injects the recorder; when it cannot
+/// run, the answer says exactly why and points at `app_logs` /
+/// `app_errors` for server-side failures.
 pub async fn look_at_app(input: LookAtAppInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
     let caller = authed(ctx)?;
     let (app, _) = visible_app(ctx, &input.app).await?;
@@ -150,22 +137,18 @@ pub async fn look_at_app(input: LookAtAppInput, ctx: &Ctx<'_>) -> Result<Value, 
                 ToolError::internal("looking at the app failed on our side; try again in a minute")
             }
         })?;
-    // The quota above is spent first, on both backends: a refused look
-    // mints nothing and renders nothing. A hosted app then mints a
+    // The quota above is spent first: a refused look mints nothing and
+    // renders nothing. `for_app` errors on a native row or a missing
+    // hosted id/client, so every render from here is hosted. Mint a
     // one-time Noite look token (its grant bearer never leaves this
-    // process) and presents it as `X-Noite-Look`; a native app keeps its
-    // local single-use token, which the proxy claims as `x-outer-look`
-    // to inject the console recorder.
-    let hosted = crate::platform::settings::for_app(ctx.state, &app).map_err(platform_err)?;
-    let (host, token, header_name) = if let Some(hosted) = &hosted {
-        let host = hosted_render_host(ctx, &app).await?;
-        let token = hosted.mint_look_token().await.map_err(platform_err)?;
-        (host, token, NOITE_LOOK_HEADER)
-    } else {
-        let host = render_host(ctx, &app).await?;
-        let token = ctx.state.look_tokens.mint(&host);
-        (host, token, crate::look_tokens::LOOK_HEADER)
-    };
+    // process) and present it as `X-Noite-Look`.
+    let hosted = crate::platform::settings::for_app(ctx.state, &app)
+        .map_err(platform_err)?
+        .ok_or_else(|| {
+            ToolError::internal("looking at the app failed on our side; try again in a minute")
+        })?;
+    let host = render_host(ctx, &app).await?;
+    let token = hosted.mint_look_token().await.map_err(platform_err)?;
     let url = format!(
         "{}://{}{}{}",
         ctx.state.app_scheme, host, ctx.state.app_port_suffix, path
@@ -175,7 +158,7 @@ pub async fn look_at_app(input: LookAtAppInput, ctx: &Ctx<'_>) -> Result<Value, 
         &url,
         width,
         full_page,
-        Some((header_name, token.as_str())),
+        (NOITE_LOOK_HEADER, token.as_str()),
     )
     .await
     .map_err(|err| render_error(err, &url))?;

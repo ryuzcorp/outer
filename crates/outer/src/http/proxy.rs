@@ -20,7 +20,6 @@ use crate::apps;
 use crate::auth::limits;
 use crate::config::CrawlConfig;
 use crate::http::client_ip::{cf_connecting_ip, client_ip};
-use crate::look_tokens::{LookTokens, LOOK_HEADER};
 use crate::moderation::crawl::{self, EffectDeps};
 use crate::moderation::JevClient;
 /// Substrings marking a bot or a non-browser fetch for the telemetry
@@ -66,10 +65,6 @@ pub struct ProxyState {
     /// Last `touch_request` write per app: `touch_request` writes at most
     /// [`TOUCH_EVERY_MS`] often per app.
     pub last_touch_ms: Arc<Mutex<HashMap<String, i64>>>,
-    /// Single-use console-capture tokens `look_at_app` mints: only a live
-    /// token for the request's own host arms the recorder injection below.
-    /// Shared with the MCP state, never global.
-    pub look_tokens: LookTokens,
     /// After-live moderation hooks (spec §15.2): the Jev client, crawl
     /// config and effect deps the `/.outer/report` path crawls with.
     /// `None` on localhost dev without the Cloudflare pair and in tests
@@ -122,7 +117,6 @@ impl ProxyState {
             behind_tunnel,
             edge_client: None,
             last_touch_ms: Arc::new(Mutex::new(HashMap::new())),
-            look_tokens: LookTokens::new(),
             crawl_hooks: None,
             access_key: None,
             age_key: None,
@@ -236,17 +230,10 @@ impl ProxyState {
         self
     }
 
-    /// Wire the after-live moderation hooks (the integration owner calls this
-    /// once, like [`ProxyState::with_look_tokens`]).
+    /// Wire the after-live moderation hooks (the integration owner calls
+    /// this once, like [`ProxyState::with_access_key`]).
     pub fn with_crawl_hooks(mut self, hooks: CrawlHooks) -> Self {
         self.crawl_hooks = Some(hooks);
-        self
-    }
-
-    /// Share one console-capture token table with the MCP state (the
-    /// integration owner calls this once; tests that need tokens do too).
-    pub fn with_look_tokens(mut self, look_tokens: LookTokens) -> Self {
-        self.look_tokens = look_tokens;
         self
     }
 }
@@ -479,9 +466,8 @@ async fn forward_to_edge(
         if matches!(name.as_str(), "cf-connecting-ip" | "x-real-ip") {
             continue;
         }
-        if name.as_str() == LOOK_HEADER {
-            continue;
-        }
+        // `X-Noite-Look` is deliberately not stripped: Noite's edge is
+        // its only reader, and it must reach the edge untouched.
         if (is_hop_by_hop(name.as_str()) || nominated.iter().any(|t| t == name.as_str()))
             && !(upgrade
                 && (*name == axum::http::header::UPGRADE
@@ -1392,38 +1378,6 @@ mod tests {
                 }),
             )
             .route(
-                "/look-html",
-                axum::routing::get(|req: Request| async move {
-                    // Tells the test what the proxy forwarded: the encoding
-                    // it asked for, and whether the capture token leaked.
-                    let encoding = req
-                        .headers()
-                        .get(axum::http::header::ACCEPT_ENCODING)
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or("");
-                    let leaked = req.headers().contains_key(LOOK_HEADER);
-                    let page = format!(
-                        "<html><head><title>T</title></head><body>hi<!--ae:{encoding} leaked:{leaked}--></body></html>"
-                    );
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html; charset=utf-8")
-                        .body(Body::from(page))
-                        .unwrap()
-                }),
-            )
-            .route(
-                "/look-csp",
-                axum::routing::get(|| async {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header("content-security-policy", "script-src 'self'")
-                        .body(Body::from("<html><head></head><body>csp</body></html>"))
-                        .unwrap()
-                }),
-            )
-            .route(
                 "/telemetry-csp",
                 axum::routing::get(|| async {
                     Response::builder()
@@ -1456,37 +1410,9 @@ mod tests {
                         .header("content-type", "text/html")
                         .header(
                             "content-security-policy",
-                            axum::http::HeaderValue::from_bytes(b"script-src \xff")
-                                .unwrap(),
+                            axum::http::HeaderValue::from_bytes(b"script-src \xff").unwrap(),
                         )
                         .body(Body::from("<html><head></head><body>bin</body></html>"))
-                        .unwrap()
-                }),
-            )
-            .route(
-                "/look-csp-ok",
-                axum::routing::get(|| async {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header(
-                            "content-security-policy",
-                            "script-src 'self' 'unsafe-inline'",
-                        )
-                        .body(Body::from("<html><head></head><body>csp</body></html>"))
-                        .unwrap()
-                }),
-            )
-            .route(
-                "/look-gzip",
-                axum::routing::get(|| async {
-                    // Opaque bytes under a content-encoding: the proxy must
-                    // never edit encoded bodies, only pass them through.
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header("content-encoding", "gzip")
-                        .body(Body::from("opaque-not-really-gzip"))
                         .unwrap()
                 }),
             )
@@ -1503,7 +1429,9 @@ mod tests {
                             "sid=abc; Domain=outer.test; Path=/app; HttpOnly; SameSite=Lax",
                         )
                         .header("set-cookie", "__Host-x=1; Path=/; Secure")
-                        .body(Body::from("<html><head><title>C</title></head><body>cook</body></html>"))
+                        .body(Body::from(
+                            "<html><head><title>C</title></head><body>cook</body></html>",
+                        ))
                         .unwrap()
                 }),
             )
@@ -1571,9 +1499,7 @@ mod tests {
                     });
                     let rest = futures::stream::once(async {
                         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
-                            b"-tail</body></html>",
-                        ))
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"-tail</body></html>"))
                     });
                     Response::builder()
                         .status(StatusCode::OK)
@@ -1596,9 +1522,7 @@ mod tests {
                     });
                     let rest = futures::stream::once(async {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
-                            b"-tail</body></html>",
-                        ))
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"-tail</body></html>"))
                     });
                     Response::builder()
                         .status(StatusCode::OK)
@@ -1623,7 +1547,11 @@ mod tests {
                 "/etag-html",
                 // A cacheable page: 304 when the client's validator matches.
                 axum::routing::get(|req: Request| async move {
-                    if req.headers().get("if-none-match").is_some_and(|v| v == "\"v1\"") {
+                    if req
+                        .headers()
+                        .get("if-none-match")
+                        .is_some_and(|v| v == "\"v1\"")
+                    {
                         return Response::builder()
                             .status(StatusCode::NOT_MODIFIED)
                             .header("etag", "\"v1\"")
@@ -2439,7 +2367,7 @@ mod tests {
                 ("x-forwarded-for", "7.7.7.7"),
                 ("x-real-ip", "8.8.8.8"),
                 ("cookie", "session=app; __Host-outer-access=v1"),
-                (LOOK_HEADER, "console-token"),
+                ("x-noite-look", "one-time-token"),
             ],
             payload.clone(),
             "198.51.100.7:5555",
@@ -2461,9 +2389,10 @@ mod tests {
             echo["headers"].get("x-real-ip").is_none(),
             "no foreign forwarding header survives"
         );
-        assert!(
-            echo["headers"].get(LOOK_HEADER).is_none(),
-            "the console token never reaches the edge"
+        assert_eq!(
+            echo["headers"]["x-noite-look"], "one-time-token",
+            "the hosted look token reaches the edge untouched: it is the \
+             edge's credential to admit the look and inject the recorder"
         );
         assert_eq!(
             echo["headers"]["cookie"], "session=app; __Host-outer-access=v1",

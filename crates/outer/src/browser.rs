@@ -9,16 +9,16 @@
 //! and title, and the rendered HTML in one call:
 //! <https://developers.cloudflare.com/api/resources/browser_rendering/subresources/snapshot/methods/create/>.
 //!
-//! REST cannot stream console logs, so for console capture the tool mints a
-//! single-use token (see `look_tokens`) and asks Cloudflare to send it as
-//! `setExtraHTTPHeaders` on the navigation. The app proxy injects a tiny
-//! inline recorder only for that tokened navigation and mirrors what it
-//! sees into a `#__outer_look` data element, which the returned HTML
-//! carries back here for [`parse_look_capture`]. Like the other Cloudflare
+//! REST cannot stream console logs, so the hosted render carries a
+//! one-time Noite look token as `X-Noite-Look` via `setExtraHTTPHeaders`.
+//! Noite's edge consumes the token, tells Outer's decision server
+//! `look: true`, and injects the console recorder, which mirrors what it
+//! sees into a `#__outer_look` data element; the returned HTML carries
+//! that back here for [`parse_look_capture`]. Like the other Cloudflare
 //! clients the base URL is overridable so tests point it at a local fake.
 //!
 //! SSRF guard: callers never supply a URL. The tool builds it from the
-//! app's own host (slug host, or its active custom domain) plus a
+//! app's own host (slug host, or its ready hosted custom claim) plus a
 //! validated path.
 
 use std::time::Duration;
@@ -37,10 +37,10 @@ pub const MAX_IMAGE_BYTES: usize = 1_000_000;
 /// plus the rendered HTML): 8 MiB.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Largest upstream HTML body the proxy instruments with the console
-/// recorder: above this the recorder is skipped and the tool reports
-/// `oversize`. The proxy streams such pages with a marker prepended, so
-/// this never means buffering a huge page.
+/// Largest upstream HTML body Noite's edge instruments with the console
+/// recorder: above this the edge skips the recorder and the tool reports
+/// `oversize`. Mirrors the edge's own bound byte-for-byte, so the note
+/// below can name the budget the page actually hit.
 pub const MAX_LOOK_HTML_BYTES: usize = 2 * 1024 * 1024;
 
 /// Whole render budget: the browser navigation gets 15 s inside a 20 s
@@ -176,16 +176,17 @@ pub async fn claim_look(pool: &sqlx::SqlitePool, account_id: &str) -> Result<u64
 /// `formats: ["screenshot", "content"]`: JPEG at quality 60 keeps the
 /// result under [`MAX_IMAGE_BYTES`] without a second request. `waitUntil`
 /// stays `networkidle2` so late console errors land before the HTML is
-/// read, inside the same ~20 s budget. When `look_header` carries
-/// `(name, token)`, it is sent as `setExtraHTTPHeaders` so the navigation
-/// (and only the navigation, since the token is single-use) reaches the app
-/// proxy carrying the console-capture token.
+/// read, inside the same ~20 s budget. `look_header` carries
+/// `(name, token)` — always `X-Noite-Look` with the one-time Noite token
+/// in production — sent as `setExtraHTTPHeaders` so the navigation
+/// reaches Noite's edge carrying the token it consumes to admit the
+/// look and inject the console recorder.
 pub async fn snapshot_page(
     render: &BrowserRender,
     url: &str,
     width: u32,
     full_page: bool,
-    look_header: Option<(&str, &str)>,
+    look_header: (&str, &str),
 ) -> Result<Snapshot, RenderError> {
     let client = reqwest::Client::builder()
         .timeout(RENDER_TIMEOUT)
@@ -203,9 +204,8 @@ pub async fn snapshot_page(
         "screenshotOptions": {"type": "jpeg", "quality": 60, "fullPage": full_page},
         "gotoOptions": {"waitUntil": "networkidle2", "timeout": GOTO_TIMEOUT_MS},
     });
-    if let Some((name, token)) = look_header {
-        request["setExtraHTTPHeaders"] = serde_json::json!({name: token});
-    }
+    let (name, token) = look_header;
+    request["setExtraHTTPHeaders"] = serde_json::json!({name: token});
     let response = client
         .post(&endpoint)
         .bearer_auth(&render.api_token)
@@ -284,7 +284,7 @@ pub struct LookCapture {
     pub failed: Vec<FailedRequest>,
 }
 
-/// Why a tokened page carries no recorder, from the proxy's skip markers
+/// Why a tokened page carries no recorder, from Noite edge's skip markers
 /// (HTML comments, so no CSP can block them): `csp` means an enforced
 /// policy blocks inline scripts, `oversize` means the HTML exceeded
 /// [`MAX_LOOK_HTML_BYTES`].
@@ -524,9 +524,15 @@ mod tests {
                 "meta": {"status": 200, "title": "Groceries"},
             }),
         );
-        let shot = snapshot_page(&fake.render(), "https://shop.outer.now/", 1280, false, None)
-            .await
-            .unwrap();
+        let shot = snapshot_page(
+            &fake.render(),
+            "https://shop.outer.now/",
+            1280,
+            false,
+            ("X-Noite-Look", "tok-1"),
+        )
+        .await
+        .unwrap();
         assert_eq!(shot.image, test_jpeg_bytes());
         assert_eq!(shot.http_status, Some(200));
         assert_eq!(shot.title.as_deref(), Some("Groceries"));
@@ -549,9 +555,15 @@ mod tests {
             400,
             serde_json::json!({"success": false, "errors": ["bad url"]}),
         );
-        let err = snapshot_page(&fake.render(), "https://shop.outer.now/", 390, true, None)
-            .await
-            .unwrap_err();
+        let err = snapshot_page(
+            &fake.render(),
+            "https://shop.outer.now/",
+            390,
+            true,
+            ("X-Noite-Look", "tok-1"),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, RenderError::Refused(_)), "{err:?}");
     }
 
@@ -566,9 +578,15 @@ mod tests {
                 200,
                 serde_json::json!({"success": true, "result": {"screenshot": screenshot}}),
             );
-            let err = snapshot_page(&fake.render(), "https://shop.outer.now/", 390, false, None)
-                .await
-                .unwrap_err();
+            let err = snapshot_page(
+                &fake.render(),
+                "https://shop.outer.now/",
+                390,
+                false,
+                ("X-Noite-Look", "tok-1"),
+            )
+            .await
+            .unwrap_err();
             assert!(matches!(err, RenderError::BadImage), "{err:?}");
         }
     }
@@ -580,14 +598,20 @@ mod tests {
             200,
             serde_json::json!({"success": true, "result": {"screenshot": jpeg_b64(MAX_IMAGE_BYTES)}}),
         );
-        let err = snapshot_page(&fake.render(), "https://shop.outer.now/", 390, false, None)
-            .await
-            .unwrap_err();
+        let err = snapshot_page(
+            &fake.render(),
+            "https://shop.outer.now/",
+            390,
+            false,
+            ("X-Noite-Look", "tok-1"),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, RenderError::TooLarge(_, _)), "{err:?}");
     }
 
     #[tokio::test]
-    async fn snapshot_sends_extra_headers_and_returns_content() {
+    async fn snapshot_sends_the_noite_look_header_and_returns_content() {
         let fake = FakeRender::start().await;
         fake.program(
             200,
@@ -602,7 +626,7 @@ mod tests {
             "https://shop.outer.now/",
             1280,
             false,
-            Some(("x-outer-look", "tok-1")),
+            ("X-Noite-Look", "tok-1"),
         )
         .await
         .unwrap();
@@ -611,16 +635,7 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(
             calls[0]["setExtraHTTPHeaders"],
-            serde_json::json!({"x-outer-look": "tok-1"})
-        );
-        // Without a token the render asks for no extra headers.
-        let _ = snapshot_page(&fake.render(), "https://shop.outer.now/", 390, false, None)
-            .await
-            .unwrap();
-        assert_eq!(fake.calls().len(), 2);
-        assert!(
-            fake.calls()[1].get("setExtraHTTPHeaders").is_none(),
-            "no token, no extra headers"
+            serde_json::json!({"X-Noite-Look": "tok-1"})
         );
     }
 

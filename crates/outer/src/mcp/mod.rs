@@ -167,9 +167,6 @@ pub struct McpState {
     /// dev without the Cloudflare pair: the tool refuses, exactly like the
     /// Jev gate when the pair is missing.
     pub browser: Option<crate::browser::BrowserRender>,
-    /// Single-use console-capture tokens `look_at_app` mints: the proxy
-    /// half of the same table claims them. Shared, never global.
-    pub look_tokens: crate::look_tokens::LookTokens,
     /// At most one rollback runs per app (fails fast otherwise).
     pub rollback_locks: RollbackLocks,
     /// Stripe billing (spec §14.2) for the console plan card and the
@@ -303,7 +300,6 @@ impl McpState {
             tool_wait: Duration::from_millis(200),
             inactivity: crate::inactivity::Windows::default(),
             browser: None,
-            look_tokens: crate::look_tokens::LookTokens::new(),
             rollback_locks: RollbackLocks::default(),
             billing: crate::billing::BillingState::Disabled {
                 platform_base: "http://outer.localhost".to_string(),
