@@ -478,11 +478,13 @@ pub struct NoiteConfig {
     /// Outer fetch an arbitrary host. Unset refuses snapshot downloads
     /// (listing/creating/restoring still work).
     pub object_endpoint: Option<String>,
-    /// Where custom domains point their CNAME (`OUTER_NOITE_CNAME_TARGET`,
-    /// optional): the Noite ingress/fallback target the operator sets up.
-    /// Noite's `/v2` domain projection does not carry it yet (gap
-    /// G-domain-dns), so the console shows this value while a claim is
-    /// pending. Empty means the card tells the user to ask the operator.
+    /// Fallback CNAME target for custom domains
+    /// (`OUTER_NOITE_CNAME_TARGET`, optional): the Noite
+    /// ingress/fallback target the operator sets up. A 3493685 row's
+    /// server-provided `cnameTarget` (from `NOITE_CF_FALLBACK_HOST`)
+    /// wins when present; this value covers older pins and rows
+    /// without one. Empty means the card tells the user to ask the
+    /// operator.
     pub cname_target: Option<String>,
     /// Noite edge origin for phase-3 forwarding (`OUTER_NOITE_EDGE`, no
     /// default): `http://127.0.0.1:<port>`, loopback only. `None` forwards

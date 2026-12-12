@@ -1239,8 +1239,12 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
         assert_eq!(view.txt_records.len(), 1);
         assert_eq!(view.txt_records[0].name, format!("_noite-challenge.{host}"));
 
-        // A plain read (project grant) cannot see the token; the idempotent
-        // re-claim reveals it without duplicating the claim (gap G-domain-token).
+        // The domain listing is manager-first against the pinned
+        // 3493685 image: the service bearer's `instance:domains` read
+        // carries the same pending token as the add plus the server
+        // DNS hint. This is a strict requirement on the real pin —
+        // the older-pin `project:read` fallback (no token) is proven
+        // only in the settings stub tests, never against live Noite.
         let listed = hosted
             .list_domains("mcp:open_app")
             .await
@@ -1250,9 +1254,27 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             .find(|claim| claim.hostname == host)
             .expect("the pending claim is listed");
         assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed_claim.verification_token, claim.verification_token,
+            "the manager listing on the pinned Noite carries the pending token"
+        );
         assert!(
-            listed_claim.verification_token.is_none(),
-            "a project read does not carry the token"
+            listed_claim
+                .verification_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty()),
+            "the listed pending token is non-empty"
+        );
+        assert_eq!(
+            listed_claim.challenge_name.as_deref(),
+            Some(format!("_noite-challenge.{host}").as_str()),
+            "the pinned Noite serves the exact TXT name verify looks up"
+        );
+        let listed_view = listed_claim.view(hosted.cname_target());
+        assert_eq!(listed_view.txt_records.len(), 1);
+        assert_eq!(
+            listed_view.txt_records[0].value,
+            claim.verification_token.as_deref().unwrap_or_default()
         );
         let revealed = hosted.add_domain(&host).await.expect("re-claim failed");
         assert_eq!(revealed.len(), 1, "a re-claim never duplicates the domain");
