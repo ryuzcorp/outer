@@ -22,10 +22,13 @@
 #                                                 driver on a fresh runner
 #   NOITE_CANARY_ALLOW_HOST_STACK=1              allow a non-CI run on a
 #                                                 disposable host
+#   NOITE_CANARY_EDGE_CONTRACT_BIN=<path>        compiled noite_edge_contract
+#                                                 test binary (required; the
+#                                                 workflow builds it unprivileged)
 # Never prints a bearer or store key.
 set -Eeuo pipefail
 
-readonly PIN='ghcr.io/ryuzcorp/noite:8c5e3c0@sha256:498e593da5128196db191614f2ece5bd7258476519e3254a86ca2654e53857a2'
+readonly PIN='ghcr.io/ryuzcorp/noite:23a9dad@sha256:15ad6db6840acaa6a5e55acc50ed8d72f7047513b13d0478395cd4cb79672d62'
 readonly RUSTFS_PIN='docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74'
 readonly BASE_DOMAIN='canary.localhost'
 readonly PROJECT='outer-noite'
@@ -38,6 +41,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 compose_file="$repo_root/deploy/noite.compose.yaml"
 
 scratch=
+connector_dir=
 edge_uid=
 principal_id=
 project_id=
@@ -129,14 +133,40 @@ write_env() {
   {
     printf 'NOITE_BASE_DOMAIN=%s\n' "$BASE_DOMAIN"
     printf 'NOITE_EXTERNAL_INGRESS_UID=%s\n' "$edge_uid"
+    # The reviewed production pin (23a9dad) refuses to render without the
+    # signed edge-auth hook secret, and fails closed on the edge while no
+    # authority answers on the socket. One fresh secret per run, shared
+    # only between this private env file, the Noite container and the
+    # Rust contract probe (via its 0600 env file, never argv).
+    printf 'NOITE_EDGE_AUTH_SECRET=%s\n' "$(openssl rand -hex 32)"
     printf 'RUNNER_TOKEN=%s\n' "$(openssl rand -hex 32)"
     printf 'RUSTFS_ACCESS_KEY=noite%s\n' "$(openssl rand -hex 8)"
     printf 'RUSTFS_SECRET_KEY=%s\n' "$(openssl rand -hex 20)"
     printf 'AWS_REGION=us-east-1\n'
   } >"$env_file"
   chmod 600 "$env_file"
+
+  # Scratch-only 0700 authority directory, bind-mounted over the
+  # production compose's /run/edge-auth by target (same mount target replaces
+  # the host /run/edge-auth entry; no real /run/edge-auth is created or
+  # touched). The Rust probe runs as root and binds edge.sock here; the
+  # root Noite container dials it. The directory is removed with scratch.
+  mkdir -p "$scratch/edge-auth"
+  chmod 700 "$scratch/edge-auth"
+  {
+    printf 'services:\n'
+    printf '  noite:\n'
+    printf '    volumes:\n'
+    printf '      - %s:/run/edge-auth:ro\n' "$scratch/edge-auth"
+  } >"$scratch/edge-auth-override.yaml"
+  chmod 600 "$scratch/edge-auth-override.yaml"
+
   compose=(docker compose --project-directory "$repo_root/deploy" \
-    --env-file "$env_file" -f "$compose_file")
+    --env-file "$env_file" -f "$compose_file" \
+    -f "$scratch/edge-auth-override.yaml")
+  # The unprivileged connector must not traverse the private root scratch.
+  connector_dir=$(mktemp -d /tmp/noite-canary-connector.XXXXXX)
+  chown "$edge_uid:$edge_uid" "$connector_dir"
 
   # Root-key S3 config for the post-delete purge check. Kept out of argv so
   # the store keys never appear in ps.
@@ -499,29 +529,64 @@ fleet_listener_gate() {
   [ -z "$line" ] || die "non-loopback fleet listener: $line"
 }
 
+# The production pin fails closed until a real Outer edge authority
+# answers its signed hook, so the serve proof cannot be a bare curl any
+# more: it runs the ignored Rust contract probe
+# (`hosted_canary_edge_auth_serve`), which boots the real authority on
+# the scratch socket with an ephemeral Outer DB seeded with this run's
+# actual project/slug, re-proves Noite /ready, and issues the same
+# setpriv non-root requests this gate used to (GET /, the report path,
+# and a PIN challenge on the challenge path). No background server and
+# no fake/bypass authority lives outside that test process; when it
+# exits, its socket is gone and the edge fails closed again.
+#
+# Fail-closed contract: no compiled binary, no env file, a nonzero exit,
+# a missing harness `... ok` line, or a missing success marker all fail
+# the canary. The secret travels only in the 0600 env file; the binary
+# path, test name and env-file path are the only probe arguments.
+write_canary_edge_env() {
+  local secret
+  secret=$(sed -n 's/^NOITE_EDGE_AUTH_SECRET=//p' "$scratch/noite.env")
+  [ -n "$secret" ] || die 'generated env has no edge-auth secret'
+  umask 077
+  {
+    printf 'OUTER_EDGE_AUTH_SOCKET=%s\n' "$scratch/edge-auth/edge.sock"
+    printf 'OUTER_EDGE_AUTH_SECRET=%s\n' "$secret"
+    printf 'OUTER_NOITE_EDGE_BASE_DOMAIN=%s\n' "$BASE_DOMAIN"
+    printf 'OUTER_NOITE_EDGE_HTTP=http://127.0.0.1:8091\n'
+    printf 'OUTER_NOITE_EDGE_READY=http://127.0.0.1:8080/ready\n'
+    printf 'OUTER_NOITE_EDGE_API=http://127.0.0.1:8080\n'
+    printf 'OUTER_NOITE_EDGE_GRANT_FILE=%s\n' "$scratch/instance-grant"
+    printf 'OUTER_NOITE_EDGE_EXPECT_BIND=127.0.0.1:8091\n'
+    printf 'OUTER_NOITE_EDGE_EXPECT_UID=%s\n' "$edge_uid"
+    printf 'OUTER_NOITE_EDGE_EXPECT_GID=%s\n' "$edge_uid"
+    printf 'OUTER_NOITE_EDGE_CONNECTOR_SOCKET=%s\n' "$connector_dir/connector.sock"
+    printf 'OUTER_NOITE_EDGE_PROJECT=%s\n' "$project_id"
+    printf 'OUTER_NOITE_EDGE_SLUG=%s\n' "$slug"
+  } >"$scratch/canary-edge.env"
+  chmod 600 "$scratch/canary-edge.env"
+  unset secret
+}
+
 serve_gate() {
-  local body='' served=0
-  # The ordinary external-edge path, reached only from the inert trusted uid
-  # on loopback (the nft owner-match rule). No public route or domain exists.
-  # A parked fleet wakes on edge traffic, so bound the wait instead of
-  # treating the wake gap as a failure. Capture stdout only on a completed
-  # successful curl: a truncated transfer may already have emitted matching
-  # bytes, so its partial substitution is discarded and never checked. The
-  # edge uid cannot write root-owned scratch, so no output file is used.
-  for _ in $(seq 1 30); do
-    body=
-    if body=$(setpriv --reuid "$edge_uid" --regid "$edge_uid" --clear-groups \
-      curl -fsS --noproxy '*' --max-time 20 \
-      -H "Host: ${slug}.${BASE_DOMAIN}" http://127.0.0.1:8091/); then
-      served=1
-      break
-    fi
-    body=
-    sleep 2
-  done
-  [ "$served" = 1 ] || die 'the deployed app did not serve through the loopback edge'
-  grep -q 'outer data fixture' <<<"$body" ||
-    die 'the loopback edge served an unexpected body'
+  local bin="${NOITE_CANARY_EDGE_CONTRACT_BIN:-}" out="$scratch/edge-contract.out"
+  [[ -n "$bin" && -x "$bin" ]] ||
+    die 'edge contract binary missing (NOITE_CANARY_EDGE_CONTRACT_BIN); refusing to skip the signed edge-auth probe'
+  [[ -n "$project_id" && -n "$slug" ]] ||
+    die 'seed did not name the project/slug for the edge-auth probe'
+  write_canary_edge_env
+  log 'running the real signed edge-auth probe (authority lives only inside it)'
+  if ! OUTER_NOITE_EDGE_CANARY_ENV_FILE="$scratch/canary-edge.env" \
+    "$bin" hosted_canary_edge_auth_serve --ignored --exact --nocapture \
+    >"$out" 2>&1; then
+    tail -n 60 "$out" >&2 || true
+    die 'the signed edge-auth probe failed'
+  fi
+  grep -Fq 'test result: ok. 1 passed; 0 failed;' "$out" ||
+    { tail -n 60 "$out" >&2 || true; die 'edge-auth probe did not pass exactly one test'; }
+  grep -Fq "NOITE_HOSTED_CANARY_EDGE_AUTH_OK host=${slug}.${BASE_DOMAIN} project=${project_id}" "$out" ||
+    { tail -n 60 "$out" >&2 || true; die 'edge-auth probe did not print its success marker'; }
+  log 'signed edge-auth probe passed (serve, report and challenge paths)'
 }
 
 delete_project() {
@@ -728,6 +793,10 @@ cleanup_owned() {
       disable_owned_principal || failed=1
     fi
 
+    # The probe's authority Drop removes its socket dir; recreate the
+    # empty bind source so compose down never trips on a missing mount.
+    mkdir -p "$scratch/edge-auth" 2>/dev/null || true
+    chmod 700 "$scratch/edge-auth" 2>/dev/null || true
     "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
     if docker ps -a --filter "label=com.docker.compose.project=$PROJECT" \
       --format '{{.Names}}' | grep -q .; then
@@ -741,6 +810,9 @@ cleanup_owned() {
     fi
 
     cleanup_nft_tables || failed=1
+  fi
+  if [ -n "$connector_dir" ]; then
+    rm -rf -- "$connector_dir" || failed=1
   fi
   if [ -n "$scratch" ]; then
     rm -rf "$scratch"
