@@ -16,11 +16,11 @@ use axum::routing::get;
 use axum::Router;
 use serde_json::json;
 
-use super::console::{guard, nostore_json, ok_json};
-use super::AppState;
+use crate::http::console::{guard, nostore_json, ok_json};
+use crate::http::AppState;
 use crate::mcp::telemetry;
 
-/// The admin telemetry route, merged by [`super::console::router`].
+/// The admin telemetry route, merged by [`crate::http::console::router`].
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/console/admin/telemetry", get(api_telemetry))
 }
@@ -52,7 +52,7 @@ async fn api_telemetry(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(res) => return *res,
     };
     if !crate::auth::is_admin(&mcp.auth.config, &account.email) {
-        return super::console::not_found();
+        return crate::http::console::not_found();
     }
     let now = crate::apps::now_ms();
     let (day, week) = match tokio::join!(

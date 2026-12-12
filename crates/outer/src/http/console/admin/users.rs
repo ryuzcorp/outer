@@ -34,17 +34,17 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{
+use crate::auth::AccountRow;
+use crate::http::console::actions::tool_response;
+use crate::http::console::{
     action_cursor, admin_guard_fresh, check_write_rate_limit, guard, nostore_json, not_found,
     ok_json, parse_action_cursor,
 };
-use super::console_actions::tool_response;
-use super::AppState;
-use crate::auth::AccountRow;
+use crate::http::AppState;
 use crate::mcp::error::ToolError;
 use crate::moderation::admin;
 
-/// The admin users routes, merged by [`super::console::router`].
+/// The admin users routes, merged by [`crate::http::console::router`].
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/console/admin/users", get(api_list))
@@ -495,7 +495,7 @@ async fn api_unban(
         return *res;
     }
     let target = crate::auth::normalize_email(&body.email);
-    let reason = super::console::admin_reason(&body.reason);
+    let reason = crate::http::console::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
         return tool_response(&ToolError::forbidden(
             "administrator accounts cannot be unbanned".to_string(),
@@ -582,7 +582,7 @@ async fn api_delete(
         return *res;
     }
     let target = crate::auth::normalize_email(&body.email);
-    let reason = super::console::admin_reason(&body.reason);
+    let reason = crate::http::console::admin_reason(&body.reason);
     if reason.is_empty() {
         return tool_response(&ToolError::invalid_argument(
             "a delete reason is required".to_string(),
@@ -684,10 +684,10 @@ async fn api_delete(
 
 #[cfg(test)]
 mod tests {
-    use super::super::console::WRITE_LIMIT;
     use super::*;
     use crate::auth::test_support::{test_config, test_pool};
     use crate::auth::{create_session, session_hash, AuthState};
+    use crate::http::console::WRITE_LIMIT;
     use crate::mcp::McpState;
     use crate::store::snapshot::StateSync;
     use axum::body::Body;
@@ -737,7 +737,7 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,

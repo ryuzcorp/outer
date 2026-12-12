@@ -10,7 +10,7 @@
 //! Owner only: a collaborator reads 403 with the MCP `forbidden` code and
 //! user message (spec §7.4), and the card itself only renders for owners.
 //! Errors carry the `{error, message, user_message?}` MCP shape via
-//! [`super::console_actions::tool_response`].
+//! [`super::actions::tool_response`].
 
 use std::time::Instant;
 
@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::json;
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new().route("/api/console/apps/{slug}/export", post(api_export))
 }
 
@@ -37,15 +37,15 @@ async fn owner_app(
     slug: &str,
 ) -> Result<(crate::auth::AccountRow, crate::apps::App, bool), Box<Response>> {
     use crate::mcp::error::ToolError;
-    let account = match super::console::guard(&mcp.auth, headers).await {
+    let account = match super::guard(&mcp.auth, headers).await {
         Ok(account) => account,
         Err(res) => return Err(res),
     };
-    match super::console::authorized_app(mcp, &account, headers, slug, None).await {
+    match super::authorized_app(mcp, &account, headers, slug, None).await {
         Ok(authz) if authz.role == crate::collaborators::Role::Owner => {
             Ok((authz.account, authz.app, authz.admin))
         }
-        Ok(_) => Err(super::console_actions::tool_response(
+        Ok(_) => Err(super::actions::tool_response(
             &ToolError::forbidden(format!("only the app owner may export {slug:?} this way"))
                 .with_user("Only the app owner can do that. Collaborators can read and deploy, but not change these settings."),
         )
@@ -64,7 +64,7 @@ struct ExportBody {
 const MAX_SHA_BYTES: usize = 256;
 
 async fn api_export(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -78,7 +78,7 @@ async fn api_export(
     let raw: ExportBody = match serde_json::from_value(body) {
         Ok(raw) => raw,
         Err(_) => {
-            return super::console_actions::tool_response(&ToolError::invalid_argument(
+            return super::actions::tool_response(&ToolError::invalid_argument(
                 "body must be {sha?}",
             ));
         }
@@ -88,7 +88,7 @@ async fn api_export(
         .as_ref()
         .is_some_and(|sha| sha.len() > MAX_SHA_BYTES)
     {
-        return super::console_actions::tool_response(&ToolError::invalid_argument("sha too long"));
+        return super::actions::tool_response(&ToolError::invalid_argument("sha too long"));
     }
     let outcome = crate::mcp::tools::export::export_for_owner(
         &state.mcp,
@@ -105,11 +105,10 @@ async fn api_export(
         Ok(_) => ("ok", None),
         Err(err) => ("error", Some(err.code)),
     };
-    let summary =
-        super::console::audit_summary(&account, &format!("export_code {}", app.slug), admin);
+    let summary = super::audit_summary(&account, &format!("export_code {}", app.slug), admin);
     let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as i64;
     if outcome.is_ok() {
-        if let Err(res) = super::console::audit_mutation(
+        if let Err(res) = super::audit_mutation(
             &state.mcp.pool,
             &app.id,
             &account,
@@ -125,7 +124,7 @@ async fn api_export(
             return *res;
         }
     } else {
-        super::console::audit_console_refusal(
+        super::audit_console_refusal(
             &state.mcp.pool,
             &app.id,
             &account,
@@ -138,13 +137,13 @@ async fn api_export(
         .await;
     }
     match outcome {
-        Ok(outcome) => super::console::ok_json(json!({
+        Ok(outcome) => super::ok_json(json!({
             "url": outcome.url,
             "expires_at": outcome.expires_at,
             "sha": outcome.sha,
             "bytes": outcome.bytes,
         })),
-        Err(err) => super::console_actions::tool_response(&err),
+        Err(err) => super::actions::tool_response(&err),
     }
 }
 
@@ -266,7 +265,7 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,

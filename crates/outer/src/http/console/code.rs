@@ -32,11 +32,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::console::{guard, nostore_json, ok_json};
+use super::{guard, nostore_json, ok_json};
 use crate::mcp::McpState;
 use crate::platform::git::local;
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route("/api/console/apps/{slug}/code/tree", get(api_tree))
         .route("/api/console/apps/{slug}/code/file", get(api_file))
@@ -61,7 +61,7 @@ async fn app_ctx(
     read_action: &'static str,
 ) -> Result<crate::apps::App, Box<Response>> {
     let account = guard(&mcp.auth, headers).await?;
-    match super::console::authorized_app(mcp, &account, headers, slug, Some(read_action)).await {
+    match super::authorized_app(mcp, &account, headers, slug, Some(read_action)).await {
         Ok(authz) => Ok(authz.app),
         Err(res) => Err(res),
     }
@@ -177,7 +177,7 @@ fn changed_json(f: &crate::platform::ChangedFile) -> serde_json::Value {
 }
 
 async fn api_tree(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -243,7 +243,7 @@ pub(crate) async fn tree_for(
 }
 
 async fn api_file(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -350,7 +350,7 @@ struct HistoryQuery {
 }
 
 async fn api_history(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Query(query): Query<HistoryQuery>,
@@ -435,7 +435,7 @@ pub(crate) async fn history_for(
 }
 
 async fn api_diff(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -492,7 +492,7 @@ pub(crate) async fn diff_for(
 }
 
 async fn api_compare(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -741,7 +741,7 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,

@@ -14,11 +14,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 
-use crate::http::console::guard;
-use crate::http::console_data::d1::{
+use crate::http::console::data::d1::{
     d1_response, finish_restore, owned_response, D1Error, RestoreSummary,
 };
-use crate::http::console_data::owner_app;
+use crate::http::console::data::owner_app;
+use crate::http::console::guard;
 use crate::platform::data as pdata;
 
 /// POST `…/backups/{id}/restore` body: the backup id again, proving the
