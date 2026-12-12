@@ -236,7 +236,7 @@ const renameApp: ConsoleAction<RenameAppInput, RenameAppOutput> = {
   name: "rename_app",
   title: "Rename app",
   description:
-    "Rename an app's slug. Returns {slug, url}. The endpoint may answer 404 while the rename rollout lands; the UI handles that gracefully.",
+    "Rename an app's slug. Returns {slug, url}. Hosted apps keep their slug and refuse the rename.",
   inputSchema: {
     type: "object",
     properties: {
@@ -257,11 +257,11 @@ const renameApp: ConsoleAction<RenameAppInput, RenameAppOutput> = {
         signal,
       );
     } catch (err: unknown) {
-      // The rename endpoint lands separately: while it 404s, say so
-      // plainly instead of leaking the status line.
+      // A 404 here is a missing or foreign slug: say so plainly instead
+      // of leaking the status line.
       if (err instanceof ConsoleApiError && err.status === 404) {
         throw new Error(
-          "Rename isn't available in this build yet — ask your agent to rename it over MCP.",
+          "No app with that slug — check the name and try again.",
         );
       }
       throw err;

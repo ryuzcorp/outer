@@ -258,6 +258,12 @@ impl ToolError {
             E::PreviewActive(slug) => Self::invalid_argument(format!(
                 "discard the preview of {slug:?} before renaming it: trial state does not move"
             )),
+            E::HostedNotRenamable(slug) => Self::invalid_argument(format!(
+                "cannot rename {slug:?}: hosted apps keep their slug (renaming is not supported for hosted apps)"
+            ))
+            .with_user(format!(
+                "{slug} stays the app's address: hosted apps cannot be renamed, and nothing changed."
+            )),
             E::Refused(err) => Self::new("conflict", format!("{err}")),
             E::Internal(e) => {
                 tracing::warn!("rename_app internal: {e:#}");

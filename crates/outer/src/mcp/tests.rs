@@ -250,6 +250,16 @@ async fn create_app(state: &McpState, token: &str, slug: &str) -> Value {
     assert_eq!(structured["deploy"]["status"], "success");
     structured
 }
+/// Flip a stub-created (hosted) app to the legacy native platform so the
+/// native rename mechanics below still run: hosted apps refuse slug
+/// renames (see `hosted_slug_rename_refused_before_any_effect`).
+async fn make_native(state: &McpState, slug: &str) {
+    sqlx::query("UPDATE app SET platform = 'native' WHERE slug = ?1")
+        .bind(slug)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn envelope_and_error_codes() {
@@ -4106,8 +4116,8 @@ async fn set_visibility_public_is_pro_gated() {
 }
 
 /// `configure_app` validates every field before applying any: a plan-gated
-/// field plus a valid field changes nothing. And the rename applies last,
-/// after every other field.
+/// field plus a valid field changes nothing. A hosted app's slug refuses
+/// in validation too, so a mixed request applies nothing.
 #[tokio::test]
 async fn configure_app_validates_all_before_applying_any() {
     let (state, _) = setup().await;
@@ -4145,8 +4155,8 @@ async fn configure_app_validates_all_before_applying_any() {
         .unwrap();
     assert_eq!(flag, 0, "a refused configure_app applies nothing");
 
-    // Rename applies last: a valid rename plus valid flags applies all of
-    // them, and the results name the rename under `rename`.
+    // A hosted slug refuses in validation: even with every other field
+    // valid (and Pro-gated fields now allowed), nothing applies.
     set_plan(&state, "ana@example.com", "pro").await;
     let (_, body) = call(
         &state,
@@ -4155,12 +4165,22 @@ async fn configure_app_validates_all_before_applying_any() {
         json!({"app": "groceries", "visibility": "public", "adults_only": true, "slug": "pantry"}),
     )
     .await;
-    let structured = &result(&body)["structuredContent"];
-    assert_eq!(structured["app"], "pantry");
-    assert_eq!(structured["results"]["visibility"]["visibility"], "public");
-    assert_eq!(structured["results"]["adults_only"]["adults_only"], true);
-    assert_eq!(structured["results"]["rename"]["slug"], "pantry");
-    assert_eq!(structured["results"]["rename"]["old_slug"], "groceries");
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    assert!(
+        err["message"].as_str().unwrap().contains("hosted"),
+        "hosted slug refusal: {body}"
+    );
+    let (flag, visibility): (i64, String) =
+        sqlx::query_as("SELECT adults_only, visibility FROM app WHERE slug = 'groceries'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(flag, 0, "a refused configure_app applies nothing");
+    assert_eq!(
+        visibility, "unlisted",
+        "a refused configure_app applies nothing"
+    );
 }
 
 /// A taken rename target refuses during validation: a valid visibility
@@ -4630,6 +4650,115 @@ async fn error_triage_tools_move_issues() {
     }
 }
 
+/// A hosted app's slug is its Noite project's identity: `configure_app`
+/// refuses the rename in validation, before any field applies, any quota
+/// is claimed, or the row/buckets/redirect move. The display name is
+/// untouched too.
+#[tokio::test]
+async fn hosted_slug_rename_refused_before_any_effect() {
+    let (state, _) = setup().await;
+    let ana = api_key_for(&state, "ana@example.com").await;
+    let bob = api_key_for(&state, "bob@example.com").await;
+    create_app(&state, &ana, "groceries").await;
+    let id_before = app_id(&state, "groceries").await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    sqlx::query("UPDATE app SET name = 'Groceries!' WHERE slug = 'groceries'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    state
+        .store
+        .put("fleets/groceries/cells/d1.sqlite", b"D1DATA".to_vec())
+        .await
+        .unwrap();
+
+    // Pure rename: refused, nothing changes.
+    let (_, body) = call(
+        &state,
+        Some(&ana),
+        "configure_app",
+        json!({"app": "groceries", "slug": "pantry"}),
+    )
+    .await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    assert!(
+        err["message"].as_str().unwrap().contains("hosted"),
+        "hosted refusal: {body}"
+    );
+
+    // Mixed request: valid fields ride along, still nothing applies.
+    set_plan(&state, "ana@example.com", "pro").await;
+    let (_, body) = call(
+        &state,
+        Some(&ana),
+        "configure_app",
+        json!({"app": "groceries", "visibility": "public", "adults_only": true, "slug": "pantry"}),
+    )
+    .await;
+    assert_eq!(is_error(&body)["error"], "invalid_argument");
+
+    // Foreign callers still answer not_found (role check precedes the
+    // platform refusal, so nothing about the app leaks).
+    let (_, foreign) = call(
+        &state,
+        Some(&bob),
+        "configure_app",
+        json!({"app": "groceries", "slug": "pantry"}),
+    )
+    .await;
+    assert_eq!(is_error(&foreign)["error"], "not_found");
+
+    // The row, its display name and the Noite project are untouched; no
+    // redirect, cleanup rows or copied prefixes; no quota counted.
+    let (slug, name): (String, Option<String>) =
+        sqlx::query_as("SELECT slug, name FROM app WHERE id = ?1")
+            .bind(&id_before)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(slug, "groceries");
+    assert_eq!(name.as_deref(), Some("Groceries!"));
+    let (adults, visibility): (i64, String) =
+        sqlx::query_as("SELECT adults_only, visibility FROM app WHERE id = ?1")
+            .bind(&id_before)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(adults, 0, "the mixed request applied nothing");
+    assert_eq!(visibility, "unlisted", "the mixed request applied nothing");
+    assert!(test_stub(&state).await.has_project(&project_id).await);
+    let redirects: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM slug_redirect")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(redirects, 0);
+    let cleanups: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prefix_cleanup")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(cleanups, 0);
+    assert!(state.store.list("fleets/pantry/").await.unwrap().is_empty());
+    assert_eq!(
+        state
+            .store
+            .get("fleets/groceries/cells/d1.sqlite")
+            .await
+            .unwrap(),
+        Some(b"D1DATA".to_vec())
+    );
+    let account = crate::apps::ensure_account(&state.pool, "ana@example.com")
+        .await
+        .unwrap();
+    let used: i64 = sqlx::query_scalar("SELECT code_changes FROM usage_day WHERE userId = ?1")
+        .bind(&account)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(used, 0, "a refused hosted rename claims no quota");
+}
+
 #[tokio::test]
 async fn rename_app_moves_everything_and_redirects_without_blocking() {
     let (state, _) = setup().await;
@@ -4638,6 +4767,9 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
     create_app(&state, &ana, "groceries").await;
     create_app(&state, &bob, "bobapp").await;
     let id_before = app_id(&state, "groceries").await;
+    // Native fixture: hosted apps refuse renames (tested above); the
+    // mechanics here are the native rename's.
+    make_native(&state, "groceries").await;
 
     // Fake deploys write no bucket objects, so seed both prefixes by hand:
     // a deploy pointer plus a D1-shaped object that must survive the move.
@@ -4706,7 +4838,8 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
         structured.get("quarantined_until").is_none(),
         "rename responses no longer carry a reservation timestamp"
     );
-    // Hosted rename redeploys nothing: the Noite project is untouched.
+    // The app was asleep with no redeploy queued, so the rename carries
+    // no deploy result.
     assert!(structured.get("deploy").is_none(), "{structured}");
     assert!(
         result(&body)["content"][0]["text"]
@@ -4817,7 +4950,7 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
         .unwrap();
     assert_eq!(
         deploys, 0,
-        "hosted create/rename write no local deploy rows"
+        "the stub create and the asleep rename write no local deploy rows"
     );
     // The committed rename counted one change.
     let account = crate::apps::ensure_account(&state.pool, "ana@example.com")
@@ -4848,6 +4981,7 @@ async fn rename_app_refusals_keep_the_app_and_refund_quota() {
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &ana, "groceries").await;
     create_app(&state, &bob, "bobapp").await;
+    make_native(&state, "groceries").await;
     // Commit one rename so an old-name redirect exists.
     let (_, first) = call(
         &state,
@@ -4922,6 +5056,7 @@ async fn rename_app_reclaims_its_old_name() {
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
+    make_native(&state, "groceries").await;
     let (_, first) = call(
         &state,
         Some(&ana),
@@ -4965,6 +5100,7 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
+    make_native(&state, "groceries").await;
     // Fail the rename's first store op (the pre-copy listing): a crash
     // before the commit, while the quota claim is held.
     state.store.fail_next(1, "injected store outage");
@@ -4989,8 +5125,14 @@ async fn rename_app_store_fault_refunds_quota_and_keeps_the_old_identity() {
     assert_eq!(used, 0, "a pre-commit failure must refund the claim");
     // The old identity is untouched, but the target rows were already
     // recorded (by design: the target is unclaimable from that moment on).
-    let (_, kept) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
-    assert_eq!(result(&kept)["structuredContent"]["slug"], "groceries");
+    // (A native fixture answers no `open_app`, so the kept identity is
+    // read from the row.)
+    let kept_slug: Option<String> =
+        sqlx::query_scalar("SELECT slug FROM app WHERE slug = 'groceries'")
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept_slug.as_deref(), Some("groceries"));
     let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM prefix_cleanup")
         .fetch_one(&state.pool)
         .await
@@ -5035,6 +5177,7 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
+    make_native(&state, "groceries").await;
     // The pipeline itself blows up on the redeploy: the rename already
     // committed, so it still answers success with the failure embedded.
     let (_, body) = call(
@@ -5052,7 +5195,7 @@ async fn rename_app_reports_a_failed_redeploy_as_rename_success() {
     assert_eq!(structured["slug"], "pantry");
     assert!(
         structured.get("deploy").is_none(),
-        "hosted rename has no redeploy: {structured}"
+        "no redeploy was queued for this asleep app: {structured}"
     );
     // The committed rename counts: the quota claim is retained, not refunded.
     let account = crate::apps::ensure_account(&state.pool, "ana@example.com")
@@ -5074,6 +5217,7 @@ async fn rename_app_waits_for_the_deploy_lock() {
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
+    make_native(&state, "groceries").await;
     let id = app_id(&state, "groceries").await;
 
     // A deploy holds the app lock: the rename serializes behind it. The
@@ -6533,6 +6677,7 @@ async fn frozen_rename_refuses_before_the_move() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    make_native(&state, "groceries").await;
     sqlx::query(
         "UPDATE app SET storage_frozen_at = 1, storage_frozen_detail = 'D1 over cap' \
          WHERE slug = 'groceries'",
@@ -6562,6 +6707,7 @@ async fn build_capped_rename_refunds_the_claimed_change() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    make_native(&state, "groceries").await;
     let owner: String = sqlx::query_scalar("SELECT id FROM user WHERE email = 'ana@example.com'")
         .fetch_one(&state.pool)
         .await
@@ -6682,7 +6828,8 @@ async fn preview_guards_rename_and_slug_shape() {
     .await;
     assert_eq!(is_error(&taken)["error"], "invalid_argument");
 
-    // Hosted previews live on the server draft, so renaming is not
+    // A hosted app refuses the rename outright (its slug is its Noite
+    // project's identity), preview or not: nothing moves.
     let (_, trialed) = call(
         &state,
         Some(&token),
@@ -6700,12 +6847,17 @@ async fn preview_guards_rename_and_slug_shape() {
         json!({"app": "groceries", "slug": "pantry"}),
     )
     .await;
-    assert!(result(&renamed).get("isError").is_none(), "{renamed}");
-    let kept: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM app WHERE slug = 'pantry'")
+    let err = is_error(&renamed);
+    assert_eq!(err["error"], "invalid_argument");
+    assert!(
+        err["message"].as_str().unwrap().contains("hosted"),
+        "hosted rename refused despite the preview: {renamed}"
+    );
+    let kept: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM app WHERE slug = 'groceries'")
         .fetch_one(&state.pool)
         .await
         .unwrap();
-    assert!(kept, "the rename landed despite the server-side preview");
+    assert!(kept, "the refused rename leaves the slug in place");
 }
 /// `read_files` batch reads with ranges: line numbers are exact at the
 /// boundaries, and each file carries its blob sha and true total.

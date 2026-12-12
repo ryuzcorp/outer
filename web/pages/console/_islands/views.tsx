@@ -3399,8 +3399,9 @@ function DangerZone({
           <div class={`${dialogContent()} ${x(ui.minW0)}`}>
             <h3 class={x(ui.mb2, ui.textBase, ui.fontSemibold)}>Change name</h3>
             <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
-              The app moves to the new name; the old name becomes free for
-              others once the rename lands.
+              Change the app's slug. Hosted apps keep their slug — the
+              rename is refused and nothing changes. When a rename lands,
+              the old name becomes free for others.
             </p>
             <label class={`${field()} ${x(ui.mt3, ui.minW0)}`}>
               <span class={x(ui.flex, ui.itemsCenter, ui.justifyBetween)}><span class={x(ui.textSm)}>New slug</span></span>
@@ -3425,7 +3426,7 @@ function DangerZone({
               <div class={`${alert()} ${x(v.toneInfo, ui.mt3, ui.minW0)}`} role="status">
                 <span class={`${spinner({ size: "sm" })} ${x(ui.shrink0)}`} aria-hidden="true" />
                 <span class={x(ui.minW0, ui.breakWords)}>
-                  Renaming… this can take a minute (copying data and redeploying).
+                  Renaming… this can take a minute.
                 </span>
               </div>
             )}

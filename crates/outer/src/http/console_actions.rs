@@ -812,6 +812,7 @@ async fn api_preview_discard(
 /// quota, and the audit row under the `rename_app` tool name with the
 /// "Console" client label. Answers `{slug, url}` for the new name; the
 /// Settings UI navigates there (console reads stay slug-addressed).
+/// Hosted (Noite) apps refuse before the quota claim: they keep their slug.
 async fn api_rename(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -904,6 +905,21 @@ async fn api_rename(
     if let Err(e) = crate::apps::check_slug_profanity(mcp.jev.as_ref(), &new_slug, None, None).await
     {
         let err = ToolError::from_profanity(e);
+        let _ = audit(
+            &summary_for(&slug, &new_slug),
+            "error",
+            Some(err.code),
+            false,
+        )
+        .await;
+        return tool_response(&err);
+    }
+    // Hosted apps keep their slug: refuse before the quota claim, so a
+    // refused rename costs nothing (the domain rename refuses too).
+    if app.platform == crate::platform::PlatformKind::Noite {
+        let err = ToolError::from_rename(crate::apps::rename::RenameError::HostedNotRenamable(
+            app.slug.clone(),
+        ));
         let _ = audit(
             &summary_for(&slug, &new_slug),
             "error",

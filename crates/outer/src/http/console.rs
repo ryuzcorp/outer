@@ -4279,6 +4279,11 @@ mod tests {
         let (app, pool, _, _) = test_app().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // Native fixture: hosted apps refuse renames (tested below).
+        sqlx::query("UPDATE app SET platform = 'native' WHERE id = 'app-groceries'")
+            .execute(&pool)
+            .await
+            .unwrap();
         let cookie = login(&pool, "ana@example.com").await;
 
         let (status, _, body) = send(
@@ -4337,6 +4342,43 @@ mod tests {
             .expect("rename audit row listed");
         assert_eq!(entry["by"], "Console");
         assert_eq!(entry["summary"], "configure_app slug groceries to pantry");
+    }
+    #[tokio::test]
+    async fn console_rename_refuses_a_hosted_app_before_any_effect() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        // seed_app plants a hosted (Noite) app.
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let cookie = login(&pool, "ana@example.com").await;
+
+        let (status, _, body) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/rename",
+                &cookie,
+                serde_json::json!({"slug": "pantry"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let err: serde_json::Value = body.parse().unwrap();
+        assert_eq!(err["error"], "invalid_argument");
+        assert!(
+            err["message"].as_str().unwrap().contains("hosted"),
+            "hosted refusal: {err}"
+        );
+        // Nothing moved: the row keeps its slug and no redirect was left.
+        let slug: String = sqlx::query_scalar("SELECT slug FROM app WHERE id = 'app-groceries'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(slug, "groceries");
+        let redirect: Option<String> =
+            sqlx::query_scalar("SELECT renamed_to FROM slug_redirect WHERE slug = 'groceries'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(redirect, None);
     }
 
     #[tokio::test]

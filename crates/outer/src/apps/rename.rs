@@ -11,6 +11,11 @@
 //! the new host; the row never blocks a claim — a live app on the slug
 //! always wins in the proxy, and claiming the old slug drops the redirect.
 //!
+//! Hosted (Noite) apps never reach this machinery: their slug is their
+//! hosted project's identity, which a rename cannot move, so
+//! [`RenameError::HostedNotRenamable`] refuses before any effect. The
+//! move below is the native-app rename.
+//!
 //! Order and crash-consistency: the per-app deploy + rollback locks and both
 //! slugs' wake locks are held across the whole rename (the [`RenameLocks`]
 //! proof), so no deploy, commit, rollback, wake or concurrent rename
@@ -143,6 +148,15 @@ pub enum RenameError {
         "discard the preview before renaming {0:?}: trial state is slug-derived and does not move"
     )]
     PreviewActive(String),
+    /// A hosted (Noite) app: its slug is also its hosted project's
+    /// identity, and the rename cannot move the Noite project, so there
+    /// is no rename to perform. Refused before any effect (no lifecycle
+    /// admission, no prefix copy, no row flip); the app keeps serving
+    /// at its current slug on both hosts.
+    #[error(
+        "cannot rename hosted app {0:?}: hosted apps keep their slug (renaming is not supported for hosted apps)"
+    )]
+    HostedNotRenamable(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
     /// A live move, retained source, incident, or another suspended lifecycle
@@ -428,6 +442,13 @@ pub async fn rename_app_with_hooks(
         .await
         .map_err(internal)?
         .ok_or_else(|| RenameError::NotFound(old_slug.to_string()))?;
+    // Hosted apps refuse before any effect: the slug is the hosted
+    // project's identity on Noite, which this rename does not (and
+    // cannot) move — flipping only the Outer row would strand both
+    // hostnames. No lifecycle admission, copy or flip has happened yet.
+    if app.platform == crate::platform::PlatformKind::Noite {
+        return Err(RenameError::HostedNotRenamable(old_slug.to_string()));
+    }
     // Fast pre-check with agent-facing messages; the pre-copy guard and the
     // transaction re-check authoritatively (a racing create converges on
     // Taken there). Cleanup rows are ignored here — they may be our own
@@ -865,19 +886,58 @@ mod tests {
         let err = run(&fx, "groceries", "pantry", RenameHooks::default())
             .await
             .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                RenameError::Refused(crate::apps::lifecycle::Refusal::UnsupportedRename { .. })
-            ),
-            "{err}"
-        );
+        // The completed source is hosted now, so the platform guard
+        // refuses before the lifecycle fence (or anything else) runs.
+        assert!(matches!(err, RenameError::HostedNotRenamable(_)), "{err}");
         assert!(cleanup_rows(&fx).await.is_empty());
         assert!(fx.store.list("fleets/pantry/").await.unwrap().is_empty());
         assert!(super::super::get_by_slug(&fx.pool, "groceries")
             .await
             .unwrap()
             .is_some());
+        assert!(crate::apps::lifecycle::operation_for(&fx.pool, &app.id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn hosted_app_refuses_rename_before_any_effect() {
+        let fx = fx().await;
+        seed_app(&fx, "groceries").await;
+        let app = super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = ?1")
+            .bind(&app.id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let err = run(&fx, "groceries", "pantry", RenameHooks::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RenameError::HostedNotRenamable(_)), "{err}");
+        // Nothing moved: no admission, no cleanup rows, no copied or
+        // deleted prefixes, and the row still names the old slug.
+        assert!(cleanup_rows(&fx).await.is_empty());
+        assert!(fx.store.list("fleets/pantry/").await.unwrap().is_empty());
+        assert!(fx.store.list("git/pantry/").await.unwrap().is_empty());
+        assert_eq!(
+            fx.store
+                .get("fleets/groceries/cells/d1.sqlite")
+                .await
+                .unwrap(),
+            Some(b"D1DATA".to_vec())
+        );
+        assert!(super::super::get_by_slug(&fx.pool, "groceries")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(super::super::get_by_slug(&fx.pool, "pantry")
+            .await
+            .unwrap()
+            .is_none());
         assert!(crate::apps::lifecycle::operation_for(&fx.pool, &app.id)
             .await
             .unwrap()

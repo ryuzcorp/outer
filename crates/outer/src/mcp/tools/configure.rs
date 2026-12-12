@@ -46,7 +46,8 @@ pub struct ConfigureAppInput {
     /// The new slug: lowercase letters, digits and dashes, 1-48 chars.
     /// Applied last, after every other field. The old name redirects to
     /// the new one until someone claims it. Counts one code change; a
-    /// running app redeploys.
+    /// running app redeploys. Hosted apps keep their slug: a rename
+    /// there is refused during validation (nothing in the call applies).
     #[serde(default)]
     pub slug: Option<String>,
     /// Re-crawl a held app and lift the hold when it is clean, or put a
@@ -181,6 +182,14 @@ async fn validate(
         crate::apps::check_slug_profanity(ctx.state.jev.as_ref(), target, None, None)
             .await
             .map_err(ToolError::from_profanity)?;
+        // Hosted apps keep their slug: refuse here, in validation, so a
+        // mixed request applies nothing. The domain rename refuses too;
+        // this check keeps the refusal ahead of every other field.
+        if app.platform == crate::platform::PlatformKind::Noite {
+            return Err(ToolError::from_rename(
+                crate::apps::rename::RenameError::HostedNotRenamable(app.slug.clone()),
+            ));
+        }
         // The rename's quota and drain gates, read-only here: the apply
         // re-checks and claims exactly once.
         super::check_no_drain(ctx.state)?;

@@ -34,6 +34,6 @@ Trial a change before it goes live: commit with `preview: true` to deploy the sa
 5. Recover from `conflict` by running `preview` with `action: "discard"`, committing a fresh preview from the new live version, then promoting.
 6. Respect host capacity `OUTER_PREVIEW_MAX` (default 20); past it expect `rate_limited` with `retry_after_s`.
 7. Never name an app `*--preview`; those slugs stay reserved so live and preview URLs never collide.
-8. Discard the active preview before renaming; renames with an active preview refuse.
+8. Discard the active preview before renaming a native app; renames with an active preview refuse, and hosted apps refuse renames outright.
 
 For the person-side walkthrough, see [Preview changes](/testing/preview-deploys).

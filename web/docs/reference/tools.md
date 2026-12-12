@@ -92,7 +92,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `configure_app`
 
 - **Access:** signed in
-- **Description:** Change app settings in one call: visibility (unlisted, or public on Pro), always_on (keep warm on Pro), access (the visitor gate {mode, secret?}; pin and password are a Pro feature), adults_only, slug (rename, applied last; counts one code change and redeploys a running app), request_review (re-crawl a held app or queue a blocked deploy or suspended app). Owner only; at least one field. Every field is validated before any is applied, then applied in a fixed order with per-field results.
+- **Description:** Change app settings in one call: visibility (unlisted, or public on Pro), always_on (keep warm on Pro), access (the visitor gate {mode, secret?}; pin and password are a Pro feature), adults_only, slug (rename a native app, applied last; counts one code change and redeploys a running app â€” hosted apps keep their slug and refuse the rename), request_review (re-crawl a held app or queue a blocked deploy or suspended app). Owner only; at least one field. Every field is validated before any is applied, then applied in a fixed order with per-field results.
 
 **Input:**
 
@@ -103,7 +103,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 | `always_on` | boolean | no | true keeps the fleet awake (Pro only); false lets it sleep on idle. |
 | `app` | string | yes | The app slug. |
 | `request_review` | boolean | no | Re-crawl a held app and lift the hold when it is clean, or put a blocked deploy or suspended app in the admin review queue. Only takes true. |
-| `slug` | string | no | The new slug: lowercase letters, digits and dashes, 1-48 chars. Applied last, after every other field. The old name redirects to the new one until someone claims it. Counts one code change; a running app redeploys. |
+| `slug` | string | no | The new slug: lowercase letters, digits and dashes, 1-48 chars. Applied last, after every other field. The old name redirects to the new one until someone claims it. Counts one code change; a running app redeploys. Hosted apps keep their slug: a rename there is refused during validation (nothing in the call applies). |
 | `visibility` | string | no | unlisted (default, kept out of search engines) or public (public is a Pro feature). |
 
 ## `delete_app`
