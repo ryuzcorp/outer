@@ -6,15 +6,16 @@
 # `crates/outer/tests/noite_contract.rs` (`#[ignore]`d) against it.
 #
 # The image is pinned by tag *and* digest: the tag alone lets a re-push
-# change what CI probes without a commit here. Both come from the latest
-# green `images.yml` main push in ryuzcorp/noite (2026-12-09: main
-# 3e7c266, build checks + edge/policy, Cello 0.3.9). Bump them together; never float the tag.
+# change what CI probes without a commit here. This is the production pin
+# (ryuzcorp/noite c276a25, complete hosted publish manifests), the same
+# image as `deploy/noite.compose.yaml` and the other contract lanes.
+# Bump them together; never float the tag.
 
 name: outer-noite-contract
 
 services:
   noite:
-    image: ghcr.io/ryuzcorp/noite:3e7c266@sha256:f441a947351864ccced588063f1e5519a9eb53b80bfdd6bb4fe468cfa239b80e
+    image: ghcr.io/ryuzcorp/noite:c276a25@sha256:997bdd93f5249ec443bbaf9d53556ac2f527adaa7199c2c458cfe241a53857d8
     environment:
       RUST_LOG: noite_runner=info,tower_http=info
       BASE_DOMAIN: noite.localhost

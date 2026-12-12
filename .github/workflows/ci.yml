@@ -217,10 +217,9 @@ jobs:
   # data-fixture Worker to hosted Noite, and a GET /d1 through Outer's actual
   # app proxy must return that app's live D1 row over the real
   # `outer edge-connector` and edge-auth decision socket. This reuses the
-  # disposable edge fixture but pins its own reviewed image: the `noite-edge`
-  # lane above stays on the operator-supplied variable, and no global pin
-  # moves. The pin is the independently reviewed `a6418803` headless canary
-  # image, whose source carries the edge-auth hook and hosted build path.
+  # disposable edge fixture on the production Noite pin (c276a25), the same
+  # image as the `noite-edge-contract` and publish-gate lanes, so no lane
+  # drifts from what outer-vps runs.
   noite-app-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -228,7 +227,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:a641880@sha256:a7456bdf89c513677c17893c967af4bc0054cfd39bf9a6a0507292d6047b7c65
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:c276a25@sha256:997bdd93f5249ec443bbaf9d53556ac2f527adaa7199c2c458cfe241a53857d8
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
