@@ -2138,7 +2138,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         },
         http::proxy::ProxyState::new(
             pool.clone(),
-            fleets.clone(),
             rt.apps_domain.clone(),
             !config.is_local(),
             metrics.clone(),
