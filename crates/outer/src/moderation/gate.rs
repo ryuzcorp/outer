@@ -12,11 +12,9 @@
 //! Chunk cache (`moderation_text`, per app) is keyed by sha256 of the chunk
 //! text with only whitespace/case folding — no leetspeak folding anymore.
 //! `clear` chunks are skipped on later deploys; blocked and queued chunks
-//! are never recorded there, so they stay "checked" in the gate stats on
-//! every deploy. Within one process the Jev client's validated-score
-//! cache may still answer an exact repeat without a network call (keyed by
-//! exact text, model, questions version and scope — see `jev`), but a
-//! restart re-checks every blocked and queued chunk against Jev.
+//! are never recorded, so the next deploy re-checks them. Exact repeats
+//! within one deploy are classified once by Jev (see `jev::dedup_exact`)
+//! and still produce one finding and scores row per occurrence/path.
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -843,11 +841,7 @@ mod tests {
             panic!("still blocked");
         };
         assert!(stats.checked > 0, "blocked text is re-checked");
-        assert_eq!(
-            fake.calls(),
-            before,
-            "the Jev client reuses its validated score for the exact text"
-        );
+        assert_eq!(fake.calls(), before + 1, "blocked text is re-classified");
 
         // Queued (hate) text is re-checked too.
         let mean = || vec![chunk("a.tsx", 5, "HATEFUL again")];
@@ -859,11 +853,7 @@ mod tests {
             panic!("hate passes");
         };
         assert!(stats.checked > 0, "queued text is re-checked");
-        assert_eq!(
-            fake.calls(),
-            before,
-            "the Jev client reuses its validated score for the exact text"
-        );
+        assert_eq!(fake.calls(), before + 1, "queued text is re-classified");
     }
 
     #[tokio::test]

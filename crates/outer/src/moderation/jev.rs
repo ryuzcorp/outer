@@ -7,14 +7,12 @@
 //! answer) is [`JevError::Unavailable`]: the gate fails closed and nothing
 //! is cached or published. Secrets never appear in errors, logs or `Debug`.
 //!
-//! Exact repeats are classified once: within a call each distinct text is
-//! sent a single time and its scores fan back out to every occurrence (in
-//! input order); across calls on one client, validated scores are reused
-//! from an in-memory cache keyed by the exact text plus the model, the
-//! questions version and the caller scope (gate vs crawl). Failed batches
-//! are never cached, and a call that loses any batch still returns
-//! `Unavailable` — but batches that validated before the failure stay in
-//! the cache, so a retry only re-sends the batches that failed.
+//! Exact repeats within one call are classified once: each distinct text
+//! is sent a single time and its scores fan back out to every occurrence
+//! (in input order). There is no cross-call reuse of classifications —
+//! every call classifies its own uniques against Jev, so a verdict can
+//! never go stale, stick across an outage, or leak between callers.
+//! Any failed batch fails the whole call closed with no partial scores.
 
 use std::time::Duration;
 
@@ -43,103 +41,6 @@ const MAX_CHUNKS_PER_CALL: usize = 128;
 pub const JEV_MAX_INFLIGHT: usize = 2;
 /// Classify calls within one [`JevClient::classify`] in flight at once.
 const MAX_PARALLEL_CALLS: usize = 4;
-/// Version of the five questions in [`questions_for`]. Bumped whenever the
-/// instructions or criteria change, so cached scores from an older wording
-/// can never be reused under a newer one (the cache is per-process, but the
-/// key keeps the invariant local and testable).
-const QUESTIONS_VERSION: &str = "v1";
-/// Bounds on the validated-score cache: at most this many distinct texts
-/// and at most this many bytes of key text. Overflowing clears the cache
-/// (a miss costs one re-classification; a wrong hit would cost correctness).
-const MAX_CACHED_SCORES: usize = 4096;
-const MAX_CACHED_BYTES: usize = 8 * 1024 * 1024;
-
-/// Which caller a classification serves. Part of the dedup cache key: a
-/// score earned by the after-live crawl is never silently reused as a
-/// pre-live gate verdict, and vice versa.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ClassifyScope {
-    Gate,
-    Crawl,
-}
-
-impl ClassifyScope {
-    fn as_str(self) -> &'static str {
-        match self {
-            ClassifyScope::Gate => "gate",
-            ClassifyScope::Crawl => "crawl",
-        }
-    }
-}
-
-/// Identity of one reusable classification: the exact text under the pinned
-/// model, one questions wording and one caller scope. No folding of any
-/// kind — texts that differ by case or whitespace are different keys,
-/// because Jev may judge them differently.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ScoreKey {
-    model: &'static str,
-    questions: &'static str,
-    scope: &'static str,
-    text: String,
-}
-
-impl ScoreKey {
-    fn new(scope: ClassifyScope, text: &str) -> Self {
-        Self {
-            model: JEV_MODEL,
-            questions: QUESTIONS_VERSION,
-            scope: scope.as_str(),
-            text: text.to_string(),
-        }
-    }
-}
-
-/// Validated Jev scores retained for reuse, bounded by entries and bytes.
-/// Only fully validated batch answers are inserted (see
-/// [`JevClient::classify_inner`]); a failed batch inserts nothing.
-struct ScoreCache {
-    map: std::collections::HashMap<ScoreKey, ChunkScores>,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl Default for ScoreCache {
-    fn default() -> Self {
-        Self {
-            map: std::collections::HashMap::new(),
-            bytes: 0,
-            max_entries: MAX_CACHED_SCORES,
-            max_bytes: MAX_CACHED_BYTES,
-        }
-    }
-}
-
-impl ScoreCache {
-    fn get(&self, scope: ClassifyScope, text: &str) -> Option<ChunkScores> {
-        self.map.get(&ScoreKey::new(scope, text)).copied()
-    }
-
-    fn insert(&mut self, scope: ClassifyScope, text: &str, scores: ChunkScores) {
-        // A single text larger than the whole budget is never cached; it
-        // still classified fine for this call, it just cannot be reused.
-        if text.len() > self.max_bytes {
-            return;
-        }
-        let key = ScoreKey::new(scope, text);
-        if let Some(existing) = self.map.get_mut(&key) {
-            *existing = scores;
-            return;
-        }
-        if self.map.len() >= self.max_entries || self.bytes + text.len() > self.max_bytes {
-            self.map.clear();
-            self.bytes = 0;
-        }
-        self.bytes += text.len();
-        self.map.insert(key, scores);
-    }
-}
 
 /// Split `texts` into first-occurrence uniques plus, per input position,
 /// which unique it is. Equality is on the exact string: no case or
@@ -240,7 +141,6 @@ pub struct JevClient {
     config: JevConfig,
     client: reqwest::Client,
     slots: std::sync::Arc<tokio::sync::Semaphore>,
-    cache: std::sync::Arc<std::sync::Mutex<ScoreCache>>,
 }
 
 impl std::fmt::Debug for JevClient {
@@ -271,7 +171,6 @@ impl JevClient {
             config,
             client,
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
-            cache: std::sync::Arc::new(std::sync::Mutex::new(ScoreCache::default())),
         })
     }
 
@@ -286,12 +185,12 @@ impl JevClient {
     }
 
     /// Classify every text, preserving order and one result per input
-    /// occurrence. Empty input makes no calls. Exact repeats are sent to
-    /// Jev once (see [`dedup_exact`]) and fan back out to each occurrence;
-    /// scores validated earlier on this client are reused instead of being
-    /// reclassified. Batches hold ~2k tokens of state; up to four batches
-    /// run at once. The pre-live path: waits for a classifier slot, so a
-    /// busy crawl delays the gate instead of failing it.
+    /// occurrence. Empty input makes no calls. Exact repeats within the
+    /// call are sent to Jev once (see [`dedup_exact`]) and fan back out to
+    /// each occurrence; nothing is classified from an earlier call.
+    /// Batches hold ~2k tokens of state; up to four batches run at once.
+    /// The pre-live path: waits for a classifier slot, so a busy crawl
+    /// delays the gate instead of failing it.
     pub async fn classify(&self, texts: &[String]) -> Result<Vec<ChunkScores>, JevError> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -301,7 +200,7 @@ impl JevClient {
             .acquire()
             .await
             .map_err(|_| JevError::Unavailable("jev classifier shut down".to_string()))?;
-        self.classify_inner(texts, ClassifyScope::Gate).await
+        self.classify_inner(texts).await
     }
 
     /// The crawl path: one classify attempt that defers instead of waiting.
@@ -316,87 +215,37 @@ impl JevClient {
         let Ok(_slot) = self.slots.try_acquire() else {
             return CrawlClassify::Deferred;
         };
-        CrawlClassify::Done(self.classify_inner(texts, ClassifyScope::Crawl).await)
+        CrawlClassify::Done(self.classify_inner(texts).await)
     }
 
     /// Classify every text, preserving order and one result per input
     /// occurrence. Empty input makes no calls.
     /// Batches hold ~2k tokens of state; up to four batches run at once.
     ///
-    /// Dedup and reuse: exact repeats within the call collapse to their
-    /// first occurrence before packing, and uniques already in the cache
-    /// (same [`ScoreKey`]: model, questions version, scope, exact text)
-    /// are not re-sent. Every batch that validates is written to the cache
-    /// even when a sibling batch fails, so a retry only re-sends the
-    /// failures — but the call itself still fails closed: any failed batch
-    /// makes the whole call `Unavailable` and no partial scores escape.
-    async fn classify_inner(
-        &self,
-        texts: &[String],
-        scope: ClassifyScope,
-    ) -> Result<Vec<ChunkScores>, JevError> {
+    /// Exact repeats within the call collapse to their first occurrence
+    /// before packing, so each distinct text is classified once under the
+    /// pinned model and the current questions, then fanned out. The call
+    /// is all-or-nothing: any failed batch makes it `Unavailable` and no
+    /// partial scores escape, exactly as before dedup.
+    async fn classify_inner(&self, texts: &[String]) -> Result<Vec<ChunkScores>, JevError> {
         let (uniques, occurrence) = dedup_exact(texts);
-        let mut unique_scores: Vec<Option<ChunkScores>> = vec![None; uniques.len()];
-        // Cache hits resolve without a call; only the misses are packed.
-        // `into_inner` recovers a poisoned lock: the cache holds validated
-        // scores only, and a hit/miss here can never turn a failure into a
-        // pass — misses still go to Jev and failures still error below.
-        let mut missing: Vec<usize> = Vec::new();
-        {
-            let cache = self
-                .cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (slot, &first) in uniques.iter().enumerate() {
-                match cache.get(scope, &texts[first]) {
-                    Some(scores) => unique_scores[slot] = Some(scores),
-                    None => missing.push(slot),
-                }
-            }
-        }
-        if !missing.is_empty() {
-            let missing_texts: Vec<String> = missing
-                .iter()
-                .map(|&slot| texts[uniques[slot]].clone())
-                .collect();
-            let batches = pack_batches(&missing_texts);
-            let out = stream::iter(batches)
-                .map(|batch| self.classify_batch(&missing_texts, batch))
-                .buffered(MAX_PARALLEL_CALLS)
-                .collect::<Vec<_>>()
-                .await;
-            let mut first_err: Option<JevError> = None;
-            for batch_out in out {
-                match batch_out {
-                    Ok((batch, batch_scores)) => {
-                        let mut cache = self
-                            .cache
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        for (mi, scores) in batch.iter().zip(batch_scores) {
-                            let slot = missing[*mi];
-                            unique_scores[slot] = Some(scores);
-                            cache.insert(scope, &missing_texts[*mi], scores);
-                        }
-                    }
-                    Err(err) => {
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-            }
-            // Fail closed: validated sibling batches stay cached for the
-            // retry, but this call returns no scores at all.
-            if let Some(err) = first_err {
-                return Err(err);
+        let unique_texts: Vec<String> = uniques.iter().map(|&first| texts[first].clone()).collect();
+        let batches = pack_batches(&unique_texts);
+        let out = stream::iter(batches)
+            .map(|batch| self.classify_batch(&unique_texts, batch))
+            .buffered(MAX_PARALLEL_CALLS)
+            .collect::<Vec<_>>()
+            .await;
+        let mut unique_scores = vec![ChunkScores::default(); unique_texts.len()];
+        for batch_out in out {
+            let (batch, batch_scores) = batch_out?;
+            for (slot, scores) in batch.iter().zip(batch_scores) {
+                unique_scores[*slot] = scores;
             }
         }
         let mut scores = Vec::with_capacity(texts.len());
         for &slot in &occurrence {
-            scores.push(
-                unique_scores[slot].expect("every unique resolved: cache hit or validated batch"),
-            );
+            scores.push(unique_scores[slot]);
         }
         Ok(scores)
     }
@@ -904,38 +753,6 @@ mod tests {
         assert!(uniques.is_empty() && occurrence.is_empty());
     }
 
-    #[test]
-    fn score_cache_keys_on_scope_and_stays_bounded() {
-        let scores = ChunkScores {
-            profanity: 0.9,
-            ..ChunkScores::default()
-        };
-        let mut cache = ScoreCache {
-            max_entries: 2,
-            max_bytes: 16,
-            ..ScoreCache::default()
-        };
-        cache.insert(ClassifyScope::Gate, "text", scores);
-        assert_eq!(cache.get(ClassifyScope::Gate, "text"), Some(scores));
-        assert_eq!(
-            cache.get(ClassifyScope::Crawl, "text"),
-            None,
-            "a gate score is never reused as a crawl score"
-        );
-        assert_eq!(cache.get(ClassifyScope::Gate, "Text"), None, "exact only");
-        // Larger than the whole byte budget: classified, never retained.
-        cache.insert(ClassifyScope::Gate, &"x".repeat(17), scores);
-        assert_eq!(cache.get(ClassifyScope::Gate, &"x".repeat(17)), None);
-        // Overflowing the entry cap clears rather than growing unbounded:
-        // "text"+"a" fill the cap, inserting "b" clears them both.
-        cache.insert(ClassifyScope::Gate, "a", scores);
-        cache.insert(ClassifyScope::Gate, "b", scores);
-        assert_eq!(cache.get(ClassifyScope::Gate, "text"), None);
-        assert_eq!(cache.get(ClassifyScope::Gate, "a"), None);
-        assert_eq!(cache.get(ClassifyScope::Gate, "b"), Some(scores));
-        assert_eq!(cache.map.len(), 1);
-    }
-
     /// Scores derived from the state text itself, so fan-out can be checked
     /// per occurrence without caring which slot a unique landed in.
     fn marker_responder() -> Responder {
@@ -1005,28 +822,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validated_scores_reused_across_calls_but_not_across_scope() {
+    async fn every_call_reclassifies_no_cross_call_reuse() {
         let fake = FakeJev::start(Arc::new(|body| (200, envelope(clear_answers(body))))).await;
         let client = test_client(&fake.base_url);
-        let texts = vec!["same text".to_string()];
+        let texts = vec!["same text".to_string(), "same text".to_string()];
         client.classify(&texts).await.unwrap();
-        assert_eq!(fake.calls(), 1);
+        assert_eq!(fake.calls(), 1, "deduped within the call");
         client.classify(&texts).await.unwrap();
-        assert_eq!(fake.calls(), 1, "gate scope reuses the validated score");
+        assert_eq!(fake.calls(), 2, "a second call classifies again");
         match client.classify_crawl(&texts).await {
             CrawlClassify::Done(Ok(_)) => {}
-            other => panic!("crawl classifies in its own scope: {other:?}"),
+            other => panic!("crawl classifies: {other:?}"),
         }
-        assert_eq!(fake.calls(), 2, "crawl scope has its own cache entries");
-        match client.classify_crawl(&texts).await {
-            CrawlClassify::Done(Ok(_)) => {}
-            other => panic!("crawl reuses its own scope: {other:?}"),
-        }
-        assert_eq!(fake.calls(), 2);
+        assert_eq!(fake.calls(), 3, "the crawl path never reuses gate results");
     }
 
     #[tokio::test]
-    async fn successful_batch_reused_after_sibling_failure_and_call_fails_closed() {
+    async fn sibling_failure_fails_closed_and_retry_resends_every_unique() {
         // The BADBATCH batch fails its first two posts (the attempt plus its
         // one retry) and succeeds after; the GOOD batch succeeds at once.
         let bad_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1061,13 +873,12 @@ mod tests {
         assert_eq!(scores.len(), 2);
         assert_eq!(
             fake.calls(),
-            4,
-            "retry re-sends only the failed batch; the validated one is reused"
+            5,
+            "all-or-nothing: no partial reuse, the retry re-sends both batches"
         );
     }
-
     #[tokio::test]
-    async fn failed_batches_are_never_cached() {
+    async fn failed_batches_are_resent_on_every_call() {
         let fake = FakeJev::start(Arc::new(|_| (500, serde_json::json!({"error": "boom"})))).await;
         let client = test_client(&fake.base_url);
         let texts = vec!["x".to_string(), "x".to_string()];
@@ -1103,11 +914,16 @@ mod tests {
         client.classify(&texts).await.unwrap();
         eprintln!(
             "gatefast measurement: 2000 occurrences / 8 uniques, first={first:?}, \
-             cached={:?}, http_calls={}",
+             second={:?}, http_calls={} (one per call: 8 uniques each)",
             started.elapsed(),
             fake.calls()
         );
-        assert_eq!(fake.calls(), 1, "second pass is entirely cache hits");
+        assert_eq!(
+            fake.calls(),
+            2,
+            "one call per classify: 2000 occurrences collapse to 8 uniques, \
+             and nothing is reused across calls"
+        );
     }
 
     fn answer_for(question: &serde_json::Value, noul: f64, score: f64) -> serde_json::Value {
