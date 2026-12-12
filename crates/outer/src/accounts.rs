@@ -520,6 +520,7 @@ async fn transfer_app_to_heir(
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
     let moved = async {
         let now = chrono::Utc::now().timestamp();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let live: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM app_collaborator AS c \
               JOIN user AS u ON u.id = c.userId \
@@ -541,8 +542,12 @@ async fn transfer_app_to_heir(
             .execute(&mut *conn)
             .await?;
         // New owner from now on; already-charged usage rows keep the owner
-        // they were charged to.
-        crate::platform::usage::sync_project_owner_conn(&mut conn, app_id, now * 1000).await?;
+        // they were charged to. The owner sync sets the heir's owner-start
+        // cutoff at this instant (millisecond precision, inside this
+        // transaction): hosted usage windows starting before it are
+        // skipped by the feed consumer, never charged to the heir (see
+        // `platform::usage`).
+        crate::platform::usage::sync_project_owner_conn(&mut conn, app_id, now_ms, true).await?;
         sqlx::query("DELETE FROM app_collaborator WHERE app_id = ?1 AND userId = ?2")
             .bind(app_id)
             .bind(&heir.id)
@@ -841,7 +846,11 @@ pub async fn delete_account(
         .execute(deps.pool)
         .await?;
     // Account deletion is the only path that forgets metering: app deletion
-    // and transfer keep the charge with the owner who consumed it.
+    // and transfer keep the charge with the owner who consumed it. Nothing
+    // here retains the departing owner: the transferred app's registry row
+    // already names the heir plus their owner-start cutoff, and the feed
+    // consumer skips windows starting before that cutoff, so no erased (or
+    // never-delivered) pre-transfer record is re-created under the heir.
     sqlx::query("DELETE FROM app_usage_record WHERE owner_id = ?1")
         .bind(&id)
         .execute(deps.pool)

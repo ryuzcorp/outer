@@ -1270,6 +1270,191 @@ mod tests {
         assert_eq!(audit[0].1, "ok");
     }
 
+    /// The transfer itself records the heir's owner-start cutoff: the
+    /// in-transaction owner sync inside `transfer_app_to_heir` must run —
+    /// without it the cutoff stays 0 (or the registry row is erased with
+    /// the departing owner) and pre-transfer hosted usage would land on
+    /// the heir. Exercises the real `delete_account` path, not a helper.
+    #[tokio::test]
+    async fn delete_account_transfer_sets_the_heir_owner_start_cutoff() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let ana_key = api_key(&pool, &ana).await;
+        create_app_via_mcp(&app, &ana_key, "sharedapp").await;
+        let app_id: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'sharedapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        // Make it a hosted app with a registry row and one pre-transfer
+        // build already charged to Ana.
+        sqlx::query(
+            "UPDATE app SET platform = 'noite', noite_project_id = 'hosted-shared' \
+             WHERE id = ?1",
+        )
+        .bind(&app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO noite_project_owner \
+               (project_id, app_id, owner_id, updated_at, owner_since_ms) \
+             VALUES ('hosted-shared', ?1, ?2, 1, 0)",
+        )
+        .bind(&app_id)
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_usage_record \
+               (app_id, owner_id, project_id, kind, window, record_id, value, sampled_at, updated_at) \
+             VALUES (?1, ?2, 'hosted-shared', 'build_ms', '2020-01-01T00:00:00Z', \
+                     'build_ms:deploy:pre', 600000, NULL, 1)",
+        )
+        .bind(&app_id)
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at) \
+             VALUES (?1, 'bob@example.com', ?2, 1)",
+        )
+        .bind(&app_id)
+        .bind(&bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cookie = session_cookie(&pool, &ana).await;
+        let before_ms = chrono::Utc::now().timestamp_millis();
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        let after_ms = chrono::Utc::now().timestamp_millis();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([{"slug": "sharedapp", "heir_email": "bob@example.com"}])
+        );
+
+        // The registry row names the heir and the transfer instant as the
+        // owner-start cutoff — set by the in-transaction sync.
+        let (owner, since): (String, i64) = sqlx::query_as(
+            "SELECT owner_id, owner_since_ms FROM noite_project_owner \
+             WHERE project_id = 'hosted-shared'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(owner, bob);
+        assert!(
+            (before_ms..=after_ms).contains(&since),
+            "cutoff {since} is the transfer instant within [{before_ms}, {after_ms}]"
+        );
+        // Ana's charged row was erased with her account and nothing was
+        // re-created under Bob.
+        let ana_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record WHERE owner_id = ?1")
+                .bind(&ana)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let bob_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record WHERE owner_id = ?1")
+                .bind(&bob)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((ana_rows, bob_rows), (0, 0));
+    }
+
+    /// Absent-registry transfer: the app was provisioned hosted but no
+    /// sweep/provision sync ever wrote its registry row. The transfer's
+    /// in-transaction sync must still force the heir's cutoff on INSERT
+    /// (not leave it 0), or pre-transfer windows would charge the heir.
+    #[tokio::test]
+    async fn delete_account_transfer_without_registry_row_forces_the_cutoff() {
+        let (app, pool) = setup().await;
+        let ana = account(&pool, "ana@example.com").await;
+        let bob = account(&pool, "bob@example.com").await;
+        let ana_key = api_key(&pool, &ana).await;
+        create_app_via_mcp(&app, &ana_key, "sharedapp").await;
+        let app_id: String = sqlx::query_scalar("SELECT id FROM app WHERE slug = 'sharedapp'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE app SET platform = 'noite', noite_project_id = 'hosted-shared' \
+             WHERE id = ?1",
+        )
+        .bind(&app_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Deliberately no noite_project_owner row for hosted-shared.
+        sqlx::query(
+            "INSERT INTO app_collaborator (app_id, email, userId, added_at) \
+             VALUES (?1, 'bob@example.com', ?2, 1)",
+        )
+        .bind(&app_id)
+        .bind(&bob)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let cookie = session_cookie(&pool, &ana).await;
+        let before_ms = chrono::Utc::now().timestamp_millis();
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/account/delete",
+                Some(&cookie),
+                true,
+                serde_json::json!({"confirm": "ana@example.com"}),
+            ),
+        )
+        .await;
+        let after_ms = chrono::Utc::now().timestamp_millis();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["transferred_apps"],
+            serde_json::json!([{"slug": "sharedapp", "heir_email": "bob@example.com"}])
+        );
+        // The transfer created the registry row with the cutoff forced
+        // to the transfer instant (INSERT branch), under the heir, and
+        // the heir's own collaborator row was actually removed.
+        let (owner, since): (String, i64) = sqlx::query_as(
+            "SELECT owner_id, owner_since_ms FROM noite_project_owner \
+             WHERE project_id = 'hosted-shared'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(owner, bob);
+        assert!(
+            (before_ms..=after_ms).contains(&since),
+            "cutoff {since} is the transfer instant within [{before_ms}, {after_ms}]"
+        );
+        let heir_collabs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_collaborator WHERE app_id = ?1 AND userId = ?2",
+        )
+        .bind(&app_id)
+        .bind(&bob)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(heir_collabs, 0, "the heir's collaborator row was removed");
+    }
+
     #[tokio::test]
     async fn delete_account_skips_banned_heir_but_keeps_expired_ban_heir() {
         let (app, pool) = setup().await;
