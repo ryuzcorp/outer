@@ -420,15 +420,11 @@ fn verify_link_token(domain: &[u8], sign_key: &[u8], token: &str, now_secs: i64)
 }
 
 /// What a webhook call needs beyond the pool: the mailer for past-due mail,
-/// billing for the upgrade links that mail carries, and the edge handles
-/// the downgrade path strips Pro extras through (SaaS hostnames, cache
-/// purges, app-host names).
+/// billing for the upgrade links that mail carries.
 pub struct WebhookCtx<'a> {
     pub pool: &'a SqlitePool,
     pub sender: &'a EmailSender,
     pub billing: &'a BillingState,
-    pub saas: Option<crate::cloudflare::CustomHostnames>,
-    pub purge: Option<crate::cloudflare::CachePurge>,
     pub apps_domain: String,
 }
 
@@ -760,15 +756,13 @@ pub async fn resolve_duplicate_subscription(
 /// inserter blocks on the first's write lock, then sees the row and
 /// returns `Duplicate`.
 ///
-/// Side effects outside the database (Cloudflare hostname deletes, edge
-/// purges, the day-0 past-due mail; fleet stops ride the route after
-/// `Applied`) run only after the commit, so they never fire for a
-/// rolled-back transition and never twice for one event. They are all
-/// best-effort (`warn`, never `Err` — the precedent is the day-0 mail and
-/// the downgrade domain strip's warn-only deferral): a 5xx therefore always
-/// means nothing was applied and no side effect ran, and the retry
-/// re-runs the full transition including its side effects.
-/// Checkout objects carry the account id from the session; the rest resolve
+/// Side effects outside the database (the day-0 past-due mail; fleet
+/// stops ride the route after `Applied`) run only after the commit, so
+/// they never fire for a rolled-back transition and never twice for one
+/// event. They are best-effort (`warn`, never `Err` — the precedent is
+/// the day-0 mail): a 5xx therefore always means nothing was applied
+/// and no side effect ran, and the retry re-runs the full transition
+/// including its side effects.
 /// through the stored customer/subscription ids. `checkout_subscription` is
 /// the live subscription the route refetched for the checkout (session
 /// payloads never carry line items); `None` fails the upgrade closed.
@@ -846,14 +840,7 @@ pub async fn apply_event(
     };
     tx.commit().await?;
     pending
-        .run_after_commit(
-            ctx.pool,
-            ctx.saas.as_ref(),
-            ctx.purge.as_ref(),
-            ctx.sender,
-            ctx.billing,
-            now_secs,
-        )
+        .run_after_commit(ctx.sender, ctx.billing, now_secs)
         .await;
     Ok(ApplyOutcome::Applied {
         account_id: transition.account_id,
@@ -865,40 +852,12 @@ pub async fn apply_event(
 /// Collected inside the transaction, executed after the commit.
 #[derive(Default)]
 struct PendingEffects {
-    /// Native apps whose custom domains must be stripped through the
-    /// per-domain intent admission. The rows stay in place until the strip
-    /// settles, so a failure is a deferral, not an unledgered delete.
-    domain_strips: Vec<String>,
-    /// Edge hosts to purge (app hosts).
-    purges: Vec<String>,
     /// Day-0 past-due mail: `(account_id, email)`.
     past_due_mail: Option<(String, String)>,
 }
 
 impl PendingEffects {
-    async fn run_after_commit(
-        &self,
-        pool: &sqlx::SqlitePool,
-        saas: Option<&crate::cloudflare::CustomHostnames>,
-        purge: Option<&crate::cloudflare::CachePurge>,
-        sender: &EmailSender,
-        billing: &BillingState,
-        now_secs: i64,
-    ) {
-        for app_id in &self.domain_strips {
-            if let Err(err) =
-                crate::apps::domains::strip_domains_for_demotion(pool, saas, purge, app_id).await
-            {
-                tracing::warn!(
-                    app = %app_id,
-                    error = %format!("{err:#}"),
-                    "stripe webhook: custom-domain downgrade deferred; row and claim retained"
-                );
-            }
-        }
-        for host in &self.purges {
-            crate::cloudflare::purge_host_cache(purge, host).await;
-        }
+    async fn run_after_commit(&self, sender: &EmailSender, billing: &BillingState, now_secs: i64) {
         if let Some((account_id, email)) = &self.past_due_mail {
             // Day-0 mail (spec §14.2): the send may fail and the plan
             // change stands, like the collaborator invite.
@@ -1633,8 +1592,7 @@ async fn apply_payment_failed(
 /// retention. The subscription link clears, the customer id stays for
 /// resubscribe and the portal. `expected_sub` guards against a stale
 /// event clobbering a newer subscription: skip when the row names a
-/// different subscription. Owns its transaction and runs the Cloudflare
-/// deletes and edge purges after the commit; the webhook path calls
+/// different subscription. Owns its transaction; the webhook path calls
 /// `plan_downgrade` inside the event transaction instead. Returns the
 /// stopped slugs so the caller can stop their fleets.
 pub async fn downgrade_account(
@@ -1656,26 +1614,21 @@ pub async fn downgrade_account(
     .await?;
     tx.commit().await?;
     pending
-        .run_after_commit(
-            ctx.pool,
-            ctx.saas.as_ref(),
-            ctx.purge.as_ref(),
-            ctx.sender,
-            ctx.billing,
-            now_secs,
-        )
+        .run_after_commit(ctx.sender, ctx.billing, now_secs)
         .await;
     Ok(stopped)
 }
 
 /// The database half of a downgrade: every row change lands in the
-/// caller's transaction and every outside call is collected into
-/// `pending` for after the commit. See `apply_event` for why the split
-/// matters (a failed apply must leave no event row and run nothing).
+/// caller's transaction. Hosted domain demotion rides the same
+/// transaction (`mark_owner` below); the policy reconcile performs the
+/// Noite-side claim removal after the commit. See `apply_event` for why
+/// the split matters (a failed apply must leave no event row and run
+/// nothing).
 async fn plan_downgrade(
     conn: &mut sqlx::SqliteConnection,
-    pending: &mut PendingEffects,
-    apps_domain: &str,
+    _pending: &mut PendingEffects,
+    _apps_domain: &str,
     account_id: &str,
     expected_sub: Option<&str>,
     now_secs: i64,
@@ -1703,47 +1656,27 @@ async fn plan_downgrade(
     .bind(account_id)
     .execute(&mut *conn)
     .await?;
-    // Custom domains are not deleted inside the Stripe transaction. The
-    // rows stay in place and the post-commit strip goes through the normal
-    // per-domain intent admission; a failure is a warn-only deferral (the
-    // row and Cloudflare claim remain, fail-closed) instead of an
-    // unledgered remote delete after a committed row drop.
     #[derive(sqlx::FromRow)]
     struct ProApp {
         id: String,
-        slug: String,
         visibility: String,
-        platform: String,
     }
     // Oldest-first by creation time; `id` is a random UUID, so same-
     // millisecond apps tie on both — `rowid` breaks the tie by insertion
     // order, keeping the kept/stopped split stable.
     let apps: Vec<ProApp> = sqlx::query_as(
-        "SELECT id, slug, visibility, platform FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC, rowid ASC",
+        "SELECT id, visibility FROM app WHERE owner_id = ?1 ORDER BY created_at ASC, id ASC, rowid ASC",
     )
     .bind(account_id)
     .fetch_all(&mut *conn)
     .await?;
     for app in &apps {
-        if app.platform == "native" {
-            let has_domain: Option<i64> =
-                sqlx::query_scalar("SELECT 1 FROM app_domain WHERE app_id = ?1 LIMIT 1")
-                    .bind(&app.id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if has_domain.is_some() {
-                pending.domain_strips.push(app.id.clone());
-            }
-        }
         if app.visibility == crate::apps::Visibility::Public.as_str() {
             // `unlisted` is never gated, so the plan argument is inert.
             sqlx::query("UPDATE app SET visibility = 'unlisted' WHERE id = ?1")
                 .bind(&app.id)
                 .execute(&mut *conn)
                 .await?;
-            if app.platform == "native" {
-                pending.purges.push(format!("{}.{}", app.slug, apps_domain));
-            }
         }
     }
     #[derive(sqlx::FromRow)]
@@ -1799,13 +1732,6 @@ async fn plan_downgrade(
         if app.desired_state != "running" {
             continue;
         }
-        // The stopped page is `no-store`, but the edge may still hold the
-        // app's cached content: purge its host (a public app's host was
-        // already queued above; keep one per host).
-        let host = format!("{}.{}", app.slug, apps_domain);
-        if app.platform == "native" && !pending.purges.contains(&host) {
-            pending.purges.push(host);
-        }
         // Only a native app has a local fleet to stop. A hosted app's state
         // is pushed by the hosted policy reconcile below.
         if app.platform == "native" {
@@ -1853,10 +1779,6 @@ pub async fn run_grace_sweep(
                 pool,
                 sender,
                 billing,
-                saas: crate::cloudflare::CustomHostnames::from_purge(
-                    delete_cfg.cache_purge.as_ref(),
-                ),
-                purge: delete_cfg.cache_purge.clone(),
                 apps_domain: delete_cfg.apps_domain.clone(),
             };
             downgrade_account(&ctx, &user.id, None, now_secs).await?;
@@ -2014,8 +1936,6 @@ mod tests {
             pool,
             sender,
             billing,
-            saas: None,
-            purge: None,
             apps_domain: "outer.now".to_string(),
         }
     }
@@ -2024,7 +1944,6 @@ mod tests {
         crate::apps::delete::DeleteConfig {
             data_dir,
             apps_domain: "outer.now".to_string(),
-            cache_purge: None,
         }
     }
 
@@ -3265,23 +3184,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downgrade_strips_domains_and_public_visibility() {
+    async fn downgrade_unlists_public_apps() {
         let pool = pool().await;
         let (sender, _) = capture();
         let billing = enabled_billing();
         seed_pro_with_apps(&pool).await;
-        // `new` is public with a custom hostname; `old` is unlisted.
+        // `new` is public; `old` is unlisted.
         sqlx::query("UPDATE app SET visibility = 'public' WHERE id = 'app2'")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
-             VALUES ('shop.example.com', 'app2', 'ch_1', 'active', 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
         let object = serde_json::json!({"id": "sub_1", "customer": "cus_1", "status": "canceled"});
         let outcome = apply(
             &pool,
@@ -3306,11 +3218,6 @@ mod tests {
             ("running".to_string(), "unlisted".to_string(), None, None),
             "the second kept app stays live; public still goes back to unlisted"
         );
-        let domains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_domain")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(domains, 0, "the downgrade deletes the custom hostname");
     }
 
     #[tokio::test]
@@ -3389,56 +3296,6 @@ mod tests {
             ("stopped".to_string(), "unlisted".to_string(), None, None),
             "an operator stop keeps its NULL stamp, so the day-30 purge skips it"
         );
-    }
-
-    #[tokio::test]
-    async fn downgrade_deletes_the_hostname_at_cloudflare() {
-        let pool = pool().await;
-        let (sender, _) = capture();
-        let billing = enabled_billing();
-        seed_pro_with_apps(&pool).await;
-        sqlx::query(
-            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
-             VALUES ('shop.example.com', 'app1', 'ch_9', 'active', 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
-        let ctx = WebhookCtx {
-            pool: &pool,
-            sender: &sender,
-            billing: &billing,
-            saas: Some(fake.cf()),
-            purge: None,
-            apps_domain: "outer.now".to_string(),
-        };
-        let object = serde_json::json!({"id": "sub_1", "customer": "cus_1"});
-        let outcome = apply_event(
-            &ctx,
-            "evt_22",
-            "customer.subscription.deleted",
-            &object,
-            None,
-            None,
-            NOW,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(outcome, ApplyOutcome::Applied { .. }),
-            "expected applied, got {outcome:?}"
-        );
-        assert_eq!(
-            fake.calls("DELETE").len(),
-            1,
-            "the SaaS hostname delete goes out on downgrade, same as remove_domain"
-        );
-        let domains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_domain")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(domains, 0);
     }
 
     fn retention_deps(
@@ -3913,48 +3770,6 @@ mod tests {
         assert_eq!(
             crate::apps::serving::decide(&app),
             crate::apps::serving::Serving::Stopped(crate::apps::serving::StopCause::Operator)
-        );
-    }
-
-    #[tokio::test]
-    async fn downgrade_purges_the_stopped_apps_host() {
-        let pool = pool().await;
-        let (sender, _) = capture();
-        let billing = enabled_billing();
-        seed_pro_with_apps(&pool).await;
-        let fake = crate::cloudflare::fake::FakePurge::start().await;
-        let purge = crate::cloudflare::CachePurge::new("zone-1".to_string(), "token-1".to_string())
-            .with_api_base(fake.base_url.clone());
-        let ctx = WebhookCtx {
-            pool: &pool,
-            sender: &sender,
-            billing: &billing,
-            saas: None,
-            purge: Some(purge),
-            apps_domain: "outer.now".to_string(),
-        };
-        let object = serde_json::json!({"id": "sub_1", "customer": "cus_1", "status": "canceled"});
-        let outcome = apply_event(
-            &ctx,
-            "evt_purge",
-            "customer.subscription.deleted",
-            &object,
-            None,
-            None,
-            NOW,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(outcome, ApplyOutcome::Applied { stopped, .. } if stopped == vec!["newer".to_string()])
-        );
-        // The stopped app's host is purged even though it is unlisted and
-        // has no custom hostname.
-        assert_eq!(fake.wait_for(1, std::time::Duration::from_secs(5)).await, 1);
-        let requests = fake.requests.lock().unwrap();
-        assert_eq!(
-            requests[0].body,
-            serde_json::json!({"hosts": ["newer.outer.now"]})
         );
     }
 

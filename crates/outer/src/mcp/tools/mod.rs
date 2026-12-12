@@ -1242,7 +1242,6 @@ async fn run_deploy_inner(
         let crawl_jev = state.jev.clone();
         let crawl_cfg = state.crawl.clone();
         let crawl_apps_domain = state.apps_domain.clone();
-        let crawl_purge = state.delete_cfg.cache_purge.clone();
         let crawl_hosted = state.hosted_crawl.clone();
         let preview = kind.is_preview();
         tokio::spawn(async move {
@@ -1268,7 +1267,6 @@ async fn run_deploy_inner(
                 crawl_jev,
                 crawl_cfg,
                 crawl_apps_domain,
-                crawl_purge,
                 crawl_hosted,
             )
             .await;
@@ -1299,7 +1297,6 @@ async fn run_deploy_inner(
             state.jev.clone(),
             state.crawl.clone(),
             state.apps_domain.clone(),
-            state.delete_cfg.cache_purge.clone(),
             state.hosted_crawl.clone(),
         )
         .await;
@@ -1339,7 +1336,6 @@ async fn deploy_followup(
     jev: Option<crate::moderation::JevClient>,
     cfg: crate::config::CrawlConfig,
     apps_domain: String,
-    purge: Option<crate::cloudflare::CachePurge>,
     hosted: Option<crate::moderation::crawl::HostedCrawl>,
 ) {
     if info.status == "failed" {
@@ -1394,7 +1390,6 @@ async fn deploy_followup(
                 let deps = crate::moderation::crawl::EffectDeps {
                     sender: sender.clone(),
                     apps_domain,
-                    purge,
                 };
                 crate::moderation::crawl::apply_effects(&deps, &app, &effects).await;
             }

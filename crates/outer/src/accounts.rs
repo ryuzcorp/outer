@@ -642,28 +642,6 @@ async fn transfer_app_to_heir(
             )
             .await;
         }
-        if platform == "native" {
-            let custom = crate::cloudflare::CustomHostnames::from_purge(
-                deps.delete_cfg.cache_purge.as_ref(),
-            );
-            // A transfer is a plan demotion, not a purge: the per-domain
-            // intent admission refuses while the app is moving and leaves
-            // every row and claim for a later retry.
-            if let Err(err) = crate::apps::domains::strip_domains_for_demotion(
-                deps.pool,
-                custom.as_ref(),
-                deps.delete_cfg.cache_purge.as_ref(),
-                app_id,
-            )
-            .await
-            {
-                tracing::warn!(
-                    app = %app_id,
-                    error = %format!("{err:#}"),
-                    "custom-domain demotion deferred; row and claim retained"
-                );
-            }
-        }
     }
     if platform == "noite" {
         // No local fleet, cache or Cloudflare claim exists for a hosted
@@ -671,12 +649,6 @@ async fn transfer_app_to_heir(
         // owner is Free, Free limits, suspended state when over the cap)
         // travels, and the edge denies while it is pending.
         crate::platform::policy::mark_pool(deps.pool, app_id, free, now_ms).await?;
-    } else if over || free {
-        crate::cloudflare::purge_host_cache(
-            deps.delete_cfg.cache_purge.as_ref(),
-            &format!("{slug}.{}", deps.delete_cfg.apps_domain),
-        )
-        .await;
     }
     let stopped = over;
     let subject = format!("You now own {slug} on Outer");

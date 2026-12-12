@@ -734,43 +734,6 @@ pub fn retry_minutes(retry_after_secs: u64) -> u64 {
     retry_after_secs.div_ceil(60).max(1)
 }
 
-/// Edge hosts serving `app`: the live host, its preview host, and every
-/// `active` custom domain. Purged whenever the gate changes, so nothing
-/// cached before the lock (or unlock) survives it.
-pub async fn gate_hosts(
-    pool: &SqlitePool,
-    apps_domain: &str,
-    app_id: &str,
-    slug: &str,
-) -> Vec<String> {
-    let mut hosts = vec![
-        format!("{slug}.{apps_domain}"),
-        format!(
-            "{slug}{}.{apps_domain}",
-            crate::preview::PREVIEW_HOST_SUFFIX
-        ),
-    ];
-    hosts.extend(crate::apps::domains::active_hosts(pool, app_id).await);
-    hosts
-}
-
-/// Purge every host serving the app after a gate change, detached: a slow
-/// Cloudflare never holds up the `set_access` response. `None` skips at
-/// debug (localhost dev without `CLOUDFLARE_ZONE_ID`).
-pub fn spawn_gate_purge(
-    purge: Option<crate::cloudflare::CachePurge>,
-    pool: SqlitePool,
-    apps_domain: String,
-    app_id: String,
-    slug: String,
-) {
-    tokio::spawn(async move {
-        for host in gate_hosts(&pool, &apps_domain, &app_id, &slug).await {
-            crate::cloudflare::purge_host_cache(purge.as_ref(), &host).await;
-        }
-    });
-}
-
 /// Record one failed unlock on both budgets (the IP row only when the client
 /// IP is known). Called for wrong secrets only, never for successes.
 pub async fn record_failure(
@@ -1206,60 +1169,5 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
-    }
-
-    /// The gate-change purge evicts the live host, the preview host and
-    /// every active custom domain through the deploy pipeline's detached
-    /// edge-purge mechanism.
-    #[tokio::test]
-    async fn gate_purge_covers_every_serving_host() {
-        let pool = crate::auth::test_support::test_pool().await;
-        sqlx::query(
-            "INSERT INTO user (id, email, lastActiveAt, createdAt, updatedAt) \
-             VALUES ('u1', 'o@example.com', 0, 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, visibility, \
-             last_activity_at, created_at) \
-             VALUES ('app1', 'grocery', 'u1', 200001, 21001, 31001, 'public', 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO app_domain (hostname, app_id, cf_custom_hostname_id, status, created_at) \
-             VALUES ('shop.example.com', 'app1', 'cf-1', 'active', 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        let fake = crate::cloudflare::fake::FakePurge::start().await;
-        let purge = crate::cloudflare::CachePurge::new("zone-1".to_string(), "token-1".to_string())
-            .with_api_base(fake.base_url.clone());
-        spawn_gate_purge(
-            Some(purge),
-            pool,
-            "outer.test".to_string(),
-            "app1".to_string(),
-            "grocery".to_string(),
-        );
-        assert_eq!(fake.wait_for(3, std::time::Duration::from_secs(5)).await, 3);
-        let recorded = fake.requests.lock().unwrap();
-        let mut hosts: Vec<_> = recorded
-            .iter()
-            .map(|r| r.body["hosts"][0].as_str().unwrap().to_string())
-            .collect();
-        hosts.sort();
-        assert_eq!(
-            hosts,
-            vec![
-                "grocery--preview.outer.test".to_string(),
-                "grocery.outer.test".to_string(),
-                "shop.example.com".to_string(),
-            ]
-        );
     }
 }

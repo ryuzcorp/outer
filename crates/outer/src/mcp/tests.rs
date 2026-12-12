@@ -2886,23 +2886,18 @@ async fn agent_action_pagination_prune_and_delete_cascade() {
     assert_eq!(left, 0);
 }
 
-/// `X-Robots-Tag` and `/robots.txt` change with visibility and the edge
-/// caches them: flipping visibility purges the app's host.
+/// Flipping visibility on a hosted app lands locally and through the
+/// hosted settings path. There is no Outer-side edge purge: Noite owns
+/// its edge cache and purges on the policy reconcile.
 #[tokio::test]
-async fn set_visibility_purges_the_app_host() {
-    let (mut state, _) = setup().await;
-    let fake = crate::cloudflare::fake::FakePurge::start().await;
-    state.delete_cfg.cache_purge = Some(
-        crate::cloudflare::CachePurge::new("zone-1".to_string(), "token-1".to_string())
-            .with_api_base(fake.base_url.clone()),
-    );
+async fn set_visibility_applies_to_the_hosted_app() {
+    let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
     sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
         .execute(&state.pool)
         .await
         .unwrap();
-    let before = fake.calls();
     let (_, out) = call(
         &state,
         Some(&ana),
@@ -2911,10 +2906,12 @@ async fn set_visibility_purges_the_app_host() {
     )
     .await;
     assert!(out.get("result").is_some(), "{out}");
-    assert_eq!(fake.calls(), before + 1);
-    let requests = fake.requests.lock().unwrap();
-    let host = format!("groceries.{}", state.delete_cfg.apps_domain);
-    assert_eq!(requests.last().unwrap().body["hosts"][0], host);
+    let visibility: String =
+        sqlx::query_scalar("SELECT visibility FROM app WHERE slug = 'groceries'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(visibility, "public");
 }
 
 #[tokio::test]
@@ -5118,26 +5115,15 @@ async fn rename_app_waits_for_the_deploy_lock() {
     );
 }
 
-/// Point `state`'s zone client at the SaaS fake, so custom-hostname calls
-/// never touch the network.
-fn point_zone_at_fake(state: &mut McpState, fake: &crate::cloudflare::fake_saas::FakeSaaS) {
-    state.delete_cfg.cache_purge = Some(
-        crate::cloudflare::CachePurge::new("zone-1".to_string(), "token-1".to_string())
-            .with_api_base(fake.base_url.clone()),
-    );
-}
-
-/// The `add_domain` tool against the scripted Cloudflare for SaaS fake:
-/// the Pro gate, hostname validation, and the pending → active → removed
-/// flow with the DNS setup in the summary.
+/// The `set_domain` tool against the hosted Noite stub: the Pro gate,
+/// hostname validation, and the pending → active → removed flow with
+/// the DNS setup in the summary.
 #[tokio::test]
 async fn add_list_remove_domain_round_trip() {
-    let (mut state, _) = setup().await;
-    let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
-    point_zone_at_fake(&mut state, &fake);
+    let (state, _) = setup().await;
     let token = pro_app(&state, "ana@example.com", "groceries").await;
     let project_id = hosted_project_id(&state, "groceries").await;
-    // Free callers never reach Cloudflare.
+    // Free callers are refused before any hosted claim is made.
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &bob, "deli").await;
     let (_, body) = call(
@@ -5158,7 +5144,6 @@ async fn add_list_remove_domain_round_trip() {
     );
     assert_eq!(err["plans_url"], plans_url(&state));
     assert!(err.get("upgrade_url").is_none(), "{err}");
-    assert!(fake.calls("POST").is_empty(), "Pro gate fires first");
     // Bad hostnames are the caller's bug, before any app checks.
     let (_, body) = call(
         &state,
@@ -5205,12 +5190,7 @@ async fn add_list_remove_domain_round_trip() {
     )
     .await;
     assert_eq!(is_error(&body)["error"], "invalid_argument");
-    assert_eq!(
-        fake.calls("POST").len(),
-        0,
-        "hosted adds never dial Cloudflare"
-    );
-    // The domain include refreshes live: still pending until Cloudflare finishes.
+    // The domain include refreshes live: still pending until Noite verifies.
     let (_, body) = call(
         &state,
         Some(&token),
@@ -5237,8 +5217,8 @@ async fn add_list_remove_domain_round_trip() {
         result(&body)["structuredContent"]["domain"]["domains"][0]["status"],
         "active"
     );
-    // Removal drops the row and deletes the Cloudflare hostname. A wrong
-    // hostname is refused first, without touching anything.
+    // Removal drops the hosted claim. A wrong hostname is refused
+    // first, without touching anything.
     let (_, body) = call(
         &state,
         Some(&token),
@@ -5247,7 +5227,6 @@ async fn add_list_remove_domain_round_trip() {
     )
     .await;
     assert_eq!(is_error(&body)["error"], "invalid_argument");
-    assert!(fake.calls("DELETE").is_empty());
     let (_, body) = call(
         &state,
         Some(&token),
@@ -5258,11 +5237,6 @@ async fn add_list_remove_domain_round_trip() {
     assert_eq!(
         result(&body)["structuredContent"]["removed"],
         "shop.example.com"
-    );
-    assert_eq!(
-        fake.calls("DELETE").len(),
-        0,
-        "hosted removes go through the stub"
     );
     let (_, body) = call(
         &state,
@@ -5313,13 +5287,11 @@ async fn set_domain_absent_hostname_is_invalid_argument() {
     assert_eq!(err["message"], "pass hostname to add, null to remove");
 }
 
-/// Deleting an app removes its domain at Cloudflare too (spec §7.7): the
-/// row goes and the DELETE reaches the fake.
+/// Deleting an app removes its hosted project (domain claim included):
+/// the project goes at Noite and no local domain row remains.
 #[tokio::test]
 async fn delete_app_removes_the_custom_hostname() {
-    let (mut state, _) = setup().await;
-    let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
-    point_zone_at_fake(&mut state, &fake);
+    let (state, _) = setup().await;
     let token = pro_app(&state, "ana@example.com", "groceries").await;
     let (_, body) = call(
         &state,
@@ -5352,14 +5324,12 @@ async fn delete_app_removes_the_custom_hostname() {
     assert_eq!(count, 0);
 }
 
-/// The console account-deletion domain path deletes owned apps through the
-/// `delete_app` path, so their custom hostnames go at Cloudflare too —
-/// not just the local rows. (MCP no longer offers account deletion.)
+/// The console account-deletion domain path deletes owned apps through
+/// the `delete_app` path, so their hosted projects (domain claims
+/// included) go at Noite too. (MCP no longer offers account deletion.)
 #[tokio::test]
 async fn delete_account_removes_custom_hostnames() {
-    let (mut state, _) = setup().await;
-    let fake = crate::cloudflare::fake_saas::FakeSaaS::start().await;
-    point_zone_at_fake(&mut state, &fake);
+    let (state, _) = setup().await;
     let token = pro_app(&state, "ana@example.com", "groceries").await;
     let (_, body) = call(
         &state,

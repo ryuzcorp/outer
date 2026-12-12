@@ -307,7 +307,6 @@ impl McpState {
             delete_cfg: crate::apps::delete::DeleteConfig {
                 data_dir: data_dir.clone(),
                 apps_domain: "outer.localhost".to_string(),
-                cache_purge: None,
             },
             noite: {
                 let stub = crate::platform::noite_stub::spawn_sync();

@@ -1121,7 +1121,7 @@ mod tests {
 
     /// A loopback double for `api.stripe.com`: records the request line,
     /// auth/version headers and raw form body, then answers the canned
-    /// session JSON. Same posture as the Cloudflare `FakePurge`.
+    /// session JSON, like the loopback fakes elsewhere in this codebase.
     struct RecordedCall {
         path: String,
         auth: Option<String>,

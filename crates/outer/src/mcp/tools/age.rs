@@ -26,20 +26,9 @@ pub(crate) async fn apply_adults_only(
     ctx: &Ctx<'_>,
 ) -> Result<Value, ToolError> {
     let app = owner_app(ctx, &input.app).await?;
-    let changed = crate::age::set_adults_only(&ctx.state.pool, &app.id, input.adults_only)
+    let _changed = crate::age::set_adults_only(&ctx.state.pool, &app.id, input.adults_only)
         .await
         .map_err(internal)?;
-    // A real change evicts anything cached before the flag flipped: the
-    // live host, the preview host and every active custom domain.
-    if changed {
-        crate::access::spawn_gate_purge(
-            ctx.state.delete_cfg.cache_purge.clone(),
-            ctx.state.pool.clone(),
-            ctx.state.delete_cfg.apps_domain.clone(),
-            app.id.clone(),
-            app.slug.clone(),
-        );
-    }
     let summary = if input.adults_only {
         format!(
             "{} is now adults-only (18+): visitors confirm their age before the app serves them.",

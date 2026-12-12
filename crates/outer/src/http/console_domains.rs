@@ -1,13 +1,12 @@
 //! Console custom domains (spec §7.7, §13.1): the Settings → Custom
-//! domain card reads and mutates through here, calling the SAME domain
-//! functions as the MCP `add_domain` / `remove_domain` / `list_domains`
-//! tools (same Pro gate, same validation, same messages).
+//! domain card reads and mutates through here, calling the hosted
+//! claim flow in [`crate::platform::settings`] (same Pro gate, same
+//! validation, same messages as the MCP `set_domain` tool).
 //!
 //! - `GET /api/console/apps/{slug}/domains`: `{plan, role, domains: [...]}`.
-//!   Live-refreshes from Cloudflare when reachable, else the stored row.
 //! - `POST .../domains {hostname}`: add. Audited as `add_domain`.
-//! - `POST .../domains/refresh`: re-read from Cloudflare (user-initiated
-//!   sync, not audited: it changes no user state).
+//! - `POST .../domains/refresh`: re-check the claim with Noite (not
+//!   audited: it changes no user state beyond the claim itself).
 //! - `DELETE .../domains`: remove. Audited as `remove_domain`.
 //!
 //! Every endpoint needs the session cookie + `Sec-Fetch-Site: same-origin`
@@ -55,10 +54,6 @@ fn domain_json(view: &domains::DomainView) -> serde_json::Value {
         "cname_target": view.cname_target,
         "txt_records": view.txt_records.iter().map(|r| json!({"name": r.name, "value": r.value})).collect::<Vec<_>>(),
     })
-}
-
-fn cf(state: &super::AppState) -> Option<crate::cloudflare::CustomHostnames> {
-    crate::cloudflare::CustomHostnames::from_purge(state.mcp.delete_cfg.cache_purge.as_ref())
 }
 
 /// The session plus the visible app, plus the explicit owner check: custom
@@ -153,7 +148,7 @@ async fn api_list(
     .await
     .unwrap_or_else(|_| "free".to_string());
     // Hosted apps read the claim list from Noite (with the TXT token the
-    // instance bearer may see); native apps keep the Cloudflare refresh.
+    // instance bearer may see).
     let hosted = match settings::for_app(&state.mcp, &app) {
         Ok(hosted) => hosted,
         Err(err) => return super::console_actions::tool_response(&platform_err(err)),
@@ -170,34 +165,9 @@ async fn api_list(
             Err(err) => super::console_actions::tool_response(&platform_err(err)),
         };
     }
-    // Live state when Cloudflare answers; the stored row when it doesn't.
-    // A missing domain is `{domains: []}`, never a 404: the card shows the
-    // empty state with the add form.
-    let view = match domains::refresh_domain(
-        &state.mcp.pool,
-        cf(&state).as_ref(),
-        &state.mcp.domain,
-        &app,
-    )
-    .await
-    {
-        Ok(view) => Some(view),
-        Err(domains::DomainError::NotFound(_, _)) => None,
-        Err(domains::DomainError::Unavailable(_)) => {
-            domains::list_domains(&state.mcp.pool, &state.mcp.domain, &app)
-                .await
-                .map(|mut v| v.pop())
-                .unwrap_or(None)
-        }
-        Err(err) => {
-            return super::console_actions::tool_response(&crate::mcp::tools::domains::tool_error(
-                err,
-                &state.mcp.plans_url(),
-            ));
-        }
-    };
-    let out: Vec<serde_json::Value> = view.iter().map(domain_json).collect();
-    super::console::ok_json(json!({"plan": plan, "role": "owner", "domains": out}))
+    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+        "the native backend was removed",
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -325,42 +295,9 @@ async fn api_add(
             ),
         };
     }
-    let outcome = domains::add_domain(
-        &state.mcp.pool,
-        cf(&state).as_ref(),
-        &state.mcp.domain,
-        &state.mcp.apps_domain,
-        &plan,
-        &app,
-        &hostname,
-    )
-    .await;
-    // Audited like the MCP tool (client "Console": both ids NULL).
-    let (outcome_str, error_code) = match &outcome {
-        Ok(_) => ("ok", None),
-        Err(err) => ("error", Some(err.code())),
-    };
-    if let Err(res) = audit(
-        &state.mcp.pool,
-        &account,
-        &app,
-        "set_domain",
-        &super::console::audit_summary(&account, &format!("add_domain {hostname}"), admin),
-        (outcome_str, error_code),
-        started,
-        admin,
-    )
-    .await
-    {
-        return *res;
-    }
-    match outcome {
-        Ok(view) => super::console::ok_json(json!({"domain": domain_json(&view)})),
-        Err(err) => super::console_actions::tool_response(&crate::mcp::tools::domains::tool_error(
-            err,
-            &state.mcp.plans_url(),
-        )),
-    }
+    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+        "the native backend was removed",
+    ))
 }
 
 async fn api_refresh(
@@ -421,23 +358,9 @@ async fn api_refresh(
             Err(err) => super::console_actions::tool_response(&platform_err(err)),
         };
     }
-    match domains::refresh_domain(
-        &state.mcp.pool,
-        cf(&state).as_ref(),
-        &state.mcp.domain,
-        &app,
-    )
-    .await
-    {
-        Ok(view) => super::console::ok_json(json!({"domain": domain_json(&view)})),
-        Err(domains::DomainError::NotFound(_, _)) => {
-            super::console::ok_json(json!({"domain": serde_json::Value::Null}))
-        }
-        Err(err) => super::console_actions::tool_response(&crate::mcp::tools::domains::tool_error(
-            err,
-            &state.mcp.plans_url(),
-        )),
-    }
+    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+        "the native backend was removed",
+    ))
 }
 
 async fn api_remove(
@@ -504,37 +427,7 @@ async fn api_remove(
             ),
         };
     }
-    let outcome = domains::remove_domain(
-        &state.mcp.pool,
-        cf(&state).as_ref(),
-        state.mcp.delete_cfg.cache_purge.as_ref(),
-        &app,
-        None,
-    )
-    .await;
-    let (outcome_str, error_code) = match &outcome {
-        Ok(_) => ("ok", None),
-        Err(err) => ("error", Some(err.code())),
-    };
-    if let Err(res) = audit(
-        &state.mcp.pool,
-        &account,
-        &app,
-        "set_domain",
-        &super::console::audit_summary(&account, "set_domain", admin),
-        (outcome_str, error_code),
-        started,
-        admin,
-    )
-    .await
-    {
-        return *res;
-    }
-    match outcome {
-        Ok(hostname) => super::console::ok_json(json!({"removed": hostname})),
-        Err(err) => super::console_actions::tool_response(&crate::mcp::tools::domains::tool_error(
-            err,
-            &state.mcp.plans_url(),
-        )),
-    }
+    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+        "the native backend was removed",
+    ))
 }

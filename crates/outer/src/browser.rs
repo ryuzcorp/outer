@@ -382,7 +382,7 @@ fn parse_jpeg_screenshot(encoded: &str) -> Result<Vec<u8>, RenderError> {
 pub(crate) mod fake {
     //! A hand-rolled Browser Rendering stand-in on 127.0.0.1: records
     //! each request body, answers the programmed status + JSON. No
-    //! network, following `cloudflare::fake_saas`.
+    //! network, like the other hand-rolled local fakes.
     use std::sync::{Arc, Mutex};
 
     pub(crate) struct FakeRender {

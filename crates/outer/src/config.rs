@@ -41,7 +41,7 @@ impl std::fmt::Debug for R2Config {
 }
 
 /// Cloudflare account credentials shared by the Jev moderation client,
-/// the email sender, browser rendering and the cache purge
+/// the email sender and browser rendering
 /// (`CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, with optional
 /// `CLOUDFLARE_ZONE_ID`). `None` is localhost dev only: off localhost
 /// `serve` refuses to boot without an email sender.
@@ -51,8 +51,9 @@ pub struct CloudflareConfig {
     pub account_id: String,
     /// `CLOUDFLARE_API_TOKEN`.
     pub api_token: String,
-    /// `CLOUDFLARE_ZONE_ID` (optional): cache purge and custom hostnames
-    /// target this zone. `None` skips the purge with a warn (localhost dev).
+    /// `CLOUDFLARE_ZONE_ID` (optional): retained for env compatibility;
+    /// no production reader remains since cache purge and custom-hostname
+    /// provisioning moved to Noite.
     pub zone_id: Option<String>,
 }
 
@@ -331,11 +332,11 @@ pub struct Config {
     /// `OUTER_STORE=r2|memory` plus the R2 variables.
     pub store: StoreKind,
     /// Cloudflare pair (`CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_API_TOKEN`,
-    /// optional `CLOUDFLARE_ZONE_ID`) for Jev, email, browser rendering
-    /// and cache purge. Read only with `OUTER_STORE=r2`; `None` on
-    /// localhost dev (log-only email codes, Jev/browser/purge off) and
-    /// with the memory store. The snapshot store uses the parent R2
-    /// keys in [`StoreKind::R2`] directly.
+    /// optional `CLOUDFLARE_ZONE_ID`) for Jev, email and browser rendering.
+    /// Read only with `OUTER_STORE=r2`; `None` on localhost dev (log-only
+    /// email codes, Jev/browser off) and with the memory store. The
+    /// snapshot store uses the parent R2 keys in [`StoreKind::R2`]
+    /// directly.
     pub cloudflare: Option<CloudflareConfig>,
     /// `OUTER_SIGNUP=open|closed` (default closed): open admits anyone passing
     /// the abuse checks, closed admits only allowlisted and admin emails.
@@ -638,7 +639,7 @@ impl Config {
             }
         };
 
-        // Cloudflare pair for Jev/email/browser/purge: read only with
+        // Cloudflare pair for Jev/email/browser: read only with
         // OUTER_STORE=r2, so a stray CLOUDFLARE_* in a local memory-store
         // env stays silent. The snapshot store uses the parent R2 keys
         // directly; no scoped R2 credentials are minted anymore.
