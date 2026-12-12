@@ -327,6 +327,17 @@ install -d -m 0700 /run/outer-edge
 chown 1001:1001 /run/outer-edge
 chmod 0700 /run/outer-edge
 
+# Edge decision socket dir (deploy/NOITE.md, "Edge authorization
+# socket"): root Outer binds edge.sock here and root Noite dials it.
+# /run is tmpfs, so this tmpfiles drop-in recreates it 0700 root-owned
+# before docker starts containers on boot; without it the parent is
+# missing (or docker auto-creates it 0755) and Outer refuses to boot.
+printf 'd /run/edge-auth 0700 root root -\n' > /etc/tmpfiles.d/edge-auth.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/edge-auth.conf
+install -d -m 0700 /run/edge-auth
+chown 0:0 /run/edge-auth
+chmod 0700 /run/edge-auth
+
 source /srv/outer/handoff.sh
 # Lineage across the handoff needs no release-time step: the upload gate
 # adopts a pre-lineage bucket meta naming this host on every attempt

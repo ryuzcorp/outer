@@ -52,11 +52,13 @@ services:
       # Legal pages (OUTER_LEGAL_DIR). Host-only files, never committed:
       # read per request, so host edits go live without a rollout.
       - /srv/outer/legal:/legal:ro
-      # Edge decision server (stack spec §4.5). Uncomment only after
-      # `install -d -m 0700 -o outer -g outer /run/edge-auth` and setting
-      # OUTER_EDGE_AUTH_SOCKET=/run/edge-auth/edge.sock + SECRET. The same
-      # host dir must be mounted into Noite's runner (deploy/NOITE.md).
-      # - /run/edge-auth:/run/edge-auth
+      # Edge decision server (stack spec §4.5): Outer binds the protected
+      # Unix socket Noite's edge calls for allow/deny/challenge. The host
+      # dir (`install -d -m 0700 -o root -g root /run/edge-auth`) is shared
+      # read-write with Noite's runner (deploy/NOITE.md); both containers
+      # run as root. Requires OUTER_EDGE_AUTH_SOCKET + the shared
+      # OUTER_EDGE_AUTH_SECRET in /srv/outer/outer.env.
+      - /run/edge-auth:/run/edge-auth
       # Root Outer's side of the non-root edge connector (deploy/NOITE.md).
       # The socket is owned by the connector uid; root connects but the
       # connector re-checks SO_PEERCRED on every new dial.

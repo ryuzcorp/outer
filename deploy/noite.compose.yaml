@@ -1,7 +1,7 @@
 # Headless hosted Noite on outer-vps (stack spec §4.1 production stack).
 #
-# Production pin: ryuzcorp/noite main 8c5e3c0 (hosted-uid passwd fix #464,
-# loopback listeners #458, independently reviewed at 421a423c and 6a3e0ce).
+# Production pin: ryuzcorp/noite main 23a9dad (beacon hand-back attestation,
+# hosted error triage; supersedes the 8c5e3c0 canary pin, #464/#458 lineage).
 # Every tenant fleet app listener binds 127.0.0.1:<port>, not 0.0.0.0. The
 # digest below is the exact multi-arch index for that tag. Live on
 # outer-vps since 2026-12-11; this file still carries the host checks and
@@ -35,10 +35,10 @@ name: outer-noite
 
 services:
   noite:
-    # Production pin: ryuzcorp/noite 8c5e3c0 (#464 uid passwd + #458
-    # loopback listeners); images.yml run 48770462684 is green. Never float
-    # the tag. The host checklist still inspects actual binds on change.
-    image: ghcr.io/ryuzcorp/noite:8c5e3c0@sha256:498e593da5128196db191614f2ece5bd7258476519e3254a86ca2654e53857a2
+    # Production pin: ryuzcorp/noite 23a9dad (beacon hand-back attestation
+    # + hosted error triage, on the #464/#458 lineage). Never float the
+    # tag. The host checklist still inspects actual binds on change.
+    image: ghcr.io/ryuzcorp/noite:23a9dad@sha256:15ad6db6840acaa6a5e55acc50ed8d72f7047513b13d0478395cd4cb79672d62
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.
@@ -75,10 +75,21 @@ services:
       # no cloudflared, and renders no public :80/:443 site. The reviewed
       # pin binds tenant fleet listeners on 127.0.0.1 as well. The one local
       # uid that may dial the edge is the non-root edge connector (1001);
-      # the nft OUTPUT allowlist accepts exactly this uid on
-      # 127.0.0.1:8091 and rejects every other uid.
+      # the nft OUTPUT allowlist accepts exactly the listed uids on
+      # 127.0.0.1:8091 and rejects every other uid (on outer-vps the list
+      # is `1001,999`: the edge connector, plus cloudflared for direct
+      # tunnel ingress).
       NOITE_INGRESS: external
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
+      # Edge decision hook (stack spec §4.5): the edge asks Outer's
+      # decision server over this protected Unix socket before any app
+      # bytes or wake; a missing socket or bad signature fails closed.
+      # Both containers run as root, so NOITE_EDGE_AUTH_OWNER stays unset
+      # and the 0700 /run/edge-auth parent is root-owned (deploy/NOITE.md).
+      NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
+      NOITE_EDGE_AUTH_SECRET: ${NOITE_EDGE_AUTH_SECRET:?set NOITE_EDGE_AUTH_SECRET in /srv/outer-noite/noite.env (same value as Outer's OUTER_EDGE_AUTH_SECRET)}
+      NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
+      NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
       # Stack contract tenancy: hostile strangers get one uid per project
       # for fleets AND builds, scoped store keys and cookie isolation.
@@ -134,6 +145,10 @@ services:
       # A named volume keeps the project prefix (`outer-noite_`); nothing
       # under /srv/outer is mounted.
       - noite-data:/data
+      # Edge decision socket shared with root Outer (deploy/NOITE.md).
+      # The socket is created 0600 by Outer inside the root-owned 0700
+      # host dir; never mount it into tenant/fleet containers.
+      - /run/edge-auth:/run/edge-auth
     depends_on:
       rustfs:
         condition: service_healthy
