@@ -1,11 +1,11 @@
 //! `outer`: the Outer platform binary.
 //!
 //! `serve` boots config → store → snapshot restore (only when the local DB is
-//! missing) → DB → bind → bucket claim → snapshot sync → fleets → HTTP, and on
-//! shutdown drains HTTP, stops every fleet and writes a final snapshot.
+//! missing) → DB → bind → bucket claim → snapshot sync → HTTP, and on
+//! shutdown drains HTTP and writes a final snapshot.
 //! The `app` and `templates` commands run app operations against the same
 //! database and bucket; `serve` picks their results up (it reads app rows per
-//! request, and fleets adopt new deploys on reload or their own poll).
+//! request).
 //!
 use std::future::Future;
 use std::net::SocketAddr;
@@ -14,13 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use outer::apps::{self, Allocation};
+use outer::apps::{self};
 use outer::config::{Config, StoreKind};
-use outer::deploy::{DeploySettings, Deployer};
-use outer::fleet::manager::{FleetManager, FleetStorage, ManagerSettings};
-use outer::git::{GitConfig, GitSync};
+use outer::git::GitConfig;
 use outer::ops::{self, Platform};
-use outer::store::credentials::{r2_jurisdiction, CredentialSource, R2TempConfig, R2TempMinter};
 use outer::store::{S3Config, Store};
 use outer::{db, http, store, templates};
 use tracing_subscriber::EnvFilter;
@@ -321,78 +318,6 @@ fn build_store(config: &Config) -> anyhow::Result<Store> {
     }
 }
 
-/// What fleets and `cello deploy` use to reach the bucket. cello only speaks
-/// S3, so apps can't run on the memory store.
-///
-/// With the Cloudflare pair set, fleets and deploys mint scoped R2 temporary
-/// credentials per spawn/deploy and never hold the parent keys; on localhost
-/// dev without the pair they use the parent keys directly.
-fn fleet_storage(config: &Config) -> anyhow::Result<FleetStorage> {
-    let StoreKind::R2(r2) = &config.store else {
-        anyhow::bail!(
-            "apps need an S3-compatible bucket (cello has no in-memory store); set OUTER_STORE=r2"
-        );
-    };
-    let credentials = match &config.cloudflare {
-        Some(cf) => CredentialSource::R2Temp(Arc::new(R2TempMinter::new(R2TempConfig {
-            api_base: "https://api.cloudflare.com/client/v4".to_string(),
-            account_id: cf.account_id.clone(),
-            api_token: cf.api_token.clone(),
-            bucket: r2.bucket.clone(),
-            jurisdiction: r2_jurisdiction(&r2.endpoint),
-            parent_access_key_id: r2.access_key_id.clone(),
-            ttl: cf.credential_ttl,
-            refresh_after: cf.credential_refresh_after,
-        })?)),
-        None => {
-            anyhow::ensure!(
-                config.is_local(),
-                "fleets would hold the root bucket keys; set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to mint scoped R2 credentials off localhost"
-            );
-            CredentialSource::Static {
-                access_key_id: r2.access_key_id.clone(),
-                secret_access_key: r2.secret_access_key.clone(),
-            }
-        }
-    };
-    Ok(FleetStorage {
-        endpoint: r2.endpoint.clone(),
-        region: r2.region.clone(),
-        bucket: r2.bucket.clone(),
-        credentials,
-    })
-}
-
-/// Build the per-app egress handle from config plus the storage endpoint and
-/// install `table inet outer` before any fleet or build runs. Fails closed
-/// in production (`boot` bails); on a localhost dev domain a failed install
-/// logs loudly and stands down.
-async fn boot_egress(
-    pool: &sqlx::SqlitePool,
-    mode: outer::fleet::egress::EgressMode,
-    uid_range: (u32, u32),
-    storage_endpoint: &str,
-    local: bool,
-) -> anyhow::Result<outer::fleet::egress::EgressFirewall> {
-    let (host, port) = outer::fleet::egress::split_host_port(storage_endpoint);
-    let egress = outer::fleet::egress::EgressFirewall::new(mode, uid_range, host, port);
-    egress.boot(pool, local).await?;
-    Ok(egress)
-}
-
-/// Per-fleet cgroups when this process may manage them (root); dev runs
-/// without containment.
-fn cgroups() -> Option<std::path::PathBuf> {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        tracing::info!(
-            "not root: fleets and builds run as this user without cgroup containment (development)"
-        );
-        return None;
-    }
-    outer::fleet::cgroups::setup(&outer::fleet::cgroups::CgroupConfig::default())
-}
-
 fn git_config(config: &Config) -> GitConfig {
     GitConfig::new(config.data_dir.join("git"), Some(config.oxfmt_bin.clone()))
 }
@@ -441,61 +366,10 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
     std::fs::create_dir_all(&config.data_dir)?;
     let store = build_store(config)?;
     let pool = db::open(&config.db_path()).await?;
-    let rt = &config.runtime;
-    let jev = jev_client(config)?;
-    let secrets_key = outer::secrets::SecretsKey::derive(&config.outer_secret);
-    let storage = fleet_storage(config)?;
-    let storage_endpoint = storage.endpoint.clone();
-    let deployer = Deployer::new(
-        DeploySettings {
-            data_dir: config.data_dir.clone(),
-            cello_bin: rt.cello_bin.clone(),
-            esbuild_bin: rt.esbuild_bin.clone(),
-            bun_bin: rt.bun_bin.clone(),
-            storage,
-            step_timeout: Duration::from_secs(120),
-            cgroups: cgroups(),
-            build_cpu_max: rt.build_cpu_max.clone(),
-            apps_domain: rt.apps_domain.clone(),
-            domain: config.domain.clone(),
-            cache_purge: cache_purge(config),
-            jev,
-            // The operator CLI runs no fleet manager: a migrate step that
-            // finds pending files fails loudly when no fleet serves the app —
-            // before any upload for an existing app, after the upload for a
-            // first deploy (which uploads first).
-            wake: None,
-            secrets_key: secrets_key.clone(),
-            notify_platform_url: Some(format!("{}/v1/notify", platform_url(config))),
-        },
-        rt.build_concurrency,
-    );
-    // The CLI also builds as the app uid: install the policy here too and
-    // fail closed the same way (the server's sweep tick keeps it fresh while
-    // both run; a CLI-only host reinstalls on every invocation).
-    let egress = boot_egress(
-        &pool,
-        rt.egress_firewall,
-        rt.app_uid_range,
-        &storage_endpoint,
-        config.is_local(),
-    )
-    .await?;
-    deployer.set_egress(egress.clone());
     Ok(Platform {
         pool,
         store,
-        git: git_config(config),
-        sync: GitSync::production(),
-        deployer,
-        alloc: Allocation {
-            uid_range: rt.app_uid_range,
-            port_range: rt.fleet_ports,
-        },
-        data_dir: config.data_dir.clone(),
-        cgroups: cgroups(),
         domain: config.domain.clone(),
-        egress,
         noite: build_noite(config)?,
         hosted_only: config.hosted_only,
     })
@@ -689,7 +563,6 @@ async fn app_create(config: Config, slug: String, rest: Vec<&str>) -> anyhow::Re
         template,
     )
     .await?;
-    p.deployer.purges().drain().await;
     print_outcome(&config, &app, &outcome, outcome.reloaded)?;
     end_outcome(&outcome)?;
     Ok(())
@@ -701,7 +574,6 @@ async fn app_deploy(config: Config, slug: String) -> anyhow::Result<()> {
     let app = apps::get_by_slug(&p.pool, &slug)
         .await?
         .expect("deployed app exists");
-    p.deployer.purges().drain().await;
     print_outcome(&config, &app, &outcome, outcome.reloaded)?;
     end_outcome(&outcome)?;
     Ok(())
@@ -714,7 +586,8 @@ async fn app_delete(config: Config, slug: String) -> anyhow::Result<()> {
     let app = apps::get_by_slug(&p.pool, &slug)
         .await?
         .with_context(|| format!("no app {slug:?}"))?;
-    let deploy = p.deployer.app_lock(&app.id).lock_owned().await;
+    let app_locks = outer::mcp::AppLocks::default();
+    let deploy = app_locks.app_lock(&app.id).lock_owned().await;
     let locks = outer::apps::delete::DeleteLocks {
         deploy: &deploy,
         rollback: None,
@@ -722,7 +595,6 @@ async fn app_delete(config: Config, slug: String) -> anyhow::Result<()> {
     };
     let cfg = outer::apps::delete::DeleteConfig {
         data_dir: config.data_dir.clone(),
-        cgroups: cgroups(),
         apps_domain: config.runtime.apps_domain.clone(),
         cache_purge: cache_purge(&config),
     };
@@ -1622,33 +1494,12 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     }
     let pool = db::open(&config.db_path()).await?;
     // A release handoff shares this SQLite file with the still-serving old
-    // process: its in-flight deploy rows are live work, not crash leftovers.
-    // Skip the restart bookkeeping (and the secret-injection scrub, which
-    // would race the old process's running deploys) until the handoff
-    // clears; the next handoff-free boot closes whatever is left behind.
+    // process: background writers wait below until it clears, so the two
+    // processes never act twice.
     if outer::handoff::is_active(&config.data_dir) {
         tracing::warn!(
-            "handoff flag is active: skipping interrupted-deploy bookkeeping, \
-             refusing new deploys and delaying background writers until it clears"
+            "handoff flag is active: refusing new deploys and delaying background writers until it clears"
         );
-    } else {
-        let interrupted = outer::deploy::fail_interrupted(&pool).await?;
-        if interrupted > 0 {
-            tracing::warn!(
-                interrupted,
-                "closed deploy rows a restart cut off (marked failed)"
-            );
-        }
-        // A crash mid-upload leaves injected plaintext in the worktree: put the
-        // stashed pre-inject bytes back and delete the sidecars (next boot
-        // retries whatever still fails the symlink check).
-        let scrubbed = outer::deploy::scrub_interrupted_injections(&config.data_dir)?;
-        if scrubbed > 0 {
-            tracing::warn!(
-                scrubbed,
-                "restored deploy configs a restart cut off mid secret-injection"
-            );
-        }
     }
     // Bind before claiming the bucket: a second instance that can't listen
     // must not take ownership away from the one that's serving. The bind is
@@ -1668,81 +1519,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     );
 
     let rt = &config.runtime;
-    let storage = fleet_storage(&config)?;
-    // Per-app egress firewall (`table inet outer`): install before any fleet
-    // or build runs. Fails closed in production; the wake and deploy gates
-    // below refuse while it is missing.
-    let egress = boot_egress(
-        &pool,
-        rt.egress_firewall,
-        rt.app_uid_range,
-        &storage.endpoint,
-        config.is_local(),
-    )
-    .await?;
-    // Static local credentials never expire, but the sweep still recycles
-    // long-lived dev fleets on the same schedule.
-    let credential_refresh_after = config
-        .cloudflare
-        .as_ref()
-        .map(|cf| cf.credential_refresh_after)
-        .unwrap_or(Duration::from_secs(6 * 86400));
     let secrets_key = outer::secrets::SecretsKey::derive(&config.outer_secret);
-    let fleets = FleetManager::new(ManagerSettings {
-        data_dir: config.data_dir.clone(),
-        cello_bin: rt.cello_bin.clone(),
-        storage: storage.clone(),
-        cgroups: cgroups(),
-        memory_max_bytes: rt.fleet_memory_mb * 1024 * 1024,
-        cpu_max: rt.fleet_cpu_max.clone(),
-        sleep_after: Duration::from_secs(rt.sleep_after_secs),
-        credential_refresh_after,
-        wake_timeout: Duration::from_secs(30),
-        wake_concurrency: rt.wake_concurrency,
-        always_on_max: rt.always_on_max,
-        preview_max: rt.preview_max,
-        secrets_key: secrets_key.clone(),
-    });
-    fleets.set_egress(egress.clone());
+    let locks = outer::mcp::AppLocks::default();
     // A previous process may have died between a rename's commit and its
     // post-commit deletes: drain pending prefix cleanups before serving, so
     // no old slug stays blocked (and no leftover prefix stays adoptable)
-    // across a restart. The sleep sweep retries this every tick.
-    if let Err(err) = outer::apps::rename::drain_prefix_cleanup(&pool, &store, Some(&fleets)).await
-    {
+    // across a restart.
+    if let Err(err) = outer::apps::rename::drain_prefix_cleanup(&pool, &store, &locks).await {
         tracing::warn!(error = %format!("{err:#}"), "startup prefix cleanup drain failed");
     }
-    let git = git_config(&config);
-    let git_sync = outer::git::GitSync::production();
-
-    // One client for the pipeline gate and the slug/name check alike: both
-    // fail closed when it is `None` on localhost dev, and pass with a
-    // warning there.
+    // One client for the slug/name check: it fails closed when it is `None`
+    // on localhost dev, and passes with a warning there.
     let jev = jev_client(&config)?;
-    let deployer = outer::deploy::Deployer::new(
-        outer::deploy::DeploySettings {
-            data_dir: config.data_dir.clone(),
-            cello_bin: rt.cello_bin.clone(),
-            esbuild_bin: rt.esbuild_bin.clone(),
-            bun_bin: rt.bun_bin.clone(),
-            storage,
-            step_timeout: Duration::from_secs(120),
-            cgroups: cgroups(),
-            build_cpu_max: rt.build_cpu_max.clone(),
-            apps_domain: rt.apps_domain.clone(),
-            domain: config.domain.clone(),
-            cache_purge: cache_purge(&config),
-            jev: jev.clone(),
-            // The migrate step wakes a sleeping fleet before applying D1
-            // migrations (`cello d1` reaches the database through a node).
-            wake: Some(fleets.clone()),
-            secrets_key: secrets_key.clone(),
-            notify_platform_url: Some(format!("{}/v1/notify", platform_url(&config))),
-        },
-        rt.build_concurrency,
-    );
-    deployer.set_egress(egress.clone());
-    let purges = deployer.purges();
     let mut auth = auth_state(&config, &pool)?;
     // Operator alerting (L-24): every Cloudflare send records into the
     // `ops_email` heartbeat, so the sweep below sees provider failures
@@ -1849,14 +1637,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         pool: pool.clone(),
         auth: auth.clone(),
         store: store.clone(),
-        git: git.clone(),
-        sync: git_sync.clone(),
-        deploys: outer::mcp::Deploys::live(deployer),
-        fleets: fleets.clone(),
-        alloc: outer::apps::Allocation {
-            uid_range: rt.app_uid_range,
-            port_range: rt.fleet_ports,
-        },
+        locks: locks.clone(),
+        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         domain: config.domain.clone(),
         apps_domain: rt.apps_domain.clone(),
         app_scheme: scheme(&config).to_string(),
@@ -1871,32 +1653,26 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         look_tokens: look_tokens.clone(),
         delete_cfg: outer::apps::delete::DeleteConfig {
             data_dir: config.data_dir.clone(),
-            cgroups: cgroups(),
             apps_domain: rt.apps_domain.clone(),
             cache_purge: cache_purge(&config),
         },
-        purges: purges.clone(),
-        egress: egress.clone(),
         noite: build_noite(&config)?,
         hosted_only: config.hosted_only,
         secrets_key: secrets_key.clone(),
         unsub_key: config.outer_secret.as_bytes().to_vec(),
         billing: outer::billing::BillingState::from_config(
             &config.stripe,
-            // The platform base URL the checkout-starter links and
-            // webhook mails point at: the public platform origin.
             platform_url(&config),
             config.outer_secret.as_bytes().to_vec(),
         )?,
     };
     // After-live moderation (spec §15.2): the proxy's report path and the
     // periodic sweep share the Jev client, the crawl config and the effect
-    // deps (mailbox, fleet handle, edge purge). The sweep itself starts in
-    // the waiter below; the hooks serve requests from boot.
+    // deps (mailbox, edge purge). The sweep itself starts in the waiter
+    // below; the hooks serve requests from boot.
     let crawl_effects = outer::moderation::crawl::EffectDeps {
         sender: mcp.auth.config.email.clone(),
         apps_domain: rt.apps_domain.clone(),
-        fleets: fleets.clone(),
         purge: cache_purge(&config),
     };
     let crawl_hooks = http::proxy::CrawlHooks {
@@ -1906,26 +1682,21 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         hosted: hosted_crawl.clone(),
     };
     // Background writers wait out a release handoff: while the flag file is
-    // fresh the old process still owns its fleets and runs its own sweeps,
-    // so the newcomer must not wake, mail, prune or back up twice. Request
-    // serving, metrics and the snapshot sync run from boot; this waiter only
-    // delays the writers. Returns at once when no handoff is open.
+    // fresh the old process still runs its own sweeps, so the newcomer must
+    // not mail, prune or apply policy twice. Request serving, metrics and
+    // the snapshot sync run from boot; this waiter only delays the writers.
+    // Returns at once when no handoff is open.
     {
         let data_dir = config.data_dir.clone();
         let sweep_data_dir = data_dir.clone();
         let sweep_pool = pool.clone();
         let sweep_store = store.clone();
-        let sweep_fleets = fleets.clone();
-        let sweep_secrets = secrets_key.clone();
-        let sweep_git = git.clone();
-        let sweep_sync = git_sync.clone();
+        let sweep_app_locks = mcp.locks.clone();
         let sweep_billing = mcp.billing.clone();
         let sweep_email = mcp.auth.config.email.clone();
         let sweep_issuer = mcp.auth.config.issuer.clone();
         let sweep_unsub = mcp.unsub_key.clone();
-        let sweep_egress = mcp.egress.clone();
-        let sweep_deploys = mcp.deploys.clone();
-        let sweep_locks = mcp.rollback_locks.clone();
+        let sweep_rollback_locks = mcp.rollback_locks.clone();
         let sweep_delete = mcp.delete_cfg.clone();
         let sweep_noite = mcp.noite.clone();
         let sweep_jev = mcp.jev.clone();
@@ -1938,34 +1709,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         let sweep_ops_sync = sync.clone();
         let sweep_ops_admins = config.admin_emails.clone();
         let sweep_ops_cfg = config.ops.clone();
-        let sleep_every = Duration::from_secs(60.min(rt.sleep_after_secs.max(1)));
         let sweep_windows =
             outer::inactivity::Windows::new(rt.inactive_days, rt.inactive_grace_days);
         tokio::spawn(async move {
             match outer::handoff::wait_until_clear(&data_dir).await {
-                // The old process exited before the flag cleared: any
-                // non-terminal deploy row is a kill leftover (the normal
-                // SIGTERM drain leaves none), so close it here instead of
-                // at boot, when the old process still owned those rows.
-                outer::handoff::HandoffEnd::Cleared => {
-                    match outer::deploy::fail_interrupted(&sweep_pool).await {
-                        Ok(0) => {}
-                        Ok(closed) => tracing::warn!(
-                            closed,
-                            "closed deploy rows the handoff cut off (marked failed)"
-                        ),
-                        Err(err) => tracing::warn!(
-                            error = %format!("{err:#}"),
-                            "handoff catch-up bookkeeping failed"
-                        ),
-                    }
-                    if let Err(err) = outer::deploy::scrub_interrupted_injections(&sweep_data_dir) {
-                        tracing::warn!(
-                            error = %format!("{err:#}"),
-                            "handoff catch-up scrub failed"
-                        );
-                    }
-                }
+                outer::handoff::HandoffEnd::Cleared => {}
                 outer::handoff::HandoffEnd::Stale => {
                     tracing::warn!(
                         "handoff flag went stale (crashed release?): sweeps start, \
@@ -1973,32 +1721,14 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                     );
                 }
             }
-            outer::cron::spawn_cron_task(
-                sweep_pool.clone(),
-                sweep_fleets.clone(),
-                outer::cron::TICK_EVERY,
-                outer::cron::WAKE_LEAD,
-            );
-            // Daily D1 backups (wave 3, feature #4): dump each active app's
-            // databases to `outer/backups/{slug}/` and prune past retention.
-            outer::d1_backup::spawn_backup_task(
-                sweep_pool.clone(),
-                sweep_store.clone(),
-                sweep_fleets.clone(),
-                sweep_secrets.clone(),
-                outer::d1_backup::TICK_EVERY,
-            );
             // Past-due grace (spec §14.2): day-5 reminders and the downgrade
             // at day 7, plus the downgrade-retention pass (day-23 warnings,
             // day-30 purges). A missed tick only delays mail and the
             // downgrade; the next tick catches up.
             let retention = outer::billing::RetentionDeps {
                 store: sweep_store.clone(),
-                git: sweep_git.clone(),
-                sync: sweep_sync.clone(),
-                fleets: sweep_fleets.clone(),
-                deploys: sweep_deploys.clone(),
-                rollback_locks: sweep_locks.clone(),
+                locks: sweep_app_locks.clone(),
+                rollback_locks: sweep_rollback_locks.clone(),
                 delete_cfg: sweep_delete.clone(),
                 noite: sweep_noite.clone(),
             };
@@ -2006,27 +1736,49 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 sweep_billing.clone(),
                 sweep_pool.clone(),
                 sweep_email.clone(),
-                sweep_egress.clone(),
                 retention.clone(),
             );
-            // Sleep, preview-expiry, keep-warm, log flush and prefix-cleanup
-            // ticks (every minute) with the daily maintenance block:
-            // retention prunes plus the inactivity sweep (spec §7.8:
-            // reminders, expiry, restores, purges).
-            sweep_fleets.spawn_sleep_sweep(
-                sweep_pool.clone(),
-                sweep_store.clone(),
-                sweep_git.clone(),
-                sweep_sync.clone(),
-                sleep_every,
-                outer::inactivity::SweepDeps {
+            // Inactivity sweep (spec §7.8): reminders, expiry, restores and
+            // purges, at most once a day. Idempotent, so a missed day only
+            // delays mail and the deadline actions; the next tick catches up.
+            {
+                let inactive_pool = sweep_pool.clone();
+                let inactive = outer::inactivity::SweepDeps {
                     sender: sweep_email.clone(),
                     issuer: sweep_issuer.clone(),
                     unsub_key: sweep_unsub.clone(),
                     retention: retention.clone(),
                     windows: sweep_windows,
-                },
-            );
+                };
+                tokio::spawn(async move {
+                    let mut timer = tokio::time::interval(Duration::from_secs(86_400));
+                    loop {
+                        timer.tick().await;
+                        match outer::inactivity::run_sweep(
+                            &inactive_pool,
+                            &inactive,
+                            outer::apps::now_ms(),
+                        )
+                        .await
+                        {
+                            Ok(counts) => {
+                                if counts != outer::inactivity::Counts::default() {
+                                    tracing::info!(
+                                        reminded = counts.reminded,
+                                        expired = counts.expired,
+                                        restored = counts.restored,
+                                        purged = counts.purged,
+                                        "inactivity sweep",
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %format!("{err:#}"), "inactivity sweep failed")
+                            }
+                        }
+                    }
+                });
+            }
             // Plan limits (spec §3, owner-set 2026-10-26): hourly request
             // rollup + soft-cap email and storage freeze. A missed tick only
             // delays mail and flags; the rollup watermark never double-counts.
@@ -2044,10 +1796,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             // Noite. Inside the handoff-delayed writers so a release never
             // double-applies.
             outer::platform::policy::spawn(sweep_pool.clone(), sweep_noite.clone());
-            // Migration Preserve stops: the CLI can only request one; this
-            // process owns the fleet child and records the exit code that
-            // certifies (or refuses) the source stop.
-            outer::apps::export::agent::spawn(sweep_pool.clone(), sweep_fleets.clone());
             outer::moderation::crawl::spawn_sweep(outer::moderation::crawl::SweepDeps {
                 pool: sweep_pool.clone(),
                 cfg: sweep_crawl.clone(),
@@ -2079,8 +1827,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let metrics_sweep = outer::observe::metrics::spawn_sweep(pool.clone(), metrics.clone());
     // The drain flag refuses new deploys from here on: the shutdown path
     // sets it on the first signal and waits out the in-flight ones before
-    // stopping fleets, so a release handoff never kills an agent deploy.
-    let drain = mcp.deploys.drain_handle();
+    // exiting, so a release handoff never kills an agent deploy mid-flight.
+    let drain = Some(mcp.drain_handle());
     let access_key = outer::access::AccessKey::derive(&config.outer_secret);
     let age_key = outer::age::AgeKey::derive(&config.outer_secret);
     // Refresh the proof every few seconds; a failed refresh clears it at
@@ -2170,20 +1918,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     }
     served?;
 
-    tracing::info!("shutting down: stopping fleets, then writing the final state snapshot");
+    tracing::info!("shutting down: writing the final state snapshot");
     // The sweep may be mid-flush; aborting it is safe (its transaction
     // rolls back) and the drain below re-ships the same deltas.
     metrics_sweep.abort();
     if let Err(err) = metrics.flush(&pool).await {
         tracing::warn!(error = %err, "final metrics flush failed; counts stay in memory only");
     }
-    purges.drain().await;
-    // Persist the rings before they die with the fleets: the next boot
-    // serves these lines from `app_log`. A failure still stops the fleets.
-    if let Err(err) = outer::observe::logs::flush_all(&pool, &fleets).await {
-        tracing::warn!(error = %format!("{err:#}"), "final log flush failed; unflushed lines are lost");
-    }
-    fleets.stop_all().await;
     store::snapshot::final_snapshot(&sync, &pool, &store, &snapshot_cfg).await;
     pool.close().await;
     Ok(())
@@ -2213,7 +1954,7 @@ async fn shutdown_signal() {
 /// First shutdown signal (Ctrl-C/SIGTERM): the lib gate refuses new deploys
 /// and waits for in-flight ones to finish, so a release handoff — or any
 /// stop — never kills an agent deploy mid-flight. The second signal exits
-/// at once; the next boot's `fail_interrupted` closes whatever is left.
+/// at once.
 async fn drain_and_wait(pool: sqlx::SqlitePool, drain: Option<Arc<std::sync::atomic::AtomicBool>>) {
     shutdown_signal().await;
     outer::handoff::drain_and_wait(&pool, drain, shutdown_signal()).await;
