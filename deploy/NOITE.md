@@ -388,12 +388,12 @@ and hands out Noite's flat canonical preview host
 offline, so the lane proves the flat preview surface; Outer's custom-domain
 decision path is covered by unit tests and its table, not floated here.
 
-The image is supplied and must be the **exact tag+digest** of a green Noite
-main image carrying the v2 edge-auth wire, the ingress owner match and canonical flat
-previews (#439) plus the fleet startup fix (#440). The current green pin:
+Use the **exact tag+digest** from the `noite-edge-contract` job in
+`.github/workflows/ci.yml`. The edge and runner must support signed reports,
+one-time look tokens and browser telemetry. For example:
 
 ```sh
-OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:efce304@sha256:b673e0df2c9aa430e968f2922344ce00062f34a5a75d6862cd670cddea2043ab \
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:f356806@sha256:eb18a3e1499868da9f5aeade503e95e7e4b20d242ae5d4a51d4d9dbd02ce4cb6 \
   e2e/noite-edge-fixture.sh up
 source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
 cargo test --locked --test noite_edge_contract -- --ignored --nocapture
@@ -421,11 +421,10 @@ test also attests the real `/ready` proof itself and proves a mismatched
 bind is refused. It does not require the production CDN: cache assertions
 are origin headers only.
 
-CI: `.github/workflows/ci.yml` has a `noite-edge-contract` job gated on the
-repository variable `OUTER_NOITE_EDGE_IMAGE`. Set that variable to the exact
-tag+digest above for the activation run; the job is skipped while unset. On
-a workstation the fixture needs host networking, rootless nft privileges
-and the fixed loopback 8080, so CI is the real-wire lane of record.
+The telemetry probe checks the script on a browser navigation, signed beacon
+decisions, error read-back through a project grant and the operator opt-out.
+CI always runs this job. Locally it needs host networking, permission to
+manage nft rules and a free loopback port 8080.
 
 ## Cache and exposure gate (blocks deployment)
 
