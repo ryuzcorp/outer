@@ -182,9 +182,9 @@ pub struct AccountSummary {
     pub apps_limit: u64,
     pub code_changes_today: u64,
     pub code_changes_limit: u64,
-    /// Native install+build wall time charged today (ms, `usage_day`).
-    /// Hosted `build_ms` is admission-to-terminal wall clock, not the product
-    /// build-minutes counter, and is never added here.
+    /// Build wall time charged today (ms): native `usage_day` plus hosted
+    /// Noite attempts (measured `builder_ms`, else wall-clock `value`),
+    /// the same total build-minutes admission enforces.
     pub build_ms_today: u64,
     /// Daily build-minutes cap on the account's plan (spec §3).
     pub build_minutes_limit: u64,
@@ -242,12 +242,9 @@ pub async fn account_summary(
     let month_key = now.format("%Y-%m").to_string();
     let apps_owned = tools::apps_owned(pool, account_id).await?;
     let code_changes_today = tools::changes_used_today(pool, account_id).await?;
-    let build_ms_today: Option<i64> =
-        sqlx::query_scalar("SELECT build_ms FROM usage_day WHERE userId = ?1 AND day = ?2")
-            .bind(account_id)
-            .bind(tools::today_utc())
-            .fetch_optional(pool)
-            .await?;
+    let build_ms_today = crate::limits::build_ms_used_total_today(pool, account_id)
+        .await
+        .map_err(|err| AccountError::internal(format!("build usage read failed: {err:#}")))?;
     let month: Option<(i64, i64, i64)> = sqlx::query_as(
         "SELECT requests, storage_peak_bytes, egress_bytes FROM usage_month WHERE userId = ?1 AND month = ?2",
     )
@@ -290,7 +287,7 @@ pub async fn account_summary(
         apps_limit: tools::app_limit(&plan),
         code_changes_today,
         code_changes_limit: tools::change_limit(&plan),
-        build_ms_today: build_ms_today.unwrap_or(0).max(0) as u64,
+        build_ms_today,
         build_minutes_limit: crate::limits::build_minutes_limit(&plan),
         rollbacks,
         rollback_limit: tools::ROLLBACKS_PER_DAY,

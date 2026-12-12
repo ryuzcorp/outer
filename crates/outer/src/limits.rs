@@ -39,7 +39,10 @@ pub(crate) fn today_utc() -> String {
     chrono::Utc::now().format("%Y-%m-%d").to_string()
 }
 
-/// Build milliseconds `account_id` already burned today (UTC), native only.
+/// Native build milliseconds `account_id` already burned today (UTC):
+/// the `usage_day` charge written by [`add_build_ms`]. Hosted (Noite)
+/// attempts are added by [`build_ms_used_total_on`]; this stays the
+/// native-only read.
 pub async fn build_ms_used_today(pool: &sqlx::SqlitePool, account_id: &str) -> anyhow::Result<u64> {
     let used: Option<i64> =
         sqlx::query_scalar("SELECT build_ms FROM usage_day WHERE userId = ?1 AND day = ?2")
@@ -48,6 +51,36 @@ pub async fn build_ms_used_today(pool: &sqlx::SqlitePool, account_id: &str) -> a
             .fetch_optional(pool)
             .await?;
     Ok(used.unwrap_or(0).max(0) as u64)
+}
+
+/// Total build milliseconds `account_id` burned on UTC `day`
+/// (`YYYY-MM-DD`): the native `usage_day` charge for that day (0 on days
+/// before the native row exists) plus hosted `build_ms` attempts from
+/// `app_usage_record` (measured `builder_ms`, else wall-clock `value`;
+/// day from the record's event-time `window`). This is the number
+/// build-minutes admission enforces, so native and hosted builds share
+/// one daily cap.
+pub async fn build_ms_used_total_on(
+    pool: &sqlx::SqlitePool,
+    account_id: &str,
+    day: &str,
+) -> anyhow::Result<u64> {
+    let native: Option<i64> =
+        sqlx::query_scalar("SELECT build_ms FROM usage_day WHERE userId = ?1 AND day = ?2")
+            .bind(account_id)
+            .bind(day)
+            .fetch_optional(pool)
+            .await?;
+    let hosted = crate::platform::usage::build_ms_used_on_day(pool, account_id, day).await?;
+    Ok((native.unwrap_or(0).max(0) as u64).saturating_add(hosted))
+}
+
+/// [`build_ms_used_total_on`] for today (UTC): native plus hosted.
+pub async fn build_ms_used_total_today(
+    pool: &sqlx::SqlitePool,
+    account_id: &str,
+) -> anyhow::Result<u64> {
+    build_ms_used_total_on(pool, account_id, &today_utc()).await
 }
 
 /// Charge `ms` of install+build wall time to today's row. Never fails the

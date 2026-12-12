@@ -6,21 +6,22 @@
 //! replays a page instead of losing it. Records are at-least-once; the
 //! natural key `(app, kind, window, recordId)` makes a replay idempotent.
 //!
-//! Semantics by kind (Noite's own contract):
 //! - `build_ms` is one row per terminal attempt (several share a minute), so
 //!   its rows are additive: the total is `SUM(value)`, keyed by the stable
 //!   `build_ms:deploy:<id>` / `build_ms:build:<id>` record id. A v1 page
 //!   (no `feedVersion: 2`, no per-attempt id) leaves those rows unbilled: the
 //!   old `(app, kind, window)` MAX would silently drop builds, and a guess is
 //!   worse than an honest gap. `value` stays admission-to-terminal wall clock
-//!   (queue and deploy included), so it is NOT the native install+build
-//!   counter: it is recorded for observability, never used for build-minutes
-//!   admission or billing.
+//!   (queue and deploy included).
 //! - `builderMs` (`feedVersion: 3`) is the optional measured tenant
 //!   builder-stage time on the same stable `build_ms` attempt. `0` is a real
 //!   measurement, an absent field is unknown, and it is stored beside `value`
-//!   (never derived from it). It is observational: build-minutes admission
-//!   and billing still use native install+build time only.
+//!   (never derived from it). Hosted build-minutes admission charges
+//!   `builderMs` when present and falls back to the wall-clock `value` when
+//!   it is absent (see [`build_ms_used_on_day`]): an unmeasured attempt is
+//!   charged conservatively, never silently zero. The fallback overcharges
+//!   queue/deploy time for pre-v3 or crashed attempts; that is the accepted
+//!   tradeoff over letting unmeasured builds through unmetered.
 //! - counters (`requests`, `cpu_ms`, `log_bytes`) are stable per key; a
 //!   duplicate keeps the larger value, so a current-period total is the
 //!   monotone `SUM` of window values.
@@ -31,12 +32,16 @@
 //! - `r2_bytes` is measured live at read time, windowed by the current hour,
 //!   and trusted only when the row names that current hour.
 //!
-//! Attribution is **application time**, not event time. A record is charged to
-//! the owner known when it lands (live app row, else the last-owner registry);
-//! an already-charged record is never reassigned. A build completed before an
-//! ownership transfer but delivered after it is therefore charged to the new
-//! owner. Noite's feed carries no event-time owner, so this must be fixed
-//! upstream before hosted build quotas can be enforced on transferred apps.
+//! Attribution splits in two. **Day** is event time: a record counts toward
+//! the UTC day of its `window` (Noite's attempt minute), never the day the
+//! sweep landed it (`updated_at`), so a build delivered after midnight
+//! still spends the day it ran. **Owner** is application time: a record is
+//! charged to the owner known when it lands (live app row, else the
+//! last-owner registry); an already-charged record is never reassigned. A
+//! build completed before an ownership transfer but delivered after it is
+//! therefore charged to the new owner. Noite's feed carries no event-time
+//! owner, so this must be fixed upstream before hosted build quotas can be
+//! enforced on transferred apps.
 //! Registry rows for deleted apps are pruned only after the same
 //! `RETAIN_DAYS` horizon as the usage records they attribute; deleting
 //! one at app-delete time would strand a late record unmapped.
@@ -680,6 +685,37 @@ pub async fn requests_month_by_owner(
         .collect())
 }
 
+/// Hosted build minutes `owner_id` burned on UTC `day` (`YYYY-MM-DD`),
+/// summed over terminal `build_ms` attempts. Each attempt charges its
+/// measured `builder_ms` when one was recorded — a measured `0` charges
+/// `0` — and falls back to the wall-clock `value` when `builder_ms` is
+/// absent (pre-v3 feed, pre-build reject, crashed run): unknown is never
+/// silently zero, so unmeasured attempts overcharge queue/deploy time
+/// rather than escaping the cap. The fallback is the accepted tradeoff
+/// documented at the module top.
+///
+/// The day comes from the record's `window` (Noite's attempt minute, ISO
+/// 8601 UTC), i.e. event time — not `updated_at`, which is when the sweep
+/// landed the record. Owner is the application-time owner stored on the
+/// record; see the module docs for that remaining upstream gap.
+pub async fn build_ms_used_on_day(
+    pool: &SqlitePool,
+    owner_id: &str,
+    day: &str,
+) -> anyhow::Result<u64> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(CASE WHEN builder_ms IS NOT NULL \
+             THEN MAX(builder_ms, 0) ELSE MAX(value, 0) END), 0) \
+         FROM app_usage_record \
+         WHERE kind = 'build_ms' AND owner_id = ?1 AND substr(window, 1, 10) = ?2",
+    )
+    .bind(owner_id)
+    .bind(day)
+    .fetch_one(pool)
+    .await?;
+    Ok(total.max(0) as u64)
+}
+
 /// `YYYY-MM` → first and exclusive next UTC month start.
 fn month_bounds(month: &str) -> (String, String) {
     let start = chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
@@ -909,6 +945,82 @@ mod tests {
         apply(&pool, &[contradiction], 5, 3, None).await;
         assert_eq!(attempt(&pool, id).await, (500, Some(120)));
         assert_eq!(build_total(&pool).await, 690);
+    }
+
+    /// The admission sum: measured `builder_ms` wins (a measured `0`
+    /// charges 0, not the wall value), absent falls back to the wall
+    /// value, and the day is the record window's UTC date.
+    #[tokio::test]
+    async fn build_ms_used_on_day_charges_builder_else_wall_by_window_day() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let mut zero = record(
+            "hosted-a1",
+            "build_ms",
+            "2026-12-10T01:00:00Z",
+            500,
+            Some("build_ms:build:z1"),
+        );
+        zero.builder_ms = Some(0);
+        let mut measured = record(
+            "hosted-a1",
+            "build_ms",
+            "2026-12-10T02:00:00Z",
+            900,
+            Some("build_ms:build:z2"),
+        );
+        measured.builder_ms = Some(120);
+        apply(
+            &pool,
+            &[
+                zero,
+                measured,
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-10T03:00:00Z",
+                    300,
+                    Some("build_ms:build:z3"),
+                ),
+                record(
+                    "hosted-a1",
+                    "build_ms",
+                    "2026-12-09T23:59:00Z",
+                    700,
+                    Some("build_ms:build:z4"),
+                ),
+            ],
+            1,
+            3,
+            None,
+        )
+        .await;
+        // 0 (measured) + 120 (measured) + 300 (wall fallback); the
+        // 2026-12-09 attempt belongs to its own window day.
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u1", "2026-12-10")
+                .await
+                .unwrap(),
+            420
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u1", "2026-12-09")
+                .await
+                .unwrap(),
+            700
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u1", "2026-12-11")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            build_ms_used_on_day(&pool, "nobody", "2026-12-10")
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
