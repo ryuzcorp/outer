@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -45,14 +44,6 @@ pub const MIN_PAGE_SIZE: i64 = 1;
 pub const MAX_PAGE_SIZE: i64 = 100;
 /// `cello d1 execute` budget, matching Noite's 30 s.
 pub const D1_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Bound on detached native database mutations (write, bulk delete and
-/// restore). Each task owns the durable intent, a `cello d1` child, its
-/// deadline and its audit until it settles, so a disconnected client can
-/// neither leave unbounded children behind nor block new admissions.
-const NATIVE_D1_MUTATION_CONCURRENCY: usize = 8;
-static NATIVE_D1_MUTATION_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(NATIVE_D1_MUTATION_CONCURRENCY)));
 
 // ---------------------------------------------------------------------------
 // Wire types (snake_case, matching the console's other APIs)
@@ -1681,38 +1672,6 @@ pub(crate) enum OwnedD1Failure {
     D1(D1Error),
     /// A definitive mutation whose success audit failed; answer this response.
     Response(Box<Response>),
-}
-
-/// Hand one database mutation to a bounded detached task.
-///
-/// Only the permit is awaited by the request. Once acquired, the handoff to
-/// `tokio::spawn` is synchronous: a disconnect while the lane is full starts
-/// nothing, and a disconnect after the handoff cannot cancel admission (the
-/// durable intent), the child deadline or the audit. The task owns all three.
-pub(crate) async fn spawn_owned<F, T>(future: F) -> Result<T, OwnedD1Failure>
-where
-    F: std::future::Future<Output = Result<T, OwnedD1Failure>> + Send + 'static,
-    T: Send + 'static,
-{
-    let permit = NATIVE_D1_MUTATION_PERMITS
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            OwnedD1Failure::D1(D1Error::Unavailable(anyhow::anyhow!(
-                "the database mutation lane is unavailable"
-            )))
-        })?;
-    let handle = tokio::spawn(async move {
-        let _permit = permit;
-        future.await
-    });
-    match handle.await {
-        Ok(result) => result,
-        Err(join) => Err(OwnedD1Failure::D1(D1Error::Unavailable(anyhow::anyhow!(
-            "the owned database mutation task ended without a result: {join}"
-        )))),
-    }
 }
 
 /// The audit outcome/code one write attempt records. The mutation's error is
@@ -3606,7 +3565,7 @@ exit 0
 
     async fn router_app(
         pool: &SqlitePool,
-        state: &tempfile::TempDir,
+        _state: &tempfile::TempDir,
     ) -> (Router, tokio::task::JoinHandle<()>) {
         let (config, _codes) = test_config();
         let auth = AuthState {
@@ -3911,42 +3870,6 @@ exit 0
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["deleted"], 2);
         drop(ana);
-    }
-
-    /// A fenced app refuses both native D1 mutations at admission, before a
-    /// child (or even a fleet wake) exists, and audits the typed refusal.
-    /// A child that ran but whose answer was lost is ambiguous: the durable
-    /// intent stays armed so export certification refuses the snapshot.
-    /// Once the handoff happened, cancelling the request future must not
-    /// cancel the detached task: it owns admission, the child and the audit.
-    #[tokio::test]
-    async fn cancelling_the_request_after_handoff_does_not_cancel_the_task() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let ran = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let request = tokio::spawn(async move {
-            spawn_owned(async move {
-                let _ = started_tx.send(());
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                flag.store(true, Ordering::SeqCst);
-                Ok::<(), OwnedD1Failure>(())
-            })
-            .await
-        });
-        started_rx.await.expect("the detached task started");
-        request.abort();
-        let _ = request.await;
-        for _ in 0..100 {
-            if ran.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            ran.load(Ordering::SeqCst),
-            "the request was cancelled but its detached mutation still ran"
-        );
     }
 
     /// The console restore handler refuses a fenced app before the fresh

@@ -64,7 +64,6 @@ use outer::access::AccessKey;
 use outer::age::AgeKey;
 use outer::apps::{self, Allocation};
 use outer::config::{CrawlConfig, EdgeAuthConfig, NoiteConfig};
-use outer::fleet::manager::{FleetManager, FleetStorage, ManagerSettings};
 use outer::http::proxy::{self, ProxyState};
 use outer::moderation::crawl::{self, HostedCrawl};
 use outer::moderation::jev::{JevClient, JevConfig};
@@ -73,8 +72,6 @@ use outer::platform::edge;
 use outer::platform::edge_client::{EdgeHttpClient, EdgeSocket};
 use outer::platform::ingress::{EdgeIngress, EdgeIngressConfig};
 use outer::platform::{self, NoitePlatform, Platform as _, ProjectRef};
-use outer::secrets::SecretsKey;
-use outer::store::credentials::CredentialSource;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1697,34 +1694,10 @@ async fn real_wire_app_delivery() {
         deploy.error
     );
 
-    let fleets = FleetManager::new(ManagerSettings {
-        data_dir: f._db.path().join("fleets"),
-        cello_bin: "cello".to_string(),
-        storage: FleetStorage {
-            endpoint: "http://127.0.0.1:1".to_string(),
-            region: "us-east-1".to_string(),
-            bucket: "outer-app-path".to_string(),
-            credentials: CredentialSource::Static {
-                access_key_id: "outer-app-path-access".to_string(),
-                secret_access_key: "outer-app-path-secret-outer-app-path-secret".to_string(),
-            },
-        },
-        cgroups: None,
-        memory_max_bytes: 0,
-        cpu_max: "100000 100000".to_string(),
-        sleep_after: Duration::from_secs(1800),
-        credential_refresh_after: Duration::from_secs(86400),
-        wake_timeout: Duration::from_secs(5),
-        secrets_key: SecretsKey::derive("outer-app-path-contract-only"),
-        wake_concurrency: 1,
-        always_on_max: 0,
-        preview_max: 0,
-    });
     // The actual product proxy, wired exactly like `serve`: the shared
     // verified connector socket and the live ingress proof from `setup`.
     let state = ProxyState::new(
         f.pool.clone(),
-        fleets,
         f.base_domain.clone(),
         false,
         MetricsAgg::new(),

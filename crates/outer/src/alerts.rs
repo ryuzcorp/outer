@@ -21,7 +21,7 @@ use sha2::Sha256;
 use sqlx::SqlitePool;
 
 use crate::apps::App;
-use crate::auth::{now_ms, EmailSender};
+use crate::auth::EmailSender;
 
 /// Debounce: at most one deploy-failure email per app per hour.
 pub const DEPLOY_DEBOUNCE_MS: i64 = 3_600_000;
@@ -767,28 +767,6 @@ mod tests {
         )
         .bind(id)
         .bind(email)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
-    async fn seed_app(pool: &SqlitePool, id: &str, slug: &str, owner: &str) {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(1);
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let uid = 10000 + n;
-        let port = 18100 + 10 * n;
-        sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
-                          last_activity_at, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
-        )
-        .bind(id)
-        .bind(slug)
-        .bind(owner)
-        .bind(uid as i64)
-        .bind(port as i64)
-        .bind((port + 1) as i64)
         .execute(pool)
         .await
         .unwrap();

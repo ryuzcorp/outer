@@ -264,7 +264,6 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
         inactivity_notices: i64,
         expired_at: Option<i64>,
         downgraded_stopped_at: Option<i64>,
-        platform: String,
         #[sqlx(rename = "lastActiveAt")]
         owner_last_active: i64,
     }
@@ -272,7 +271,7 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
         "SELECT a.id AS id, a.slug AS slug, a.owner_id AS owner_id, u.email AS email, \
                 u.plan AS plan, u.banned AS banned, a.last_activity_at AS last_activity_at, \
                 a.inactivity_notices AS inactivity_notices, a.expired_at AS expired_at, \
-                a.downgraded_stopped_at AS downgraded_stopped_at, a.platform AS platform, \
+                a.downgraded_stopped_at AS downgraded_stopped_at, \
                 u.lastActiveAt AS lastActiveAt \
          FROM app AS a JOIN user AS u ON u.id = a.owner_id",
     )

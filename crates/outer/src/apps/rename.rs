@@ -77,7 +77,7 @@
 //! claim and the transaction re-checks it — a racing `create_app` for the
 //! new slug converges to a clean refusal either way.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context as _;
 use sqlx::SqlitePool;
@@ -740,6 +740,7 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     struct Fx {

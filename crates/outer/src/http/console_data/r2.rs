@@ -34,19 +34,6 @@ use crate::platform::data as pdata;
 
 /// R2's own key bound (1..=1024 bytes).
 const R2_MAX_KEY_BYTES: usize = 1024;
-/// Folders + files one listing page returns.
-const R2_PAGE_LIMIT: usize = 100;
-/// One delete call carries at most this many keys (the UI's bulk cap).
-const R2_DELETE_LIMIT: usize = 100;
-/// Largest object the raw download serves, matching the UI's upload cap.
-const R2_RAW_CAP: i64 = 67_108_864;
-/// Largest body the text preview fetches; display truncates to
-/// [`R2_PREVIEW_CAP`] and anything larger previews as `null`.
-const R2_PREVIEW_FETCH_CAP: i64 = 1_048_576;
-/// Largest body the text preview displays.
-const R2_PREVIEW_CAP: usize = 262_144;
-/// HEADs one listing page runs in parallel for content types.
-const R2_HEAD_CONCURRENCY: usize = 8;
 /// Largest upload the browser may send (spooled, never buffered twice).
 const R2_UPLOAD_CAP: usize = 67_108_864;
 
@@ -93,26 +80,6 @@ pub struct R2Object {
     pub last_modified: String,
     pub content_type: Option<String>,
     pub etag: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct R2Preview {
-    pub(crate) bucket: String,
-    pub(crate) prefix: String,
-    pub(crate) folders: Vec<R2Folder>,
-    pub(crate) objects: Vec<R2Object>,
-    pub(crate) next_cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct R2File {
-    pub(crate) key: String,
-    pub(crate) size: i64,
-    pub(crate) truncated: bool,
-    pub(crate) content_type: Option<String>,
-    pub(crate) text: Option<String>,
 }
 
 fn hex_digit(value: u8) -> char {
@@ -257,14 +224,6 @@ pub fn r2_header_ok(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
         && value.bytes().all(|byte| (0x20..0x7F).contains(&byte))
-}
-
-fn normalize_prefix(prefix: &str) -> String {
-    if prefix.is_empty() || prefix.ends_with('/') {
-        prefix.to_string()
-    } else {
-        format!("{prefix}/")
-    }
 }
 
 /// Parse `r2_buckets` from the built wrangler config. Entries need a string
@@ -422,61 +381,6 @@ pub fn cello_delete_argv(
     args
 }
 
-/// Split one S3 page into the rows a browser shows: `CommonPrefixes` are the
-/// folders below the listed prefix, `Contents` the files in it. The zero-byte
-/// marker that makes an empty folder visible lands in `Contents` as `<folder>/`
-/// and is dropped — the folder itself comes back as a common prefix. Pure so
-/// the prefix/delimiter rules stay unit-testable without a store.
-fn split_page(
-    s3_prefix: &str,
-    parent: &str,
-    stored_prefixes: &[String],
-    stored_objects: &[crate::store::s3::S3Object],
-) -> (Vec<R2Folder>, Vec<R2Object>) {
-    let mut folders = Vec::new();
-    for stored in stored_prefixes {
-        let Some(relative) = stored.strip_prefix(s3_prefix) else {
-            continue;
-        };
-        let decoded = r2_decode(relative);
-        // A prefix always ends in `/`; the name is the segment before it, and
-        // an empty one (a key with an empty segment) still browses.
-        let trimmed = decoded.strip_suffix('/').unwrap_or(&decoded);
-        let name = trimmed.rsplit('/').next().unwrap_or("");
-        folders.push(R2Folder {
-            name: if name.is_empty() {
-                "(empty)".to_string()
-            } else {
-                name.to_string()
-            },
-            prefix: format!("{parent}{decoded}"),
-        });
-    }
-    folders.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let mut objects = Vec::new();
-    for object in stored_objects {
-        let Some(relative) = object.key.strip_prefix(s3_prefix) else {
-            continue;
-        };
-        let key = format!("{parent}{}", r2_decode(relative));
-        if key.ends_with('/') {
-            continue;
-        }
-        let name = key.rsplit('/').next().unwrap_or("").to_string();
-        objects.push(R2Object {
-            key,
-            name,
-            size: i64::try_from(object.size).unwrap_or(i64::MAX),
-            last_modified: object.last_modified.clone(),
-            content_type: None,
-            etag: Some(object.etag.clone()),
-        });
-    }
-    objects.sort_by(|a, b| a.key.cmp(&b.key));
-    (folders, objects)
-}
-
 /// The raw-download response: the stored media type, an inline filename, no
 /// sniffing, and a `sandbox` CSP on the types a browser renders as a
 /// document.
@@ -503,53 +407,6 @@ pub(crate) fn raw_response(content_type: Option<&str>, filename: &str, bytes: Ve
     builder
         .body(Body::from(bytes))
         .unwrap_or_else(|_| super::unavailable("download failed".to_string()))
-}
-
-/// R2 bindings from the deployed manifest's `raw_metadata.bindings`: entries
-/// shaped `{"type": "r2_bucket", "name": <binding>, "bucket_name": <bucket>}`
-/// (cello's record of the built wrangler config; the `name`/`bucket_name`
-/// fallbacks cover the `binding`/`bucket` spellings). Anything else —
-/// D1, assets, vars, unknown types — is skipped, never failed: one unknown
-/// entry must not hide the buckets that parse. In particular `vars` (which
-/// may hold injected secret values) is never read, logged or returned.
-pub(crate) fn parse_manifest_r2(manifest: &serde_json::Value) -> Vec<R2Bucket> {
-    let bindings = manifest
-        .get("raw_metadata")
-        .and_then(|meta| meta.get("bindings"))
-        .and_then(|bindings| bindings.as_array());
-    let Some(bindings) = bindings else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in bindings {
-        let is_r2 = entry.get("type").and_then(|v| v.as_str()) == Some("r2_bucket");
-        if !is_r2 {
-            continue;
-        }
-        let binding = entry
-            .get("name")
-            .or_else(|| entry.get("binding"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let bucket = entry
-            .get("bucket_name")
-            .or_else(|| entry.get("bucket"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if validate_binding(binding).is_err() || validate_bucket_name(bucket).is_err() {
-            tracing::warn!(
-                binding,
-                bucket,
-                "skipping manifest R2 binding that fails validation"
-            );
-            continue;
-        }
-        out.push(R2Bucket {
-            binding: binding.to_string(),
-            bucket: bucket.to_string(),
-        });
-    }
-    out
 }
 
 /// Backend failures (S3/cello) answer 500 with the failure's detail in
@@ -591,12 +448,10 @@ async fn api_buckets(
         Err(res) => return res,
     };
     match pdata::backend(&state.mcp, &app) {
-        Err(err) => {
-            return super::unavailable_friendly(
-                format!("{err:#}"),
-                "Couldn't load the buckets right now. Try again.",
-            );
-        }
+        Err(err) => super::unavailable_friendly(
+            format!("{err:#}"),
+            "Couldn't load the buckets right now. Try again.",
+        ),
         Ok(Some((noite, project))) => {
             return match pdata::r2_buckets(&noite, &project, pdata::LBL_CONSOLE_READ).await {
                 Ok(buckets) => super::ok(serde_json::json!({
@@ -611,12 +466,10 @@ async fn api_buckets(
                 ),
             };
         }
-        Ok(None) => {
-            return super::unavailable_friendly(
-                "no hosted backend for this app".to_string(),
-                "Couldn't load the buckets right now. Try again.",
-            );
-        }
+        Ok(None) => super::unavailable_friendly(
+            "no hosted backend for this app".to_string(),
+            "Couldn't load the buckets right now. Try again.",
+        ),
     }
 }
 
@@ -653,12 +506,10 @@ async fn api_list(
     };
     let _ = account;
     match pdata::backend(&state.mcp, &app) {
-        Err(err) => {
-            return super::unavailable_friendly(
-                format!("{err:#}"),
-                "Couldn't list this bucket right now. Try again.",
-            );
-        }
+        Err(err) => super::unavailable_friendly(
+            format!("{err:#}"),
+            "Couldn't list this bucket right now. Try again.",
+        ),
         Ok(Some((noite, project))) => {
             let prefix = (!query.prefix.is_empty()).then_some(query.prefix.as_str());
             return match pdata::r2_list(
@@ -694,12 +545,10 @@ async fn api_list(
                 ),
             };
         }
-        Ok(None) => {
-            return super::unavailable_friendly(
-                "no hosted backend for this app".to_string(),
-                "Couldn't list this bucket right now. Try again.",
-            );
-        }
+        Ok(None) => super::unavailable_friendly(
+            "no hosted backend for this app".to_string(),
+            "Couldn't list this bucket right now. Try again.",
+        ),
     }
 }
 
@@ -714,12 +563,10 @@ async fn api_file(
         Err(res) => return res,
     };
     match pdata::backend(&state.mcp, &app) {
-        Err(err) => {
-            return super::unavailable_friendly(
-                format!("{err:#}"),
-                "Couldn't open this object right now. Try again.",
-            );
-        }
+        Err(err) => super::unavailable_friendly(
+            format!("{err:#}"),
+            "Couldn't open this object right now. Try again.",
+        ),
         Ok(Some((noite, project))) => {
             return match pdata::r2_file(
                 &noite,
@@ -743,12 +590,10 @@ async fn api_file(
                 ),
             };
         }
-        Ok(None) => {
-            return super::unavailable_friendly(
-                "no hosted backend for this app".to_string(),
-                "Couldn't open this object right now. Try again.",
-            );
-        }
+        Ok(None) => super::unavailable_friendly(
+            "no hosted backend for this app".to_string(),
+            "Couldn't open this object right now. Try again.",
+        ),
     }
 }
 
@@ -763,12 +608,10 @@ async fn api_raw(
         Err(res) => return res,
     };
     match pdata::backend(&state.mcp, &app) {
-        Err(err) => {
-            return super::unavailable_friendly(
-                format!("{err:#}"),
-                "Couldn't download this object right now. Try again.",
-            );
-        }
+        Err(err) => super::unavailable_friendly(
+            format!("{err:#}"),
+            "Couldn't download this object right now. Try again.",
+        ),
         Ok(Some((noite, project))) => {
             return match pdata::r2_raw(
                 &noite,
@@ -789,127 +632,10 @@ async fn api_raw(
                 ),
             };
         }
-        Ok(None) => {
-            return super::unavailable_friendly(
-                "no hosted backend for this app".to_string(),
-                "Couldn't download this object right now. Try again.",
-            );
-        }
-    }
-}
-
-/// Whether an upload of `size` bytes would pass the plan's R2 cap on top of
-/// `measured` already-stored bytes. Pure so the boundary stays unit-tested;
-/// `u64::MAX` measurements saturate instead of wrapping.
-pub(crate) fn r2_upload_over_cap(measured: u64, size: u64, cap: u64) -> bool {
-    measured.saturating_add(size) > cap
-}
-
-/// Refuse a Console upload up front when the app's last measured R2 bytes
-/// plus this upload's size would pass the plan cap. `None` means proceed.
-/// The measurement is the sweep's (`app.r2_measured_bytes`), falling back to
-/// a live sizing that is stored when nothing is recorded yet. Fail-open on
-/// store or database trouble (with a warning): a hiccup must not brick
-/// uploads, and the hourly sweep flag stays the hard enforcement.
-pub(crate) async fn refuse_r2_over_cap(
-    mcp: &crate::mcp::McpState,
-    app: &crate::apps::App,
-    size: u64,
-) -> Option<Response> {
-    let plan = crate::mcp::tools::plan_of(&mcp.pool, &app.owner_id)
-        .await
-        .unwrap_or_else(|_| "free".to_string());
-    let cap = crate::limits::r2_cap_bytes(&plan);
-    let stored: Option<i64> = match sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT r2_measured_bytes FROM app WHERE id = ?1",
-    )
-    .bind(&app.id)
-    .fetch_optional(&mcp.pool)
-    .await
-    {
-        Ok(row) => row.flatten(),
-        Err(err) => {
-            tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "r2 upload gate: measurement read failed");
-            return None;
-        }
-    };
-    let measured = match stored {
-        Some(m) => m.max(0) as u64,
-        None => {
-            let live = match mcp
-                .store
-                .prefix_bytes(&format!("fleets/{}/r2/", app.slug))
-                .await
-            {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    tracing::warn!(slug = %app.slug, error = %format!("{err:#}"), "r2 upload gate: live sizing failed");
-                    return None;
-                }
-            };
-            let _ = sqlx::query(
-                "UPDATE app SET r2_measured_bytes = ?1 WHERE id = ?2 AND r2_measured_bytes IS NULL",
-            )
-            .bind(live.min(i64::MAX as u64) as i64)
-            .bind(&app.id)
-            .execute(&mcp.pool)
-            .await;
-            live
-        }
-    };
-    if !r2_upload_over_cap(measured, size, cap) {
-        return None;
-    }
-    let upgrade_url = mcp
-        .billing
-        .upgrade_url(&app.owner_id, chrono::Utc::now().timestamp());
-    Some(super::data_json(
-        StatusCode::TOO_MANY_REQUESTS,
-        serde_json::json!({
-            "error": "quota_exceeded",
-            "message": format!(
-                "{} storage is read-only: R2 holds {} MB and this upload adds {} MB over the {} MB cap",
-                app.slug,
-                measured / 1_048_576,
-                size / 1_048_576,
-                cap / 1_048_576,
-            ),
-            "user_message": format!(
-                "This upload would push {} over its R2 cap on your Outer {plan} plan — nothing is deleted. Free space here or upgrade to Pro for bigger caps.",
-                app.slug,
-            ),
-            "quota": "storage_bytes",
-            "upgrade_url": upgrade_url,
-        }),
-    ))
-}
-
-/// Add an upload's bytes to the stored R2 measurement (only when one is
-/// stored — otherwise the next gate re-sizes live). Best effort.
-pub(crate) async fn adjust_r2_measured(pool: &sqlx::SqlitePool, app_id: &str, delta: i64) {
-    if let Err(err) = sqlx::query(
-        "UPDATE app SET r2_measured_bytes = r2_measured_bytes + ?1 \
-         WHERE id = ?2 AND r2_measured_bytes IS NOT NULL",
-    )
-    .bind(delta)
-    .bind(app_id)
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(app = app_id, error = %format!("{err:#}"), "r2 measurement adjust failed");
-    }
-}
-
-/// Forget the stored R2 measurement after a delete (cello reports no freed
-/// bytes): the next upload gate re-sizes live instead of refusing against a
-/// stale-high number. Best effort.
-pub(crate) async fn clear_r2_measured(pool: &sqlx::SqlitePool, app_id: &str) {
-    if let Err(err) = sqlx::query("UPDATE app SET r2_measured_bytes = NULL WHERE id = ?1")
-        .bind(app_id)
-        .execute(pool)
-        .await
-    {
-        tracing::warn!(app = app_id, error = %format!("{err:#}"), "r2 measurement clear failed");
+        Ok(None) => super::unavailable_friendly(
+            "no hosted backend for this app".to_string(),
+            "Couldn't download this object right now. Try again.",
+        ),
     }
 }
 
@@ -1281,35 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn manifest_r2_bindings_skip_non_r2_and_invalid_entries() {
-        let manifest = serde_json::json!({
-            "raw_metadata": {
-                "bindings": [
-                    {"type": "r2_bucket", "name": "FILES", "bucket_name": "files"},
-                    {"type": "d1", "name": "DB", "database_name": "app-db"},
-                    {"type": "assets"},
-                    {"type": "r2_bucket", "name": "BAD", "bucket_name": "-evil"},
-                    {"type": "r2_bucket", "name": "NO_BUCKET"},
-                    {"type": "kv", "name": "KV"},
-                ],
-                "vars": {"SECRET": "should-never-leak"},
-            },
-        });
-        let buckets = parse_manifest_r2(&manifest);
-        // Only the valid R2 entry survives; D1/assets/KV/invalid entries
-        // are skipped, and `vars` are never read.
-        assert_eq!(
-            buckets,
-            vec![R2Bucket {
-                binding: "FILES".to_string(),
-                bucket: "files".to_string()
-            },]
-        );
-        assert!(parse_manifest_r2(&serde_json::json!({})).is_empty());
-        assert!(parse_manifest_r2(&serde_json::json!({"raw_metadata": {}})).is_empty());
-    }
-
-    #[test]
     fn keys_never_escape_the_bucket_prefix() {
         let bucket = R2Bucket {
             binding: "F".to_string(),
@@ -1401,50 +1098,6 @@ mod tests {
         assert_eq!(res.headers()["content-type"], "application/octet-stream");
     }
 
-    fn stored(key: &str) -> crate::store::s3::S3Object {
-        crate::store::s3::S3Object {
-            key: key.to_string(),
-            last_modified: "2026-10-06T11:00:57.528Z".to_string(),
-            size: 15,
-            etag: "etag".to_string(),
-        }
-    }
-
-    #[test]
-    fn a_page_splits_into_folders_then_files() {
-        let base = "fleets/app/r2/bucket/";
-        let prefixes = vec![
-            format!("{base}dir/"),
-            format!("{base}a/"),
-            "fleets/other/r2/bucket/dir/".to_string(),
-        ];
-        let objects = vec![
-            stored(&format!("{base}dir/hello.txt")),
-            stored(&format!("{base}photos/%")),
-            stored(&format!("{base}pic name+caf%C3%A9 (1).png")),
-        ];
-        let (folders, objects) = split_page(base, "", &prefixes, &objects);
-        let names: Vec<String> = folders.iter().map(|folder| folder.name.clone()).collect();
-        assert_eq!(names, ["a", "dir"]);
-        assert_eq!(folders[0].prefix, "a/");
-        let keys: Vec<String> = objects.iter().map(|object| object.key.clone()).collect();
-        assert_eq!(keys, ["dir/hello.txt", "pic name+café (1).png"]);
-        assert_eq!(objects[0].name, "hello.txt");
-        assert_eq!(objects[0].size, 15);
-    }
-
-    #[test]
-    fn an_empty_segment_folder_browses_as_empty() {
-        let base = "fleets/app/r2/bucket/a/";
-        let prefixes = vec![format!("{base}%/")];
-        let (folders, objects) =
-            split_page(base, "a/", &prefixes, &[stored(&format!("{base}%/b"))]);
-        assert_eq!(folders[0].name, "(empty)");
-        assert_eq!(folders[0].prefix, "a//");
-        // A key with an empty segment round-trips through the parent prefix.
-        assert_eq!(objects[0].key, "a//b");
-        assert_eq!(objects[0].name, "b");
-    }
     /// Backend failures (the live R2 501 whose XML names `NotImplemented`)
     /// keep their detail in `message` but show a friendly `user_message`:
     /// raw store XML must never reach the UI. Validation errors still show
@@ -1484,115 +1137,5 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["message"], "invalid prefix");
         assert_eq!(json["user_message"], "invalid prefix");
-    }
-
-    #[test]
-    fn upload_gate_fits_measured_plus_size_against_the_cap() {
-        let free = crate::limits::FREE_R2_BYTES;
-        assert!(!r2_upload_over_cap(0, 1, free));
-        assert!(!r2_upload_over_cap(free - 11, 11, free));
-        assert!(r2_upload_over_cap(free - 10, 11, free));
-        assert!(r2_upload_over_cap(free, 1, free));
-        // Saturating: a corrupted-huge measurement refuses, never wraps.
-        assert!(r2_upload_over_cap(u64::MAX, 1, free));
-    }
-
-    async fn gate_state(measured: Option<i64>) -> (crate::mcp::McpState, crate::apps::App) {
-        let pool = crate::auth::test_support::test_pool().await;
-        let (config, _codes) = crate::auth::test_support::test_config();
-        sqlx::query(
-            "INSERT INTO user (id, email, plan, lastActiveAt, createdAt, updatedAt) \
-             VALUES ('a1', 'ana@example.com', 'free', 0, 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
-             last_activity_at, created_at, r2_measured_bytes) \
-             VALUES ('app1', 'shop', 'a1', 300001, 20001, 20002, 0, 0, ?1)",
-        )
-        .bind(measured)
-        .execute(&pool)
-        .await
-        .unwrap();
-        let auth = crate::auth::AuthState {
-            pool: pool.clone(),
-            config,
-        };
-        let state = crate::mcp::McpState::for_tests(pool, auth);
-        let app = crate::apps::get_by_slug(&state.pool, "shop")
-            .await
-            .unwrap()
-            .unwrap();
-        (state, app)
-    }
-
-    async fn refusal_body(res: Response) -> (StatusCode, serde_json::Value) {
-        let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap())
-    }
-
-    #[tokio::test]
-    async fn upload_gate_refuses_up_front_past_the_cap() {
-        let free = crate::limits::FREE_R2_BYTES;
-        let (state, app) = gate_state(Some((free - 10) as i64)).await;
-        // Fits: no refusal.
-        assert!(refuse_r2_over_cap(&state, &app, 10).await.is_none());
-        // One byte past: 429 with the quota shape the UI's Upgrade button
-        // reads.
-        let res = refuse_r2_over_cap(&state, &app, 11)
-            .await
-            .expect("an over-cap upload is refused up front");
-        let (status, json) = refusal_body(res).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(json["error"], "quota_exceeded");
-        assert_eq!(json["quota"], "storage_bytes");
-        assert!(json["upgrade_url"].is_string());
-    }
-
-    #[tokio::test]
-    async fn upload_gate_sizes_live_when_nothing_is_stored() {
-        let free = crate::limits::FREE_R2_BYTES;
-        let (state, app) = gate_state(None).await;
-        state
-            .store
-            .put("fleets/shop/r2/assets/logo.png", vec![0u8; 100])
-            .await
-            .unwrap();
-        // The live 100 bytes are measured and stored by the gate itself.
-        assert!(refuse_r2_over_cap(&state, &app, 10).await.is_none());
-        let stored: Option<i64> =
-            sqlx::query_scalar("SELECT r2_measured_bytes FROM app WHERE id = 'app1'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(stored, Some(100));
-        // And the fresh measurement gates the next upload.
-        let res = refuse_r2_over_cap(&state, &app, free)
-            .await
-            .expect("stored bytes plus a cap-sized upload refuses");
-        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    #[tokio::test]
-    async fn put_and_delete_keep_the_measurement_current() {
-        let (state, app) = gate_state(Some(100)).await;
-        adjust_r2_measured(&state.pool, &app.id, 50).await;
-        let stored: i64 = sqlx::query_scalar("SELECT r2_measured_bytes FROM app WHERE id = 'app1'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-        assert_eq!(stored, 150, "an upload's bytes join the measurement");
-        clear_r2_measured(&state.pool, &app.id).await;
-        let stored: Option<i64> =
-            sqlx::query_scalar("SELECT r2_measured_bytes FROM app WHERE id = 'app1'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(stored, None, "a delete invalidates the stale number");
     }
 }

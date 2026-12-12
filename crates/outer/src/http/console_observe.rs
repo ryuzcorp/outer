@@ -27,8 +27,6 @@ use serde_json::json;
 
 use super::console::{authorized_app, guard, logs_query, nostore_json, not_found, ok_json};
 
-/// Seconds between follow polls; each tick emits at most one page.
-const FOLLOW_POLL_SECS: u64 = 2;
 /// Most lines one follow tick emits: a flood prints in pages, not one
 /// giant event, and the cursor still advances past all of them.
 const FOLLOW_PAGE: usize = 200;
@@ -237,7 +235,7 @@ async fn api_logs_stream(
     // Hosted apps follow Noite's journal, never the local native tables.
     match crate::platform::data::backend(mcp, &app) {
         Ok(Some(backend)) => {
-            return hosted_logs_stream(
+            hosted_logs_stream(
                 mcp.pool.clone(),
                 mcp.auth.clone(),
                 session,
@@ -247,22 +245,18 @@ async fn api_logs_stream(
                 cursor,
                 backend,
             )
-            .await;
+            .await
         }
-        Ok(None) => {
-            return nostore_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "could not load logs right now",
-            );
-        }
-        Err(_) => {
-            return nostore_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "could not load logs right now",
-            );
-        }
+        Ok(None) => nostore_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "could not load logs right now",
+        ),
+        Err(_) => nostore_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "could not load logs right now",
+        ),
     }
 }
 

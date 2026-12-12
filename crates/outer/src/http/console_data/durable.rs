@@ -14,8 +14,6 @@
 //! There is no write path: cello exposes no generic storage API for a DO
 //! instance. The UI says so in its empty and help copy.
 
-use std::time::Duration;
-
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -188,49 +186,6 @@ pub fn parse_cell_list(output: &str) -> Vec<DoInstance> {
     instances
 }
 
-/// Durable Object classes from the deployed manifest's top-level
-/// `do_classes`/`sqlite_classes` lists. Entries are class names as strings
-/// (objects with a `class_name` are accepted too); cello-internal classes
-/// (`__D1Database` and any `__`-prefixed name) are skipped — a user class
-/// never collides with one, but a collision must not surface internals.
-/// The manifest carries no binding names, so `name` is the class: the UI
-/// shows classes, and the local-config fallback below is the only path
-/// that knows binding names.
-pub(crate) fn parse_manifest_do(manifest: &serde_json::Value) -> Vec<DoBinding> {
-    let mut out = Vec::new();
-    for key in ["do_classes", "sqlite_classes"] {
-        let Some(list) = manifest.get(key).and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for entry in list {
-            let class = match entry {
-                serde_json::Value::String(name) => name.as_str(),
-                serde_json::Value::Object(_) => entry
-                    .get("class_name")
-                    .or_else(|| entry.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
-                _ => continue,
-            };
-            if class.starts_with("__") {
-                continue;
-            }
-            if validate_do_name(class).is_err() {
-                tracing::warn!(class, "skipping manifest DO class that fails validation");
-                continue;
-            }
-            if out.iter().any(|b: &DoBinding| b.class == class) {
-                continue;
-            }
-            out.push(DoBinding {
-                name: class.to_string(),
-                class: class.to_string(),
-            });
-        }
-    }
-    out
-}
-
 async fn api_classes(
     Path(slug): Path<String>,
     headers: HeaderMap,
@@ -241,7 +196,7 @@ async fn api_classes(
         Err(res) => return res,
     };
     match pdata::backend(&state.mcp, &app) {
-        Err(err) => return unavailable(format!("{err:#}")),
+        Err(err) => unavailable(format!("{err:#}")),
         Ok(Some((noite, project))) => {
             return match pdata::do_classes(&noite, &project, pdata::LBL_CONSOLE_READ).await {
                 // Noite lists class names; the console's `name` is the class
@@ -255,7 +210,7 @@ async fn api_classes(
                 Err(err) => unavailable(format!("{err:#}")),
             };
         }
-        Ok(None) => return unavailable("no hosted backend for this app".to_string()),
+        Ok(None) => unavailable("no hosted backend for this app".to_string()),
     }
 }
 
@@ -270,7 +225,7 @@ async fn api_instances(
         Err(res) => return res,
     };
     match pdata::backend(&state.mcp, &app) {
-        Err(err) => return unavailable(format!("{err:#}")),
+        Err(err) => unavailable(format!("{err:#}")),
         Ok(Some((noite, project))) => {
             return match pdata::do_instances(
                 &noite,
@@ -300,7 +255,7 @@ async fn api_instances(
                 }
             };
         }
-        Ok(None) => return unavailable("no hosted backend for this app".to_string()),
+        Ok(None) => unavailable("no hosted backend for this app".to_string()),
     }
 }
 
@@ -319,12 +274,12 @@ async fn api_probe(
     match pdata::backend(&state.mcp, &app) {
         Ok(Some((noite, project))) => {
             let preview = hosted_preview(&noite, &project, &query).await;
-            return ok(serde_json::json!({"scope": query.scope, "preview": preview}));
+            ok(serde_json::json!({"scope": query.scope, "preview": preview}))
         }
         // A flagged row without a client is an internal error; the probe
         // still answers its best-effort contract rather than a 500.
-        Err(_) => return ok(serde_json::json!({"scope": query.scope, "preview": null})),
-        Ok(None) => return ok(serde_json::json!({"scope": query.scope, "preview": null})),
+        Err(_) => ok(serde_json::json!({"scope": query.scope, "preview": null})),
+        Ok(None) => ok(serde_json::json!({"scope": query.scope, "preview": null})),
     }
 }
 
@@ -383,38 +338,6 @@ mod tests {
         assert!(durable_objects(&serde_json::json!({})).unwrap().is_empty());
         assert!(find_class(&bindings, "Counter").is_ok());
         assert!(find_class(&bindings, "Other").is_err());
-    }
-
-    #[test]
-    fn manifest_do_classes_skip_reserved_and_invalid_entries() {
-        let manifest = serde_json::json!({
-            "do_classes": ["Counter", "RateLimiter", "__D1Database", "__Other", "", "-evil"],
-            "sqlite_classes": ["Counter", {"class_name": "Queue"}],
-        });
-        let bindings = parse_manifest_do(&manifest);
-        // Strings and class_name objects parse; duplicates collapse;
-        // cello-internal `__` classes and invalid names are skipped.
-        // The manifest carries no binding names, so `name` is the class.
-        assert_eq!(
-            bindings,
-            vec![
-                DoBinding {
-                    name: "Counter".to_string(),
-                    class: "Counter".to_string()
-                },
-                DoBinding {
-                    name: "RateLimiter".to_string(),
-                    class: "RateLimiter".to_string()
-                },
-                DoBinding {
-                    name: "Queue".to_string(),
-                    class: "Queue".to_string()
-                },
-            ]
-        );
-        assert!(parse_manifest_do(&serde_json::json!({})).is_empty());
-        assert!(find_class(&bindings, "Counter").is_ok());
-        assert!(find_class(&bindings, "__D1Database").is_err());
     }
 
     #[test]

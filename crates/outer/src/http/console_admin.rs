@@ -494,11 +494,6 @@ async fn api_delete(
     }
 }
 
-async fn purge_host_cache(mcp: &McpState, slug: &str) {
-    let host = format!("{}.{}", slug, mcp.delete_cfg.apps_domain);
-    crate::cloudflare::purge_host_cache(mcp.delete_cfg.cache_purge.as_ref(), &host).await;
-}
-
 #[derive(Debug, Deserialize)]
 struct BanBody {
     email: String,

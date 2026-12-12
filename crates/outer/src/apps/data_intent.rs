@@ -45,19 +45,17 @@ use super::now_ms;
 
 /// The backend resource an admitted mutation writes.
 ///
-/// `put` always means "apply/overwrite" and `delete` means "remove", whether
-/// the resource is an R2 object or D1 rows. `asset` names which one, so an
-/// operator reading unresolved rows can tell what still has to be settled.
+/// `put` always means "apply/overwrite" and `delete` means "remove".
+/// `asset` names which backend, so an operator reading unresolved rows can
+/// tell what still has to be settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asset {
-    R2,
     D1,
 }
 
 impl Asset {
     fn as_str(self) -> &'static str {
         match self {
-            Asset::R2 => "r2",
             Asset::D1 => "d1",
         }
     }
@@ -93,21 +91,6 @@ impl Intent {
     pub fn app_id(&self) -> &str {
         &self.app_id
     }
-}
-
-/// Arm one console R2 mutation under the app's durable fence ordering.
-///
-/// One immediate transaction re-reads the app and its admission marker, then
-/// inserts the intent. A missing app is [`WriteDenied::UnknownApp`]; any
-/// marker other than `none` (including a malformed value) is
-/// [`WriteDenied::Migrating`] and refuses before a child exists. The caller
-/// starts the `cello r2` child only after this returns.
-pub async fn arm(
-    pool: &SqlitePool,
-    app_id: &str,
-    operation: Operation,
-) -> Result<Intent, WriteDenied> {
-    arm_for(pool, app_id, Asset::R2, operation).await
 }
 
 /// Arm one native console D1 mutation under the same durable fence ordering.
@@ -792,8 +775,8 @@ mod tests {
         .execute(&fx.pool)
         .await
         .unwrap();
-        let first = arm(&fx.pool, "app1", Operation::Put).await.unwrap();
-        let other = arm(&fx.pool, "app2", Operation::Delete).await.unwrap();
+        let first = arm_d1(&fx.pool, "app1", Operation::Put).await.unwrap();
+        let other = arm_d1(&fx.pool, "app2", Operation::Delete).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 1);
         clear(&fx.pool, &first).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
@@ -809,7 +792,7 @@ mod tests {
     async fn a_committed_fence_refuses_the_arm_before_the_child() {
         let fx = fixture().await;
         fence(&fx.pool, "app1").await;
-        let error = arm(&fx.pool, "app1", Operation::Put).await.unwrap_err();
+        let error = arm_d1(&fx.pool, "app1", Operation::Put).await.unwrap_err();
         assert!(
             matches!(error, WriteDenied::Migrating { .. }),
             "a fenced app must be a typed refusal: {error:?}"
@@ -820,7 +803,9 @@ mod tests {
     #[tokio::test]
     async fn a_missing_app_refuses_before_arming() {
         let fx = fixture().await;
-        let error = arm(&fx.pool, "gone", Operation::Delete).await.unwrap_err();
+        let error = arm_d1(&fx.pool, "gone", Operation::Delete)
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, WriteDenied::UnknownApp(_)),
             "a missing app must be a typed refusal: {error:?}"
@@ -831,7 +816,7 @@ mod tests {
     #[tokio::test]
     async fn an_armed_intent_survives_a_later_fence() {
         let fx = fixture().await;
-        let intent = arm(&fx.pool, "app1", Operation::Put).await.unwrap();
+        let intent = arm_d1(&fx.pool, "app1", Operation::Put).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 1);
         fence(&fx.pool, "app1").await;
         // Setting the fence does not settle or clear the earlier write: its
@@ -853,10 +838,10 @@ mod tests {
             1,
             "the shared certification read counts the Git intent"
         );
-        let r2 = arm(&fx.pool, "app1", Operation::Put).await.unwrap();
+        let d1 = arm_d1(&fx.pool, "app1", Operation::Put).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 2);
         clear_git(&fx.pool, &git).await.unwrap();
-        clear(&fx.pool, &r2).await.unwrap();
+        clear(&fx.pool, &d1).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
     }
 
@@ -904,17 +889,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn d1_and_r2_intents_are_counted_together_and_name_their_asset() {
+    async fn d1_intents_are_counted_together_and_name_their_asset() {
         let fx = fixture().await;
-        let r2 = arm(&fx.pool, "app1", Operation::Put).await.unwrap();
-        let d1 = arm_d1(&fx.pool, "app1", Operation::Delete).await.unwrap();
+        let put = arm_d1(&fx.pool, "app1", Operation::Put).await.unwrap();
+        let delete = arm_d1(&fx.pool, "app1", Operation::Delete).await.unwrap();
         assert_eq!(
             unsettled(&fx.pool, "app1").await.unwrap(),
             2,
-            "certification counts every resource on the app"
+            "certification counts every unsettled intent on the app"
         );
         let assets: Vec<(String, String)> = sqlx::query_as(
-            "SELECT asset, operation FROM app_data_intent WHERE app_id = 'app1' ORDER BY asset",
+            "SELECT asset, operation FROM app_data_intent WHERE app_id = 'app1' ORDER BY operation",
         )
         .fetch_all(&fx.pool)
         .await
@@ -923,11 +908,11 @@ mod tests {
             assets,
             vec![
                 ("d1".to_string(), "delete".to_string()),
-                ("r2".to_string(), "put".to_string()),
+                ("d1".to_string(), "put".to_string()),
             ]
         );
-        clear(&fx.pool, &r2).await.unwrap();
-        clear(&fx.pool, &d1).await.unwrap();
+        clear(&fx.pool, &put).await.unwrap();
+        clear(&fx.pool, &delete).await.unwrap();
         assert_eq!(unsettled(&fx.pool, "app1").await.unwrap(), 0);
     }
 

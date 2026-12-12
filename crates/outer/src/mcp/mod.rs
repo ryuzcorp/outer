@@ -29,7 +29,6 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use crate::apps::App;
 use crate::auth::{AuthState, Principal};
 use crate::store::Store;
 
