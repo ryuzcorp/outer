@@ -570,6 +570,15 @@ proof. Never pin the floating `alpha`/`edge` tag, and never use the isolated
 private-netns boot as proof of the host fleet bind. The RustFS pin moves
 only when Noite's own `docker/compose.yaml` moves it.
 
+## Master-key custody
+
+Do not set `NOITE_MASTER_KEY` in `noite.env`. On first boot the runner
+generates `<data dir>/master.key` (mode `0600`) inside the `noite-data`
+volume and reuses it to encrypt sealed app secrets. Back up `master.key`
+encrypted offline alongside the volume: losing or replacing it while
+sealed secret rows exist fails runner boot closed instead of silently
+generating a new key (see `deploy/noite.env.example`).
+
 ## Known limits
 
 - **Capacity** is 1024 projects, bounded by the project uid range (and the

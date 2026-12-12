@@ -1,18 +1,14 @@
 //! Console Durable Objects viewer backend: read-only class/instance list
 //! plus a best-effort storage preview.
 //!
-//! Ported from Noite `apps/runner/src/host/storage/durable.rs` @ 58a977a
-//! (Apache-2.0): `cello cell list --json` walks the fleet bucket directly
-//! (no live node needed), reserved cello-internal classes are skipped, and
-//! each instance is additionally probed with `GET /do/{scope}?read=1` — the
-//! app's own handler decides what the preview says. Adapted to Outer: scoped
-//! credentials from [`super::scoped_creds`], the class allowlist from the
-//! app's declared `durable_objects`, and the probe split into its own
-//! endpoint so a class with many instances lists fast (Noite embeds one
-//! probe per row; the probe stays best-effort either way).
+//! Every request routes through the hosted Noite data API
+//! ([`crate::platform::data`]). Noite lists declared Durable Object classes,
+//! enumerates instances, and embeds each instance's best-effort `?read=1`
+//! preview. Outer keeps the class/binding validators and exposes the probe
+//! as a separate console endpoint.
 //!
-//! There is no write path: cello exposes no generic storage API for a DO
-//! instance. The UI says so in its empty and help copy.
+//! There is no write path: Durable Objects expose no generic storage write
+//! API. The UI says so in its empty and help copy.
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -23,10 +19,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{console_app, ok, unavailable};
 use crate::platform::data as pdata;
-
-/// A list names every instance; bound the parse so a pathological class
-/// cannot grow the response without limit.
-const MAX_INSTANCES: usize = 2000;
 
 pub fn routes() -> Router<super::AppState> {
     Router::new()
@@ -129,61 +121,12 @@ pub(crate) fn validate_do_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Look up the declared class behind a request class name. Anything not
-/// declared is refused before cello ever sees it.
+/// Look up the declared class behind a request class name.
 pub fn find_class<'a>(bindings: &'a [DoBinding], class: &str) -> anyhow::Result<&'a DoBinding> {
     bindings
         .iter()
         .find(|b| b.class == class)
         .ok_or_else(|| anyhow::anyhow!("unknown Durable Object class {class:?}"))
-}
-
-/// The exact argv for `cello cell list`, built pure so tests pin it.
-pub fn cell_list_argv(bucket_url: &str, endpoint: &str, region: &str, class: &str) -> Vec<String> {
-    vec![
-        "cell".to_string(),
-        "list".to_string(),
-        class.to_string(),
-        "--json".to_string(),
-        "--bucket".to_string(),
-        bucket_url.to_string(),
-        "--endpoint".to_string(),
-        endpoint.to_string(),
-        "--region".to_string(),
-        region.to_string(),
-    ]
-}
-
-/// Parse `cello cell list --json` output: one JSON object per line. Reserved
-/// cello-internal classes (D1, KV, queues, …) are skipped — a user class
-/// never collides with one, but a collision must not surface internals.
-/// Rows without an id are skipped; the scope defaults to the id.
-pub fn parse_cell_list(output: &str) -> Vec<DoInstance> {
-    let mut instances = Vec::new();
-    for line in output.lines() {
-        if instances.len() >= MAX_INSTANCES {
-            break;
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if row.get("reserved").and_then(|v| v.as_bool()) == Some(true) {
-            continue;
-        }
-        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let scope = row.get("scope").and_then(|v| v.as_str()).unwrap_or(id);
-        instances.push(DoInstance {
-            id: id.to_string(),
-            scope: scope.to_string(),
-        });
-    }
-    instances
 }
 
 async fn api_classes(
@@ -351,46 +294,5 @@ mod tests {
         ] {
             assert!(durable_objects(&bad).is_err(), "accepted {bad}");
         }
-    }
-
-    #[test]
-    fn cell_list_parsing_skips_reserved_classes() {
-        let output = [
-            r#"{"id": "abc", "scope": "room-1", "reserved": false}"#,
-            r#"{"id": "d1-internal", "scope": "x", "reserved": true}"#,
-            r#"{"scope": "no-id"}"#,
-            "not json at all",
-            "",
-            r#"{"id": "kv", "reserved": true}"#,
-            r#"{"id": "solo"}"#,
-        ]
-        .join("\n");
-        let instances = parse_cell_list(&output);
-        assert_eq!(instances.len(), 2);
-        assert_eq!(instances[0].id, "abc");
-        assert_eq!(instances[0].scope, "room-1");
-        // A row without a scope falls back to its id.
-        assert_eq!(instances[1].id, "solo");
-        assert_eq!(instances[1].scope, "solo");
-    }
-
-    #[test]
-    fn cell_list_argv_pins_bucket_url_and_positions() {
-        let args = cell_list_argv("s3://bucket/fleets/my-app", "https://ep", "auto", "Counter");
-        assert_eq!(
-            args,
-            vec![
-                "cell",
-                "list",
-                "Counter",
-                "--json",
-                "--bucket",
-                "s3://bucket/fleets/my-app",
-                "--endpoint",
-                "https://ep",
-                "--region",
-                "auto",
-            ]
-        );
     }
 }

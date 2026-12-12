@@ -7916,46 +7916,14 @@ async fn tools_show_deletes_at_on_free_and_hide_it_on_pro() {
 
 // --- app_metrics / db_query (M3 data tools) --------------------------------
 //
-// app_metrics reads the same metric_minute/path_hour/visitor_day rows as the
-// Console metrics tab; db_query runs through the same cello path as the
-// Console D1 panel. The fake cello below answers `d1 execute` with canned
-// JSON per `--command` marker, and a stub health server makes `ensure_awake`
-// count the fleet awake so no real fleet ever spawns.
+// app_metrics reads hosted metrics from the Noite stub; db_query executes
+// against the hosted Noite stub's seeded D1 tables.
 
-/// A stub fleet health gate: answers 200 on every connection so
-/// `ensure_awake`'s pre-spawn probe counts the fleet awake and no `cello`
-/// spawn ever runs. Loopback-only; the task dies with the test.
-async fn stub_query_health() -> (u16, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                    )
-                    .await;
-            });
-        }
-    });
-    (port, handle)
-}
-
-/// db_query test app: real app row plus seeded manifest, the fleet pointed
-/// at the fake cello and the stub health server. Guards keep the temp dirs
-/// and the stub alive; `McpState` only holds path copies.
+/// db_query test app: hosted app row with seeded D1 bindings on the Noite stub.
 struct QueryApp {
     state: McpState,
     token: String,
     statedir: tempfile::TempDir,
-    _stub: tokio::task::JoinHandle<()>,
 }
 
 async fn query_setup(slug: &str, bindings: &[(&str, &str)]) -> QueryApp {
@@ -7963,8 +7931,7 @@ async fn query_setup(slug: &str, bindings: &[(&str, &str)]) -> QueryApp {
     set_plan(&state, "ana@example.com", "pro").await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, slug).await;
-    // Seed the stub's D1 (the hosted query path) with the tables the old
-    // fake-cello script used to serve.
+    // Seed the stub's D1 (the hosted query path) with the fixture tables.
     let app = crate::apps::get_by_slug(&state.pool, slug)
         .await
         .unwrap()
@@ -7990,12 +7957,10 @@ async fn query_setup(slug: &str, bindings: &[(&str, &str)]) -> QueryApp {
         stub.seed_d1_sql(&project_id, binding, &sql).await;
     }
     let statedir = tempfile::tempdir().unwrap();
-    let (_port, stub_handle) = stub_query_health().await;
     QueryApp {
         state,
         token,
         statedir,
-        _stub: stub_handle,
     }
 }
 
