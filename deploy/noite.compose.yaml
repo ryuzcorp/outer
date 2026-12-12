@@ -8,11 +8,10 @@
 # rollback. Do not reproduce hostile reachability or add host-firewall rules.
 #
 # One independent stack: the real Noite runner plus the bundled RustFS
-# store, pinned by tag *and* digest. It boots offline as far as Outer is
-# concerned: no public control-plane listener, no tunnel, no dashboard, no
-# Docker socket, no tenant app, no Outer volume and no Outer env. Outer's
-# existing compose project is `outer`; this one is `outer-noite` and shares
-# nothing with it.
+# store, pinned by tag *and* digest. No public control-plane listener,
+# dashboard, Docker socket or Outer data volume. The host's Tunnel sends
+# tenant requests to the loopback edge; the `outer` and `outer-noite`
+# compose projects share the decision socket directory and its HMAC key.
 #
 #   install -d -m 0700 /srv/outer-noite
 #   install -m 0600 deploy/noite.env.example /srv/outer-noite/noite.env
@@ -73,12 +72,9 @@ services:
       NOITE_DASHBOARD_ORIGINS: ""
       # External ingress: the edge serves the loopback bind only, supervises
       # no cloudflared, and renders no public :80/:443 site. The reviewed
-      # pin binds tenant fleet listeners on 127.0.0.1 as well. The one local
-      # uid that may dial the edge is the non-root edge connector (1001);
-      # the nft OUTPUT allowlist accepts exactly the listed uids on
-      # 127.0.0.1:8091 and rejects every other uid (on outer-vps the list
-      # is `1001,999`: the edge connector, plus cloudflared for direct
-      # tunnel ingress).
+      # pin binds tenant fleet listeners on 127.0.0.1 as well. Keep the
+      # connector first for the readiness proof. On outer-vps, 1001,999
+      # admits the connector and cloudflared; all other uids are denied.
       NOITE_INGRESS: external
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
       # Edge decision hook (stack spec §4.5): the edge asks Outer's
@@ -89,6 +85,7 @@ services:
       NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
       NOITE_EDGE_AUTH_SECRET: ${NOITE_EDGE_AUTH_SECRET:?set NOITE_EDGE_AUTH_SECRET in /srv/outer-noite/noite.env (same value as Outer's OUTER_EDGE_AUTH_SECRET)}
       NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
+      NOITE_EDGE_AUTH_REPORT_PATH: /.outer/report
       NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
       # Stack contract tenancy: hostile strangers get one uid per project

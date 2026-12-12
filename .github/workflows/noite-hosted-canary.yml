@@ -29,6 +29,7 @@ on:
       - e2e/noite-canary-release-probe.js
       - e2e/noite-data-fixture/**
       - e2e/noite-data-seed.sh
+      - crates/outer/tests/noite_edge_contract.rs
       - e2e/noite-hosted-canary.sh
   workflow_dispatch:
     inputs:
@@ -59,6 +60,29 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq nftables iproute2 util-linux jq curl shellcheck
+      # The production pin fails closed without a real signed edge
+      # authority, so the serve proof is the ignored Rust contract probe
+      # (`hosted_canary_edge_auth_serve`). Compile it here as the
+      # unprivileged runner (rustup + cache, same pins as ci.yml); the
+      # canary script executes the exact binary as root after seeding,
+      # and fails closed if it is missing or prints no success marker.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build the edge-contract probe (unprivileged)
+        run: |
+          # Cargo embeds an absolute CARGO_BIN_EXE_outer in the test. The
+          # non-login connector uid cannot traverse the runner's home.
+          # Keep artifacts in a fresh directory, not the private checkout.
+          export CARGO_TARGET_DIR="$(mktemp -d /tmp/outer-canary-build.XXXXXXXX)"
+          chmod 0711 "$CARGO_TARGET_DIR"
+          umask 022
+          cargo test --locked --test noite_edge_contract --no-run --message-format=json \
+            > "$RUNNER_TEMP/noite-edge-contract-artifacts.json"
+          bin="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "noite_edge_contract" and .executable != null) | .executable' \
+            "$RUNNER_TEMP/noite-edge-contract-artifacts.json" | tail -n1)"
+          test -n "$bin"
+          test -x "$bin"
+          echo "NOITE_CANARY_EDGE_CONTRACT_BIN=$bin" >> "$GITHUB_ENV"
       # check-pins.sh covers workflow-action/Rust/Cello pins; it does not
       # read the compose pin. The canary itself enforces that pin.
       - name: Static checks
@@ -80,4 +104,4 @@ jobs:
       - name: Run the one-project hosted canary
         env:
           NOITE_CANARY_ALLOW_CGROUPFS: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_cgroupfs && '1' || '' }}
-        run: sudo --preserve-env=CI,NOITE_CANARY_ALLOW_CGROUPFS bash e2e/noite-hosted-canary.sh
+        run: sudo --preserve-env=CI,NOITE_CANARY_ALLOW_CGROUPFS,NOITE_CANARY_EDGE_CONTRACT_BIN bash e2e/noite-hosted-canary.sh

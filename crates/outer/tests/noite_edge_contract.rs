@@ -28,6 +28,14 @@
 //!     same functions MCP `create_app` uses, and a real HTTP GET through the
 //!     product app proxy over that connector returns the app's own response
 //!     (including its migrated D1 row).
+//!   - `hosted_canary_edge_auth_serve` is the hosted canary's serve
+//!     proof against the production pin: `e2e/noite-hosted-canary.sh`
+//!     builds this binary unprivileged (workflow), then runs exactly
+//!     this probe as root after seeding its one project. It boots the
+//!     real authority on the scratch socket for that project/slug and
+//!     issues serve/report/challenge requests via the real connector;
+//!     success prints `NOITE_HOSTED_CANARY_EDGE_AUTH_OK ...`, which the
+//!     script requires verbatim. No background server or bypass.
 //!
 //! Run locally:
 //!
@@ -281,6 +289,14 @@ impl FixtureEnv {
             let project_id = env("OUTER_NOITE_EDGE_PROJECT");
             let slug = env("OUTER_NOITE_EDGE_SLUG");
             let preview_host = env("OUTER_NOITE_EDGE_PREVIEW_HOST");
+            assert!(
+                outer::platform::policy::flat_preview_matches(
+                    &slug,
+                    &preview_host,
+                    std::slice::from_ref(&base_domain)
+                ),
+                "preview {preview_host} is not the flat canonical host for {slug}"
+            );
             let host = format!("{slug}.{base_domain}");
             (project_id, slug, preview_host, host)
         };
@@ -338,6 +354,86 @@ impl FixtureEnv {
     }
 }
 
+impl FixtureEnv {
+    /// The hosted-canary lane's fixture, loaded from the canary script's
+    /// private env file instead of the process environment: the shared
+    /// HMAC secret then never appears in argv or a printed environment.
+    /// Fail-closed: a missing path, a non-0600 or foreign-owned file, or
+    /// a missing key panics before anything is dialled or bound, so an
+    /// absent authority can never be mistaken for a pass.
+    fn load_canary() -> Self {
+        let path = PathBuf::from(
+            std::env::var("OUTER_NOITE_EDGE_CANARY_ENV_FILE").unwrap_or_else(|_| {
+                panic!(
+                    "OUTER_NOITE_EDGE_CANARY_ENV_FILE must name the canary edge env file \
+                     (fail-closed: refusing to run without a real authority)"
+                )
+            }),
+        );
+        let meta = std::fs::symlink_metadata(&path)
+            .unwrap_or_else(|err| panic!("inspect {}: {err}", path.display()));
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o600,
+            "{} must be 0600 (it carries the shared edge-auth secret)",
+            path.display()
+        );
+        assert_eq!(
+            meta.uid(),
+            euid(),
+            "{} is owned by uid {}, not the authority uid {}",
+            path.display(),
+            meta.uid(),
+            euid()
+        );
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let mut values: std::collections::HashMap<String, String> = Default::default();
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                values.insert(key.trim().to_string(), value.trim().to_string());
+            }
+        }
+        let get = |name: &str| -> String {
+            values
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} must be set in the canary edge env file"))
+        };
+        let edge_http = get("OUTER_NOITE_EDGE_HTTP");
+        let edge_addr = outer::platform::edge_client::parse_edge_origin(&edge_http)
+            .expect("canary edge origin")
+            .addr;
+        let slug = get("OUTER_NOITE_EDGE_SLUG");
+        let base_domain = get("OUTER_NOITE_EDGE_BASE_DOMAIN");
+        Self {
+            socket: PathBuf::from(get("OUTER_EDGE_AUTH_SOCKET")),
+            secret: get("OUTER_EDGE_AUTH_SECRET"),
+            host: format!("{slug}.{base_domain}"),
+            base_domain,
+            edge_http,
+            edge_addr,
+            project_id: get("OUTER_NOITE_EDGE_PROJECT"),
+            // The one-project canary does not deploy a preview.
+            preview_host: String::new(),
+            slug,
+            ready_url: get("OUTER_NOITE_EDGE_READY"),
+            noite_api: get("OUTER_NOITE_EDGE_API"),
+            grant_file: PathBuf::from(get("OUTER_NOITE_EDGE_GRANT_FILE")),
+            connector_socket: PathBuf::from(get("OUTER_NOITE_EDGE_CONNECTOR_SOCKET")),
+            expected_bind: get("OUTER_NOITE_EDGE_EXPECT_BIND"),
+            trusted_uid: get("OUTER_NOITE_EDGE_EXPECT_UID")
+                .parse()
+                .expect("canary authority uid"),
+            trusted_gid: get("OUTER_NOITE_EDGE_EXPECT_GID")
+                .parse()
+                .expect("canary authority gid"),
+            bootstrap: false,
+        }
+    }
+}
+
 async fn setup(env: FixtureEnv, ingress_config: EdgeIngressConfig) -> Fixture {
     // The authority owns a private subdirectory inside the read-only mount,
     // so the same fixture works whether this process is the invoking uid
@@ -380,21 +476,6 @@ async fn setup(env: FixtureEnv, ingress_config: EdgeIngressConfig) -> Fixture {
         );
         assert!(wrong_bind.is_ready().is_err());
     }
-    // SPEC-V2 §5.3: the seeded fixture must hand out the flat canonical
-    // host. Bootstrap-only has no preview, so there is nothing to match.
-    if !env.bootstrap {
-        assert!(
-            outer::platform::policy::flat_preview_matches(
-                &env.slug,
-                &env.preview_host,
-                &[env.base_domain.clone(), env.base_domain.clone()]
-            ),
-            "preview {} is not the flat canonical host for {}",
-            env.preview_host,
-            env.slug
-        );
-    }
-
     let db = tempfile::tempdir().expect("tempdir");
     let pool = outer::db::open(&db.path().join("outer.sqlite"))
         .await
@@ -1145,6 +1226,92 @@ async fn edge_get(
         .to_bytes()
         .to_vec();
     (status, headers, body)
+}
+
+/// The hosted-canary serve proof against the production pin
+/// (`deploy/noite.compose.yaml`, 23a9dad): that pin fails closed until a
+/// real Outer authority answers its signed edge-auth hook, so this probe
+/// boots the real decision server (`setup` + `edge::spawn`, with the
+/// /ready owner-match proof) on the scratch socket for the canary's
+/// actual project/slug, then uses the real non-root connector:
+///   - GET / serves the deployed fixture through the signed hook;
+///   - GET /.outer/report renders the signed report path (never tenant
+///     content);
+///   - a PIN gate renders the signed challenge path, then the open gate
+///     serves again.
+/// The authority lives only inside this test process — no background
+/// server, no fake authority, no bypass — and the ephemeral DB is
+/// dropped with the fixture. Success prints the marker the canary
+/// script requires verbatim; any absence (no env file, no /ready
+/// proof, no socket, a non-200) panics before the marker.
+#[tokio::test]
+#[ignore = "needs the hosted canary stack; compiled unprivileged, run as root by e2e/noite-hosted-canary.sh"]
+async fn hosted_canary_edge_auth_serve() {
+    assert_eq!(
+        euid(),
+        0,
+        "the authority must be root to authenticate to the non-root connector"
+    );
+    let env = FixtureEnv::load_canary();
+    let connector = ConnectorChild::start(&env).await;
+    connector.assert_private_acl(env.trusted_uid);
+    let socket = EdgeSocket {
+        path: env.connector_socket.clone(),
+        peer_uid: env.trusted_uid,
+        expected: env.edge_addr,
+    };
+    let ingress = env.connector_ingress(socket.clone());
+    let client = EdgeHttpClient::with_socket(&env.edge_http, socket).expect("edge client");
+    let f = setup(env, ingress).await;
+
+    // Serve: a parked fleet wakes on edge traffic, so bound the wait
+    // (30 tries x 2 s mirrors the old shell gate) and require both the
+    // status and the complete fixture body.
+    let mut served = false;
+    for _ in 0..30 {
+        let (status, _, body) = edge_get(&client, &f.host, "/").await;
+        if status == 200 && body_text(&body).contains("outer data fixture") {
+            served = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(
+        served,
+        "the deployed app did not serve through the signed loopback edge"
+    );
+
+    // Report path: the paired signed route answers Outer's own form and
+    // never tenant content.
+    let (status, headers, body) = edge_get(&client, &f.host, "/.outer/report").await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(body_text(&body).contains("Report this app"));
+    assert!(!body_text(&body).contains("outer data fixture"));
+
+    // Challenge path: a PIN gate renders Outer's challenge, never the
+    // tenant body. Restore the open gate afterwards in the ephemeral DB.
+    f.set_gate("pin", Some(PIN), false).await;
+    let (status, _, bytes) = edge_get(&client, &f.host, "/").await;
+    let body = body_text(&bytes);
+    assert_eq!(status, 401, "PIN-gated edge request: {body}");
+    assert!(body.contains("This app is private"), "{body}");
+    assert!(
+        body.contains("action=\"/.outer/access\""),
+        "challenge form missing from: {body}"
+    );
+    assert!(!body.contains("outer data fixture"), "{body}");
+    f.set_gate("open", None, false).await;
+    let (status, _, body) = edge_get(&client, &f.host, "/").await;
+    assert_eq!(status, 200, "open gate after challenge");
+    assert!(body_text(&body).contains("outer data fixture"));
+    drop(client);
+    connector.shutdown().await;
+
+    println!(
+        "NOITE_HOSTED_CANARY_EDGE_AUTH_OK host={} project={}",
+        f.host, f.project_id
+    );
 }
 
 /// The real transport lane: root Outer -> verified Unix connector -> the

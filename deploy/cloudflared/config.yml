@@ -6,8 +6,8 @@
 # provision refuses to enable cloudflared until that file exists).
 #
 # Ingress: SSH to the host sshd on loopback (gated by a Cloudflare Access
-# self-hosted app, configured in the dashboard, not here), and a catch-all
-# to the platform origin on loopback. The catch-all MUST stay a catch-all:
+# self-hosted app, configured in the dashboard, not here), apex to Outer,
+# and all app hosts to Noite. Preserve the final catch-all:
 # Cloudflare for SaaS forwards through domains.outer.now with the
 # customer's original Host, not the fallback origin's hostname.
 tunnel: TUNNEL_ID
@@ -18,4 +18,8 @@ no-autoupdate: true
 ingress:
   - hostname: ssh.outer.now
     service: ssh://127.0.0.1:22
-  - service: http://127.0.0.1:8443
+  - hostname: outer.now
+    service: http://127.0.0.1:8443
+  - hostname: "*.outer.now"
+    service: http://127.0.0.1:8091
+  - service: http://127.0.0.1:8091

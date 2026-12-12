@@ -81,8 +81,9 @@ environment:
   # Required: the challenge path must sit under the state prefix.
   NOITE_STATE_PATH_PREFIX: /.outer
   NOITE_EDGE_AUTH_SOCKET: /run/edge-auth/edge.sock
-  NOITE_EDGE_AUTH_SECRET: ${OUTER_EDGE_AUTH_SECRET}
+  NOITE_EDGE_AUTH_SECRET: ${NOITE_EDGE_AUTH_SECRET:?must match Outer's OUTER_EDGE_AUTH_SECRET}
   NOITE_EDGE_AUTH_CHALLENGE_PATH: /.outer/access
+  NOITE_EDGE_AUTH_REPORT_PATH: /.outer/report
   NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
   # Only when Caddy's euid differs from the parent owner (root-run image:
   # leave it unset). Otherwise set Outer's uid.
@@ -111,9 +112,9 @@ listens on loopback and trusts `X-Forwarded-For`/`CF-Connecting-IP` from that
 peer set. Every tenant/build uid in the Noite container shares loopback, so
 without a guard any tenant process could dial the edge directly and spoof
 the visitor address. Noite installs a strict nft OUTPUT owner allowlist on
-the exact edge `ip:port` (trusted uid accept, then a global reject, v4 and
+the exact edge `ip:port` (trusted uids first, then a global reject, v4 and
 v6) and its `/ready` live-reads that chain, publishing
-`edge_ingress{mode, bind, trusted_uid, policy, netns}`.
+`edge_ingress{mode, bind, trusted_uid, trusted_uids, policy, netns}`.
 
 Outer consumes that proof, not the environment:
 - At boot with `OUTER_NOITE_EDGE` set it probes `{OUTER_NOITE_API}/ready`
@@ -125,7 +126,7 @@ Outer consumes that proof, not the environment:
   outlives the guard it trusts. `/ready` is never fetched per visitor.
 - The match is exact: `mode=external`, `policy=owner-match`, Noite
   `tenancy=hosted`, `bind` equal to `OUTER_NOITE_EDGE`'s canonical
-  `host:port`, `trusted_uid` equal to `OUTER_NOITE_EDGE_TRUSTED_UID` (Outer's
+  `host:port`, `trusted_uids` containing `OUTER_NOITE_EDGE_TRUSTED_UID` (Outer's
   non-root euid in direct TCP, the connector uid with a socket), and
   `netns` equal to this process's own `/proc/self/ns/net` inode. The socket
   handshake also requires the connector's netns to equal Outer's, so the
@@ -137,9 +138,10 @@ Outer consumes that proof, not the environment:
   denies every request. Native apps never consult this state.
 - The two containers must share the network namespace
   (`network_mode: host`) and Noite must run with `NOITE_INGRESS=external`
-  and `NOITE_EXTERNAL_INGRESS_UID` equal to the non-root forwarder uid:
+  and `NOITE_EXTERNAL_INGRESS_UID` listing the non-root forwarder first:
   Outer's euid in direct TCP, or the connector uid with
-  `OUTER_NOITE_EDGE_SOCKET`.
+  `OUTER_NOITE_EDGE_SOCKET`. Include the cloudflared uid for direct Tunnel
+  traffic (`1001,999` on outer-vps).
 
 Activation still needs the external gate below; readiness proves the hop,
 not edge caching or the public CDN.
@@ -172,7 +174,7 @@ its expected address, and the reported netns equals Outer's own. Hyper never
 sees the connection on any mismatch, so no HTTP byte or trusted forwarding
 header reaches a wrong endpoint. The same handshake runs on every fresh
 dial, and the readiness probe runs it afresh too; nothing is cached. The
-`/ready` proof is still exact (`mode/tenancy/bind/trusted_uid/netns`), and a
+`/ready` proof still requires the same uid membership and namespace, and a
 failed handshake clears it, keeping hosted routes at 503.
 
 The proxy, the hosted crawl and the move route probe all use this one
@@ -382,7 +384,7 @@ socket, and Outer's real decision server bound by the test. Nothing is
 fake — not Caddy, not the HMAC, not the socket, not `/ready`.
 
 The fixture runs the production profile (`NOITE_TENANCY=hosted`,
-`NOITE_INGRESS=external`, `NOITE_EXTERNAL_INGRESS_UID` = the authority uid)
+`NOITE_INGRESS=external`, only the authority uid since there's no Tunnel)
 and hands out Noite's flat canonical preview host
 (`<slug-prefix>-p-<hash8>.<base>`, SPEC-V2 §5.3). Custom claims stay pending
 offline, so the lane proves the flat preview surface; Outer's custom-domain

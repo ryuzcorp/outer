@@ -1,42 +1,31 @@
 # Headless hosted Noite on outer-vps
 
-> **Production pin; live on outer-vps since 2026-12-11.** Upstream main
-> `8c5e3c0` adds the hosted-uid `/etc/passwd` materialization (#464, reviewed
-> at `6a3e0ce`) to the loopback fleet listeners (#458, reviewed at
-> `421a423c`). Every tenant fleet app listener binds `127.0.0.1:<port>`.
-> The digest below is the exact multi-arch index. The host checks and
-> rollback below still apply; no public control-plane listener is exposed.
+> Production uses the reviewed multi-architecture digest in
+> `deploy/noite.compose.yaml`. Every tenant fleet app listener binds
+> `127.0.0.1:<port>`. No public control-plane listener is exposed.
 
 This is the production instance of stack spec §4.1: one independent Noite
 stack (`outer-noite`) on the Outer host with its own data, a loopback
-control plane and a dedicated trusted edge uid. Outer forwards hosted hosts
-through the non-root connector socket; public ingress remains Outer's
-Cloudflare tunnel. No public `:80`/`:443`, dashboard, sandboxes, Docker
+control plane and two trusted edge callers. The Tunnel routes the apex
+to Outer and tenant and custom hosts to Noite. Outer uses the connector
+for internal requests. No public `:80`/`:443`, dashboard, sandboxes, Docker
 socket or app migration exists here. `deploy/noite.compose.yaml` is not used
 by `deploy/release.sh`.
 
-The image is pinned by tag **and** multi-arch index digest:
-
-```
-ghcr.io/ryuzcorp/noite:8c5e3c0@sha256:498e593da5128196db191614f2ece5bd7258476519e3254a86ca2654e53857a2
-```
-
-Source: `ryuzcorp/noite` main `8c5e3c03d037dbe7d24ec01db87b636fb563862f`
-(`#464` + `#458`); `images.yml` run `48770462684` is green.
-Never float the tag; a pin bump needs the same review and the host checks.
+Never float the tag. A pin bump requires review and the host checks below.
 
 ## What this stack is allowed to do
 
 | Plane | Bind | Exposure |
 |---|---|---|
 | Runner `/v2` API | `127.0.0.1:8080` | host loopback only; outer-vps has no inbound ports |
-| Noite edge (tenant Host routing) | `127.0.0.1:8091` | loopback; only the trusted uid may dial it |
+| Noite edge (tenant Host routing) | `127.0.0.1:8091` | loopback; only the trusted uids may dial it |
 | Bundled RustFS S3 | `127.0.0.1:9000` | loopback; no console |
 | Caddy admin | `127.0.0.1:2019` | loopback, fixed by Noite's render; trusted-host control surface |
 | Tenant fleet listeners | `127.0.0.1:<fleet port>` | reviewed #458; canary inspects actual binds |
 
 No public **control-plane** listener exists: no `:80`, `:443`, public
-API/git host, tunnel, dashboard, published `ports:` or Docker socket. The
+API/git host, runner-managed tunnel, dashboard, published `ports:` or Docker socket. The
 reviewed pin also binds tenant fleet listeners on loopback. The host firewall
 stays Outer's; Noite adds no host input firewall rule of its own, and no
 host-firewall change is a permitted workaround. Live projects are admitted;
@@ -55,7 +44,7 @@ The compose project name and volumes are distinct (`outer-noite`,
 | App/project uid range | `300000-301023` (`RUNNER_APP_UID_BASE=300000`, range 1024) | `200000-201023` |
 | Hosted fleet/build uid | project uid `300000-301023` (one per project, fleets AND builds) | `200000-201023` |
 | Multi/single-only defaults | fleet `10020`; build `10030-11053` (baked; not hosted tenant ids) | — |
-| Trusted edge uid | `1001` (must be a dedicated non-login uid; verify free) | Outer currently root |
+| Trusted edge uids | `1001` (connector), `999` (cloudflared on outer-vps) | Outer currently root |
 | Fleet port range | `127.0.0.1:30000-32767` (reviewed #458) | `20000-29999` |
 | Compose project / volumes | `outer-noite` / `outer-noite_*` | `outer` / `outer_*` |
 | Store bucket | `outer-noite` | `outer` (Outer's R2) |
@@ -95,13 +84,15 @@ install -m 0644 \
   deploy/noite.compose.yaml /srv/outer-noite/noite.compose.yaml
 ```
 
-On a fresh boot (not a restart of this same project), prove the trusted uid is
-a dedicated non-login id, the ports are free, and no other Noite owns the host
-nft table:
+On a fresh boot (not a restart of this same project), prove the connector uid
+is dedicated, the second uid belongs to cloudflared, the ports are free,
+and no other Noite owns the host nft table:
 
 ```bash
-uid=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
-test -n "$uid" || { echo "set NOITE_EXTERNAL_INGRESS_UID" >&2; exit 1; }
+uids=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
+uid=${uids%%,*}
+test "$uid" = 1001 && test "$uids" = "$uid,$(id -u cloudflared)" || exit 1
+getent passwd cloudflared | grep -Eq ':(/usr)?/s?bin/(nologin|false)$' || exit 1
 if getent passwd "$uid" >/dev/null; then echo "uid $uid is a host login user" >&2; exit 1; fi
 if getent group "$uid" >/dev/null; then echo "gid $uid is a host group" >&2; exit 1; fi
 if ss -ltnH | grep -E ':(8080|8091|9000|2019)\b'; then echo "port busy" >&2; exit 1; fi
@@ -128,8 +119,9 @@ Environment values are operator interpolation only: the runner gets
 the RustFS root pair, which is what the S3 client reads); the store gets
 `RUSTFS_ACCESS_KEY`/`RUSTFS_SECRET_KEY` and nothing else. Generate hex values
 (`openssl rand -hex 32`); never use the repo's dev placeholders and never
-print a rendered `docker compose config` that resolves them. `NOITE_EDGE_AUTH_*`
-and `NOITE_PUBLISH_GATE_*` are deliberately unset and their mounts absent.
+print a rendered `docker compose config` that resolves them. Set
+`NOITE_EDGE_AUTH_SECRET` to the same value as `OUTER_EDGE_AUTH_SECRET`.
+The publish gate is separate; see `deploy/NOITE.md` for its activation order.
 
 ## Verify
 
@@ -153,8 +145,10 @@ outer_pid=$(docker inspect -f '{{.State.Pid}}' outer-outer-1)
 outer_ns=$(stat -Lc %i "/proc/$outer_pid/ns/net")
 test "$ready_ns" = "$host_ns"
 test "$ready_ns" = "$outer_ns"
-uid=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
-if getent passwd "$uid" >/dev/null; then echo "trusted uid $uid is a login user" >&2; exit 1; fi
+uids=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
+test "$uids" = "1001,$(id -u cloudflared)" || exit 1
+if getent passwd 1001 >/dev/null; then echo "connector uid is mapped" >&2; exit 1; fi
+getent passwd cloudflared | grep -Eq ':(/usr)?/s?bin/(nologin|false)$' || exit 1
 if ! docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$noite_id" \
   | grep -qx 'RUNNER_BIND=127.0.0.1:8080'; then echo "RUNNER_BIND is not loopback" >&2; exit 1; fi
 if ss -ltnH | awk '{n=split($4,a,":"); p=a[n]+0; if (p==8080) print $4}' \
@@ -164,7 +158,7 @@ test "$(printf '%s\n' "$local_range" | awk '{print $1}')" -gt 32767
 ```
 
 `NetworkMode` must be exactly `host` for both services, and the three netns
-inodes must match. The trusted uid must have no login entry, and the runner
+inodes must match. Neither trusted uid may have a login shell, and the runner
 API must be pinned to `127.0.0.1:8080` in both env and the live listener. A
 bridge/private namespace or a Noite-to-itself comparison fails this gate;
 `PortBindings` alone is vacuous on a non-host namespace.
@@ -175,7 +169,7 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
      -f /srv/outer-noite/noite.compose.yaml)
    uid=$(sed -n 's/^NOITE_EXTERNAL_INGRESS_UID=//p' /srv/outer-noite/noite.env)
    "${compose[@]}" exec -T noite curl -fsS http://127.0.0.1:8080/ready \
-     | jq -e --argjson uid "$uid" '
+     | jq -e --argjson uids "[$uid]" '
        .ok == true and
        .tenancy == "hosted" and
        .sandbox.enabled == false and
@@ -187,14 +181,15 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
        .edge_ingress.mode == "external" and
        .edge_ingress.policy == "owner-match" and
        .edge_ingress.bind == "127.0.0.1:8091" and
-       .edge_ingress.trusted_uid == $uid'
+       .edge_ingress.trusted_uid == $uids[0] and
+       .edge_ingress.trusted_uids == $uids'
    ```
    This is the control-plane/readiness proof only. It does not prove a
    project key was minted or a fleet bind is loopback; both are separate
    gates below.
 
 2. **The nft allowlist is exact.** It must accept only the configured trusted
-   uid on `127.0.0.1:8091`, then reject every other uid on that exact
+   uids on `127.0.0.1:8091`, then reject every other uid on that exact
    address, before the loopback rejects. `/ready` fails if this is missing,
    widened or reordered; read it directly:
    ```bash
@@ -204,20 +199,19 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
    ```
    `inet outer` and `inet outer_fw` must be unchanged.
 
-3. **No published port, socket or Outer mount.**
+3. **No published port, Docker socket or Outer data mount.**
    ```bash
    compose=(docker compose --env-file /srv/outer-noite/noite.env \
      -f /srv/outer-noite/noite.compose.yaml)
    "${compose[@]}" ps -q noite | xargs docker inspect \
      -f 'image={{.Config.Image}} bindings={{json .HostConfig.PortBindings}} mounts={{json .Mounts}}'
    ```
-   `image` must be the pinned tag+digest above, and `bindings` must be `{}`.
+   `image` must match the compose pin, and `bindings` must be `{}`.
    Under host networking `.NetworkSettings.Ports` is empty; the image's
    `EXPOSE`d `80/tcp`/`443/tcp` appear in `.Config.ExposedPorts`, which is
-   not a published port. External mode never listens there. Mounts are only
-   `outer-noite_noite-data` (and the store's `outer-noite_rustfs-data` on the
-   other service); there is no `/var/run/docker.sock`, `/srv/outer` or
-   `/run/edge-auth`.
+   not a published port. External mode never listens there. Expect only
+   the service data volumes and the shared `/run/edge-auth` directory
+   on the runner. Never mount `/var/run/docker.sock` or Outer's data.
 
 4. **Listeners are loopback only.**
    ```bash
@@ -377,7 +371,7 @@ is never run against outer-vps or noite.now.
 
 ## Verification status (2026-12-11)
 
-**Static for the production pin.** `docker compose --env-file <fixture> -f
+**Historical static check (`8c5e3c0`).** `docker compose --env-file <fixture> -f
 deploy/noite.compose.yaml config -q` passes with a disposable non-secret
 fixture; an empty fixture fails closed on every required variable. The image
 is `8c5e3c0@sha256:498e593da5128196db191614f2ece5bd7258476519e3254a86ca2654e53857a2`,
@@ -423,8 +417,7 @@ It does **not** prove:
 
 - a project-scoped key holds only its prefix: `credentials: scoped (rustfs)`
   is a provider label; the canary/seed path did not run a cross-prefix read;
-- the edge-authorization Unix socket or publish gate: both are unset; no
-  `/run/edge-auth` mount exists;
+- a working signed decision socket or publish gate: test them independently;
 - moderation/PIN/adults policy on hosted requests (needs the edge decision
   server above);
 - #455 transfer scratch/import availability (below);
@@ -451,16 +444,18 @@ At minimum, with a disposable project and a short-lived grant:
 4. Confirm the edge decision server (or an equivalent explicit policy check)
    is live, and the publish gate is configured only if deploys are enabled.
 5. Arm `NOITE_EDGE_AUTH_*` and `/run/edge-auth` only with the Outer side of
-   that gate live; keep the trusted uid equal to Outer's non-root euid.
+   that gate live; verify both connector and cloudflared identities.
 6. Set Outer's `OUTER_NOITE_EDGE` and `OUTER_NOITE_EDGE_TRUSTED_UID` only
    after the uid/netns proof matches; then verify one dogfood request through
    Outer and one direct dial from a non-trusted uid is refused.
 
-If any step is missing, fails or is skipped, leave `OUTER_NOITE_EDGE` unset,
-keep the ingress rule with Outer, and do not move app traffic. A failed
-authenticated proof means live routing is **not** enabled; it is never a
-reason to relax the check. Do not substitute a host firewall rule or a
-bypass reproduction for any failed step.
+For an in-place update, save the previous compose and env, verify the
+connector and Tunnel uids, then install the reviewed compose. Validate
+with `config -q` and recreate only `noite` with `up -d --no-deps noite`.
+Expect a brief interruption. Verify `/ready`, nft, signed decisions and
+the report form before changing any Tunnel rules. A failed gate means
+stop the cutover or restore the last working hosted configuration. Never
+send tenants to a stale native fleet or bypass authorization.
 
 ## #455 and transfer scratch
 
@@ -489,13 +484,13 @@ dogfood list are set in `/srv/outer/outer.env`. The edge is
 `http://127.0.0.1:8091` (not the older `8081` notes) and
 `OUTER_NOITE_OBJECT_ENDPOINT` is `http://127.0.0.1:9000`.
 
-Enabling the edge decision server or publish gate is also a separate change:
-add the `/run/edge-auth` mount plus `NOITE_EDGE_AUTH_*`, or
-`NOITE_PUBLISH_GATE_*`, after the Outer side of that gate is live.
-`NOITE_EXTERNAL_INGRESS_UID` must stay equal to the uid that actually dials
-the edge: the connector uid (1001) with `OUTER_NOITE_EDGE_SOCKET`, or
-Outer's non-root euid in direct-TCP mode; it must stay outside every range
-above.
+Before routing traffic, check the decision socket is listening under
+`/run/edge-auth` and `/ready` reports the exact allowed callers in
+`edge_ingress.trusted_uids`. Use `NOITE_EXTERNAL_INGRESS_UID=1001,999`
+on outer-vps, connector first; verify the service identities on a new host.
+Check `GET /.outer/report` on a live app returns the report form with
+`no-store`, not app content or a 404. This route uses the signed
+decision hook and must not reach a fleet.
 
 ## Stop, remove and roll back
 
