@@ -470,13 +470,15 @@ spec §3 and are enforced Outer-side only: `plan_limits` in
 `crates/outer/src/platform/settings.rs` sends `monthlyCap: 0` to Noite —
 its edge treats `0` as uncapped, while a null would keep any previously
 propagated hard cap (Noite's `service::limits::set` keeps the stored
-value on `None`) — and the 30 s policy reconcile rewrites existing
-projects still carrying a plan number. The hourly `check_requests_caps`
-adds the hosted feed's monthly `requests` totals to the soft-cap email
+value on `None`) — and the policy reconcile's full pass (at boot, then
+every 10 minutes) rewrites existing projects still carrying a plan
+number. The hourly `check_requests_caps` adds the hosted feed's monthly
+`requests` totals to the soft-cap email
 path; a hosted app is never paused for passing it. The account summary's
-`storage_peak_bytes` is the larger of the native peak and the hosted
+`storage_peak_bytes` (largest single app footprint this month, as the
+console labels it) is the larger of the native peak and the hosted
 same-window `d1_bytes + r2_bytes` peak (gauges are never summed across
-windows); `egress_bytes_month` stays native-only because the feed has
+windows or apps); `egress_bytes_month` stays native-only because the feed has
 no egress kind. Hosted build minutes count toward the same daily cap
 as native builds: `check_build_quota` sums the native charge plus
 today's hosted `build_ms` attempts from the feed (see below). The feed

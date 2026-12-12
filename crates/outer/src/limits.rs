@@ -573,6 +573,9 @@ fn spawn_feed_ticker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(interval);
+        // A tick that overruns its interval (slow upstream) skips the
+        // missed beats instead of bursting catch-up consumes at it.
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
             let now_ms = chrono::Utc::now().timestamp_millis();
@@ -584,12 +587,15 @@ fn spawn_feed_ticker(
 }
 
 /// Hosted storage peak for `account_id` in `month` (`YYYY-MM`): the
-/// largest same-window `d1_bytes + r2_bytes` sum over the account's
-/// hosted gauge records that month. Gauges from different windows are
-/// never added together — a peak fabricated across hours would overstate
-/// usage that never coexisted — so a window holding only one kind
-/// contributes that kind alone (an honest under-read, never an invention).
-/// The caller takes the max with the native `usage_month` peak.
+/// largest single app's same-window `d1_bytes + r2_bytes` sum over the
+/// account's hosted gauge records that month. This follows the existing
+/// summary definition the console shows ("Largest app storage footprint
+/// seen this month", `account.tsx`) — a per-app peak, not an owner-wide
+/// total across apps. Gauges from different windows are never added
+/// together — a peak fabricated across hours would overstate usage that
+/// never coexisted — so a window holding only one kind contributes that
+/// kind alone (an honest under-read, never an invention). The caller
+/// takes the max with the native `usage_month` peak.
 pub async fn hosted_storage_peak_on_month(
     pool: &sqlx::SqlitePool,
     account_id: &str,

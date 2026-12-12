@@ -1198,8 +1198,9 @@ struct PatchBrowserTelemetryBody {
 /// `Option` (absent and null both decode to `None`) and its
 /// `service::limits::set` keeps the stored value when the field is
 /// `None`, so a null would silently preserve a previously propagated hard
-/// cap. Sending `0` replaces it, and the 30 s policy reconcile rewrites
-/// every existing project that still carries the old plan number.
+/// cap. Sending `0` replaces it. Existing projects carrying the old plan
+/// number converge on the policy reconcile's full pass — at boot, then
+/// every 10 minutes (the 30 s ticks service generation changes only).
 pub fn plan_limits(plan: &str, visibility: Visibility, always_on: bool) -> Limits {
     Limits {
         app_rpm: None,

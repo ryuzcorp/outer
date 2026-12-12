@@ -521,7 +521,7 @@ impl Project {
             preview_by_source: HashMap::new(),
             builds: HashMap::new(),
             limits: json!({
-                "monthlyCap": 100000,
+                "monthlyCap": 0,
                 "logRetentionDays": 1,
                 "backupsKeep": 3,
                 "sleepAfterS": 900,

@@ -639,6 +639,21 @@ async fn api_raw(
     }
 }
 
+/// Projected R2 bytes after one upload, or `None` when no fresh gauge
+/// exists (the check stands down). A same-key replacement credits the
+/// existing object's size, so rewriting in place at the cap is admitted.
+fn r2_prospective_projected(
+    measured: Option<u64>,
+    upload_len: u64,
+    existing_same_key: u64,
+) -> Option<u64> {
+    measured.map(|value| {
+        value
+            .saturating_add(upload_len)
+            .saturating_sub(existing_same_key)
+    })
+}
+
 /// Prospective R2 cap check for one hosted Console upload: the freshest
 /// current-hour `r2_bytes` gauge plus this upload's net new bytes must
 /// fit the owner's plan cap. Net new bytes credit a same-key replacement
@@ -660,7 +675,11 @@ async fn r2_prospective_refusal(
         crate::platform::usage::fresh_gauge(&state.mcp.pool, &app.id, "r2_bytes", now_ms)
             .await
             .ok()
-            .flatten()?;
+            .flatten()
+            .map(|sample| sample.value);
+    if measured.is_none() {
+        return None;
+    }
     let plan = crate::mcp::tools::plan_of(&state.mcp.pool, &app.owner_id)
         .await
         .unwrap_or_else(|_| "free".to_string());
@@ -683,10 +702,7 @@ async fn r2_prospective_refusal(
             .unwrap_or(0),
         Err(_) => 0,
     };
-    let projected = measured
-        .value
-        .saturating_add(upload_len)
-        .saturating_sub(existing);
+    let projected = r2_prospective_projected(measured, upload_len, existing).unwrap_or(0);
     if projected <= cap {
         return None;
     }
@@ -1222,5 +1238,25 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["message"], "invalid prefix");
         assert_eq!(json["user_message"], "invalid prefix");
+    }
+
+    /// Prospective R2 gate arithmetic: a same-key replacement at the cap
+    /// is admitted, a net-new upload over the cap projects past it, and
+    /// an absent gauge stands the check down.
+    #[test]
+    fn prospective_projection_credits_same_key_and_stands_down_without_gauge() {
+        let cap = 1_000_000u64;
+        // At cap, replacing the same key with the same size: admitted.
+        let at_cap = r2_prospective_projected(Some(cap), 400_000, 400_000).unwrap();
+        assert_eq!(at_cap, cap);
+        assert!(at_cap <= cap, "in-place rewrite at the cap must pass");
+        // Over cap: net-new bytes past the cap project past it.
+        let over = r2_prospective_projected(Some(cap), 400_001, 400_000).unwrap();
+        assert_eq!(over, cap + 1);
+        assert!(over > cap, "net-new byte over the cap must refuse");
+        // New key (no existing credit) near the cap refuses too.
+        assert!(r2_prospective_projected(Some(cap - 10), 100, 0).unwrap() > cap);
+        // Absent gauge: no projection, the caller stands down.
+        assert_eq!(r2_prospective_projected(None, 100, 0), None);
     }
 }
