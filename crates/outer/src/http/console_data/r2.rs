@@ -677,9 +677,7 @@ async fn r2_prospective_refusal(
             .ok()
             .flatten()
             .map(|sample| sample.value);
-    if measured.is_none() {
-        return None;
-    }
+    measured?;
     let plan = crate::mcp::tools::plan_of(&state.mcp.pool, &app.owner_id)
         .await
         .unwrap_or_else(|_| "free".to_string());
