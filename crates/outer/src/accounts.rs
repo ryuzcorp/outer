@@ -632,16 +632,14 @@ async fn transfer_app_to_heir(
         .execute(deps.pool)
         .await?;
     }
-    if free {
-        if visibility.as_deref() == Some(crate::apps::Visibility::Public.as_str()) {
-            let _ = crate::apps::set_visibility(
-                deps.pool,
-                app_id,
-                crate::apps::Visibility::Unlisted,
-                "free",
-            )
-            .await;
-        }
+    if free && visibility.as_deref() == Some(crate::apps::Visibility::Public.as_str()) {
+        let _ = crate::apps::set_visibility(
+            deps.pool,
+            app_id,
+            crate::apps::Visibility::Unlisted,
+            "free",
+        )
+        .await;
     }
     if platform == "noite" {
         // No local fleet, cache or Cloudflare claim exists for a hosted

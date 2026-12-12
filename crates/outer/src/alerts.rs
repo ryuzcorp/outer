@@ -803,7 +803,7 @@ pub fn spike_verdict(issues: &[crate::platform::observe::Issue], now: i64) -> Op
     }
     // Stable sort: ties keep the page's newest-first order, like the old
     // `ORDER BY first_seen DESC LIMIT 5`.
-    fresh.sort_by(|a, b| b.first_seen.cmp(&a.first_seen));
+    fresh.sort_by_key(|issue| std::cmp::Reverse(issue.first_seen));
     let recent_old = issues.iter().any(|issue| {
         issue.status == "open"
             && issue.first_seen < window_start
@@ -1520,8 +1520,6 @@ mod tests {
         message: &str,
         count: i64,
         first_ms: i64,
-        last_ms: i64,
-        status: &str,
     ) {
         state
             .seed_issue(
@@ -1533,8 +1531,8 @@ mod tests {
                     "source": "server",
                     "count": count,
                     "firstSeenUs": first_ms * 1000,
-                    "lastSeenUs": last_ms * 1000,
-                    "status": status,
+                    "lastSeenUs": first_ms * 1000,
+                    "status": "open",
                 }),
             )
             .await;
@@ -1799,8 +1797,6 @@ mod tests {
             "Error: kaboom",
             12,
             now - 60_000,
-            now - 60_000,
-            "open",
         )
         .await;
 
@@ -1837,8 +1833,6 @@ mod tests {
             "Error: kaboom",
             12,
             now + 60_000,
-            now + 60_000,
-            "open",
         )
         .await;
         check_error_spikes(&ctx, Some(&client), now + 120_000).await;
@@ -1859,8 +1853,6 @@ mod tests {
             "Error: again",
             12,
             later - 60_000,
-            later - 60_000,
-            "open",
         )
         .await;
         check_error_spikes(&ctx, Some(&client), later).await;
@@ -1886,8 +1878,6 @@ mod tests {
             "Error: kaboom",
             4,
             now - 2 * 86_400_000,
-            now - 2 * 86_400_000,
-            "open",
         )
         .await;
         // Two fresh fingerprints, one message: named once, never hashed.
@@ -1899,8 +1889,6 @@ mod tests {
                 "TypeError: Cannot read properties of null",
                 1,
                 now - 60_000,
-                now - 60_000,
-                "open",
             )
             .await;
         }
@@ -1952,8 +1940,6 @@ mod tests {
             "Error: kaboom",
             12,
             now - 60_000,
-            now - 60_000,
-            "open",
         )
         .await;
 
@@ -1984,8 +1970,6 @@ mod tests {
             "Error: kaboom",
             12,
             now - 60_000,
-            now - 60_000,
-            "open",
         )
         .await;
         seed_hosted_issue(
@@ -1995,8 +1979,6 @@ mod tests {
             "Error: kaboom",
             12,
             now - 60_000,
-            now - 60_000,
-            "open",
         )
         .await;
 
@@ -2028,8 +2010,6 @@ mod tests {
             "Error: kaboom",
             12,
             now - 60_000,
-            now - 60_000,
-            "open",
         )
         .await;
 
@@ -2060,8 +2040,6 @@ mod tests {
             "Error: kaboom",
             12,
             now - 60_000,
-            now - 60_000,
-            "open",
         )
         .await;
         let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
