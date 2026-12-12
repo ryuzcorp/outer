@@ -11,7 +11,7 @@
 //! and identifiers. Only copy-like strings count: a word of at least two
 //! letters, not an import specifier, URL or CSS class list.
 //!
-//! Caps (spec §15.1): at most 3,000 files, 256 KiB each, 8 MiB of text.
+//! Caps (spec §15.1): at most 3,000 files, 1 MiB each, 8 MiB of text.
 //! Anything over is [`TooLarge`], which blocks the deploy as
 //! `too_large_to_review`.
 //!
@@ -42,8 +42,11 @@ pub struct TooLarge {
 }
 
 /// Spec caps: file count, single-file size, total extracted text.
+/// The per-file cap is the receiver side of Noite's sender cap
+/// (`MAX_REVIEWABLE_FILE_BYTES` in its publish gate): the two move in
+/// lockstep, or [`validate_hosted_manifest`] rejects files Noite sent.
 pub const MAX_FILES: usize = 3000;
-pub const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 
 const SCRIPT_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs"];
@@ -1002,7 +1005,7 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
 
     #[test]
     fn caps_block_as_too_large() {
-        let dir = worktree(&[("pages/big.ts", &"x".repeat(300 * 1024))]);
+        let dir = worktree(&[("pages/big.ts", &"x".repeat((MAX_FILE_BYTES + 1) as usize))]);
         assert!(collect(dir.path(), "s", None).is_err());
 
         // 40 files × 300 KiB > 8 MiB, each under the per-file cap.
@@ -1018,7 +1021,7 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
     fn unreviewed_build_files_never_hit_the_size_cap() {
         // A hidden sourcemap and a client chunk over the per-file cap: the
         // gate never reads either, so the deploy must not block on them.
-        let big = "x".repeat(300 * 1024);
+        let big = "x".repeat((MAX_FILE_BYTES + 1) as usize);
         let dir = worktree(&[
             ("dist/client/assets/dist-abc.js.map", &big),
             ("dist/client/assets/dist-abc.js", &big),
@@ -1211,16 +1214,16 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
         );
 
         // Over the per-file cap, even with complete matching text.
-        let big = "y".repeat(300 * 1024);
+        let big = "y".repeat((MAX_FILE_BYTES + 1) as usize);
         let manifest = Manifest::new(&[("big.txt", &big)]);
         assert!(
             validate_hosted_manifest(&manifest.files(), &manifest.text).is_err(),
             "per-file cap"
         );
 
-        // Over the total cap: 33 files just under the per-file cap.
-        let owned: Vec<(String, String)> = (0..33)
-            .map(|i| (format!("f{i}.txt"), "z".repeat(256 * 1024)))
+        // Over the total cap: 9 files at the per-file cap (9 MiB > 8 MiB).
+        let owned: Vec<(String, String)> = (0..9)
+            .map(|i| (format!("f{i}.txt"), "z".repeat(MAX_FILE_BYTES as usize)))
             .collect();
         let refs: Vec<(&str, &str)> = owned
             .iter()
@@ -1244,5 +1247,14 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
             })
             .collect();
         assert!(validate_hosted_manifest(&refs, &std::collections::BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn hosted_manifest_accepts_file_at_per_file_cap() {
+        // Exactly at the cap must pass: Noite's sender cap admits this file,
+        // so the receiver must not reject it fail-closed.
+        let at_cap = "y".repeat(MAX_FILE_BYTES as usize);
+        let manifest = Manifest::new(&[("big.txt", &at_cap)]);
+        validate_hosted_manifest(&manifest.files(), &manifest.text).unwrap();
     }
 }

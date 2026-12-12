@@ -67,7 +67,7 @@ const REPLAY_MAX: usize = 2048;
 /// escaping. Anything larger is refused before parsing completes.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// One manifest mirrors the moderation caps in
-/// [`extract::validate_hosted_manifest`]: at most 3,000 files, 256 KiB per
+/// [`extract::validate_hosted_manifest`]: at most 3,000 files, 1 MiB per
 /// reviewable file and 8 MiB of reviewable text, never silently truncated.
 const MAX_FILES: usize = extract::MAX_FILES;
 const MAX_PATH_BYTES: usize = 1_024;

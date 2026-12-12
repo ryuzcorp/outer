@@ -14,7 +14,7 @@ the built HTML, and the slug plus app name.
 - Strong profanity, slurs, masked spellings, and the most severe content block the deploy. Mild words ("damn", "hell", "crap") pass.
 - A blocked deploy keeps the old version serving. Fix the flagged lines and commit again.
 - A blocked deploy counts as a code change. It is never a rollback target.
-- Over the review caps (3000 files, 256 KiB each, 8 MiB total) the deploy is blocked as `too_large_to_review`.
+- Over the review caps (3000 files, 1 MiB each, 8 MiB total) the deploy is blocked as `too_large_to_review`.
 - When the classifier is unavailable, the deploy fails closed and the old version keeps serving.
 
 ## Stay clean after going live

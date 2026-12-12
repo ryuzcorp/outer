@@ -17,7 +17,7 @@ Every deploy passes the pre-live gate before it serves anything. A blocked deplo
 
 ## Respect extraction caps and dedup
 
-1. Stay under 3000 files, 256 KiB per file, and 8 MiB of text.
+1. Stay under 3000 files, 1 MiB per file, and 8 MiB of text.
 2. Expect larger inputs to block as `too_large_to_review`.
 3. Hash each chunk with sha256 and skip chunks already cleared for the app.
 4. Treat only new text as reviewable.
