@@ -10,17 +10,12 @@ use anyhow::Context as _;
 use sqlx::SqlitePool;
 
 pub mod always_on;
-pub mod cutover;
 pub(crate) mod data_intent;
 pub mod delete;
 pub mod domains;
-pub mod export;
 pub mod lifecycle;
-pub(crate) mod local;
 pub mod migration;
-pub mod native_pin;
 pub mod rename;
-pub mod reverse;
 pub mod serving;
 mod slug;
 pub use slug::{
@@ -30,11 +25,21 @@ pub use slug::{
 /// Bucket prefixes a slug owns. Shared by the claim check, the rename guard
 /// and the maintenance drain: a slug is its fleet state, its repo WAL, and
 /// its D1 backups (which live outside `fleets/` so app code can't touch them).
+
+/// Bucket scope for every D1 backup object. Not under `fleets/{slug}/` on
+/// purpose: app code must never reach its backups.
+pub(crate) const BACKUP_ROOT: &str = "outer/backups";
+
+/// The bucket prefix one slug's backups live under.
+pub(crate) fn backup_prefix(slug: &str) -> String {
+    format!("{BACKUP_ROOT}/{slug}/")
+}
+
 pub(crate) fn cleanup_prefixes(slug: &str) -> [String; 3] {
     [
         format!("fleets/{slug}/"),
         format!("git/{slug}/"),
-        crate::d1_backup::backup_prefix(slug),
+        backup_prefix(slug),
     ]
 }
 

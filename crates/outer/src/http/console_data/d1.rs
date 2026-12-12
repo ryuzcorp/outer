@@ -23,11 +23,10 @@ use sqlx::SqlitePool;
 use super::owner_app;
 use crate::apps::data_intent::{self, Operation as IntentOperation};
 use crate::apps::migration::WriteDenied;
-use crate::deploy::manifest::manifest_dbs;
-use crate::deploy::migrate::D1Database;
-use crate::fleet::manager::FleetStorage;
 use crate::http::console::guard;
 use crate::platform::data as pdata;
+use crate::platform::manifest::manifest_dbs;
+use crate::platform::manifest::D1Database;
 use crate::store::Store;
 
 // D1 reads and writes go through the shared owner check in `super`
@@ -639,6 +638,29 @@ pub fn batch_tag_collides(schema: &TableSchema) -> bool {
 // cello plumbing
 // ---------------------------------------------------------------------------
 
+/// Bucket scope for the cello D1 plumbing below: the `fleets/{slug}/`
+/// prefix a console D1 operation reads and writes.
+#[derive(Clone)]
+pub struct FleetStorage {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub credentials: crate::store::credentials::CredentialSource,
+}
+
+impl FleetStorage {
+    /// `s3://{bucket}/fleets/{slug}`.
+    pub fn bucket_url(&self, slug: &str) -> String {
+        format!("s3://{}/fleets/{slug}", self.bucket)
+    }
+
+    /// `fleets/{slug}/`: the whole fleet prefix, matching
+    /// [`FleetStorage::bucket_url`].
+    pub fn fleet_prefix(slug: &str) -> String {
+        format!("fleets/{slug}/")
+    }
+}
+
 /// What a D1 operation needs beyond the request: the backup engine's
 /// cello plumbing (built by hand in tests with a fake `cello`).
 #[derive(Clone)]
@@ -902,80 +924,6 @@ pub(crate) async fn d1_exec(
 /// cap through the fleet, so it gets the migration-sized deadline.
 pub const D1_EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// One `cello d1 export` against the app's fleet: a consistent SQL dump of
-/// exactly `tables` on stdout as text (no `--json`), read under one
-/// transaction on the owning node — a single snapshot even while the
-/// database takes writes. Their indexes and triggers follow each table
-/// and the chosen counters replay scoped per counter; views belong to no
-/// table, so a filtered export leaves them out and the caller dumps those
-/// separately. `tables` empty means every table, so callers pass an
-/// explicit allowlist and never an empty list. `--table` takes its value
-/// unconditionally, so even a hostile table name can never parse as an
-/// option. Same env as [`d1_exec`] (scoped grant plus operator token).
-pub(crate) async fn d1_export(
-    ctx: &D1Ctx,
-    slug: &str,
-    identity: &str,
-    tables: &[String],
-    project: &FsPath,
-) -> Result<String, D1Error> {
-    let prefix = FleetStorage::fleet_prefix(slug);
-    let creds = ctx
-        .storage
-        .credentials
-        .for_prefix(&prefix)
-        .await
-        .map_err(|e| D1Error::NotStarted(anyhow::anyhow!("minting scoped credentials: {e:#}")))?;
-    let bucket = ctx.storage.bucket_url(slug);
-    let mut cmd = tokio::process::Command::new(&ctx.cello_bin);
-    cmd.arg("d1").arg("export").arg(identity);
-    for table in tables {
-        cmd.arg("--table").arg(table);
-    }
-    // Same operator-token deal as `d1_exec`: after `env_clear` below,
-    // which would wipe it here.
-    cmd.arg("--bucket")
-        .arg(&bucket)
-        .arg("--endpoint")
-        .arg(&ctx.storage.endpoint)
-        .arg("--region")
-        .arg(&ctx.storage.region)
-        .current_dir(project)
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("AWS_ACCESS_KEY_ID", creds.access_key_id)
-        .env("AWS_SECRET_ACCESS_KEY", creds.secret_access_key)
-        .env("AWS_REGION", &ctx.storage.region)
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .env("S3_ENDPOINT", &ctx.storage.endpoint)
-        // `spawn` inherits stdio by default: pipe both explicitly, or
-        // `wait_with_output` returns empty output while the child writes to
-        // the server's own stdout.
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(token) = &creds.session_token {
-        cmd.env("AWS_SESSION_TOKEN", token);
-    }
-    // After `env_clear` above, which would have wiped it: same
-    // operator-token deal as `d1_exec`.
-    let (token_key, token_val) = crate::secrets::operator_token_env(&ctx.secrets_key, slug);
-    cmd.env(token_key, token_val);
-    let child = cmd
-        .spawn()
-        .map_err(|e| D1Error::NotStarted(anyhow::anyhow!("spawning cello: {e:#}")))?;
-    let out = tokio::time::timeout(D1_EXPORT_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| D1Error::Timeout)?
-        .map_err(|e| D1Error::Unavailable(anyhow::anyhow!("waiting for cello: {e:#}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(D1Error::Cello(first_lines(&stderr, 5)));
-    }
-    String::from_utf8(out.stdout)
-        .map_err(|e| D1Error::Cello(format!("cello printed non-UTF-8 output: {e}")))
-}
-
 /// Last `n` non-empty lines of cello stderr, bounded for the log line.
 fn first_lines(stderr: &str, n: usize) -> String {
     let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -1087,36 +1035,6 @@ fn hex(bytes: &[u8]) -> String {
 /// Hand back the manifest-derived state for the project dir.
 async fn ready_config(ctx: &D1Ctx, app: &crate::apps::App) -> Result<DeployedState, D1Error> {
     deployed_state(ctx, &app.slug).await
-}
-
-/// The backup engine's entry point ([`crate::d1_backup`]): wake the fleet,
-/// resolve `binding` to its cello identity, and materialize the synthesized
-/// config dir cello resolves that identity from. The caller runs its own
-/// validated SQL through [`d1_exec`] against the returned dir.
-pub(crate) async fn ready_backup(
-    ctx: &D1Ctx,
-    app: &crate::apps::App,
-    binding: &str,
-) -> Result<(String, tempfile::TempDir), D1Error> {
-    let state = ready_config(ctx, app).await?;
-    let identity = identity_for(&state.dbs, binding)?;
-    let project = materialize_project(&state.config)
-        .await
-        .map_err(D1Error::Unavailable)?;
-    Ok((identity, project))
-}
-
-/// Every declared D1 binding for a slug, from the live manifest. A missing
-/// pointer or manifest means never-deployed (no bindings, not an error),
-/// so the backup sweep skips apps that never deployed.
-pub(crate) async fn database_bindings(store: &Store, slug: &str) -> anyhow::Result<Vec<String>> {
-    let Some(manifest) = super::deployed_manifest(store, slug).await? else {
-        return Ok(Vec::new());
-    };
-    Ok(manifest_dbs(&manifest)?
-        .into_iter()
-        .map(|db| db.binding)
-        .collect())
 }
 
 /// Tables plus row counts, chunked into several `SELECT … UNION ALL …`

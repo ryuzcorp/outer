@@ -530,6 +530,28 @@ impl NoiteConfig {
     }
 }
 
+/// Per-app egress firewall mode (`OUTER_EGRESS_FIREWALL`): `required`
+/// refuses non-localhost boot when `off`. Retained from the native fleet
+/// config for compatibility; hosted apps egress through Noite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressMode {
+    Required,
+    Off,
+}
+
+impl EgressMode {
+    /// Parse the env value. Empty/missing means the default (`required`).
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|v| !v.is_empty()) {
+            None | Some("required") => Ok(EgressMode::Required),
+            Some("off") => Ok(EgressMode::Off),
+            Some(other) => Err(format!(
+                "OUTER_EGRESS_FIREWALL={other:?} is not one of: required, off"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeConfig {
     /// Apps live at `<slug>.<apps_domain>` (`OUTER_APPS_DOMAIN`, default `OUTER_DOMAIN`).
@@ -540,7 +562,7 @@ pub struct RuntimeConfig {
     /// default `required`): `required` installs `table inet outer` at boot
     /// and refuses fleets and builds while it is missing; `off` skips it
     /// and is refused for non-localhost domains below.
-    pub egress_firewall: crate::fleet::egress::EgressMode,
+    pub egress_firewall: EgressMode,
     /// One uid per app (`OUTER_APP_UID_RANGE`, inclusive; the image pre-creates it).
     pub app_uid_range: (u32, u32),
     /// Idle time before an app's fleet is stopped (`OUTER_SLEEP_AFTER_S`).
@@ -836,13 +858,11 @@ impl Config {
                 (200_000, 201_023),
                 &mut problems,
             ),
-            egress_firewall: match crate::fleet::egress::EgressMode::parse(get(
-                "OUTER_EGRESS_FIREWALL",
-            )) {
+            egress_firewall: match EgressMode::parse(get("OUTER_EGRESS_FIREWALL")) {
                 Ok(mode) => mode,
                 Err(problem) => {
                     problems.push(problem);
-                    crate::fleet::egress::EgressMode::Required
+                    EgressMode::Required
                 }
             },
             sleep_after_secs: parse_num(
@@ -1408,8 +1428,7 @@ impl Config {
                 self.domain
             ));
         }
-        if self.runtime.egress_firewall == crate::fleet::egress::EgressMode::Off && !self.is_local()
-        {
+        if self.runtime.egress_firewall == EgressMode::Off && !self.is_local() {
             problems.push(format!(
                 "OUTER_EGRESS_FIREWALL=off leaves app code unisolated and is refused for OUTER_DOMAIN={}; use required",
                 self.domain
@@ -2858,19 +2877,13 @@ mod tests {
     #[test]
     fn egress_firewall_defaults_to_required_and_off_is_local_only() {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
-        assert_eq!(
-            cfg.runtime.egress_firewall,
-            crate::fleet::egress::EgressMode::Required
-        );
+        assert_eq!(cfg.runtime.egress_firewall, EgressMode::Required);
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
             ("OUTER_EGRESS_FIREWALL", "off"),
         ]))
         .unwrap();
-        assert_eq!(
-            cfg.runtime.egress_firewall,
-            crate::fleet::egress::EgressMode::Off
-        );
+        assert_eq!(cfg.runtime.egress_firewall, EgressMode::Off);
         let err = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
             ("OUTER_EGRESS_FIREWALL", "sometimes"),

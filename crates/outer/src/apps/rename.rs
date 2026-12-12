@@ -271,7 +271,7 @@ fn cleanup_slug(prefix: &str) -> Option<&str> {
         .or_else(|| prefix.strip_prefix("git/"))
         .or_else(|| {
             prefix
-                .strip_prefix(crate::d1_backup::BACKUP_ROOT)
+                .strip_prefix(crate::apps::BACKUP_ROOT)
                 .and_then(|rest| rest.strip_prefix('/'))
         })?;
     rest.strip_suffix("/")

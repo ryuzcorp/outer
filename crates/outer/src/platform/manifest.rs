@@ -12,8 +12,56 @@
 //! A missing pointer or manifest means never-deployed (`None`); malformed
 //! JSON or an unsafe prefix is an error.
 
-use crate::deploy::migrate::{self, D1Database};
 use crate::store::Store;
+
+/// One `d1_databases` entry of the built wrangler config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct D1Database {
+    pub binding: String,
+    pub database_name: String,
+    pub database_id: Option<String>,
+    pub migrations_dir: Option<String>,
+}
+
+impl D1Database {
+    /// The database cello resolves: `database_id` when declared, else
+    /// `database_name`.
+    pub fn effective_identity(&self) -> &str {
+        self.database_id.as_deref().unwrap_or(&self.database_name)
+    }
+}
+
+pub const MAX_DATABASE_NAME_LEN: usize = 64;
+pub const MAX_DATABASE_ID_LEN: usize = 256;
+
+pub fn validate_database_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name.len() > MAX_DATABASE_NAME_LEN {
+        anyhow::bail!(
+            "database name must be 1-{MAX_DATABASE_NAME_LEN} characters, got {}",
+            name.len()
+        );
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        anyhow::bail!("database name {name:?} may only contain letters, digits, '_' and '-'");
+    }
+    if name.starts_with('-') {
+        anyhow::bail!("database name {name:?} must not start with '-'");
+    }
+    Ok(())
+}
+
+pub fn validate_database_id(id: &str) -> anyhow::Result<()> {
+    if id.is_empty() || id.len() > MAX_DATABASE_ID_LEN {
+        anyhow::bail!(
+            "database id must be 1-{MAX_DATABASE_ID_LEN} characters, got {}",
+            id.len()
+        );
+    }
+    Ok(())
+}
 
 /// The deploy pointer's versioned prefix must stay a relative deploy path:
 /// it becomes a store key suffix, so anything absolute or escaping fails the
@@ -107,12 +155,12 @@ pub fn manifest_dbs(manifest: &serde_json::Value) -> anyhow::Result<Vec<D1Databa
                 let id = v.as_str().ok_or_else(|| {
                     anyhow::anyhow!("deployed manifest bindings[{i}] needs a string database_id")
                 })?;
-                migrate::validate_database_id(id)
+                validate_database_id(id)
                     .map_err(|e| anyhow::anyhow!("deployed manifest bindings[{i}]: {e:#}"))?;
                 Some(id.to_string())
             }
         };
-        migrate::validate_database_name(database_name)
+        validate_database_name(database_name)
             .map_err(|e| anyhow::anyhow!("deployed manifest bindings[{i}]: {e:#}"))?;
         dbs.push(D1Database {
             binding: binding.to_string(),
@@ -125,9 +173,7 @@ pub fn manifest_dbs(manifest: &serde_json::Value) -> anyhow::Result<Vec<D1Databa
 }
 
 /// The `database_name`s in `wanted` the live version does not declare, by
-/// name. The pipeline migrates by name (that is what reaches cello's argv),
-/// so the order decision is by name too: any name here means the live fleet
-/// cannot reach that database and the upload must go first.
+/// name.
 pub fn missing_from_live(live: &[D1Database], wanted: &[String]) -> Vec<String> {
     wanted
         .iter()

@@ -36,6 +36,60 @@ pub const MAX_OPERATION_KEY_BYTES: usize = 128;
 pub const MAX_FENCE_ID_BYTES: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
+/// S3 rejects an object key over 1024 UTF-8 bytes.
+pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+/// Typed transfer failure. Never carries a URL or a credential.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferError {
+    #[error("object store {op} failed with status {status}")]
+    Store { op: &'static str, status: u16 },
+    #[error("object store transport failed during {op}")]
+    Transport { op: &'static str },
+    #[error("source object {key} is missing")]
+    MissingSource { key: String },
+    #[error("object {key} size mismatch: expected {expected}, got {actual}")]
+    SizeMismatch {
+        key: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("object {key} sha256 mismatch: expected {expected}, got {actual}")]
+    Sha256Mismatch {
+        key: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("object {key} metadata mismatch: {detail}")]
+    MetadataMismatch { key: String, detail: String },
+    #[error("object {key} metadata cannot be represented: {detail}")]
+    MetadataInvalid { key: String, detail: String },
+    #[error("object {key} is {size} bytes; the export supports at most 5 GiB per object")]
+    TooLarge { key: String, size: u64 },
+    #[error("object {key} exceeds the {limit}-byte read limit")]
+    ReadLimit { key: String, limit: u64 },
+    #[error("listing {prefix} failed: {detail}")]
+    Listing { prefix: String, detail: String },
+    #[error("listing {prefix} exceeds the {limit}-object bound")]
+    InventoryLimit { prefix: String, limit: u64 },
+    #[error("local export spool failed: {detail}")]
+    Spool { detail: String },
+}
+
+impl TransferError {
+    /// A store outage is retryable; every other variant is a data mismatch
+    /// that must fail the export.
+    pub fn is_store_failure(&self) -> bool {
+        matches!(
+            self,
+            TransferError::Store { .. }
+                | TransferError::Transport { .. }
+                | TransferError::Spool { .. }
+                | TransferError::Listing { .. }
+        )
+    }
+}
+
 /// Cello 0.3.9 `d1_cell_scope`: the cell a database's bytes live at, from
 /// its canonical identity (never a binding name) by two HMAC-SHA256 rounds.
 pub fn d1_cell_scope(database_identity: &str) -> String {
@@ -108,7 +162,7 @@ pub fn destination_key(prefix: &str, relative: &str) -> String {
 
 pub fn valid_object_key(key: &str) -> bool {
     !key.is_empty()
-        && key.len() <= crate::apps::export::store::MAX_OBJECT_KEY_BYTES
+        && key.len() <= MAX_OBJECT_KEY_BYTES
         && !key.starts_with('/')
         && !key.ends_with('/')
         && !key.contains('\0')
@@ -438,7 +492,7 @@ pub struct ImportReceipt {
 #[derive(Debug, thiserror::Error)]
 pub enum ArtifactError {
     #[error(transparent)]
-    Transfer(#[from] crate::apps::export::store::TransferError),
+    Transfer(#[from] TransferError),
     #[error("app {slug:?} is not on the native platform; there is no native source to export")]
     NotNative { slug: String },
     #[error("app {slug:?} has an in-flight deploy; stop it or wait before exporting")]

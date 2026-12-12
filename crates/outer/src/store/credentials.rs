@@ -10,8 +10,7 @@
 //! deployment artifacts (`deploy/`, `deploy-blobs/`). An app's build runs as
 //! the same uid as its fleet and can read that fleet's environment, so a
 //! credential found there must not be able to publish a deployment; see
-//! [`crate::fleet::manager::FleetStorage::fleet_data_prefixes`] and
-//! [`crate::fleet::manager::FleetStorage::deploy_read_prefixes`]. Deploy and
+//! the cello runtime and deploy prefix lists. Deploy and
 //! migrate steps keep one read-write grant over the whole fleet prefix.
 //!
 //! Fresh mints cost a Cloudflare round trip, so the minter caches the last

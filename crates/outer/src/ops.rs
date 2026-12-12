@@ -6,10 +6,18 @@
 use sqlx::SqlitePool;
 
 use crate::apps::{self, App};
-use crate::deploy::DeployOutcome;
 use crate::platform::commit::Author;
 use crate::store::Store;
 use crate::templates;
+
+/// Operator-CLI deploy outcome summary. The CLI create/deploy paths
+/// refuse before constructing one; the type remains for their
+/// signatures and JSON printing.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DeployOutcome {
+    pub status: &'static str,
+    pub reloaded: bool,
+}
 
 /// Everything an operator-CLI app operation touches.
 pub struct Platform {

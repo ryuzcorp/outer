@@ -213,7 +213,7 @@ pub async fn delete_app(
         .await
         .map_err(internal)?;
     store
-        .delete_prefix(&crate::d1_backup::backup_prefix(slug))
+        .delete_prefix(&crate::apps::backup_prefix(slug))
         .await
         .map_err(internal)?;
     store

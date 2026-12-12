@@ -871,8 +871,8 @@ impl NoitePlatform {
         &self,
         project_id: &str,
         bearer: &str,
-        body: &crate::apps::export::artifact::ImportRequest,
-    ) -> Result<crate::apps::export::artifact::ImportReceipt, PlatformError> {
+        body: &crate::platform::artifact::ImportRequest,
+    ) -> Result<crate::platform::artifact::ImportReceipt, PlatformError> {
         let url = format!(
             "{}/v2/projects/{}/transfer/import",
             self.api_base, project_id

@@ -666,6 +666,7 @@ pub async fn clear_domain(pool: &SqlitePool, intent: &DomainIntent) -> anyhow::R
 
 /// How many custom-domain mutations for this app still have an unsettled
 /// outcome.
+#[cfg(test)]
 pub async fn unsettled_domain(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
     let (count,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM app_domain_intent WHERE app_id = ?1")
@@ -677,6 +678,7 @@ pub async fn unsettled_domain(pool: &SqlitePool, app_id: &str) -> anyhow::Result
 
 /// How many native Git publications for this app still have an unsettled
 /// outcome.
+#[cfg(test)]
 pub async fn unsettled_git(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_git_intent WHERE app_id = ?1")
         .bind(app_id)
@@ -688,6 +690,7 @@ pub async fn unsettled_git(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u6
 /// All durable source-mutation intents for this app (console R2/D1, native
 /// Git and native custom-domain Cloudflare calls). This is the one zero read
 /// export certification uses.
+#[cfg(test)]
 pub async fn unsettled(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
     Ok(unsettled_git(pool, app_id).await?
         + unsettled_data(pool, app_id).await?
@@ -697,6 +700,7 @@ pub async fn unsettled(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
 /// How many console mutations (R2 objects or D1 writes/restores) for this app
 /// still have an unsettled outcome. Only a count is returned; no key, bucket,
 /// SQL or body is exposed.
+#[cfg(test)]
 pub async fn unsettled_data(pool: &SqlitePool, app_id: &str) -> anyhow::Result<u64> {
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_data_intent WHERE app_id = ?1")
         .bind(app_id)

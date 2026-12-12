@@ -7,6 +7,7 @@
 //! [`backend_for`], which refuses a native row or a missing client
 //! instead of falling back to a local implementation.
 
+pub mod artifact;
 pub mod commit;
 pub mod data;
 pub mod edge;
@@ -14,6 +15,7 @@ pub mod edge_client;
 pub mod edge_connector;
 pub mod git;
 pub mod ingress;
+pub mod manifest;
 pub mod noite;
 #[cfg(test)]
 pub(crate) mod noite_stub;

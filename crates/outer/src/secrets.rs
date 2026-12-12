@@ -167,13 +167,36 @@ pub fn check_name(name: &str) -> Result<(), String> {
 /// `BUN_INSTALL_CACHE_DIR`: the sandbox lets that one through for builds,
 /// but secrets never reach builds — they only land in Worker `vars` — so
 /// there is no reason to let a secret claim any `BUN_*` name.
+
+/// Reserved prefixes/names the platform owns: app secrets with these names
+/// are dropped rather than injected into app env. `CELLD_*` stays reserved
+/// next to `CELLO_*`: a carried-over app `CELLD_*` would make cello refuse
+/// to start, so it must never reach the child either.
+pub fn is_reserved_env_name(name: &str) -> bool {
+    name == "PORT"
+        || name == "HOST"
+        || name.starts_with("AWS_")
+        || name.starts_with("S3_")
+        || name.starts_with("CELLD_")
+        || name.starts_with("CELLO_")
+        || name.starts_with("OUTER_")
+        || name.starts_with("CLOUDFLARE_")
+        || name.starts_with("R2_")
+        || name.starts_with("STRIPE_")
+        || name.starts_with("RESEND_")
+        || name.starts_with("JEV_")
+        || name.starts_with("LD_")
+        || name == "NODE_OPTIONS"
+        || (name.starts_with("BUN_") && name != "BUN_INSTALL_CACHE_DIR")
+}
+
 pub fn check_reserved(name: &str) -> Result<(), String> {
     if name.starts_with("BUN_") {
         return Err(format!(
             "secret name {name:?} is reserved for the platform and cannot be used for app secrets"
         ));
     }
-    if crate::fleet::sandbox::is_reserved_env_name(name) {
+    if is_reserved_env_name(name) {
         return Err(format!(
             "secret name {name:?} is reserved for the platform and cannot be used for app secrets"
         ));
