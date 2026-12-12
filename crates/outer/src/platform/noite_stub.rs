@@ -28,6 +28,8 @@ pub(crate) struct StubState {
     commits: AtomicUsize,
     deleted: tokio::sync::Mutex<Vec<String>>,
     fail_commits: AtomicBool,
+    fail_observe: AtomicBool,
+    observe_queries: tokio::sync::Mutex<Vec<String>>,
     pause_next_project: AtomicBool,
     project_reached: tokio::sync::Notify,
     project_release: tokio::sync::Notify,
@@ -59,6 +61,16 @@ impl StubState {
     /// Make the next commit fail, so the create's seed-failure cleanup runs.
     pub(crate) fn fail_commits(&self) {
         self.fail_commits.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the hosted log/metrics reads fail with a 500.
+    pub(crate) fn fail_observe(&self) {
+        self.fail_observe.store(true, Ordering::SeqCst);
+    }
+
+    /// Every `logs/entries` + `metrics/summary` raw query string, in order.
+    pub(crate) async fn observe_queries(&self) -> Vec<String> {
+        self.observe_queries.lock().await.clone()
     }
 
     /// Let commits succeed again (a retry after a failed create).
@@ -116,6 +128,8 @@ pub(crate) async fn spawn() -> NoiteStub {
         )
         .route("/v2/projects/{id}/targets", get(not_found))
         .route("/v2/projects/{id}/env", get(empty_list))
+        .route("/v2/projects/{id}/logs/entries", get(log_entries))
+        .route("/v2/projects/{id}/metrics/summary", get(metrics_summary))
         .fallback(not_found)
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -242,6 +256,87 @@ async fn delete_project(
 
 async fn empty_list() -> impl IntoResponse {
     Json(json!([]))
+}
+
+/// The canned journal behind `logs/entries`: three lines whose seq/ts the
+/// hosted-read tests pin (seconds on the Outer side, `tsUs` here).
+const STUB_LOG_ENTRIES: [(i64, &str, &str); 3] = [
+    (11, "stdout", "hello hosted"),
+    (12, "stderr", "ERROR hosted boom"),
+    (13, "stdout", "hosted tail"),
+];
+
+async fn log_entries(
+    State(state): State<Arc<StubState>>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    state
+        .observe_queries
+        .lock()
+        .await
+        .push(format!("logs/entries?{query:?}"));
+    if state.fail_observe.load(Ordering::SeqCst) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "internal", "message": "stub: observe failed"})),
+        )
+            .into_response();
+    }
+    let limit: usize = query
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let since: Option<i64> = query.get("sinceSeq").and_then(|v| v.parse().ok());
+    let before: Option<i64> = query.get("beforeSeq").and_then(|v| v.parse().ok());
+    let mut entries: Vec<Value> = STUB_LOG_ENTRIES
+        .iter()
+        .filter(|(seq, _, _)| since.is_none_or(|s| *seq > s) && before.is_none_or(|b| *seq < b))
+        .map(|(seq, stream, body)| {
+            json!({"seq": seq, "tsUs": 1_700_000_000_000_000i64 + seq * 1_000_000,
+                   "stream": stream, "body": body})
+        })
+        .collect();
+    if since.is_none() {
+        let skip = entries.len().saturating_sub(limit);
+        entries.drain(..skip);
+    } else {
+        entries.truncate(limit);
+    }
+    Json(entries).into_response()
+}
+
+async fn metrics_summary(
+    State(state): State<Arc<StubState>>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> impl IntoResponse {
+    state
+        .observe_queries
+        .lock()
+        .await
+        .push(format!("metrics/summary?{query:?}"));
+    if state.fail_observe.load(Ordering::SeqCst) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "internal", "message": "stub: observe failed"})),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "requests": 120, "visitors": 30, "s4xx": 5, "s5xx": 6,
+        "p50Ms": 42, "p95Ms": 180,
+        "buckets": [{"hour": 1700000000000i64, "requests": 120, "s4xx": 5, "s5xx": 6}],
+        "topPaths": [
+            {"path": "/", "requests": 100, "s5xx": 6},
+            {"path": "/about", "requests": 20, "s5xx": 0}
+        ],
+        "traffic": {"pageviews": 90, "visitors": 25, "top": {
+            "page": [{"key": "/", "pageviews": 50, "visitors": 10}],
+            "referrer": [{"key": "(direct)", "pageviews": 90, "visitors": 25}],
+            "utmSource": [{"key": "news", "pageviews": 3, "visitors": 2}],
+            "country": [], "device": [], "browser": []
+        }}
+    }))
+    .into_response()
 }
 
 async fn not_found() -> impl IntoResponse {

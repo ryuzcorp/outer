@@ -32,6 +32,9 @@ const FOLLOW_POLL_SECS: u64 = 2;
 /// Most lines one follow tick emits: a flood prints in pages, not one
 /// giant event, and the cursor still advances past all of them.
 const FOLLOW_PAGE: usize = 200;
+/// Seconds between hosted follow polls of Noite's journal: bounded
+/// `sinceSeq` pages, never a held-open upstream stream.
+const HOSTED_FOLLOW_POLL_SECS: u64 = 1;
 
 pub fn routes() -> Router<super::AppState> {
     Router::new()
@@ -56,6 +59,141 @@ pub fn routes() -> Router<super::AppState> {
             "/api/console/apps/{slug}/errors/bulk",
             post(api_errors_bulk),
         )
+}
+
+/// Re-verify one follow tick's entitlement (see [`api_logs_stream`]): a
+/// revoked/expired session or ban ends the stream for everyone; admin
+/// streams additionally re-check the step-up window, the admin flag and
+/// that the app still exists. Any read error also ends it — reopening
+/// re-runs the full guard.
+async fn stream_entitled(
+    pool: &sqlx::SqlitePool,
+    auth: &crate::auth::AuthState,
+    session: &str,
+    admin: bool,
+    slug: &str,
+) -> bool {
+    let Ok(Some(live)) = crate::auth::account_from_session(pool, session).await else {
+        return false;
+    };
+    if admin {
+        if !crate::auth::is_admin(&auth.config, &live.email) {
+            return false;
+        }
+        let fresh = crate::auth::session_created_at(pool, session)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|created| {
+                crate::auth::now_ms() - created <= crate::auth::ADMIN_STEP_UP_MS
+            });
+        if !fresh {
+            return false;
+        }
+        matches!(crate::apps::get_by_slug(pool, slug).await, Ok(Some(_)))
+    } else {
+        let Ok(Some(app)) = crate::apps::get_by_slug(pool, slug).await else {
+            return false;
+        };
+        matches!(
+            crate::collaborators::role(pool, &app.id, &app.owner_id, &live.id, &live.email).await,
+            Ok(Some(_))
+        )
+    }
+}
+
+/// `GET .../logs/stream` for a hosted app: the same SSE contract as the
+/// native tail, backed by bounded 1s polls of Noite's `logs/entries`
+/// (`sinceSeq` pages of [`FOLLOW_PAGE`]). A Noite failure at open is a
+/// `503`; mid-stream it ends the stream and `EventSource` reconnects —
+/// the local native tables are never read for a hosted app.
+#[allow(clippy::too_many_arguments)]
+async fn hosted_logs_stream(
+    pool: sqlx::SqlitePool,
+    auth: crate::auth::AuthState,
+    session: String,
+    admin: bool,
+    app: crate::apps::App,
+    filter: crate::observe::logs::LogFilter,
+    cursor: crate::observe::logs::LogCursor,
+    backend: crate::platform::data::NoiteBackend,
+) -> Response {
+    use crate::observe::logs::LogCursor;
+    let seed = match cursor {
+        LogCursor::Since(seq) => seq,
+        _ => {
+            match crate::platform::observe::log_entries(
+                &backend,
+                &filter,
+                LogCursor::Tail,
+                1,
+                "console:logs:stream",
+            )
+            .await
+            {
+                Ok(lines) => lines.last().map(|l| l.seq).unwrap_or(0),
+                Err(_) => {
+                    return nostore_json(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        "could not load logs right now",
+                    );
+                }
+            }
+        }
+    };
+    let stream = futures::stream::unfold(
+        (
+            pool,
+            auth,
+            session,
+            admin,
+            app.slug.clone(),
+            backend,
+            filter,
+            seed,
+            true,
+        ),
+        move |(pool, auth, session, admin, slug, backend, filter, mut cursor, mut first)| async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(HOSTED_FOLLOW_POLL_SECS)).await;
+                if !stream_entitled(&pool, &auth, &session, admin, &slug).await {
+                    return None;
+                }
+                let lines = crate::platform::observe::log_entries(
+                    &backend,
+                    &filter,
+                    LogCursor::Since(cursor),
+                    FOLLOW_PAGE,
+                    "console:logs:stream",
+                )
+                .await
+                .ok()?;
+                if let Some(last) = lines.last() {
+                    cursor = last.seq;
+                }
+                if !lines.is_empty() || first {
+                    first = false;
+                    let data = json!({
+                        "lines": lines.iter().map(|l| l.to_json()).collect::<Vec<_>>(),
+                    })
+                    .to_string();
+                    let state = (
+                        pool, auth, session, admin, slug, backend, filter, cursor, first,
+                    );
+                    return Some((Ok::<Event, Infallible>(Event::default().data(data)), state));
+                }
+            }
+        },
+    );
+    let mut res = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response();
+    res.headers_mut().insert(
+        "cache-control",
+        "no-store".parse().expect("static header parses"),
+    );
+    res
 }
 
 /// `GET .../logs/stream`: the live tail as server-sent events. Same query
@@ -96,6 +234,30 @@ async fn api_logs_stream(
         Ok(parsed) => parsed,
         Err(res) => return *res,
     };
+    // Hosted apps follow Noite's journal, never the local native tables.
+    match crate::platform::data::backend(mcp, &app) {
+        Ok(Some(backend)) => {
+            return hosted_logs_stream(
+                mcp.pool.clone(),
+                mcp.auth.clone(),
+                session,
+                authz.admin,
+                app,
+                filter,
+                cursor,
+                backend,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(_) => {
+            return nostore_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "could not load logs right now",
+            );
+        }
+    }
     let seed = match cursor {
         crate::observe::logs::LogCursor::Since(seq) => seq,
         // `before` and the bare tail both mean "only what arrives next":
@@ -150,37 +312,8 @@ async fn api_logs_stream(
             // lines past its lapse.
             loop {
                 tokio::time::sleep(Duration::from_secs(FOLLOW_POLL_SECS)).await;
-                let live = crate::auth::account_from_session(&pool, &session)
-                    .await
-                    .ok()
-                    .flatten()?;
-                if admin {
-                    if !crate::auth::is_admin(&auth.config, &live.email) {
-                        return None;
-                    }
-                    let fresh = crate::auth::session_created_at(&pool, &session)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|created| {
-                            crate::auth::now_ms() - created <= crate::auth::ADMIN_STEP_UP_MS
-                        });
-                    if !fresh {
-                        return None;
-                    }
-                    crate::apps::get_by_slug(&pool, &slug).await.ok()??;
-                } else {
-                    let visible = crate::apps::get_by_slug(&pool, &slug).await.ok()?;
-                    let app = visible.as_ref()?;
-                    crate::collaborators::role(
-                        &pool,
-                        &app.id,
-                        &app.owner_id,
-                        &live.id,
-                        &live.email,
-                    )
-                    .await
-                    .ok()??;
+                if !stream_entitled(&pool, &auth, &session, admin, &slug).await {
+                    return None;
                 }
                 let mut lines = crate::observe::logs::read_filtered(
                     &pool,

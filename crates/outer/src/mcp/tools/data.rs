@@ -39,9 +39,19 @@ pub async fn app_metrics(input: AppMetricsInput, ctx: &Ctx<'_>) -> Result<Value,
             "hours must be one of 24, 168 or 720",
         ));
     }
-    let summary = crate::observe::metrics::summary(&ctx.state.pool, &app.id, hours)
-        .await
-        .map_err(super::internal)?;
+    // Hosted apps read Noite's summary, never the local native tables: a
+    // Noite failure is a tool error, not a silent stale read.
+    let summary = if let Some(backend) =
+        crate::platform::data::backend(ctx.state, &app).map_err(super::platform_err)?
+    {
+        crate::platform::observe::metrics_summary(&backend, hours, super::MCP_READ_LABEL)
+            .await
+            .map_err(super::platform_err)?
+    } else {
+        crate::observe::metrics::summary(&ctx.state.pool, &app.id, hours)
+            .await
+            .map_err(super::internal)?
+    };
     let error_rate = if summary.requests > 0 {
         summary.s5xx as f64 / summary.requests as f64
     } else {
