@@ -1,11 +1,13 @@
 # Headless hosted Noite on outer-vps (stack spec §4.1 production stack).
 #
-# Production pin: ryuzcorp/noite main 23a9dad (beacon hand-back attestation,
-# hosted error triage; supersedes the 8c5e3c0 canary pin, #464/#458 lineage).
+# Production pin: ryuzcorp/noite main 8dc7523 (beacon hand-back attestation,
+# hosted error triage, plus project log-journal entries and metrics summary
+# endpoints; supersedes the previous production pin, #464/#458 lineage).
 # Every tenant fleet app listener binds 127.0.0.1:<port>, not 0.0.0.0. The
-# digest below is the exact multi-arch index for that tag. Live on
-# outer-vps since 2026-12-11; this file still carries the host checks and
-# rollback. Do not reproduce hostile reachability or add host-firewall rules.
+# digest below is the exact multi-arch index for that tag. The previous
+# pin has been live on outer-vps since 2026-12-11; this file still carries
+# the host checks and rollback. Do not reproduce hostile reachability or add
+# host-firewall rules.
 #
 # One independent stack: the real Noite runner plus the bundled RustFS
 # store, pinned by tag *and* digest. No public control-plane listener,
@@ -34,10 +36,11 @@ name: outer-noite
 
 services:
   noite:
-    # Production pin: ryuzcorp/noite 23a9dad (beacon hand-back attestation
-    # + hosted error triage, on the #464/#458 lineage). Never float the
+    # Production pin: ryuzcorp/noite 8dc7523 (beacon hand-back attestation
+    # + hosted error triage, plus project log-journal entries and metrics
+    # summary endpoints, on the #464/#458 lineage). Never float the
     # tag. The host checklist still inspects actual binds on change.
-    image: ghcr.io/ryuzcorp/noite:23a9dad@sha256:15ad6db6840acaa6a5e55acc50ed8d72f7047513b13d0478395cd4cb79672d62
+    image: ghcr.io/ryuzcorp/noite:8dc7523@sha256:ed839bf6edee6ef586e097c9544a263c5382e1b25f3e87911a1caacc483a0879
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.

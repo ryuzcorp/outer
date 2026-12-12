@@ -396,7 +396,7 @@ Use the **exact tag+digest** from the `noite-edge-contract` job in
 one-time look tokens and browser telemetry. For example:
 
 ```sh
-OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:23a9dad@sha256:15ad6db6840acaa6a5e55acc50ed8d72f7047513b13d0478395cd4cb79672d62 \
+OUTER_NOITE_EDGE_IMAGE=ghcr.io/ryuzcorp/noite:8dc7523@sha256:ed839bf6edee6ef586e097c9544a263c5382e1b25f3e87911a1caacc483a0879 \
   e2e/noite-edge-fixture.sh up
 source "$OUTER_NOITE_EDGE_STATE_DIR/fixture.env"
 cargo test --locked --test noite_edge_contract -- --ignored --nocapture

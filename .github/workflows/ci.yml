@@ -203,7 +203,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:23a9dad@sha256:15ad6db6840acaa6a5e55acc50ed8d72f7047513b13d0478395cd4cb79672d62
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:8dc7523@sha256:ed839bf6edee6ef586e097c9544a263c5382e1b25f3e87911a1caacc483a0879
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
