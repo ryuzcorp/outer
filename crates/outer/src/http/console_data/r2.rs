@@ -639,6 +639,76 @@ async fn api_raw(
     }
 }
 
+/// Prospective R2 cap check for one hosted Console upload: the freshest
+/// current-hour `r2_bytes` gauge plus this upload's net new bytes must
+/// fit the owner's plan cap. Net new bytes credit a same-key replacement
+/// by the existing object's size, so rewriting an object in place is not
+/// charged twice. With no fresh gauge the check cannot know the current
+/// bytes and stands down — the sweep's frozen flag remains the hard
+/// enforcement (in-runtime writes are sweep-enforced either way).
+async fn r2_prospective_refusal(
+    state: &super::AppState,
+    app: &crate::apps::App,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    bucket: &str,
+    key: &str,
+    upload_len: u64,
+) -> Option<Response> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let measured =
+        crate::platform::usage::fresh_gauge(&state.mcp.pool, &app.id, "r2_bytes", now_ms)
+            .await
+            .ok()
+            .flatten()?;
+    let plan = crate::mcp::tools::plan_of(&state.mcp.pool, &app.owner_id)
+        .await
+        .unwrap_or_else(|_| "free".to_string());
+    let cap = crate::limits::r2_cap_bytes(&plan);
+    let existing: u64 = match pdata::r2_list(
+        noite,
+        project,
+        bucket,
+        Some(key),
+        None,
+        pdata::LBL_CONSOLE_READ,
+    )
+    .await
+    {
+        Ok(listing) => listing
+            .objects
+            .iter()
+            .find(|object| object.key == key)
+            .map(|object| object.size.max(0) as u64)
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
+    let projected = measured
+        .value
+        .saturating_add(upload_len)
+        .saturating_sub(existing);
+    if projected <= cap {
+        return None;
+    }
+    let cap_mb = cap / 1_048_576;
+    let upgrade_url = state.mcp.billing.upgrade_url(&app.owner_id, now_ms / 1000);
+    Some(super::data_json(
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({
+            "error": "quota_exceeded",
+            "message": format!(
+                "R2 storage cap exceeded: {projected} bytes would pass the {cap_mb} MB cap"
+            ),
+            "user_message": format!(
+                "{} is over its R2 storage cap on your Outer {plan} plan, so this upload is refused until it drops back under — nothing is deleted. Free space here or upgrade to Pro for bigger caps.",
+                app.slug
+            ),
+            "quota": "storage_bytes",
+            "upgrade_url": upgrade_url,
+        }),
+    ))
+}
+
 async fn api_put(
     Path(slug): Path<String>,
     headers: HeaderMap,
@@ -655,12 +725,14 @@ async fn api_put(
     if let Some(res) = super::storage_frozen_refusal(&state.mcp, &app).await {
         return res;
     }
-    // Prospective cap check, before anything is staged or uploaded: the last
-    // measured R2 bytes plus this upload's size must fit the plan cap. The
-    // hourly sweep flag is the hard enforcement (in-runtime writes stay
-    // sweep-enforced); this closes the within-the-hour burst window on the
-    // Console path without trusting a client-supplied length — the bytes are
-    // read first, then gated, then uploaded.
+    // Prospective cap check, before anything is staged or uploaded: the
+    // fresh current-hour R2 gauge plus this upload's net new bytes (with a
+    // same-key replacement credited) must fit the plan cap — see
+    // `r2_prospective_refusal`. The hourly sweep flag stays the hard
+    // enforcement (in-runtime writes are sweep-enforced); this closes the
+    // within-the-hour burst window on the Console path without trusting a
+    // client-supplied length — the bytes are read first, then gated, then
+    // uploaded.
     let bytes = match axum::body::to_bytes(body, R2_UPLOAD_CAP + 1).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -691,6 +763,19 @@ async fn api_put(
         .map(str::to_string);
     match &hosted {
         Some((noite, project)) => {
+            if let Some(res) = r2_prospective_refusal(
+                &state,
+                &app,
+                noite,
+                project,
+                &query.bucket,
+                &query.key,
+                bytes.len() as u64,
+            )
+            .await
+            {
+                return res;
+            }
             let outcome = pdata::r2_upload(
                 noite,
                 project,

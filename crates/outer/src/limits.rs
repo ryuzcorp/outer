@@ -539,10 +539,91 @@ fn month_start_ms(now_ms: i64) -> i64 {
         .unwrap_or(0)
 }
 
+/// How often the hosted usage feed is consumed outside the hourly sweep.
+/// Build-minutes admission reads `app_usage_record`, so an hourly-only
+/// consumer lets a spent budget keep admitting builds for up to an hour
+/// after the terminal record exists upstream (prod: ledger max build
+/// window 17:28Z while a deploy ran successfully at ~19:03Z). Five
+/// minutes bounds that staleness without unbounded polling: every tick
+/// makes Noite re-measure the live `r2_bytes` prefix per project, so the
+/// cadence is a cost bound, not just a freshness choice.
+const FEED_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Consume the hosted feed once under the shared guard (see
+/// [`spawn_limits_sweep`]).
+async fn consume_feed(
+    pool: &sqlx::SqlitePool,
+    noite: Option<&crate::platform::NoitePlatform>,
+    now_ms: i64,
+    guard: &tokio::sync::Mutex<()>,
+) -> anyhow::Result<crate::platform::usage::Counts> {
+    let _ticket = guard.lock().await;
+    crate::platform::usage::consume(pool, noite, now_ms).await
+}
+
+/// The frequent feed ticker: same serialized consume as the hourly sweep,
+/// on its own short interval. Detached (like the sweep tasks this binary
+/// spawns); a failed tick warns and the next tick resumes from the
+/// persisted cursor.
+fn spawn_feed_ticker(
+    pool: sqlx::SqlitePool,
+    noite: Option<crate::platform::NoitePlatform>,
+    interval: std::time::Duration,
+    guard: std::sync::Arc<tokio::sync::Mutex<()>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(interval);
+        loop {
+            timer.tick().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Err(err) = consume_feed(&pool, noite.as_ref(), now_ms, &guard).await {
+                tracing::warn!("usage feed ticker: hosted usage feed failed: {err:#}");
+            }
+        }
+    })
+}
+
+/// Hosted storage peak for `account_id` in `month` (`YYYY-MM`): the
+/// largest same-window `d1_bytes + r2_bytes` sum over the account's
+/// hosted gauge records that month. Gauges from different windows are
+/// never added together — a peak fabricated across hours would overstate
+/// usage that never coexisted — so a window holding only one kind
+/// contributes that kind alone (an honest under-read, never an invention).
+/// The caller takes the max with the native `usage_month` peak.
+pub async fn hosted_storage_peak_on_month(
+    pool: &sqlx::SqlitePool,
+    account_id: &str,
+    month: &str,
+) -> anyhow::Result<u64> {
+    let peak: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(window_total) FROM (\
+           SELECT SUM(value) AS window_total FROM app_usage_record \
+           WHERE owner_id = ?1 AND kind IN ('d1_bytes', 'r2_bytes') \
+             AND substr(window, 1, 7) = ?2 \
+           GROUP BY app_id, window\
+         )",
+    )
+    .bind(account_id)
+    .bind(month)
+    .fetch_optional(pool)
+    .await?;
+    Ok(peak.unwrap_or(0).max(0) as u64)
+}
+
 /// The hourly plan-limits sweep: request rollup + soft-cap email, storage
 /// freeze. A missed tick only delays mail and flags; the next tick catches
 /// up (the rollup watermark never double-counts).
 pub fn spawn_limits_sweep(deps: LimitsSweep) -> tokio::task::JoinHandle<()> {
+    // One guard serializes every feed consume (hourly sweep and the
+    // frequent ticker below) so two ticks never page the same cursor at
+    // once and race the checkpoint.
+    let feed_guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    spawn_feed_ticker(
+        deps.pool.clone(),
+        deps.noite.clone(),
+        FEED_TICK_INTERVAL,
+        feed_guard.clone(),
+    );
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
@@ -551,7 +632,7 @@ pub fn spawn_limits_sweep(deps: LimitsSweep) -> tokio::task::JoinHandle<()> {
             // Hosted metering first: the storage pass below reads the rows
             // this tick applied. A missed feed tick only delays a gauge; the
             // cursor makes the next tick resume without double-charging.
-            match crate::platform::usage::consume(&deps.pool, deps.noite.as_ref(), now_ms).await {
+            match consume_feed(&deps.pool, deps.noite.as_ref(), now_ms, &feed_guard).await {
                 Ok(counts) if counts.records > 0 => tracing::info!(
                     records = counts.records,
                     mapped = counts.mapped,
@@ -1085,5 +1166,119 @@ mod hosted_storage_tests {
             storage_frozen(&pool, "app1").await.unwrap(),
             "an unverified D1 sample is not authoritative"
         );
+    }
+
+    /// The summary peak sums `d1_bytes + r2_bytes` only within one
+    /// (app, window); larger gauges in other hours never add together,
+    /// and other owners/months never count.
+    #[tokio::test]
+    async fn hosted_storage_peak_sums_only_same_window_gauges() {
+        let pool = pool().await;
+        seed(&pool, false).await;
+        // Same window: 300 + 200 = 500 is the peak candidate.
+        gauge(&pool, "d1_bytes", "2026-12-10T01:00:00Z", None, 300).await;
+        gauge(&pool, "r2_bytes", "2026-12-10T01:00:00Z", None, 200).await;
+        // Other windows hold larger single gauges (400) that must not be
+        // added to the 01:00 window or to each other.
+        gauge(&pool, "d1_bytes", "2026-12-10T02:00:00Z", None, 400).await;
+        gauge(&pool, "r2_bytes", "2026-12-11T01:00:00Z", None, 450).await;
+        // Another month and another owner must not leak in.
+        gauge(&pool, "r2_bytes", "2026-11-10T01:00:00Z", None, 999_999).await;
+        sqlx::query(
+            "INSERT INTO app_usage_record \
+             (app_id, owner_id, project_id, kind, window, record_id, value, updated_at) \
+             VALUES ('app1','other','hosted-app1','r2_bytes','2026-12-10T03:00:00Z','x',999999,1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            hosted_storage_peak_on_month(&pool, "a1", "2026-12")
+                .await
+                .unwrap(),
+            500
+        );
+        assert_eq!(
+            hosted_storage_peak_on_month(&pool, "nobody", "2026-12")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// The frequent ticker lands feed records without waiting for the
+    /// hourly sweep, so build admission sees them on its own cadence.
+    #[tokio::test]
+    async fn feed_ticker_lands_records_between_hourly_sweeps() {
+        let pool = pool().await;
+        seed(&pool, false).await;
+        crate::platform::usage::sync_project_owner(&pool, "app1", 1)
+            .await
+            .unwrap();
+        let hit = std::sync::Arc::new(tokio::sync::Notify::new());
+        let hit_seen = hit.clone();
+        let page = serde_json::json!({
+            "feedVersion": 3,
+            "records": [{
+                "project": "hosted-app1",
+                "kind": "build_ms",
+                "window": "2026-12-10T01:00:00Z",
+                "value": 500,
+                "recordId": "build_ms:deploy:ticker1",
+                "builderMs": 120
+            }],
+            "resumeCursor": "ticker-cursor"
+        });
+        let app = axum::Router::new().route(
+            "/v2/usage",
+            axum::routing::get(move |uri: axum::http::Uri| {
+                let hit = hit_seen.clone();
+                let page = page.clone();
+                async move {
+                    hit.notify_one();
+                    if uri.query().unwrap_or_default().contains("since=") {
+                        axum::Json(serde_json::json!({"feedVersion": 3, "records": []}))
+                    } else {
+                        axum::Json(page)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind usage stub");
+        let addr = listener.local_addr().expect("usage stub addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let noite = crate::platform::NoitePlatform::for_tests(&format!("http://{addr}"));
+        let guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let ticker = spawn_feed_ticker(
+            pool.clone(),
+            Some(noite),
+            std::time::Duration::from_millis(10),
+            guard,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), hit.notified())
+            .await
+            .expect("ticker consumed the feed");
+        // The record lands asynchronously after the stub hit; poll the
+        // ledger the admission path reads until the tick applies it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let used = build_ms_used_total_on(&pool, "a1", "2026-12-10")
+                .await
+                .unwrap();
+            if used == 120 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ticker never landed the build record (used={used})"
+            );
+            tokio::task::yield_now().await;
+        }
+        ticker.abort();
+        server.abort();
     }
 }

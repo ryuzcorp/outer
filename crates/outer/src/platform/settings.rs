@@ -63,6 +63,14 @@
 //!   grant would). Until Noite narrows this — e.g. drop the endpoint
 //!   gate for telemetry-only patches or admit `project:deploy` on the
 //!   service instance grant — hosted telemetry writes fail closed here.
+//! - **G-soft-request-cap:** spec §3's monthly request cap is soft (email
+//!   only, never pause) but Noite's `monthly_cap` is a hard edge cap with
+//!   no notify-only mode, and its `Option` wire conflates absent/null
+//!   (= keep stored) with explicit clear. Outer therefore sends
+//!   `monthlyCap: 0` (uncapped at the edge) and enforces the soft cap
+//!   locally. Narrow fix upstream: accept `Option<Option<i64>>` so an
+//!   explicit clear is expressible, and/or a soft-cap mode the edge
+//!   reports without refusing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -1175,16 +1183,29 @@ struct PatchBrowserTelemetryBody {
     browser_telemetry: bool,
 }
 
-/// Plan-derived limits, product ownership: request cap, log retention,
-/// backups and idle timeout come from `outer-guards`; visibility decides
-/// indexing. Values Noite has no plan input for (`appRpm`, `clientRpm`,
-/// `memoryMb`) stay at the platform default.
+/// Plan-derived limits, product ownership: log retention, backups and idle
+/// timeout come from `outer-guards`; visibility decides indexing. Values
+/// Noite has no plan input for (`appRpm`, `clientRpm`, `memoryMb`) stay at
+/// the platform default.
+///
+/// The monthly request cap is deliberately **not** propagated: spec §3
+/// makes it soft (email + upgrade ask, the app keeps serving, never a
+/// pause), while Noite's `monthly_cap` is a hard edge cap. Outer enforces
+/// the soft cap itself (`limits::check_requests_caps` + alerts), so the
+/// plan sends `monthlyCap: 0` — Noite's edge treats `0` as uncapped
+/// (`cap > 0` gate in `host/edge_table.rs`). `0`, not `null`, is the
+/// explicit clear: Noite's `PutLimitsBody.monthly_cap` is a plain
+/// `Option` (absent and null both decode to `None`) and its
+/// `service::limits::set` keeps the stored value when the field is
+/// `None`, so a null would silently preserve a previously propagated hard
+/// cap. Sending `0` replaces it, and the 30 s policy reconcile rewrites
+/// every existing project that still carries the old plan number.
 pub fn plan_limits(plan: &str, visibility: Visibility, always_on: bool) -> Limits {
     Limits {
         app_rpm: None,
         client_rpm: None,
         memory_mb: None,
-        monthly_cap: Some(i64::try_from(crate::limits::requests_cap(plan)).unwrap_or(i64::MAX)),
+        monthly_cap: Some(0),
         sleep_after_s: plan_sleep_after_s(plan, always_on),
         log_retention_days: Some(crate::limits::log_retention_ms(plan) / 86_400_000),
         backups_keep: Some(crate::limits::backups_keep(plan)),
@@ -1644,7 +1665,7 @@ mod tests {
 
     #[tokio::test]
     async fn plan_limits_reconcile_and_write_only_when_needed() {
-        let desired = r#"{"indexPolicy":"noindex","monthlyCap":100000,"logRetentionDays":1,"backupsKeep":3,"sleepAfterS":900}"#;
+        let desired = r#"{"indexPolicy":"noindex","monthlyCap":0,"logRetentionDays":1,"backupsKeep":3,"sleepAfterS":900}"#;
         // Already reconciled (a retry after a successful PUT, or a newer
         // Noite create that carried the policy): no write at all.
         let (addr, seen, server) = spawn_stub(vec![
@@ -1693,7 +1714,10 @@ mod tests {
             "the PUT is an instance operation"
         );
         let sent: serde_json::Value = serde_json::from_str(&puts[0].body).unwrap();
-        assert_eq!(sent["monthlyCap"], 100_000);
+        assert_eq!(
+            sent["monthlyCap"], 0,
+            "0 explicitly clears any hard cap; null would keep the stored value upstream"
+        );
         assert_eq!(sent["logRetentionDays"], 1);
         assert_eq!(sent["backupsKeep"], 3);
         assert_eq!(sent["sleepAfterS"], 900);
@@ -1751,13 +1775,17 @@ mod tests {
     #[test]
     fn plan_limits_follow_the_product_table() {
         let free = plan_limits("free", Visibility::Unlisted, false);
-        assert_eq!(free.monthly_cap, Some(100_000));
+        assert_eq!(
+            free.monthly_cap,
+            Some(0),
+            "soft cap stays Outer-side; 0 = uncapped at Noite's edge"
+        );
         assert_eq!(free.log_retention_days, Some(1));
         assert_eq!(free.backups_keep, Some(3));
         assert_eq!(free.sleep_after_s, Some(900));
         assert_eq!(free.index_policy.as_deref(), Some("noindex"));
         let pro = plan_limits("pro", Visibility::Public, true);
-        assert_eq!(pro.monthly_cap, Some(5_000_000));
+        assert_eq!(pro.monthly_cap, Some(0));
         assert_eq!(pro.log_retention_days, Some(30));
         assert_eq!(pro.backups_keep, Some(30));
         assert_eq!(pro.sleep_after_s, Some(0));
