@@ -1093,6 +1093,15 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 billing: sweep_billing.clone(),
                 noite: sweep_noite.clone(),
             });
+            // Only the active writer may send owner alerts during handoff.
+            outer::alerts::spawn_sweep(
+                sweep_pool.clone(),
+                sweep_email.clone(),
+                sweep_issuer.clone(),
+                sweep_unsub.clone(),
+                sweep_noite.clone(),
+                std::time::Duration::from_secs(300),
+            );
             // Hosted lifecycle policy (stack spec §4.5): one owner applies
             // pending plan/moderation/expiry/transfer/domain intents to
             // Noite. Inside the handoff-delayed writers so a release never

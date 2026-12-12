@@ -1,14 +1,13 @@
 //! Email alerts (wave 3, feature #2, plus the inactivity reminders of spec
 //! §7.8): the app owner (owner-only in v1) gets a plain-text email when a
-//! deploy fails, when the daily code-change quota hits
+//! deploy fails, when errors spike, when the daily code-change quota hits
 //! 80 % and 100 %, and at 30, 7 and 1 day before an inactive app is deleted.
 //!
-//! Triggers run inline where they fit: deploy failures after
-//! the deploy result in [`crate::mcp::tools::run_deploy`], quota
-//! thresholds inline after a successful `commit` claim. The former
-//! error-spike sweep over the local `error_issue` table is gone: hosted
-//! apps never populate it and there is no windowed hosted equivalent.
-//! Every send is debounced
+//! Triggers run where they fit: deploy failures inline after the pipeline
+//! result in [`crate::mcp::tools::run_deploy`], quota thresholds inline
+//! after a successful `commit` claim, and spikes in a [`spawn_sweep`]
+//! loop over each app's hosted error issues (Noite telemetry read with a
+//! project-scoped grant, never the local tables). Every send is debounced
 //! through `alert_send` and gated by the per-account `alert_prefs` row
 //! (absent means all on), except the inactivity reminders: those fire
 //! at most once each, gated by the `app.inactivity_notices` bitmask the
@@ -21,12 +20,20 @@ use sha2::Sha256;
 use sqlx::SqlitePool;
 
 use crate::apps::App;
-use crate::auth::EmailSender;
+use crate::auth::{now_ms, EmailSender};
 
 /// Debounce: at most one deploy-failure email per app per hour.
 pub const DEPLOY_DEBOUNCE_MS: i64 = 3_600_000;
 /// Debounce: at most one quota email per threshold per day.
 pub const QUOTA_DEBOUNCE_MS: i64 = 24 * 3_600_000;
+/// Debounce: at most one error-spike email per app per 6 h.
+pub const SPIKE_DEBOUNCE_MS: i64 = 6 * 3_600_000;
+/// Error events counted as "recent" for the spike rules.
+pub const SPIKE_WINDOW_MS: i64 = 15 * 60_000;
+/// Burst rule: this many new error events in [`SPIKE_WINDOW_MS`].
+pub const SPIKE_BURST_COUNT: i64 = 10;
+/// Quiet-period rule: no error seen in this long before a new fingerprint.
+pub const QUIET_MS: i64 = 24 * 3_600_000;
 
 pub const KIND_DEPLOY_FAILED: &str = "deploy_failed";
 pub const KIND_ERROR_SPIKE: &str = "error_spike";
@@ -753,6 +760,269 @@ pub async fn notify_inactivity(ctx: &Ctx<'_>, notice: &InactiveNotice<'_>) -> bo
     }
 }
 
+/// One app's spike verdict from its hosted error issues: which rule
+/// fired, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpikeVerdict {
+    /// [`SPIKE_BURST_COUNT`] or more new error events in
+    /// [`SPIKE_WINDOW_MS`].
+    Burst { events: i64 },
+    /// A new fingerprint after [`QUIET_MS`] without errors.
+    NewAfterQuiet { fingerprints: Vec<String> },
+}
+
+/// Evaluate the spike rules for one app from its hosted issues.
+/// Ignored/resolved issues stay silent (ignoring is the owner's explicit
+/// opt-out); only `open` issues count. This is the pure port of the old
+/// `error_issue` SQL over one fetched page: the hosted overview carries
+/// at most [`crate::platform::observe::MAX_ISSUES`] issues per app,
+/// newest first, so a burst spread over more groups than that page
+/// undercounts — the same approximation the console and MCP surfaces
+/// already ship.
+pub fn spike_verdict(issues: &[crate::platform::observe::Issue], now: i64) -> Option<SpikeVerdict> {
+    let window_start = now - SPIKE_WINDOW_MS;
+    // Burst: issues born inside the window carry (almost) all their
+    // events inside it, so their summed count is the window's new events.
+    let fresh_events: i64 = issues
+        .iter()
+        .filter(|issue| issue.status == "open" && issue.first_seen >= window_start)
+        .map(|issue| issue.count)
+        .fold(0i64, i64::saturating_add);
+    if fresh_events >= SPIKE_BURST_COUNT {
+        return Some(SpikeVerdict::Burst {
+            events: fresh_events,
+        });
+    }
+    // Quiet period: a new fingerprint while nothing else fired recently.
+    let mut fresh: Vec<&crate::platform::observe::Issue> = issues
+        .iter()
+        .filter(|issue| issue.status == "open" && issue.first_seen >= window_start)
+        .collect();
+    if fresh.is_empty() {
+        return None;
+    }
+    // Stable sort: ties keep the page's newest-first order, like the old
+    // `ORDER BY first_seen DESC LIMIT 5`.
+    fresh.sort_by(|a, b| b.first_seen.cmp(&a.first_seen));
+    let recent_old = issues.iter().any(|issue| {
+        issue.status == "open"
+            && issue.first_seen < window_start
+            && issue.last_seen >= now - QUIET_MS
+    });
+    if recent_old {
+        return None;
+    }
+    Some(SpikeVerdict::NewAfterQuiet {
+        fingerprints: fresh
+            .iter()
+            .take(5)
+            .map(|issue| issue.fingerprint.clone())
+            .collect(),
+    })
+}
+
+/// The human-readable messages behind `fingerprints`, in verdict order,
+/// deduplicated. Fingerprints are content hashes: useless to a reader,
+/// so the quiet-day email names the errors instead and links the errors
+/// view.
+fn quiet_messages(
+    issues: &[crate::platform::observe::Issue],
+    fingerprints: &[String],
+    now: i64,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for fp in fingerprints {
+        for issue in issues.iter().filter(|issue| {
+            issue.status == "open"
+                && issue.first_seen >= now - SPIKE_WINDOW_MS
+                && &issue.fingerprint == fp
+        }) {
+            if seen.insert(issue.message.clone()) {
+                out.push(truncate_middle(&issue.message, 140));
+            }
+        }
+    }
+    out
+}
+
+/// One sweep tick: for every app, read its open errors from Noite with a
+/// project-scoped read grant and mail the owner when a spike rule fires
+/// (at most one email per app per 6 h). Never raises: a failed app list,
+/// a native row with no hosted project, a hosted fetch failure, a prefs
+/// or debounce lookup failure, or a missing owner each skip only that
+/// app (or the whole tick for the list), and the next tick retries —
+/// the debounce row is written by [`send_alert`] only on a successful
+/// send, so a failed tick never goes silent for 6 h.
+pub async fn check_error_spikes(
+    ctx: &Ctx<'_>,
+    noite: Option<&crate::platform::NoitePlatform>,
+    now: i64,
+) {
+    let Some(noite) = noite else {
+        tracing::warn!("spike sweep skipped: no Noite client configured");
+        return;
+    };
+    let apps = match crate::apps::list(ctx.pool).await {
+        Ok(apps) => apps,
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "spike sweep app list failed");
+            return;
+        }
+    };
+    for app in &apps {
+        // Every app is hosted now; a row without a hosted project has no
+        // telemetry to read and is skipped, never read from local tables.
+        let project = match crate::platform::project_ref(app) {
+            Ok(project) => project,
+            Err(err) => {
+                tracing::warn!(
+                    app = %app.slug,
+                    error = %err,
+                    "spike sweep skipped app without a hosted project"
+                );
+                continue;
+            }
+        };
+        let backend = (noite.clone(), project);
+        let page = match crate::platform::observe::overview(
+            &backend,
+            Some("open"),
+            None,
+            "alerts:error_spike",
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(err) => {
+                tracing::warn!(
+                    app = %app.slug,
+                    error = %err,
+                    "spike sweep hosted errors fetch failed"
+                );
+                continue;
+            }
+        };
+        let (issues, _s5xx_last_hour) = page.into_issues();
+        // Recency gate, as before: no open issue seen inside the window,
+        // nothing to verdict (and no prefs/debounce lookups either).
+        let recent = issues
+            .iter()
+            .any(|issue| issue.status == "open" && issue.last_seen >= now - SPIKE_WINDOW_MS);
+        if !recent {
+            continue;
+        }
+        let Some(verdict) = spike_verdict(&issues, now) else {
+            continue;
+        };
+        let prefs = match get_prefs(ctx.pool, &app.owner_id).await {
+            Ok(prefs) => prefs,
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "spike prefs lookup failed");
+                continue;
+            }
+        };
+        if !prefs.error_spike {
+            continue;
+        }
+        let debounced =
+            match should_send(ctx.pool, &app.id, KIND_ERROR_SPIKE, now, SPIKE_DEBOUNCE_MS).await {
+                Ok(debounced) => debounced,
+                Err(err) => {
+                    tracing::warn!(error = %format!("{err:#}"), "spike debounce lookup failed");
+                    continue;
+                }
+            };
+        if !debounced {
+            continue;
+        }
+        let owner = match owner_email(ctx.pool, &app.owner_id).await {
+            Ok(email) => email,
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "spike owner lookup failed");
+                continue;
+            }
+        };
+        let Some(to) = owner else { continue };
+        let line = match &verdict {
+            SpikeVerdict::Burst { events } => {
+                format!(
+                    "{events} new app errors in the last 15 minutes on {slug}.",
+                    slug = app.slug
+                )
+            }
+            SpikeVerdict::NewAfterQuiet { fingerprints } => {
+                let plural = if fingerprints.len() == 1 { "" } else { "s" };
+                let messages = quiet_messages(&issues, fingerprints, now);
+                if messages.is_empty() {
+                    format!(
+                        "New error{plural} on {slug} after a quiet day.",
+                        slug = app.slug
+                    )
+                } else {
+                    format!(
+                        "New error{plural} on {slug} after a quiet day: {}.",
+                        truncate_middle(&messages.join("; "), 300),
+                        slug = app.slug
+                    )
+                }
+            }
+        };
+        let unsub = unsubscribe_url(
+            ctx.issuer,
+            &sign_unsubscribe(ctx.key, &app.owner_id, KIND_ERROR_SPIKE),
+        );
+        let subject = format!("Error spike on {}", app.slug);
+        let body = format!(
+            "{line}\n\n\
+             See the errors:\n{console}\n\n\
+             ---\n\
+             You get this because error alerts are on for your account.\n\
+             Turn off error emails:\n{unsub}\n\
+             Manage all email alerts:\n{manage}\n",
+            console = console_app_url(ctx.issuer, &app.slug, "errors"),
+            manage = console_url(ctx.issuer, "account"),
+        );
+        send_alert(
+            ctx,
+            &to,
+            &subject,
+            &body,
+            (app.id.as_str(), KIND_ERROR_SPIKE),
+            now,
+            Some(&unsub),
+        )
+        .await;
+    }
+}
+
+/// Run [`check_error_spikes`] every `every`; each tick logs and continues.
+/// `noite` is the shared hosted client: the sweep mints a per-project
+/// read grant from it for every app, so without one (a native-only boot)
+/// each tick logs and sends nothing.
+pub fn spawn_sweep(
+    pool: SqlitePool,
+    sender: EmailSender,
+    issuer: String,
+    key: Vec<u8>,
+    noite: Option<crate::platform::NoitePlatform>,
+    every: std::time::Duration,
+) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(every);
+        loop {
+            interval.tick().await;
+            let ctx = Ctx {
+                pool: &pool,
+                sender: &sender,
+                issuer: &issuer,
+                key: &key,
+            };
+            check_error_spikes(&ctx, noite.as_ref(), now_ms()).await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1180,5 +1450,643 @@ mod tests {
             prefs.deploy_failed && prefs.error_spike && prefs.quota,
             "{prefs:?}"
         );
+    }
+
+    fn issue(
+        fp: &str,
+        message: &str,
+        count: i64,
+        first_seen: i64,
+        last_seen: i64,
+        status: &str,
+    ) -> crate::platform::observe::Issue {
+        crate::platform::observe::Issue {
+            fingerprint: fp.to_string(),
+            message: message.to_string(),
+            frame: None,
+            count,
+            first_seen,
+            last_seen,
+            status: status.to_string(),
+            source: "server".to_string(),
+            resolved_at: None,
+        }
+    }
+
+    async fn seed_app_row(
+        pool: &SqlitePool,
+        id: &str,
+        slug: &str,
+        owner: &str,
+        platform: &str,
+        project: Option<&str>,
+    ) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let uid = 20000 + n;
+        let port = 19100 + 10 * n;
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
+                          last_activity_at, created_at, platform, noite_project_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8)",
+        )
+        .bind(id)
+        .bind(slug)
+        .bind(owner)
+        .bind(uid as i64)
+        .bind(port as i64)
+        .bind((port + 1) as i64)
+        .bind(platform)
+        .bind(project)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn stub_client() -> (
+        crate::platform::noite_stub::NoiteStub,
+        crate::platform::NoitePlatform,
+    ) {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let client = crate::platform::NoitePlatform::for_tests(&stub.base);
+        (stub, client)
+    }
+
+    async fn seed_hosted_issue(
+        state: &crate::platform::noite_stub::StubState,
+        project: &str,
+        fp: &str,
+        message: &str,
+        count: i64,
+        first_ms: i64,
+        last_ms: i64,
+        status: &str,
+    ) {
+        state
+            .seed_issue(
+                project,
+                serde_json::json!({
+                    "fingerprint": fp,
+                    "message": message,
+                    "culprit": "at handler (x:1:2)",
+                    "source": "server",
+                    "count": count,
+                    "firstSeenUs": first_ms * 1000,
+                    "lastSeenUs": last_ms * 1000,
+                    "status": status,
+                }),
+            )
+            .await;
+    }
+
+    async fn spike_sends(pool: &SqlitePool, app_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM alert_send WHERE subject = ?1 AND kind = 'error_spike'",
+        )
+        .bind(app_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn spike_burst_rule_needs_ten_fresh_events() {
+        let now = 10_000_000;
+        // Errors an hour ago keep this out of the quiet-period rule, so
+        // only the burst bar matters here.
+        let mut issues = vec![
+            issue(
+                "old",
+                "Error: kaboom",
+                4,
+                now - 2 * 3_600_000,
+                now - 3_600_000,
+                "open",
+            ),
+            issue(
+                "fp1",
+                "Error: kaboom",
+                5,
+                now - 60_000,
+                now - 60_000,
+                "open",
+            ),
+        ];
+        assert_eq!(spike_verdict(&issues, now), None, "five is quiet");
+
+        issues.push(issue(
+            "fp2",
+            "Error: kaboom",
+            5,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        ));
+        assert_eq!(
+            spike_verdict(&issues, now),
+            Some(SpikeVerdict::Burst { events: 10 }),
+            "ten fresh events trip the burst rule"
+        );
+    }
+
+    #[test]
+    fn spike_new_fingerprint_after_quiet_day() {
+        let now = 100_000_000;
+        let issues = vec![
+            issue(
+                "old",
+                "Error: kaboom",
+                4,
+                now - 2 * 86_400_000,
+                now - 2 * 86_400_000,
+                "open",
+            ),
+            issue(
+                "new",
+                "Error: kaboom",
+                1,
+                now - 60_000,
+                now - 60_000,
+                "open",
+            ),
+        ];
+        assert_eq!(
+            spike_verdict(&issues, now),
+            Some(SpikeVerdict::NewAfterQuiet {
+                fingerprints: vec!["new".to_string()],
+            }),
+            "new fingerprint after a quiet day alerts"
+        );
+    }
+
+    #[test]
+    fn spike_silent_when_errors_are_ongoing() {
+        let now = 100_000_000;
+        // Errors an hour ago mean this is ongoing, not a new spike — and a
+        // single fresh event is far below the burst bar.
+        let issues = vec![
+            issue(
+                "old",
+                "Error: kaboom",
+                4,
+                now - 2 * 3_600_000,
+                now - 3_600_000,
+                "open",
+            ),
+            issue(
+                "new",
+                "Error: kaboom",
+                1,
+                now - 60_000,
+                now - 60_000,
+                "open",
+            ),
+        ];
+        assert_eq!(spike_verdict(&issues, now), None);
+    }
+
+    #[test]
+    fn spike_ignores_non_open_issues() {
+        let now = 100_000_000;
+        // A fat ignored issue neither bursts nor counts as recent-old:
+        // ignoring is the owner's explicit opt-out.
+        let ignored = vec![issue(
+            "noisy",
+            "Error: kaboom",
+            50,
+            now - 60_000,
+            now - 60_000,
+            "ignored",
+        )];
+        assert_eq!(spike_verdict(&ignored, now), None);
+
+        // A resolved issue seen an hour ago does not block the
+        // quiet-period rule either; only open history does.
+        let issues = vec![
+            issue(
+                "done",
+                "Error: kaboom",
+                4,
+                now - 2 * 3_600_000,
+                now - 3_600_000,
+                "resolved",
+            ),
+            issue(
+                "new",
+                "Error: kaboom",
+                1,
+                now - 60_000,
+                now - 60_000,
+                "open",
+            ),
+        ];
+        assert_eq!(
+            spike_verdict(&issues, now),
+            Some(SpikeVerdict::NewAfterQuiet {
+                fingerprints: vec!["new".to_string()],
+            })
+        );
+        let resolved_only = vec![issue(
+            "done",
+            "Error: kaboom",
+            50,
+            now - 60_000,
+            now - 60_000,
+            "resolved",
+        )];
+        assert_eq!(spike_verdict(&resolved_only, now), None);
+    }
+
+    #[test]
+    fn spike_window_and_quiet_boundaries_are_inclusive() {
+        let now = 100_000_000;
+        let edge = now - SPIKE_WINDOW_MS;
+        // Born exactly at the window edge: inside the burst sum.
+        let at_edge = vec![issue("fp", "Error: kaboom", 10, edge, edge, "open")];
+        assert_eq!(
+            spike_verdict(&at_edge, now),
+            Some(SpikeVerdict::Burst { events: 10 })
+        );
+        // One millisecond older: outside the burst sum, and not fresh.
+        let past_edge = vec![issue("fp", "Error: kaboom", 10, edge - 1, edge - 1, "open")];
+        assert_eq!(spike_verdict(&past_edge, now), None);
+
+        // Last seen exactly QUIET_MS ago still blocks the quiet rule;
+        // one millisecond older lets it fire.
+        for (last_seen, fires) in [(now - QUIET_MS, false), (now - QUIET_MS - 1, true)] {
+            let issues = vec![
+                issue(
+                    "old",
+                    "Error: kaboom",
+                    1,
+                    now - 2 * QUIET_MS,
+                    last_seen,
+                    "open",
+                ),
+                issue(
+                    "new",
+                    "Error: kaboom",
+                    1,
+                    now - 60_000,
+                    now - 60_000,
+                    "open",
+                ),
+            ];
+            let verdict = spike_verdict(&issues, now);
+            if fires {
+                assert!(
+                    matches!(verdict, Some(SpikeVerdict::NewAfterQuiet { .. })),
+                    "quiet edge at {last_seen} should fire: {verdict:?}"
+                );
+            } else {
+                assert_eq!(verdict, None, "quiet edge at {last_seen} must block");
+            }
+        }
+    }
+
+    #[test]
+    fn spike_quiet_verdict_caps_fingerprints_at_five_newest() {
+        let now = 100_000_000;
+        let mut issues = vec![issue(
+            "stale",
+            "Error: kaboom",
+            1,
+            now - 2 * QUIET_MS,
+            now - 2 * QUIET_MS,
+            "open",
+        )];
+        for i in 0..7 {
+            let first = now - 60_000 + i * 1_000;
+            issues.push(issue(
+                &format!("fp{i}"),
+                "Error: kaboom",
+                1,
+                first,
+                first,
+                "open",
+            ));
+        }
+        assert_eq!(
+            spike_verdict(&issues, now),
+            Some(SpikeVerdict::NewAfterQuiet {
+                fingerprints: vec![
+                    "fp6".to_string(),
+                    "fp5".to_string(),
+                    "fp4".to_string(),
+                    "fp3".to_string(),
+                    "fp2".to_string(),
+                ],
+            }),
+            "five newest fresh fingerprints, newest first"
+        );
+    }
+
+    #[tokio::test]
+    async fn spike_sweep_sends_burst_and_debounces_per_app_for_6h() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
+        seed_app_row(&pool, "app2", "blog", "u1", "noite", Some("h-blog")).await;
+        let now = 100_000_000;
+        let issuer = "http://outer.localhost:8080";
+        let (stub, client) = stub_client().await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "fp1",
+            "Error: kaboom",
+            12,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        )
+        .await;
+
+        let ctx = ctx(&pool, &config.email, issuer);
+        check_error_spikes(&ctx, Some(&client), now).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("spike emails the owner");
+        assert!(
+            mail.contains("Error spike on shop"),
+            "names the app: {mail}"
+        );
+        assert!(
+            mail.contains("12 new app errors in the last 15 minutes on shop."),
+            "burst line: {mail}"
+        );
+        assert!(
+            mail.contains("/console?app=shop&t=errors"),
+            "links to errors: {mail}"
+        );
+        assert!(
+            mail.contains("Turn off error emails:"),
+            "error-spike unsubscribe travels in the mail: {mail}"
+        );
+        assert_eq!(spike_sends(&pool, "app1").await, 1);
+        assert_eq!(spike_sends(&pool, "app2").await, 0);
+
+        // A second app on the same owner is debounced independently: its
+        // burst still sends while shop is inside its 6 h window. (The
+        // capture map is keyed by recipient, so the blog mail overwrites
+        // shop's there; the ledger rows are the per-app truth.)
+        seed_hosted_issue(
+            &stub.state,
+            "h-blog",
+            "fp-b",
+            "Error: kaboom",
+            12,
+            now + 60_000,
+            now + 60_000,
+            "open",
+        )
+        .await;
+        check_error_spikes(&ctx, Some(&client), now + 120_000).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("blog spike emails too");
+        assert!(
+            mail.contains("Error spike on blog"),
+            "per-app debounce: {mail}"
+        );
+        assert_eq!(spike_sends(&pool, "app1").await, 1, "shop still debounced");
+        assert_eq!(spike_sends(&pool, "app2").await, 1);
+
+        // Past the 6 h debounce a fresh burst on shop sends again.
+        let later = now + SPIKE_DEBOUNCE_MS + 60_000;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "fp3",
+            "Error: again",
+            12,
+            later - 60_000,
+            later - 60_000,
+            "open",
+        )
+        .await;
+        check_error_spikes(&ctx, Some(&client), later).await;
+        assert_eq!(
+            spike_sends(&pool, "app1").await,
+            2,
+            "debounce expires after 6 h"
+        );
+    }
+
+    #[tokio::test]
+    async fn spike_sweep_quiet_email_names_messages_not_fingerprints() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
+        let now = 100_000_000;
+        let (stub, client) = stub_client().await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "old",
+            "Error: kaboom",
+            4,
+            now - 2 * 86_400_000,
+            now - 2 * 86_400_000,
+            "open",
+        )
+        .await;
+        // Two fresh fingerprints, one message: named once, never hashed.
+        for fp in ["fp-abc-123", "fp-def-456"] {
+            seed_hosted_issue(
+                &stub.state,
+                "h-shop",
+                fp,
+                "TypeError: Cannot read properties of null",
+                1,
+                now - 60_000,
+                now - 60_000,
+                "open",
+            )
+            .await;
+        }
+
+        let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
+        check_error_spikes(&ctx, Some(&client), now).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("quiet-day spike emails");
+        assert!(
+            mail.contains("New errors on shop after a quiet day"),
+            "plural, names the app: {mail}"
+        );
+        assert_eq!(
+            mail.matches("TypeError: Cannot read properties of null")
+                .count(),
+            1,
+            "duplicate messages deduped: {mail}"
+        );
+        assert!(!mail.contains("fp-abc-123"), "no raw fingerprints: {mail}");
+        assert!(!mail.contains("fp-def-456"), "no raw fingerprints: {mail}");
+        assert!(
+            mail.contains("/console?app=shop&t=errors"),
+            "links to the errors view: {mail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spike_sweep_respects_the_error_spike_toggle() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        set_prefs(
+            &pool,
+            "u1",
+            &PrefsPatch {
+                error_spike: Some(false),
+                ..PrefsPatch::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
+        let now = 100_000_000;
+        let (stub, client) = stub_client().await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "fp1",
+            "Error: kaboom",
+            12,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        )
+        .await;
+
+        let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
+        check_error_spikes(&ctx, Some(&client), now).await;
+        assert_eq!(
+            sent_to(&codes, "owner@example.com"),
+            None,
+            "toggled off: silent"
+        );
+        assert_eq!(spike_sends(&pool, "app1").await, 0, "no ledger row either");
+    }
+
+    #[tokio::test]
+    async fn spike_sweep_attributes_each_app_to_its_owner() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_user(&pool, "u2", "other@example.com").await;
+        seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
+        seed_app_row(&pool, "app2", "blog", "u2", "noite", Some("h-blog")).await;
+        let now = 100_000_000;
+        let (stub, client) = stub_client().await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "fp1",
+            "Error: kaboom",
+            12,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        )
+        .await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-blog",
+            "fp2",
+            "Error: kaboom",
+            12,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        )
+        .await;
+
+        let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
+        check_error_spikes(&ctx, Some(&client), now).await;
+        let shop_mail = sent_to(&codes, "owner@example.com").expect("shop owner emailed");
+        let blog_mail = sent_to(&codes, "other@example.com").expect("blog owner emailed");
+        assert!(shop_mail.contains("Error spike on shop"), "{shop_mail}");
+        assert!(!shop_mail.contains("Error spike on blog"), "{shop_mail}");
+        assert!(blog_mail.contains("Error spike on blog"), "{blog_mail}");
+        assert!(!blog_mail.contains("Error spike on shop"), "{blog_mail}");
+    }
+
+    #[tokio::test]
+    async fn spike_sweep_skips_native_rows_and_continues() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        // Slug sorts first: the sweep meets the native row before the
+        // hosted one and must skip it, not abort on it.
+        seed_app_row(&pool, "app0", "aaa-legacy", "u1", "native", None).await;
+        seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
+        let now = 100_000_000;
+        let (stub, client) = stub_client().await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "fp1",
+            "Error: kaboom",
+            12,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        )
+        .await;
+
+        let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
+        check_error_spikes(&ctx, Some(&client), now).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("hosted app still emails");
+        assert!(mail.contains("Error spike on shop"), "{mail}");
+        assert_eq!(
+            spike_sends(&pool, "app0").await,
+            0,
+            "native row never reads local tables"
+        );
+        assert_eq!(spike_sends(&pool, "app1").await, 1);
+    }
+
+    #[tokio::test]
+    async fn spike_sweep_failure_leaves_no_debounce_row_and_retries() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
+        let now = 100_000_000;
+        let (stub, client) = stub_client().await;
+        seed_hosted_issue(
+            &stub.state,
+            "h-shop",
+            "fp1",
+            "Error: kaboom",
+            12,
+            now - 60_000,
+            now - 60_000,
+            "open",
+        )
+        .await;
+        let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
+
+        // No client at all, then a client whose Noite is unreachable:
+        // silent ticks, and crucially no debounce row, so the spike is
+        // not swallowed for 6 h.
+        check_error_spikes(&ctx, None, now).await;
+        let dead = crate::platform::NoitePlatform::for_tests("http://127.0.0.1:1");
+        check_error_spikes(&ctx, Some(&dead), now).await;
+        assert_eq!(
+            sent_to(&codes, "owner@example.com"),
+            None,
+            "failed ticks send nothing"
+        );
+        assert_eq!(
+            spike_sends(&pool, "app1").await,
+            0,
+            "failed ticks record nothing"
+        );
+
+        // The next healthy tick catches the same burst up.
+        check_error_spikes(&ctx, Some(&client), now).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("retry tick emails");
+        assert!(mail.contains("Error spike on shop"), "{mail}");
+        assert_eq!(spike_sends(&pool, "app1").await, 1);
     }
 }
