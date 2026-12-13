@@ -79,6 +79,18 @@ if grep -qE '^(\.github/workflows/.*\.yml|rust-toolchain\.toml|docker/Dockerfile
   fi
 fi
 
+if grep -q '^web/' <<<"$paths"; then
+  if [ -x web/node_modules/.bin/vp ]; then
+    if (cd web && ./node_modules/.bin/vp staged); then
+      report "web vp staged" 0
+    else
+      report "web vp staged" 1
+    fi
+  else
+    echo "pre-commit: WARN: web/node_modules/.bin/vp not installed, skipping web staged checks"
+  fi
+fi
+
 if grep -q '^web/pages/_landing/' <<<"$paths"; then
   if (cd web && bun run typecheck:landing); then
     report "landing typecheck" 0
