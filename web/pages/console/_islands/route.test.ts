@@ -1,6 +1,6 @@
 // Account hub routing: old top-level `?t=` URLs land on the matching hub
 // tab, and the hub emits canonical `?t=account&acctab=` URLs.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import {
   canOpenApp,
@@ -90,9 +90,7 @@ describe("account hub routes", () => {
     expect(routeUrl(route({ view: "account", acctab: "usage" }))).toBe(
       "/console?t=account&acctab=usage&r=24",
     );
-    expect(routeUrl(route({ view: "account", acctab: "account" }))).toBe(
-      "/console?t=account&r=24",
-    );
+    expect(routeUrl(route({ view: "account", acctab: "account" }))).toBe("/console?t=account&r=24");
     expect(routeUrl(route({ app: "groceries", view: "account", acctab: "connections" }))).toBe(
       "/console?app=groceries&t=account&acctab=connections&r=24",
     );
@@ -111,7 +109,9 @@ describe("account hub routes", () => {
     // `{ view: "account", acctab }` keeps the tab (this was the stuck-tab
     // bug: every hub click re-landed on Account).
     expect(toAccountRoute("account")).toBeNull();
-    expect(mergeRoute(route({ acctab: "usage" }), { view: "account", acctab: "connections" })).toMatchObject({
+    expect(
+      mergeRoute(route({ acctab: "usage" }), { view: "account", acctab: "connections" }),
+    ).toMatchObject({
       view: "account",
       acctab: "connections",
     });

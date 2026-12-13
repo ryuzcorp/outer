@@ -1,6 +1,6 @@
 // Shared popover behaviour: single-open toggling, viewport-safe
 // placement math, outside detection, and ARIA state strings.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   ariaState,
@@ -100,12 +100,9 @@ describe("details helpers", () => {
     const open = fakeDetails(true);
     const closed = fakeDetails(false);
     const scope = {
-      querySelectorAll: (_sel: string) =>
-        [open.details, closed.details].filter((d) => d.open),
+      querySelectorAll: (_sel: string) => [open.details, closed.details].filter((d) => d.open),
     };
-    expect(openDetailsPopovers(scope as unknown as ParentNode)).toEqual([
-      open.details,
-    ]);
+    expect(openDetailsPopovers(scope as unknown as ParentNode)).toEqual([open.details]);
   });
 
   test("syncPopoverSummary mirrors the open state", () => {
@@ -121,8 +118,7 @@ describe("details helpers", () => {
     const keep = fakeDetails(true);
     const shut = fakeDetails(true);
     const scope = {
-      querySelectorAll: (_sel: string) =>
-        [keep.details, shut.details].filter((d) => d.open),
+      querySelectorAll: (_sel: string) => [keep.details, shut.details].filter((d) => d.open),
     };
     closeDetailsPopovers(
       scope as unknown as ParentNode,
@@ -134,8 +130,6 @@ describe("details helpers", () => {
   });
 
   test("onPopoverToggle ignores non-details targets", () => {
-    expect(() =>
-      onPopoverToggle({ target: { tagName: "DIV" } } as unknown as Event),
-    ).not.toThrow();
+    expect(() => onPopoverToggle({ target: { tagName: "DIV" } } as unknown as Event)).not.toThrow();
   });
 });

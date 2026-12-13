@@ -2,7 +2,7 @@
 // `lib/storage/d1-values.test.ts`, noite@58a977a: snake_case column shape,
 // no redacted/locked server guards).
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import type { D1Column } from "./types.ts";
 import {
@@ -80,10 +80,7 @@ const draftsFrom = (
 };
 
 /** The editor's UPDATE path: seed the row, apply the patch, diff. */
-const updateValues = (
-  patch: Record<string, string | null>,
-  locked: string[] = [],
-) =>
+const updateValues = (patch: Record<string, string | null>, locked: string[] = []) =>
   writeValues({
     columns: COLUMNS,
     drafts: draftsFrom(COLUMNS, ROW, patch),
@@ -93,10 +90,7 @@ const updateValues = (
   });
 
 /** The editor's INSERT path: every field starts untouched. */
-const insertValues = (
-  patch: Record<string, string | null>,
-  locked: string[] = [],
-) =>
+const insertValues = (patch: Record<string, string | null>, locked: string[] = []) =>
   writeValues({
     columns: COLUMNS,
     drafts: draftsFrom(COLUMNS, {}, patch),
@@ -125,13 +119,9 @@ describe("drafts", () => {
   });
 
   test("a draft writes back NULL or the exact text", () => {
-    expect(
-      cellFromDraft({ isNull: true, text: "ignored", touched: true }),
-    ).toBeNull();
+    expect(cellFromDraft({ isNull: true, text: "ignored", touched: true })).toBeNull();
     expect(cellFromDraft({ isNull: false, text: "", touched: true })).toBe("");
-    expect(cellFromDraft({ isNull: false, text: ISO, touched: false })).toBe(
-      ISO,
-    );
+    expect(cellFromDraft({ isNull: false, text: ISO, touched: false })).toBe(ISO);
   });
 
   test("NULL and empty string differ from each other", () => {
@@ -141,9 +131,7 @@ describe("drafts", () => {
     expect(draftDiffers(nullish, "")).toBe(true);
     expect(draftDiffers(nullish, null)).toBe(false);
     expect(draftDiffers(empty, "")).toBe(false);
-    expect(
-      draftDiffers({ isNull: false, text: "x", touched: false }, "x"),
-    ).toBe(false);
+    expect(draftDiffers({ isNull: false, text: "x", touched: false }, "x")).toBe(false);
   });
 });
 
@@ -242,9 +230,7 @@ describe("timestampKind", () => {
 
   test("parses and re-emits in the same shape", () => {
     expect(parseTimestamp(ISO)?.toISOString()).toBe(ISO);
-    expect(parseTimestamp(SQLITE_NOW)?.toISOString()).toBe(
-      "2026-10-06T07:29:28.000Z",
-    );
+    expect(parseTimestamp(SQLITE_NOW)?.toISOString()).toBe("2026-10-06T07:29:28.000Z");
     expect(parseTimestamp(EPOCH_MS)?.getTime()).toBe(1_759_735_768_530);
     expect(parseTimestamp("hello")).toBeNull();
     expect(nowValue("iso")).toMatch(/Z$/u);

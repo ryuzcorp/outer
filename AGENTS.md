@@ -39,7 +39,7 @@ or use the CI contract fixtures under `e2e/`.
 CI (`.github/workflows/ci.yml`) runs those checks on every push to `main` and
 on PRs. Pre-commit checks staged Rust and shell blobs, scans the staged diff
 for secrets, and runs migration/pin/landing checks when those paths are staged.
-Web console unit tests: `cd web && bun test pages/console` (also in CI's docs job).
+Web console unit tests: `cd web && bun run test` (`vp test run`; also in CI's docs job).
 
 ## Hosted Noite contract gates (stack spec §4)
 

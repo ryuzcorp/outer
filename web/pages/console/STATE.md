@@ -85,7 +85,7 @@ each: states, writer, known gap.
 
 - Admin destinations live in one list: `ADMIN_VIEWS` in
   `_islands/admin-views.ts` (Admin, Users, Apps; StyleX-free so the
-  palette can import it under `bun test`), rendered as the admin
+  palette can import it under `vp test`), rendered as the admin
   branch section nav (`AdminSectionNav`) and the command palette entries.
   The rail account menu shows only the single "Admin" entry; Users and
   Apps stay reachable via the section tabs and the palette.

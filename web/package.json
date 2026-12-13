@@ -13,8 +13,8 @@
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
     "lint": "vp lint",
-    "test": "bun test pages/console",
-    "check": "vp lint && bun test pages/console && bun run doctor && bun run validate && bun run typecheck:landing",
+    "test": "vp test run",
+    "check": "vp lint && vp test run && bun run doctor && bun run validate && bun run typecheck:landing",
     "typecheck:landing": "bun ./node_modules/typescript/bin/tsc -p tsconfig.landing.json"
   },
   "dependencies": {

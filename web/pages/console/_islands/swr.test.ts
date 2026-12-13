@@ -2,7 +2,7 @@
 // while the fresh response revalidates, writes land only on a DataKey
 // match (late responses are dropped), mutations invalidate their keys,
 // and memory stays bounded by LRU eviction.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { sameKey, type DataKey } from "./state.ts";
 import { createSwrCache } from "./swr.ts";

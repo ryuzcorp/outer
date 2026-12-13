@@ -1,6 +1,6 @@
 // ⌘K palette view: a `Dialog` wrapping the coatx `command` surface.
 // The searchable behavior (groups, recents, ranking, runnable actions)
-// lives in `./palette.tsx`, which stays free of StyleX so `bun test`
+// lives in `./palette.tsx`, which stays free of StyleX so `vp test`
 // can import it without the babel plugin; this module owns only the
 // rendering (recipes, dialog parts, file-local sizing).
 import * as stylex from "@stylexjs/stylex";
@@ -91,9 +91,7 @@ export function Palette(props: PaletteProps) {
 
   function scrollActiveIntoView(): void {
     window.requestAnimationFrame(() => {
-      document
-        .getElementById(`palette-item-${active()}`)
-        ?.scrollIntoView({ block: "nearest" });
+      document.getElementById(`palette-item-${active()}`)?.scrollIntoView({ block: "nearest" });
     });
   }
 
@@ -117,7 +115,9 @@ export function Palette(props: PaletteProps) {
     if (!item.runnable) {
       const target = actionTarget(item.action);
       props.onNavigate(
-        target.acctab === undefined ? { view: target.view } : { view: target.view, acctab: target.acctab },
+        target.acctab === undefined
+          ? { view: target.view }
+          : { view: target.view, acctab: target.acctab },
       );
       props.onClose();
       const focus = FOCUS[item.action.name];
@@ -158,7 +158,12 @@ export function Palette(props: PaletteProps) {
   // Escape path, so both stay idempotent through `onClose`.
   let lastGroup = "";
   return (
-    <Dialog defaultOpen onOpenChange={(open) => { if (!open) props.onClose(); }}>
+    <Dialog
+      defaultOpen
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
+      }}
+    >
       <DialogBackdrop class={dialogBackdrop()} />
       <DialogContent class={`${dialogContent()} ${x(shell.content)}`} aria-label="Command palette">
         <div class={command()}>
@@ -184,18 +189,12 @@ export function Palette(props: PaletteProps) {
                 const current = entries();
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  active.set(
-                    current.length === 0
-                      ? 0
-                      : (active() + 1) % current.length,
-                  );
+                  active.set(current.length === 0 ? 0 : (active() + 1) % current.length);
                   scrollActiveIntoView();
                 } else if (e.key === "ArrowUp") {
                   e.preventDefault();
                   active.set(
-                    current.length === 0
-                      ? 0
-                      : (active() - 1 + current.length) % current.length,
+                    current.length === 0 ? 0 : (active() - 1 + current.length) % current.length,
                   );
                   scrollActiveIntoView();
                 } else if (e.key === "Enter") {
@@ -219,10 +218,14 @@ export function Palette(props: PaletteProps) {
                   : `No match for "${query().trim()}".`}
               </p>
             )}
-            <ul class={`${x(ui.wFull, ui.minW0)} ${x(shell.list)}`} id="palette-list" role="listbox" aria-label="Results">
+            <ul
+              class={`${x(ui.wFull, ui.minW0)} ${x(shell.list)}`}
+              id="palette-list"
+              role="listbox"
+              aria-label="Results"
+            >
               {list.map((entry, i) => {
-                const header =
-                  entry.group !== lastGroup ? entry.group : null;
+                const header = entry.group !== lastGroup ? entry.group : null;
                 lastGroup = entry.group;
                 const selected = i === active();
                 return (
@@ -233,11 +236,7 @@ export function Palette(props: PaletteProps) {
                     aria-selected={ariaState(selected)}
                     class={x(ui.minW0)}
                   >
-                    {header && (
-                      <h2 class={commandGroupHeading()}>
-                        {header}
-                      </h2>
-                    )}
+                    {header && <h2 class={commandGroupHeading()}>{header}</h2>}
                     <button
                       type="button"
                       tabindex={-1}
@@ -263,7 +262,10 @@ export function Palette(props: PaletteProps) {
               })}
             </ul>
             {failure() && (
-              <div class={`${alert({ variant: "destructive" })} ${x(shell.banner, ui.minW0)}`} role="alert">
+              <div
+                class={`${alert({ variant: "destructive" })} ${x(shell.banner, ui.minW0)}`}
+                role="alert"
+              >
                 <span class={x(ui.minW0, ui.breakWords)}>{failure()}</span>
               </div>
             )}

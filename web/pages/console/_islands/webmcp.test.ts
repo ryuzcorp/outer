@@ -2,14 +2,23 @@
 // current-app default, and the consequential confirm gate. Real Chrome
 // WebMCP needs the origin trial, so the browser half is Playwright; this
 // file pins the behavior a caller would notice without a browser.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import { allActions, findAction, type AnyAction } from "./actions/index.ts";
 import { consoleActions } from "./actions/console.ts";
 import type { ActionContext, ConsoleBridge } from "./actions/settings.ts";
 import type { ConsoleApp } from "./api.ts";
 import type { Route } from "./common.tsx";
-import { actionTarget, actionView, buildGroups, emptyQueryEntries, isRunnable, matchScore, searchEntries, type ItemGroup } from "./palette.tsx";
+import {
+  actionTarget,
+  actionView,
+  buildGroups,
+  emptyQueryEntries,
+  isRunnable,
+  matchScore,
+  searchEntries,
+  type ItemGroup,
+} from "./palette.tsx";
 import {
   applyDefaults,
   createConfirmHandler,
@@ -113,22 +122,20 @@ describe("slug defaults", () => {
     expect(applyDefaults(findAction("list_secrets")!, {}, "groceries")).toEqual({
       slug: "groceries",
     });
-    expect(
-      applyDefaults(findAction("list_collaborators")!, {}, "groceries"),
-    ).toEqual({ app: "groceries" });
+    expect(applyDefaults(findAction("list_collaborators")!, {}, "groceries")).toEqual({
+      app: "groceries",
+    });
   });
 
   test("explicit values win; null app leaves input alone", () => {
-    expect(
-      applyDefaults(findAction("list_secrets")!, { slug: "other" }, "groceries"),
-    ).toEqual({ slug: "other" });
+    expect(applyDefaults(findAction("list_secrets")!, { slug: "other" }, "groceries")).toEqual({
+      slug: "other",
+    });
     expect(applyDefaults(findAction("list_secrets")!, {}, null)).toEqual({});
   });
 
   test("non-object input starts empty", () => {
-    expect(applyDefaults(findAction("get_account")!, undefined, "groceries")).toEqual(
-      {},
-    );
+    expect(applyDefaults(findAction("get_account")!, undefined, "groceries")).toEqual({});
   });
 
   test("schema copy drops the defaulted keys from required, source untouched", () => {
@@ -144,9 +151,7 @@ describe("slug defaults", () => {
 
   test("description notes the default only when one exists", () => {
     expect(webMcpDescription(findAction("list_secrets")!)).toContain("current");
-    expect(webMcpDescription(findAction("get_account")!)).not.toContain(
-      "current",
-    );
+    expect(webMcpDescription(findAction("get_account")!)).not.toContain("current");
   });
 });
 
@@ -198,9 +203,7 @@ describe("confirm gate", () => {
     };
     const controller = new AbortController();
     controller.abort();
-    await expect(
-      executeAction(action, {}, ctx, controller.signal),
-    ).rejects.toThrow("abort");
+    await expect(executeAction(action, {}, ctx, controller.signal)).rejects.toThrow("abort");
     expect(ran).toBe(0);
     expect(confirmed).toBe(false);
   });
@@ -211,9 +214,9 @@ describe("confirm gate", () => {
         throw new Error("Free owners cannot set public: upgrade to Pro.");
       },
     });
-    await expect(
-      executeAction(action, {}, { getSlug: () => "groceries" }),
-    ).rejects.toThrow("Free owners cannot set public");
+    await expect(executeAction(action, {}, { getSlug: () => "groceries" })).rejects.toThrow(
+      "Free owners cannot set public",
+    );
   });
 
   test("the presented schema drops defaulted keys, source untouched", () => {
@@ -322,18 +325,22 @@ describe("registration", () => {
     expect(adminNames.length).toBeGreaterThan(0);
     for (const known of [true, false] as const) {
       const seen: string[] = [];
-      stubDocument({ registerTool: (tool: Record<string, unknown>) => {
-        seen.push(String(tool["name"]));
-      } });
+      stubDocument({
+        registerTool: (tool: Record<string, unknown>) => {
+          seen.push(String(tool["name"]));
+        },
+      });
       const ctx: ExecuteContext = { getSlug: () => null, isAdmin: () => known };
       expect(registerAllWebMcp(ctx)).not.toBeNull();
       const want = known ? allActions : allActions.filter((a) => !a.adminOnly);
       expect(seen.sort()).toEqual(want.map((a) => a.name).sort());
     }
     const seen: string[] = [];
-    stubDocument({ registerTool: (tool: Record<string, unknown>) => {
-      seen.push(String(tool["name"]));
-    } });
+    stubDocument({
+      registerTool: (tool: Record<string, unknown>) => {
+        seen.push(String(tool["name"]));
+      },
+    });
     expect(registerAllWebMcp({ getSlug: () => null })).not.toBeNull();
     expect(seen.sort()).toEqual(allActions.map((a) => a.name).sort());
   });
@@ -415,9 +422,9 @@ describe("console bridge", () => {
   }
 
   test("actions reject without a bridge", async () => {
-    await expect(
-      consoleActions.consoleState.run({} as never, undefined),
-    ).rejects.toThrow("not ready");
+    await expect(consoleActions.consoleState.run({} as never, undefined)).rejects.toThrow(
+      "not ready",
+    );
     await expect(
       executeAction(consoleActions.consoleState, {}, { getSlug: () => null }),
     ).rejects.toThrow("not ready");
@@ -430,9 +437,7 @@ describe("console bridge", () => {
     expect(state.email).toBe("ana@example.com");
     expect(state.slug).toBe("groceries");
     expect(state.acctab).toBe("account");
-    expect(state.apps).toEqual([
-      { slug: "groceries", role: "owner", status: "running" },
-    ]);
+    expect(state.apps).toEqual([{ slug: "groceries", role: "owner", status: "running" }]);
     const opened = await consoleActions.openApp.run({}, ctx);
     expect(opened).toEqual({ slug: "groceries", view: "overview" });
     expect(navigated.at(-1)).toEqual({ app: "groceries", view: "overview" });
@@ -452,9 +457,9 @@ describe("console bridge", () => {
     const viewed = await consoleActions.openView.run({ view: "usage" }, ctx);
     expect(viewed).toEqual({ slug: "groceries", view: "account", acctab: "usage" });
     expect(navigated.at(-1)).toEqual({ view: "account", acctab: "usage" });
-    await expect(consoleActions.openApp.run({ slug: "groceries", view: "invites" }, ctx)).rejects.toThrow(
-      'Unknown view "invites"',
-    );
+    await expect(
+      consoleActions.openApp.run({ slug: "groceries", view: "invites" }, ctx),
+    ).rejects.toThrow('Unknown view "invites"');
     const kept = await consoleActions.openView.run({ view: "admin" }, ctx);
     expect(kept).toEqual({ slug: "groceries", view: "admin", acctab: "account" });
   });
@@ -467,9 +472,9 @@ describe("console bridge", () => {
     await expect(
       consoleActions.openView.run({ view: "code", sha: 42 } as never, ctx),
     ).rejects.toThrow("sha must be a string");
-    await expect(
-      consoleActions.openView.run({ view: "d1", db: 7 } as never, ctx),
-    ).rejects.toThrow("db must be a string");
+    await expect(consoleActions.openView.run({ view: "d1", db: 7 } as never, ctx)).rejects.toThrow(
+      "db must be a string",
+    );
     await expect(
       consoleActions.openView.run({ view: "d1", table: null } as never, ctx),
     ).rejects.toThrow("table must be a string");
@@ -548,13 +553,9 @@ describe("palette", () => {
       onMutated: () => {},
       onClose: () => {},
     } as const;
-    const account = buildGroups({ ...base, isAdmin: false }).find(
-      (g) => g.title === "Account",
-    )!;
+    const account = buildGroups({ ...base, isAdmin: false }).find((g) => g.title === "Account")!;
     const tabs = account.items.filter((i) => i.kind === "view");
-    expect(
-      tabs.map((i) => (i.kind === "view" ? [i.view, i.acctab] : null)),
-    ).toEqual([
+    expect(tabs.map((i) => (i.kind === "view" ? [i.view, i.acctab] : null))).toEqual([
       ["account", "account"],
       ["account", "usage"],
       ["account", "connections"],
@@ -565,9 +566,7 @@ describe("palette", () => {
       .find((g) => g.title === "Account")!
       .items.filter((i) => i.kind === "view");
     expect(adminTabs.some((i) => i.key === "view:admin")).toBe(true);
-    const keys = buildGroups({ ...base, isAdmin: true }).flatMap((g) =>
-      g.items.map((i) => i.key),
-    );
+    const keys = buildGroups({ ...base, isAdmin: true }).flatMap((g) => g.items.map((i) => i.key));
     expect(new Set(keys).size).toBe(keys.length);
   });
 
@@ -640,7 +639,15 @@ describe("palette", () => {
       },
       {
         title: "Account",
-        items: [{ kind: "view", key: "view:account", title: "Account", sub: "Go to Account", view: "account" }],
+        items: [
+          {
+            kind: "view",
+            key: "view:account",
+            title: "Account",
+            sub: "Go to Account",
+            view: "account",
+          },
+        ],
       },
       {
         title: "Actions",
@@ -680,7 +687,15 @@ describe("palette", () => {
       },
       {
         title: "Account",
-        items: [{ kind: "view", key: "view:account", title: "Account", sub: "Go to Account", view: "account" }],
+        items: [
+          {
+            kind: "view",
+            key: "view:account",
+            title: "Account",
+            sub: "Go to Account",
+            view: "account",
+          },
+        ],
       },
       {
         title: "Actions",
@@ -703,13 +718,7 @@ describe("palette", () => {
       { kind: "app", key: "app:gone" },
       { kind: "app", key: "app:b" },
     ]);
-    expect(entries.map((e) => e.group)).toEqual([
-      "Recents",
-      "Recents",
-      "Apps",
-      "Views",
-      "Account",
-    ]);
+    expect(entries.map((e) => e.group)).toEqual(["Recents", "Recents", "Apps", "Views", "Account"]);
     expect(entries.map((e) => e.item.key)).toEqual([
       "action:list_secrets",
       "app:b",

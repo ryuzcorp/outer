@@ -1,5 +1,5 @@
 // Query-builder and row-action unit tests for the admin All Apps directory view.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { adminAppsQuery, appRowActions } from "./admin-apps-query.ts";
 

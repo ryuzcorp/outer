@@ -1,7 +1,7 @@
 // A visitor who follows a tagged console link is signed out, so the console's
 // first request answers 401 and redirects to sign-in. The attribution must
 // reach the sign-in form's own query, or the new account records no source.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { signInHref } from "./sign-in.ts";
 

@@ -2,7 +2,7 @@
 // the default the download button fetches and the picker labels "live".
 // A failed head deploy must not move the default (or the label) onto a
 // broken tree.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { liveDeploySha, type ConsoleDeploy } from "./api.ts";
 
@@ -19,18 +19,12 @@ function deploy(sha: string, status: string): ConsoleDeploy {
 describe("liveDeploySha", () => {
   test("skips a failed head deploy for the newest success", () => {
     expect(
-      liveDeploySha([
-        deploy("bad", "failed"),
-        deploy("good", "success"),
-        deploy("old", "success"),
-      ]),
+      liveDeploySha([deploy("bad", "failed"), deploy("good", "success"), deploy("old", "success")]),
     ).toBe("good");
   });
 
   test("null when nothing succeeded yet", () => {
-    expect(
-      liveDeploySha([deploy("a", "failed"), deploy("b", "blocked")]),
-    ).toBeNull();
+    expect(liveDeploySha([deploy("a", "failed"), deploy("b", "blocked")])).toBeNull();
   });
 
   test("null when there are no deploys", () => {

@@ -2,7 +2,7 @@
 // `lib/storage/d1/state.test.ts`, noite@58a977a: redacted-column guards are
 // gone with the owner-only console).
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import type { D1TableSchema } from "./types.ts";
 import {
@@ -109,8 +109,6 @@ describe("validation against a schema", () => {
         SCHEMA,
       ),
     ).toEqual([{ column: "note", op: "eq", value: "x" }]);
-    expect(validFilters([{ column: "note", op: "eq", value: "x" }])).toEqual(
-      [],
-    );
+    expect(validFilters([{ column: "note", op: "eq", value: "x" }])).toEqual([]);
   });
 });

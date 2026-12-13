@@ -1,5 +1,5 @@
 // Query-builder unit tests for the admin Users directory view.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import { adminUsersQuery } from "./admin-users-query.ts";
 
@@ -17,8 +17,8 @@ describe("adminUsersQuery", () => {
   });
 
   test("sort rides alongside paging", () => {
-    expect(
-      adminUsersQuery({ sort: "active", order: "asc", limit: 50, before: "1:2" }),
-    ).toBe("?sort=active&order=asc&limit=50&before=1%3A2");
+    expect(adminUsersQuery({ sort: "active", order: "asc", limit: 50, before: "1:2" })).toBe(
+      "?sort=active&order=asc&limit=50&before=1%3A2",
+    );
   });
 });

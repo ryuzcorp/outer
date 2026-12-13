@@ -11,7 +11,7 @@
 // Shell dropdowns (rail create/account menus) are state-driven; D1 filter
 // and sort are native `<details>` popovers (the stack's preferred pattern:
 // no dependency, top-layer-free, works without JS for the toggle itself).
-// This module is framework-free so `bun test` can cover the pure parts.
+// This module is framework-free so `vp test` can cover the pure parts.
 export type PopoverName = string;
 
 /**
@@ -19,10 +19,7 @@ export type PopoverName = string;
  * other; activating the open one closes it. Generic over the menu-name
  * union so callers keep their narrow state type.
  */
-export function togglePopover<Name extends string>(
-  current: Name | null,
-  name: Name,
-): Name | null {
+export function togglePopover<Name extends string>(current: Name | null, name: Name): Name | null {
   return current === name ? null : name;
 }
 /**
@@ -97,10 +94,7 @@ interface Container {
  * counts as outside; a null target counts as outside so dismiss paths
  * fail closed).
  */
-export function isOutside(
-  target: EventTarget | null,
-  container: Container | null,
-): boolean {
+export function isOutside(target: EventTarget | null, container: Container | null): boolean {
   if (!target || !container) {
     return true;
   }
@@ -108,9 +102,7 @@ export function isOutside(
 }
 
 /** All open popover-`<details>` in a scope (default: the document). */
-export function openDetailsPopovers(
-  scope?: ParentNode | null,
-): HTMLDetailsElement[] {
+export function openDetailsPopovers(scope?: ParentNode | null): HTMLDetailsElement[] {
   const root: ParentNode | null | undefined =
     scope ?? (typeof document !== "undefined" ? document : null);
   if (!root) {
@@ -134,10 +126,7 @@ export interface Focusable {
 
 function isFocusable(node: unknown): node is Focusable {
   return (
-    typeof node === "object" &&
-    node !== null &&
-    "focus" in node &&
-    typeof node.focus === "function"
+    typeof node === "object" && node !== null && "focus" in node && typeof node.focus === "function"
   );
 }
 

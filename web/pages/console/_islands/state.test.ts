@@ -2,7 +2,7 @@
 // response lands only when its key still matches, quiet poll failures keep
 // the last value as `stale` instead of passing as live, and only a loud
 // first-load failure becomes `failed`.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vite-plus/test";
 
 import {
   emptyRegistry,
@@ -63,17 +63,15 @@ describe("reduceFetch", () => {
 
   test("ignores every action when there is no current key", () => {
     const state: FetchState = { status: "idle" };
-    expect(
-      reduceFetch(state, null, { type: "succeeded", key: key(), at: 2 }),
-    ).toBe(state);
+    expect(reduceFetch(state, null, { type: "succeeded", key: key(), at: 2 })).toBe(state);
   });
 
   test("quiet reload failure after ready keeps the value as stale", () => {
-    const next = reduceFetch(
-      { status: "ready", at: 1 },
-      key(),
-      { type: "failed", key: key(), message: "net down" },
-    );
+    const next = reduceFetch({ status: "ready", at: 1 }, key(), {
+      type: "failed",
+      key: key(),
+      message: "net down",
+    });
     expect(next).toEqual({ status: "stale", at: 1, message: "net down" });
   });
 
@@ -91,28 +89,22 @@ describe("reduceFetch", () => {
 
   test("quiet reload keeps ready instead of flashing loading", () => {
     const state: FetchState = { status: "ready", at: 1 };
-    expect(
-      reduceFetch(state, key(), { type: "began", key: key(), quiet: true }),
-    ).toBe(state);
+    expect(reduceFetch(state, key(), { type: "began", key: key(), quiet: true })).toBe(state);
   });
 
   test("loud reload leaves ready for loading", () => {
     expect(
-      reduceFetch(
-        { status: "ready", at: 1 },
-        key(),
-        { type: "began", key: key(), quiet: false },
-      ),
+      reduceFetch({ status: "ready", at: 1 }, key(), { type: "began", key: key(), quiet: false }),
     ).toEqual({ status: "loading" });
   });
 
   test("success clears stale", () => {
     expect(
-      reduceFetch(
-        { status: "stale", at: 1, message: "net down" },
-        key(),
-        { type: "succeeded", key: key(), at: 2 },
-      ),
+      reduceFetch({ status: "stale", at: 1, message: "net down" }, key(), {
+        type: "succeeded",
+        key: key(),
+        at: 2,
+      }),
     ).toEqual({ status: "ready", at: 2 });
   });
 });

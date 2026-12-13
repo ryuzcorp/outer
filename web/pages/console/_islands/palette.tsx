@@ -1,8 +1,15 @@
 // ⌘K palette behavior (spec §13.1): groups, recents, substring ranking
 // and runnable actions for the command palette. This module stays free
-// of StyleX and ui-sdk parts so `bun test` can import it without the
+// of StyleX and ui-sdk parts so `vp test` can import it without the
 // babel plugin; `./palette-view.tsx` owns the Dialog + command rendering.
-import { ACCOUNT_TABS, DATA_VIEWS, VIEWS, type AccountTabId, type Route, type ViewId } from "./common.tsx";
+import {
+  ACCOUNT_TABS,
+  DATA_VIEWS,
+  VIEWS,
+  type AccountTabId,
+  type Route,
+  type ViewId,
+} from "./common.tsx";
 import { ADMIN_VIEWS } from "./admin-views.ts";
 import type { ConsoleApp } from "./api.ts";
 import type { AnyAction } from "./actions/index.ts";
@@ -145,7 +152,10 @@ export const FOCUS: Record<string, { selectors: string[] }> = {
 /** Substring match on title + keywords; earlier title hits rank first. -1 misses. */
 export function matchScore(haystack: string, query: string): number {
   const text = haystack.toLowerCase();
-  const tokens = query.toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+  const tokens = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
   if (tokens.length === 0) {
     return 0;
   }
@@ -209,9 +219,7 @@ export function buildGroups(props: PaletteProps): ItemGroup[] {
         kind: "action" as const,
         key: `action:${action.name}`,
         title: action.title,
-        sub: runnable
-          ? `Run on ${props.slug ?? "the current app"}`
-          : `Open ${targetLabel}`,
+        sub: runnable ? `Run on ${props.slug ?? "the current app"}` : `Open ${targetLabel}`,
         action,
         runnable,
       };
@@ -250,18 +258,14 @@ export function loadRecents(): RecentEntry[] {
 export function saveRecent(entry: RecentEntry): void {
   const rest = loadRecents().filter((e) => e.key !== entry.key);
   try {
-    window.localStorage.setItem(
-      RECENT_KEY,
-      JSON.stringify([entry, ...rest].slice(0, MAX_RECENT)),
-    );
+    window.localStorage.setItem(RECENT_KEY, JSON.stringify([entry, ...rest].slice(0, MAX_RECENT)));
   } catch {
     // Private mode: recents just don't persist.
   }
 }
 
 export function summarize(value: unknown): string {
-  const text =
-    typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? "";
+  const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "");
   return text.length > 2000 ? `${text.slice(0, 2000)}\n…(truncated)` : text;
 }
 
@@ -272,9 +276,7 @@ export function emptyQueryEntries(
   groups: ItemGroup[],
   recents: RecentEntry[],
 ): { group: string; item: PaletteItem }[] {
-  const all = groups.flatMap((g) =>
-    g.items.map((item) => ({ group: g.title, item })),
-  );
+  const all = groups.flatMap((g) => g.items.map((item) => ({ group: g.title, item })));
   if (recents.length === 0) {
     return all;
   }
@@ -291,10 +293,7 @@ export function emptyQueryEntries(
   if (recentEntries.length === 0) {
     return all;
   }
-  return [
-    ...recentEntries,
-    ...all.filter((entry) => !seen.has(entry.item.key)),
-  ];
+  return [...recentEntries, ...all.filter((entry) => !seen.has(entry.item.key))];
 }
 
 /** Search across groups: every group's hits stay together in group
@@ -304,22 +303,16 @@ export function searchEntries(
   q: string,
 ): { group: string; item: PaletteItem }[] {
   const order = new Map(groups.map((g, i) => [g.title, i] as const));
-  const scored = groups.flatMap((g) =>
-    g.items.map((item) => ({ group: g.title, item })),
-  );
+  const scored = groups.flatMap((g) => g.items.map((item) => ({ group: g.title, item })));
   return scored
     .map((entry) => ({
       entry,
-      score: matchScore(
-        `${entry.item.title} ${entry.item.key} ${entry.item.sub}`,
-        q,
-      ),
+      score: matchScore(`${entry.item.title} ${entry.item.key} ${entry.item.sub}`, q),
     }))
     .filter((s) => s.score >= 0)
     .sort(
       (a, b) =>
-        (order.get(a.entry.group) ?? 0) - (order.get(b.entry.group) ?? 0) ||
-        a.score - b.score,
+        (order.get(a.entry.group) ?? 0) - (order.get(b.entry.group) ?? 0) || a.score - b.score,
     )
     .map((s) => s.entry);
 }
