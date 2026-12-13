@@ -12,6 +12,11 @@
 //! fail-closed on the admin path: a lost audit row answers 500), and
 //! answers `{error, message}` with the MCP codes.
 
+pub mod apps;
+pub mod code;
+pub mod telemetry;
+pub mod users;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -20,12 +25,12 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{
+use super::actions::tool_response;
+use super::{
     admin_guard, admin_guard_fresh, audit_mutation, check_write_rate_limit, nostore_json, ok_json,
 };
-use super::console_actions::tool_response;
-use super::AppState;
 use crate::auth::AccountRow;
+use crate::http::AppState;
 use crate::mcp::error::ToolError;
 use crate::mcp::McpState;
 use crate::moderation::admin;
@@ -247,7 +252,7 @@ async fn api_suspend(
         Ok(account) => account,
         Err(res) => return *res,
     };
-    let reason = super::console::admin_reason(&body.map(|Json(b)| b.reason).unwrap_or_default());
+    let reason = super::admin_reason(&body.map(|Json(b)| b.reason).unwrap_or_default());
     let (app_id, slug) =
         match admin::set_moderation_state(&mcp.pool, slug.trim(), "suspended").await {
             Ok(pair) => pair,
@@ -383,7 +388,7 @@ async fn api_delete(
     if let Err(res) = check_write_rate_limit(&mcp.pool, &account.email).await {
         return *res;
     }
-    let reason = super::console::admin_reason(&body.reason);
+    let reason = super::admin_reason(&body.reason);
     let slug = slug.trim().to_string();
     // id, slug, owner id. The owner row survives the delete, so the audit
     // below stays joinable after the app is gone.
@@ -524,7 +529,7 @@ async fn api_ban(
         return *res;
     }
     let target = crate::auth::normalize_email(&body.email);
-    let reason = super::console::admin_reason(&body.reason);
+    let reason = super::admin_reason(&body.reason);
     if crate::auth::is_admin(&mcp.auth.config, &target) {
         return tool_response(&ToolError::forbidden(
             "administrator accounts cannot be banned".to_string(),
@@ -686,7 +691,7 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,
@@ -1338,7 +1343,7 @@ mod tests {
         seed_user(&pool, "ana@example.com", now).await;
         seed_user(&pool, "owner@example.com", now).await;
         let admin = login(&pool, "owner@example.com").await;
-        let limit = super::super::console::WRITE_LIMIT as usize;
+        let limit = crate::http::console::WRITE_LIMIT as usize;
         // Unknown targets consume the ledger: the limit answers before any
         // lookup, like the unban/delete paths.
         for i in 0..limit {

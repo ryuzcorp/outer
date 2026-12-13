@@ -25,7 +25,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{authorized_app, guard, logs_query, nostore_json, not_found, ok_json};
+use super::{authorized_app, guard, logs_query, nostore_json, not_found, ok_json};
 
 /// Most lines one follow tick emits: a flood prints in pages, not one
 /// giant event, and the cursor still advances past all of them.
@@ -34,7 +34,7 @@ const FOLLOW_PAGE: usize = 200;
 /// `sinceSeq` pages, never a held-open upstream stream.
 const HOSTED_FOLLOW_POLL_SECS: u64 = 1;
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route("/api/console/apps/{slug}/logs/stream", get(api_logs_stream))
         .route(
@@ -204,7 +204,7 @@ async fn hosted_logs_stream(
 /// window, the admin flag, and that the app still exists — reopening
 /// forces a fresh step-up check.
 async fn api_logs_stream(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -264,7 +264,7 @@ async fn api_logs_stream(
 /// most recent matching log lines. Unknown fingerprints 404, exactly like
 /// a missing app.
 async fn api_error_detail(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path((slug, fingerprint)): Path<(String, String)>,
 ) -> Response {
@@ -329,8 +329,8 @@ async fn triage(
                 } else {
                     format!("{tool} {} issues", fingerprints.len())
                 };
-                let summary = super::console::audit_summary(account, &summary, admin);
-                super::console::audit_mutation(
+                let summary = super::audit_summary(account, &summary, admin);
+                super::audit_mutation(
                     &mcp.pool, &app.id, account, tool, &summary, "ok", None, 0, admin,
                 )
                 .await?;
@@ -346,7 +346,7 @@ async fn triage(
 }
 
 async fn api_error_resolve(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path((slug, fingerprint)): Path<(String, String)>,
 ) -> Response {
@@ -354,7 +354,7 @@ async fn api_error_resolve(
 }
 
 async fn api_error_ignore(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path((slug, fingerprint)): Path<(String, String)>,
 ) -> Response {
@@ -362,7 +362,7 @@ async fn api_error_ignore(
 }
 
 async fn api_error_reopen(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path((slug, fingerprint)): Path<(String, String)>,
 ) -> Response {
@@ -370,7 +370,7 @@ async fn api_error_reopen(
 }
 
 async fn api_error_triage_one(
-    state: super::AppState,
+    state: crate::http::AppState,
     headers: HeaderMap,
     slug: String,
     fingerprint: String,
@@ -408,7 +408,7 @@ struct BulkTriage {
 /// reopen a checkbox selection (at most 100). Unknown fingerprints match
 /// nothing; the answer reports how many moved.
 async fn api_errors_bulk(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Json(body): Json<BulkTriage>,

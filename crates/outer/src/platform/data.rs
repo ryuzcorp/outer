@@ -1247,8 +1247,8 @@ pub fn d1_err(
     err: PlatformError,
     binding: Option<&str>,
     table: Option<&str>,
-) -> crate::http::console_data::d1::D1Error {
-    use crate::http::console_data::d1::D1Error;
+) -> crate::http::console::data::d1::D1Error {
+    use crate::http::console::data::d1::D1Error;
     match &err {
         PlatformError::Api { status: 404, .. } => {
             if let Some(table) = table {
@@ -1273,10 +1273,10 @@ pub fn d1_err_mutation(
     err: PlatformError,
     binding: Option<&str>,
     table: Option<&str>,
-) -> crate::http::console_data::d1::D1Error {
+) -> crate::http::console::data::d1::D1Error {
     match &err {
         PlatformError::Transport(_) => {
-            crate::http::console_data::d1::D1Error::Unavailable(anyhow_mutation(err))
+            crate::http::console::data::d1::D1Error::Unavailable(anyhow_mutation(err))
         }
         _ => d1_err(err, binding, table),
     }
@@ -1604,11 +1604,11 @@ mod tests {
         };
         assert!(matches!(
             d1_err(not_found(), Some("DB"), None),
-            crate::http::console_data::d1::D1Error::UnknownDatabase(b) if b == "DB"
+            crate::http::console::data::d1::D1Error::UnknownDatabase(b) if b == "DB"
         ));
         assert!(matches!(
             d1_err(not_found(), Some("DB"), Some("t")),
-            crate::http::console_data::d1::D1Error::UnknownTable(t) if t == "t"
+            crate::http::console::data::d1::D1Error::UnknownTable(t) if t == "t"
         ));
         assert!(matches!(
             d1_err(
@@ -1619,7 +1619,7 @@ mod tests {
                 None,
                 None
             ),
-            crate::http::console_data::d1::D1Error::BadQuery(m) if m == "bad"
+            crate::http::console::data::d1::D1Error::BadQuery(m) if m == "bad"
         ));
     }
 }

@@ -8,7 +8,7 @@
 //! 404 as an unknown slug, so the endpoint does not reveal that it exists.
 //!
 //! From here the admin opens any app in the normal Console app views (see
-//! [`super::console::authorized_app`]): the same handlers and code paths,
+//! [`crate::http::console::authorized_app`]): the same handlers and code paths,
 //! owner-equivalent through the single authorization point. The directory
 //! read itself writes one throttled `account_action` row per admin
 //! (`admin_list_apps`, at most one per minute — the list is the
@@ -23,11 +23,13 @@ use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 
-use super::console::{action_cursor, guard, nostore_json, not_found, ok_json, parse_action_cursor};
-use super::AppState;
 use crate::auth::AccountRow;
+use crate::http::console::{
+    action_cursor, guard, nostore_json, not_found, ok_json, parse_action_cursor,
+};
+use crate::http::AppState;
 
-/// The admin app-directory routes, merged by [`super::console::router`].
+/// The admin app-directory routes, merged by [`crate::http::console::router`].
 pub fn routes() -> Router<AppState> {
     Router::new().route("/api/console/admin/apps", get(api_list))
 }
@@ -404,7 +406,7 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,

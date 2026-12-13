@@ -19,14 +19,14 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{guard, nostore_json, ok_json};
-use super::console_actions::tool_response;
+use super::actions::tool_response;
+use super::{guard, nostore_json, ok_json};
 use crate::accounts::record_account_action;
 use crate::auth::now_ms;
 use crate::billing::{stripe, ApplyOutcome, WebhookCtx};
 use crate::mcp::error::ToolError;
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route("/webhooks/stripe", post(api_webhook))
         .route("/billing/checkout", get(billing_checkout))
@@ -93,7 +93,7 @@ async fn billing_account(pool: &sqlx::SqlitePool, account_id: &str) -> Option<Bi
 /// idempotently and apply its plan transition. Unknown event types are
 /// recorded and ignored. Downgraded apps stop here too: rows plus fleets.
 async fn api_webhook(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -328,7 +328,7 @@ async fn check_promo_code_limit(
 /// subscription goes to the Customer Portal instead, so the click can
 /// never open the second subscription that double-bills.
 async fn billing_checkout(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<CheckoutQuery>,
 ) -> Response {
     let now_secs = chrono::Utc::now().timestamp();
@@ -433,7 +433,7 @@ async fn billing_checkout(
 /// account, and redirects to Stripe. Fresh per click, because portal
 /// session URLs are short-lived and a stored one would go stale.
 async fn billing_portal(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<CheckoutQuery>,
 ) -> Response {
     let now_secs = chrono::Utc::now().timestamp();
@@ -516,7 +516,7 @@ fn text(status: StatusCode, body: &str) -> Response {
 /// replaces the launch coupon on the session, anything else refuses with
 /// `invalid_argument` ("That code isn't valid") and no session is minted.
 async fn api_console_checkout(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     body: Option<Json<ConsoleCheckoutBody>>,
 ) -> Response {
@@ -700,7 +700,10 @@ struct ConsoleCheckoutBody {
 /// `POST /api/console/billing/portal`: the Plan card's Manage billing
 /// button. Same live session as the MCP `manage_billing` tool. Audited as
 /// `manage_billing` with client "Console".
-async fn api_console_portal(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
+async fn api_console_portal(
+    State(state): State<crate::http::AppState>,
+    headers: HeaderMap,
+) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {
         Ok(account) => account,
@@ -831,7 +834,7 @@ mod tests {
     async fn app_state(
         billing: crate::billing::BillingState,
     ) -> (
-        super::super::AppState,
+        crate::http::AppState,
         SqlitePool,
         Arc<Mutex<HashMap<String, String>>>,
     ) {
@@ -846,7 +849,7 @@ mod tests {
             config,
         };
         let mcp = crate::mcp::McpState::for_tests(pool.clone(), auth.clone()).with_billing(billing);
-        let state = super::super::AppState {
+        let state = crate::http::AppState {
             pool: pool.clone(),
             sync: crate::store::snapshot::StateSync::new("test"),
             auth,
@@ -1222,7 +1225,7 @@ mod tests {
                 .body(Body::from(payload.to_string()))
                 .unwrap()
         };
-        let res = super::super::router(state.clone())
+        let res = crate::http::router(state.clone())
             .oneshot(post())
             .await
             .unwrap();
@@ -1236,7 +1239,7 @@ mod tests {
         assert_eq!(status.as_deref(), Some("past_due"));
         assert!(codes.lock().unwrap().get("a@example.com").is_some());
         // A redelivery is a 200 duplicate with no second row.
-        let res = super::super::router(state).oneshot(post()).await.unwrap();
+        let res = crate::http::router(state).oneshot(post()).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stripe_event WHERE id = 'evt_1'")
             .fetch_one(&pool)
@@ -1261,7 +1264,7 @@ mod tests {
     }
 
     async fn post_signed_webhook(
-        state: super::super::AppState,
+        state: crate::http::AppState,
         payload: &str,
     ) -> axum::response::Response {
         let signature =
@@ -1271,7 +1274,7 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(payload.to_string()))
             .unwrap();
-        super::super::router(state).oneshot(req).await.unwrap()
+        crate::http::router(state).oneshot(req).await.unwrap()
     }
 
     async fn seed_pro_subscription(pool: &SqlitePool) {
@@ -1918,7 +1921,7 @@ mod tests {
             .header("stripe-signature", "t=1700000000,v1=00")
             .body(Body::from("{}"))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -1931,7 +1934,7 @@ mod tests {
         let req = Request::post("/webhooks/stripe")
             .body(Body::from("{}"))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -1948,7 +1951,7 @@ mod tests {
         let req = Request::get(format!("/billing/checkout?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let location = res
             .headers()
@@ -1981,7 +1984,7 @@ mod tests {
         let req = Request::get("/billing/checkout?t=nope")
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -2002,7 +2005,7 @@ mod tests {
         let req = Request::get(format!("/billing/checkout?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let location = res
             .headers()
@@ -2047,14 +2050,14 @@ mod tests {
                 .unwrap()
         };
         for _ in 0..10 {
-            let res = super::super::router(state.clone())
+            let res = crate::http::router(state.clone())
                 .oneshot(post_checkout(r#"{"code":"EXAMPLE-CODE"}"#))
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         }
         assert_eq!(fake.promo_lookups(), 10);
-        let res = super::super::router(state.clone())
+        let res = crate::http::router(state.clone())
             .oneshot(post_checkout(r#"{"code":"EXAMPLE-CODE"}"#))
             .await
             .unwrap();
@@ -2074,7 +2077,7 @@ mod tests {
             .iter()
             .any(|path| path == "/v1/checkout/sessions"),);
         // An uncoded checkout skips the budget and still mints a session.
-        let res = super::super::router(state.clone())
+        let res = crate::http::router(state.clone())
             .oneshot(post_checkout(r#"{}"#))
             .await
             .unwrap();
@@ -2105,14 +2108,14 @@ mod tests {
         );
         let uri = format!("/billing/checkout?t={token}&code=EXAMPLE-CODE");
         for _ in 0..10 {
-            let res = super::super::router(state.clone())
+            let res = crate::http::router(state.clone())
                 .oneshot(Request::get(uri.clone()).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         }
         assert_eq!(fake.promo_lookups(), 10);
-        let res = super::super::router(state.clone())
+        let res = crate::http::router(state.clone())
             .oneshot(Request::get(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -2135,7 +2138,7 @@ mod tests {
         let req = Request::get(format!("/billing/portal?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let location = res
             .headers()
@@ -2175,7 +2178,7 @@ mod tests {
             let req = Request::get(format!("/billing/portal?t={token}"))
                 .body(Body::empty())
                 .unwrap();
-            let res = super::super::router(state.clone())
+            let res = crate::http::router(state.clone())
                 .oneshot(req)
                 .await
                 .unwrap();
@@ -2185,7 +2188,7 @@ mod tests {
         let req = Request::get(format!("/billing/portal?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         assert!(
             fake.posts.lock().unwrap().is_empty(),
@@ -2209,7 +2212,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from("{}"))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
@@ -2244,7 +2247,7 @@ mod tests {
         let req = Request::get(format!("/billing/checkout?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let body = fake.body.lock().unwrap().clone().unwrap();
         assert!(
@@ -2325,7 +2328,7 @@ mod tests {
         let req = Request::get(format!("/billing/checkout?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         let (status, body) = text_body(res).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("banned"), "{body}");
@@ -2353,7 +2356,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from("{}"))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert!(
             fake.posts.lock().unwrap().is_empty(),
@@ -2377,7 +2380,7 @@ mod tests {
         let req = Request::get(format!("/billing/portal?t={token}"))
             .body(Body::empty())
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         let (status, body) = text_body(res).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("banned"), "{body}");
@@ -2403,7 +2406,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from("{}"))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         assert!(
             fake.posts.lock().unwrap().is_empty(),
@@ -2427,7 +2430,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
@@ -2465,7 +2468,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
@@ -2504,7 +2507,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE id = 'a1'")
             .fetch_one(&pool)
@@ -2538,7 +2541,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(
             fake.deletes(),
@@ -2586,7 +2589,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let deletes = fake.deletes();
         assert_eq!(deletes.len(), 2);
@@ -2629,7 +2632,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
@@ -2666,7 +2669,7 @@ mod tests {
             .header("cookie", format!("{}={id}", crate::auth::SESSION_COOKIE))
             .body(Body::from(r#"{"confirm":"a@example.com"}"#))
             .unwrap();
-        let res = super::super::router(state).oneshot(req).await.unwrap();
+        let res = crate::http::router(state).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await

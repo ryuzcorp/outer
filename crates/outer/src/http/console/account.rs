@@ -22,12 +22,12 @@ use axum::Router;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{guard, nostore_json, ok_json};
-use super::console_actions::tool_response;
+use super::actions::tool_response;
+use super::{guard, nostore_json, ok_json};
 use crate::accounts::{self, AccountError};
 use crate::auth::{self, now_ms};
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route("/api/console/account", get(api_account))
         .route("/api/console/account/actions", get(api_account_actions))
@@ -72,7 +72,7 @@ fn outcome_of(
 /// `GET /api/console/account`: email, plan, member since, and usage
 /// against the same limits the quota checks enforce (single source of
 /// truth: [`accounts::account_summary`]).
-async fn api_account(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
+async fn api_account(State(state): State<crate::http::AppState>, headers: HeaderMap) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {
         Ok(account) => account,
@@ -132,7 +132,7 @@ struct ActionsQuery {
 }
 
 async fn api_account_actions(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Query(query): Query<ActionsQuery>,
 ) -> Response {
@@ -180,7 +180,10 @@ async fn api_account_actions(
 /// as MCP `list_connections`). `console_session` names what this browser
 /// uses — a web session, never a grant — so the UI can say revoking here
 /// never signs this browser out.
-async fn api_connections(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
+async fn api_connections(
+    State(state): State<crate::http::AppState>,
+    headers: HeaderMap,
+) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {
         Ok(account) => account,
@@ -208,7 +211,7 @@ async fn api_connections(State(state): State<super::AppState>, headers: HeaderMa
 /// exactly like a missing one; the console's own web session is not a
 /// grant and is unaffected by construction.
 async fn api_revoke_connection(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
@@ -246,7 +249,7 @@ async fn api_revoke_connection(
 
 /// `GET /api/console/api-keys`: the caller's live keys (same rows as MCP
 /// `list_api_keys`; secrets never leave the server).
-async fn api_list_keys(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
+async fn api_list_keys(State(state): State<crate::http::AppState>, headers: HeaderMap) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {
         Ok(account) => account,
@@ -282,7 +285,7 @@ struct CreateKey {
 /// returned once; the UI shows it in a modal with copy + "you won't see it
 /// again".
 async fn api_create_key(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     body: axum::Json<CreateKey>,
 ) -> Response {
@@ -334,7 +337,7 @@ struct RevokeKey {
 /// MCP `revoke_access` (the key half). Unknown prefixes 404; the console's
 /// web session is not a key and is unaffected by construction.
 async fn api_revoke_key(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     body: axum::Json<RevokeKey>,
 ) -> Response {
@@ -386,7 +389,10 @@ async fn api_revoke_key(
 /// `POST /api/console/sessions/sign-out-others`: delete every `session`
 /// row for this account except the current one. The current session hash
 /// never reaches storage raw — only its sha256 does.
-async fn api_sign_out_others(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
+async fn api_sign_out_others(
+    State(state): State<crate::http::AppState>,
+    headers: HeaderMap,
+) -> Response {
     let mcp = &state.mcp;
     let account = match guard(&mcp.auth, &headers).await {
         Ok(account) => account,
@@ -434,7 +440,7 @@ struct DeleteAccount {
 /// success the session cookie is cleared (all sessions are gone) and the
 /// browser goes back through sign-in.
 async fn api_delete_account(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     body: axum::Json<DeleteAccount>,
 ) -> Response {
@@ -502,7 +508,7 @@ struct PrefsBody {
 /// one toggle must be present; absent toggles stay as they are. Audited as
 /// `update_alert_prefs` like every other account mutation.
 async fn api_update_prefs(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     body: axum::Json<PrefsBody>,
 ) -> Response {
@@ -567,7 +573,7 @@ async fn api_update_prefs(
 /// confirmation page whose form POSTs back; anything else explains the
 /// link is not valid. Always 200 HTML: there is no session to challenge.
 async fn unsubscribe_confirm(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let issuer = state.mcp.auth.config.issuer.clone();
@@ -606,7 +612,7 @@ async fn unsubscribe_confirm(
 /// URL-safe base64url so no percent-decoding is needed. Always 200 HTML,
 /// same as the confirmation page.
 async fn unsubscribe_apply(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
     body: bytes::Bytes,
 ) -> Response {
@@ -718,7 +724,7 @@ mod tests {
         };
         let mcp = crate::mcp::McpState::for_tests(pool.clone(), auth.clone());
         vendor_template(&mcp.store).await;
-        let app = super::super::router(crate::http::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: crate::store::snapshot::StateSync::new("test"),
             auth,

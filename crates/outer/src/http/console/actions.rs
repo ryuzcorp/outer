@@ -18,15 +18,15 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{authorized_app, guard, ok_json};
-use super::AppState;
+use super::{authorized_app, guard, ok_json};
 use crate::auth::AccountRow;
+use crate::http::AppState;
 use crate::mcp::error::ToolError;
 use crate::mcp::tools::{claim_change, plan_of, platform_err, refund_change, run_deploy};
 use crate::mcp::McpState;
 use crate::platform::settings;
 
-/// The mutating console routes, merged by [`super::console::router`].
+/// The mutating console routes, merged by [`super::router`].
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/console/apps/{slug}/visibility", post(api_visibility))
@@ -162,9 +162,9 @@ async fn audited(
         Ok(_) => ("ok", None),
         Err(err) => ("error", Some(err.code)),
     };
-    let summary = super::console::audit_summary(account, summary, admin);
+    let summary = super::audit_summary(account, summary, admin);
     if result.is_ok() {
-        if let Err(res) = super::console::audit_mutation(
+        if let Err(res) = super::audit_mutation(
             &mcp.pool, &app.id, account, tool, &summary, outcome, error_code, 0, admin,
         )
         .await
@@ -172,7 +172,7 @@ async fn audited(
             return *res;
         }
     } else {
-        super::console::audit_console_refusal(
+        super::audit_console_refusal(
             &mcp.pool, &app.id, account, tool, &summary, error_code, 0, admin,
         )
         .await;
@@ -494,7 +494,7 @@ async fn api_delete(
     {
         if admin {
             tracing::error!(user = %account.id, app = %app.id, error = %format!("{err:#}"), "admin delete audit failed; app kept");
-            return super::console::nostore_json(
+            return super::nostore_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "unavailable",
                 "could not record the admin action right now",
@@ -832,13 +832,13 @@ async fn api_rename(
         let pool = mcp.pool.clone();
         let app_id = app.id.clone();
         let account = account.clone();
-        let summary = super::console::audit_summary(&account, summary, admin);
+        let summary = super::audit_summary(&account, summary, admin);
         let outcome = outcome.to_string();
         let error_code = error_code.map(str::to_string);
         let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
         async move {
             if mutation_ok {
-                super::console::audit_mutation(
+                super::audit_mutation(
                     &pool,
                     &app_id,
                     &account,
@@ -851,7 +851,7 @@ async fn api_rename(
                 )
                 .await
             } else {
-                super::console::audit_console_refusal(
+                super::audit_console_refusal(
                     &pool,
                     &app_id,
                     &account,
@@ -930,7 +930,7 @@ async fn api_rename(
         return tool_response(&err);
     }
     // Quota follows the app owner, never the admin acting on their behalf.
-    let billing = super::console::billing_id(&account, &app, admin);
+    let billing = super::billing_id(&account, &app, admin);
     if let Err(err) = claim_change(&mcp.pool, &mcp.plans_url(), billing).await {
         let _ = audit(
             &summary_for(&slug, &new_slug),

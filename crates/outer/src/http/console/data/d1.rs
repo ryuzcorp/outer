@@ -434,7 +434,7 @@ pub(crate) async fn finish_restore(
 /// Map one detached outcome onto the console envelope.
 pub(crate) fn owned_response(result: Result<serde_json::Value, OwnedD1Failure>) -> Response {
     match result {
-        Ok(value) => crate::http::console_data::data_json(StatusCode::OK, value),
+        Ok(value) => crate::http::console::data::data_json(StatusCode::OK, value),
         Err(OwnedD1Failure::D1(error)) => d1_response(Err(error)),
         Err(OwnedD1Failure::Response(response)) => *response,
     }
@@ -454,7 +454,7 @@ pub(crate) fn owned_response(result: Result<serde_json::Value, OwnedD1Failure>) 
 // ---------------------------------------------------------------------------
 
 pub(crate) fn d1_response(result: Result<serde_json::Value, D1Error>) -> Response {
-    use crate::http::console_data::{data_error, data_json};
+    use crate::http::console::data::{data_error, data_json};
     match result {
         Ok(value) => data_json(StatusCode::OK, value),
         Err(D1Error::UnknownDatabase(binding)) => data_error(

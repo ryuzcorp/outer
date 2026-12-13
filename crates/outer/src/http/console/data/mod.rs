@@ -23,20 +23,15 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use serde_json::json;
 
-use super::console::guard;
+use crate::http::console::guard;
 
 /// Routes for every data panel.
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     d1::routes()
         .merge(backups::routes())
         .merge(r2::routes())
         .merge(durable::routes())
 }
-
-/// The HTTP state, re-exported under the name the panel modules see it as:
-/// from `r2.rs`/`durable.rs`, `super` is this module, so `super::AppState`
-/// would not resolve without this alias.
-pub(crate) type AppState = super::AppState;
 
 /// A console-data error: `{error, message, user_message}` with
 /// `Cache-Control: no-store`, matching the console-actions contract. The UI
@@ -91,7 +86,7 @@ pub(crate) async fn owner_app(
     noun: &str,
     read_action: Option<&'static str>,
 ) -> Result<(crate::apps::App, bool), Box<Response>> {
-    match super::console::authorized_app(mcp, account, headers, slug, read_action).await {
+    match crate::http::console::authorized_app(mcp, account, headers, slug, read_action).await {
         Ok(authz) if authz.role == crate::collaborators::Role::Owner => {
             Ok((authz.app, authz.admin))
         }
@@ -156,7 +151,7 @@ pub(crate) async fn storage_frozen_refusal(
 // this one returns directly to handlers, so the plain `Response` stays.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn console_app(
-    state: &super::AppState,
+    state: &crate::http::AppState,
     headers: &HeaderMap,
     slug: &str,
     read_action: Option<&'static str>,
@@ -297,13 +292,13 @@ mod tests {
             stub.seed_do_class("h-groceries", "RateLimiter").await;
         }
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,
             mcp,
             site: crate::http::site::SiteDir::new(missing),
-            legal: super::super::legal::LegalDir::missing(),
+            legal: crate::http::legal::LegalDir::missing(),
         });
         (app, pool, data_dir, store)
     }

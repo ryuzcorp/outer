@@ -4,21 +4,6 @@
 pub mod badge;
 pub mod client_ip;
 pub mod console;
-pub mod console_account;
-pub mod console_actions;
-pub mod console_admin;
-pub mod console_admin_apps;
-pub mod console_admin_code;
-pub mod console_admin_telemetry;
-pub mod console_admin_users;
-pub mod console_billing;
-pub mod console_code;
-pub mod console_collaborators;
-pub mod console_data;
-pub mod console_domains;
-pub mod console_export;
-pub mod console_notify;
-pub mod console_observe;
 pub mod keys;
 pub mod legal;
 pub mod notify;
@@ -54,7 +39,7 @@ pub fn router(state: AppState) -> Router {
     let console = console::router(state.clone());
     // Data panels (D1, R2, Durable Objects): explicit Axum routes like the
     // console API above, so they win over the site fallback below.
-    let console_data = console_data::routes();
+    let console_data = console::data::routes();
     // `/keys` (D3): the web flow scripts use to mint an API key. An explicit
     // route, like the console above, so it wins over the site fallback.
     let keys = keys::routes();

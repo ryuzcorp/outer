@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::{console_app, ok, unavailable};
 use crate::platform::data as pdata;
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route("/api/console/apps/{slug}/data/do/classes", get(api_classes))
         .route(
@@ -132,7 +132,7 @@ pub fn find_class<'a>(bindings: &'a [DoBinding], class: &str) -> anyhow::Result<
 async fn api_classes(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
 ) -> Response {
     let (_account, app, _) = match console_app(&state, &headers, &slug, Some("data_do")).await {
         Ok(pair) => pair,
@@ -160,7 +160,7 @@ async fn api_classes(
 async fn api_instances(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<InstancesQuery>,
 ) -> Response {
     let (_account, app, _) = match console_app(&state, &headers, &slug, Some("data_do")).await {
@@ -205,7 +205,7 @@ async fn api_instances(
 async fn api_probe(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<ProbeQuery>,
 ) -> Response {
     let (_account, app, _) = match console_app(&state, &headers, &slug, Some("data_do")).await {

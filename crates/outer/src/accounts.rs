@@ -1,7 +1,7 @@
 //! Account-level domain paths (spec §6, §8.2, §13.1, §14.1): the account
 //! summary behind Console → Usage, sign-out of other sessions, and account
 //! deletion. One implementation serves the console endpoints
-//! ([`crate::http::console_account`]) and the MCP `delete_account` tool, so
+//! ([`crate::http::console::account`]) and the MCP `delete_account` tool, so
 //! both delete exactly the same way.
 //!
 //! Numbers never originate here: plan limits come from the same functions
@@ -15,7 +15,7 @@ use crate::mcp::{error::ToolError, tools};
 
 /// Console-facing domain error: the §8.3 code plus the human message the
 /// UI shows. HTTP status derives from the code in
-/// [`crate::http::console_actions::tool_response`], the same envelope every
+/// [`crate::http::console::actions::tool_response`], the same envelope every
 /// console mutation answers with.
 #[derive(Debug)]
 pub struct AccountError {

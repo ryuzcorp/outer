@@ -34,7 +34,7 @@ const SANDBOXED_R2_TYPES: &[&str] = &[
     "text/xml",
 ];
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route("/api/console/apps/{slug}/data/r2/buckets", get(api_buckets))
         .route("/api/console/apps/{slug}/data/r2/list", get(api_list))
@@ -371,7 +371,7 @@ fn mutation_refusal(error: &anyhow::Error) -> Option<Response> {
 async fn api_buckets(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
 ) -> Response {
     let (_account, app, _) = match console_app(&state, &headers, &slug, Some("data_r2")).await {
         Ok(pair) => pair,
@@ -427,7 +427,7 @@ struct DeleteBody {
 async fn api_list(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<ListQuery>,
 ) -> Response {
     let (account, app, _) = match console_app(&state, &headers, &slug, Some("data_r2")).await {
@@ -485,7 +485,7 @@ async fn api_list(
 async fn api_file(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<KeyQuery>,
 ) -> Response {
     let (_account, app, _) = match console_app(&state, &headers, &slug, Some("data_r2")).await {
@@ -530,7 +530,7 @@ async fn api_file(
 async fn api_raw(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<KeyQuery>,
 ) -> Response {
     let (_account, app, _) = match console_app(&state, &headers, &slug, Some("data_r2")).await {
@@ -647,7 +647,7 @@ async fn r2_scan_projected(
 /// sweep's frozen flag stays the enforcement for in-runtime writes; this
 /// gate covers the Console upload path.
 async fn r2_prospective_refusal(
-    state: &super::AppState,
+    state: &crate::http::AppState,
     app: &crate::apps::App,
     noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
@@ -700,7 +700,7 @@ async fn r2_prospective_refusal(
 async fn api_put(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     Query(query): Query<KeyQuery>,
     body: Body,
 ) -> Response {
@@ -785,12 +785,12 @@ async fn api_put(
                 Ok(size) => {
                     // Hosted bytes live on Noite, so the native counter is
                     // untouched; the audit shape is the shared one.
-                    let summary = super::super::console::audit_summary(
+                    let summary = crate::http::console::audit_summary(
                         &account,
                         &format!("r2_put {} {} ({} bytes)", query.bucket, query.key, size),
                         admin,
                     );
-                    if let Err(res) = super::super::console::audit_mutation(
+                    if let Err(res) = crate::http::console::audit_mutation(
                         &state.mcp.pool,
                         &app.id,
                         &account,
@@ -809,12 +809,12 @@ async fn api_put(
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    let summary = super::super::console::audit_summary(
+                    let summary = crate::http::console::audit_summary(
                         &account,
                         &format!("r2_put {} {}", query.bucket, query.key),
                         admin,
                     );
-                    super::super::console::audit_console_refusal(
+                    crate::http::console::audit_console_refusal(
                         &state.mcp.pool,
                         &app.id,
                         &account,
@@ -841,7 +841,7 @@ async fn api_put(
 async fn api_delete(
     Path(slug): Path<String>,
     headers: HeaderMap,
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     body: axum::Json<DeleteBody>,
 ) -> Response {
     let (account, app, admin) = match console_app(&state, &headers, &slug, None).await {
@@ -873,12 +873,12 @@ async fn api_delete(
                 Ok(count) => {
                     // Hosted deletes leave the native counter alone (their
                     // bytes are Noite's).
-                    let summary = super::super::console::audit_summary(
+                    let summary = crate::http::console::audit_summary(
                         &account,
                         &format!("r2_delete {} ({} keys)", body.bucket, count),
                         admin,
                     );
-                    if let Err(res) = super::super::console::audit_mutation(
+                    if let Err(res) = crate::http::console::audit_mutation(
                         &state.mcp.pool,
                         &app.id,
                         &account,
@@ -897,12 +897,12 @@ async fn api_delete(
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    let summary = super::super::console::audit_summary(
+                    let summary = crate::http::console::audit_summary(
                         &account,
                         &format!("r2_delete {}", body.bucket),
                         admin,
                     );
-                    super::super::console::audit_console_refusal(
+                    crate::http::console::audit_console_refusal(
                         &state.mcp.pool,
                         &app.id,
                         &account,
@@ -1380,14 +1380,14 @@ mod tests {
             .is_err());
     }
 
-    async fn refusal_state(pool: sqlx::SqlitePool) -> super::super::AppState {
+    async fn refusal_state(pool: sqlx::SqlitePool) -> crate::http::AppState {
         let (config, _) = crate::auth::test_support::test_config();
         let auth = crate::auth::AuthState {
             pool: pool.clone(),
             config,
         };
         let mcp = crate::mcp::McpState::for_tests(pool.clone(), auth.clone());
-        super::super::AppState {
+        crate::http::AppState {
             pool,
             sync: crate::store::snapshot::StateSync::new("test"),
             auth,

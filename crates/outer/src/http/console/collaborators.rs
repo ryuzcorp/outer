@@ -18,9 +18,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{
-    fetch_ok, guard, nostore_json, nostore_json_refusal, nostore_json_user, ok_json,
-};
+use super::{fetch_ok, guard, nostore_json, nostore_json_refusal, nostore_json_user, ok_json};
 use crate::auth::AccountRow;
 use crate::collaborators::{self, AddError, Role};
 use crate::http::AppState;
@@ -70,9 +68,7 @@ async fn api_collaborators(
         );
     }
     let authz =
-        match super::console::authorized_app(mcp, &account, &headers, &slug, Some("collaborators"))
-            .await
-        {
+        match super::authorized_app(mcp, &account, &headers, &slug, Some("collaborators")).await {
             Ok(authz) => authz,
             Err(res) => return *res,
         };
@@ -115,7 +111,7 @@ async fn owner_app(
     slug: &str,
 ) -> Result<(crate::apps::App, bool), Box<Response>> {
     // Mutations audit themselves, so no read label.
-    match super::console::authorized_app(mcp, account, headers, slug, None).await {
+    match super::authorized_app(mcp, account, headers, slug, None).await {
         Ok(authz) if authz.role == Role::Owner => Ok((authz.app, authz.admin)),
         Ok(_) => Err(nostore_json_user(
             StatusCode::FORBIDDEN,
@@ -145,7 +141,7 @@ async fn refuse_admin_access_change(
         &app.id,
         &account.id,
         tool,
-        &super::console::audit_summary(
+        &super::audit_summary(
             account,
             &format!("{tool} {email} refused: admin cannot manage collaborators"),
             true,
@@ -215,7 +211,7 @@ async fn api_invite(
                 &app.id,
                 &account.id,
                 "set_collaborators",
-                &super::console::audit_summary(
+                &super::audit_summary(
                     &account,
                     &format!("add_collaborator {}", collaborator.email),
                     admin,
@@ -303,11 +299,7 @@ async fn api_remove(
                 &app.id,
                 &account.id,
                 "set_collaborators",
-                &super::console::audit_summary(
-                    &account,
-                    &format!("remove_collaborator {email}"),
-                    admin,
-                ),
+                &super::audit_summary(&account, &format!("remove_collaborator {email}"), admin),
                 "ok",
                 None,
                 0,

@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::console::{authorized_app, fetch_ok, guard, nostore_json, ok_json};
+use super::{authorized_app, fetch_ok, guard, nostore_json, ok_json};
 use crate::collaborators::Role;
 use crate::http::AppState;
 use crate::mcp::McpState;
@@ -259,7 +259,7 @@ async fn api_notify_rotate(
                 &authz.app.id,
                 &authz.account.id,
                 "rotate_notify_token",
-                &super::console::audit_summary(&authz.account, "rotate_notify_token", authz.admin),
+                &super::audit_summary(&authz.account, "rotate_notify_token", authz.admin),
                 "ok",
                 None,
                 0,

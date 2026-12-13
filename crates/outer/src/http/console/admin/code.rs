@@ -16,10 +16,10 @@
 
 use std::collections::HashMap;
 
-use super::console::admin_guard;
-use super::console_code::{compare_for, diff_for, file_for, history_for, tree_for};
-use super::AppState;
 use crate::auth::AccountRow;
+use crate::http::console::admin_guard;
+use crate::http::console::code::{compare_for, diff_for, file_for, history_for, tree_for};
+use crate::http::AppState;
 use crate::mcp::McpState;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -28,7 +28,7 @@ use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 
-/// The admin code-inspection routes, merged by [`super::console::router`].
+/// The admin code-inspection routes, merged by [`crate::http::console::router`].
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/console/admin/apps/{slug}/code/tree", get(api_tree))
@@ -45,7 +45,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// The session plus the admin check, plus the app through the single
-/// Console authorization point ([`super::console::authorized_app`]): the
+/// Console authorization point ([`crate::http::console::authorized_app`]): the
 /// admin needs a recent session (step-up) for apps they have no role on,
 /// audited per read below. Unknown slugs answer 404 like the role-scoped
 /// routes, and so do signed-in non-admins (via `admin_guard`), so the
@@ -57,7 +57,7 @@ async fn admin_app(
     slug: &str,
 ) -> Result<(AccountRow, crate::apps::App), Box<Response>> {
     let account = admin_guard(&mcp.auth, headers).await?;
-    match super::console::authorized_app(mcp, &account, headers, slug, None).await {
+    match crate::http::console::authorized_app(mcp, &account, headers, slug, None).await {
         Ok(authz) => Ok((authz.account, authz.app)),
         Err(res) => Err(res),
     }
@@ -86,7 +86,11 @@ async fn audit(
         &app.id,
         &account.id,
         tool,
-        &super::console::audit_summary(account, &format!("admin_code {tool} {}", app.slug), true),
+        &crate::http::console::audit_summary(
+            account,
+            &format!("admin_code {tool} {}", app.slug),
+            true,
+        ),
         outcome,
         code,
         crate::auth::now_ms() - started,
@@ -297,7 +301,7 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let missing = std::path::Path::new("/nonexistent-site");
-        let app = super::super::router(super::super::AppState {
+        let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
             sync: StateSync::new("test"),
             auth,

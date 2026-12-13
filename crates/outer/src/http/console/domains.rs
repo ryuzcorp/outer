@@ -10,12 +10,12 @@
 //! - `DELETE .../domains`: remove. Audited as `remove_domain`.
 //!
 //! Every endpoint needs the session cookie + `Sec-Fetch-Site: same-origin`
-//! (the [`super::console::guard`] rules) and answers 404 for foreign slugs
+//! (the [`super::guard`] rules) and answers 404 for foreign slugs
 //! exactly like a missing one (spec §8.2). Domain management is owner-only:
 //! a collaborator reads 403 with the MCP `forbidden` code and user message
 //! (spec §7.4), and the card itself only renders for owners. Errors carry
 //! the `{error, message, user_message?}` MCP shape via
-//! [`super::console_actions::tool_response`], so the UI shows `user_message`
+//! [`super::actions::tool_response`], so the UI shows `user_message`
 //! in an `alert`. Mutations confirm in a `dialog` first.
 
 use std::time::Instant;
@@ -32,7 +32,7 @@ use crate::apps::domains;
 use crate::mcp::tools::{plan_of, platform_err};
 use crate::platform::settings;
 
-pub fn routes() -> Router<super::AppState> {
+pub fn routes() -> Router<crate::http::AppState> {
     Router::new()
         .route(
             "/api/console/apps/{slug}/domains",
@@ -69,15 +69,15 @@ async fn owner_app(
     read_action: Option<&'static str>,
 ) -> Result<(crate::auth::AccountRow, crate::apps::App, bool), Box<Response>> {
     use crate::mcp::error::ToolError;
-    let account = match super::console::guard(&mcp.auth, headers).await {
+    let account = match super::guard(&mcp.auth, headers).await {
         Ok(account) => account,
         Err(res) => return Err(res),
     };
-    match super::console::authorized_app(mcp, &account, headers, slug, read_action).await {
+    match super::authorized_app(mcp, &account, headers, slug, read_action).await {
         Ok(authz) if authz.role == crate::collaborators::Role::Owner => {
             Ok((authz.account, authz.app, authz.admin))
         }
-        Ok(_) => Err(super::console_actions::tool_response(
+        Ok(_) => Err(super::actions::tool_response(
             &ToolError::forbidden(format!("only the app owner may manage {slug:?} this way"))
                 .with_user("Only the app owner can do that. Collaborators can read and deploy, but not change these settings."),
         )
@@ -103,7 +103,7 @@ async fn audit(
 ) -> Result<(), Box<Response>> {
     let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as i64;
     if outcome.0 == "ok" {
-        super::console::audit_mutation(
+        super::audit_mutation(
             pool,
             &app.id,
             account,
@@ -116,7 +116,7 @@ async fn audit(
         )
         .await
     } else {
-        super::console::audit_console_refusal(
+        super::audit_console_refusal(
             pool,
             &app.id,
             account,
@@ -132,7 +132,7 @@ async fn audit(
 }
 
 async fn api_list(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Response {
@@ -141,17 +141,14 @@ async fn api_list(
         Ok(pair) => pair,
         Err(res) => return *res,
     };
-    let plan = plan_of(
-        &state.mcp.pool,
-        super::console::billing_id(&account, &app, admin),
-    )
-    .await
-    .unwrap_or_else(|_| "free".to_string());
+    let plan = plan_of(&state.mcp.pool, super::billing_id(&account, &app, admin))
+        .await
+        .unwrap_or_else(|_| "free".to_string());
     // Hosted apps read the claim list from Noite (with the TXT token the
     // instance bearer may see).
     let hosted = match settings::for_app(&state.mcp, &app) {
         Ok(hosted) => hosted,
-        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+        Err(err) => return super::actions::tool_response(&platform_err(err)),
     };
     if let Some(hosted) = hosted {
         return match hosted.list_domains("console:domains").await {
@@ -160,12 +157,12 @@ async fn api_list(
                     .iter()
                     .map(|claim| domain_json(&claim.view(hosted.cname_target())))
                     .collect();
-                super::console::ok_json(json!({"plan": plan, "role": "owner", "domains": out}))
+                super::ok_json(json!({"plan": plan, "role": "owner", "domains": out}))
             }
-            Err(err) => super::console_actions::tool_response(&platform_err(err)),
+            Err(err) => super::actions::tool_response(&platform_err(err)),
         };
     }
-    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+    super::actions::tool_response(&crate::mcp::error::ToolError::internal(
         "the native backend was removed",
     ))
 }
@@ -180,7 +177,7 @@ struct AddBody {
 const MAX_HOSTNAME_BYTES: usize = 512;
 
 async fn api_add(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
     Json(body): Json<serde_json::Value>,
@@ -194,30 +191,25 @@ async fn api_add(
     let raw: AddBody = match serde_json::from_value(body) {
         Ok(raw) => raw,
         Err(_) => {
-            return super::console_actions::tool_response(&ToolError::invalid_argument(
+            return super::actions::tool_response(&ToolError::invalid_argument(
                 "body must be {hostname}",
             ));
         }
     };
     let Some(hostname) = raw.hostname else {
-        return super::console_actions::tool_response(&ToolError::invalid_argument(
+        return super::actions::tool_response(&ToolError::invalid_argument(
             "body must be {hostname}",
         ));
     };
     if hostname.len() > MAX_HOSTNAME_BYTES {
-        return super::console_actions::tool_response(&ToolError::invalid_argument(
-            "hostname too long",
-        ));
+        return super::actions::tool_response(&ToolError::invalid_argument("hostname too long"));
     }
-    let plan = plan_of(
-        &state.mcp.pool,
-        super::console::billing_id(&account, &app, admin),
-    )
-    .await
-    .unwrap_or_else(|_| "free".to_string());
+    let plan = plan_of(&state.mcp.pool, super::billing_id(&account, &app, admin))
+        .await
+        .unwrap_or_else(|_| "free".to_string());
     let hosted = match settings::for_app(&state.mcp, &app) {
         Ok(hosted) => hosted,
-        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+        Err(err) => return super::actions::tool_response(&platform_err(err)),
     };
     if let Some(hosted) = hosted {
         let outcome = async {
@@ -277,7 +269,7 @@ async fn api_add(
             &account,
             &app,
             "set_domain",
-            &super::console::audit_summary(&account, &format!("add_domain {hostname}"), admin),
+            &super::audit_summary(&account, &format!("add_domain {hostname}"), admin),
             (outcome_str, error_code),
             started,
             admin,
@@ -287,21 +279,22 @@ async fn api_add(
             return *res;
         }
         return match outcome {
-            Ok(claim) => super::console::ok_json(
-                json!({"domain": domain_json(&claim.view(hosted.cname_target()))}),
-            ),
-            Err(err) => super::console_actions::tool_response(
-                &crate::mcp::tools::domains::tool_error(err, &state.mcp.plans_url()),
-            ),
+            Ok(claim) => {
+                super::ok_json(json!({"domain": domain_json(&claim.view(hosted.cname_target()))}))
+            }
+            Err(err) => super::actions::tool_response(&crate::mcp::tools::domains::tool_error(
+                err,
+                &state.mcp.plans_url(),
+            )),
         };
     }
-    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+    super::actions::tool_response(&crate::mcp::error::ToolError::internal(
         "the native backend was removed",
     ))
 }
 
 async fn api_refresh(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Response {
@@ -311,17 +304,17 @@ async fn api_refresh(
     };
     let hosted = match settings::for_app(&state.mcp, &app) {
         Ok(hosted) => hosted,
-        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+        Err(err) => return super::actions::tool_response(&platform_err(err)),
     };
     if let Some(hosted) = hosted {
         let claims = match hosted.list_domains("console:domains").await {
             Ok(claims) => claims,
             Err(err) => {
-                return super::console_actions::tool_response(&platform_err(err));
+                return super::actions::tool_response(&platform_err(err));
             }
         };
         let Some(existing) = claims.first() else {
-            return super::console::ok_json(json!({"domain": serde_json::Value::Null}));
+            return super::ok_json(json!({"domain": serde_json::Value::Null}));
         };
         return match hosted
             .verify_domain_tracked(&state.mcp.pool, &existing.hostname)
@@ -333,7 +326,7 @@ async fn api_refresh(
                     .find(|claim| claim.hostname == existing.hostname)
                     .map(|claim| domain_json(&claim.view(hosted.cname_target())))
                     .unwrap_or(serde_json::Value::Null);
-                super::console::ok_json(json!({"domain": out}))
+                super::ok_json(json!({"domain": out}))
             }
             // No TXT yet: on older pins a plain read cannot see the
             // token (gap G-domain-token), so re-claim our own pending
@@ -352,21 +345,21 @@ async fn api_refresh(
                             .find(|claim| claim.hostname == existing.hostname)
                             .map(|claim| domain_json(&claim.view(hosted.cname_target())))
                             .unwrap_or(serde_json::Value::Null);
-                        super::console::ok_json(json!({"domain": out}))
+                        super::ok_json(json!({"domain": out}))
                     }
-                    Err(err) => super::console_actions::tool_response(&platform_err(err)),
+                    Err(err) => super::actions::tool_response(&platform_err(err)),
                 }
             }
-            Err(err) => super::console_actions::tool_response(&platform_err(err)),
+            Err(err) => super::actions::tool_response(&platform_err(err)),
         };
     }
-    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+    super::actions::tool_response(&crate::mcp::error::ToolError::internal(
         "the native backend was removed",
     ))
 }
 
 async fn api_remove(
-    State(state): State<super::AppState>,
+    State(state): State<crate::http::AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Response {
@@ -377,7 +370,7 @@ async fn api_remove(
     };
     let hosted = match settings::for_app(&state.mcp, &app) {
         Ok(hosted) => hosted,
-        Err(err) => return super::console_actions::tool_response(&platform_err(err)),
+        Err(err) => return super::actions::tool_response(&platform_err(err)),
     };
     if let Some(hosted) = hosted {
         let outcome = async {
@@ -413,7 +406,7 @@ async fn api_remove(
             &account,
             &app,
             "set_domain",
-            &super::console::audit_summary(&account, "set_domain", admin),
+            &super::audit_summary(&account, "set_domain", admin),
             (outcome_str, error_code),
             started,
             admin,
@@ -423,13 +416,14 @@ async fn api_remove(
             return *res;
         }
         return match outcome {
-            Ok(hostname) => super::console::ok_json(json!({"removed": hostname})),
-            Err(err) => super::console_actions::tool_response(
-                &crate::mcp::tools::domains::tool_error(err, &state.mcp.plans_url()),
-            ),
+            Ok(hostname) => super::ok_json(json!({"removed": hostname})),
+            Err(err) => super::actions::tool_response(&crate::mcp::tools::domains::tool_error(
+                err,
+                &state.mcp.plans_url(),
+            )),
         };
     }
-    super::console_actions::tool_response(&crate::mcp::error::ToolError::internal(
+    super::actions::tool_response(&crate::mcp::error::ToolError::internal(
         "the native backend was removed",
     ))
 }

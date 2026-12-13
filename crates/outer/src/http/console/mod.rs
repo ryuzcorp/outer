@@ -53,6 +53,18 @@
 //!
 //!
 
+pub mod account;
+pub mod actions;
+pub mod admin;
+pub mod billing;
+pub mod code;
+pub mod collaborators;
+pub mod data;
+pub mod domains;
+pub mod export;
+pub mod notify;
+pub mod observe;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
@@ -74,9 +86,9 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
     Router::new()
         .route("/console/sign-in", get(sign_in_get).post(sign_in_post))
         .route("/api/console/me", get(api_me))
-        .merge(super::console_admin::routes())
-        .merge(super::console_admin_telemetry::routes())
-        .merge(super::console_admin_users::routes())
+        .merge(admin::routes())
+        .merge(admin::telemetry::routes())
+        .merge(admin::users::routes())
         .route("/api/console/apps", get(api_apps))
         .route("/api/console/apps/{slug}", get(api_app))
         .route("/api/console/apps/{slug}/actions", get(api_actions))
@@ -88,18 +100,18 @@ pub fn router(state: super::AppState) -> Router<super::AppState> {
             post(api_browser_telemetry),
         )
         .route("/api/console/apps/{slug}/secrets", get(api_secrets))
-        .merge(super::console_actions::routes())
-        .merge(super::console_code::routes())
-        .merge(super::console_admin_code::routes())
-        .merge(super::console_admin_apps::routes())
-        .merge(super::console_domains::routes())
-        .merge(super::console_export::routes())
+        .merge(actions::routes())
+        .merge(code::routes())
+        .merge(admin::code::routes())
+        .merge(admin::apps::routes())
+        .merge(domains::routes())
+        .merge(export::routes())
         .route("/api/console/sign-out", post(api_sign_out))
-        .merge(super::console_observe::routes())
-        .merge(super::console_account::routes())
-        .merge(super::console_billing::routes())
-        .merge(super::console_collaborators::routes())
-        .merge(super::console_notify::routes())
+        .merge(observe::routes())
+        .merge(account::routes())
+        .merge(billing::routes())
+        .merge(collaborators::routes())
+        .merge(notify::routes())
         .with_state(state)
 }
 
