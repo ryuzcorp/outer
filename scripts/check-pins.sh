@@ -42,18 +42,21 @@ if ! printf '%s\n' "$noite_pin" | grep -Eq '^ghcr\.io/ryuzcorp/noite:[^@[:space:
   status=1
 else
   for target in deploy/noite.compose.yaml e2e/noite-contract.compose.yml .github/workflows/ci.yml; do
-    refs=$(grep -oE 'ghcr\.io/ryuzcorp/noite:[^[:space:]"'\'']+' "$target" || true)
+    refs=$(grep -oE 'ghcr\.io/ryuzcorp/noite[:@][^[:space:]"'\'']+' "$target" || true)
     if [ -z "$refs" ]; then
       echo "$target has no ghcr.io/ryuzcorp/noite pin (expected $noite_pin)" >&2
       status=1
       continue
     fi
-    for ref in $refs; do
+    while IFS= read -r ref; do
+      [ -n "$ref" ] || continue
       if [ "$ref" != "$noite_pin" ]; then
         echo "Noite pin drift in $target: found '$ref', expected '$noite_pin' (deploy/noite.pin)" >&2
         status=1
       fi
-    done
+    done <<EOF
+$refs
+EOF
   done
 fi
 

@@ -71,7 +71,7 @@ if grep -q '^crates/outer/migrations/' <<<"$paths"; then
   fi
 fi
 
-if grep -qE '^(\.github/workflows/.*\.yml|rust-toolchain\.toml|docker/Dockerfile)$' <<<"$paths"; then
+if grep -qE '^(\.github/workflows/.*\.yml|rust-toolchain\.toml|docker/Dockerfile|deploy/noite\.pin|deploy/noite\.compose\.yaml|e2e/noite-contract\.compose\.yml)$' <<<"$paths"; then
   if scripts/check-pins.sh; then
     report "pins" 0
   else
