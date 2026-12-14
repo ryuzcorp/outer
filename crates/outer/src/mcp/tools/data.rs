@@ -534,7 +534,7 @@ pub async fn db_query(input: DbQueryInput, ctx: &Ctx<'_>) -> Result<Value, ToolE
             }
         }
     };
-    // Hosted: one `/v2` raw query (Noite gates it as a write — see the
+    // Hosted: one `/api/v1` raw query (Noite gates it as a write — see the
     // adapter's docs). Native: the Console cello path, reads only, so the
     // storage-freeze write guard does not apply.
     let (mut columns, mut rows, mut truncated) = {

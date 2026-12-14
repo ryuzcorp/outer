@@ -2,7 +2,7 @@
 
 The native fleet/git/store backend was deleted (stack spec §6): apps are
 created and served only through the hosted Noite backend
-(`platform='noite'`) over the loopback `/v2` API, and platform dispatch
+(`platform='noite'`) over the loopback `/api/v1` API, and platform dispatch
 refuses any legacy `native` row. `OUTER_NOITE_GRANT_FILE` configures that
 backend; `OUTER_NOITE_DOGFOOD` selects which accounts' new apps are
 created hosted, and `OUTER_HOSTED_ONLY=1` forces every new app onto
@@ -16,7 +16,7 @@ built and activated.
 
 | Variable | Meaning |
 |---|---|
-| `OUTER_NOITE_API` | Hosted Noite `/v2` base (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. |
+| `OUTER_NOITE_API` | Hosted Noite `/api/v1` base (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. |
 | `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (unset: no hosted Noite client configured). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the existing read-only `:ro` mount). |
 | `OUTER_NOITE_DOGFOOD` | Accounts whose new apps are created on Noite (comma-separated account ids, or `*` for every account; default empty: no hosted apps). With `*`, `outer app create` refuses every account (use MCP/console, which seed the hosted repo and join the production deploy). Do not flip `*` before the hosted activation blockers below clear: storage caps and billing metering are not authoritative yet, so it is a rollout decision, not just a matcher change. |
 | `OUTER_HOSTED_ONLY` | Hosted-only creation gate (Outer-side, set in `outer.env`; default unset/off): `1` forces every new app onto Noite regardless of `OUTER_NOITE_DOGFOOD`. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console, which seed the hosted repo and join the production deploy. |
@@ -328,7 +328,7 @@ the Outer listener.
 ## Hosted errors
 
 Before deploying this client, upgrade the hosted runner to a build with
-`PATCH /v2/projects/{id}/errors`. Console and MCP send the selection as one
+`PATCH /api/v1/projects/{id}/errors`. Console and MCP send the selection as one
 operation with a project-scoped `project:deploy` grant. This updates only
 production issues. Failed calls never write to Outer's historical issue
 table. If the response is lost, check issue status before retrying.
@@ -563,12 +563,12 @@ native; only the backend changes:
   not flip state on their own.
 
 Every mutation sends a stable `Idempotency-Key` header (action + project +
-body) because the pinned `/v2` bodies cannot carry one yet. Do not
+body) because the pinned `/api/v1` bodies cannot carry one yet. Do not
 auto-retry a timed-out write: these routes are replay-safe by construction
 (env upsert by name, re-claimed domain, full-replacement limits), but a lost
 response is reported, not retried blindly.
 
-Current Noite `/v2` gaps, with the narrow fix requested upstream:
+Current Noite `/api/v1` gaps, with the narrow fix requested upstream:
 
 - Domain DNS hints and the manager domain read landed in the
   3493685 pin (Noite `10994b58`: `instance:domains` satisfies
@@ -736,7 +736,7 @@ project yet to scope anything to: the first call names only labels
 minted from this one. (That is the whole service-grant rationale: one
 instance credential bootstraps per-action scoped credentials.)
 
-Per user action Outer mints a short-lived project grant (`POST /v2/grants`,
+Per user action Outer mints a short-lived project grant (`POST /api/v1/grants`,
 TTL 900 s, cached until expiry per project/scope-set/label with the real
 remaining lifetime) and uses it for that action's calls only. Concurrent
 actions on one key share a single wire mint; other keys never wait on it.
@@ -760,7 +760,7 @@ Everything in this section exists in slice 1:
   again) and refused. `native` deletes the hosted project first, then clears
   the row and the in-memory copy together.
 - Project identity on Noite is labels: `outer.owner=<outer user id>` and
-  `outer.app=<outer app id>`, resolved via `GET /v2/projects?label=…`.
+  `outer.app=<outer app id>`, resolved via `GET /api/v1/projects?label=…`.
 - Deletes stay complete: app delete, the billing and inactivity sweeps, and
   failed seeds all delete the hosted project best-effort (warn, never fail;
   404 counts as done).
@@ -806,19 +806,19 @@ Same output shapes, thinner data — all verified against Noite main
   404 `not_found` with Noite's message.
 ### Noite follow-ups (needs a Noite change, not Outer)
 
-1. `body` on `GitCommitSummary` (`GET /v2/projects/{id}/history` and
+1. `body` on `GitCommitSummary` (`GET /api/v1/projects/{id}/history` and
    `GitCompare.commits`): the server already runs `%B` for the detail
    endpoint (`commit_body` in `forge.rs`) — exposing the same string on
    summaries would let history messages match native verbatim.
-2. Per-file line counts on `TreeEntry` (`GET /v2/projects/{id}/tree`,
+2. Per-file line counts on `TreeEntry` (`GET /api/v1/projects/{id}/tree`,
    e.g. `lines: Option<u64>` for text files): would let `open_app` report
    tree line counts for hosted apps. Heavier to serve — acceptable to keep
    the null delta if Noite declines.
-3. Read-scoped archives (`POST /v2/projects/{id}/archives`): the endpoint
+3. Read-scoped archives (`POST /api/v1/projects/{id}/archives`): the endpoint
    lives under the `project:deploy` scope, so every export mints a deploy
    grant. Honoring `project:read` for archive mints would let read-only
    exports stop borrowing a write scope.
-4. Two-dot compare (`GET /v2/projects/{id}/diff`): the endpoint always
+4. Two-dot compare (`GET /api/v1/projects/{id}/diff`): the endpoint always
    diffs `merge-base(base, head)..head`. A two-tip mode (an explicit flag
    or a `..` spelling alongside `...`) would let the shared diff/compare
    match native verbatim for divergent bases.

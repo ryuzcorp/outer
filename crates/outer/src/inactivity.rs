@@ -1097,7 +1097,7 @@ mod tests {
                     }
                     let first = String::from_utf8_lossy(&head);
                     let first = first.lines().next().unwrap_or("");
-                    let (status, body) = if first.starts_with("DELETE /v2/projects/") {
+                    let (status, body) = if first.starts_with("DELETE /api/v1/projects/") {
                         let id = first
                             .split_whitespace()
                             .nth(1)

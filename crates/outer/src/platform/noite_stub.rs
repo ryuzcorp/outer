@@ -1,4 +1,4 @@
-//! Test-only functional in-memory Noite `/v2` stub.
+//! Test-only functional in-memory Noite `/api/v1` stub.
 //!
 //! It behaves like a tiny Noite server: projects with labels and
 //! idempotent creates, a git object store (real blob/tree/commit SHA-1s,
@@ -948,107 +948,125 @@ pub(crate) struct NoiteStub {
 fn router(state: Arc<StubState>) -> Router {
     Router::new()
         .route("/ready", get(|| async { Json(json!({})) }))
-        .route("/v2/grants", post(grant))
-        .route("/v2/projects", post(create_project).get(list_projects))
+        .route("/api/v1/grants", post(grant))
+        .route("/api/v1/projects", post(create_project).get(list_projects))
         .route(
-            "/v2/projects/{id}",
+            "/api/v1/projects/{id}",
             get(get_project).patch(patch_project).delete(delete_project),
         )
-        .route("/v2/projects/{id}/labels", patch(patch_labels))
+        .route("/api/v1/projects/{id}/labels", patch(patch_labels))
         .route(
-            "/v2/projects/{id}/limits",
+            "/api/v1/projects/{id}/limits",
             get(get_limits).put(put_limits).patch(patch_project),
         )
-        .route("/v2/projects/{id}/state", get(get_state).put(put_state))
+        .route("/api/v1/projects/{id}/state", get(get_state).put(put_state))
         .route(
-            "/v2/projects/{id}/settings",
+            "/api/v1/projects/{id}/settings",
             get(get_settings).patch(patch_settings),
         )
-        .route("/v2/projects/{id}/look-tokens", post(mint_look_token))
-        .route("/v2/projects/{id}/tree", get(tree))
-        .route("/v2/projects/{id}/files/{*path}", get(read_file))
-        .route("/v2/projects/{id}/search", get(search))
-        .route("/v2/projects/{id}/history", get(history))
-        .route("/v2/projects/{id}/commits", post(commit))
-        .route("/v2/projects/{id}/commits/{sha}", get(commit_detail))
-        .route("/v2/projects/{id}/diff", get(diff))
-        .route("/v2/projects/{id}/archives", post(archive))
-        .route("/v2/projects/{id}/promote", post(promote))
-        .route("/v2/projects/{id}/rollback", post(rollback))
-        .route("/v2/projects/{id}/drafts/{draft}", delete(delete_draft))
+        .route("/api/v1/projects/{id}/look-tokens", post(mint_look_token))
+        .route("/api/v1/projects/{id}/tree", get(tree))
+        .route("/api/v1/projects/{id}/files/{*path}", get(read_file))
+        .route("/api/v1/projects/{id}/search", get(search))
+        .route("/api/v1/projects/{id}/history", get(history))
+        .route("/api/v1/projects/{id}/commits", post(commit))
+        .route("/api/v1/projects/{id}/commits/{sha}", get(commit_detail))
+        .route("/api/v1/projects/{id}/diff", get(diff))
+        .route("/api/v1/projects/{id}/archives", post(archive))
+        .route("/api/v1/projects/{id}/promote", post(promote))
+        .route("/api/v1/projects/{id}/rollback", post(rollback))
+        .route("/api/v1/projects/{id}/drafts/{draft}", delete(delete_draft))
         .route(
-            "/v2/projects/{id}/deployments",
+            "/api/v1/projects/{id}/deployments",
             get(list_deployments).post(trigger_deploy),
         )
-        .route("/v2/projects/{id}/deployments/{dep}", get(get_deployment))
         .route(
-            "/v2/projects/{id}/deployments/{dep}/log",
+            "/api/v1/projects/{id}/deployments/{dep}",
+            get(get_deployment),
+        )
+        .route(
+            "/api/v1/projects/{id}/deployments/{dep}/log",
             get(deployment_log),
         )
-        .route("/v2/projects/{id}/targets", get(targets))
-        .route("/v2/projects/{id}/previews", post(preview_create))
+        .route("/api/v1/projects/{id}/targets", get(targets))
+        .route("/api/v1/projects/{id}/previews", post(preview_create))
         .route(
-            "/v2/projects/{id}/previews/{target}",
+            "/api/v1/projects/{id}/previews/{target}",
             delete(preview_delete),
         )
-        .route("/v2/projects/{id}/builds", post(build_create))
-        .route("/v2/projects/{id}/builds/{build}", get(build_get))
-        .route("/v2/projects/{id}/builds/{build}/log", get(build_log))
-        .route("/v2/projects/{id}/env", get(list_env).post(set_env))
-        .route("/v2/projects/{id}/env/{name}", delete(delete_env))
+        .route("/api/v1/projects/{id}/builds", post(build_create))
+        .route("/api/v1/projects/{id}/builds/{build}", get(build_get))
+        .route("/api/v1/projects/{id}/builds/{build}/log", get(build_log))
+        .route("/api/v1/projects/{id}/env", get(list_env).post(set_env))
+        .route("/api/v1/projects/{id}/env/{name}", delete(delete_env))
         .route(
-            "/v2/projects/{id}/domains",
+            "/api/v1/projects/{id}/domains",
             get(list_domains).post(add_domain),
         )
-        .route("/v2/projects/{id}/domains/verify", post(verify_domain))
-        .route("/v2/projects/{id}/domains/{host}", delete(remove_domain))
-        .route("/v2/projects/{id}/transfer/import", post(not_found_json))
-        .route("/v2/projects/{id}/logs/entries", get(log_entries))
-        .route("/v2/projects/{id}/metrics/summary", get(metrics_summary))
+        .route("/api/v1/projects/{id}/domains/verify", post(verify_domain))
         .route(
-            "/v2/projects/{id}/errors",
+            "/api/v1/projects/{id}/domains/{host}",
+            delete(remove_domain),
+        )
+        .route(
+            "/api/v1/projects/{id}/transfer/import",
+            post(not_found_json),
+        )
+        .route("/api/v1/projects/{id}/logs/entries", get(log_entries))
+        .route(
+            "/api/v1/projects/{id}/metrics/summary",
+            get(metrics_summary),
+        )
+        .route(
+            "/api/v1/projects/{id}/errors",
             get(errors_overview).patch(errors_triage),
         )
-        .route("/v2/projects/{id}/errors/{fp}", get(error_detail))
-        .route("/v2/projects/{id}/data/d1", get(d1_databases))
-        .route("/v2/projects/{id}/data/d1/{db}/tables", get(d1_tables))
+        .route("/api/v1/projects/{id}/errors/{fp}", get(error_detail))
+        .route("/api/v1/projects/{id}/data/d1", get(d1_databases))
+        .route("/api/v1/projects/{id}/data/d1/{db}/tables", get(d1_tables))
         .route(
-            "/v2/projects/{id}/data/d1/{db}/tables/{table}/schema",
+            "/api/v1/projects/{id}/data/d1/{db}/tables/{table}/schema",
             get(d1_schema),
         )
         .route(
-            "/v2/projects/{id}/data/d1/{db}/tables/{table}/rows",
+            "/api/v1/projects/{id}/data/d1/{db}/tables/{table}/rows",
             post(d1_rows),
         )
-        .route("/v2/projects/{id}/data/d1/{db}/write", post(d1_write))
+        .route("/api/v1/projects/{id}/data/d1/{db}/write", post(d1_write))
         .route(
-            "/v2/projects/{id}/data/d1/{db}/delete-rows",
+            "/api/v1/projects/{id}/data/d1/{db}/delete-rows",
             post(d1_delete_rows),
         )
-        .route("/v2/projects/{id}/data/d1/{db}/query", post(d1_query))
+        .route("/api/v1/projects/{id}/data/d1/{db}/query", post(d1_query))
         .route(
-            "/v2/projects/{id}/data/d1/{db}/snapshots",
+            "/api/v1/projects/{id}/data/d1/{db}/snapshots",
             get(snapshot_list).post(snapshot_create),
         )
         .route(
-            "/v2/projects/{id}/data/d1/{db}/snapshots/{snap}",
+            "/api/v1/projects/{id}/data/d1/{db}/snapshots/{snap}",
             get(snapshot_download).delete(snapshot_delete),
         )
         .route(
-            "/v2/projects/{id}/data/d1/{db}/snapshots/{snap}/restore",
+            "/api/v1/projects/{id}/data/d1/{db}/snapshots/{snap}/restore",
             post(snapshot_restore),
         )
-        .route("/v2/projects/{id}/data/r2", get(r2_buckets))
-        .route("/v2/projects/{id}/data/r2/{bucket}", get(r2_list))
+        .route("/api/v1/projects/{id}/data/r2", get(r2_buckets))
+        .route("/api/v1/projects/{id}/data/r2/{bucket}", get(r2_list))
         .route(
-            "/v2/projects/{id}/data/r2/{bucket}/object",
+            "/api/v1/projects/{id}/data/r2/{bucket}/object",
             get(r2_file).put(r2_upload),
         )
-        .route("/v2/projects/{id}/data/r2/{bucket}/object/raw", get(r2_raw))
-        .route("/v2/projects/{id}/data/r2/{bucket}/delete", post(r2_delete))
-        .route("/v2/projects/{id}/data/do", get(do_classes))
-        .route("/v2/projects/{id}/data/do/{class}", get(do_instances))
-        .route("/v2/usage", get(usage_page))
+        .route(
+            "/api/v1/projects/{id}/data/r2/{bucket}/object/raw",
+            get(r2_raw),
+        )
+        .route(
+            "/api/v1/projects/{id}/data/r2/{bucket}/delete",
+            post(r2_delete),
+        )
+        .route("/api/v1/projects/{id}/data/do", get(do_classes))
+        .route("/api/v1/projects/{id}/data/do/{class}", get(do_instances))
+        .route("/api/v1/usage", get(usage_page))
         .route("/stub-archive/{id}/{sha}", get(archive_bytes))
         .route("/stub-object/{snap}", get(object_bytes))
         .fallback(not_found_json)

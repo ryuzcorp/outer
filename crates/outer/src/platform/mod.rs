@@ -3,7 +3,7 @@
 //! [`Platform`] names one method per effect cluster, starting with the
 //! lifecycle methods (`create`/`list`/`delete` project,
 //! [`Platform::mint_grant`] with caching). [`noite`] talks to the hosted
-//! Noite `/v2` API; it is the only backend. Call sites go through
+//! Noite `/api/v1` API; it is the only backend. Call sites go through
 //! [`backend_for`], which refuses a native row or a missing client
 //! instead of falling back to a local implementation.
 
@@ -396,7 +396,7 @@ impl PlatformError {
 /// `async fn`) so the `Send` bound is explicit: the lint `async_fn_in_trait`
 /// is deny-by-default under this repo's clippy flags.
 pub trait Platform: Send + Sync {
-    /// Create the project (Noite: `POST /v2/projects` with the labels
+    /// Create the project (Noite: `POST /api/v1/projects` with the labels
     /// `outer.owner`/`outer.app` and an idempotency key, so a retry after
     /// a crash returns the same project instead of a second one). The
     /// returned `app_id` starts empty: [`provision_dogfood_project`] patches
@@ -405,7 +405,7 @@ pub trait Platform: Send + Sync {
         &self,
         req: CreateProject<'_>,
     ) -> impl Future<Output = Result<ProjectRef, PlatformError>> + Send;
-    /// Projects visible to `owner_id` (Noite: `GET /v2/projects` filtered
+    /// Projects visible to `owner_id` (Noite: `GET /api/v1/projects` filtered
     /// by the `outer.owner` label). Each entry's `app_id` is the hosted
     /// `outer.app` label, falling back to the hosted project id when the
     /// label is missing (see [`ProjectRef`]).
@@ -414,7 +414,7 @@ pub trait Platform: Send + Sync {
         owner_id: &str,
     ) -> impl Future<Output = Result<Vec<ProjectRef>, PlatformError>> + Send;
     /// Delete the project and everything under it (Noite: `DELETE
-    /// /v2/projects/{id}` stops fleets, purges git/data/domains/cache).
+    /// /api/v1/projects/{id}` stops fleets, purges git/data/domains/cache).
     fn delete_project(
         &self,
         project: &ProjectRef,
@@ -1267,28 +1267,29 @@ mod tests {
                     let request_line = String::from_utf8_lossy(&head);
                     let mut request_line = request_line.lines();
                     let first = request_line.next().unwrap_or("");
-                    let (status, body) = if first.starts_with("POST /v2/grants") {
+                    let (status, body) = if first.starts_with("POST /api/v1/grants") {
                         (
                             201u16,
                             "{\"bearer\":\"stub-bearer\",\"grantId\":\"g-1\",\"expiresAt\":\"2030-01-01T00:00:00Z\"}",
                         )
-                    } else if first.starts_with("GET /v2/projects/h-1/limits") {
+                    } else if first.starts_with("GET /api/v1/projects/h-1/limits") {
                         // Already reconciled with the Free/unlisted plan, so
                         // provisioning does not write twice (slice 4).
                         (
                             200u16,
                             "{\"monthlyCap\":0,\"logRetentionDays\":1,\"backupsKeep\":3,\"sleepAfterS\":900,\"indexPolicy\":\"noindex\"}",
                         )
-                    } else if first.starts_with("POST /v2/projects") {
+                    } else if first.starts_with("POST /api/v1/projects") {
                         (
                             201u16,
                             "{\"id\":\"h-1\",\"slug\":\"groceries\",\"labels\":{}}",
                         )
-                    } else if first.starts_with("GET /v2/projects/") && first.contains("/env ") {
+                    } else if first.starts_with("GET /api/v1/projects/") && first.contains("/env ")
+                    {
                         (200u16, hosted_env)
-                    } else if first.starts_with("PATCH /v2/projects/") {
+                    } else if first.starts_with("PATCH /api/v1/projects/") {
                         (200u16, "{}")
-                    } else if first.starts_with("DELETE /v2/projects/") {
+                    } else if first.starts_with("DELETE /api/v1/projects/") {
                         let id = first
                             .split_whitespace()
                             .nth(1)

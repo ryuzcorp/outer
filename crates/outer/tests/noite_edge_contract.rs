@@ -843,7 +843,7 @@ impl Fixture {
         let res = self
             .client
             .put(format!(
-                "{}/v2/projects/{}/state",
+                "{}/api/v1/projects/{}/state",
                 self.noite_api.trim_end_matches('/'),
                 self.project_id
             ))
@@ -889,7 +889,7 @@ impl Fixture {
         let api = self.noite_api.trim_end_matches('/');
         let res = self
             .client
-            .post(format!("{api}/v2/grants"))
+            .post(format!("{api}/api/v1/grants"))
             .bearer_auth(service.trim())
             .json(&serde_json::json!({
                 "projectId": self.project_id,
@@ -913,7 +913,7 @@ impl Fixture {
         let mut result: serde_json::Value = self
             .client
             .get(format!(
-                "{}/v2/projects/{}/errors?source=browser",
+                "{}/api/v1/projects/{}/errors?source=browser",
                 self.noite_api.trim_end_matches('/'),
                 self.project_id
             ))
@@ -934,7 +934,7 @@ impl Fixture {
         let settings: serde_json::Value = self
             .client
             .patch(format!(
-                "{}/v2/projects/{}/settings",
+                "{}/api/v1/projects/{}/settings",
                 self.noite_api.trim_end_matches('/'),
                 self.project_id
             ))
@@ -984,7 +984,10 @@ impl Fixture {
         }
         let res = self
             .client
-            .post(format!("{api}/v2/projects/{}/look-tokens", self.project_id))
+            .post(format!(
+                "{api}/api/v1/projects/{}/look-tokens",
+                self.project_id
+            ))
             .bearer_auth(bearer)
             .json(&mint)
             .send()
@@ -1060,14 +1063,17 @@ fn bounded_header(headers: &reqwest::header::HeaderMap, name: &str) -> Option<St
         .map(|value| value.chars().take(120).collect())
 }
 
-/// The instance's projects from Noite's own `/v2/projects`, through the
+/// The instance's projects from Noite's own `/api/v1/projects`, through the
 /// fixture service grant. The bootstrap-only app lane uses this to prove it
 /// starts and ends with no projects besides the one product row it creates.
 async fn noite_projects(f: &Fixture) -> Vec<serde_json::Value> {
     let bearer = std::fs::read_to_string(&f.grant_file).expect("fixture grant file");
     let res = f
         .client
-        .get(format!("{}/v2/projects", f.noite_api.trim_end_matches('/')))
+        .get(format!(
+            "{}/api/v1/projects",
+            f.noite_api.trim_end_matches('/')
+        ))
         .bearer_auth(bearer.trim())
         .send()
         .await

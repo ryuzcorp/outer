@@ -1236,7 +1236,7 @@ mod hosted_storage_tests {
             "resumeCursor": "ticker-cursor"
         });
         let app = axum::Router::new().route(
-            "/v2/usage",
+            "/api/v1/usage",
             axum::routing::get(move |uri: axum::http::Uri| {
                 let hit = hit_seen.clone();
                 let page = page.clone();

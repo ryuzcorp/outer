@@ -3,7 +3,7 @@
 # deploy/noite.compose.yaml pin (stack spec §4.1/§4.4). Boots the pinned
 # stack on a fresh rootful CI host with exclusive `inet noite`, creates
 # exactly one disposable synthetic Worker/D1 project through the ordinary
-# /v2 path with least-scope short-lived grants, deploys it (no public
+# /api/v1 path with least-scope short-lived grants, deploys it (no public
 # route), inspects the fleet's real listeners, proves the release command's
 # actually issued scoped key round-trips its own prefix, then deletes the
 # project and disables the principal (which atomically revokes every grant
@@ -321,10 +321,10 @@ readiness_gate() {
 
   local code
   code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-    http://127.0.0.1:8080/v2/projects)
+    http://127.0.0.1:8080/api/v1/projects)
   case "$code" in
     401 | 403) ;;
-    *) die "unauthenticated /v2/projects answered $code" ;;
+    *) die "unauthenticated /api/v1/projects answered $code" ;;
   esac
 }
 
@@ -461,8 +461,8 @@ seed_project() {
 
 assert_one_project() {
   local code count listed
-  code=$(api GET /v2/projects "$scratch/projects.json")
-  [ "$code" = 200 ] || die "GET /v2/projects answered $code"
+  code=$(api GET /api/v1/projects "$scratch/projects.json")
+  [ "$code" = 200 ] || die "GET /api/v1/projects answered $code"
   count=$(jq -r '.projects | length' "$scratch/projects.json")
   [ "$count" = 1 ] || die "canary created $count projects, expected exactly one"
   listed=$(jq -r '.projects[0].id' "$scratch/projects.json")
@@ -471,7 +471,7 @@ assert_one_project() {
 
 scoped_key_gate() {
   local code log_text expected line
-  code=$(api GET "/v2/projects/$project_id/deployments/$deploy_id/log" "$scratch/deploy-log.json")
+  code=$(api GET "/api/v1/projects/$project_id/deployments/$deploy_id/log" "$scratch/deploy-log.json")
   [ "$code" = 200 ] || die "deployment log answered $code"
   log_text=$(jq -r '.log // empty' "$scratch/deploy-log.json")
   expected="canary-release: prefix=fleets/$slug own-roundtrip=ok root-list=denied"
@@ -597,14 +597,14 @@ serve_gate() {
 
 delete_project() {
   local code
-  code=$(cleanup_api DELETE "/v2/projects/$project_id" "$scratch/delete.json")
+  code=$(cleanup_api DELETE "/api/v1/projects/$project_id" "$scratch/delete.json")
   case "$code" in
     202 | 204) ;;
     *) die "project delete answered $code" ;;
   esac
   project_delete_done=1
   for _ in $(seq 1 60); do
-    code=$(cleanup_api GET "/v2/projects/$project_id" "$scratch/gone.json")
+    code=$(cleanup_api GET "/api/v1/projects/$project_id" "$scratch/gone.json")
     [ "$code" = 404 ] && return
     sleep 2
   done
@@ -683,7 +683,7 @@ disable_owned_principal() {
     return 1
   fi
   auth_code=$(curl -sS --max-time 10 --config "$scratch/auth.curl" \
-    -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v2/projects 2>/dev/null || true)
+    -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/v1/projects 2>/dev/null || true)
   case "$auth_code" in
     401 | 403) ;;
     *) log "FAILED: disabled principal bearer still authenticates ($auth_code)"; return 1 ;;
@@ -772,13 +772,13 @@ cleanup_owned() {
           log 'cleanup: could not mint a fresh cleanup grant; using the feature grant if still valid'
       fi
       local code code2
-      code=$(cleanup_api DELETE "/v2/projects/$project_id" "$scratch/delete.json" 2>/dev/null || true)
+      code=$(cleanup_api DELETE "/api/v1/projects/$project_id" "$scratch/delete.json" 2>/dev/null || true)
       case "$code" in
         202 | 204) project_delete_done=1 ;;
         *) log "cleanup: project delete answered ${code:-nothing}"; failed=1 ;;
       esac
       for _ in $(seq 1 60); do
-        code2=$(cleanup_api GET "/v2/projects/$project_id" "$scratch/gone.json" 2>/dev/null || true)
+        code2=$(cleanup_api GET "/api/v1/projects/$project_id" "$scratch/gone.json" 2>/dev/null || true)
         [ "$code2" = 404 ] && break
         sleep 2
       done

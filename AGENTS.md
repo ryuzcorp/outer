@@ -77,7 +77,7 @@ fixture first, then the adapter.
 | `crates/outer/src/db/`, `crates/outer/migrations/` | SQLite pool and append-only migrations (never edit a shipped migration; names are `NNNN_snake_case.sql` in one contiguous `0001..N` sequence, enforced by `scripts/check-migrations.sh` in CI) |
 | `crates/outer/src/http/` | Axum router: operator probes on the platform host, console on the platform host, hosted-app proxy fallback (forwards to Noite's loopback edge) for app hosts |
 | `crates/outer/src/store/` | `Store` (R2 over S3, or in-memory) and the SQLite snapshot to the bucket |
-| `crates/outer/src/platform/` | The Noite backend: `/v2` client, hosted commits/deploys/data, `platform/git/` (each app's repo: a bucket WAL (tip bundle + `MANIFEST.json`) and worktree-free commits), edge authorization + connector, publish gate, policy/usage/observe adapters. Native dispatch refuses legacy rows |
+| `crates/outer/src/platform/` | The Noite backend: `/api/v1` client, hosted commits/deploys/data, `platform/git/` (each app's repo: a bucket WAL (tip bundle + `MANIFEST.json`) and worktree-free commits), edge authorization + connector, publish gate, policy/usage/observe adapters. Native dispatch refuses legacy rows |
 | `e2e/noite-*.compose.yml`, `e2e/noite-*.sh`, `crates/outer/tests/noite_*.rs` | Hosted contract fixtures and `#[ignore]`d live probes (see "Hosted Noite contract gates" above) |
 | `deploy/noite.compose.yaml` | The co-located hosted Noite (headless, loopback) pinned for prod; `deploy/compose.yaml` is Outer + the non-root edge connector |
 ## Rules

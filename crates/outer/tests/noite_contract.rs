@@ -173,7 +173,7 @@ async fn grant_cache_mints_once_per_action() {
     let api =
         std::env::var("OUTER_NOITE_API").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
     let res = reqwest::Client::new()
-        .get(format!("{api}/v2/projects/{id}"))
+        .get(format!("{api}/api/v1/projects/{id}"))
         .bearer_auth(&raw.bearer)
         .send()
         .await
@@ -220,7 +220,7 @@ async fn scope_refusals_sandbox_and_grant_mint() {
     let api =
         std::env::var("OUTER_NOITE_API").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
     let res = reqwest::Client::new()
-        .post(format!("{api}/v2/grants"))
+        .post(format!("{api}/api/v1/grants"))
         .bearer_auth(&scoped.bearer)
         .json(&serde_json::json!({
             "projectId": id,
@@ -290,7 +290,7 @@ async fn recreate_after_delete_mints_a_fresh_project() {
     let api =
         std::env::var("OUTER_NOITE_API").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
     let res = reqwest::Client::new()
-        .get(format!("{api}/v2/projects/{second_id}"))
+        .get(format!("{api}/api/v1/projects/{second_id}"))
         .bearer_auth(
             std::fs::read_to_string(
                 std::env::var("OUTER_NOITE_GRANT_FILE").expect("grant file env"),
@@ -345,7 +345,7 @@ async fn seed_commit(
         .collect();
     let res = reqwest::Client::new()
         .post(format!(
-            "{}/v2/projects/{}/commits",
+            "{}/api/v1/projects/{}/commits",
             api_base(),
             project_id(project)
         ))
@@ -625,7 +625,7 @@ async fn archive_mints_deploy_and_answers_presigned_url() {
         .expect("read mint failed");
     let res = reqwest::Client::new()
         .post(format!(
-            "{}/v2/projects/{}/archives",
+            "{}/api/v1/projects/{}/archives",
             api_base(),
             project_id(&project)
         ))
@@ -697,7 +697,7 @@ async fn data_scopes_gate_reads_writes_and_cross_project() {
 
     // Read route: the read grant passes and an undeployed project answers an
     // empty list (never a 404 oracle).
-    let res = raw_get(&format!("/v2/projects/{id_a}/data/d1"), &read_a.bearer).await;
+    let res = raw_get(&format!("/api/v1/projects/{id_a}/data/d1"), &read_a.bearer).await;
     assert_eq!(res.status().as_u16(), 200, "data/d1 read refused");
     let body: serde_json::Value = res.json().await.expect("data/d1 body");
     assert_eq!(
@@ -707,12 +707,12 @@ async fn data_scopes_gate_reads_writes_and_cross_project() {
     );
 
     // A write-only grant cannot read.
-    let res = raw_get(&format!("/v2/projects/{id_a}/data/d1"), &write_a.bearer).await;
+    let res = raw_get(&format!("/api/v1/projects/{id_a}/data/d1"), &write_a.bearer).await;
     assert_eq!(res.status().as_u16(), 403, "write grant read was not 403");
 
     // A read-only grant cannot mutate: snapshot create is the cheapest write.
     let res = raw_post(
-        &format!("/v2/projects/{id_a}/data/d1/demo/snapshots"),
+        &format!("/api/v1/projects/{id_a}/data/d1/demo/snapshots"),
         &read_a.bearer,
         serde_json::json!({}),
     )
@@ -725,7 +725,7 @@ async fn data_scopes_gate_reads_writes_and_cross_project() {
 
     // The raw query is a write in Noite's table: 403 for a read grant...
     let res = raw_post(
-        &format!("/v2/projects/{id_a}/data/d1/demo/query"),
+        &format!("/api/v1/projects/{id_a}/data/d1/demo/query"),
         &read_a.bearer,
         serde_json::json!({"sql": "SELECT 1 AS n", "maxRows": 5}),
     )
@@ -737,7 +737,7 @@ async fn data_scopes_gate_reads_writes_and_cross_project() {
     );
     // ...and a write grant reaches the route (404: the project has no deploy).
     let res = raw_post(
-        &format!("/v2/projects/{id_a}/data/d1/demo/query"),
+        &format!("/api/v1/projects/{id_a}/data/d1/demo/query"),
         &write_a.bearer,
         serde_json::json!({"sql": "SELECT 1 AS n", "maxRows": 5}),
     )
@@ -749,7 +749,7 @@ async fn data_scopes_gate_reads_writes_and_cross_project() {
     );
 
     // Project scoping: a grant for B cannot address A's data.
-    let res = raw_get(&format!("/v2/projects/{id_a}/data/d1"), &read_b.bearer).await;
+    let res = raw_get(&format!("/api/v1/projects/{id_a}/data/d1"), &read_b.bearer).await;
     assert_eq!(
         res.status().as_u16(),
         403,
@@ -1520,7 +1520,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         .expect("pin mint failed");
     let res = reqwest::Client::new()
         .post(format!(
-            "{}/v2/projects/{}/commits",
+            "{}/api/v1/projects/{}/commits",
             api_base(),
             project_id(&project)
         ))

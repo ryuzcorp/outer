@@ -18,7 +18,7 @@ Never float the tag. A pin bump requires review and the host checks below.
 
 | Plane | Bind | Exposure |
 |---|---|---|
-| Runner `/v2` API | `127.0.0.1:8080` | host loopback only; outer-vps has no inbound ports |
+| Runner `/api/v1` API | `127.0.0.1:8080` | host loopback only; outer-vps has no inbound ports |
 | Noite edge (tenant Host routing) | `127.0.0.1:8091` | loopback; only the trusted uids may dial it |
 | Bundled RustFS S3 | `127.0.0.1:9000` | loopback; no console |
 | Caddy admin | `127.0.0.1:2019` | loopback, fixed by Noite's render; trusted-host control surface |
@@ -229,7 +229,7 @@ bridge/private namespace or a Noite-to-itself comparison fails this gate;
      -f /srv/outer-noite/noite.compose.yaml)
    "${compose[@]}" exec -T noite \
      curl -s -o /dev/null -w '%{http_code}\n' \
-     http://127.0.0.1:8080/v2/projects
+     http://127.0.0.1:8080/api/v1/projects
    ```
    Expect `401` (or a policy `403`), never a project list. Do not print or
    create a test bearer for this check.
@@ -283,7 +283,7 @@ unset bearer
 ```
 
 Use that bearer only for the canary's project create/delete. For the normal
-app path, mint a project grant with `POST /v2/grants`
+app path, mint a project grant with `POST /api/v1/grants`
 (`{"projectId":"<id>","scopes":["project:read","project:deploy"],"ttlSecs":900,"label":"noite-canary"}`),
 write the answer to `/srv/outer-noite/canary-project-grant.json` (0600), and
 keep its `grantId` as `project_grant_id` for cleanup. Never print either
@@ -391,7 +391,7 @@ old image was booted with `network_mode: service:rustfs` instead of
 showed only `127.0.0.1:8080`, `:8091`, `:9000`, `:2019`; the nft chain began
 with the trusted accept then the global reject; uid `1001` connected to the
 edge while uid `300000` was refused at `:8091`/`:8080`; unauthenticated
-`/v2/projects` was `401`; `HostConfig.PortBindings` was `{}`; and `down -v`
+`/api/v1/projects` was `401`; `HostConfig.PortBindings` was `{}`; and `down -v`
 left no leftovers. That run had no tenant fleet and no host public IP, so it
 never proved fleet bind safety and it is **not** evidence for `8c5e3c0`.
 
@@ -435,7 +435,7 @@ the check.
 At minimum, with a disposable project and a short-lived grant:
 
 1. Mint a service/project grant through the admin socket as in
-   `deploy/NOITE.md`, then call an authenticated `/v2` route (for example a
+   `deploy/NOITE.md`, then call an authenticated `/api/v1` route (for example a
    project create/list) and get the expected success, not `401`/`403`.
 2. Confirm the project's scoped key mints with its allowed prefix and a
    cross-prefix read is denied; `/ready`'s provider label is not this proof.

@@ -1,6 +1,6 @@
-//! The hosted Noite backend (stack spec §4): `POST /v2/projects`,
-//! label-filtered `GET /v2/projects`, `DELETE /v2/projects/{id}` and
-//! `POST /v2/grants`, all against the loopback API with the long-lived
+//! The hosted Noite backend (stack spec §4): `POST /api/v1/projects`,
+//! label-filtered `GET /api/v1/projects`, `DELETE /api/v1/projects/{id}` and
+//! `POST /api/v1/grants`, all against the loopback API with the long-lived
 //! service grant. The bearer travels in the `Authorization` header only:
 //! it is never logged, never appears in errors, and [`NoitePlatform`]
 //! redacts it from `Debug`.
@@ -33,7 +33,7 @@ const GRANT_CACHE_MARGIN_SECS: u64 = 30;
 /// One user action, one label: the audit trail names what the grant was for.
 const LABEL_MAX_BYTES: usize = 64;
 
-/// What scopes a minted grant may carry is Noite's call (`/v2` refuses the
+/// What scopes a minted grant may carry is Noite's call (`/api/v1` refuses the
 /// rest); the client only forwards the caller's list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GrantKey {
@@ -123,7 +123,7 @@ struct CreateProjectBody {
     idempotency_key: String,
 }
 
-/// `POST /v2/projects` with an explicit initial state: the operator move
+/// `POST /api/v1/projects` with an explicit initial state: the operator move
 /// creates the destination `held` in the same transaction as the row, so no
 /// window exists where it could be `active` (and importable never).
 #[derive(Debug, Serialize)]
@@ -308,7 +308,7 @@ struct NoiteAuthor {
     email: String,
 }
 
-/// `POST /v2/projects/{id}/commits`: direct writes land on main, draft
+/// `POST /api/v1/projects/{id}/commits`: direct writes land on main, draft
 /// writes land on `refs/drafts/<draft>`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -569,7 +569,7 @@ fn seed_tree<'a>(
     })
 }
 
-/// The hosted Noite client: loopback `/v2` with the service grant.
+/// The hosted Noite client: loopback `/api/v1` with the service grant.
 /// Build once from [`crate::config::NoiteConfig`]; share by reference.
 /// Clone shares the grant cache and the per-key mint locks (one mint budget
 /// per client).
@@ -687,7 +687,7 @@ impl NoitePlatform {
     }
 
     /// The loopback base URL: the data adapter (sibling module) builds its
-    /// own `/v2` requests against the same client and base.
+    /// own `/api/v1` requests against the same client and base.
     pub(crate) fn api_base(&self) -> &str {
         &self.api_base
     }
@@ -753,7 +753,7 @@ impl NoitePlatform {
         project_id: &str,
         set: HashMap<String, String>,
     ) -> Result<(), PlatformError> {
-        let url = format!("{}/v2/projects/{project_id}/labels", self.api_base);
+        let url = format!("{}/api/v1/projects/{project_id}/labels", self.api_base);
         let res = self
             .client
             .patch(&url)
@@ -778,7 +778,7 @@ impl NoitePlatform {
         slug: &str,
         name: &str,
     ) -> Result<ProjectRef, PlatformError> {
-        let url = format!("{}/v2/projects", self.api_base);
+        let url = format!("{}/api/v1/projects", self.api_base);
         let labels = std::collections::BTreeMap::from([
             ("outer.owner".to_string(), owner_id.to_string()),
             ("outer.app".to_string(), app_id.to_string()),
@@ -812,7 +812,7 @@ impl NoitePlatform {
     }
 
     /// Projects carrying one `key=value` label, exactly as `GET
-    /// /v2/projects?label=` answers. Used to recover a destination created by
+    /// /api/v1/projects?label=` answers. Used to recover a destination created by
     /// this operation before its id reached the journal.
     pub async fn projects_by_label(&self, label: &str) -> Result<Vec<ProjectRef>, PlatformError> {
         Ok(self
@@ -874,7 +874,7 @@ impl NoitePlatform {
         Ok(())
     }
 
-    /// `POST /v2/projects/{id}/transfer/import` with a project `deploy`
+    /// `POST /api/v1/projects/{id}/transfer/import` with a project `deploy`
     /// grant. The runner detaches the install, so a timeout is not a failure:
     /// callers replay the same key and body until the stored receipt returns.
     pub async fn import_artifact(
@@ -884,7 +884,7 @@ impl NoitePlatform {
         body: &crate::platform::artifact::ImportRequest,
     ) -> Result<crate::platform::artifact::ImportReceipt, PlatformError> {
         let url = format!(
-            "{}/v2/projects/{}/transfer/import",
+            "{}/api/v1/projects/{}/transfer/import",
             self.api_base, project_id
         );
         let res = self
@@ -907,7 +907,7 @@ impl NoitePlatform {
         let encoded: String =
             percent_encoding::utf8_percent_encode(label, percent_encoding::NON_ALPHANUMERIC)
                 .to_string();
-        let url = format!("{}/v2/projects?label={encoded}", self.api_base);
+        let url = format!("{}/api/v1/projects?label={encoded}", self.api_base);
         let res = self
             .client
             .get(&url)
@@ -923,7 +923,7 @@ impl NoitePlatform {
         Ok(page.projects)
     }
 
-    /// The raw mint: `POST /v2/grants` with no cache. The cached path is
+    /// The raw mint: `POST /api/v1/grants` with no cache. The cached path is
     /// the [`Platform::mint_grant`] impl below; tests and probes that must
     /// observe the server use this one.
     pub async fn mint_grant_uncached(
@@ -932,7 +932,7 @@ impl NoitePlatform {
         scopes: &[&str],
         label: &str,
     ) -> Result<ProjectGrant, PlatformError> {
-        let url = format!("{}/v2/grants", self.api_base);
+        let url = format!("{}/api/v1/grants", self.api_base);
         let body = MintGrantBody {
             project_id: project_id.to_string(),
             scopes: scopes.iter().map(ToString::to_string).collect(),
@@ -984,7 +984,7 @@ impl NoitePlatform {
         self.mint_grant(&owned, &["project:read"], label).await
     }
 
-    /// `GET` one `/v2` path with a project bearer, decoding the JSON body.
+    /// `GET` one `/api/v1` path with a project bearer, decoding the JSON body.
     /// Query pairs are appended verbatim (callers encode values); the
     /// bearer travels in the header only, never in the URL.
     async fn get_json<T: serde::de::DeserializeOwned>(
@@ -1066,7 +1066,7 @@ impl NoitePlatform {
         self.mint_grant(&owned, &["project:preview"], label).await
     }
 
-    /// `POST` one `/v2` path with a project bearer, decoding the JSON
+    /// `POST` one `/api/v1` path with a project bearer, decoding the JSON
     /// body. The bearer travels in the header only, never in the URL.
     async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
         &self,
@@ -1135,7 +1135,7 @@ impl NoitePlatform {
         if let Some(reference) = reference.as_deref() {
             query.push(("ref", reference));
         }
-        let path = format!("/v2/projects/{id}/tree");
+        let path = format!("/api/v1/projects/{id}/tree");
         match self
             .get_json::<NoiteTree>(&path, &query, &grant.bearer)
             .await
@@ -1456,7 +1456,7 @@ impl std::fmt::Debug for NoitePlatform {
 
 impl Platform for NoitePlatform {
     async fn create_project(&self, req: CreateProject<'_>) -> Result<ProjectRef, PlatformError> {
-        let url = format!("{}/v2/projects", self.api_base);
+        let url = format!("{}/api/v1/projects", self.api_base);
         let body = CreateProjectBody {
             slug: req.slug.to_string(),
             name: req.name.unwrap_or(req.slug).to_string(),
@@ -1510,7 +1510,7 @@ impl Platform for NoitePlatform {
                 project.slug
             )));
         };
-        let url = format!("{}/v2/projects/{id}", self.api_base);
+        let url = format!("{}/api/v1/projects/{id}", self.api_base);
         let res = self
             .client
             .delete(&url)
@@ -1601,7 +1601,7 @@ impl Platform for NoitePlatform {
         if let Some(pr) = pr.as_deref() {
             query.push(("prefix", pr));
         }
-        let path = format!("/v2/projects/{id}/tree");
+        let path = format!("/api/v1/projects/{id}/tree");
         let tree: NoiteTree = self.get_json(&path, &query, &grant.bearer).await?;
         Ok(TreeListing {
             sha: tree.sha,
@@ -1631,7 +1631,7 @@ impl Platform for NoitePlatform {
         if let Some(reference) = reference.as_deref() {
             query.push(("ref", reference));
         }
-        let route = format!("/v2/projects/{id}/files/{}", Self::encode_path(path));
+        let route = format!("/api/v1/projects/{id}/files/{}", Self::encode_path(path));
         let blob: NoiteBlob = self.get_json(&route, &query, &grant.bearer).await?;
         Ok(FileContent {
             sha: blob.sha,
@@ -1678,7 +1678,7 @@ impl Platform for NoitePlatform {
         }
         params.push_str(&format!("&limit={}", opts.limit.min(200)));
         raw.push_str(&params);
-        let url = format!("{}/v2/projects/{id}/search?{raw}", self.api_base);
+        let url = format!("{}/api/v1/projects/{id}/search?{raw}", self.api_base);
         let res = self
             .client
             .get(&url)
@@ -1727,7 +1727,7 @@ impl Platform for NoitePlatform {
         }
         query.push(("skip", &skip_s));
         query.push(("limit", &limit_s));
-        let route = format!("/v2/projects/{id}/history");
+        let route = format!("/api/v1/projects/{id}/history");
         let log: NoiteLog = self.get_json(&route, &query, &grant.bearer).await?;
         // The shared cursor is `skip + entries.len()`, like the local
         // reader: a null `nextSkip` (last page) lands on the same value.
@@ -1764,7 +1764,7 @@ impl Platform for NoitePlatform {
         let _ = paths;
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
-        let route = format!("/v2/projects/{id}/commits/{}", Self::encode(sha));
+        let route = format!("/api/v1/projects/{id}/commits/{}", Self::encode(sha));
         let detail: NoiteCommitDetail = self.get_json(&route, &[], &grant.bearer).await?;
         // Noite splits `%B` into `subject` + `body`; the local reader keeps
         // the whole trimmed body as the message, so rejoin them the way git
@@ -1803,7 +1803,7 @@ impl Platform for NoitePlatform {
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
         let (base_e, head_e) = (Self::encode(base), Self::encode(head));
-        let route = format!("/v2/projects/{id}/diff");
+        let route = format!("/api/v1/projects/{id}/diff");
         let query = [("base", base_e.as_str()), ("head", head_e.as_str())];
         let compared: NoiteCompare = self.get_json(&route, &query, &grant.bearer).await?;
         Ok(DiffResult {
@@ -1830,7 +1830,7 @@ impl Platform for NoitePlatform {
             noite_project_id: Some(id.to_string()),
         };
         let grant = self.mint_grant(&owned, &["project:deploy"], label).await?;
-        let url = format!("{}/v2/projects/{id}/archives", self.api_base);
+        let url = format!("{}/api/v1/projects/{id}/archives", self.api_base);
         let res = self
             .client
             .post(&url)
@@ -1881,7 +1881,11 @@ impl Platform for NoitePlatform {
             idempotency_key: Some(req.idempotency_key),
         };
         let created: NoiteCommitCreated = self
-            .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
+            .post_json(
+                &format!("/api/v1/projects/{id}/commits"),
+                &grant.bearer,
+                &body,
+            )
             .await?;
         // Noite commits skip the local formatter: nothing is rewritten and
         // nothing is skipped.
@@ -1916,7 +1920,7 @@ impl Platform for NoitePlatform {
         let log: NoiteDeploymentLog = self
             .get_json(
                 &format!(
-                    "/v2/projects/{id}/deployments/{}/log",
+                    "/api/v1/projects/{id}/deployments/{}/log",
                     Self::encode(deploy_id)
                 ),
                 &[],
@@ -1940,7 +1944,11 @@ impl Platform for NoitePlatform {
         let grant = self.deploy_grant(project, label).await?;
         let body = serde_json::json!({ "sha": sha });
         let restored: NoiteRollback = self
-            .post_json(&format!("/v2/projects/{id}/rollback"), &grant.bearer, &body)
+            .post_json(
+                &format!("/api/v1/projects/{id}/rollback"),
+                &grant.bearer,
+                &body,
+            )
             .await?;
         Ok(RollbackResult {
             sha: restored.sha,
@@ -1998,7 +2006,11 @@ impl NoitePlatform {
             idempotency_key: Some(req.idempotency_key.clone()),
         };
         let created: NoiteCommitCreated = self
-            .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
+            .post_json(
+                &format!("/api/v1/projects/{id}/commits"),
+                &grant.bearer,
+                &body,
+            )
             .await?;
         Ok(CommitResult {
             sha: created.sha,
@@ -2043,7 +2055,11 @@ impl NoitePlatform {
             idempotency_key: Some(key.to_string()),
         };
         let created: NoiteCommitCreated = self
-            .post_json(&format!("/v2/projects/{id}/commits"), &grant.bearer, &body)
+            .post_json(
+                &format!("/api/v1/projects/{id}/commits"),
+                &grant.bearer,
+                &body,
+            )
             .await?;
         Ok(CommitResult {
             sha: created.sha,
@@ -2071,7 +2087,11 @@ impl NoitePlatform {
             idempotency_key: Some(key.to_string()),
         };
         let promoted: NoitePromoted = self
-            .post_json(&format!("/v2/projects/{id}/promote"), &grant.bearer, &body)
+            .post_json(
+                &format!("/api/v1/projects/{id}/promote"),
+                &grant.bearer,
+                &body,
+            )
             .await?;
         Ok(promoted.sha)
     }
@@ -2094,7 +2114,7 @@ impl NoitePlatform {
         };
         let attempt: NoiteAttempt = self
             .post_json(
-                &format!("/v2/projects/{id}/deployments"),
+                &format!("/api/v1/projects/{id}/deployments"),
                 &grant.bearer,
                 &body,
             )
@@ -2114,7 +2134,10 @@ impl NoitePlatform {
         let grant = self.read_grant(project, label).await?;
         let attempt: NoiteAttempt = self
             .get_json(
-                &format!("/v2/projects/{id}/deployments/{}", Self::encode(deploy_id)),
+                &format!(
+                    "/api/v1/projects/{id}/deployments/{}",
+                    Self::encode(deploy_id)
+                ),
                 &[],
                 &grant.bearer,
             )
@@ -2178,7 +2201,7 @@ impl NoitePlatform {
         }
         let page: NoiteDeploymentPage = self
             .get_json(
-                &format!("/v2/projects/{id}/deployments"),
+                &format!("/api/v1/projects/{id}/deployments"),
                 &query,
                 &grant.bearer,
             )
@@ -2195,7 +2218,11 @@ impl NoitePlatform {
         let id = Self::hosted_id(project)?;
         let grant = self.read_grant(project, label).await?;
         let targets: Vec<NoiteTarget> = match self
-            .get_json(&format!("/v2/projects/{id}/targets"), &[], &grant.bearer)
+            .get_json(
+                &format!("/api/v1/projects/{id}/targets"),
+                &[],
+                &grant.bearer,
+            )
             .await
         {
             Ok(targets) => targets,
@@ -2294,7 +2321,10 @@ impl NoitePlatform {
         let grant = self.read_grant(project, label).await?;
         let attempt: NoiteAttempt = self
             .get_json(
-                &format!("/v2/projects/{id}/deployments/{}", Self::encode(deploy_id)),
+                &format!(
+                    "/api/v1/projects/{id}/deployments/{}",
+                    Self::encode(deploy_id)
+                ),
                 &[],
                 &grant.bearer,
             )
@@ -2386,7 +2416,11 @@ impl NoitePlatform {
         let grant = self.preview_grant(project, label).await?;
         let body = serde_json::json!({ "sourceRef": source_ref });
         let preview: NoitePreview = self
-            .post_json(&format!("/v2/projects/{id}/previews"), &grant.bearer, &body)
+            .post_json(
+                &format!("/api/v1/projects/{id}/previews"),
+                &grant.bearer,
+                &body,
+            )
             .await?;
         Ok(PreviewLaunch {
             target_id: preview.target.id,
@@ -2406,7 +2440,7 @@ impl NoitePlatform {
         let id = Self::hosted_id(project)?;
         let grant = self.preview_grant(project, label).await?;
         let url = format!(
-            "{}/v2/projects/{id}/previews/{}",
+            "{}/api/v1/projects/{id}/previews/{}",
             self.api_base,
             Self::encode(target_id)
         );
@@ -2437,8 +2471,12 @@ impl NoitePlatform {
         let id = Self::hosted_id(project)?.to_string();
         let grant = self.deploy_grant(project, label).await?;
         let body = serde_json::json!({ "ref": source_ref, "idempotencyKey": key });
-        self.post_json(&format!("/v2/projects/{id}/builds"), &grant.bearer, &body)
-            .await
+        self.post_json(
+            &format!("/api/v1/projects/{id}/builds"),
+            &grant.bearer,
+            &body,
+        )
+        .await
     }
 
     /// One build's status. `project:deploy` per the approved contract.
@@ -2451,7 +2489,7 @@ impl NoitePlatform {
         let id = Self::hosted_id(project)?;
         let grant = self.deploy_grant(project, label).await?;
         self.get_json(
-            &format!("/v2/projects/{id}/builds/{}", Self::encode(build_id)),
+            &format!("/api/v1/projects/{id}/builds/{}", Self::encode(build_id)),
             &[],
             &grant.bearer,
         )
@@ -2472,7 +2510,10 @@ impl NoitePlatform {
         let offset_s = offset.to_string();
         let page: NoiteBuildLog = self
             .get_json(
-                &format!("/v2/projects/{id}/builds/{}/log", Self::encode(build_id)),
+                &format!(
+                    "/api/v1/projects/{id}/builds/{}/log",
+                    Self::encode(build_id)
+                ),
                 &[("offset", offset_s.as_str())],
                 &grant.bearer,
             )
@@ -2491,7 +2532,7 @@ impl NoitePlatform {
         let id = Self::hosted_id(project)?;
         let grant = self.deploy_grant(project, label).await?;
         let url = format!(
-            "{}/v2/projects/{id}/drafts/{}",
+            "{}/api/v1/projects/{id}/drafts/{}",
             self.api_base,
             Self::encode(draft)
         );
@@ -2667,7 +2708,7 @@ mod tests {
     /// instead of hanging `cargo test --locked`.
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// Stub `/v2/grants` server for the mint tests: counts every request it
+    /// Stub `/api/v1/grants` server for the mint tests: counts every request it
     /// fully reads. When `hold` is set, each request first signals `arrived`
     /// and then parks on `release` before answering — the signal goes out
     /// *before* the wait, so the test's release can never fire while the
@@ -3224,18 +3265,18 @@ mod tests {
         let tree = format!(r#"{{"sha":"{sha}","files":[],"truncated":false}}"#);
         let (addr, seen, server) = spawn_route_stub(vec![
             (
-                "POST /v2/grants".to_string(),
+                "POST /api/v1/grants".to_string(),
                 200,
                 r#"{"bearer":"stub-bearer"}"#.to_string(),
             ),
             (
-                "GET /v2/projects/p-1/deployments".to_string(),
+                "GET /api/v1/projects/p-1/deployments".to_string(),
                 200,
                 format!(r#"{{"deployments":[{attempt}]}}"#),
             ),
-            ("GET /v2/projects/p-1/tree".to_string(), 200, tree),
+            ("GET /api/v1/projects/p-1/tree".to_string(), 200, tree),
             (
-                "POST /v2/projects/p-1/rollback".to_string(),
+                "POST /api/v1/projects/p-1/rollback".to_string(),
                 200,
                 format!(r#"{{"sha":"{sha}","id":"dep-9"}}"#),
             ),
@@ -3279,9 +3320,9 @@ mod tests {
         );
         let seen = seen.lock().await.join("\n");
         for route in [
-            "GET /v2/projects/p-1/deployments?limit=100 ",
-            "GET /v2/projects/p-1/tree?ref=refs%2Fdrafts%2Fd1 ",
-            "POST /v2/projects/p-1/rollback ",
+            "GET /api/v1/projects/p-1/deployments?limit=100 ",
+            "GET /api/v1/projects/p-1/tree?ref=refs%2Fdrafts%2Fd1 ",
+            "POST /api/v1/projects/p-1/rollback ",
         ] {
             assert!(seen.contains(route), "stub never saw {route}:\n{seen}");
         }
@@ -3311,17 +3352,17 @@ mod tests {
         );
         let (addr, seen, server) = spawn_route_stub(vec![
             (
-                "POST /v2/grants".to_string(),
+                "POST /api/v1/grants".to_string(),
                 200,
                 r#"{"bearer":"stub-bearer"}"#.to_string(),
             ),
             (
-                "GET /v2/projects/p-1/deployments".to_string(),
+                "GET /api/v1/projects/p-1/deployments".to_string(),
                 200,
                 page.clone(),
             ),
             (
-                "POST /v2/projects/p-1/deployments".to_string(),
+                "POST /api/v1/projects/p-1/deployments".to_string(),
                 200,
                 attempt("dep-new", &sha, "production", "queued"),
             ),
@@ -3346,7 +3387,7 @@ mod tests {
         );
         let seen_log = seen.lock().await.join("\n");
         assert!(
-            !seen_log.contains("POST /v2/projects/p-1/deployments "),
+            !seen_log.contains("POST /api/v1/projects/p-1/deployments "),
             "a joined deploy must not trigger: {seen_log}"
         );
 
@@ -3362,7 +3403,7 @@ mod tests {
         assert_eq!(triggered.deploy_id, "dep-new");
         let seen_log = seen.lock().await.join("\n");
         assert!(
-            seen_log.contains("POST /v2/projects/p-1/deployments "),
+            seen_log.contains("POST /api/v1/projects/p-1/deployments "),
             "a sha with no attempt must trigger one: {seen_log}"
         );
         server.abort();

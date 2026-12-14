@@ -1,7 +1,7 @@
 //! The platform **data** cluster (stack spec §4.7, adapter map §9.5):
 //! D1 reads/writes/raw queries, D1 snapshots (list/create/download/restore/
 //! delete), R2 browsing/upload/delete, Durable Object inspection, all over
-//! Noite's `/v2` project-data routes.
+//! Noite's `/api/v1` project-data routes.
 //!
 //! The module owns no dispatch: MCP tools and console handlers call it only
 //! for apps flagged `noite` (see [`backend`]) and keep their own plan guards
@@ -26,7 +26,7 @@ const READ: &[&str] = &["project:data:read"];
 /// The scope every mutation takes (including raw queries; see module docs).
 const WRITE: &[&str] = &["project:data:write"];
 
-/// Backstop for `/v2` JSON bodies: Noite caps these itself (raw query 256 KiB,
+/// Backstop for `/api/v1` JSON bodies: Noite caps these itself (raw query 256 KiB,
 /// rows 100 rows, preview text 256 KiB); a larger body means a broken or
 /// hostile peer, so the adapter stops before buffering it.
 const JSON_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -657,7 +657,7 @@ pub async fn d1_databases(
     label: &str,
 ) -> Result<Vec<String>, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/d1");
+    let path = format!("/api/v1/projects/{id}/data/d1");
     let res = get(noite, project, &path, &[], READ, label).await?;
     Ok(decode::<D1Databases>(res).await?.databases)
 }
@@ -669,7 +669,7 @@ pub async fn d1_tables(
     label: &str,
 ) -> Result<(String, Vec<D1Table>), PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/d1/{}/tables", encode(database));
+    let path = format!("/api/v1/projects/{id}/data/d1/{}/tables", encode(database));
     let res = get(noite, project, &path, &[], READ, label).await?;
     let wire: D1Tables = decode(res).await?;
     Ok((
@@ -693,7 +693,7 @@ pub async fn d1_schema(
 ) -> Result<D1TableSchema, PlatformError> {
     let id = hosted_id(project)?;
     let path = format!(
-        "/v2/projects/{id}/data/d1/{}/tables/{}/schema",
+        "/api/v1/projects/{id}/data/d1/{}/tables/{}/schema",
         encode(database),
         encode(table)
     );
@@ -768,7 +768,7 @@ pub async fn d1_rows(
 ) -> Result<D1Page, PlatformError> {
     let id = hosted_id(project)?;
     let path = format!(
-        "/v2/projects/{id}/data/d1/{}/tables/{}/rows",
+        "/api/v1/projects/{id}/data/d1/{}/tables/{}/rows",
         encode(database),
         encode(table)
     );
@@ -802,7 +802,7 @@ pub async fn d1_write(
     label: &str,
 ) -> Result<(), PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/d1/{}/write", encode(database));
+    let path = format!("/api/v1/projects/{id}/data/d1/{}/write", encode(database));
     let res = post_json(noite, project, &path, body, WRITE, label).await?;
     let _: MutationWire = decode(res).await?;
     Ok(())
@@ -822,7 +822,10 @@ pub async fn d1_delete_rows(
     label: &str,
 ) -> Result<u64, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/d1/{}/delete-rows", encode(database));
+    let path = format!(
+        "/api/v1/projects/{id}/data/d1/{}/delete-rows",
+        encode(database)
+    );
     let res = post_json(noite, project, &path, body, WRITE, label).await?;
     Ok(decode::<MutationWire>(res).await?.deleted)
 }
@@ -845,7 +848,7 @@ pub async fn d1_query(
     label: &str,
 ) -> Result<QueryPage, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/d1/{}/query", encode(database));
+    let path = format!("/api/v1/projects/{id}/data/d1/{}/query", encode(database));
     let res = post_json(
         noite,
         project,
@@ -869,7 +872,7 @@ pub async fn d1_query(
 
 fn snapshot_path(project: &ProjectRef, database: &str) -> Result<String, PlatformError> {
     Ok(format!(
-        "/v2/projects/{}/data/d1/{}/snapshots",
+        "/api/v1/projects/{}/data/d1/{}/snapshots",
         hosted_id(project)?,
         encode(database)
     ))
@@ -1013,7 +1016,7 @@ pub async fn r2_buckets(
     label: &str,
 ) -> Result<Vec<R2Bucket>, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/r2");
+    let path = format!("/api/v1/projects/{id}/data/r2");
     let res = get(noite, project, &path, &[], READ, label).await?;
     // Noite lists bucket names only (the deployed config's bucket_name); the
     // console's `binding` column has no separate source, so the name serves
@@ -1038,7 +1041,7 @@ pub async fn r2_list(
     label: &str,
 ) -> Result<R2Listing, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/r2/{}", encode(bucket));
+    let path = format!("/api/v1/projects/{id}/data/r2/{}", encode(bucket));
     let mut query = Vec::new();
     if let Some(prefix) = prefix {
         query.push(("prefix", encode(prefix)));
@@ -1077,7 +1080,7 @@ pub async fn r2_list(
 
 fn object_path(project: &ProjectRef, bucket: &str) -> Result<String, PlatformError> {
     Ok(format!(
-        "/v2/projects/{}/data/r2/{}/object",
+        "/api/v1/projects/{}/data/r2/{}/object",
         hosted_id(project)?,
         encode(bucket)
     ))
@@ -1154,7 +1157,7 @@ pub async fn r2_delete(
     label: &str,
 ) -> Result<u64, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/r2/{}/delete", encode(bucket));
+    let path = format!("/api/v1/projects/{id}/data/r2/{}/delete", encode(bucket));
     let body = serde_json::json!({ "keys": keys });
     let res = post_json(noite, project, &path, &body, WRITE, label).await?;
     Ok(decode::<MutationWire>(res).await?.deleted)
@@ -1170,7 +1173,7 @@ pub async fn do_classes(
     label: &str,
 ) -> Result<Vec<String>, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/do");
+    let path = format!("/api/v1/projects/{id}/data/do");
     let res = get(noite, project, &path, &[], READ, label).await?;
     Ok(decode::<DoClassesWire>(res).await?.classes)
 }
@@ -1182,7 +1185,7 @@ pub async fn do_instances(
     label: &str,
 ) -> Result<Vec<DoInstance>, PlatformError> {
     let id = hosted_id(project)?;
-    let path = format!("/v2/projects/{id}/data/do/{}", encode(class));
+    let path = format!("/api/v1/projects/{id}/data/do/{}", encode(class));
     let res = get(noite, project, &path, &[], READ, label).await?;
     let wire: DoInspectWire = decode(res).await?;
     Ok(wire
@@ -1296,7 +1299,7 @@ mod tests {
         };
         assert_eq!(
             snapshot_path(&project, "DB").unwrap(),
-            "/v2/projects/p1/data/d1/DB/snapshots"
+            "/api/v1/projects/p1/data/d1/DB/snapshots"
         );
     }
 

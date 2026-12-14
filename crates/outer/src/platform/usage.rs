@@ -1,6 +1,6 @@
 //! Noite usage feed consumer (stack spec §4.7).
 //!
-//! One sweep owner pages `GET /v2/usage` with the persisted checkpoint and
+//! One sweep owner pages `GET /api/v1/usage` with the persisted checkpoint and
 //! applies each whole page in one transaction: the page row, every record
 //! and the checkpoint (`resumeCursor`) commit together, so a crash or restart
 //! replays a page instead of losing it. Records are at-least-once; the
@@ -364,7 +364,7 @@ async fn fetch_page(
     cursor: Option<&str>,
     since: Option<&str>,
 ) -> anyhow::Result<UsagePage> {
-    let mut url = format!("{}/v2/usage?limit={}", noite.api_base(), DEFAULT_LIMIT);
+    let mut url = format!("{}/api/v1/usage?limit={}", noite.api_base(), DEFAULT_LIMIT);
     if let Some(cursor) = cursor {
         url.push_str("&cursor=");
         url.push_str(&encode(cursor));
@@ -1197,7 +1197,7 @@ mod tests {
         );
     }
 
-    /// A local `/v2/usage` stub: records every query string, answers the
+    /// A local `/api/v1/usage` stub: records every query string, answers the
     /// configured page for keyset requests and an empty page for `since`
     /// (tail) requests.
     async fn spawn_usage_stub(
@@ -1206,7 +1206,7 @@ mod tests {
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let state_seen = seen.clone();
         let app = axum::Router::new().route(
-            "/v2/usage",
+            "/api/v1/usage",
             axum::routing::get(move |uri: axum::http::Uri| {
                 let seen = state_seen.clone();
                 let page = page.clone();

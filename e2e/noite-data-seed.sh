@@ -79,7 +79,7 @@ def call(method, path, token, body=None, timeout=60):
 
 _, project = call(
     "POST",
-    "/v2/projects",
+    "/api/v1/projects",
     bearer,
     {"slug": slug, "name": slug, "idempotencyKey": f"data-seed-{slug}"},
 )
@@ -91,7 +91,7 @@ write_report()
 # principal itself is scoped to instance operations only.
 _, grant = call(
     "POST",
-    "/v2/grants",
+    "/api/v1/grants",
     bearer,
     {
         "projectId": project_id,
@@ -114,7 +114,7 @@ if not puts:
 
 status, commit = call(
     "POST",
-    f"/v2/projects/{project_id}/commits",
+    f"/api/v1/projects/{project_id}/commits",
     deploy_token,
     {
         "message": "seed hosted data fixture",
@@ -127,7 +127,7 @@ sha = commit["sha"]
 
 _, deploy = call(
     "POST",
-    f"/v2/projects/{project_id}/deployments",
+    f"/api/v1/projects/{project_id}/deployments",
     deploy_token,
     {"sha": sha, "idempotencyKey": f"data-seed-deploy-{slug}"},
 )
@@ -138,7 +138,7 @@ write_report()
 # Status polling needs project:read (the deploy route is project:deploy).
 _, read_grant = call(
     "POST",
-    "/v2/grants",
+    "/api/v1/grants",
     bearer,
     {
         "projectId": project_id,
@@ -155,7 +155,7 @@ seen = None
 while time.time() < deadline:
     _, row = call(
         "GET",
-        f"/v2/projects/{project_id}/deployments/{deploy_id}",
+        f"/api/v1/projects/{project_id}/deployments/{deploy_id}",
         read_token,
     )
     status = row.get("status")
@@ -167,7 +167,7 @@ while time.time() < deadline:
     if status in bad:
         _, log = call(
             "GET",
-            f"/v2/projects/{project_id}/deployments/{deploy_id}/log",
+            f"/api/v1/projects/{project_id}/deployments/{deploy_id}/log",
             read_token,
         )
         print(json.dumps(log)[-4000:], file=sys.stderr)
@@ -180,7 +180,7 @@ else:
 # they drive (a build that dropped d1_databases must not look like a skip).
 _, data_grant = call(
     "POST",
-    "/v2/grants",
+    "/api/v1/grants",
     bearer,
     {
         "projectId": project_id,
@@ -191,7 +191,7 @@ _, data_grant = call(
 )
 _, databases = call(
     "GET",
-    f"/v2/projects/{project_id}/data/d1",
+    f"/api/v1/projects/{project_id}/data/d1",
     data_grant["bearer"],
 )
 names = databases.get("databases", [])

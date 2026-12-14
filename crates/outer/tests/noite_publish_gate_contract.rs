@@ -240,7 +240,7 @@ impl Fixture {
     async fn grant(&self, scopes: &[&str]) -> String {
         self.call(
             "POST",
-            "/v2/grants",
+            "/api/v1/grants",
             Some(serde_json::json!({
                 "projectId": self.project,
                 "scopes": scopes,
@@ -257,7 +257,10 @@ impl Fixture {
     async fn commit(&self, token: &str, message: &str, content: &str) -> String {
         let outcome = self
             .client
-            .post(format!("{}/v2/projects/{}/commits", self.api, self.project))
+            .post(format!(
+                "{}/api/v1/projects/{}/commits",
+                self.api, self.project
+            ))
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "message": message,
@@ -277,7 +280,7 @@ impl Fixture {
     async fn deploy(&self, token: &str, sha: &str) -> String {
         self.client
             .post(format!(
-                "{}/v2/projects/{}/deployments",
+                "{}/api/v1/projects/{}/deployments",
                 self.api, self.project
             ))
             .bearer_auth(token)
@@ -299,7 +302,7 @@ impl Fixture {
             let row: serde_json::Value = self
                 .client
                 .get(format!(
-                    "{}/v2/projects/{}/deployments/{id}",
+                    "{}/api/v1/projects/{}/deployments/{id}",
                     self.api, self.project
                 ))
                 .bearer_auth(read)

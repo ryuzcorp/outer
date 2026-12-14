@@ -1383,7 +1383,7 @@ mod reconcile_tests {
                     .map(|b| String::from_utf8_lossy(&b).to_string())
                     .unwrap_or_default();
                 seen.push(&method, &path, &body);
-                let payload = if path == "/v2/grants" {
+                let payload = if path == "/api/v1/grants" {
                     serde_json::json!({"bearer": "grant"})
                 } else if path.ends_with("/state") && method == "PUT" {
                     let state: String = serde_json::from_str(&body)

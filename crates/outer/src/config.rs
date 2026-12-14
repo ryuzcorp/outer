@@ -433,7 +433,7 @@ pub struct EdgeAuthConfig {
 }
 
 /// Hosted Noite backend (stack spec §7 phase 3, slice 1): how Outer reaches
-/// the Noite `/v2` API it provisions dogfood apps on. `None` (no
+/// the Noite `/api/v1` API it provisions dogfood apps on. `None` (no
 /// `OUTER_NOITE_GRANT_FILE`) means native-only: every app stays on the
 /// local fleet/git/store and nothing dials Noite.
 /// The publish-gate hook (stack spec §4.6): the loopback HTTP endpoint
@@ -461,7 +461,7 @@ pub struct PublishGateConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoiteConfig {
     /// Hosted Noite API base (`OUTER_NOITE_API`, default
-    /// `http://127.0.0.1:8080`): the loopback `/v2` on the Noite host.
+    /// `http://127.0.0.1:8080`): the loopback `/api/v1` base on the Noite host.
     pub api_base: String,
     /// File holding the long-lived service-grant bearer
     /// (`OUTER_NOITE_GRANT_FILE`, no default): read at boot, never logged.
@@ -903,7 +903,7 @@ impl Config {
                     .to_string();
                 if !(api_base.starts_with("http://") || api_base.starts_with("https://")) {
                     problems.push(format!(
-                        "OUTER_NOITE_API={api_base:?} must be an http(s) URL (the loopback Noite /v2 base)"
+                        "OUTER_NOITE_API={api_base:?} must be an http(s) URL (the loopback Noite /api/v1 base)"
                     ));
                 } else {
                     // Fail closed: the service grant is a powerful instance

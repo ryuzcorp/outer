@@ -1274,18 +1274,21 @@ mod tests {
 
     async fn spawn_scan_stub(stub: ScanStub) -> String {
         let app = axum::Router::new()
-            .route("/v2/grants", axum::routing::post(scan_grants))
-            .route("/v2/projects/p-1/data/r2", axum::routing::get(scan_buckets))
+            .route("/api/v1/grants", axum::routing::post(scan_grants))
             .route(
-                "/v2/projects/p-1/data/r2/{bucket}",
+                "/api/v1/projects/p-1/data/r2",
+                axum::routing::get(scan_buckets),
+            )
+            .route(
+                "/api/v1/projects/p-1/data/r2/{bucket}",
                 axum::routing::get(scan_list),
             )
             .route(
-                "/v2/projects/p-1/data/r2/{bucket}/object",
+                "/api/v1/projects/p-1/data/r2/{bucket}/object",
                 axum::routing::put(scan_put),
             )
             .route(
-                "/v2/projects/p-1/data/r2/{bucket}/delete",
+                "/api/v1/projects/p-1/data/r2/{bucket}/delete",
                 axum::routing::post(scan_delete),
             )
             .with_state(stub);

@@ -21,7 +21,7 @@
 //! fallback: nothing here ever calls Cloudflare, the local secret store or a
 //! native fleet.
 //!
-//! ## Known Noite `/v2` gaps (route evidence, narrow fix)
+//! ## Known Noite `/api/v1` gaps (route evidence, narrow fix)
 //!
 //! - **G-domain-dns (fixed upstream in the 3493685 pin):** Noite
 //!   (`10994b58`, pinned by #333) projects `challengeName` (the exact
@@ -490,7 +490,7 @@ impl NoiteSettings {
             .send_json(
                 self.client
                     .client
-                    .post(format!("{}/v2/projects/{id}/look-tokens", self.base()))
+                    .post(format!("{}/api/v1/projects/{id}/look-tokens", self.base()))
                     .bearer_auth(&bearer)
                     .json(&serde_json::json!({})),
             )
@@ -554,7 +554,7 @@ impl NoiteSettings {
         let id = self.id()?;
         let bearer = self.minted_bearer(&["project:read"], label).await?;
         let rows: Vec<EnvVarWire> = self
-            .get_json(&format!("/v2/projects/{id}/env"), &bearer)
+            .get_json(&format!("/api/v1/projects/{id}/env"), &bearer)
             .await?;
         Ok(rows.into_iter().map(EnvVarWire::into_env).collect())
     }
@@ -579,7 +579,7 @@ impl NoiteSettings {
             .send_json(
                 self.client
                     .client
-                    .post(format!("{}/v2/projects/{id}/env", self.base()))
+                    .post(format!("{}/api/v1/projects/{id}/env", self.base()))
                     .bearer_auth(&bearer)
                     .header("idempotency-key", key)
                     .json(&body),
@@ -618,7 +618,7 @@ impl NoiteSettings {
             .client
             .client
             .delete(format!(
-                "{}/v2/projects/{id}/env/{}",
+                "{}/api/v1/projects/{id}/env/{}",
                 self.base(),
                 encode(name)
             ))
@@ -653,13 +653,13 @@ impl NoiteSettings {
     pub async fn list_domains(&self, label: &str) -> Result<Vec<DomainClaim>, PlatformError> {
         let id = self.id()?;
         let manager = self
-            .get_json::<Vec<DomainWire>>(&format!("/v2/projects/{id}/domains"), self.service())
+            .get_json::<Vec<DomainWire>>(&format!("/api/v1/projects/{id}/domains"), self.service())
             .await;
         let rows = match manager {
             Ok(rows) => rows,
             Err(PlatformError::Api { status: 403, .. }) => {
                 let bearer = self.minted_bearer(&["project:read"], label).await?;
-                self.get_json(&format!("/v2/projects/{id}/domains"), &bearer)
+                self.get_json(&format!("/api/v1/projects/{id}/domains"), &bearer)
                     .await?
             }
             Err(err) => return Err(err),
@@ -677,7 +677,7 @@ impl NoiteSettings {
             .send_json(
                 self.client
                     .client
-                    .post(format!("{}/v2/projects/{id}/domains", self.base()))
+                    .post(format!("{}/api/v1/projects/{id}/domains", self.base()))
                     .bearer_auth(self.service())
                     .header("idempotency-key", key)
                     .json(&body),
@@ -697,7 +697,10 @@ impl NoiteSettings {
             .send_json(
                 self.client
                     .client
-                    .post(format!("{}/v2/projects/{id}/domains/verify", self.base()))
+                    .post(format!(
+                        "{}/api/v1/projects/{id}/domains/verify",
+                        self.base()
+                    ))
                     .bearer_auth(self.service())
                     .header("idempotency-key", key)
                     .json(&body),
@@ -777,7 +780,7 @@ impl NoiteSettings {
             .client
             .client
             .delete(format!(
-                "{}/v2/projects/{id}/domains/{}",
+                "{}/api/v1/projects/{id}/domains/{}",
                 self.base(),
                 encode(hostname)
             ))
@@ -800,7 +803,7 @@ impl NoiteSettings {
     pub async fn get_limits(&self, label: &str) -> Result<Limits, PlatformError> {
         let id = self.id()?;
         let bearer = self.minted_bearer(&["project:read"], label).await?;
-        self.get_json(&format!("/v2/projects/{id}/limits"), &bearer)
+        self.get_json(&format!("/api/v1/projects/{id}/limits"), &bearer)
             .await
     }
 
@@ -819,7 +822,7 @@ impl NoiteSettings {
         self.send_json(
             self.client
                 .client
-                .put(format!("{}/v2/projects/{id}/limits", self.base()))
+                .put(format!("{}/api/v1/projects/{id}/limits", self.base()))
                 .bearer_auth(self.service())
                 .header("idempotency-key", key)
                 .json(limits),
@@ -917,7 +920,7 @@ impl NoiteSettings {
     pub async fn get_state(&self, label: &str) -> Result<ProjectState, PlatformError> {
         let id = self.id()?;
         let bearer = self.minted_bearer(&["project:read"], label).await?;
-        self.get_json(&format!("/v2/projects/{id}/state"), &bearer)
+        self.get_json(&format!("/api/v1/projects/{id}/state"), &bearer)
             .await
     }
 
@@ -930,7 +933,7 @@ impl NoiteSettings {
         self.send_json(
             self.client
                 .client
-                .put(format!("{}/v2/projects/{id}/state", self.base()))
+                .put(format!("{}/api/v1/projects/{id}/state", self.base()))
                 .bearer_auth(self.service())
                 .header("idempotency-key", key)
                 .json(&body),
@@ -946,7 +949,7 @@ impl NoiteSettings {
         let id = self.id()?;
         let bearer = self.minted_bearer(&["project:read"], label).await?;
         let wire: ProjectSettingsWire = self
-            .get_json(&format!("/v2/projects/{id}/settings"), &bearer)
+            .get_json(&format!("/api/v1/projects/{id}/settings"), &bearer)
             .await?;
         Ok(wire.browser_telemetry)
     }
@@ -969,7 +972,7 @@ impl NoiteSettings {
             .send_json(
                 self.client
                     .client
-                    .patch(format!("{}/v2/projects/{id}/settings", self.base()))
+                    .patch(format!("{}/api/v1/projects/{id}/settings", self.base()))
                     .bearer_auth(self.service())
                     .header("idempotency-key", key)
                     .json(&body),
@@ -1172,7 +1175,7 @@ impl EnvVarWire {
     }
 }
 
-/// One minted look token as `/v2` serves it (`LookTokenMintView`): the raw
+/// One minted look token as `/api/v1` serves it (`LookTokenMintView`): the raw
 /// token is shown once and never stored server-side, so it is the only
 /// field decoded here.
 #[derive(Debug, Deserialize)]
@@ -1516,15 +1519,15 @@ mod tests {
     #[tokio::test]
     async fn env_set_uses_a_project_grant_and_never_surfaces_the_value() {
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route(
                 "GET",
-                "/v2/projects/p-1/env",
+                "/api/v1/projects/p-1/env",
                 r#"[{"name":"API_KEY","value":"","secret":true,"updatedAt":"2026-12-09T10:00:00Z"}]"#,
             ),
             route(
                 "POST",
-                "/v2/projects/p-1/env",
+                "/api/v1/projects/p-1/env",
                 r#"{"name":"API_KEY","value":"","secret":true,"updatedAt":"2026-12-09T10:00:00Z"}"#,
             ),
         ])
@@ -1564,14 +1567,14 @@ mod tests {
         let recorded = seen.lock().unwrap();
         let mint = recorded
             .iter()
-            .filter(|r| r.path == "/v2/grants")
+            .filter(|r| r.path == "/api/v1/grants")
             .map(|r| serde_json::from_str::<serde_json::Value>(&r.body).unwrap())
             .find(|body| body["scopes"] == serde_json::json!(["project:deploy"]))
             .expect("the env write minted a project:deploy grant");
         assert_eq!(mint["label"], "mcp:set_secret");
         let env_post = recorded
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v2/projects/p-1/env")
+            .find(|r| r.method == "POST" && r.path == "/api/v1/projects/p-1/env")
             .expect("env write reached Noite");
         assert_eq!(env_post.auth, "Bearer minted-bearer");
         assert_ne!(
@@ -1591,10 +1594,10 @@ mod tests {
     #[tokio::test]
     async fn mint_look_token_spends_a_read_grant_and_returns_the_raw_token() {
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route(
                 "POST",
-                "/v2/projects/p-1/look-tokens",
+                "/api/v1/projects/p-1/look-tokens",
                 r#"{"projectId":"p-1","token":"raw-look-token","expiresAt":"2026-12-09T10:01:00Z"}"#,
             ),
         ])
@@ -1607,7 +1610,7 @@ mod tests {
         let recorded = seen.lock().unwrap();
         let mint = recorded
             .iter()
-            .find(|r| r.path == "/v2/grants")
+            .find(|r| r.path == "/api/v1/grants")
             .expect("the look mint starts from a project grant");
         let grant: serde_json::Value = serde_json::from_str(&mint.body).unwrap();
         assert_eq!(grant["scopes"], serde_json::json!(["project:read"]));
@@ -1615,7 +1618,7 @@ mod tests {
         assert_eq!(grant["projectId"], "p-1");
         let post = recorded
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v2/projects/p-1/look-tokens")
+            .find(|r| r.method == "POST" && r.path == "/api/v1/projects/p-1/look-tokens")
             .expect("the grant bearer calls the look-token mint");
         assert_eq!(post.auth, "Bearer minted-bearer");
         assert_ne!(post.auth, "Bearer outer-test-bearer");
@@ -1632,12 +1635,12 @@ mod tests {
         let (addr, seen, server) = spawn_stub(vec![
             route(
                 "POST",
-                "/v2/projects/p-1/domains/verify",
+                "/api/v1/projects/p-1/domains/verify",
                 r#"[{"hostname":"shop.example.com","status":"verified","verifiedAt":"2026-12-09T10:05:00Z"}]"#,
             ),
             route(
                 "POST",
-                "/v2/projects/p-1/domains",
+                "/api/v1/projects/p-1/domains",
                 r#"[{"hostname":"shop.example.com","status":"pending","verificationToken":"tok-1","challengeName":"_proof.shop.example.com","cnameTarget":"fallback.cf.test"}]"#,
             ),
         ])
@@ -1668,7 +1671,7 @@ mod tests {
 
         let recorded = seen.lock().unwrap();
         assert!(
-            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            !recorded.iter().any(|r| r.path == "/api/v1/grants"),
             "domain ingress is an instance service operation: {:?}",
             recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
         );
@@ -1677,7 +1680,7 @@ mod tests {
         }
         let add = recorded
             .iter()
-            .find(|r| r.method == "POST" && r.path == "/v2/projects/p-1/domains")
+            .find(|r| r.method == "POST" && r.path == "/api/v1/projects/p-1/domains")
             .unwrap();
         assert!(!add.idempotency.is_empty(), "every mutation carries a key");
         assert_eq!(
@@ -1694,7 +1697,7 @@ mod tests {
     async fn domain_listing_manager_read_carries_token_and_hints() {
         let (addr, seen, server) = spawn_stub(vec![route_auth(
             "GET",
-            "/v2/projects/p-1/domains",
+            "/api/v1/projects/p-1/domains",
             200,
             r#"[{"hostname":"shop.example.com","status":"pending","verificationToken":"tok-9","challengeName":"_noite-challenge.shop.example.com","cnameTarget":"fallback.cf.test"}]"#,
             "Bearer outer-test-bearer",
@@ -1712,13 +1715,13 @@ mod tests {
         assert_eq!(claims[0].cname_target.as_deref(), Some("fallback.cf.test"));
         let recorded = seen.lock().unwrap();
         assert!(
-            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            !recorded.iter().any(|r| r.path == "/api/v1/grants"),
             "the manager listing must not mint a project grant: {:?}",
             recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
         );
         let get = recorded
             .iter()
-            .find(|r| r.method == "GET" && r.path == "/v2/projects/p-1/domains")
+            .find(|r| r.method == "GET" && r.path == "/api/v1/projects/p-1/domains")
             .unwrap();
         assert_eq!(get.auth, "Bearer outer-test-bearer");
     }
@@ -1733,15 +1736,15 @@ mod tests {
         let (addr, seen, server) = spawn_stub(vec![
             route_auth(
                 "GET",
-                "/v2/projects/p-1/domains",
+                "/api/v1/projects/p-1/domains",
                 403,
                 r#"{"code":"forbidden","message":"grant does not allow this operation"}"#,
                 "Bearer outer-test-bearer",
             ),
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route_auth(
                 "GET",
-                "/v2/projects/p-1/domains",
+                "/api/v1/projects/p-1/domains",
                 200,
                 r#"[{"hostname":"shop.example.com","status":"pending"}]"#,
                 "Bearer minted-bearer",
@@ -1773,13 +1776,13 @@ mod tests {
         let recorded = seen.lock().unwrap();
         let mint = recorded
             .iter()
-            .find(|r| r.path == "/v2/grants")
+            .find(|r| r.path == "/api/v1/grants")
             .expect("the old-pin fallback mints the pre-existing read grant");
         let grant: serde_json::Value = serde_json::from_str(&mint.body).unwrap();
         assert_eq!(grant["scopes"], serde_json::json!(["project:read"]));
         let gets: Vec<&Recorded> = recorded
             .iter()
-            .filter(|r| r.method == "GET" && r.path == "/v2/projects/p-1/domains")
+            .filter(|r| r.method == "GET" && r.path == "/api/v1/projects/p-1/domains")
             .collect();
         assert_eq!(gets.len(), 2, "manager attempt, then the fallback read");
         assert_eq!(gets[0].auth, "Bearer outer-test-bearer");
@@ -1793,7 +1796,7 @@ mod tests {
     async fn domain_listing_non_403_refusal_propagates_without_fallback() {
         let (addr, seen, server) = spawn_stub(vec![route_auth(
             "GET",
-            "/v2/projects/p-1/domains",
+            "/api/v1/projects/p-1/domains",
             500,
             r#"{"code":"internal","message":"stub: down"}"#,
             "Bearer outer-test-bearer",
@@ -1811,13 +1814,13 @@ mod tests {
         }
         let recorded = seen.lock().unwrap();
         assert!(
-            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            !recorded.iter().any(|r| r.path == "/api/v1/grants"),
             "a non-403 refusal must not fall back to a minted grant"
         );
         assert_eq!(
             recorded
                 .iter()
-                .filter(|r| r.method == "GET" && r.path == "/v2/projects/p-1/domains")
+                .filter(|r| r.method == "GET" && r.path == "/api/v1/projects/p-1/domains")
                 .count(),
             1
         );
@@ -1827,7 +1830,7 @@ mod tests {
     async fn verify_failure_keeps_noites_actionable_hint() {
         let (addr, _seen, server) = spawn_stub(vec![Route {
             method: "POST",
-            path: "/v2/projects/p-1/domains/verify",
+            path: "/api/v1/projects/p-1/domains/verify",
             status: 400,
             body: r#"{"code":"bad_request","message":"no TXT record at _noite-challenge.shop.example.com yet — create it, then verify again"}"#.to_string(),
             auth: None,
@@ -1849,9 +1852,9 @@ mod tests {
     async fn limits_patch_reads_with_a_project_grant_and_writes_the_full_body() {
         let limits = r#"{"appRpm":100,"clientRpm":50,"monthlyCap":1000,"memoryMb":512,"sleepAfterS":1800,"logRetentionDays":3,"backupsKeep":7,"indexPolicy":"index","futureField":7}"#;
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
-            route("GET", "/v2/projects/p-1/limits", limits),
-            route("PUT", "/v2/projects/p-1/limits", limits),
+            route("POST", "/api/v1/grants", MINT),
+            route("GET", "/api/v1/projects/p-1/limits", limits),
+            route("PUT", "/api/v1/projects/p-1/limits", limits),
         ])
         .await;
         let hosted = settings_at(addr);
@@ -1872,12 +1875,12 @@ mod tests {
         let recorded = seen.lock().unwrap();
         let get = recorded
             .iter()
-            .find(|r| r.method == "GET" && r.path == "/v2/projects/p-1/limits")
+            .find(|r| r.method == "GET" && r.path == "/api/v1/projects/p-1/limits")
             .unwrap();
         assert_eq!(get.auth, "Bearer minted-bearer");
         let puts: Vec<&Recorded> = recorded
             .iter()
-            .filter(|r| r.method == "PUT" && r.path == "/v2/projects/p-1/limits")
+            .filter(|r| r.method == "PUT" && r.path == "/api/v1/projects/p-1/limits")
             .collect();
         assert_eq!(puts.len(), 2);
         assert_eq!(puts[0].auth, "Bearer outer-test-bearer");
@@ -1908,8 +1911,8 @@ mod tests {
         // Already reconciled (a retry after a successful PUT, or a newer
         // Noite create that carried the policy): no write at all.
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
-            route("GET", "/v2/projects/p-1/limits", desired),
+            route("POST", "/api/v1/grants", MINT),
+            route("GET", "/api/v1/projects/p-1/limits", desired),
         ])
         .await;
         let hosted = settings_at(addr);
@@ -1930,9 +1933,9 @@ mod tests {
         // overrides the plan does not own.
         let current = r#"{"appRpm":100,"indexPolicy":"index","monthlyCap":1000,"logRetentionDays":3,"backupsKeep":7,"sleepAfterS":1800}"#;
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
-            route("GET", "/v2/projects/p-1/limits", current),
-            route("PUT", "/v2/projects/p-1/limits", desired),
+            route("POST", "/api/v1/grants", MINT),
+            route("GET", "/api/v1/projects/p-1/limits", current),
+            route("PUT", "/api/v1/projects/p-1/limits", desired),
         ])
         .await;
         let hosted = settings_at(addr);
@@ -1945,7 +1948,7 @@ mod tests {
         let recorded = seen.lock().unwrap();
         let puts: Vec<&Recorded> = recorded
             .iter()
-            .filter(|r| r.method == "PUT" && r.path == "/v2/projects/p-1/limits")
+            .filter(|r| r.method == "PUT" && r.path == "/api/v1/projects/p-1/limits")
             .collect();
         assert_eq!(puts.len(), 1, "only a drifted project is written");
         assert_eq!(
@@ -1968,9 +1971,9 @@ mod tests {
     async fn keep_warm_pushes_never_sleep_and_free_falls_back_to_fifteen_minutes() {
         let limits = r#"{"indexPolicy":"index","sleepAfterS":null}"#;
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
-            route("GET", "/v2/projects/p-1/limits", limits),
-            route("PUT", "/v2/projects/p-1/limits", limits),
+            route("POST", "/api/v1/grants", MINT),
+            route("GET", "/api/v1/projects/p-1/limits", limits),
+            route("PUT", "/api/v1/projects/p-1/limits", limits),
         ])
         .await;
         let hosted = settings_at(addr);
@@ -1998,7 +2001,7 @@ mod tests {
     async fn project_state_uses_the_instance_scope() {
         let state = r#"{"projectId":"p-1","state":"held","updatedAt":"2026-12-09T10:00:00Z","updatedBy":"outer"}"#;
         let (addr, seen, server) =
-            spawn_stub(vec![route("PUT", "/v2/projects/p-1/state", state)]).await;
+            spawn_stub(vec![route("PUT", "/api/v1/projects/p-1/state", state)]).await;
         let hosted = settings_at(addr);
         let out = hosted.set_state("held").await.unwrap();
         assert_eq!(out.state, "held");
@@ -2083,13 +2086,13 @@ mod tests {
                     }
                     let text = String::from_utf8_lossy(&head).to_string();
                     let first = text.lines().next().unwrap_or_default().to_string();
-                    let (status, body) = if first.starts_with("POST /v2/grants") {
+                    let (status, body) = if first.starts_with("POST /api/v1/grants") {
                         (201u16, MINT.to_string())
-                    } else if first.starts_with("GET /v2/projects/p-1/limits") {
+                    } else if first.starts_with("GET /api/v1/projects/p-1/limits") {
                         // Widen the read-modify-write window.
                         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                         (200, shared.lock().unwrap().to_string())
-                    } else if first.starts_with("PUT /v2/projects/p-1/limits") {
+                    } else if first.starts_with("PUT /api/v1/projects/p-1/limits") {
                         let body = text
                             .find("\r\n\r\n")
                             .map(|at| text[at + 4..].to_string())
@@ -2141,11 +2144,11 @@ mod tests {
             .unwrap();
         let limits = r#"{"indexPolicy":"noindex","sleepAfterS":900}"#;
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
-            route("GET", "/v2/projects/p-1/limits", limits),
+            route("POST", "/api/v1/grants", MINT),
+            route("GET", "/api/v1/projects/p-1/limits", limits),
             Route {
                 method: "PUT",
-                path: "/v2/projects/p-1/limits",
+                path: "/api/v1/projects/p-1/limits",
                 status: 500,
                 body: r#"{"code":"internal","message":"stub: down"}"#.to_string(),
                 auth: None,
@@ -2280,7 +2283,7 @@ mod tests {
     async fn browser_telemetry_patch_uses_the_service_bearer_and_only_the_switch() {
         let (addr, seen, server) = spawn_stub(vec![route(
             "PATCH",
-            "/v2/projects/p-1/settings",
+            "/api/v1/projects/p-1/settings",
             r#"{"project":{"id":"p-1"},"domains":[],"limits":{},"browserTelemetry":false}"#,
         )])
         .await;
@@ -2291,13 +2294,13 @@ mod tests {
 
         let recorded = seen.lock().unwrap().clone();
         assert!(
-            !recorded.iter().any(|r| r.path == "/v2/grants"),
+            !recorded.iter().any(|r| r.path == "/api/v1/grants"),
             "the instance-scope write mints no project grant: {:?}",
             recorded.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
         );
         let patch = recorded
             .iter()
-            .find(|r| r.method == "PATCH" && r.path == "/v2/projects/p-1/settings")
+            .find(|r| r.method == "PATCH" && r.path == "/api/v1/projects/p-1/settings")
             .expect("the settings patch reached Noite");
         assert_eq!(
             patch.auth, "Bearer outer-test-bearer",
@@ -2316,7 +2319,7 @@ mod tests {
         // A reply that does not confirm the asked value fails closed.
         let (addr, _seen, server) = spawn_stub(vec![route(
             "PATCH",
-            "/v2/projects/p-1/settings",
+            "/api/v1/projects/p-1/settings",
             r#"{"browserTelemetry":true}"#,
         )])
         .await;
@@ -2334,10 +2337,10 @@ mod tests {
     #[tokio::test]
     async fn browser_telemetry_read_absent_field_stays_unknown() {
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route(
                 "GET",
-                "/v2/projects/p-1/settings",
+                "/api/v1/projects/p-1/settings",
                 r#"{"project":{"id":"p-1"},"domains":[],"limits":{}}"#,
             ),
         ])
@@ -2355,15 +2358,15 @@ mod tests {
         let recorded = seen.lock().unwrap().clone();
         let get = recorded
             .iter()
-            .find(|r| r.method == "GET" && r.path == "/v2/projects/p-1/settings")
+            .find(|r| r.method == "GET" && r.path == "/api/v1/projects/p-1/settings")
             .unwrap();
         assert_eq!(get.auth, "Bearer minted-bearer");
 
         let (addr, _seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route(
                 "GET",
-                "/v2/projects/p-1/settings",
+                "/api/v1/projects/p-1/settings",
                 r#"{"browserTelemetry":false}"#,
             ),
         ])
@@ -2385,8 +2388,8 @@ mod tests {
     async fn browser_telemetry_reconcile_writes_only_on_drift() {
         // Absent field: no PATCH at all, whatever the desired value.
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
-            route("GET", "/v2/projects/p-1/settings", r#"{"limits":{}}"#),
+            route("POST", "/api/v1/grants", MINT),
+            route("GET", "/api/v1/projects/p-1/settings", r#"{"limits":{}}"#),
         ])
         .await;
         let hosted = settings_at(addr);
@@ -2405,15 +2408,15 @@ mod tests {
 
         // Drifted: exactly one PATCH carrying the desired value.
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route(
                 "GET",
-                "/v2/projects/p-1/settings",
+                "/api/v1/projects/p-1/settings",
                 r#"{"browserTelemetry":false}"#,
             ),
             route(
                 "PATCH",
-                "/v2/projects/p-1/settings",
+                "/api/v1/projects/p-1/settings",
                 r#"{"browserTelemetry":true}"#,
             ),
         ])
@@ -2437,10 +2440,10 @@ mod tests {
 
         // Converged: read only, no write.
         let (addr, seen, server) = spawn_stub(vec![
-            route("POST", "/v2/grants", MINT),
+            route("POST", "/api/v1/grants", MINT),
             route(
                 "GET",
-                "/v2/projects/p-1/settings",
+                "/api/v1/projects/p-1/settings",
                 r#"{"browserTelemetry":true}"#,
             ),
         ])
@@ -2487,7 +2490,7 @@ mod tests {
 
         let (addr, _seen, server) = spawn_stub(vec![Route {
             method: "PATCH",
-            path: "/v2/projects/p-1/settings",
+            path: "/api/v1/projects/p-1/settings",
             status: 403,
             body: r#"{"code":"forbidden","message":"grant does not allow this operation"}"#
                 .to_string(),
@@ -2522,7 +2525,7 @@ mod tests {
         // Success path: Noite confirms, then the row follows.
         let (addr, _seen, server) = spawn_stub(vec![route(
             "PATCH",
-            "/v2/projects/p-1/settings",
+            "/api/v1/projects/p-1/settings",
             r#"{"browserTelemetry":false}"#,
         )])
         .await;

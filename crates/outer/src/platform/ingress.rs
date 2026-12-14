@@ -6,7 +6,7 @@
 //! namespace all fail closed here.
 //!
 //! Trust boundary:
-//!   - `/ready` is dialled on the loopback `/v2` base only, on a bounded
+//!   - `/ready` is dialled on the loopback `/api/v1` base only, on a bounded
 //!     interval (never per visitor), with a short timeout, no redirects and
 //!     a bounded body.
 //!   - A successful answer is cached for at most [`PROOF_MAX_AGE`]; every

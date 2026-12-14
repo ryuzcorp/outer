@@ -2,7 +2,7 @@
 #
 # Boots the reviewed pin in deploy/noite.compose.yaml on a fresh rootful
 # GitHub-hosted VM (exclusive `inet noite`), creates exactly one disposable
-# Worker/D1 project through the ordinary /v2 path, asserts the fleet's real
+# Worker/D1 project through the ordinary /api/v1 path, asserts the fleet's real
 # loopback listeners in the host netns, proves the release command's issued
 # scoped key round-trips its own prefix, then deletes the project and
 # disables the principal (which revokes its grants and sessions) before its

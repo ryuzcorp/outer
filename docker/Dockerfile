@@ -6,7 +6,7 @@
 #
 # Apps do not run here: fleets, builds and deploys belong to the co-located
 # Noite on the same host (stack spec §6 deletes Outer's native fleet/deploy
-# backend and its Cello pin). Outer reaches Noite's loopback /v2 API and
+# backend and its Cello pin). Outer reaches Noite's loopback /api/v1 API and
 # edge; the non-root `edge-connector` half runs from this same image
 # (deploy/compose.yaml).
 #

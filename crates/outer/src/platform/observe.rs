@@ -227,7 +227,7 @@ async fn read_path<T: serde::de::DeserializeOwned>(
     let grant = client.mint_grant(project, &["project:read"], label).await?;
     let response = client
         .http()
-        .get(format!("{}/v2/projects/{id}/{path}", client.api_base()))
+        .get(format!("{}/api/v1/projects/{id}/{path}", client.api_base()))
         .bearer_auth(&grant.bearer)
         .send()
         .await
@@ -359,7 +359,7 @@ pub(crate) async fn detail(
 }
 
 /// One fleet journal line as Noite's `/logs/entries` serves it
-/// (`GET /v2/projects/{id}/logs/entries`): the `tsUs` capture stamp and
+/// (`GET /api/v1/projects/{id}/logs/entries`): the `tsUs` capture stamp and
 /// the raw `body`; the level is a query filter there, never a field.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -605,7 +605,7 @@ pub(crate) async fn triage(
         .await?;
     let response = client
         .http()
-        .patch(format!("{}/v2/projects/{id}/errors", client.api_base()))
+        .patch(format!("{}/api/v1/projects/{id}/errors", client.api_base()))
         .bearer_auth(&grant.bearer)
         .header("idempotency-key", data::idempotency_key(label))
         .json(&Triage {

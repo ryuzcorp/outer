@@ -230,17 +230,17 @@ def call(method, path, token, body=None):
 # small commit creates it; the preview build carries main's tree plus this
 # marker, and the flat canonical host is the current contract (SPEC-V2
 # §5.3).
-grant = call("POST", "/v2/grants", service, {
+grant = call("POST", "/api/v1/grants", service, {
     "projectId": project_id,
     "scopes": ["project:deploy", "project:preview", "project:read"],
     "ttlSecs": 900, "label": "ci:edge-preview"})
-call("POST", f"/v2/projects/{project_id}/commits", grant["bearer"], {
+call("POST", f"/api/v1/projects/{project_id}/commits", grant["bearer"], {
     "message": "outside preview branch",
     "author": {"name": "Outer CI", "email": "ci@outer.test"},
     "ref": "refs/heads/preview",
     "puts": [{"path": "preview.txt", "content": "edge preview\n"}],
     "idempotencyKey": "edge-preview-branch"})
-preview = call("POST", f"/v2/projects/{project_id}/previews", grant["bearer"],
+preview = call("POST", f"/api/v1/projects/{project_id}/previews", grant["bearer"],
                {"sourceRef": "refs/heads/preview"})
 url = preview["url"]
 host = url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
@@ -252,7 +252,7 @@ ok = {"serving", "succeeded", "active", "live"}
 deadline = time.time() + 600
 seen = None
 while time.time() < deadline:
-    row = call("GET", f"/v2/projects/{project_id}/deployments/{deployment_id}", grant["bearer"])
+    row = call("GET", f"/api/v1/projects/{project_id}/deployments/{deployment_id}", grant["bearer"])
     status = row.get("status")
     if status != seen:
         print(f"edge-fixture: preview {status}", file=sys.stderr)

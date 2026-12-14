@@ -445,7 +445,7 @@ impl std::fmt::Debug for ImportSource {
     }
 }
 
-/// `POST /v2/projects/{id}/transfer/import` body. The receipt is the exact
+/// `POST /api/v1/projects/{id}/transfer/import` body. The receipt is the exact
 /// certified export receipt the journal stored; the source credentials are
 /// request-only.
 #[derive(Debug, Serialize)]
