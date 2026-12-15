@@ -89,6 +89,17 @@ pub struct DbLock {
     _file: std::fs::File,
 }
 
+impl Drop for DbLock {
+    fn drop(&mut self) {
+        // SAFETY: flock on the owned fd. The lock belongs to the open file
+        // description, so a fork()ed child that inherited the fd keeps the
+        // lock alive until it execs (CLOEXEC) or exits. An explicit LOCK_UN
+        // releases the description's lock for every holder at once, making
+        // drop synchronous regardless of concurrent fork/exec in the process.
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl DbLock {
     /// Hold the lock shared: what `serve` takes at boot and keeps for the
     /// life of the process.
@@ -132,11 +143,12 @@ impl DbLock {
                 continue;
             }
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                // Brief grace for a lock being released concurrently (a
-                // just-stopped server, a racy test — fork() duplicates fds, so
-                // a child forked mid-hold keeps the flock until exec closes it):
-                // a real holder keeps it for its whole lifetime, so refusal
-                // semantics don't change — a running server still refuses, just 100 ms later.
+                // Brief grace for a holder in another process that is going
+                // away: a just-killed server never runs `Drop`, and a child it
+                // forked keeps the flock until that child execs. In-process
+                // fork races are closed by `Drop`'s explicit LOCK_UN. A real
+                // holder keeps the lock for its whole lifetime, so a running
+                // server still refuses, just 100 ms later.
                 for _ in 0..5 {
                     std::thread::sleep(Duration::from_millis(20));
                     if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
@@ -2429,6 +2441,61 @@ mod tests {
         assert!(super::DbLock::shared(&cfg).is_err());
         drop(exclusive);
         let _free = super::DbLock::shared(&cfg).expect("shared once free");
+    }
+
+    /// A forked child inherits the open file description of an open lock, so
+    /// closing the parent's fd does not release the flock until the child
+    /// execs or exits. Dropping the guard must unlock the description itself so
+    /// an exclusive restore is never blocked by a concurrent fork/exec.
+    #[test]
+    fn db_lock_drop_unlocks_description_inherited_by_forked_child() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = test_cfg(dir.path(), "host-1");
+        let lock = super::DbLock::shared(&cfg).expect("shared");
+
+        // A child that keeps the inherited fd open until signalled, without
+        // ever execing (an exec would close it via O_CLOEXEC).
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "pipe: {}",
+            std::io::Error::last_os_error()
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                libc::close(write_fd);
+                let mut byte = 0u8;
+                let _ = libc::read(read_fd, &mut byte as *mut u8 as *mut libc::c_void, 1);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(read_fd);
+        }
+
+        drop(lock);
+        // On a close-only release the child's inherited description keeps the
+        // shared lock, and this fails.
+        let exclusive = super::DbLock::exclusive(&cfg).expect("exclusive once dropped");
+        drop(exclusive);
+
+        // Release the child and reap it.
+        let byte = 1u8;
+        assert_eq!(
+            unsafe { libc::write(write_fd, &byte as *const u8 as *const libc::c_void, 1,) },
+            1
+        );
+        unsafe {
+            libc::close(write_fd);
+        }
+        let mut status = 0i32;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid, "reap child");
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     }
 
     /// `--key` restores a history copy: diverge the live database, restore
