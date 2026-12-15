@@ -157,7 +157,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:ca695e3@sha256:861d247663d0c2b934b09aa03d66679446a3346c318c8d9a4f16d6140ee66e6d
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:9b45fbf@sha256:64f38580770d2964897790a099685e77cf14907e29fb90cf4194836a99d9ee9c
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
@@ -218,7 +218,7 @@ jobs:
   # data-fixture Worker to hosted Noite, and a GET /d1 through Outer's actual
   # app proxy must return that app's live D1 row over the real
   # `outer edge-connector` and edge-auth decision socket. This reuses the
-  # disposable edge fixture on the production Noite pin (ca695e3), the same
+  # disposable edge fixture on the production Noite pin (9b45fbf), the same
   # image as the `noite-edge-contract` and publish-gate lanes, so no lane
   # drifts from what outer-vps runs.
   noite-app-contract:
@@ -228,7 +228,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:ca695e3@sha256:861d247663d0c2b934b09aa03d66679446a3346c318c8d9a4f16d6140ee66e6d
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:9b45fbf@sha256:64f38580770d2964897790a099685e77cf14907e29fb90cf4194836a99d9ee9c
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
@@ -283,7 +283,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:ca695e3@sha256:861d247663d0c2b934b09aa03d66679446a3346c318c8d9a4f16d6140ee66e6d
+      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:9b45fbf@sha256:64f38580770d2964897790a099685e77cf14907e29fb90cf4194836a99d9ee9c
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
