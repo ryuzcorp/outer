@@ -41,9 +41,34 @@ const USAGE: &str = "usage:
   outer docs tools
   outer version";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "edge-connector" {
+        return run_edge_connector();
+    }
+    async_main(args)
+}
+
+/// The connector only relays Unix-socket pairs to one loopback edge. Two
+/// workers keep its accept loop from stalling behind a blocking copy without
+/// paying for a full `num_cpus` runtime that mostly idles.
+fn run_edge_connector() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("outer: building the edge-connector runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async { report(edge_connector().await) })
+}
+
+#[tokio::main]
+async fn async_main(args: Vec<String>) -> ExitCode {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] | ["serve"] => {
@@ -102,7 +127,6 @@ async fn main() -> ExitCode {
             run(move |config| account_pro(config, email)).await
         }
         ["hash-password"] => hash_password().await,
-        ["edge-connector"] => report(edge_connector().await),
         ["version"] => {
             println!("{}", version_string());
             ExitCode::SUCCESS
@@ -676,7 +700,7 @@ fn auth_state(config: &Config, pool: &sqlx::SqlitePool) -> anyhow::Result<outer:
             resource: format!("{issuer}/mcp"),
             admin_emails: config.admin_emails.clone(),
             review_logins: config.review_logins.clone(),
-            password_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            password_permits: Arc::new(tokio::sync::Semaphore::new(outer::auth::VERIFY_PERMITS)),
             signup_open: config.signup_open,
             terms_version: config.terms_version.clone(),
             well_known_dir: config.well_known_dir.clone(),
@@ -687,6 +711,7 @@ fn auth_state(config: &Config, pool: &sqlx::SqlitePool) -> anyhow::Result<outer:
             notify_from: config.notify_from.clone(),
             is_local: config.is_local(),
             allow_loopback_fetch: false,
+            cimd_clients: Default::default(),
             behind_tunnel: !config.is_local(),
         },
     })
@@ -1154,6 +1179,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let verify_permits = auth.config.password_permits.clone();
     let app = http::app(
         http::AppState {
             pool: pool.clone(),
@@ -1169,6 +1195,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             legal: http::legal::LegalDir::new(config.legal_dir.as_deref()),
         },
         http::proxy::ProxyState::new(pool.clone(), rt.apps_domain.clone(), !config.is_local())
+            .with_verify_permits(verify_permits)
             .with_crawl_hooks(crawl_hooks)
             .with_access_key(access_key)
             .with_age_key(age_key)

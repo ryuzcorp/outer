@@ -74,7 +74,8 @@ COPY LICENSE NOTICE /licenses/
 WORKDIR /data
 ENV OUTER_DATA=/data \
     OUTER_LISTEN=127.0.0.1:8443 \
-    OUTER_SITE_DIR=/usr/share/outer/site
+    OUTER_SITE_DIR=/usr/share/outer/site \
+    MALLOC_ARENA_MAX=2
 VOLUME /data
 EXPOSE 8443
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/outer"]

@@ -32,6 +32,9 @@ const GRANT_TTL_SECS: i64 = 900;
 const GRANT_CACHE_MARGIN_SECS: u64 = 30;
 /// One user action, one label: the audit trail names what the grant was for.
 const LABEL_MAX_BYTES: usize = 64;
+/// Maximum entries kept in [`NoitePlatform::key_locks`] before idle locks
+/// (`Arc::strong_count == 1`) are pruned.
+const KEY_LOCK_LIMIT: usize = 512;
 
 /// What scopes a minted grant may carry is Noite's call (`/api/v1` refuses the
 /// rest); the client only forwards the caller's list.
@@ -592,7 +595,27 @@ pub struct NoitePlatform {
     /// that key serialize on it instead of minting twice, while other keys
     /// (and cache hits, which never take a key lock) never wait on it. The
     /// guard drops on abort, so a cancelled mint never wedges the key.
+    /// Bounded to [`KEY_LOCK_LIMIT`] live entries; project deletion drops
+    /// every key for the deleted project.
     key_locks: Arc<tokio::sync::Mutex<HashMap<GrantKey, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// Return the mint lock for `key`, inserting it if absent. Once the map
+/// passes [`KEY_LOCK_LIMIT`], drop entries whose lock has no other holder
+/// (uncontended `Arc::strong_count == 1`); the returned clone keeps the
+/// caller's entry alive through the prune.
+fn key_lock_for(
+    locks: &mut HashMap<GrantKey, Arc<tokio::sync::Mutex<()>>>,
+    key: &GrantKey,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let lock = locks
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    if locks.len() > KEY_LOCK_LIMIT {
+        locks.retain(|_, candidate| Arc::strong_count(candidate) > 1);
+    }
+    lock
 }
 
 /// One materialized commit: the full-file puts plus the deletes and
@@ -1519,6 +1542,12 @@ impl Platform for NoitePlatform {
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
         check_ok(res).await?;
+        // The project is gone; drop every mint lock keyed to it so a long
+        // run never keeps stale project locks around.
+        self.key_locks
+            .lock()
+            .await
+            .retain(|key, _| key.project_id != id);
         Ok(())
     }
 
@@ -1557,10 +1586,7 @@ impl Platform for NoitePlatform {
         // a key lock at all.
         let key_lock = {
             let mut locks = self.key_locks.lock().await;
-            locks
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+            key_lock_for(&mut locks, &key)
         };
         let _held = key_lock.lock().await;
         {
@@ -2603,6 +2629,36 @@ pub(crate) fn trim_transport(err: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lock_test_key(project_id: &str) -> GrantKey {
+        GrantKey {
+            project_id: project_id.to_string(),
+            scopes: vec!["project:read".to_string()],
+            label: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn key_locks_prune_uncontended_entries_past_the_limit() {
+        let mut locks: HashMap<GrantKey, Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+        for i in 0..KEY_LOCK_LIMIT {
+            let key = lock_test_key(&format!("project-{i}"));
+            drop(key_lock_for(&mut locks, &key));
+        }
+        assert_eq!(locks.len(), KEY_LOCK_LIMIT);
+
+        // Kept alive outside the map: strong_count > 1, so it must survive.
+        let held_key = lock_test_key("held");
+        let held = key_lock_for(&mut locks, &held_key);
+        // This insert pushes the map past the limit and prunes idle entries.
+        let current_key = lock_test_key("current");
+        drop(key_lock_for(&mut locks, &current_key));
+
+        assert!(!locks.contains_key(&lock_test_key("project-0")));
+        assert!(locks.contains_key(&held_key));
+        assert_eq!(Arc::strong_count(&held), 2);
+        assert!(locks.contains_key(&current_key));
+    }
 
     #[test]
     fn debug_redacts_the_bearer() {

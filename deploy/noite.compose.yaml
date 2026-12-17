@@ -39,6 +39,7 @@ services:
   noite:
     # Keep the reviewed pin in sync with the canary and gate contract.
     image: ghcr.io/ryuzcorp/noite:2b02834@sha256:0595973c8b5fb320fe75b88319f913c240f24c168fff5ded8fd14debc02cd7b3
+    mem_limit: ${NOITE_MEM_LIMIT:-6g}
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.
@@ -142,6 +143,13 @@ services:
       # fixtures' rate-limit bypasses).
       RUNNER_MAX_APPS_PER_USER: "1024"
       RUNNER_FLEET_MEMORY_MB: "512"
+      # Idle-fleet sleep, local cache cap, build concurrency and per-build
+      # memory bound; MALLOC_ARENA_MAX keeps glibc arenas from ratcheting RSS.
+      RUNNER_SLEEP_AFTER_MIN: "${NOITE_SLEEP_AFTER_MIN:-30}"
+      RUNNER_FLEET_LOCAL_CACHE_MB: "${NOITE_FLEET_LOCAL_CACHE_MB:-128}"
+      RUNNER_BUILD_CONCURRENCY: "${NOITE_BUILD_CONCURRENCY:-1}"
+      RUNNER_BUILD_MEMORY_MB: "${NOITE_BUILD_MEMORY_MB:-2048}"
+      MALLOC_ARENA_MAX: "2"
       NOITE_TELEMETRY: "0"
       NOITE_UPDATE_CHECK: "0"
       # Loopback-only store, same host namespace as the runner. Presigned
@@ -193,6 +201,7 @@ services:
     # Same store pin as Noite's docker/compose.yaml: tag plus multi-arch
     # index digest.
     image: docker.io/rustfs/rustfs:1.0.5@sha256:b81d16a90ee25bd9511280127ca1471788c6e874cf0f0da759645f46b2dc1d74
+    mem_limit: ${RUSTFS_MEM_LIMIT:-1280m}
     restart: unless-stopped
     command: ["/data"]
     network_mode: host

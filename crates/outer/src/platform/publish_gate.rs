@@ -640,13 +640,19 @@ mod tests {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     }
 
+    fn test_client() -> &'static reqwest::Client {
+        static CLIENT: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(reqwest::Client::new);
+        &CLIENT
+    }
+
     async fn send_signed(
         url: &str,
         body: &[u8],
         secret: &str,
         timestamp: &str,
     ) -> (u16, serde_json::Value) {
-        let response = reqwest::Client::new()
+        let response = test_client()
             .post(url)
             .header("content-type", "application/json")
             .header("x-noite-gate-timestamp", timestamp)

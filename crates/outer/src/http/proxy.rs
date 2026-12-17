@@ -63,7 +63,9 @@ pub struct ProxyState {
     /// and every noite forward fails closed.
     edge_client: Option<crate::platform::edge_client::EdgeHttpClient>,
     /// Last `touch_request` write per app: `touch_request` writes at most
-    /// [`TOUCH_EVERY_MS`] often per app.
+    /// [`TOUCH_EVERY_MS`] often per app. Bounded to [`LAST_TOUCH_LIMIT`]
+    /// entries by [`record_touch`]; there is no app-delete hook in this
+    /// module, so the size bound is the only eviction.
     pub last_touch_ms: Arc<Mutex<HashMap<String, i64>>>,
     /// After-live moderation hooks (spec §15.2): the Jev client, crawl
     /// config and effect deps the `/.outer/report` path crawls with.
@@ -80,10 +82,11 @@ pub struct ProxyState {
     /// adults-only: such an app fails closed at confirm time, like the
     /// access gate without its key.
     pub age_key: Option<crate::age::AgeKey>,
-    /// Process-wide Argon2 verify budget (8 permits): `unlock_submit` takes
-    /// one before hashing and fails fast with 429 when none is free, so a
-    /// burst of unlocks never stacks blocking-pool threads. From state, never
-    /// global, so tests scope their own budget.
+    /// Shared Argon2 verify budget (four permits total across password
+    /// sign-in and the access gate): `unlock_submit` takes one before
+    /// hashing and fails fast with 429 when none is free, so a burst of
+    /// unlocks never stacks blocking-pool threads. From state, never global,
+    /// so tests scope their own budget.
     pub verify_permits: Arc<tokio::sync::Semaphore>,
     /// Noite edge origin for phase-3 forwarding
     /// (`OUTER_NOITE_EDGE`, loopback HTTP only): a noite-flagged app's live
@@ -107,6 +110,24 @@ pub struct ProxyState {
     /// app ungated.
     pub edge_policy: bool,
 }
+/// Maximum entries kept in [`ProxyState::last_touch_ms`].
+pub const LAST_TOUCH_LIMIT: usize = 512;
+
+/// Record an app's last touch time and bound the map to
+/// [`LAST_TOUCH_LIMIT`] entries, dropping the oldest timestamps first.
+pub fn record_touch(map: &mut HashMap<String, i64>, app: &str, at_ms: i64) {
+    map.insert(app.to_string(), at_ms);
+    if map.len() <= LAST_TOUCH_LIMIT {
+        return;
+    }
+    let mut ordered: Vec<(String, i64)> = map.drain().collect();
+    ordered.sort_by_key(|(_, at)| *at);
+    let drop = ordered.len() - LAST_TOUCH_LIMIT;
+    for (app, at) in ordered.into_iter().skip(drop) {
+        map.insert(app, at);
+    }
+}
+
 impl ProxyState {
     /// Build the per-state upstream client and the per-state touch-throttle
     /// map alongside the state the integration owner already mounts.
@@ -120,7 +141,7 @@ impl ProxyState {
             crawl_hooks: None,
             access_key: None,
             age_key: None,
-            verify_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            verify_permits: Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS)),
             noite_edge: None,
             edge_ready: None,
             platform_domain: apps_domain,
@@ -219,6 +240,14 @@ impl ProxyState {
     /// [`crate::access::AccessKey::test_key`]).
     pub fn with_access_key(mut self, key: crate::access::AccessKey) -> Self {
         self.access_key = Some(key);
+        self
+    }
+
+    /// Share the Argon2 verify budget with password sign-in: both gates draw
+    /// from the same permits so their combined concurrency stays within
+    /// [`crate::auth::VERIFY_PERMITS`].
+    pub fn with_verify_permits(mut self, permits: Arc<tokio::sync::Semaphore>) -> Self {
+        self.verify_permits = permits;
         self
     }
 
@@ -1005,8 +1034,9 @@ async fn unlock_submit(state: &ProxyState, app: &apps::App, req: Request) -> Res
     let Some(expected) = app.access_hash.as_deref() else {
         return redirect_next(next);
     };
-    // One Argon2 verify at a time per permit, burst-wide: fail fast with
-    // 429 when the cap is spent rather than queueing blocking-pool work.
+    // One Argon2 verify at a time per permit, burst-wide (shared with
+    // password sign-in): fail fast with 429 when the cap is spent rather
+    // than queueing blocking-pool work.
     // The refusal records nothing: no failure happened.
     let Ok(_permit) = state.verify_permits.try_acquire() else {
         return limited_response(1);
@@ -1344,6 +1374,23 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn touch_map_drops_oldest_entries_past_the_limit() {
+        let mut map = HashMap::new();
+        for i in 0..(LAST_TOUCH_LIMIT as i64 + 40) {
+            record_touch(&mut map, &format!("app-{i}"), 1_000 + i);
+        }
+        assert_eq!(map.len(), LAST_TOUCH_LIMIT);
+        // The 40 oldest writes were pruned; the newest one is retained.
+        assert!(!map.contains_key("app-0"));
+        assert!(!map.contains_key("app-39"));
+        assert_eq!(map.get("app-40"), Some(&1_040));
+        assert_eq!(
+            map.get(&format!("app-{}", LAST_TOUCH_LIMIT as i64 + 39)),
+            Some(&(1_000 + LAST_TOUCH_LIMIT as i64 + 39))
+        );
+    }
 
     use axum::body::to_bytes;
     use axum::routing::Router;

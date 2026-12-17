@@ -42,6 +42,11 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Process-wide concurrent Argon2 verification budget shared by password
+/// sign-in and the hosted-app access gate. Four permits bound the peak at
+/// ~76 MiB (each Argon2id verify is ~19 MiB).
+pub const VERIFY_PERMITS: usize = 4;
+
 /// Built once in main.rs from config.rs; passed explicitly (no globals).
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
@@ -55,8 +60,9 @@ pub struct AuthConfig {
     /// password on the console and OAuth pages. Empty = password sign-in is
     /// off.
     pub review_logins: Vec<ReviewLogin>,
-    /// Concurrent Argon2 verifications (8 permits). A permit is taken before
-    /// any hash runs; with every permit busy the sign-in fails fast with
+    /// Shared Argon2 verification permits (four total across password
+    /// sign-in and the access gate). A permit is taken before any hash
+    /// runs; with every permit busy the sign-in fails fast with
     /// `rate_limited` instead of queueing expensive work.
     pub password_permits: Arc<tokio::sync::Semaphore>,
     /// `OUTER_SIGNUP=open|closed` (default closed). Open admits anyone passing
@@ -87,6 +93,8 @@ pub struct AuthConfig {
     pub is_local: bool,
     /// CIMD fetches allow loopback/client images (tests only, never prod).
     pub allow_loopback_fetch: bool,
+    /// Bounded cache of HTTP clients pinned to vetted CIMD addresses.
+    pub cimd_clients: cimd::PinnedClients,
     /// Behind the Cloudflare Tunnel: rate limits key on `CF-Connecting-IP`,
     /// else on the TCP peer.
     pub behind_tunnel: bool,
@@ -728,7 +736,7 @@ pub async fn reviewer_sign_in_attributed(
         Ok(None) => {}
         Err(err) => return Err(AuthError::new("db", format!("{err}"))),
     }
-    // One Argon2 verify at a time per permit; with all eight busy the caller
+    // One Argon2 verify at a time per permit; with all four busy the caller
     // gets a retry instead of queueing another expensive hash.
     let permit = match cfg.password_permits.try_acquire() {
         Ok(permit) => permit,
@@ -1272,7 +1280,7 @@ pub mod test_support {
                 email: REVIEW_EMAIL.to_string(),
                 password_hash: REVIEW_PHC.to_string(),
             }],
-            password_permits: Arc::new(tokio::sync::Semaphore::new(8)),
+            password_permits: Arc::new(tokio::sync::Semaphore::new(VERIFY_PERMITS)),
             signup_open: true,
             terms_version: "2026-10-23".to_string(),
             well_known_dir: std::path::PathBuf::from("/nonexistent"),
@@ -1285,6 +1293,7 @@ pub mod test_support {
             notify_from: Some("notify@notify.outer.localhost".to_string()),
             is_local: true,
             allow_loopback_fetch: true,
+            cimd_clients: Default::default(),
             behind_tunnel: false,
         };
         (config, codes)

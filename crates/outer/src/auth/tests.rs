@@ -2633,6 +2633,29 @@ async fn fake_cimd() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
+async fn argon2_budget_is_four_shared_by_password_sign_in_and_access_gate() {
+    let pool = test_pool().await;
+    let (config, _) = test_config();
+    let shared = config.password_permits.clone();
+    let gate = crate::http::proxy::ProxyState::new(pool, "outer.test".to_string(), false);
+    assert_eq!(
+        gate.verify_permits.available_permits(),
+        auth::VERIFY_PERMITS
+    );
+    let gate = gate.with_verify_permits(shared.clone());
+    assert_eq!(shared.available_permits(), 4);
+    assert_eq!(gate.verify_permits.available_permits(), 4);
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(shared.try_acquire().expect("one of the four permits"));
+    }
+    assert!(shared.try_acquire().is_err());
+    assert!(gate.verify_permits.try_acquire().is_err());
+    let _ = held.pop();
+    assert!(gate.verify_permits.try_acquire().is_ok());
+}
+
+#[tokio::test]
 async fn cimd_policy_enforced_on_loopback() {
     use crate::auth::cimd;
     let pool = test_pool().await;

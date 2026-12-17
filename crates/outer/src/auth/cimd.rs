@@ -6,7 +6,9 @@
 //! /oauth/register`. Known clients only get a friendlier label; their
 //! redirects always come from their own document.
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
@@ -27,6 +29,70 @@ pub const MAX_DOC_BYTES: usize = 16 * 1024;
 const DOC_TTL_MS: i64 = 86_400_000;
 /// CIMD fetch timeout.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound on cached resolve-pinned clients so attacker-chosen client_ids
+/// cannot grow the cache without limit.
+const PINNED_CLIENTS_MAX: usize = 32;
+
+/// Bounded cache of HTTP clients pinned to a vetted address, keyed by
+/// `(host, port, ip)`. The SSRF guard pins the connection with
+/// `ClientBuilder::resolve`, so a client cannot be shared across hosts or
+/// addresses; this cache reuses the client for a repeated fetch of the same
+/// pinned target instead of rebuilding one per request.
+#[derive(Clone)]
+pub struct PinnedClients {
+    inner: Arc<Mutex<PinnedClientsInner>>,
+}
+
+#[derive(Default)]
+struct PinnedClientsInner {
+    clients: HashMap<(String, u16, IpAddr), reqwest::Client>,
+    order: VecDeque<(String, u16, IpAddr)>,
+}
+
+impl Default for PinnedClients {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PinnedClientsInner::default())),
+        }
+    }
+}
+
+impl std::fmt::Debug for PinnedClients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedClients").finish_non_exhaustive()
+    }
+}
+
+impl PinnedClients {
+    /// Return the client pinned to `ip:port` for `host`, building it on a
+    /// miss and evicting the oldest entry at the cap.
+    fn client(&self, host: &str, port: u16, ip: IpAddr) -> Result<reqwest::Client, String> {
+        let key = (host.to_string(), port, ip);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = inner.clients.get(&key) {
+            return Ok(cached.clone());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(FETCH_TIMEOUT)
+            // A redirect would leave the vetted, pinned address (SSRF): CIMD
+            // documents are served directly or not at all.
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(host, SocketAddr::new(ip, port))
+            .build()
+            .map_err(|err| format!("client failed: {err}"))?;
+        if inner.clients.len() >= PINNED_CLIENTS_MAX {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.clients.remove(&oldest);
+            }
+        }
+        inner.order.push_back(key.clone());
+        inner.clients.insert(key, client.clone());
+        Ok(client)
+    }
+}
 
 /// A resolved client: what the consent page labels and where it may return.
 #[derive(Debug, Clone)]
@@ -274,14 +340,12 @@ async fn fetch_cimd(
         .map(|addr| addr.ip())
         .find(|ip| cfg.allow_loopback_fetch || is_public_ip(*ip))
         .ok_or(ClientError::PrivateIp)?;
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        // A redirect would leave the vetted, pinned address (SSRF): CIMD
-        // documents are served directly or not at all.
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(&host, SocketAddr::new(vetted, port))
-        .build()
-        .map_err(|err| ClientError::Fetch(format!("client failed: {err}")))?;
+    // SSRF guard: the client pins DNS to the vetted address via `.resolve`,
+    // so it is cached per (host, port, ip) rather than shared across hosts.
+    let client = cfg
+        .cimd_clients
+        .client(&host, port, vetted)
+        .map_err(ClientError::Fetch)?;
     let response = client
         .get(client_id)
         .header("accept", "application/json")
@@ -533,6 +597,21 @@ mod tests {
                 "{ip} must count as public"
             );
         }
+    }
+
+    #[test]
+    fn pinned_clients_cache_reuses_pinned_target_and_stays_bounded() {
+        let cache = PinnedClients::default();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let _ = cache.client("example.test", 443, ip).unwrap();
+        let _ = cache.client("example.test", 443, ip).unwrap();
+        assert_eq!(cache.inner.lock().unwrap().clients.len(), 1);
+        let _ = cache.client("example.test", 8443, ip).unwrap();
+        assert_eq!(cache.inner.lock().unwrap().clients.len(), 2);
+        for port in 0..(PINNED_CLIENTS_MAX as u16 + 8) {
+            let _ = cache.client("flood.test", 1000 + port, ip).unwrap();
+        }
+        assert!(cache.inner.lock().unwrap().clients.len() <= PINNED_CLIENTS_MAX);
     }
 
     #[test]

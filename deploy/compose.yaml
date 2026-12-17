@@ -16,6 +16,7 @@ name: outer
 services:
   outer:
     image: ${OUTER_IMAGE:?set OUTER_IMAGE in /srv/outer/release.env (deploy/release.sh writes it)}
+    mem_limit: ${OUTER_MEM_LIMIT:-1g}
     restart: unless-stopped
     # The image is local-only (deploy/release.sh streams it in with
     # save|load): never pull, so a missing image fails closed instead of
@@ -35,6 +36,8 @@ services:
     # Docker's default capability set is unchanged.
     env_file:
       - /srv/outer/outer.env
+    environment:
+      MALLOC_ARENA_MAX: "2"
     volumes:
       # SQLite and platform git mirrors/state: the bucket can rebuild it via
       # the snapshot restore, but the live DB lives here.
@@ -75,6 +78,7 @@ services:
   # caps or mounts besides its own runtime directory.
   edge-connector:
     image: ${OUTER_IMAGE:?set OUTER_IMAGE in /srv/outer/release.env (deploy/release.sh writes it)}
+    mem_limit: ${OUTER_EDGE_CONNECTOR_MEM_LIMIT:-128m}
     pull_policy: never
     restart: unless-stopped
     network_mode: host
@@ -86,6 +90,7 @@ services:
       OUTER_NOITE_EDGE: http://127.0.0.1:8091
       OUTER_NOITE_EDGE_SOCKET: /run/outer-edge/edge.sock
       OUTER_NOITE_EDGE_TRUSTED_UID: "1001"
+      MALLOC_ARENA_MAX: "2"
     volumes:
       - /run/outer-edge:/run/outer-edge
     cap_drop: [ALL]

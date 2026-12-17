@@ -270,6 +270,11 @@ pub fn for_app(state: &McpState, app: &App) -> Result<Option<NoiteSettings>, Pla
     Ok(Some(NoiteSettings::for_project(noite, project)))
 }
 
+/// Maximum entries kept in [`project_locks`] before uncontended locks are
+/// pruned. Project deletion lives in `apps::delete`, outside this module, so
+/// the size bound is the only eviction here.
+const PROJECT_LOCK_LIMIT: usize = 512;
+
 /// One lock per hosted project for read-merge-write settings operations
 /// (limits patches/reconciles and the secret cap check). The lock is
 /// process-wide so every `NoiteSettings` clone and backend shares it.
@@ -279,12 +284,26 @@ fn project_locks() -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::syn
     LOCKS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
-async fn project_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = project_locks().lock().await;
-    locks
+/// Return the lock for `id`, inserting it if absent. Once the map passes
+/// [`PROJECT_LOCK_LIMIT`], drop entries with no holder left (only the map
+/// still references them); the returned clone keeps the caller's entry alive.
+fn project_lock_for(
+    locks: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let lock = locks
         .entry(id.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .clone();
+    if locks.len() > PROJECT_LOCK_LIMIT {
+        locks.retain(|_, candidate| Arc::strong_count(candidate) > 1);
+    }
+    lock
+}
+
+async fn project_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = project_locks().lock().await;
+    project_lock_for(&mut locks, id)
 }
 
 /// Serializes one project's read-modify-write settings across threads *and*
@@ -1328,6 +1347,27 @@ fn encode(value: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn project_locks_prune_uncontended_entries_past_the_limit() {
+        let mut locks: HashMap<String, Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+        for i in 0..PROJECT_LOCK_LIMIT {
+            let id = format!("project-{i}");
+            drop(project_lock_for(&mut locks, &id));
+        }
+        assert_eq!(locks.len(), PROJECT_LOCK_LIMIT);
+
+        // Kept alive outside the map: strong_count > 1, so it must survive.
+        let held = project_lock_for(&mut locks, "held");
+        // This insert pushes the map past the limit and prunes idle entries.
+        drop(project_lock_for(&mut locks, "current"));
+
+        assert!(!locks.contains_key("project-0"));
+        assert!(!locks.contains_key(&format!("project-{}", PROJECT_LOCK_LIMIT - 1)));
+        assert!(locks.contains_key("held"));
+        assert_eq!(Arc::strong_count(&held), 2);
+        assert!(locks.contains_key("current"));
+    }
 
     #[derive(Debug, Clone)]
     struct Recorded {
