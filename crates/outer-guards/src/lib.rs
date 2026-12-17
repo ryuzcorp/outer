@@ -226,6 +226,8 @@ pub const RESERVED_SLUGS: &[&str] = &[
     "www",
     "mcp",
     "api",
+    // Hosted Noite routes `id.<apps domain>` to Noite ID and refuses the slug.
+    "id",
     "app",
     "git",
     "admin",
