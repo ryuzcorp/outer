@@ -518,6 +518,7 @@ async fn setup(env: FixtureEnv, ingress_config: EdgeIngressConfig) -> Fixture {
         Some(AgeKey::derive("outer-edge-contract-age")),
         Some(ingress.clone()),
         None,
+        Arc::new(tokio::sync::Semaphore::new(outer::auth::VERIFY_PERMITS)),
     )
     .await
     .expect("bind the edge decision socket");

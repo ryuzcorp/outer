@@ -1153,6 +1153,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // Refresh the proof every few seconds; a failed refresh clears it at
     // once, so a hosted route never outlives the guard it trusts.
     let ingress_task = edge_ready.as_ref().map(|ingress| ingress.spawn());
+    let verify_permits = auth.config.password_permits.clone();
     let edge_task = match &config.edge_auth {
         Some(edge) => Some(
             outer::platform::edge::spawn(
@@ -1164,6 +1165,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 Some(age_key.clone()),
                 edge_ready.clone(),
                 Some(crawl_hooks.clone()),
+                verify_permits.clone(),
             )
             .await?,
         ),
@@ -1179,7 +1181,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let verify_permits = auth.config.password_permits.clone();
     let app = http::app(
         http::AppState {
             pool: pool.clone(),

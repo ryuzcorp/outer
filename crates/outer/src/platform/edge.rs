@@ -70,7 +70,6 @@ const MAX_FIELD_BYTES: usize = 8 * 1024;
 const MAX_COOKIE_BYTES: usize = 4 * 1024;
 const REPLAY_WINDOW_SECS: i64 = 120;
 const REPLAY_MAX: usize = 4096;
-const VERIFY_PERMITS: usize = 8;
 
 /// Validate the protected parent of the hook socket. Used both at config
 /// parse time and again before binding, so the check cannot be skipped by a
@@ -137,6 +136,7 @@ pub async fn spawn(
     age_key: Option<AgeKey>,
     ingress: Option<Arc<EdgeIngress>>,
     crawl_hooks: Option<CrawlHooks>,
+    verify_permits: Arc<tokio::sync::Semaphore>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
     validate_socket_parent(&config.socket).map_err(anyhow::Error::msg)?;
     match std::fs::symlink_metadata(&config.socket) {
@@ -169,7 +169,7 @@ pub async fn spawn(
         age_key,
         ingress,
         crawl_hooks,
-        verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
+        verify_permits,
         replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
     });
     let app = Router::new()
@@ -283,7 +283,8 @@ struct EdgeState {
     /// installs without them): a report still queues and the sweep remains
     /// the backstop. The report handler starts no task of its own.
     crawl_hooks: Option<CrawlHooks>,
-    verify_permits: tokio::sync::Semaphore,
+    /// Shared Argon2 verification budget (`crate::auth::VERIFY_PERMITS`).
+    verify_permits: Arc<tokio::sync::Semaphore>,
     replay: Mutex<ReplayCache>,
 }
 
@@ -1230,7 +1231,7 @@ mod tests {
             age_key: Some(AgeKey::test_key()),
             ingress,
             crawl_hooks: None,
-            verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
+            verify_permits: Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS)),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
         })
     }
@@ -2084,6 +2085,7 @@ mod tests {
             Some(AgeKey::test_key()),
             None,
             None,
+            Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS)),
         )
         .await
         .unwrap();
@@ -2146,6 +2148,7 @@ mod tests {
             None,
             None,
             None,
+            Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS)),
         )
         .await
         .unwrap_err();
@@ -2654,6 +2657,7 @@ mod tests {
             Some(AgeKey::test_key()),
             None,
             None,
+            Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS)),
         )
         .await
         .unwrap();
@@ -3023,7 +3027,7 @@ mod tests {
             age_key: Some(AgeKey::test_key()),
             ingress: None,
             crawl_hooks: None,
-            verify_permits: tokio::sync::Semaphore::new(VERIFY_PERMITS),
+            verify_permits: Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS)),
             replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
         });
         let payload = req_payload("h-1", "shop.outer.test", "live", "GET", "/", &[], None);
@@ -3056,5 +3060,30 @@ mod tests {
                 .is_some(),
             "the beacon denial is signed even when policy tables are absent"
         );
+    }
+
+    #[tokio::test]
+    async fn edge_verify_permits_share_the_argon2_budget() {
+        let shared = Arc::new(tokio::sync::Semaphore::new(crate::auth::VERIFY_PERMITS));
+        let state = EdgeState {
+            pool: SqlitePool::connect_lazy("sqlite::memory:").unwrap(),
+            secret: SECRET.to_string(),
+            apps_domain: "outer.test".to_string(),
+            domain: "outer.test".to_string(),
+            access_key: Some(AccessKey::test_key()),
+            age_key: Some(AgeKey::test_key()),
+            ingress: None,
+            crawl_hooks: None,
+            verify_permits: shared.clone(),
+            replay: Mutex::new(ReplayCache::new(REPLAY_MAX)),
+        };
+        let mut held = Vec::new();
+        for _ in 0..crate::auth::VERIFY_PERMITS {
+            held.push(shared.try_acquire().expect("one of the shared permits"));
+        }
+        assert!(shared.try_acquire().is_err());
+        assert!(state.verify_permits.try_acquire().is_err());
+        let _ = held.pop();
+        assert!(state.verify_permits.try_acquire().is_ok());
     }
 }
