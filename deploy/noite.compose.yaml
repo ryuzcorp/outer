@@ -1,6 +1,6 @@
 # Headless hosted Noite on outer-vps (stack spec §4.1 production stack).
 #
-# Production pin: ryuzcorp/noite 062a140 (v0.3.0-beta.7, Cello 0.4.3), complete hosted publish manifests.
+# Production pin: ryuzcorp/noite 2b02834 (v0.3.0-beta.11 + Cello 0.5.1), complete hosted publish manifests.
 # Every tenant fleet app listener binds 127.0.0.1:<port>, not 0.0.0.0. The
 # digest below is the exact multi-arch index for that tag. Follow the
 # host checks and rollback instructions. Do not reproduce hostile reachability or add
@@ -38,7 +38,7 @@ name: outer-noite
 services:
   noite:
     # Keep the reviewed pin in sync with the canary and gate contract.
-    image: ghcr.io/ryuzcorp/noite:062a140@sha256:14a040c85b318a9f983a0985511bd91a998245841c8b79f659fffd6944d85c63
+    image: ghcr.io/ryuzcorp/noite:2b02834@sha256:0595973c8b5fb320fe75b88319f913c240f24c168fff5ded8fd14debc02cd7b3
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
     # every fleet, then Caddy, then writes the final state snapshot.

@@ -7,7 +7,7 @@
 #
 # The image is pinned by tag *and* digest: the tag alone lets a re-push
 # change what CI probes without a commit here. This is the production pin
-# (ryuzcorp/noite 062a140, complete hosted publish manifests), the same
+# (ryuzcorp/noite 2b02834, complete hosted publish manifests), the same
 # image as `deploy/noite.compose.yaml` and the other contract lanes.
 # Bump them together; never float the tag.
 
@@ -15,7 +15,7 @@ name: outer-noite-contract
 
 services:
   noite:
-    image: ghcr.io/ryuzcorp/noite:062a140@sha256:14a040c85b318a9f983a0985511bd91a998245841c8b79f659fffd6944d85c63
+    image: ghcr.io/ryuzcorp/noite:2b02834@sha256:0595973c8b5fb320fe75b88319f913c240f24c168fff5ded8fd14debc02cd7b3
     environment:
       RUST_LOG: noite_runner=info,tower_http=info
       BASE_DOMAIN: noite.localhost
