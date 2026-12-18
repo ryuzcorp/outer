@@ -25,7 +25,7 @@ pub struct ExportCodeInput {
 /// messages). Export is available on every plan (owner-only stays): the
 /// caller checks the role first; this builds the zip. A plan-lookup failure
 /// propagates as `internal`. Hosted apps export through the Noite archives
-/// API (which mints `project:deploy`); the track row below is native
+/// API (which mints `project:read`); the track row below is native
 /// bookkeeping and is skipped for them.
 pub(crate) async fn export_for_owner(
     state: &McpState,

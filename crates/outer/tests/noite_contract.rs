@@ -683,12 +683,13 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
     client.delete_project(&project).await.ok();
 }
 
-/// Archives mint `project:deploy` and answer a presigned URL; a
-/// `project:read` grant must be refused. Fails before the adapter mints
-/// the right scope for exports.
+/// Archives mint `project:read` and answer a presigned URL, and a direct
+/// `project:read` grant gets 200; the legacy `project:deploy` grant stays
+/// accepted during rollout. Fails before the adapter stops borrowing the
+/// deploy scope for exports.
 #[tokio::test]
 #[ignore]
-async fn archive_mints_deploy_and_answers_presigned_url() {
+async fn archive_mints_read_and_answers_presigned_url() {
     use outer::platform::Platform as _;
     let Some(client) = contract_client() else {
         return;
@@ -717,7 +718,7 @@ async fn archive_mints_deploy_and_answers_presigned_url() {
     assert!(info.size_bytes > 0);
     assert!(!info.expires_at.is_empty());
 
-    // A read-scoped grant must not mint an archive.
+    // A read-scoped grant archives on its own (Noite's new contract).
     let read_grant = client
         .mint_grant(&project, &["project:read"], "contract:read")
         .await
@@ -728,15 +729,44 @@ async fn archive_mints_deploy_and_answers_presigned_url() {
             api_base(),
             project_id(&project)
         ))
-        .bearer_auth(read_grant.bearer)
+        .bearer_auth(&read_grant.bearer)
         .json(&serde_json::json!({}))
         .send()
         .await
         .expect("archive with read grant failed to send");
     assert_eq!(
         res.status(),
-        reqwest::StatusCode::FORBIDDEN,
-        "archives with project:read must be refused"
+        reqwest::StatusCode::OK,
+        "archives with project:read must succeed"
+    );
+    let archived: serde_json::Value = res.json().await.expect("archive body");
+    assert!(
+        archived["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http")),
+        "read grant must answer a download URL"
+    );
+
+    // Older Outer pins still mint `project:deploy`; keep that accepted.
+    let deploy_grant = client
+        .mint_grant(&project, &["project:deploy"], "contract:legacy-deploy")
+        .await
+        .expect("legacy deploy mint failed");
+    let res = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/projects/{}/archives",
+            api_base(),
+            project_id(&project)
+        ))
+        .bearer_auth(&deploy_grant.bearer)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("archive with legacy deploy grant failed to send");
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::OK,
+        "archives with the legacy project:deploy grant must stay accepted"
     );
 
     client.delete_project(&project).await.ok();

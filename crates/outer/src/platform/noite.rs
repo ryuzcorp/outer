@@ -1010,7 +1010,7 @@ impl NoitePlatform {
     }
 
     /// A minted `project:read` bearer for one user action. All reads share
-    /// this scope (archives are the exception: Noite gates them as writes).
+    /// this scope, including archives.
     async fn read_grant(
         &self,
         project: &ProjectRef,
@@ -1875,14 +1875,10 @@ impl Platform for NoitePlatform {
         label: &str,
     ) -> Result<ArchiveInfo, PlatformError> {
         let id = Self::hosted_id(project)?;
-        // Archives are writes in Noite's scope table, so this is the one
-        // read-cluster call that mints `project:deploy`.
-        let owned = ProjectRef {
-            app_id: project.app_id.clone(),
-            slug: project.slug.clone(),
-            noite_project_id: Some(id.to_string()),
-        };
-        let grant = self.mint_grant(&owned, &["project:deploy"], label).await?;
+        // Archives are read-scoped in Noite: exports never borrow a deploy
+        // grant (older pins still accept the legacy deploy scope on this
+        // route during rollout).
+        let grant = self.read_grant(project, label).await?;
         let url = format!("{}/api/v1/projects/{id}/archives", self.api_base);
         let res = self
             .client
@@ -3751,6 +3747,53 @@ mod tests {
         assert_eq!(
             files,
             vec![("b.ts".to_string(), 'D'), ("x.ts".to_string(), 'A')]
+        );
+    }
+
+    /// Archives are read-scoped in Noite: the stub refuses a deploy-only
+    /// token, and the adapter's archive call must mint `project:read`
+    /// (fail-before: it minted `project:deploy`, so the stub refused it).
+    #[tokio::test]
+    async fn archive_mints_read_scope_and_stub_refuses_deploy_only() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let platform = NoitePlatform::for_tests(&stub.base);
+        let project = stub_project();
+        let sha = stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "seed",
+                "puts": [{"path": "a.ts", "content": "a\n"}],
+            }),
+        )
+        .await;
+
+        let deploy = platform
+            .mint_grant(&project, &["project:deploy"], "test:deploy")
+            .await
+            .expect("deploy grant");
+        let refused = reqwest::Client::new()
+            .post(format!("{}/api/v1/projects/p-1/archives", stub.base))
+            .bearer_auth(&deploy.bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("deploy-only archive send");
+        assert_eq!(
+            refused.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "a deploy-only token must not archive"
+        );
+
+        let info = platform
+            .archive(&project, None, "test:archive")
+            .await
+            .expect("archive with the read-scoped grant");
+        assert_eq!(info.sha, sha, "archive must pin the tip");
+        let grants = stub.state.minted_grants().await;
+        assert!(
+            grants.iter().any(|grant| grant.project_id == "p-1"
+                && grant.scopes == vec!["project:read".to_string()]),
+            "archive must mint project:read: {grants:?}"
         );
     }
 

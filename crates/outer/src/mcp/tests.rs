@@ -5961,9 +5961,16 @@ async fn look_at_app_hosted_mints_a_noite_token_for_the_ready_custom_claim() {
     let mints = stub.state.look_mints().await;
     assert_eq!(mints.len(), 1, "exactly one look token minted");
     assert_eq!(mints[0].0, "h-1");
+    let grants = stub.state.minted_grants().await;
+    let spent = grants
+        .iter()
+        .find(|grant| format!("Bearer {}", grant.bearer) == mints[0].1)
+        .expect("the look token mint spent a minted project grant");
+    assert_eq!(spent.project_id, "h-1");
     assert_eq!(
-        mints[0].1, "Bearer stub-bearer",
-        "the mint spent the project grant"
+        spent.scopes,
+        vec!["project:read".to_string()],
+        "the look token mint spent a read-scoped project grant"
     );
     assert_eq!(mints[0].2, "{}", "no TTL field: Noite's default applies");
 }

@@ -714,6 +714,14 @@ impl Inner {
     }
 }
 
+/// One grant minted through the stub: its bearer, project and scopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MintedGrant {
+    pub(crate) bearer: String,
+    pub(crate) project_id: String,
+    pub(crate) scopes: Vec<String>,
+}
+
 /// What the create path and tests did against the stub.
 #[derive(Default)]
 pub(crate) struct StubState {
@@ -729,6 +737,9 @@ pub(crate) struct StubState {
     project_release: tokio::sync::Notify,
     /// `(project id, authorization, body)` per look-token mint, in order.
     look_mints: tokio::sync::Mutex<Vec<(String, String, String)>>,
+    next_grant: AtomicUsize,
+    /// Grants minted through `/api/v1/grants`, in order.
+    grants: tokio::sync::Mutex<Vec<MintedGrant>>,
     inner: tokio::sync::Mutex<Inner>,
 }
 
@@ -751,6 +762,11 @@ impl StubState {
     /// Every look-token mint the stub served, in order.
     pub(crate) async fn look_mints(&self) -> Vec<(String, String, String)> {
         self.look_mints.lock().await.clone()
+    }
+
+    /// Every grant minted through `/api/v1/grants`, in order.
+    pub(crate) async fn minted_grants(&self) -> Vec<MintedGrant> {
+        self.grants.lock().await.clone()
     }
 
     /// Make the next commit fail, so the create's seed-failure cleanup runs.
@@ -1165,9 +1181,34 @@ async fn not_found_json() -> axum::response::Response {
     not_found("stub: no such route")
 }
 
-async fn grant() -> impl IntoResponse {
+async fn grant(State(state): State<Arc<StubState>>, Json(body): Json<Value>) -> impl IntoResponse {
+    let project_id = body
+        .get("projectId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let scopes: Vec<String> = body
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let bearer = format!(
+        "stub-bearer-{}",
+        state.next_grant.fetch_add(1, Ordering::SeqCst) + 1
+    );
+    state.grants.lock().await.push(MintedGrant {
+        bearer: bearer.clone(),
+        project_id,
+        scopes,
+    });
     Json(json!({
-        "bearer": "stub-bearer",
+        "bearer": bearer,
         "grantId": "g-1",
         "expiresAt": "2030-01-01T00:00:00Z"
     }))
@@ -2342,12 +2383,37 @@ async fn rollback(
     Json(json!({"sha": sha, "id": dep})).into_response()
 }
 
+/// Whether `headers` carry a grant minted for `project_id` with
+/// `project:read`: archives are read-scoped, so a deploy-only grant is
+/// refused even though other stub routes do not inspect bearer scopes.
+async fn archive_is_authorized(state: &StubState, headers: &HeaderMap, project_id: &str) -> bool {
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    state.grants.lock().await.iter().any(|grant| {
+        grant.bearer == token
+            && grant.project_id == project_id
+            && grant.scopes.iter().any(|scope| scope == "project:read")
+    })
+}
+
 async fn archive(
     State(state): State<Arc<StubState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
+    if !archive_is_authorized(&state, &headers, &id).await {
+        return err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "archives require project:read",
+        );
+    }
     let rev = body.get("ref").and_then(Value::as_str).map(str::to_string);
     let mut inner = state.inner.lock().await;
     let project = inner.project_or_create(&id);

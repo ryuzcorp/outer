@@ -496,8 +496,9 @@ pub trait Platform: Send + Sync {
         label: &str,
     ) -> impl Future<Output = Result<DiffResult, PlatformError>> + Send;
     /// A one-hour presigned zip of `rev` (default: head). Noite mints with
-    /// `project:deploy` (its scope table gates archives as writes); the
-    /// bytes travel over the presigned URL, never through Outer.
+    /// `project:read` (archives are read-scoped; older pins accept the
+    /// legacy `project:deploy` scope on the same route); the bytes travel
+    /// over the presigned URL, never through Outer.
     fn archive(
         &self,
         project: &ProjectRef,

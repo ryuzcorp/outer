@@ -784,7 +784,7 @@ Everything in this section exists in slice 1:
 
 Same output shapes, thinner data — verified against the pinned Noite
 (`apps/runner/src/host/forge.rs`, `host/source.rs`,
-`api/farol_commits.rs`, openapi `v2.json`). The pinned beta.12 additive
+`api/farol_commits.rs`, openapi `v2.json`). The pinned Noite additive
 fields are consumed: history and compare summaries carry `body` (joined as
 `subject + "\n\n" + body`), tree reads request `lines=true` for per-file
 counts, and diffs request `mode=two-dot` for the literal `base..head`
@@ -797,13 +797,10 @@ comparison.
   for a root commit) — real Noite data, not a placeholder.
 - Empty hosted repo: MCP history answers `(no commits)`; tree/file reads
   404 `not_found` with Noite's message.
-
-### Noite follow-ups (needs a Noite change, not Outer)
-
-1. Read-scoped archives (`POST /api/v1/projects/{id}/archives`): the endpoint
-   lives under the `project:deploy` scope, so every export mints a deploy
-   grant. Honoring `project:read` for archive mints would let read-only
-   exports stop borrowing a write scope.
+- Archives (`POST /api/v1/projects/{id}/archives`) mint `project:read`;
+  Noite accepts that scope for archives and keeps the legacy
+  `project:deploy` scope during rollout for older Outer pins, so exports
+  never borrow a write scope.
 
 
 ## Write deltas (slice 3)

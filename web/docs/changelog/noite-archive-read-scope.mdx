@@ -1,0 +1,9 @@
+---
+title: Archive exports use read-only Noite access
+type: changelog
+date: 2026-12-18
+changelog:
+  category: Fixes
+---
+
+Exporting a hosted app's source now requests Noite's read-only `project:read` scope instead of a deploy-capable grant, so a download never borrows write permission. Noite keeps accepting the legacy deploy scope during rollout so older Outer releases continue to work.
