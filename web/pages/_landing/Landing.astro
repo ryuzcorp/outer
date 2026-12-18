@@ -175,8 +175,8 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
             </h1>
             <p class="hero-lede">{t.hero.lede}</p>
             <div class="hero-actions">
-              <a href={claudeDirectory} class="btn btn-primary btn-lg">{t.hero.addClaude}</a>
               <a href={chatgptPlugins} class="btn btn-primary btn-lg">{t.hero.addChatGPT}</a>
+              <a href={claudeDirectory} class="btn btn-outline btn-lg">{t.hero.addClaude}</a>
               <CopyMcp client:load id="hero-mcp" t={t.mcp} />
             </div>
             <p class="hero-note">
