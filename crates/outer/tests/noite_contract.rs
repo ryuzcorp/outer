@@ -327,22 +327,21 @@ fn api_base() -> String {
 
 /// One direct commit through the Noite commits API: the probe needs
 /// content before the reads have anything to return. Returns the new sha.
-async fn seed_commit(
+async fn post_seed_commit(
     client: &NoitePlatform,
     project: &ProjectRef,
     tag: &str,
-    files: &[(&str, &str)],
     message: &str,
+    mut body: serde_json::Value,
 ) -> String {
     use outer::platform::Platform as _;
     let grant = client
         .mint_grant(project, &["project:deploy"], "contract:seed")
         .await
         .unwrap_or_else(|err| panic!("seed mint failed: {err}"));
-    let puts: Vec<serde_json::Value> = files
-        .iter()
-        .map(|(path, content)| serde_json::json!({"path": path, "content": content}))
-        .collect();
+    body["message"] = serde_json::json!(message);
+    body["author"] = serde_json::json!({"name": "contract", "email": "contract@outer.now"});
+    body["idempotencyKey"] = serde_json::json!(format!("outer-ci-seed-{tag}"));
     let res = reqwest::Client::new()
         .post(format!(
             "{}/api/v1/projects/{}/commits",
@@ -350,12 +349,7 @@ async fn seed_commit(
             project_id(project)
         ))
         .bearer_auth(grant.bearer)
-        .json(&serde_json::json!({
-            "message": message,
-            "author": {"name": "contract", "email": "contract@outer.now"},
-            "puts": puts,
-            "idempotencyKey": format!("outer-ci-seed-{tag}"),
-        }))
+        .json(&body)
         .send()
         .await
         .expect("seed commit failed to send");
@@ -371,6 +365,55 @@ async fn seed_commit(
         .and_then(serde_json::Value::as_str)
         .expect("seed commit sha")
         .to_string()
+}
+
+async fn seed_commit(
+    client: &NoitePlatform,
+    project: &ProjectRef,
+    tag: &str,
+    files: &[(&str, &str)],
+    message: &str,
+) -> String {
+    let puts: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(path, content)| serde_json::json!({"path": path, "content": content}))
+        .collect();
+    post_seed_commit(
+        client,
+        project,
+        tag,
+        message,
+        serde_json::json!({"puts": puts}),
+    )
+    .await
+}
+
+async fn seed_draft_commit(
+    client: &NoitePlatform,
+    project: &ProjectRef,
+    tag: &str,
+    files: &[(&str, &str)],
+    message: &str,
+    parent: &str,
+    draft: &str,
+) -> String {
+    let puts: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(path, content)| serde_json::json!({"path": path, "content": content}))
+        .collect();
+    post_seed_commit(
+        client,
+        project,
+        tag,
+        message,
+        serde_json::json!({
+            "puts": puts,
+            "mode": "draft",
+            "draft": draft,
+            "parent": parent,
+        }),
+    )
+    .await
 }
 
 /// Every read-cluster method against one seeded project: tree (full and
@@ -409,7 +452,7 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
             "pages/index.tsx",
             "export default function Page() {\n  return \"hello world\";\n}\n",
         )],
-        "seed second commit",
+        "seed second commit\n\nwhy it changed",
     )
     .await;
 
@@ -421,12 +464,19 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
     assert_eq!(tree.sha, sha2, "tree must resolve to the tip");
     assert_eq!(tree.files.len(), 2, "tree must name both files");
     assert!(!tree.truncated);
+    let index = tree
+        .files
+        .iter()
+        .find(|f| f.path == "pages/index.tsx")
+        .expect("page in tree");
+    assert_eq!(index.lines, Some(3), "read_tree must request line counts");
     let sub = client
         .read_tree(&project, Some(&sha2), Some("pages"), "contract:read")
         .await
         .expect("prefixed read_tree failed");
     assert_eq!(sub.files.len(), 1);
     assert_eq!(sub.files[0].path, "pages/index.tsx");
+    assert_eq!(sub.files[0].lines, Some(3));
 
     // File: bytes, blob pin and size at both tips.
     let file = client
@@ -546,6 +596,10 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
         .expect("history failed");
     assert_eq!(page.commits.len(), 3);
     assert_eq!(page.commits[0].message, "seed context probe");
+    assert_eq!(
+        page.commits[1].message, "seed second commit\n\nwhy it changed",
+        "history joins the subject and body"
+    );
     assert_eq!(page.next_skip, 3);
     let page2 = client
         .history(&project, None, None, 1, 50, "contract:read")
@@ -568,6 +622,10 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
         .await
         .expect("commit_detail failed");
     assert_eq!(detail.commit.sha, sha2);
+    assert_eq!(
+        detail.commit.message,
+        "seed second commit\n\nwhy it changed"
+    );
     assert_eq!(detail.files.len(), 1);
     assert_eq!(detail.files[0].status, 'M');
     assert!(!detail.patch.is_empty());
@@ -577,9 +635,50 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
         .diff(&project, &sha1, &sha2, "contract:read")
         .await
         .expect("diff failed");
-    assert_eq!((compared.base_sha, compared.head_sha), (sha1, sha2));
+    assert_eq!(
+        (compared.base_sha.as_str(), compared.head_sha.as_str()),
+        (sha1.as_str(), sha2.as_str())
+    );
     assert_eq!(compared.files.len(), 1);
     assert_eq!(compared.files[0].path, "pages/index.tsx");
+
+    // Divergent two-dot diff: a draft forks off sha1 while main moved to
+    // sha2. Three-dot would only show the draft's addition; two-dot also
+    // shows main's modification reversed.
+    let draft = "contract-draft";
+    seed_draft_commit(
+        &client,
+        &project,
+        &format!("{slug}-draft"),
+        &[("src/draft.ts", "export const draft = 1;\n")],
+        "draft addition",
+        &sha1,
+        draft,
+    )
+    .await;
+    let divergent = client
+        .diff(
+            &project,
+            &sha2,
+            &format!("refs/drafts/{draft}"),
+            "contract:read",
+        )
+        .await
+        .expect("divergent diff failed");
+    let mut paths: Vec<(String, char)> = divergent
+        .files
+        .into_iter()
+        .map(|f| (f.path, f.status))
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            ("pages/index.tsx".to_string(), 'M'),
+            ("src/draft.ts".to_string(), 'A'),
+        ],
+        "diff must request two-dot mode"
+    );
 
     client.delete_project(&project).await.ok();
 }

@@ -706,9 +706,6 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
         .filter(|f| !hidden(&f.path))
         .collect();
     let list_truncated = listing.truncated;
-    // Line counts stay local: Noite has no per-file line-count endpoint,
-    // so hosted apps report `lines: null` (same shape, no counts).
-    let counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
 
     // `changed_since`: keep only files changed since that sha, with status.
     let mut statuses: Option<std::collections::HashMap<String, String>> = None;
@@ -732,7 +729,11 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
             .collect();
         deleted.sort();
         for p in deleted {
-            files.push(crate::platform::TreeEntry { path: p, size: 0 });
+            files.push(crate::platform::TreeEntry {
+                path: p,
+                size: 0,
+                lines: None,
+            });
         }
         statuses = Some(map);
     }
@@ -751,7 +752,7 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
             .unwrap_or_default();
         let mut entry = json!({
             "path": f.path,
-            "lines": counts.get(&f.path).copied(),
+            "lines": f.lines,
             "role": role_for(&f.path),
         });
         if let Some(map) = statuses.as_ref() {

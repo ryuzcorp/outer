@@ -1,0 +1,9 @@
+---
+title: Hosted history, tree line counts and diffs match native
+type: changelog
+date: 2026-12-18
+changelog:
+  category: Fixes
+---
+
+Hosted Noite apps now return the same read results as native apps in three places: history and commit details include the full commit message (subject plus body), `open_app`'s tree reports per-file line counts (null for binary or oversized files), and diffs compare the two requested versions literally instead of only the merge-base range — so divergent comparisons and `open_app` with `changed_since` show both sides' changes.

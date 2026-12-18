@@ -7492,12 +7492,12 @@ async fn open_app_orients_ilha_shaped_repo() {
     ] {
         assert_eq!(role_of(&entries, path), role, "role of {path}");
     }
-    // Hosted tree entries carry no line counts.
+    // Hosted tree entries carry real line counts.
     let index = entries
         .iter()
         .find(|(p, _, _, _)| p == "pages/index.tsx")
         .unwrap();
-    assert_eq!(index.1, None);
+    assert_eq!(index.1, Some(2));
 
     // Build output, dependencies, lockfiles and generated icons stay hidden.
     let paths = tree_paths(&result(&body).clone());
@@ -7784,6 +7784,16 @@ async fn open_app_changed_since_lists_only_deltas() {
     )
     .await;
     let entries = tree_entries(&result(&body).clone());
+    let lines_of = |path: &str| {
+        entries
+            .iter()
+            .find(|(p, _, _, _)| p == path)
+            .unwrap_or_else(|| panic!("{path} missing from tree"))
+            .1
+    };
+    assert_eq!(lines_of("a.txt"), Some(1));
+    assert_eq!(lines_of("b.txt"), None, "deleted files have no line count");
+    assert_eq!(lines_of("c.txt"), Some(1));
     let mut statuses: Vec<(String, String)> = entries
         .into_iter()
         .map(|(p, _, _, s)| (p, s.unwrap_or_else(|| "none".to_string())))

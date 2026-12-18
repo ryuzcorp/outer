@@ -17,7 +17,7 @@
 //! to end without a live Noite; the `noite_mcp_stage_ship_round_trip`
 //! test stays the live contract check.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -572,6 +572,39 @@ impl Project {
             .as_ref()
             .and_then(|sha| self.commits.get(sha))
             .map(|c| &c.tree)
+    }
+
+    /// The nearest common ancestor of two commits (breadth-first from
+    /// `head_sha`, so a linear or draft branch lands on its fork point).
+    fn merge_base(&self, base_sha: &str, head_sha: &str) -> Option<String> {
+        let mut ancestors = HashSet::new();
+        let mut stack = vec![base_sha.to_string()];
+        while let Some(sha) = stack.pop() {
+            if !ancestors.insert(sha.clone()) {
+                continue;
+            }
+            if let Some(commit) = self.commits.get(&sha) {
+                for parent in &commit.parents {
+                    stack.push(parent.clone());
+                }
+            }
+        }
+        let mut queue = VecDeque::from([head_sha.to_string()]);
+        let mut seen = HashSet::new();
+        while let Some(sha) = queue.pop_front() {
+            if !seen.insert(sha.clone()) {
+                continue;
+            }
+            if ancestors.contains(&sha) {
+                return Some(sha);
+            }
+            if let Some(commit) = self.commits.get(&sha) {
+                for parent in &commit.parents {
+                    queue.push_back(parent.clone());
+                }
+            }
+        }
+        None
     }
 
     fn queue_deploy(&mut self, sha: &str, source_ref: &str, target_id: &str) -> String {
@@ -1516,6 +1549,17 @@ async fn remove_domain(
 // Git reads
 // ---------------------------------------------------------------------------
 
+/// Noite's tree line-count text cap and aggregate byte budget.
+const MAX_TREE_BLOB: usize = 256 * 1024;
+const MAX_LINES_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Noite's byte line count: split at `\n`, with a final unterminated line
+/// still counted (empty content is 0).
+fn count_lines(content: &[u8]) -> u64 {
+    let newlines = content.iter().filter(|byte| **byte == b'\n').count() as u64;
+    newlines + u64::from(!content.is_empty() && !content.ends_with(b"\n"))
+}
+
 async fn tree(
     State(state): State<Arc<StubState>>,
     Path(id): Path<String>,
@@ -1523,6 +1567,7 @@ async fn tree(
 ) -> axum::response::Response {
     let rev = query.get("ref").map(String::as_str);
     let prefix = query.get("prefix").cloned();
+    let with_lines = query.get("lines").is_some_and(|value| value == "true");
     let mut inner = state.inner.lock().await;
     let project = inner.project_or_create(&id);
     let sha = project.resolve(rev.or(Some("main"))).filter(|_s| {
@@ -1539,6 +1584,7 @@ async fn tree(
     let Some(commit) = project.commits.get(&sha) else {
         return not_found("stub: unborn");
     };
+    let mut spent = 0u64;
     let files: Vec<Value> = commit
         .tree
         .iter()
@@ -1550,7 +1596,23 @@ async fn tree(
             }
         })
         .map(|(path, bytes)| {
-            json!({"path": path, "size": bytes.len(), "sha": blob_id(bytes), "mode": "100644"})
+            let mut lines = Value::Null;
+            if with_lines && bytes.len() <= MAX_TREE_BLOB {
+                let size = bytes.len() as u64;
+                if spent.saturating_add(size) <= MAX_LINES_BYTES {
+                    spent += size;
+                    if !bytes.contains(&0) {
+                        lines = json!(count_lines(bytes));
+                    }
+                }
+            }
+            json!({
+                "path": path,
+                "size": bytes.len(),
+                "sha": blob_id(bytes),
+                "mode": "100644",
+                "lines": lines,
+            })
         })
         .collect();
     Json(json!({"sha": sha, "files": files, "truncated": false})).into_response()
@@ -1822,6 +1884,15 @@ async fn search(
     .into_response()
 }
 
+/// The stored message after its first blank line, matching Noite's
+/// `subject` + `%b` summary split.
+fn stored_body(message: &str) -> String {
+    match message.split_once("\n\n") {
+        Some((_, rest)) => rest.trim_start_matches('\n').to_string(),
+        None => String::new(),
+    }
+}
+
 fn summary_json(c: &CommitRec) -> Value {
     json!({
         "sha": c.sha,
@@ -1830,6 +1901,7 @@ fn summary_json(c: &CommitRec) -> Value {
         "authorEmail": c.author_email,
         "authoredAt": c.authored_at,
         "subject": c.message.lines().next().unwrap_or(""),
+        "body": stored_body(&c.message),
     })
 }
 
@@ -1915,10 +1987,7 @@ async fn commit_detail(
         .map(|c| &c.tree)
         .unwrap_or(&empty);
     let (files, patch) = tree_diff(parent_tree, &commit.tree);
-    let body = match commit.message.split_once("\n\n") {
-        Some((_, rest)) => rest.trim_start_matches('\n').to_string(),
-        None => String::new(),
-    };
+    let body = stored_body(&commit.message);
     Json(json!({
         "commit": summary_json(&commit),
         "body": body,
@@ -1936,6 +2005,7 @@ async fn diff(
 ) -> axum::response::Response {
     let base = query.get("base").cloned().unwrap_or_default();
     let head = query.get("head").cloned().unwrap_or_default();
+    let mode = query.get("mode").map(String::as_str).unwrap_or("three-dot");
     let mut inner = state.inner.lock().await;
     let project = inner.project_or_create(&id);
     let (Some(base_sha), Some(head_sha)) =
@@ -1943,10 +2013,23 @@ async fn diff(
     else {
         return not_found(&format!("unknown commit {base:?}..{head:?}"));
     };
+    // Three-dot diffs from the merge base to head; two-dot diffs the two
+    // trees literally (`git diff base head`), reversed ranges included.
+    let diff_base_sha = match mode {
+        "three-dot" => project.merge_base(&base_sha, &head_sha),
+        "two-dot" => Some(base_sha.clone()),
+        other => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                &format!("unknown diff mode {other:?}"),
+            )
+        }
+    };
     let empty = BTreeMap::new();
-    let base_tree = project
-        .commits
-        .get(&base_sha)
+    let base_tree = diff_base_sha
+        .as_ref()
+        .and_then(|sha| project.commits.get(sha))
         .map(|c| c.tree.clone())
         .unwrap_or_else(|| empty.clone());
     let head_tree = project

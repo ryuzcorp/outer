@@ -183,6 +183,10 @@ struct NoiteTreeEntry {
     /// Blob mode (`100644`, `100755`, `120000`). Same default rule.
     #[serde(default)]
     mode: String,
+    /// Line count from `?lines=true`: `None` on servers that omit the
+    /// field, for binary blobs and above the text cap.
+    #[serde(default)]
+    lines: Option<u64>,
 }
 
 /// The `files/{path}` response: the resolved sha, the blob id (the
@@ -229,6 +233,10 @@ struct NoiteCommitSummary {
     author_email: String,
     authored_at: i64,
     subject: String,
+    /// Normalized `%b` body (empty for subject-only messages); defaults so
+    /// older pins without the field still decode.
+    #[serde(default)]
+    body: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,6 +465,16 @@ struct NoiteBuildLog {
     next_offset: u64,
     #[serde(default)]
     eof: bool,
+}
+
+/// Rejoin Noite's split commit summary into the shared full message: the
+/// subject alone when the body is empty, else subject, blank line, body.
+fn commit_message(subject: &str, body: &str) -> String {
+    if body.is_empty() {
+        subject.to_string()
+    } else {
+        format!("{subject}\n\n{body}")
+    }
 }
 
 /// A `git diff --name-status` letter for a Noite lowercase status word.
@@ -1627,6 +1645,7 @@ impl Platform for NoitePlatform {
         if let Some(pr) = pr.as_deref() {
             query.push(("prefix", pr));
         }
+        query.push(("lines", "true"));
         let path = format!("/api/v1/projects/{id}/tree");
         let tree: NoiteTree = self.get_json(&path, &query, &grant.bearer).await?;
         Ok(TreeListing {
@@ -1637,6 +1656,7 @@ impl Platform for NoitePlatform {
                 .map(|f| TreeEntry {
                     path: f.path,
                     size: f.size,
+                    lines: f.lines,
                 })
                 .collect(),
             truncated: tree.truncated,
@@ -1771,7 +1791,7 @@ impl Platform for NoitePlatform {
                     author_name: c.author_name,
                     author_email: c.author_email,
                     at: c.authored_at,
-                    message: c.subject,
+                    message: commit_message(&c.subject, &c.body),
                 })
                 .collect(),
             next_skip,
@@ -1792,16 +1812,19 @@ impl Platform for NoitePlatform {
         let grant = self.read_grant(project, label).await?;
         let route = format!("/api/v1/projects/{id}/commits/{}", Self::encode(sha));
         let detail: NoiteCommitDetail = self.get_json(&route, &[], &grant.bearer).await?;
-        // Noite splits `%B` into `subject` + `body`; the local reader keeps
-        // the whole trimmed body as the message, so rejoin them the way git
-        // lays them out (`subject`, blank, `body`). `parents` rides on the
-        // detail summary, so a root commit (empty parents) reports `root`
-        // like the local reader does.
-        let message = if detail.body.is_empty() {
-            detail.commit.subject.clone()
+        // Noite splits the commit into `subject` + `body`; the local reader
+        // keeps the whole trimmed body as the message, so rejoin them the way
+        // git lays them out (`subject`, blank, `body`). Prefer the summary's
+        // normalized `%b` body (empty on older pins) and fall back to the
+        // legacy top-level body so older pins keep their detail message.
+        // `parents` rides on the detail summary, so a root commit (empty
+        // parents) reports `root` like the local reader does.
+        let body = if detail.commit.body.is_empty() {
+            detail.body.as_str()
         } else {
-            format!("{}\n\n{}", detail.commit.subject, detail.body)
+            detail.commit.body.as_str()
         };
+        let message = commit_message(&detail.commit.subject, body);
         let root = detail.commit.parents.is_empty();
         Ok(CommitDetail {
             commit: CommitSummary {
@@ -1830,7 +1853,11 @@ impl Platform for NoitePlatform {
         let grant = self.read_grant(project, label).await?;
         let (base_e, head_e) = (Self::encode(base), Self::encode(head));
         let route = format!("/api/v1/projects/{id}/diff");
-        let query = [("base", base_e.as_str()), ("head", head_e.as_str())];
+        let query = [
+            ("base", base_e.as_str()),
+            ("head", head_e.as_str()),
+            ("mode", "two-dot"),
+        ];
         let compared: NoiteCompare = self.get_json(&route, &query, &grant.bearer).await?;
         Ok(DiffResult {
             base_sha: compared.base_sha,
@@ -2630,6 +2657,8 @@ pub(crate) fn trim_transport(err: &reqwest::Error) -> String {
 mod tests {
     use super::*;
 
+    use serde_json::Value;
+
     fn lock_test_key(project_id: &str) -> GrantKey {
         GrantKey {
             project_id: project_id.to_string(),
@@ -3045,10 +3074,16 @@ mod tests {
         // field: a rename on either side breaks these before it breaks a
         // probe run.
         let tree: NoiteTree = serde_json::from_str(
-            r#"{"sha":"abc","files":[{"path":"a.ts","size":3,"sha":"b1","mode":"100644"}],"truncated":false}"#,
+            r#"{"sha":"abc","files":[{"path":"a.ts","size":3,"sha":"b1","mode":"100644","lines":2}],"truncated":false}"#,
         )
         .expect("tree shape");
         assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].lines, Some(2));
+        let legacy_tree: NoiteTree = serde_json::from_str(
+            r#"{"sha":"abc","files":[{"path":"a.ts","size":3,"sha":"b1","mode":"100644"}],"truncated":false}"#,
+        )
+        .expect("older-pin tree shape");
+        assert_eq!(legacy_tree.files[0].lines, None);
         let blob: NoiteBlob = serde_json::from_str(
             r#"{"sha":"abc","path":"a.ts","blob":"b1","size":3,"truncated":false,"binary":false,"text":"hi\n"}"#,
         )
@@ -3060,15 +3095,22 @@ mod tests {
         .expect("search shape");
         assert_eq!(search.matches.len(), 1);
         let log: NoiteLog = serde_json::from_str(
-            r#"{"commits":[{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"committerName":"a","committedAt":1,"subject":"s"}],"nextSkip":null}"#,
+            r#"{"commits":[{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"committerName":"a","committedAt":1,"subject":"s","body":"why"}],"nextSkip":null}"#,
         )
         .expect("log shape");
         assert!(log.next_skip.is_none());
+        assert_eq!(log.commits[0].body, "why");
+        let legacy_log: NoiteLog = serde_json::from_str(
+            r#"{"commits":[{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"subject":"s"}],"nextSkip":null}"#,
+        )
+        .expect("older-pin log shape");
+        assert!(legacy_log.commits[0].body.is_empty());
         let detail: NoiteCommitDetail = serde_json::from_str(
-            r#"{"commit":{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"committerName":"a","committedAt":1,"subject":"s"},"body":"","files":[{"path":"a.ts","oldPath":null,"additions":1,"deletions":0,"status":"added"}],"patch":"p","truncated":false}"#,
+            r#"{"commit":{"sha":"abc","parents":[],"authorName":"a","authorEmail":"a@x","authoredAt":1,"committerName":"a","committedAt":1,"subject":"s","body":"why"},"body":"detail","files":[{"path":"a.ts","oldPath":null,"additions":1,"deletions":0,"status":"added"}],"patch":"p","truncated":false}"#,
         )
         .expect("detail shape");
         assert_eq!(detail.files.len(), 1);
+        assert_eq!(detail.commit.body, "why");
         let compare: NoiteCompare = serde_json::from_str(
             r#"{"base":"main","head":"x","baseSha":"a","headSha":"b","ahead":1,"behind":0,"commits":[],"files":[],"mergeBase":null,"patch":"","truncated":false,"mergeable":true,"conflicts":[]}"#,
         )
@@ -3509,6 +3551,207 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'));
         }
         assert!(draft.starts_with("d-") && preview.starts_with("p-"));
+    }
+
+    async fn stub_commit(base: &str, body: Value) -> String {
+        let res = reqwest::Client::new()
+            .post(format!("{base}/api/v1/projects/p-1/commits"))
+            .json(&body)
+            .send()
+            .await
+            .expect("stub commit failed to send");
+        assert!(res.status().is_success(), "stub commit refused");
+        res.json::<Value>()
+            .await
+            .expect("stub commit body")
+            .get("sha")
+            .and_then(Value::as_str)
+            .expect("stub commit sha")
+            .to_string()
+    }
+
+    fn stub_project() -> ProjectRef {
+        ProjectRef {
+            app_id: "app-1".to_string(),
+            slug: "stub".to_string(),
+            noite_project_id: Some("p-1".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn history_and_detail_join_the_commit_body() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let platform = NoitePlatform::for_tests(&stub.base);
+        let project = stub_project();
+        let first = stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "initial\n\nwhy it started",
+                "puts": [{"path": "a.ts", "content": "a\n"}],
+            }),
+        )
+        .await;
+        let second = stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "follow up",
+                "puts": [{"path": "b.ts", "content": "b\n"}],
+            }),
+        )
+        .await;
+        let page = platform
+            .history(&project, None, None, 0, 50, "test:read")
+            .await
+            .expect("history");
+        assert_eq!(page.commits[0].message, "follow up");
+        assert_eq!(page.commits[1].message, "initial\n\nwhy it started");
+        let detail = platform
+            .commit_detail(&project, &first, &[], "test:read")
+            .await
+            .expect("detail");
+        assert_eq!(detail.commit.message, "initial\n\nwhy it started");
+        let simple = platform
+            .commit_detail(&project, &second, &[], "test:read")
+            .await
+            .expect("simple detail");
+        assert_eq!(simple.commit.message, "follow up");
+    }
+
+    #[tokio::test]
+    async fn read_tree_requests_and_decodes_line_counts() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let platform = NoitePlatform::for_tests(&stub.base);
+        let project = stub_project();
+        let big = "x".repeat(256 * 1024 + 1);
+        stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "files",
+                "puts": [
+                    {"path": "two.txt", "content": "one\ntwo"},
+                    {"path": "empty.txt", "content": ""},
+                    {"path": "bin.dat", "content": "a\u{0}b\n"},
+                    {"path": "big.txt", "content": big},
+                ],
+            }),
+        )
+        .await;
+        // Stub parity: without the flag every entry reports a null count.
+        let raw: Value = reqwest::Client::new()
+            .get(format!("{}/api/v1/projects/p-1/tree", stub.base))
+            .send()
+            .await
+            .expect("raw tree send")
+            .json()
+            .await
+            .expect("raw tree body");
+        for entry in raw["files"].as_array().expect("raw files") {
+            assert!(entry["lines"].is_null(), "lines without flag: {entry}");
+        }
+        // The platform asks `lines=true`, so text files carry counts and
+        // binary/oversized files stay null.
+        let tree = platform
+            .read_tree(&project, None, None, "test:read")
+            .await
+            .expect("read_tree");
+        let lines = |path: &str| {
+            tree.files
+                .iter()
+                .find(|f| f.path == path)
+                .unwrap_or_else(|| panic!("{path} missing"))
+                .lines
+        };
+        assert_eq!(lines("two.txt"), Some(2));
+        assert_eq!(lines("empty.txt"), Some(0));
+        assert_eq!(lines("bin.dat"), None);
+        assert_eq!(lines("big.txt"), None);
+    }
+
+    #[tokio::test]
+    async fn diff_sends_two_dot_mode_to_the_stub() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let platform = NoitePlatform::for_tests(&stub.base);
+        let project = stub_project();
+        let base = stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "base",
+                "puts": [{"path": "a.ts", "content": "a\n"}],
+            }),
+        )
+        .await;
+        // A draft forks from `base`, then main advances independently.
+        stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "draft",
+                "mode": "draft",
+                "draft": "dx",
+                "parent": base,
+                "puts": [{"path": "x.ts", "content": "x\n"}],
+            }),
+        )
+        .await;
+        stub_commit(
+            &stub.base,
+            serde_json::json!({
+                "message": "main move",
+                "parent": base,
+                "puts": [{"path": "b.ts", "content": "b\n"}],
+            }),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let three: Value = client
+            .get(format!(
+                "{}/api/v1/projects/p-1/diff?base=main&head=refs%2Fdrafts%2Fdx",
+                stub.base
+            ))
+            .send()
+            .await
+            .expect("three-dot send")
+            .json()
+            .await
+            .expect("three-dot body");
+        let paths = |value: &Value| {
+            let mut paths: Vec<String> = value["files"]
+                .as_array()
+                .expect("files")
+                .iter()
+                .map(|f| f["path"].as_str().expect("path").to_string())
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(paths(&three), vec!["x.ts"], "default is three-dot");
+        let two: Value = client
+            .get(format!(
+                "{}/api/v1/projects/p-1/diff?base=main&head=refs%2Fdrafts%2Fdx&mode=two-dot",
+                stub.base
+            ))
+            .send()
+            .await
+            .expect("two-dot send")
+            .json()
+            .await
+            .expect("two-dot body");
+        assert_eq!(paths(&two), vec!["b.ts", "x.ts"]);
+        // Outer's platform call must request two-dot: the literal diff shows
+        // main's added file as deleted alongside the draft's addition.
+        let compared = platform
+            .diff(&project, "main", "refs/drafts/dx", "test:read")
+            .await
+            .expect("diff");
+        let mut files: Vec<(String, char)> = compared
+            .files
+            .into_iter()
+            .map(|f| (f.path, f.status))
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec![("b.ts".to_string(), 'D'), ("x.ts".to_string(), 'A')]
+        );
     }
 
     #[test]

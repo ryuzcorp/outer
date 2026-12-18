@@ -98,13 +98,15 @@ impl ProjectGrant {
         }
     }
 }
-/// One file in a tree listing: the repo-relative path and its size.
-/// (Noite also reports the blob id and mode; no caller needs them, so they
-/// stay out of the shared shape.)
+/// One file in a tree listing: the repo-relative path, its size, and its
+/// line count when the backend reports one (`None` for binary, oversized or
+/// unrequested entries). Noite also reports the blob id and mode; no caller
+/// needs them, so they stay out of the shared shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
     pub path: String,
     pub size: u64,
+    pub lines: Option<u64>,
 }
 
 /// A tree listing at one commit: the resolved sha, the entries in listing
@@ -166,7 +168,9 @@ pub struct SearchResults {
     pub truncated: bool,
 }
 
-/// One commit's metadata, as the history list shows it.
+/// One commit's metadata, as the history list shows it. `message` is the
+/// full commit message: subject only when there is no body, else subject,
+/// a blank line, and the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitSummary {
     pub sha: String,
@@ -431,8 +435,9 @@ pub trait Platform: Send + Sync {
         label: &str,
     ) -> impl Future<Output = Result<ProjectGrant, PlatformError>> + Send;
     /// Every blob under `rev`'s tree (default: head), optionally under
-    /// `prefix/`. Noite mints with `project:read`; ranged reads slice the
-    /// whole file locally.
+    /// `prefix/`, with per-file line counts where the backend reports them.
+    /// Noite mints with `project:read`; ranged reads slice the whole file
+    /// locally.
     fn read_tree(
         &self,
         project: &ProjectRef,
