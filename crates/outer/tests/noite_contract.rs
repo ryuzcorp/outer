@@ -783,11 +783,11 @@ async fn archive_mints_read_and_answers_presigned_url() {
         "read grant must answer a download URL"
     );
 
-    // Older Outer pins still mint `project:deploy`; keep that accepted.
+    // A deploy-only grant cannot export source: archives require project:read.
     let deploy_grant = client
-        .mint_grant(&project, &["project:deploy"], "contract:legacy-deploy")
+        .mint_grant(&project, &["project:deploy"], "contract:deploy-only")
         .await
-        .expect("legacy deploy mint failed");
+        .expect("deploy-only mint failed");
     let res = reqwest::Client::new()
         .post(format!(
             "{}/api/v1/projects/{}/archives",
@@ -801,8 +801,8 @@ async fn archive_mints_read_and_answers_presigned_url() {
         .expect("archive with legacy deploy grant failed to send");
     assert_eq!(
         res.status(),
-        reqwest::StatusCode::OK,
-        "archives with the legacy project:deploy grant must stay accepted"
+        reqwest::StatusCode::FORBIDDEN,
+        "archives with a deploy-only grant must be refused"
     );
 
     client.delete_project(&project).await.ok();
