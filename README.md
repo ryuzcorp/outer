@@ -11,7 +11,9 @@ it writes the app with [Ilha](https://github.com/ilhajs/ilha) + Void and
 commits it, and Outer builds and serves it at `https://<slug>.outer.now`
 within seconds.
 
-In Claude, add Outer from the [Claude directory](https://claude.ai/directory/outer).
+In Claude or ChatGPT, add Outer from the
+[Claude directory](https://claude.ai/directory/outer) or
+[ChatGPT plugins](https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f).
 Other agents connect at:
 
 ```

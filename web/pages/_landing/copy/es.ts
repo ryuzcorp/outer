@@ -35,7 +35,8 @@ export const es: LandingCopy = {
     line2: "Outer la aloja.",
     lede: "Describe la aplicación que necesitas. Tu agente de IA la crea con una base de datos, inicio de sesión y correo electrónico, y te da un enlace para usarla.",
     addClaude: "Añadir a Claude",
-    notePre: "¿Usas ChatGPT, Codex u otro cliente MCP? Pega la dirección o sigue",
+    addChatGPT: "Añadir a ChatGPT",
+    notePre: "¿Usas Codex u otro cliente MCP? Pega la dirección o sigue",
     noteLink: "los pasos de configuración",
     notePost: ". Para empezar gratis solo necesitas una dirección de correo electrónico.",
   },
@@ -199,9 +200,11 @@ Mantén sencilla la primera versión. Confirma conmigo la dirección de la aplic
     title: "Cómo funciona",
     step1Title: "Conecta tu agente",
     step1Pre: "Añade Outer desde el",
-    step1Link: "directorio de Claude",
+    step1LinkClaude: "directorio de Claude",
+    step1Mid: "o los",
+    step1LinkChatGPT: "plugins de ChatGPT",
     step1Post:
-      ", o pega la dirección en ChatGPT, Codex o cualquier cliente MCP. Solo tienes que iniciar sesión una vez con tu correo electrónico.",
+      ", o pega la dirección en Codex o cualquier cliente MCP. Solo tienes que iniciar sesión una vez con tu correo electrónico.",
     step2Title: "Di qué necesitas",
     step2Body:
       "Descríbelo con tus propias palabras. El agente te pide los detalles que necesita y luego crea la aplicación.",

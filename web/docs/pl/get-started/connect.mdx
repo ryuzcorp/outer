@@ -4,10 +4,10 @@ description: Ustaw adres MCP Outer w swoim agencie. Jedno polecenie na klienta, 
 ---
 
 Twój agent łączy się z Outer przez MCP pod adresem `https://outer.now/mcp`
-(Streamable HTTP, OAuth 2.1). W Claude dodaj Outer z katalogu Claude. W każdym
-innym kliencie podaj ten adres. Wystarczy zrobić to raz. Gdy agent po raz
-pierwszy wywoła narzędzie wymagające konta, w przeglądarce otworzy się strona
-logowania.
+(Streamable HTTP, OAuth 2.1). W Claude lub ChatGPT dodaj Outer z katalogu
+Claude albo wtyczek ChatGPT. W każdym innym kliencie podaj ten adres. Wystarczy
+zrobić to raz. Gdy agent po raz pierwszy wywoła narzędzie wymagające konta,
+w przeglądarce otworzy się strona logowania.
 
 ## Dodaj serwer [#add-the-server]
 
@@ -45,8 +45,7 @@ i spróbuj ponownie.
 
 ### ChatGPT [#chatgpt]
 
-Dodaj własny konektor z adresem `https://outer.now/mcp` i zaloguj się.
-Działa to na chatgpt.com i w aplikacji na komputer.
+Otwórz Outer w [wtyczkach ChatGPT](https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f), połącz go i zaloguj się. Możesz też dodać własny konektor z adresem `https://outer.now/mcp` (sprawdzone na chatgpt.com i w aplikacji komputerowej).
 
 ### Gemini [#gemini]
 
@@ -68,6 +67,7 @@ i przekaż go w nagłówku `Authorization` jako token Bearer
 ### Gdzie znajdziesz Outer [#where-outer-is-listed]
 
 Outer znajdziesz w [katalogu Claude](https://claude.ai/directory/outer),
+w [wtyczkach ChatGPT](https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f),
 w oficjalnym rejestrze MCP jako `now.outer/outer` oraz w
 [Glama](https://glama.ai/mcp/connectors/now.outer/outer), gdzie możesz
 przejrzeć jego narzędzia przed połączeniem.

@@ -23,10 +23,7 @@ import { dialogBackdrop, dialogContent, dialogFooter } from "coatx/dialog";
 import { kbd } from "coatx/kbd";
 import { menuItem, menuLabel } from "coatx/menu";
 import { popoverContent } from "coatx/popover";
-import {
-  segmentedControl,
-  segmentedControlItem,
-} from "coatx/segmented-control";
+import { segmentedControl, segmentedControlItem } from "coatx/segmented-control";
 import { skeleton } from "coatx/skeleton";
 import { tabsList, tabsTab } from "coatx/tabs";
 import { colors } from "coatx/tokens.stylex";
@@ -107,11 +104,7 @@ import {
 import { secretsActions } from "./actions/secrets.ts";
 import { ErrorsView } from "./views/errors.tsx";
 import { LogsView } from "./views/logs.tsx";
-import {
-  AccountView,
-  ConnectionsView,
-  UsageView,
-} from "./views/account.tsx";
+import { AccountView, ConnectionsView, UsageView } from "./views/account.tsx";
 
 import {
   emptyRegistry,
@@ -475,10 +468,7 @@ function appTip(a: ConsoleApp, sep: string): string {
   return `${a.slug}${sep}${a.status}${shared}${deletes}`;
 }
 
-async function loadActionsPage(
-  slug: string,
-  before: string | null,
-): Promise<ActionsPage> {
+async function loadActionsPage(slug: string, before: string | null): Promise<ActionsPage> {
   const cursor = before === null ? "" : `&before=${encodeURIComponent(before)}`;
   return api<ActionsPage>(
     `/api/console/apps/${encodeURIComponent(slug)}/actions?limit=20${cursor}`,
@@ -495,7 +485,6 @@ function readCollapsed(): boolean {
   }
   return window.localStorage.getItem(COLLAPSED_KEY) === "1";
 }
-
 
 const VIEW_TITLES: Record<ViewId, string> = {
   overview: "Overview",
@@ -530,7 +519,18 @@ interface Ui {
 
 /** The modal names the target, not just the action: first concrete input wins. */
 function confirmTargetOf(input: Record<string, unknown>): string {
-  const keys = ["slug", "app", "email", "name", "prefix", "id", "fingerprint", "sha", "bucket", "table"];
+  const keys = [
+    "slug",
+    "app",
+    "email",
+    "name",
+    "prefix",
+    "id",
+    "fingerprint",
+    "sha",
+    "bucket",
+    "table",
+  ];
   for (const key of keys) {
     const value = input[key];
     if (typeof value === "string" && value !== "") {
@@ -620,7 +620,9 @@ export function Console() {
             : "Console · Outer";
   }
 
-  function loadersFor(view: ViewId): Array<"metrics" | "actions" | "errors" | "logs" | "secrets" | "collaborators" | "domains"> {
+  function loadersFor(
+    view: ViewId,
+  ): Array<"metrics" | "actions" | "errors" | "logs" | "secrets" | "collaborators" | "domains"> {
     switch (view) {
       case "overview":
         return ["metrics", "actions", "errors"];
@@ -676,7 +678,12 @@ export function Console() {
   // skeletons on a miss. Returns the resources that hit, so the caller
   // revalidates those quietly instead of flashing loading. Forced
   // (post-write) loads always take the skeleton path.
-  function primeViewPanels(slug: string, view: ViewId, range: number, force: boolean): Set<ResourceId> {
+  function primeViewPanels(
+    slug: string,
+    view: ViewId,
+    range: number,
+    force: boolean,
+  ): Set<ResourceId> {
     const hits = new Set<ResourceId>();
     const urls = appUrls(slug, range);
     for (const id of loadersFor(view)) {
@@ -695,7 +702,10 @@ export function Console() {
           const hit = force ? null : swr.get<ActionsPage>(urls.actions);
           if (hit !== null) {
             hits.add(id);
-            actions.set({ kind: "ready", state: { actions: hit.actions, next: hit.next, loadingMore: false, moreError: null } });
+            actions.set({
+              kind: "ready",
+              state: { actions: hit.actions, next: hit.next, loadingMore: false, moreError: null },
+            });
           } else {
             actions.set({ kind: "loading" });
           }
@@ -763,7 +773,11 @@ export function Console() {
     previous: Panel<DomainsSummary>,
     fresh: DomainsSummary,
   ): DomainsSummary {
-    if (previous.kind !== "ready" || previous.value.domains.length === 0 || fresh.domains.length === 0) {
+    if (
+      previous.kind !== "ready" ||
+      previous.value.domains.length === 0 ||
+      fresh.domains.length === 0
+    ) {
       return fresh;
     }
     const before = previous.value.domains[0];
@@ -805,12 +819,7 @@ export function Console() {
     // current key. Success always repaints; failure repaints only a loud
     // (first) load — a quiet failure keeps the last value and only flips
     // the fetch state to `stale`.
-    const land = (
-      id: ResourceId,
-      ok: boolean,
-      write: () => void,
-      message?: string,
-    ): void => {
+    const land = (id: ResourceId, ok: boolean, write: () => void, message?: string): void => {
       const reg = fetchReg();
       const current = reg.keys[id] ?? null;
       if (current === null || !sameKey(current, key)) {
@@ -819,9 +828,7 @@ export function Console() {
       if (ok || !quiet) {
         write();
       }
-      fetchReg.set(
-        settleFetch(reg, id, key, ok, message ?? "fetch failed", Date.now()),
-      );
+      fetchReg.set(settleFetch(reg, id, key, ok, message ?? "fetch failed", Date.now()));
     };
     const urls = appUrls(slug, range);
     // Loud loads render the cached panels at once (no skeleton) and
@@ -989,7 +996,9 @@ export function Console() {
   }
 
   function isAccountView(view: ViewId): boolean {
-    return view === "account" || view === "admin" || view === "admin-users" || view === "admin-apps";
+    return (
+      view === "account" || view === "admin" || view === "admin-users" || view === "admin-apps"
+    );
   }
 
   async function loadAccountView(r: Route, myEpoch: number, force = false): Promise<void> {
@@ -1016,7 +1025,11 @@ export function Console() {
         fetchTelemetry(),
       ]);
       if (fresh()) {
-        const settle = <T,>(res: PromiseSettledResult<T>, url: string, set: (panel: Panel<T>) => void): void => {
+        const settle = <T,>(
+          res: PromiseSettledResult<T>,
+          url: string,
+          set: (panel: Panel<T>) => void,
+        ): void => {
           if (res.status === "fulfilled") {
             swr.set(url, res.value);
             set({ kind: "ready", value: res.value });
@@ -1098,9 +1111,7 @@ export function Console() {
     }
     primeViewPanels(r.app, r.view, r.range, force);
     try {
-      const app = await api<AppDetail>(
-        `/api/console/apps/${encodeURIComponent(r.app)}`,
-      );
+      const app = await api<AppDetail>(`/api/console/apps/${encodeURIComponent(r.app)}`);
       if (!fresh()) {
         return;
       }
@@ -1234,9 +1245,10 @@ export function Console() {
     if (current.openMenu === null) {
       return;
     }
-    const trigger = returnFocus && typeof document !== "undefined"
-      ? document.getElementById(`console-${current.openMenu}-trigger`)
-      : null;
+    const trigger =
+      returnFocus && typeof document !== "undefined"
+        ? document.getElementById(`console-${current.openMenu}-trigger`)
+        : null;
     shellUi.set({ ...current, openMenu: null });
     trigger?.focus();
   };
@@ -1275,11 +1287,8 @@ export function Console() {
   function syncThemeFromAttr(): void {
     const root = document.documentElement;
     const attr = root.getAttribute("data-theme");
-    const mode: ConsoleMode = attr === "outer-dark"
-      ? "dark"
-      : attr === "outer"
-        ? "light"
-        : resolveMode();
+    const mode: ConsoleMode =
+      attr === "outer-dark" ? "dark" : attr === "outer" ? "light" : resolveMode();
     lastThemeSync = attr;
     applyMode(mode);
   }
@@ -1352,7 +1361,13 @@ export function Console() {
           }
           return;
         }
-        if (!canOpenApp(isAdmin(), data.apps.map((a) => a.slug), r.app)) {
+        if (
+          !canOpenApp(
+            isAdmin(),
+            data.apps.map((a) => a.slug),
+            r.app,
+          )
+        ) {
           detail.set({
             kind: "error",
             message: "request failed: 404",
@@ -1430,8 +1445,13 @@ export function Console() {
       }
       const known = apps();
       if (
-        known.kind === "ready" && r.app &&
-        !canOpenApp(isAdmin(), known.value.map((a) => a.slug), r.app)
+        known.kind === "ready" &&
+        r.app &&
+        !canOpenApp(
+          isAdmin(),
+          known.value.map((a) => a.slug),
+          r.app,
+        )
       ) {
         detail.set({ kind: "error", message: "request failed: 404" });
         return;
@@ -1472,7 +1492,9 @@ export function Console() {
         <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`}>
           <span class={x(ui.minW0)}>Couldn't load your apps: {appsPanel.message}</span>
         </div>
-        <a class={button({ variant: "secondary" })} href="/console/sign-in">Sign in</a>
+        <a class={button({ variant: "secondary" })} href="/console/sign-in">
+          Sign in
+        </a>
       </div>
     );
   }
@@ -1486,12 +1508,27 @@ export function Console() {
         <img src="/logo.svg" alt="Outer home" width={28} height={28} />
         <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0)}>No apps yet</h1>
         <p class={x(ui.m0, ui.textSm, ui.mutedText)}>
-          Apps are created by your agent. In Claude, add Outer from the{" "}
-          <a class={x(shell.link)} href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
+          Apps are created by your agent. In Claude or ChatGPT, add Outer from the{" "}
+          <a
+            class={x(shell.link)}
+            href="https://claude.ai/directory/outer"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             Claude directory
+          </a>{" "}
+          or{" "}
+          <a
+            class={x(shell.link)}
+            href="https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            ChatGPT plugins
           </a>
-          ; other agents connect over MCP at <code class={x(shell.code)}>https://outer.now/mcp</code>.
-          There is nothing to click here yet.
+          ; other agents connect over MCP at{" "}
+          <code class={x(shell.code)}>https://outer.now/mcp</code>. There is nothing to click here
+          yet.
         </p>
       </div>
     );
@@ -1500,7 +1537,7 @@ export function Console() {
     epoch += 1;
     void loadAccountView(route(), epoch);
   }
-  const hubPanel = (
+  const hubPanel =
     r.acctab === "connections" ? (
       <ConnectionsView
         connections={connections()}
@@ -1522,8 +1559,7 @@ export function Console() {
       />
     ) : (
       <AccountView panel={accountSummary()} onRetry={reloadAccount} />
-    )
-  );
+    );
   const adminPanel = (
     <AdminView
       queue={moderationQueue()}
@@ -1570,8 +1606,7 @@ export function Console() {
           : hubPanel
     : null;
   const active =
-    list.find((a) => a.slug === r.app) ??
-    (detailPanel.kind === "ready" ? detailPanel.value : null);
+    list.find((a) => a.slug === r.app) ?? (detailPanel.kind === "ready" ? detailPanel.value : null);
   const errorsPanel = errors();
   const openErrors =
     errorsPanel.kind === "ready"
@@ -1627,7 +1662,6 @@ export function Console() {
     }
   }
 
-
   // After a delete: refresh the rail, then move to the next app (or clear
   // the app, which renders the no-apps state).
   function afterDelete(): void {
@@ -1679,7 +1713,11 @@ export function Console() {
               class={`${x(shell.tile)}${a.slug === r.app ? ` ${x(shell.tileActive)}` : ""}`}
               data-tip={appTip(a, " · ")}
               title={appTip(a, " · ")}
-              aria-label={a.role === "collaborator" ? `${a.slug}, ${a.status}, shared with you${a.deletes_at != null ? `, deletes ${when(a.deletes_at)}` : ""}` : `${a.slug}, ${a.status}${a.deletes_at != null ? `, deletes ${when(a.deletes_at)}` : ""}`}
+              aria-label={
+                a.role === "collaborator"
+                  ? `${a.slug}, ${a.status}, shared with you${a.deletes_at != null ? `, deletes ${when(a.deletes_at)}` : ""}`
+                  : `${a.slug}, ${a.status}${a.deletes_at != null ? `, deletes ${when(a.deletes_at)}` : ""}`
+              }
               aria-current={a.slug === r.app ? "page" : undefined}
               onclick={(e: Event) => {
                 if (a.slug !== r.app) {
@@ -1691,9 +1729,7 @@ export function Console() {
             >
               <span class={`${x(shell.dot)} ${dotTone(a.status)}`} aria-hidden="true" />
               <span class={avatar()} aria-hidden="true">
-                <span class={avatarFallback()}>
-                  {monogram(a.slug)}
-                </span>
+                <span class={avatarFallback()}>{monogram(a.slug)}</span>
               </span>
             </a>
           ))}
@@ -1707,13 +1743,13 @@ export function Console() {
               title={`${active.slug} · ${active.status} · Admin view`}
               aria-label={`${active.slug}, ${active.status}, viewing as admin`}
               aria-current="page"
-              onclick={(e: Event) => linkTo(e, () => navigate({ app: active.slug, view: "overview" }))}
+              onclick={(e: Event) =>
+                linkTo(e, () => navigate({ app: active.slug, view: "overview" }))
+              }
             >
               <span class={`${x(shell.dot)} ${dotTone(active.status)}`} aria-hidden="true" />
               <span class={avatar()} aria-hidden="true">
-                <span class={avatarFallback()}>
-                  {monogram(active.slug)}
-                </span>
+                <span class={avatarFallback()}>{monogram(active.slug)}</span>
               </span>
             </a>
           )}
@@ -1730,53 +1766,71 @@ export function Console() {
           }}
         >
           <div data-shell-menu="create">
-          <PopoverTrigger
-            id="console-create-trigger"
-            class={x(shell.tile)}
-            data-tip="How apps are created"
-            title="How apps are created"
-            aria-label="How apps are created"
-          >
-            <PlusIcon />
-          </PopoverTrigger>
-          <PopoverContent
-            side="right"
-            align="start"
-            id="console-create-menu"
-            class={`${popoverContent()} ${x(shell.createPop)}`}
-            role="dialog"
-            aria-label="Creating apps"
-          >
-            <div class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.gap2, ui.minW0, ui.mb1)}>
-              <strong class={x(ui.minW0, ui.flex1, ui.truncate, ui.textSm, ui.fontSemibold)}>Apps are created by your agent</strong>
-              <button
-                type="button"
-                class={button({ variant: "ghost", size: "iconSm" })}
-                aria-label="Close"
-                onclick={() => closeMenus(true)}
-              >
-                <CloseIcon size={14} />
-              </button>
-            </div>
-            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.mutedText)}>
-              There is no click-to-create here. Ask your agent to create an
-              app. In Claude, add Outer from the{" "}
-              <a class={x(shell.link)} href="https://claude.ai/directory/outer" target="_blank" rel="noopener noreferrer">
-                Claude directory
-              </a>
-              ; other agents connect over MCP:
-            </p>
-            <p class={x(ui.m0, ui.mt2, ui.flex, ui.itemsCenter, ui.gap2, ui.minW0)}>
-              <code class={`${x(shell.code)} ${x(ui.minW0, ui.flex1, ui.truncate)}`} title="https://outer.now/mcp">https://outer.now/mcp</code>
-              <CopyButton
-                value="https://outer.now/mcp"
-                label="Copy MCP URL"
-              />
-            </p>
-            <p class={x(ui.m0, ui.mt2, ui.minW0, ui.textXs, ui.mutedText)}>
-              Press <kbd class={kbd()}>Esc</kbd> to close
-            </p>
-          </PopoverContent>
+            <PopoverTrigger
+              id="console-create-trigger"
+              class={x(shell.tile)}
+              data-tip="How apps are created"
+              title="How apps are created"
+              aria-label="How apps are created"
+            >
+              <PlusIcon />
+            </PopoverTrigger>
+            <PopoverContent
+              side="right"
+              align="start"
+              id="console-create-menu"
+              class={`${popoverContent()} ${x(shell.createPop)}`}
+              role="dialog"
+              aria-label="Creating apps"
+            >
+              <div class={x(ui.flex, ui.itemsCenter, ui.justifyBetween, ui.gap2, ui.minW0, ui.mb1)}>
+                <strong class={x(ui.minW0, ui.flex1, ui.truncate, ui.textSm, ui.fontSemibold)}>
+                  Apps are created by your agent
+                </strong>
+                <button
+                  type="button"
+                  class={button({ variant: "ghost", size: "iconSm" })}
+                  aria-label="Close"
+                  onclick={() => closeMenus(true)}
+                >
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+              <p class={x(ui.m0, ui.minW0, ui.textSm, ui.mutedText)}>
+                There is no click-to-create here. Ask your agent to create an app. In Claude or
+                ChatGPT, add Outer from the{" "}
+                <a
+                  class={x(shell.link)}
+                  href="https://claude.ai/directory/outer"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Claude directory
+                </a>{" "}
+                or{" "}
+                <a
+                  class={x(shell.link)}
+                  href="https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  ChatGPT plugins
+                </a>
+                ; other agents connect over MCP:
+              </p>
+              <p class={x(ui.m0, ui.mt2, ui.flex, ui.itemsCenter, ui.gap2, ui.minW0)}>
+                <code
+                  class={`${x(shell.code)} ${x(ui.minW0, ui.flex1, ui.truncate)}`}
+                  title="https://outer.now/mcp"
+                >
+                  https://outer.now/mcp
+                </code>
+                <CopyButton value="https://outer.now/mcp" label="Copy MCP URL" />
+              </p>
+              <p class={x(ui.m0, ui.mt2, ui.minW0, ui.textXs, ui.mutedText)}>
+                Press <kbd class={kbd()}>Esc</kbd> to close
+              </p>
+            </PopoverContent>
           </div>
         </Popover>
         <button
@@ -1790,7 +1844,14 @@ export function Console() {
           <SearchIcon />
         </button>
         <div class={x(shell.railFoot)}>
-          <a class={x(shell.tile)} data-tip="Docs" href="/docs" target="_blank" rel="noopener noreferrer" aria-label="Docs (opens in a new tab)">
+          <a
+            class={x(shell.tile)}
+            data-tip="Docs"
+            href="/docs"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Docs (opens in a new tab)"
+          >
             <DocsIcon />
           </a>
           <Popover
@@ -1804,97 +1865,101 @@ export function Console() {
               }
             }}
           >
-          <div data-shell-menu="account">
-            <PopoverTrigger
-              id="console-account-trigger"
-              class={x(shell.accountBtn)}
-              data-tip={email() ? `Account: ${email()}` : "Account"}
-              title={email() ? `Account: ${email()}` : "Account"}
-              aria-label={email() ? `Account: ${email()}` : "Account"}
-            >
-              <span class={avatar()} aria-hidden="true">
-                <span class={avatarFallback()}>
-                  {(email() || "?").slice(0, 1).toUpperCase()}
+            <div data-shell-menu="account">
+              <PopoverTrigger
+                id="console-account-trigger"
+                class={x(shell.accountBtn)}
+                data-tip={email() ? `Account: ${email()}` : "Account"}
+                title={email() ? `Account: ${email()}` : "Account"}
+                aria-label={email() ? `Account: ${email()}` : "Account"}
+              >
+                <span class={avatar()} aria-hidden="true">
+                  <span class={avatarFallback()}>{(email() || "?").slice(0, 1).toUpperCase()}</span>
                 </span>
-              </span>
-            </PopoverTrigger>
-            <PopoverContent
-              side="right"
-              align="end"
-              id="console-account-menu"
-              class={`${popoverContent()} ${x(shell.accountPop)}`}
-              role="menu"
-              aria-label="Account"
-            >
-              <ul class={`${x(shell.navList)} ${x(ui.minW0, ui.wFull)}`}>
-                <li class={`${menuLabel()} ${x(ui.minW0)}`}>
-                  <span class={x(ui.block, ui.truncate)} title={email()}>
-                    {email() || "Account"}
-                  </span>
-                </li>
-                <li class={x(ui.minW0)}>
-                  <a
-                    class={menuItem()}
-                    href={hrefFor(r, { view: "account", acctab: "account" })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "account" }))}
-                  >
-                    <AccountIcon size={16} />
-                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Account</span>
-                  </a>
-                </li>
-                <li class={x(ui.minW0)}>
-                  <a
-                    class={menuItem()}
-                    href={hrefFor(r, { view: "account", acctab: "connections" })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "connections" }))}
-                  >
-                    <ViewIcon id="connections" />
-                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Connections & keys</span>
-                  </a>
-                </li>
-                <li class={x(ui.minW0)}>
-                  <a
-                    class={menuItem()}
-                    href={hrefFor(r, { view: "account", acctab: "usage" })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage" }))}
-                  >
-                    <ViewIcon id="usage" />
-                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Usage & plan</span>
-                  </a>
-                </li>
-                {isAdmin() && (
+              </PopoverTrigger>
+              <PopoverContent
+                side="right"
+                align="end"
+                id="console-account-menu"
+                class={`${popoverContent()} ${x(shell.accountPop)}`}
+                role="menu"
+                aria-label="Account"
+              >
+                <ul class={`${x(shell.navList)} ${x(ui.minW0, ui.wFull)}`}>
+                  <li class={`${menuLabel()} ${x(ui.minW0)}`}>
+                    <span class={x(ui.block, ui.truncate)} title={email()}>
+                      {email() || "Account"}
+                    </span>
+                  </li>
                   <li class={x(ui.minW0)}>
                     <a
                       class={menuItem()}
-                      href={hrefFor(r, { view: "admin" })}
-                      onclick={(e: Event) => linkTo(e, () => navigate({ view: "admin" }))}
+                      href={hrefFor(r, { view: "account", acctab: "account" })}
+                      onclick={(e: Event) =>
+                        linkTo(e, () => navigate({ view: "account", acctab: "account" }))
+                      }
                     >
-                      <ShieldIcon size={16} />
-                      <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Admin</span>
+                      <AccountIcon size={16} />
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Account</span>
                     </a>
                   </li>
-                )}
-                <li class={x(ui.minW0)}>
-                  <button
-                    type="button"
-                    class={`${menuItem()} ${x(ui.wFull)}`}
-                    onclick={() => {
-                      // Never share cached reads with the next sign-in.
-                      swr.clear();
-                      void fetch("/api/console/sign-out", {
-                        method: "POST",
-                      }).finally(() => {
-                        window.location.assign("/console/sign-in");
-                      });
-                    }}
-                  >
-                    <SignOutIcon size={16} />
-                    <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Sign out</span>
-                  </button>
-                </li>
-              </ul>
-            </PopoverContent>
-          </div>
+                  <li class={x(ui.minW0)}>
+                    <a
+                      class={menuItem()}
+                      href={hrefFor(r, { view: "account", acctab: "connections" })}
+                      onclick={(e: Event) =>
+                        linkTo(e, () => navigate({ view: "account", acctab: "connections" }))
+                      }
+                    >
+                      <ViewIcon id="connections" />
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Connections & keys</span>
+                    </a>
+                  </li>
+                  <li class={x(ui.minW0)}>
+                    <a
+                      class={menuItem()}
+                      href={hrefFor(r, { view: "account", acctab: "usage" })}
+                      onclick={(e: Event) =>
+                        linkTo(e, () => navigate({ view: "account", acctab: "usage" }))
+                      }
+                    >
+                      <ViewIcon id="usage" />
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Usage & plan</span>
+                    </a>
+                  </li>
+                  {isAdmin() && (
+                    <li class={x(ui.minW0)}>
+                      <a
+                        class={menuItem()}
+                        href={hrefFor(r, { view: "admin" })}
+                        onclick={(e: Event) => linkTo(e, () => navigate({ view: "admin" }))}
+                      >
+                        <ShieldIcon size={16} />
+                        <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Admin</span>
+                      </a>
+                    </li>
+                  )}
+                  <li class={x(ui.minW0)}>
+                    <button
+                      type="button"
+                      class={`${menuItem()} ${x(ui.wFull)}`}
+                      onclick={() => {
+                        // Never share cached reads with the next sign-in.
+                        swr.clear();
+                        void fetch("/api/console/sign-out", {
+                          method: "POST",
+                        }).finally(() => {
+                          window.location.assign("/console/sign-in");
+                        });
+                      }}
+                    >
+                      <SignOutIcon size={16} />
+                      <span class={x(ui.minW0, ui.flex1, ui.truncate)}>Sign out</span>
+                    </button>
+                  </li>
+                </ul>
+              </PopoverContent>
+            </div>
           </Popover>
         </div>
       </nav>
@@ -1902,34 +1967,60 @@ export function Console() {
       {active && !accountView && (
         <div class={x(shell.drawer)}>
           {shellUi().drawer && (
-            <button type="button" class={x(shell.scrim)} aria-label="Close navigation" onclick={() => patchUi({ drawer: false })} />
+            <button
+              type="button"
+              class={x(shell.scrim)}
+              aria-label="Close navigation"
+              onclick={() => patchUi({ drawer: false })}
+            />
           )}
-          <aside class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`} aria-label="App navigation">
+          <aside
+            class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`}
+            aria-label="App navigation"
+          >
             <div class={x(shell.sideHead)}>
               <div class={x(ui.minW0, ui.flex1)}>
-                <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textBase, ui.fontSemibold)} title={active.slug}>
+                <p
+                  class={x(ui.m0, ui.minW0, ui.breakWords, ui.textBase, ui.fontSemibold)}
+                  title={active.slug}
+                >
                   {active.slug}
                 </p>
                 <div class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap15, ui.minW0, ui.mt2)}>
-                  <span class={`${badge({ variant: "outline" })} ${statusTone(active.status)} ${x(ui.textXs)}`} title={active.status}>{active.status}</span>
+                  <span
+                    class={`${badge({ variant: "outline" })} ${statusTone(active.status)} ${x(ui.textXs)}`}
+                    title={active.status}
+                  >
+                    {active.status}
+                  </span>
                   {active.role === "collaborator" && (
-                    <span class={`${badge({ variant: "outline" })} ${x(ui.infoText, ui.textXs)}`} title="Shared with you — you can change this app, but only the owner manages it">Shared</span>
+                    <span
+                      class={`${badge({ variant: "outline" })} ${x(ui.infoText, ui.textXs)}`}
+                      title="Shared with you — you can change this app, but only the owner manages it"
+                    >
+                      Shared
+                    </span>
                   )}
                   {active.admin === true && (
-                    <span class={`${badge({ variant: "outline" })} ${x(ui.warningText, ui.textXs)}`} title="Viewing as admin — every read and mutation is audited">Admin view</span>
+                    <span
+                      class={`${badge({ variant: "outline" })} ${x(ui.warningText, ui.textXs)}`}
+                      title="Viewing as admin — every read and mutation is audited"
+                    >
+                      Admin view
+                    </span>
                   )}
                 </div>
               </div>
               <span class={x(shell.onlyDesktop)}>
-              <button
-                type="button"
-                class={button({ variant: "ghost", size: "iconSm" })}
-                title="Collapse sidebar"
-                aria-label="Collapse sidebar"
-                onclick={() => patchUi({ collapsed: true })}
-              >
-                <CollapseIcon />
-              </button>
+                <button
+                  type="button"
+                  class={button({ variant: "ghost", size: "iconSm" })}
+                  title="Collapse sidebar"
+                  aria-label="Collapse sidebar"
+                  onclick={() => patchUi({ collapsed: true })}
+                >
+                  <CollapseIcon />
+                </button>
               </span>
             </div>
             <ul class={`${x(shell.navList)} ${x(ui.wFull, ui.minW0)}`}>
@@ -1940,12 +2031,18 @@ export function Console() {
                     href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
                     class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0)}`}
                     aria-current={r.view === v.id ? "page" : undefined}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))}
+                    onclick={(e: Event) =>
+                      linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))
+                    }
                   >
                     <ViewIcon id={v.id as ViewId} />
                     <span class={x(ui.minW0, ui.flex1, ui.truncate)}>{v.label}</span>
                     {v.id === "errors" && openErrors > 0 && (
-                      <span class={`${badge({ variant: "secondary" })} ${x(ui.textXs, ui.mlAuto, ui.shrink0)}`} title={`${openErrors} open errors`} aria-label={`${openErrors} open errors`}>
+                      <span
+                        class={`${badge({ variant: "secondary" })} ${x(ui.textXs, ui.mlAuto, ui.shrink0)}`}
+                        title={`${openErrors} open errors`}
+                        aria-label={`${openErrors} open errors`}
+                      >
                         {openErrors}
                       </span>
                     )}
@@ -1982,17 +2079,26 @@ export function Console() {
                 <a
                   class={`${button({ size: "sm" })} ${x(ui.wFull, ui.mb1)}`}
                   href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
-                  onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
+                  onclick={(e: Event) =>
+                    linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))
+                  }
                 >
                   Upgrade to Pro
                 </a>
               )}
-              <p class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.mutedText)} title={active.url}>
+              <p
+                class={x(ui.m0, ui.minW0, ui.truncate, ui.fontMono, ui.textXs, ui.mutedText)}
+                title={active.url}
+              >
                 {active.url}
               </p>
               <div class={x(ui.flex, ui.itemsCenter, ui.gap2, ui.minW0, ui.mt2)}>
                 <CopyButton value={active.url} label="Copy app URL" />
-                <a class={`${x(shell.link)} ${x(ui.minW0, ui.flex1, ui.truncate)}`} href={active.url} title={active.url}>
+                <a
+                  class={`${x(shell.link)} ${x(ui.minW0, ui.flex1, ui.truncate)}`}
+                  href={active.url}
+                  title={active.url}
+                >
                   Open app
                 </a>
               </div>
@@ -2003,31 +2109,40 @@ export function Console() {
               <div class={x(shell.mainHead)}>
                 {shellUi().collapsed && (
                   <span class={x(shell.onlyDesktop)}>
-                  <button
-                    type="button"
-                    class={button({ variant: "ghost", size: "iconSm" })}
-                    title="Expand sidebar"
-                    aria-label="Expand sidebar"
-                    onclick={() => patchUi({ collapsed: false })}
-                  >
-                    <ExpandIcon />
-                  </button>
+                    <button
+                      type="button"
+                      class={button({ variant: "ghost", size: "iconSm" })}
+                      title="Expand sidebar"
+                      aria-label="Expand sidebar"
+                      onclick={() => patchUi({ collapsed: false })}
+                    >
+                      <ExpandIcon />
+                    </button>
                   </span>
                 )}
                 <span class={x(shell.onlyMobile)}>
-                <button
-                  type="button"
-                  class={button({ variant: "ghost", size: "iconSm" })}
-                  title="Open navigation"
-                  aria-label="Open navigation"
-                  onclick={() => patchUi({ drawer: true })}
-                >
-                  <MenuIcon />
-                </button>
+                  <button
+                    type="button"
+                    class={button({ variant: "ghost", size: "iconSm" })}
+                    title="Open navigation"
+                    aria-label="Open navigation"
+                    onclick={() => patchUi({ drawer: true })}
+                  >
+                    <MenuIcon />
+                  </button>
                 </span>
-                <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
+                <h1
+                  class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)}
+                  title={VIEW_TITLES[r.view]}
+                >
+                  {VIEW_TITLES[r.view]}
+                </h1>
                 {(r.view === "overview" || r.view === "metrics") && (
-                  <div class={`${segmentedControl()} ${x(ui.mlAuto, ui.shrink0)}`} role="group" aria-label="Metrics range">
+                  <div
+                    class={`${segmentedControl()} ${x(ui.mlAuto, ui.shrink0)}`}
+                    role="group"
+                    aria-label="Metrics range"
+                  >
                     {RANGES.map((opt) => (
                       <a
                         key={opt.hours}
@@ -2049,215 +2164,248 @@ export function Console() {
                 </div>
               )}
               <div class={x(shell.onlyMobileBlock)}>
-              <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0)}`} aria-label="Views">
-                {VIEWS.filter((v) => v.id !== "d1").map((v) => (
-                  <a
-                    key={v.id}
-                    href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
-                    aria-current={r.view === v.id ? "page" : undefined}
-                    class={tabsTab({ selected: r.view === v.id })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))}
-                  >
-                    {v.label}
-                  </a>
-                ))}
-              </nav>
+                <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0)}`} aria-label="Views">
+                  {VIEWS.filter((v) => v.id !== "d1").map((v) => (
+                    <a
+                      key={v.id}
+                      href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
+                      aria-current={r.view === v.id ? "page" : undefined}
+                      class={tabsTab({ selected: r.view === v.id })}
+                      onclick={(e: Event) =>
+                        linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))
+                      }
+                    >
+                      {v.label}
+                    </a>
+                  ))}
+                </nav>
               </div>
               <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>
                 {!accountView && detailPanel.kind === "loading" && (
                   <>
-                    <div class={`${skeleton()} ${x(shell.bootMain, ui.wFull)}`} role="status" aria-label="Loading app" />
+                    <div
+                      class={`${skeleton()} ${x(shell.bootMain, ui.wFull)}`}
+                      role="status"
+                      aria-label="Loading app"
+                    />
                     <div class={`${skeleton()} ${x(shell.bootMain, ui.wFull)}`} />
                     <div class={`${skeleton()} ${x(shell.bootRail, ui.wFull)}`} />
                   </>
                 )}
-                {!accountView && detailPanel.kind === "error" &&
-                  (isAdmin() && r.view === "code" && r.app
-                    ? (
-                      <>
-                        <div class={`${alert()} ${x(ui.minW0)}`} role="note">
-                          <span class={x(ui.minW0)}>
-                            Inspecting <strong class={x(ui.truncate)} title={r.app}>{r.app}</strong> as admin (read-only — every read is audited).
-                          </span>
-                        </div>
-                        <CodeView
-                          key={r.sha ?? "live"}
-                          slug={r.app}
-                          deploys={[]}
-                          initialSha={r.sha}
-                          initialTab={r.codeTab ?? "files"}
-                          onPickSha={(sha) => navigate({ sha }, true)}
-                          onSwitchTab={(codeTab) => navigate({ codeTab }, true)}
-                          admin
-                        />
-                      </>
-                    )
-                    : (
-                      <div class={`${alert({ variant: "destructive" })} ${x(ui.flexCol, ui.gap3, ui.minW0)}`} role="alert">
-                        <span class={x(ui.minW0)}>Couldn't load this app (unknown or not yours).</span>
-                        {list.length > 0 ? (
-                          <a
-                            class={`${button({ size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
-                            href={hrefFor(r, { app: list[0].slug, view: "overview" })}
-                            onclick={(e: Event) => linkTo(e, () => navigate({ app: list[0].slug, view: "overview" }))}
-                          >
-                            <span class={x(ui.truncate)} title={`Back to ${list[0].slug}`}>
-                              Back to {list[0].slug}
-                            </span>
-                          </a>
-                        ) : (
-                          <a
-                            class={`${button({ size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
-                            href={hrefFor(r, isAdmin() ? { app: null, view: "admin" } : { app: null, view: "account", acctab: "account" })}
-                            onclick={(e: Event) => linkTo(e, () => navigate(isAdmin() ? { app: null, view: "admin" } : { app: null, view: "account", acctab: "account" }))}
-                          >
-                            <span class={x(ui.truncate)} title={isAdmin() ? "Back to Admin" : "Back to Account"}>
-                              {isAdmin() ? "Back to Admin" : "Back to Account"}
-                            </span>
-                          </a>
-                        )}
+                {!accountView &&
+                  detailPanel.kind === "error" &&
+                  (isAdmin() && r.view === "code" && r.app ? (
+                    <>
+                      <div class={`${alert()} ${x(ui.minW0)}`} role="note">
+                        <span class={x(ui.minW0)}>
+                          Inspecting{" "}
+                          <strong class={x(ui.truncate)} title={r.app}>
+                            {r.app}
+                          </strong>{" "}
+                          as admin (read-only — every read is audited).
+                        </span>
                       </div>
-                    ))}
+                      <CodeView
+                        key={r.sha ?? "live"}
+                        slug={r.app}
+                        deploys={[]}
+                        initialSha={r.sha}
+                        initialTab={r.codeTab ?? "files"}
+                        onPickSha={(sha) => navigate({ sha }, true)}
+                        onSwitchTab={(codeTab) => navigate({ codeTab }, true)}
+                        admin
+                      />
+                    </>
+                  ) : (
+                    <div
+                      class={`${alert({ variant: "destructive" })} ${x(ui.flexCol, ui.gap3, ui.minW0)}`}
+                      role="alert"
+                    >
+                      <span class={x(ui.minW0)}>
+                        Couldn't load this app (unknown or not yours).
+                      </span>
+                      {list.length > 0 ? (
+                        <a
+                          class={`${button({ size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
+                          href={hrefFor(r, { app: list[0].slug, view: "overview" })}
+                          onclick={(e: Event) =>
+                            linkTo(e, () => navigate({ app: list[0].slug, view: "overview" }))
+                          }
+                        >
+                          <span class={x(ui.truncate)} title={`Back to ${list[0].slug}`}>
+                            Back to {list[0].slug}
+                          </span>
+                        </a>
+                      ) : (
+                        <a
+                          class={`${button({ size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
+                          href={hrefFor(
+                            r,
+                            isAdmin()
+                              ? { app: null, view: "admin" }
+                              : { app: null, view: "account", acctab: "account" },
+                          )}
+                          onclick={(e: Event) =>
+                            linkTo(e, () =>
+                              navigate(
+                                isAdmin()
+                                  ? { app: null, view: "admin" }
+                                  : { app: null, view: "account", acctab: "account" },
+                              ),
+                            )
+                          }
+                        >
+                          <span
+                            class={x(ui.truncate)}
+                            title={isAdmin() ? "Back to Admin" : "Back to Account"}
+                          >
+                            {isAdmin() ? "Back to Admin" : "Back to Account"}
+                          </span>
+                        </a>
+                      )}
+                    </div>
+                  ))}
                 {!accountView && detailPanel.kind === "ready" && (
                   <>
                     {detailPanel.value.admin === true && (
                       <div class={`${alert()} ${x(ui.minW0, ui.mb3)}`} role="note">
                         <span class={x(ui.minW0)}>
-                          Admin view of <strong class={x(ui.truncate)} title={detailPanel.value.slug}>{detailPanel.value.slug}</strong> — every read and mutation is audited.
+                          Admin view of{" "}
+                          <strong class={x(ui.truncate)} title={detailPanel.value.slug}>
+                            {detailPanel.value.slug}
+                          </strong>{" "}
+                          — every read and mutation is audited.
                         </span>
                       </div>
                     )}
                     <ViewBody
-                    route={r}
-                    onView={(view) => navigate({ view })}
-                    viewHref={(view) => hrefFor(route(), { view })}
-                    onRoute={(next) => navigate(next)}
-                    app={detailPanel.value}
-                    slug={r.app as string}
-                    metrics={metrics()}
-                    actions={actions()}
-                    errors={errors()}
-                    logs={logs()}
-                    secrets={secrets()}
-                    collaborators={collaborators()}
-                    domains={domains()}
-                    expanded={shellUi().expanded}
-                    onToggleExpand={(id) => {
-                      const cur = shellUi().expanded;
-                      patchUi({
-                        expanded: cur.includes(id)
-                          ? cur.filter((x) => x !== id)
-                          : [...cur, id],
-                      });
-                    }}
-                    onLoadMore={loadMoreActions}
-                    onPickSha={(sha) => navigate({ sha }, true)}
-                    onShowChanges={(sha) => navigate({ view: "code", sha, codeTab: "changes" })}
-                    onSwitchCodeTab={(codeTab) => navigate({ codeTab }, true)}
-                    onRefreshLogs={() => {
-                      const rr = route();
-                      const slug = rr.app;
-                      if (!slug) {
-                        return;
-                      }
-                      const key: DataKey = {
-                        slug,
-                        view: rr.view,
-                        range: rr.range,
-                        epoch,
-                      };
-                      fetchReg.set(
-                        startFetch(fetchReg(), "logs", key, false).registry,
-                      );
-                      logs.set({ kind: "loading" });
-                      api<{ lines: LogLine[] }>(
-                        `/api/console/apps/${encodeURIComponent(slug)}/logs?limit=100`,
-                      )
-                        .then((data) => {
-                          const reg = fetchReg();
-                          const current = reg.keys.logs ?? null;
-                          if (current === null || !sameKey(current, key)) {
-                            return;
-                          }
-                          logs.set({ kind: "ready", value: data.lines });
-                          swr.set(`/api/console/apps/${encodeURIComponent(slug)}/logs?limit=100`, data.lines);
-                          fetchReg.set(
-                            settleFetch(reg, "logs", key, true, undefined, Date.now()),
-                          );
-                        })
-                        .catch((err: unknown) => {
-                          const reg = fetchReg();
-                          const current = reg.keys.logs ?? null;
-                          if (current === null || !sameKey(current, key)) {
-                            return;
-                          }
-                          logs.set({ kind: "error", message: String(err) });
-                          fetchReg.set(
-                            settleFetch(reg, "logs", key, false, String(err)),
-                          );
+                      route={r}
+                      onView={(view) => navigate({ view })}
+                      viewHref={(view) => hrefFor(route(), { view })}
+                      onRoute={(next) => navigate(next)}
+                      app={detailPanel.value}
+                      slug={r.app as string}
+                      metrics={metrics()}
+                      actions={actions()}
+                      errors={errors()}
+                      logs={logs()}
+                      secrets={secrets()}
+                      collaborators={collaborators()}
+                      domains={domains()}
+                      expanded={shellUi().expanded}
+                      onToggleExpand={(id) => {
+                        const cur = shellUi().expanded;
+                        patchUi({
+                          expanded: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id],
                         });
-                    }}
-                    onJumpToIssue={(fingerprint) => {
-                      pendingJump.set(fingerprint);
-                      navigate({ view: "errors" });
-                    }}
-                    jumpToIssue={pendingJump()}
-                    onJumpConsumed={() => pendingJump.set(null)}
-                    onRetry={reload}
-                    onSecretsChanged={reloadFresh}
-                    onRefreshDetail={refreshDetail}
-                    onDeleted={afterDelete}
-                    plan={plan()}
-                    onCollaboratorsChanged={() => {
-                      const rr = route();
-                      // Refresh the card through the same quiet path as the
-                      // 10 s poll: no skeleton flash, epoch-guarded.
-                      if (rr.app) {
-                        void loadViewData(rr.app, "settings", rr.range, epoch, true);
-                      }
-                    }}
-                    onAddDomain={async (hostname: string) => {
-                      const slug = route().app;
-                      if (!slug) {
-                        return;
-                      }
-                      const added = await domainActions.addDomain.run({ app: slug, hostname });
-                      const summary = await domainActions.listDomains.run({ app: slug });
-                      // Keep the claim's DNS instructions from the add
-                      // response: a plain read cannot carry the pending TXT
-                      // token, and refetching alone would drop them.
-                      const merged = { ...summary, domains: [added.domain] };
-                      domains.set({ kind: "ready", value: merged });
-                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, merged);
-                    }}
-                    onRefreshDomains={async () => {
-                      const slug = route().app;
-                      if (!slug) {
-                        return;
-                      }
-                      const res = await domainActions.refreshDomains.run({ app: slug });
-                      const summary = await domainActions.listDomains.run({ app: slug });
-                      // Refresh carries the live domain; `null` means removed.
-                      if (res.domain && domains().kind === "ready") {
-                        const merged = { ...summary, domains: [res.domain] };
+                      }}
+                      onLoadMore={loadMoreActions}
+                      onPickSha={(sha) => navigate({ sha }, true)}
+                      onShowChanges={(sha) => navigate({ view: "code", sha, codeTab: "changes" })}
+                      onSwitchCodeTab={(codeTab) => navigate({ codeTab }, true)}
+                      onRefreshLogs={() => {
+                        const rr = route();
+                        const slug = rr.app;
+                        if (!slug) {
+                          return;
+                        }
+                        const key: DataKey = {
+                          slug,
+                          view: rr.view,
+                          range: rr.range,
+                          epoch,
+                        };
+                        fetchReg.set(startFetch(fetchReg(), "logs", key, false).registry);
+                        logs.set({ kind: "loading" });
+                        api<{ lines: LogLine[] }>(
+                          `/api/console/apps/${encodeURIComponent(slug)}/logs?limit=100`,
+                        )
+                          .then((data) => {
+                            const reg = fetchReg();
+                            const current = reg.keys.logs ?? null;
+                            if (current === null || !sameKey(current, key)) {
+                              return;
+                            }
+                            logs.set({ kind: "ready", value: data.lines });
+                            swr.set(
+                              `/api/console/apps/${encodeURIComponent(slug)}/logs?limit=100`,
+                              data.lines,
+                            );
+                            fetchReg.set(
+                              settleFetch(reg, "logs", key, true, undefined, Date.now()),
+                            );
+                          })
+                          .catch((err: unknown) => {
+                            const reg = fetchReg();
+                            const current = reg.keys.logs ?? null;
+                            if (current === null || !sameKey(current, key)) {
+                              return;
+                            }
+                            logs.set({ kind: "error", message: String(err) });
+                            fetchReg.set(settleFetch(reg, "logs", key, false, String(err)));
+                          });
+                      }}
+                      onJumpToIssue={(fingerprint) => {
+                        pendingJump.set(fingerprint);
+                        navigate({ view: "errors" });
+                      }}
+                      jumpToIssue={pendingJump()}
+                      onJumpConsumed={() => pendingJump.set(null)}
+                      onRetry={reload}
+                      onSecretsChanged={reloadFresh}
+                      onRefreshDetail={refreshDetail}
+                      onDeleted={afterDelete}
+                      plan={plan()}
+                      onCollaboratorsChanged={() => {
+                        const rr = route();
+                        // Refresh the card through the same quiet path as the
+                        // 10 s poll: no skeleton flash, epoch-guarded.
+                        if (rr.app) {
+                          void loadViewData(rr.app, "settings", rr.range, epoch, true);
+                        }
+                      }}
+                      onAddDomain={async (hostname: string) => {
+                        const slug = route().app;
+                        if (!slug) {
+                          return;
+                        }
+                        const added = await domainActions.addDomain.run({ app: slug, hostname });
+                        const summary = await domainActions.listDomains.run({ app: slug });
+                        // Keep the claim's DNS instructions from the add
+                        // response: a plain read cannot carry the pending TXT
+                        // token, and refetching alone would drop them.
+                        const merged = { ...summary, domains: [added.domain] };
                         domains.set({ kind: "ready", value: merged });
                         swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, merged);
-                        return;
-                      }
-                      domains.set({ kind: "ready", value: summary });
-                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
-                    }}
-                    onRemoveDomain={async () => {
-                      const slug = route().app;
-                      if (!slug) {
-                        return;
-                      }
-                      await domainActions.removeDomain.run({ app: slug });
-                      const summary = await domainActions.listDomains.run({ app: slug });
-                      domains.set({ kind: "ready", value: summary });
-                      swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
-                    }}
-                  />
+                      }}
+                      onRefreshDomains={async () => {
+                        const slug = route().app;
+                        if (!slug) {
+                          return;
+                        }
+                        const res = await domainActions.refreshDomains.run({ app: slug });
+                        const summary = await domainActions.listDomains.run({ app: slug });
+                        // Refresh carries the live domain; `null` means removed.
+                        if (res.domain && domains().kind === "ready") {
+                          const merged = { ...summary, domains: [res.domain] };
+                          domains.set({ kind: "ready", value: merged });
+                          swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, merged);
+                          return;
+                        }
+                        domains.set({ kind: "ready", value: summary });
+                        swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
+                      }}
+                      onRemoveDomain={async () => {
+                        const slug = route().app;
+                        if (!slug) {
+                          return;
+                        }
+                        await domainActions.removeDomain.run({ app: slug });
+                        const summary = await domainActions.listDomains.run({ app: slug });
+                        domains.set({ kind: "ready", value: summary });
+                        swr.set(`/api/console/apps/${encodeURIComponent(slug)}/domains`, summary);
+                      }}
+                    />
                   </>
                 )}
               </div>
@@ -2268,12 +2416,23 @@ export function Console() {
       {r.view === "account" && (
         <div class={x(shell.drawer)}>
           {shellUi().drawer && (
-            <button type="button" class={x(shell.scrim)} aria-label="Close navigation" onclick={() => patchUi({ drawer: false })} />
+            <button
+              type="button"
+              class={x(shell.scrim)}
+              aria-label="Close navigation"
+              onclick={() => patchUi({ drawer: false })}
+            />
           )}
-          <aside class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`} aria-label="Account navigation">
+          <aside
+            class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`}
+            aria-label="Account navigation"
+          >
             <div class={x(shell.sideHead)}>
               <div class={x(ui.minW0, ui.flex1)}>
-                <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title="Account">
+                <p
+                  class={x(ui.m0, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
+                  title="Account"
+                >
                   Account
                 </p>
                 <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textXs, ui.mutedText)} title={email()}>
@@ -2281,15 +2440,15 @@ export function Console() {
                 </p>
               </div>
               <span class={x(shell.onlyDesktop)}>
-              <button
-                type="button"
-                class={button({ variant: "ghost", size: "iconSm" })}
-                title="Collapse sidebar"
-                aria-label="Collapse sidebar"
-                onclick={() => patchUi({ collapsed: true })}
-              >
-                <CollapseIcon />
-              </button>
+                <button
+                  type="button"
+                  class={button({ variant: "ghost", size: "iconSm" })}
+                  title="Collapse sidebar"
+                  aria-label="Collapse sidebar"
+                  onclick={() => patchUi({ collapsed: true })}
+                >
+                  <CollapseIcon />
+                </button>
               </span>
             </div>
             <ul class={`${x(shell.navList)} ${x(ui.wFull, ui.minW0)}`}>
@@ -2300,7 +2459,9 @@ export function Console() {
                     href={hrefFor(r, { view: "account", acctab: t.id })}
                     class={`${menuItem({ highlighted: r.acctab === t.id })} ${x(ui.minW0)}`}
                     aria-current={r.acctab === t.id ? "page" : undefined}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: t.id }))}
+                    onclick={(e: Event) =>
+                      linkTo(e, () => navigate({ view: "account", acctab: t.id }))
+                    }
                   >
                     <ViewIcon id={t.id} />
                     <span class={x(ui.minW0, ui.flex1, ui.truncate)}>{t.label}</span>
@@ -2313,7 +2474,9 @@ export function Console() {
                 <a
                   class={`${button({ size: "sm" })} ${x(ui.wFull, ui.mb1)}`}
                   href={hrefFor(r, { view: "account", acctab: "usage", upgrade: true })}
-                  onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))}
+                  onclick={(e: Event) =>
+                    linkTo(e, () => navigate({ view: "account", acctab: "usage", upgrade: true }))
+                  }
                 >
                   Upgrade to Pro
                 </a>
@@ -2328,44 +2491,51 @@ export function Console() {
               <div class={x(shell.mainHead)}>
                 {shellUi().collapsed && (
                   <span class={x(shell.onlyDesktop)}>
-                  <button
-                    type="button"
-                    class={button({ variant: "ghost", size: "iconSm" })}
-                    title="Expand sidebar"
-                    aria-label="Expand sidebar"
-                    onclick={() => patchUi({ collapsed: false })}
-                  >
-                    <ExpandIcon />
-                  </button>
+                    <button
+                      type="button"
+                      class={button({ variant: "ghost", size: "iconSm" })}
+                      title="Expand sidebar"
+                      aria-label="Expand sidebar"
+                      onclick={() => patchUi({ collapsed: false })}
+                    >
+                      <ExpandIcon />
+                    </button>
                   </span>
                 )}
                 <span class={x(shell.onlyMobile)}>
-                <button
-                  type="button"
-                  class={button({ variant: "ghost", size: "iconSm" })}
-                  title="Open navigation"
-                  aria-label="Open navigation"
-                  onclick={() => patchUi({ drawer: true })}
-                >
-                  <MenuIcon />
-                </button>
+                  <button
+                    type="button"
+                    class={button({ variant: "ghost", size: "iconSm" })}
+                    title="Open navigation"
+                    aria-label="Open navigation"
+                    onclick={() => patchUi({ drawer: true })}
+                  >
+                    <MenuIcon />
+                  </button>
                 </span>
-                <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={hubTitle(r)}>{hubTitle(r)}</h1>
+                <h1
+                  class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)}
+                  title={hubTitle(r)}
+                >
+                  {hubTitle(r)}
+                </h1>
               </div>
               <div class={x(shell.onlyMobileBlock)}>
-              <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0)}`} aria-label="Account">
-                {ACCOUNT_TABS.map((t) => (
-                  <a
-                    key={t.id}
-                    href={hrefFor(r, { view: "account", acctab: t.id })}
-                    aria-current={r.acctab === t.id ? "page" : undefined}
-                    class={tabsTab({ selected: r.acctab === t.id })}
-                    onclick={(e: Event) => linkTo(e, () => navigate({ view: "account", acctab: t.id }))}
-                  >
-                    {t.label}
-                  </a>
-                ))}
-              </nav>
+                <nav class={`${tabsList()} ${x(ui.wFull, ui.minW0)}`} aria-label="Account">
+                  {ACCOUNT_TABS.map((t) => (
+                    <a
+                      key={t.id}
+                      href={hrefFor(r, { view: "account", acctab: t.id })}
+                      aria-current={r.acctab === t.id ? "page" : undefined}
+                      class={tabsTab({ selected: r.acctab === t.id })}
+                      onclick={(e: Event) =>
+                        linkTo(e, () => navigate({ view: "account", acctab: t.id }))
+                      }
+                    >
+                      {t.label}
+                    </a>
+                  ))}
+                </nav>
               </div>
               <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>{hubPanel}</div>
             </main>
@@ -2377,7 +2547,12 @@ export function Console() {
           <div class={x(shell.content)}>
             <main class={x(shell.main)} id="console-main" tabindex={-1}>
               <div class={x(shell.mainHead)}>
-                <h1 class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)} title={VIEW_TITLES[r.view]}>{VIEW_TITLES[r.view]}</h1>
+                <h1
+                  class={x(ui.textXl, ui.fontSemibold, ui.m0, ui.minW0, ui.flex1, ui.truncate)}
+                  title={VIEW_TITLES[r.view]}
+                >
+                  {VIEW_TITLES[r.view]}
+                </h1>
               </div>
               <AdminSectionNav route={r} onNavigate={(next) => navigate(next)} />
               <div class={x(ui.flexCol, ui.gap3, ui.minW0)}>{accountPanel}</div>
@@ -2401,26 +2576,47 @@ export function Console() {
         />
       )}
       {pendingConfirm() && (
-        <Dialog defaultOpen onOpenChange={(open) => { if (!open) pendingConfirm()?.reject(new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`)); }}>
+        <Dialog
+          defaultOpen
+          onOpenChange={(open) => {
+            if (!open)
+              pendingConfirm()?.reject(
+                new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`),
+              );
+          }}
+        >
           <DialogBackdrop class={dialogBackdrop()} />
-          <DialogContent data-confirm-modal class={`${dialogContent({ size: "sm" })} ${x(ui.minW0)}`} aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}>
-            <h3 class={x(ui.m0, ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={pendingConfirm()?.action.title}>
+          <DialogContent
+            data-confirm-modal
+            class={`${dialogContent({ size: "sm" })} ${x(ui.minW0)}`}
+            aria-label={`Confirm ${pendingConfirm()?.action.title ?? "action"}`}
+          >
+            <h3
+              class={x(ui.m0, ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)}
+              title={pendingConfirm()?.action.title}
+            >
               Run "{pendingConfirm()?.action.title}"?
             </h3>
             <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.mutedText)}>
-              An in-browser agent asked to run this consequential action as
-              you. Target: <code class={x(shell.code)}>{confirmTargetOf(pendingConfirm()?.input ?? {})}</code>.
+              An in-browser agent asked to run this consequential action as you. Target:{" "}
+              <code class={x(shell.code)}>{confirmTargetOf(pendingConfirm()?.input ?? {})}</code>.
               Confirm only if you asked for this.
             </p>
             <details class={x(ui.mt2, ui.minW0, ui.textSm)}>
               <summary class={x(ui.cursorPointer, ui.mutedText)}>Input</summary>
-              <pre class={`${x(shell.codeBlock)} ${x(ui.mt1, ui.minW0)}`}>{JSON.stringify(pendingConfirm()?.input, null, 2)}</pre>
+              <pre class={`${x(shell.codeBlock)} ${x(ui.mt1, ui.minW0)}`}>
+                {JSON.stringify(pendingConfirm()?.input, null, 2)}
+              </pre>
             </details>
             <div class={dialogFooter()}>
               <button
                 type="button"
                 class={button({ variant: "ghost" })}
-                onclick={() => pendingConfirm()?.reject(new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`))}
+                onclick={() =>
+                  pendingConfirm()?.reject(
+                    new Error(`"${pendingConfirm()?.action.name}" was cancelled — nothing ran.`),
+                  )
+                }
               >
                 Cancel
               </button>
@@ -2531,11 +2727,7 @@ function ViewBody(props: {
       return <MetricsView metrics={props.metrics} onRetry={props.onRetry} />;
     case "actions":
       return (
-        <ActionsView
-          panel={props.actions}
-          onMore={props.onLoadMore}
-          onRetry={props.onRetry}
-        />
+        <ActionsView panel={props.actions} onMore={props.onLoadMore} onRetry={props.onRetry} />
       );
     case "deploys":
       return (
@@ -2606,39 +2798,28 @@ function ViewBody(props: {
         />
       );
     case "d1":
-      return (
-      props.app.role !== "owner" ? (
+      return props.app.role !== "owner" ? (
         <EmptyState icon={<DatabaseIcon />} title="D1 is owner-only">
           Only the app owner can open this database for now.
         </EmptyState>
       ) : (
-      <D1View
-        canWrite
-        route={props.route}
-        setRoute={props.onRoute}
-        slug={props.app.slug}
-      />
-      )
+        <D1View canWrite route={props.route} setRoute={props.onRoute} slug={props.app.slug} />
       );
     case "r2":
-      return (
-      props.app.role !== "owner" ? (
+      return props.app.role !== "owner" ? (
         <EmptyState icon={<DatabaseIcon />} title="R2 is owner-only">
           Only the app owner can open this bucket browser for now.
         </EmptyState>
       ) : (
-      <R2View slug={props.app.slug} />
-      )
+        <R2View slug={props.app.slug} />
       );
     case "do":
-      return (
-      props.app.role !== "owner" ? (
+      return props.app.role !== "owner" ? (
         <EmptyState icon={<DatabaseIcon />} title="Durable Objects are owner-only">
           Only the app owner can open this panel for now.
         </EmptyState>
       ) : (
-      <DoView slug={props.app.slug} />
-      )
+        <DoView slug={props.app.slug} />
       );
   }
 }

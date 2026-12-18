@@ -78,6 +78,7 @@ export interface LandingCopy {
     line2: string;
     lede: string;
     addClaude: string;
+    addChatGPT: string;
     notePre: string;
     noteLink: string;
     notePost: string;
@@ -92,12 +93,12 @@ export interface LandingCopy {
     sampleRun: string;
     replay: string;
     finishedApp: string;
-     bakeryName: string;
-     bakerySub: string;
-     order: string;
-     soldOut: string;
-     steps: StepCopy[];
-     loaves: LoafCopy[];
+    bakeryName: string;
+    bakerySub: string;
+    order: string;
+    soldOut: string;
+    steps: StepCopy[];
+    loaves: LoafCopy[];
   };
   ideas: {
     title: string;
@@ -144,7 +145,9 @@ export interface LandingCopy {
     title: string;
     step1Title: string;
     step1Pre: string;
-    step1Link: string;
+    step1LinkClaude: string;
+    step1Mid: string;
+    step1LinkChatGPT: string;
     step1Post: string;
     step2Title: string;
     step2Body: string;
@@ -236,7 +239,8 @@ export const en: LandingCopy = {
     line2: "Outer runs it.",
     lede: "Describe the app you need. Your AI agent builds it with a database, sign‑in and email, and hands you a link that works.",
     addClaude: "Add to Claude",
-    notePre: "ChatGPT, Codex or another MCP client? Paste the address, or follow",
+    addChatGPT: "Add to ChatGPT",
+    notePre: "Codex or another MCP client? Paste the address, or follow",
     noteLink: "the setup steps",
     notePost: ". Free to start with an email address.",
   },
@@ -383,9 +387,11 @@ Keep the first version small. Confirm the app's address with me, build it, and s
     title: "How it works",
     step1Title: "Connect your agent",
     step1Pre: "Add Outer from the",
-    step1Link: "Claude directory",
+    step1LinkClaude: "Claude directory",
+    step1Mid: "or",
+    step1LinkChatGPT: "ChatGPT plugins",
     step1Post:
-      ", or paste the address into ChatGPT, Codex or any MCP client. You sign in once with your email.",
+      ", or paste the address into Codex or any MCP client. You sign in once with your email.",
     step2Title: "Say what you want",
     step2Body: "Plain words are enough. The agent asks what it needs to know, then builds.",
     step2You: "And email me when a spot opens up.",

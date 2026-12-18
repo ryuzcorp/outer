@@ -32,6 +32,8 @@ const base = "https://outer.now";
 const ogAlternates = ["en_US", "pl_PL", "es_ES"].filter((l) => l !== ogLocale);
 
 const description = t.meta.description;
+const claudeDirectory = "https://claude.ai/directory/outer";
+const chatgptPlugins = "https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f";
 const connectHref = `${localePath}/get-started/connect`;
 const plansHref = `${localePath}/account/plans`;
 const docsHref = `${localePath}/docs`;
@@ -173,7 +175,8 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
             </h1>
             <p class="hero-lede">{t.hero.lede}</p>
             <div class="hero-actions">
-              <a href="https://claude.ai/directory/outer" class="btn btn-primary btn-lg">{t.hero.addClaude}</a>
+              <a href={claudeDirectory} class="btn btn-primary btn-lg">{t.hero.addClaude}</a>
+              <a href={chatgptPlugins} class="btn btn-primary btn-lg">{t.hero.addChatGPT}</a>
               <CopyMcp client:load id="hero-mcp" t={t.mcp} />
             </div>
             <p class="hero-note">
@@ -204,7 +207,7 @@ const structuredDataJson = JSON.stringify(structuredData).replaceAll("<", "\\u00
               <span class="how-num" aria-hidden="true">1</span>
               <h3 class="how-h">{t.how.step1Title}</h3>
               <p class="how-p">
-                {t.how.step1Pre} <a href="https://claude.ai/directory/outer">{t.how.step1Link}</a>{t.how.step1Post}
+                {t.how.step1Pre} <a href={claudeDirectory}>{t.how.step1LinkClaude}</a> {t.how.step1Mid} <a href={chatgptPlugins}>{t.how.step1LinkChatGPT}</a>{t.how.step1Post}
               </p>
               <CopyMcp client:visible id="how-mcp" tone="dark" t={t.mcp} />
             </li>

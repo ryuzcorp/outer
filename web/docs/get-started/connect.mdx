@@ -4,9 +4,9 @@ description: Point your agent at Outer's MCP endpoint — one command per client
 ---
 
 Your agent talks to Outer over MCP at `https://outer.now/mcp` (Streamable HTTP,
-OAuth 2.1). In Claude, add Outer from the Claude directory; every other client
-takes that address. Add it once; the first account tool call starts sign-in in
-your browser.
+OAuth 2.1). In Claude or ChatGPT, add Outer from the Claude directory or ChatGPT
+plugins; every other client takes that address. Add it once; the first account
+tool call starts sign-in in your browser.
 
 ## Add the server
 
@@ -41,8 +41,10 @@ open a fresh session and retry.
 
 ### ChatGPT
 
-Add a custom connector with `https://outer.now/mcp` and sign in (tested on
-chatgpt.com and the desktop app).
+Open Outer in
+[ChatGPT plugins](https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f),
+connect it, and sign in. You can also add a custom connector with
+`https://outer.now/mcp` (tested on chatgpt.com and the desktop app).
 
 ### Gemini
 
@@ -61,8 +63,9 @@ at [Keys](https://outer.now/keys) and send it as a Bearer header ([Sign in](/get
 
 ### Where Outer is listed
 
-Outer is in the [Claude directory](https://claude.ai/directory/outer), the
-official MCP Registry as `now.outer/outer`, and
+Outer is in the [Claude directory](https://claude.ai/directory/outer),
+[ChatGPT plugins](https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f),
+the official MCP Registry as `now.outer/outer`, and
 [Glama](https://glama.ai/mcp/connectors/now.outer/outer), where you can see its
 tools before you connect.
 

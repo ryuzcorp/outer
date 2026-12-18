@@ -12,7 +12,8 @@ Your person connects their chat client once (full table in the human [Quickstart
 1. claude.ai, Desktop, mobile: add Outer from the Claude directory (`https://claude.ai/directory/outer`) and sign in.
 2. Claude Code: `claude mcp add --transport http outer https://outer.now/mcp`, then `/mcp` → `outer` to sign in.
 3. Codex CLI, IDE, ChatGPT desktop app: `codex mcp add outer --url https://outer.now/mcp`; the first tool call opens sign-in (`codex mcp login outer` only if no browser opens).
-4. Anything else: OAuth if supported, else create an API key at `/keys` and send it as an `Authorization: Bearer` header.
+4. ChatGPT: open Outer in ChatGPT plugins (`https://chatgpt.com/plugins/plugin_asdk_app_6b07f73957d88191ae53334a3762407f`) and sign in.
+5. Anything else: OAuth if supported, else create an API key at `/keys` and send it as an `Authorization: Bearer` header.
 
 ## Ask for a scoped first build
 
