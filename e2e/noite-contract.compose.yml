@@ -1,5 +1,5 @@
 # Contract-probe Noite for the `noite-contract` CI job (stack spec §7,
-# phase 3 slice 1): a hosted (`NOITE_TENANCY=hosted`), externally-ingressed
+# phase 3 slice 1): a cloud (`NOITE_TENANCY=cloud`), externally-ingressed
 # Noite at loopback :8080, backed by the bundled RustFS store. The job
 # bootstraps a service principal plus the 7-scope instance grant through
 # the runner admin CLI, writes the bearer to a 0600 file, and runs
@@ -7,8 +7,8 @@
 #
 # The image is pinned by tag *and* digest: the tag alone lets a re-push
 # change what CI probes without a commit here. This is the production pin
-# (ryuzcorp/noite 2b02834, complete hosted publish manifests), the same
-# image as `deploy/noite.compose.yaml` and the other contract lanes.
+# (the full cloud Noite platform image), the same image as
+# `deploy/noite.compose.yaml` and the other contract lanes.
 # Bump them together; never float the tag.
 
 name: outer-noite-contract
@@ -19,7 +19,7 @@ services:
     environment:
       RUST_LOG: noite_runner=info,tower_http=info
       BASE_DOMAIN: noite.localhost
-      NOITE_TENANCY: hosted
+      NOITE_TENANCY: cloud
       NOITE_INGRESS: external
       # The new external-ingress policy requires the co-located authority
       # uid allowed to dial the loopback edge; the contract runner is root.
@@ -42,13 +42,13 @@ services:
       NOITE_EDGE_RPM: "0"
       NOITE_EDGE_GIT_RPM: "0"
       NOITE_EDGE_APP_RPM: "0"
-      # Hosted allocates one uid per project; the runner refuses to boot
+      # Cloud allocates one uid per project; the runner refuses to boot
       # without the range.
       RUNNER_APP_UID_BASE: "200000"
       RUNNER_APP_UID_RANGE: "1000"
       RUNNER_MAX_APPS_PER_USER: "32"
-    # Hosted tenancy enforces tenant isolation at boot and `/ready` stays
-    # 503 until the self-check passes (same as Noite's own hosted lanes,
+    # Cloud tenancy enforces tenant isolation at boot and `/ready` stays
+    # 503 until the self-check passes (same as Noite's own cloud lanes,
     # which layer docker/compose.multi.yaml over these base grants):
     # NET_ADMIN (+setuid/setgid/chown) for the nft egress fence, SYS_ADMIN
     # plus apparmor:unconfined for the cgroupfs remount. Narrower than

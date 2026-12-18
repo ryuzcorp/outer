@@ -8,7 +8,7 @@ new prod has taken its first snapshot + backup cycle.
 
 Do not run any of this until the build without the native backend is the
 one being released (`docker/Dockerfile` carries no Cello pin; apps run on
-the co-located hosted Noite, stack spec §6). Nothing here is automated
+the co-located Noite Managed Cloud instance, stack spec §6). Nothing here is automated
 on purpose: every step is an explicit operator command.
 
 ## What gets deleted, what stays

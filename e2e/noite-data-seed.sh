@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision and deploy the hosted Noite data fixture for the live contract
+# Provision and deploy the cloud Noite data fixture for the live contract
 # job (stack spec §4.7). Fails loudly on any step: the job sets
 # OUTER_NOITE_DATA_REQUIRED, so a skip would hide a broken adapter.
 #
@@ -117,7 +117,7 @@ status, commit = call(
     f"/api/v1/projects/{project_id}/commits",
     deploy_token,
     {
-        "message": "seed hosted data fixture",
+        "message": "seed cloud data fixture",
         "author": {"name": "Outer CI", "email": "ci@outer.test"},
         "puts": puts,
         "idempotencyKey": f"data-seed-commit-{slug}",

@@ -71,7 +71,7 @@ services:
     # container running on the new image + outer's "listening on" log line,
     # see deploy/release.sh).
 
-  # Non-root half of the hosted edge hop (deploy/NOITE.md, "Root Outer").
+  # Non-root half of the Noite edge hop (deploy/NOITE.md, "Root Outer").
   # Root Outer keeps the platform authority; this dedicated uid owns the
   # Unix socket, accepts only root's kernel uid and relays byte-for-byte to
   # the fixed Noite loopback edge. It reads no request and has no secrets,

@@ -4,7 +4,7 @@
 #   OUTER_NOITE_PUBLISH_GATE_IMAGE=<exact tag+digest> e2e/noite-publish-gate-fixture.sh up
 #   e2e/noite-publish-gate-fixture.sh down <state-dir>
 #
-# `up` starts a disposable hosted Noite stack (unique compose project and
+# `up` starts a disposable cloud Noite stack (unique compose project and
 # ports, host networking), bootstraps a service grant, seeds and deploys
 # e2e/noite-data-fixture (clean v1), then writes <state-dir>/fixture.env for
 # crates/outer/tests/noite_publish_gate_contract.rs. The test binds the real

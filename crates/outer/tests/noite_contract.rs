@@ -1,7 +1,8 @@
-//! Slice-1 contract probes against a hosted Noite (stack spec §7 phase 3).
+//! Slice-1 contract probes against a cloud Noite instance (stack spec §7
+//! phase 3).
 //!
 //! These tests are `#[ignore]`d: they need a live Noite with
-//! `NOITE_TENANCY=hosted` and `NOITE_INGRESS=external`. The `noite-contract`
+//! `NOITE_TENANCY=cloud` and `NOITE_INGRESS=external`. The `noite-contract`
 //! CI job boots one from the pinned image, bootstraps a service principal
 //! plus an instance grant through the runner admin CLI, and runs this file
 //! with the two env vars below set. Run locally with:
@@ -73,6 +74,40 @@ fn project_id(project: &ProjectRef) -> &str {
         .noite_project_id
         .as_deref()
         .expect("hosted project must carry its Noite id")
+}
+
+/// The live instance must be on the `cloud` profile: `/ready` reports
+/// cloud tenancy with the external owner-match proof and no legacy
+/// `hosted` refusal block (which the profile removed).
+#[tokio::test]
+#[ignore]
+async fn ready_reports_cloud_profile() {
+    let Some(_client) = contract_client() else {
+        return;
+    };
+    let api =
+        std::env::var("OUTER_NOITE_API").unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+    let res = reqwest::Client::new()
+        .get(format!("{api}/ready"))
+        .send()
+        .await
+        .expect("GET /ready failed");
+    assert_eq!(res.status().as_u16(), 200, "Noite /ready must be 200");
+    let body: serde_json::Value = res.json().await.expect("Noite /ready is not JSON");
+    assert_eq!(body["ok"], true, "/ready not ok: {body}");
+    assert_eq!(body["tenancy"], "cloud", "/ready tenancy: {body}");
+    assert!(
+        body.get("hosted").is_none(),
+        "cloud profile must not report a hosted block: {body}"
+    );
+    assert_eq!(
+        body["edge_ingress"]["mode"], "external",
+        "/ready edge_ingress: {body}"
+    );
+    assert_eq!(
+        body["edge_ingress"]["policy"], "owner-match",
+        "/ready edge_ingress: {body}"
+    );
 }
 
 /// Full lifecycle through the `Platform` trait: create, owner-label list,
@@ -188,8 +223,9 @@ async fn grant_cache_mints_once_per_action() {
 }
 
 /// Scope refusals, fail-before style: `project:sandbox` is never mintable
-/// (400), and a project-scoped bearer cannot mint further grants (minting
-/// needs `instance:grants`, which only the service grant holds).
+/// (400, on the cloud profile too), and a project-scoped bearer cannot mint
+/// further grants (minting needs `instance:grants`, which only the service
+/// grant holds).
 #[tokio::test]
 #[ignore]
 async fn scope_refusals_sandbox_and_grant_mint() {
@@ -1351,7 +1387,7 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             .await
             .expect("set_state active failed");
 
-        // Custom domain: hosted tenancy starts pending with a TXT token; a
+        // Custom domain: cloud tenancy starts pending with a TXT token; a
         // verify without the record fails with Noite's actionable hint.
         let host = format!("{slug}.example.com");
         let claims = hosted.add_domain(&host).await.expect("add_domain failed");
@@ -1359,7 +1395,7 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             .iter()
             .find(|claim| claim.hostname == host)
             .expect("the claimed hostname is returned");
-        assert_eq!(claim.status, "pending", "hosted tenancy demands proof");
+        assert_eq!(claim.status, "pending", "cloud tenancy demands proof");
         assert!(
             claim
                 .verification_token

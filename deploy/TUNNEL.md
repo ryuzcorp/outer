@@ -5,12 +5,14 @@ on the host (not in Docker, so SSH survives a broken container), every
 inbound port is closed (no 22, no 443, nothing), and SSH rides the tunnel
 behind a Cloudflare Access self-hosted app. The platform origin listens on
 loopback only (`OUTER_LISTEN=127.0.0.1:8443`, plain HTTP).
-Only `outer.now` goes there. Tenant and custom hosts use Noite's
-`127.0.0.1:8091` listener, preserving the original Host. Before changing
-tenant DNS or reloading a live Tunnel, verify the hosted stack as in
-`NOITE-HEADLESS.md`: both connector and cloudflared uids must be allowed,
-the signed decision hook must be live, and a gated canary must deny an
-anonymous request. A healthy apex is not proof of tenant ingress.
+Only `outer.now` goes there. Tenant, custom and the public Noite platform
+hosts (`api.outer.now`, `git.outer.now`, `id.outer.now`) use Noite's
+`127.0.0.1:8091` listener through the `*.outer.now` route, preserving the
+original Host. Before changing tenant DNS or reloading a live Tunnel,
+verify the cloud stack as in `NOITE-CLOUD.md`: both connector and
+cloudflared uids must be allowed, the signed decision hook must be live,
+the public platform hosts must route through the edge, and a gated canary
+must deny an anonymous request. A healthy apex is not proof of ingress.
 
 ## (a) One-time cutover order
 

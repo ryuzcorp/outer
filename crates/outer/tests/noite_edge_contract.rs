@@ -28,13 +28,13 @@
 //!     same functions MCP `create_app` uses, and a real HTTP GET through the
 //!     product app proxy over that connector returns the app's own response
 //!     (including its migrated D1 row).
-//!   - `hosted_canary_edge_auth_serve` is the hosted canary's serve
-//!     proof against the production pin: `e2e/noite-hosted-canary.sh`
+//!   - `cloud_canary_edge_auth_serve` is the cloud canary's serve
+//!     proof against the production pin: `e2e/noite-cloud-canary.sh`
 //!     builds this binary unprivileged (workflow), then runs exactly
 //!     this probe as root after seeding its one project. It boots the
 //!     real authority on the scratch socket for that project/slug and
 //!     issues serve/report/challenge requests via the real connector;
-//!     success prints `NOITE_HOSTED_CANARY_EDGE_AUTH_OK ...`, which the
+//!     success prints `NOITE_CLOUD_CANARY_EDGE_AUTH_OK ...`, which the
 //!     script requires verbatim. No background server or bypass.
 //!
 //! Run locally:
@@ -1231,7 +1231,7 @@ async fn edge_get(
     (status, headers, body)
 }
 
-/// The hosted-canary serve proof against the production pin
+/// The cloud-canary serve proof against the production pin
 /// (`deploy/noite.compose.yaml`): that pin fails closed until a
 /// real Outer authority answers its signed edge-auth hook, so this probe
 /// boots the real decision server (`setup` + `edge::spawn`, with the
@@ -1248,8 +1248,8 @@ async fn edge_get(
 /// script requires verbatim; any absence (no env file, no /ready
 /// proof, no socket, a non-200) panics before the marker.
 #[tokio::test]
-#[ignore = "needs the hosted canary stack; compiled unprivileged, run as root by e2e/noite-hosted-canary.sh"]
-async fn hosted_canary_edge_auth_serve() {
+#[ignore = "needs the cloud canary stack; compiled unprivileged, run as root by e2e/noite-cloud-canary.sh"]
+async fn cloud_canary_edge_auth_serve() {
     assert_eq!(
         euid(),
         0,
@@ -1312,7 +1312,7 @@ async fn hosted_canary_edge_auth_serve() {
     connector.shutdown().await;
 
     println!(
-        "NOITE_HOSTED_CANARY_EDGE_AUTH_OK host={} project={}",
+        "NOITE_CLOUD_CANARY_EDGE_AUTH_OK host={} project={}",
         f.host, f.project_id
     );
 }
@@ -1824,7 +1824,7 @@ async fn real_wire_edge_auth_contract() {
     assert_eq!(status, reqwest::StatusCode::OK, "{}", body_text(&body));
     assert!(body_text(&body).contains("outer data fixture"));
     // The edge forces every hook-authorized app response private/no-store
-    // before it leaves the origin (SPEC-V2 §4.5), open apps included, so a
+    // before it leaves the origin (stack spec §4.5), open apps included, so a
     // shared cache can never hold one visitor's response.
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),

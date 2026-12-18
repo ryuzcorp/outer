@@ -1,4 +1,4 @@
-# Real-wire Outer <-> Noite edge-authorization fixture (hosted hook lane).
+# Real-wire Outer <-> Noite edge-authorization fixture (cloud hook lane).
 #
 # One-time disposable stack: no prod, no shared project name, no shared
 # ports. `e2e/noite-edge-fixture.sh` supplies every value and tears it down.
@@ -21,12 +21,12 @@ services:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
       BASE_DOMAIN: ${NOITE_EDGE_BASE_DOMAIN:-noite.localhost}
       # The production profile: external ingress is only allowed with
-      # multi/hosted tenancy, and hosted is the stack contract. Custom
+      # multi/cloud tenancy, and cloud is the stack contract. Custom
       # domains stay pending offline, so this lane proves the flat canonical
-      # preview host instead (SPEC-V2 §5.3).
-      NOITE_TENANCY: ${NOITE_EDGE_TENANCY:-hosted}
+      # preview host instead (stack spec §5.3).
+      NOITE_TENANCY: ${NOITE_EDGE_TENANCY:-cloud}
       NOITE_INGRESS: external
-      # Hosted isolation rewrites app cookies to this host-locked prefix; pin
+      # Cloud isolation rewrites app cookies to this host-locked prefix; pin
       # it so the contract's cookie round-trip is deterministic.
       NOITE_COOKIE_PREFIX: __Host-n.
       # The one uid allowed to dial the loopback edge (the authority on the

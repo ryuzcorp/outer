@@ -19,7 +19,7 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-noite_runner=info,tower_http=info}
       BASE_DOMAIN: ${NOITE_PUBLISH_BASE_DOMAIN:-noite.localhost}
-      NOITE_TENANCY: ${NOITE_PUBLISH_TENANCY:-hosted}
+      NOITE_TENANCY: ${NOITE_PUBLISH_TENANCY:-cloud}
       NOITE_INGRESS: external
       NOITE_COOKIE_PREFIX: __Host-n.
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_PUBLISH_TRUSTED_UID:?set the host uid that owns the authority}

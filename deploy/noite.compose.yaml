@@ -1,16 +1,20 @@
-# Headless hosted Noite on outer-vps (stack spec §4.1 production stack).
+# Full Noite Managed Cloud instance on outer-vps (stack spec §4.1 production stack).
 #
-# Production pin: ryuzcorp/noite 2b02834 (v0.3.0-beta.11 + Cello 0.5.1), complete hosted publish manifests.
-# Every tenant fleet app listener binds 127.0.0.1:<port>, not 0.0.0.0. The
-# digest below is the exact multi-arch index for that tag. Follow the
-# host checks and rollback instructions. Do not reproduce hostile reachability or add
-# host-firewall rules.
+# Pinned image: ryuzcorp/noite (deploy/noite.pin is the single source of
+# truth; the digest below is the exact multi-arch index). Every tenant
+# fleet app listener binds 127.0.0.1:<port>, not 0.0.0.0. Follow the host
+# checks and rollback instructions. Do not reproduce hostile reachability
+# or add host-firewall rules.
 #
-# One independent stack: the real Noite runner plus the bundled RustFS
-# store, pinned by tag *and* digest. No public control-plane listener,
-# dashboard, Docker socket or Outer data volume. The host's Tunnel sends
-# tenant requests to the loopback edge; the `outer` and `outer-noite`
-# compose projects share the decision socket directory and its HMAC key.
+# One independent Noite platform stack: the runner plus the bundled RustFS
+# store, pinned by tag *and* digest. The host's Cloudflare Tunnel sends
+# tenant, custom and public platform hosts (`api.<base>`, `git.<base>`,
+# `id.<base>`) to the loopback edge (127.0.0.1:8091); the service `/api/v1`
+# stays on loopback 127.0.0.1:8080 for Outer's service grant and short-lived
+# project grants, and the console at https://app.noite.now connects through
+# the public platform hosts. No published `ports:`, Docker socket or Outer
+# data volume. The `outer` and `outer-noite` compose projects share the
+# decision socket directory and its HMAC key.
 #
 #   install -d -m 0700 /srv/outer-noite
 #   install -m 0600 deploy/noite.env.example /srv/outer-noite/noite.env
@@ -20,19 +24,21 @@
 #   docker compose --env-file /srv/outer-noite/noite.env \
 #     -f /srv/outer-noite/noite.compose.yaml up -d
 #
-# See deploy/NOITE-HEADLESS.md for the exact checks, the readiness/proof
+# See deploy/NOITE-CLOUD.md for the exact checks, the readiness/proof
 # boundary and rollback. This file is not used by deploy/release.sh:
 # the host copy at /srv/outer-noite/noite.compose.yaml is installed by
-# hand (`install -m 0644`, deploy/NOITE.md "Sidecar pin sync") and must
-# be re-copied on every pin/env change here, or the sidecar silently
-# keeps running the old pin.
+# hand (`install -m 0644`, deploy/NOITE.md "Instance compose sync") and
+# must be re-copied on every pin/env change here, or the host copy
+# silently keeps running the old pin.
 #
 # Host networking is deliberate: the edge and RustFS must be reachable on
 # Outer's loopback in the same network namespace. Consequently there must be
 # exactly one Noite per host network namespace — Noite installs the fixed nft
 # table `inet noite`, so a second copy would fight over the same chain.
-# Never add `ports:`, a Cloudflare tunnel, the dashboard, or the host Docker
-# socket here. `NOITE_INGRESS=external` renders no :80/:443 site.
+# Never add `ports:`, a second Cloudflare tunnel, or the host Docker socket
+# here. `NOITE_INGRESS=external` renders no :80/:443 site; platform and
+# tenant hosts arrive through the host Tunnel's `*.outer.now` route to the
+# loopback edge.
 name: outer-noite
 
 services:
@@ -52,7 +58,7 @@ services:
     # namespace (Docker's default, pinned here) plus SYS_ADMIN lets the
     # runner remount only its own subtree; AppArmor's docker-default profile
     # denies mount(2), so it must be lifted exactly as for Outer and the
-    # hosted fixtures. This grants no extra devices and leaves seccomp on;
+    # cloud fixtures. This grants no extra devices and leaves seccomp on;
     # it is not `privileged`.
     cgroup: private
     cap_add: [NET_ADMIN, SETUID, SETGID, CHOWN, SYS_ADMIN]
@@ -70,12 +76,16 @@ services:
       # Loopback-only control API. Caddy's own API is fixed at
       # 127.0.0.1:2019 by the render; nothing here publishes a port.
       RUNNER_BIND: 127.0.0.1:8080
-      GIT_PUBLIC_BASE: http://127.0.0.1:8080/v1/git
-      NOITE_DASHBOARD_ORIGINS: ""
+      # Public platform hosts: Git remote base and the console origin
+      # (`https://app.noite.now` is also in Noite's default allowlist;
+      # explicit here so the production console origin is reviewable).
+      GIT_PUBLIC_BASE: https://git.${NOITE_BASE_DOMAIN}
+      NOITE_DASHBOARD_ORIGINS: https://app.noite.now
       # External ingress: the edge serves the loopback bind only, supervises
-      # no cloudflared, and renders no public :80/:443 site. The reviewed
-      # pin binds tenant fleet listeners on 127.0.0.1 as well. Keep the
-      # connector first for the readiness proof. On outer-vps, 1001,999
+      # no cloudflared, and renders no public :80/:443 site. The host Tunnel
+      # reaches platform and tenant hosts through this loopback edge. The
+      # reviewed pin binds tenant fleet listeners on 127.0.0.1 as well. Keep
+      # the connector first for the readiness proof. On outer-vps, 1001,999
       # admits the connector and cloudflared; all other uids are denied.
       NOITE_INGRESS: external
       NOITE_EXTERNAL_INGRESS_UID: ${NOITE_EXTERNAL_INGRESS_UID:?set the non-root co-located authority uid (e.g. 1001)}
@@ -113,19 +123,27 @@ services:
       NOITE_CF_FALLBACK_HOST: ${NOITE_CF_FALLBACK_HOST:-}
       NOITE_EDGE_AUTH_COOKIES: __Host-outer-access,__Host-outer-age
       NOITE_TUNNEL_EDGE_UPSTREAM: 127.0.0.1:8091
-      # Stack contract tenancy: hostile strangers get one uid per project
+      # Cloud platform profile: the full Noite platform (Noite ID/auth/OAuth,
+      # pairing, developer MCP, Replay, Git/API public hosts) served through
+      # the external-ingress loopback edge. `grants` lifts the tunnel api/git
+      # guard so `api.<base>` and `git.<base>` reach the platform routes;
+      # the service API on 127.0.0.1:8080 stays loopback for Outer.
+      NOITE_TUNNEL_PUBLIC_API: grants
+      # Cloud tenancy: hostile strangers get one uid per project
       # for fleets AND builds, scoped store keys and cookie isolation.
-      NOITE_TENANCY: hosted
+      NOITE_TENANCY: cloud
+      # No engine socket on this instance: sandboxes stay off even though
+      # the platform surface is otherwise fully enabled.
       NOITE_SANDBOX: "0"
       NOITE_COOKIE_ISOLATION: "1"
       # Matches Outer's app-cookie prefix; the reserved state prefix matches
-      # Outer's `/.outer/*` pages. Both are active on the live hosted path.
+      # Outer's `/.outer/*` pages. Both are active on the live cloud path.
       NOITE_COOKIE_PREFIX: __Host-o.
       NOITE_STATE_PATH_PREFIX: /.outer
       # Disjoint from Outer on outer-vps: Outer uses 200000-201023 for app
-      # uids and 20000-29999 for fleet ports. Hosted projects use one project
+      # uids and 20000-29999 for fleet ports. Cloud projects use one project
       # uid for fleets AND builds; the baked 10030-11053 build range and 10020
-      # shared fleet uid are multi/single defaults, not hosted tenant ids.
+      # shared fleet uid are multi/single defaults, not cloud tenant ids.
       # 30000-32767 stays below the host ephemeral range (32768+), and the
       # reviewed pin binds every fleet listener on 127.0.0.1; the host
       # checklist still inspects the canary's actual binds before admitting
@@ -153,15 +171,15 @@ services:
       NOITE_TELEMETRY: "0"
       NOITE_UPDATE_CHECK: "0"
       # Loopback-only store, same host namespace as the runner. Presigned
-      # snapshot URLs therefore work only for a host-local consumer (Outer
-      # during phase 3), never for a remote browser.
+      # snapshot URLs therefore work only for host-local consumers (Outer
+      # and the platform processes on this host), never a remote browser.
       S3_ENDPOINT: http://127.0.0.1:9000
       S3_PUBLIC_ENDPOINT: http://127.0.0.1:9000
       NOITE_S3_BUCKET: outer-noite
       AWS_REGION: ${AWS_REGION:-us-east-1}
-      # Hosted refuses root bucket credentials. `rustfs` selects the scoped
-      # RustFS policy; the runner mints one key per project/scope (the /ready
-      # label is not a mint proof; see deploy/NOITE-HEADLESS.md). It gets
+      # Cloud tenancy refuses root bucket credentials. `rustfs` selects the
+      # scoped RustFS policy; the runner mints one key per project/scope (the
+      # /ready label is not a mint proof; see deploy/NOITE-CLOUD.md). It gets
       # the store's root pair under the AWS names because that is exactly
       # what the S3 client reads; the store's own service gets RUSTFS_*.
       NOITE_CREDENTIAL_PROVIDER: rustfs

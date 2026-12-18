@@ -63,7 +63,7 @@ jobs:
         env:
           OUTER_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
   # Stack spec §7 phase 3 slice 1: the platform lifecycle against a real
-  # hosted Noite (`NOITE_TENANCY=hosted`, `NOITE_INGRESS=external`) from the
+  # cloud Noite (`NOITE_TENANCY=cloud`, `NOITE_INGRESS=external`) from the
   # pinned image in e2e/noite-contract.compose.yml. The package is public,
   # so the default `GITHUB_TOKEN` pulls it; no secret is involved. The
   # probes live in crates/outer/tests/noite_contract.rs (`#[ignore]`d, so
@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Start hosted Noite
+      - name: Start cloud Noite
         run: |
           docker compose -f e2e/noite-contract.compose.yml up -d
           ready=0
@@ -119,7 +119,7 @@ jobs:
           umask 077
           printf '%s' "$bearer" > /tmp/outer-ci-noite-grant
           chmod 600 /tmp/outer-ci-noite-grant
-      # Provision and deploy a real hosted project, then hand its id to the
+      # Provision and deploy a real cloud project, then hand its id to the
       # probes. This step failing (or the project lacking D1 `demo`) fails the
       # job: the data round trip must never pass by skipping.
       - name: Seed and deploy the data fixture
@@ -137,7 +137,7 @@ jobs:
         run: |
           OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
             cargo test --locked --test noite_contract -- --ignored --nocapture
-          # The MCP tool path, not only the raw client: create_app (hosted
+          # The MCP tool path, not only the raw client: create_app (cloud
           # seed) -> stage x2 (named draft, atomic advance) -> ship ->
           # history carries the ship message.
           OUTER_NOITE_API=http://127.0.0.1:8080 OUTER_NOITE_GRANT_FILE=/tmp/outer-ci-noite-grant \
@@ -215,10 +215,10 @@ jobs:
 
   # Phase 3 app path (stack spec §4.5): a disposable Outer dogfood account
   # creates one app through the product provisioning contract, ships the real
-  # data-fixture Worker to hosted Noite, and a GET /d1 through Outer's actual
+  # data-fixture Worker to cloud Noite, and a GET /d1 through Outer's actual
   # app proxy must return that app's live D1 row over the real
   # `outer edge-connector` and edge-auth decision socket. This reuses the
-  # disposable edge fixture on the production Noite pin (2b02834), the same
+  # disposable edge fixture on the production Noite pin, the same
   # image as the `noite-edge-contract` and publish-gate lanes, so no lane
   # drifts from what outer-vps runs.
   noite-app-contract:
@@ -245,7 +245,7 @@ jobs:
       # the root-owned decision socket and the connector child can drop to the
       # fixture's non-root trusted uid. Required=1 makes a missing fixture or
       # missing root a hard failure, never a skip.
-      - name: Run the hosted app delivery probe
+      - name: Run the cloud app delivery probe
         env:
           OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-app-fixture
           OUTER_NOITE_EDGE_APP_REQUIRED: "1"
@@ -274,7 +274,7 @@ jobs:
           OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-app-fixture
         run: e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR" || true
 
-  # Real Noite -> Outer publish gate (stack spec §4.6): a pinned hosted Noite
+  # Real Noite -> Outer publish gate (stack spec §4.6): a pinned cloud Noite
   # deploys through the real authenticated hook using the production pin.
   noite-publish-gate-contract:
     runs-on: ubuntu-latest

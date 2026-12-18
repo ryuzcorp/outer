@@ -1,5 +1,5 @@
-//! Hosted ingress attestation (stack spec §4.1/§4.5): before Outer serves a
-//! hosted route, Noite's external-ingress edge must prove on `/ready` that it
+//! Noite edge ingress attestation (stack spec §4.1/§4.5): before Outer serves
+//! an app route, Noite's external-ingress edge must prove on `/ready` that it
 //! still carries the strict loopback owner allowlist. The proof is Noite's
 //! live nft read — not a config flag — so a missing, widened or reordered
 //! chain, a different bind, a different trusted uid or a different network
@@ -17,9 +17,9 @@
 //!     process's configured non-root euid, the reported
 //!     netns inode must equal this process's netns (a loopback hop without
 //!     port mapping is only possible in one namespace), and the policy must
-//!     be `owner-match` with `mode=external` on a hosted install.
-//!   - No proof, an unreadable proof or a stale proof denies; native apps
-//!     never consult this module (it is wired only with `OUTER_NOITE_EDGE`).
+//!     be `owner-match` with `mode=external` on the `cloud` Noite profile.
+//!   - No proof, an unreadable proof or a stale proof denies; apps never
+//!     consult this module without `OUTER_NOITE_EDGE`.
 
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -349,9 +349,9 @@ impl EdgeIngress {
                 serde_json::to_string(&body.failing).unwrap_or_default()
             ));
         }
-        if body.tenancy != "hosted" {
+        if body.tenancy != "cloud" {
             return Err(format!(
-                "Noite tenancy is {:?}, not the hosted profile",
+                "Noite tenancy is {:?}, not the cloud profile",
                 body.tenancy
             ));
         }
@@ -666,7 +666,7 @@ mod tests {
     fn ready_json(patch: impl FnOnce(&mut serde_json::Value)) -> String {
         let mut body = serde_json::json!({
             "ok": true,
-            "tenancy": "hosted",
+            "tenancy": "cloud",
             "failing": [],
             "edge_ingress": {
                 "mode": "external",
@@ -694,7 +694,12 @@ mod tests {
             (
                 200,
                 ready_json(|b| b["tenancy"] = "multi".into()),
-                "hosted profile",
+                "cloud profile",
+            ),
+            (
+                200,
+                ready_json(|b| b["tenancy"] = "hosted".into()),
+                "cloud profile",
             ),
             (
                 200,

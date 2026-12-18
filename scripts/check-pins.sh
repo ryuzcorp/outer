@@ -34,7 +34,7 @@ if grep -Eq '^ARG CELLO_(VERSION|DIGEST|IMAGE)=' docker/Dockerfile; then
   status=1
 fi
 
-# Hosted Noite image pin: deploy/noite.pin is the single source of truth;
+# Noite cloud image pin: deploy/noite.pin is the single source of truth;
 # every compose file and CI workflow pin must match it byte-for-byte.
 noite_pin=$(sed -n 's/^NOITE_IMAGE=//p' deploy/noite.pin 2>/dev/null | head -n1)
 if ! printf '%s\n' "$noite_pin" | grep -Eq '^ghcr\.io/ryuzcorp/noite:[^@[:space:]]+@sha256:[0-9a-f]{64}$'; then

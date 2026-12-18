@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Independent hosted-headless Noite canary for the reviewed
-# deploy/noite.compose.yaml pin (stack spec §4.1/§4.4). Boots the pinned
-# stack on a fresh rootful CI host with exclusive `inet noite`, creates
-# exactly one disposable synthetic Worker/D1 project through the ordinary
-# /api/v1 path with least-scope short-lived grants, deploys it (no public
-# route), inspects the fleet's real listeners, proves the release command's
-# actually issued scoped key round-trips its own prefix, then deletes the
-# project and disables the principal (which atomically revokes every grant
-# and session) before tearing down only its own volumes.
+# Independent cloud Noite canary for the reviewed deploy/noite.compose.yaml
+# pin (stack spec §4.1/§4.4). Boots the pinned full cloud stack on a fresh
+# rootful CI host with exclusive `inet noite`, asserts the cloud profile and
+# public platform host routing (api/git/id) through the loopback edge as the
+# tunnel uid, creates exactly one disposable synthetic Worker/D1 project
+# through the ordinary /api/v1 path with least-scope short-lived grants,
+# deploys it (no public route), inspects the fleet's real listeners, proves
+# the release command's actually issued scoped key round-trips its own
+# prefix, then deletes the project and disables the principal (which
+# atomically revokes every grant and session) before tearing down only its
+# own volumes.
 #
 # Readiness is not the fleet/scoped-key proof: those are separate gates
 # below, and a failed gate keeps the canary red. No sandbox, hostile
-# cross-tenant or reachability probe runs here; the deployed fixture is not
-# patched to expose env or keys.
+# cross-tenant or public-internet reachability probe runs here; the
+# deployed fixture is not patched to expose env or keys.
 #
 # Run as root (the workflow uses sudo):
-#   sudo e2e/noite-hosted-canary.sh
+#   sudo e2e/noite-cloud-canary.sh
 # Optional:
 #   NOITE_CANARY_EDGE_UID=<free non-login uid>   default: first free of 1001…
 #   NOITE_CANARY_ALLOW_CGROUPFS=1                accept a cgroupfs Docker
@@ -57,7 +59,7 @@ report_file=
 project_delete_done=0
 declare -a compose=()
 
-log() { printf 'noite-hosted-canary: %s\n' "$*" >&2; }
+log() { printf 'noite-cloud-canary: %s\n' "$*" >&2; }
 die() { log "FAILED: $*"; exit 1; }
 
 need_root() {
@@ -291,13 +293,11 @@ pin_and_namespace() {
 readiness_gate() {
   jq -e --argjson uid "$edge_uid" '
     .ok == true and
-    .tenancy == "hosted" and
+    .tenancy == "cloud" and
+    (has("hosted") | not) and
     .sandbox.enabled == false and
     .cgroups.active == true and
     (.credentials | startswith("scoped")) and
-    .hosted.human_auth == "loopback-only" and
-    (.hosted.refused | index("sandbox")) != null and
-    (.hosted.refused | index("mcp")) != null and
     .edge_ingress.mode == "external" and
     .edge_ingress.policy == "owner-match" and
     .edge_ingress.bind == "127.0.0.1:8091" and
@@ -328,6 +328,58 @@ readiness_gate() {
   esac
 }
 
+# Probe the public platform hosts through the loopback edge as the tunnel
+# uid (the nft OUTPUT allowlist admits only that uid on :8091). A direct root
+# dial is refused by the same rule; these requests exercise the public Host
+# routing and prove the old external-ingress 404 guard is gone.
+edge_curl() {
+  setpriv --reuid "$edge_uid" --regid "$edge_uid" --clear-groups \
+    curl -sS --max-time 10 "$@"
+}
+
+public_surface_gate() {
+  local host code
+  host="api.${BASE_DOMAIN}"
+  code=$(edge_curl -o /dev/null -w '%{http_code}' \
+    -H "Host: $host" http://127.0.0.1:8091/api/v1/openapi.json) ||
+    die "public $host openapi probe failed"
+  [ "$code" = 200 ] || die "public $host/api/v1/openapi.json answered $code"
+  edge_curl -H "Host: $host" http://127.0.0.1:8091/api/v1/openapi.json |
+    jq -e 'type == "object"' >/dev/null ||
+    die "public $host/api/v1/openapi.json is not JSON metadata"
+
+  code=$(edge_curl -o /dev/null -w '%{http_code}' \
+    -H "Host: $host" http://127.0.0.1:8091/.well-known/oauth-authorization-server) ||
+    die "public $host oauth metadata probe failed"
+  [ "$code" = 200 ] || die "public $host oauth metadata answered $code"
+
+  code=$(edge_curl -o /dev/null -w '%{http_code}' \
+    -H "Host: $host" http://127.0.0.1:8091/api/v1/projects) ||
+    die "public $host unauthenticated projects probe failed"
+  case "$code" in
+    401 | 403) ;;
+    *) die "public $host/api/v1/projects must refuse an unauthenticated call (got $code, not the old 404 guard)" ;;
+  esac
+
+  host="id.${BASE_DOMAIN}"
+  code=$(edge_curl -o /dev/null -w '%{http_code}' \
+    -H "Host: $host" http://127.0.0.1:8091/signin) ||
+    die "public $host signin probe failed"
+  [ "$code" = 200 ] || die "public $host/signin answered $code"
+}
+
+public_git_gate() {
+  local code
+  code=$(edge_curl -o /dev/null -w '%{http_code}' \
+    -H "Host: git.${BASE_DOMAIN}" \
+    "http://127.0.0.1:8091/${slug}/info/refs?service=git-upload-pack") ||
+    die 'public git host probe failed'
+  case "$code" in
+    200 | 401 | 403) ;;
+    *) die "public git.${BASE_DOMAIN}/${slug}/info/refs answered $code (expected the git handler, not the old 404 guard)" ;;
+  esac
+}
+
 nft_gate() {
   local chain accept others
   chain=$(nft list chain inet noite output) ||
@@ -345,7 +397,7 @@ nft_gate() {
 bootstrap_principal() {
   local principal_json grant_json bearer
   principal_json=$("${compose[@]}" exec -T noite noite-runner admin principal create \
-    --kind agent --display noite-hosted-canary) ||
+    --kind agent --display noite-cloud-canary) ||
     die 'principal create failed'
   principal_id=$(printf '%s' "$principal_json" | jq -r '.principal_id // empty') ||
     die 'principal create printed no id'
@@ -356,7 +408,7 @@ bootstrap_principal() {
   grant_json=$("${compose[@]}" exec -T noite noite-runner admin grant create \
     --principal "$principal_id" \
     --scope instance:projects --scope instance:grants \
-    --instance --ttl-secs 900 --label noite-hosted-canary) ||
+    --instance --ttl-secs 900 --label noite-cloud-canary) ||
     die 'instance grant create failed'
   bearer=$(printf '%s' "$grant_json" | jq -r '.bearer // empty') ||
     die 'instance grant printed no bearer (output withheld)'
@@ -389,7 +441,7 @@ mint_cleanup_grant() {
   [ ! -f "$scratch/cleanup-auth.curl" ] || return 0
   grant_json=$("${compose[@]}" exec -T noite noite-runner admin grant create \
     --principal "$principal_id" --scope instance:projects \
-    --instance --ttl-secs 900 --label noite-hosted-canary-cleanup) || return 1
+    --instance --ttl-secs 900 --label noite-cloud-canary-cleanup) || return 1
   bearer=$(printf '%s' "$grant_json" | jq -r '.bearer // empty') || return 1
   [ -n "$bearer" ] || return 1
   umask 077
@@ -538,7 +590,7 @@ fleet_listener_gate() {
 # The production pin fails closed until a real Outer edge authority
 # answers its signed hook, so the serve proof cannot be a bare curl any
 # more: it runs the ignored Rust contract probe
-# (`hosted_canary_edge_auth_serve`), which boots the real authority on
+# (`cloud_canary_edge_auth_serve`), which boots the real authority on
 # the scratch socket with an ephemeral Outer DB seeded with this run's
 # actual project/slug, re-proves Noite /ready, and issues the same
 # setpriv non-root requests this gate used to (GET /, the report path,
@@ -583,14 +635,14 @@ serve_gate() {
   write_canary_edge_env
   log 'running the real signed edge-auth probe (authority lives only inside it)'
   if ! OUTER_NOITE_EDGE_CANARY_ENV_FILE="$scratch/canary-edge.env" \
-    "$bin" hosted_canary_edge_auth_serve --ignored --exact --nocapture \
+    "$bin" cloud_canary_edge_auth_serve --ignored --exact --nocapture \
     >"$out" 2>&1; then
     tail -n 60 "$out" >&2 || true
     die 'the signed edge-auth probe failed'
   fi
   grep -Fq 'test result: ok. 1 passed; 0 failed;' "$out" ||
     { tail -n 60 "$out" >&2 || true; die 'edge-auth probe did not pass exactly one test'; }
-  grep -Fq "NOITE_HOSTED_CANARY_EDGE_AUTH_OK host=${slug}.${BASE_DOMAIN} project=${project_id}" "$out" ||
+  grep -Fq "NOITE_CLOUD_CANARY_EDGE_AUTH_OK host=${slug}.${BASE_DOMAIN} project=${project_id}" "$out" ||
     { tail -n 60 "$out" >&2 || true; die 'edge-auth probe did not print its success marker'; }
   log 'signed edge-auth probe passed (serve, report and challenge paths)'
 }
@@ -735,9 +787,9 @@ cleanup_nft_tables() {
     fi
   fi
 
-  # `noite_gateway` belongs to the sandbox gateway, which hosted tenancy
-  # forces off. This canary cannot prove it created the table, so an
-  # unexpected one is left untouched and fails cleanup.
+  # `noite_gateway` belongs to the sandbox gateway, which this instance
+  # keeps off (NOITE_SANDBOX=0). This canary cannot prove it created the
+  # table, so an unexpected one is left untouched and fails cleanup.
   if [ "$has_gateway" = 1 ]; then
     log "cleanup: inet noite_gateway is not provably this canary's; not deleting"
     remaining=1
@@ -840,7 +892,7 @@ main() {
   admission
   choose_edge_uid
 
-  scratch=$(mktemp -d /tmp/noite-hosted-canary.XXXXXX)
+  scratch=$(mktemp -d /tmp/noite-cloud-canary.XXXXXX)
   chmod 700 "$scratch"
   report_file="$scratch/seed-report.json"
   trap on_exit EXIT
@@ -852,12 +904,14 @@ main() {
   pin_and_namespace
   readiness_gate
   nft_gate
+  public_surface_gate
   bootstrap_principal
 
   log 'seeding exactly one disposable Worker/D1 project'
   stage_fixture
   seed_project
   assert_one_project
+  public_git_gate
   scoped_key_gate
   fleet_listener_gate
   serve_gate

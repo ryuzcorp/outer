@@ -6,7 +6,7 @@
 #   e2e/noite-edge-fixture.sh down <state-dir>
 #
 # `up` starts a disposable Noite stack (unique compose project, ports and
-# volume) in the production profile (hosted tenancy, external ingress with the
+# volume) in the production profile (cloud tenancy, external ingress with the
 # strict loopback owner allowlist), bootstraps a service grant and asserts the
 # live `/ready` ingress proof. By default it then deploys
 # e2e/noite-data-fixture and creates a preview target.
@@ -63,8 +63,8 @@ with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/ready", timeout=10) as
     body = json.load(res)
 if not body.get("ok"):
     sys.exit(f"noite /ready is not ok: {body.get('failing')}")
-if body.get("tenancy") != "hosted":
-    sys.exit(f"noite tenancy is {body.get('tenancy')!r}, not hosted")
+if body.get("tenancy") != "cloud":
+    sys.exit(f"noite tenancy is {body.get('tenancy')!r}, not cloud")
 proof = body.get("edge_ingress") or {}
 if proof.get("mode") != "external" or proof.get("policy") != "owner-match":
     sys.exit(f"noite edge_ingress is not the external owner match: {proof}")
@@ -228,7 +228,7 @@ def call(method, path, token, body=None):
 
 # Production owns refs/heads/main, so a preview needs its own branch. One
 # small commit creates it; the preview build carries main's tree plus this
-# marker, and the flat canonical host is the current contract (SPEC-V2
+# marker, and the flat canonical host is the current contract (stack spec
 # §5.3).
 grant = call("POST", "/api/v1/grants", service, {
     "projectId": project_id,
@@ -268,7 +268,7 @@ print(host)
 PY
     )
     [ -n "$preview_host" ] || { echo "no preview host" >&2; exit 1; }
-    # SPEC-V2 §5.3: the canonical preview host is one flat label
+    # Stack spec §5.3: the canonical preview host is one flat label
     # `<slug-prefix>-p-<hash8>`, so Cloudflare's one-label wildcard covers
     # it. A two-level host here means the image under test predates flat
     # previews and cannot exercise the current contract.

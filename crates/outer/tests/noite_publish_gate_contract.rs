@@ -1,7 +1,7 @@
 //! Real-wire Noite -> Outer publish-gate contract (stack spec §4.6).
 //!
 //! `#[ignore]`d: `e2e/noite-publish-gate-fixture.sh up` starts a disposable
-//! pinned hosted Noite (host networking), seeds and deploys a clean v1, and
+//! pinned cloud Noite (host networking), seeds and deploys a clean v1, and
 //! writes `fixture.env`. This test then:
 //!   1. binds Outer's real gate on the fixture's loopback port with a Jev
 //!      stand-in (the fixture may use ON_ERROR=allow for its bootstrap seed;

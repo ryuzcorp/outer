@@ -322,7 +322,7 @@ install -m 0644 /srv/outer/firewall.service /etc/systemd/system/firewall.service
 systemctl daemon-reload
 /srv/outer/firewall.sh
 
-# Root Outer reaches the hosted Noite edge only through the non-root
+# Root Outer reaches the Noite edge only through the non-root
 # connector socket (deploy/NOITE.md, "Root Outer"). The connector container
 # runs as uid 1001 and owns this directory; recreate it 0700 in case a
 # previous release or an operator left wider bits. /run is tmpfs, so a
