@@ -21,7 +21,7 @@ use crate::store::Store;
 pub const TEMPLATES_URL: &str = "https://github.com/ryuzcorp/vice";
 /// The pinned commit `outer templates sync` vendors. Repinning is a
 /// one-line change, then `outer templates sync`.
-pub const TEMPLATES_SHA: &str = "fd8da2e15dd7c48e787cc9a91b55afe7649e6682";
+pub const TEMPLATES_SHA: &str = "c2b1d2bcacac16f23d9d79ab8512c33aa6094b19";
 /// Outer's MCP instructions, written first into every materialized
 /// `AGENTS.md` ahead of the template's own file: `open_app` only shows the
 /// agent the first 40 lines, so the platform rules (no shell, MCP tools) and
