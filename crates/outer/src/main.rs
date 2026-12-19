@@ -931,6 +931,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let noite_client = build_noite(&config)?;
     // Hosted apps join the crawl only by explicit opt-in, and only through
     // the configured loopback Noite edge. The shared proof handle is the
     // gate: a missing, unproven or stale attestation refuses each hosted
@@ -941,6 +942,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 edge_client: edge_client.clone(),
                 apps_domain: rt.apps_domain.clone(),
                 edge_ready: edge_ready.clone(),
+                noite: noite_client.clone(),
             }),
             None => {
                 tracing::warn!(
@@ -973,7 +975,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             data_dir: config.data_dir.clone(),
             apps_domain: rt.apps_domain.clone(),
         },
-        noite: build_noite(&config)?,
+        noite: noite_client,
         secrets_key: secrets_key.clone(),
         unsub_key: config.outer_secret.as_bytes().to_vec(),
         billing: outer::billing::BillingState::from_config(

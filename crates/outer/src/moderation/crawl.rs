@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use http_body_util::BodyExt as _;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::apps::{brand_in_text, App, ModerationState};
 use crate::config::CrawlConfig;
@@ -86,6 +86,21 @@ pub struct FetchedPage {
 
 pub trait PageFetch: Send + Sync {
     fn fetch(&self, path: &str) -> impl Future<Output = Result<FetchedPage, String>> + Send;
+
+    /// The hosted release this fetcher is reading, when it can identify
+    /// one. `Ok(None)` means the fetcher does not bind a hosted release
+    /// (native loopback and test fetchers); a hosted fetcher answers
+    /// `Ok(Some(sha))` or refuses when it cannot prove the serving release.
+    fn release_binding(&self) -> impl Future<Output = Result<Option<String>, String>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Whether `release` is still the release serving the hosted app. Only
+    /// called for a `Some` binding; a failed read counts as moved so a
+    /// verdict is never applied to a release that cannot be confirmed.
+    fn release_current(&self, _release: &str) -> impl Future<Output = Result<bool, String>> + Send {
+        async { Ok(true) }
+    }
 }
 
 /// The production fetcher: plain HTTP to the fleet's loopback port with the
@@ -181,6 +196,9 @@ pub struct EdgeFetch {
     max_bytes: usize,
     ingress: Arc<EdgeIngress>,
     timeout: Duration,
+    /// Hosted release reader, absent in fetch-only tests.
+    noite: Option<crate::platform::NoitePlatform>,
+    project: Option<crate::platform::ProjectRef>,
 }
 
 impl EdgeFetch {
@@ -197,11 +215,54 @@ impl EdgeFetch {
             max_bytes: MAX_PAGE_BYTES,
             ingress,
             timeout,
+            noite: None,
+            project: None,
         }
+    }
+
+    pub(crate) fn with_release(
+        mut self,
+        noite: crate::platform::NoitePlatform,
+        project: crate::platform::ProjectRef,
+    ) -> Self {
+        self.noite = Some(noite);
+        self.project = Some(project);
+        self
+    }
+
+    async fn serving_release(&self) -> Result<Option<String>, String> {
+        let Some(noite) = &self.noite else {
+            return Ok(None);
+        };
+        let project = self
+            .project
+            .as_ref()
+            .ok_or_else(|| "hosted crawl has no project reference".to_string())?;
+        noite
+            .serving_sha(project)
+            .await
+            .map_err(|err| format!("hosted release lookup failed: {err}"))
     }
 }
 
 impl PageFetch for EdgeFetch {
+    async fn release_binding(&self) -> Result<Option<String>, String> {
+        if self.noite.is_none() {
+            return Ok(None);
+        }
+        let Some(release) = self.serving_release().await? else {
+            return Err("hosted app has no serving release".to_string());
+        };
+        Ok(Some(release))
+    }
+
+    async fn release_current(&self, release: &str) -> Result<bool, String> {
+        if self.noite.is_none() {
+            return Ok(true);
+        }
+        Ok(self.serving_release().await?.as_deref() == Some(release))
+    }
+
     async fn fetch(&self, path: &str) -> Result<FetchedPage, String> {
         if let Err(reason) = self.ingress.is_ready() {
             return Err(format!("hosted ingress not ready: {reason}"));
@@ -292,6 +353,20 @@ impl PageFetch for CrawlFetch {
             CrawlFetch::Hosted(fetch) => fetch.fetch(path).await,
         }
     }
+
+    async fn release_binding(&self) -> Result<Option<String>, String> {
+        match self {
+            CrawlFetch::Native(_) => Ok(None),
+            CrawlFetch::Hosted(fetch) => fetch.release_binding().await,
+        }
+    }
+
+    async fn release_current(&self, release: &str) -> Result<bool, String> {
+        match self {
+            CrawlFetch::Native(_) => Ok(true),
+            CrawlFetch::Hosted(fetch) => fetch.release_current(release).await,
+        }
+    }
 }
 
 /// Everything the hosted crawl needs to reach one app's pages: the
@@ -309,6 +384,10 @@ pub struct HostedCrawl {
     /// gap, and an unproven or stale one refuses the crawl: hosted pages are
     /// never fetched on config alone, and never fall back to a native port.
     pub edge_ready: Option<Arc<EdgeIngress>>,
+    /// Hosted release reader: a crawl binds its verdict to the production
+    /// SHA serving when its pages were fetched, so a verdict from an older
+    /// release is discarded after a newer one goes live.
+    pub noite: Option<crate::platform::NoitePlatform>,
 }
 
 impl HostedCrawl {
@@ -332,7 +411,12 @@ impl HostedCrawl {
             .edge_client
             .clone()
             .ok_or_else(|| "hosted edge transport is not configured".to_string())?;
-        let fetch = EdgeFetch::with_client(client, &host, ingress.clone(), timeout);
+        let mut fetch = EdgeFetch::with_client(client, &host, ingress.clone(), timeout);
+        if let Some(noite) = &self.noite {
+            let project = crate::platform::project_ref(app)
+                .map_err(|err| format!("hosted crawl project: {err}"))?;
+            fetch = fetch.with_release(noite.clone(), project);
+        }
         Ok((
             CrawlFetch::Hosted(Box::new(fetch)),
             format!("https://{host}/"),
@@ -405,8 +489,9 @@ pub enum CrawlVerdict {
     Queue,
     Hold,
     Suspend,
-    /// Jev was unreachable (fail open) or `/` could not be fetched: no state
-    /// change, logged, retried by the next sweep.
+    /// Jev was unreachable (fail open), `/` could not be fetched, or the
+    /// hosted release moved before the verdict applied: no state change,
+    /// logged, retried by the next sweep.
     Error,
 }
 
@@ -1093,6 +1178,22 @@ pub async fn crawl_app_at<F: PageFetch>(
     page_root: &str,
 ) -> anyhow::Result<(CrawlResult, CrawlEffects)> {
     let page_url = url::Url::parse(page_root)?;
+    // Bind the crawl to the hosted release serving before the first page
+    // is read. A verdict is applied only if that same release is still
+    // serving after classification; otherwise it is discarded and the next
+    // sweep retries (an abuse report stays queued because the watermark is
+    // untouched).
+    let release = match fetch.release_binding().await {
+        Ok(release) => release,
+        Err(reason) => {
+            tracing::warn!(
+                slug = %app.slug,
+                error = %reason,
+                "after-live crawl: hosted release unavailable, discarding"
+            );
+            return Ok(discarded_crawl(0));
+        }
+    };
     let root = match fetch.fetch("/").await {
         Ok(page) => page,
         Err(err) => {
@@ -1188,6 +1289,11 @@ pub async fn crawl_app_at<F: PageFetch>(
             } else {
                 CrawlVerdict::Pass
             };
+            if let Some(stale) =
+                discard_if_release_moved(fetch, app, release.as_deref(), pages_crawled).await
+            {
+                return Ok(stale);
+            }
             // A held app re-crawled with the pages that passed before is
             // clean: the lift edge runs here too, never only on a fetch.
             let effects = apply_verdict(pool, app, verdict, &[], now).await?;
@@ -1274,11 +1380,19 @@ pub async fn crawl_app_at<F: PageFetch>(
     // heuristic signals above still apply; otherwise fail open like an
     // outage.
     let (verdict, findings) = decide(&reports, scores.as_deref());
-    let scores_json = serde_json::json!({
+    if let Some(stale) =
+        discard_if_release_moved(fetch, app, release.as_deref(), pages_crawled).await
+    {
+        return Ok(stale);
+    }
+    let mut scores = serde_json::json!({
         "pages_hash": pages_hash,
         "pages": reports.iter().map(|r| r.path.clone()).collect::<Vec<_>>(),
-    })
-    .to_string();
+    });
+    if let Some(release) = &release {
+        scores["release"] = serde_json::json!(release);
+    }
+    let scores_json = scores.to_string();
     write_check(pool, &app.id, verdict, &findings, Some(&scores_json), now).await?;
     let effects = apply_verdict(pool, app, verdict, &findings, now).await?;
     Ok((
@@ -1290,6 +1404,51 @@ pub async fn crawl_app_at<F: PageFetch>(
         },
         effects,
     ))
+}
+
+/// A crawl whose verdict was discarded before any state or watermark
+/// change: no check row, no applied verdict, and the next sweep retries.
+fn discarded_crawl(pages_crawled: usize) -> (CrawlResult, CrawlEffects) {
+    (
+        CrawlResult {
+            verdict: CrawlVerdict::Error,
+            findings: Vec::new(),
+            pages_crawled,
+            skipped_unchanged: false,
+        },
+        CrawlEffects::default(),
+    )
+}
+
+/// Discard the crawl when the hosted release bound before fetching is no
+/// longer the one serving. Native crawls (no binding) never reach here.
+async fn discard_if_release_moved<F: PageFetch>(
+    fetch: &F,
+    app: &App,
+    release: Option<&str>,
+    pages_crawled: usize,
+) -> Option<(CrawlResult, CrawlEffects)> {
+    let release = release?;
+    match fetch.release_current(release).await {
+        Ok(true) => None,
+        Ok(false) => {
+            tracing::info!(
+                slug = %app.slug,
+                release,
+                "after-live crawl: hosted release moved, discarding verdict"
+            );
+            Some(discarded_crawl(pages_crawled))
+        }
+        Err(reason) => {
+            tracing::warn!(
+                slug = %app.slug,
+                release,
+                error = %reason,
+                "after-live crawl: hosted release check failed, discarding verdict"
+            );
+            Some(discarded_crawl(pages_crawled))
+        }
+    }
 }
 
 fn hash_pages(pages: &[FetchedPage]) -> String {
@@ -1747,6 +1906,20 @@ pub async fn record_report(
     details: &str,
     now: i64,
 ) -> anyhow::Result<String> {
+    let mut conn = pool.acquire().await?;
+    record_report_in(&mut conn, app_id, sha, reason, details, now).await
+}
+
+/// Insert one report queue row on the caller's connection/transaction, so
+/// the report handler can commit it atomically with its quota claim.
+pub(crate) async fn record_report_in(
+    conn: &mut SqliteConnection,
+    app_id: &str,
+    sha: Option<&str>,
+    reason: &str,
+    details: &str,
+    now: i64,
+) -> anyhow::Result<String> {
     let id = uuid::Uuid::new_v4().to_string();
     let findings = serde_json::json!([{ "reason": reason, "details": details }]).to_string();
     sqlx::query(
@@ -1758,7 +1931,7 @@ pub async fn record_report(
     .bind(sha)
     .bind(findings)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(id)
 }
@@ -1869,6 +2042,76 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("no such page {path}"))
         }
+    }
+
+    /// A map fetcher that also carries the hosted release identity a test
+    /// can move while classification is in flight.
+    struct ReleaseFetch {
+        pages: HashMap<String, FetchedPage>,
+        release: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl PageFetch for ReleaseFetch {
+        async fn fetch(&self, path: &str) -> Result<FetchedPage, String> {
+            self.pages
+                .get(path)
+                .cloned()
+                .ok_or_else(|| format!("no such page {path}"))
+        }
+
+        async fn release_binding(&self) -> Result<Option<String>, String> {
+            Ok(self.release.lock().unwrap().clone())
+        }
+
+        async fn release_current(&self, release: &str) -> Result<bool, String> {
+            Ok(self.release.lock().unwrap().as_deref() == Some(release))
+        }
+    }
+
+    fn suspended_answers(body: &serde_json::Value) -> serde_json::Value {
+        let mut answers = crate::moderation::jev::fake::clear_answers(body);
+        if let Some(map) = answers
+            .pointer_mut("/answers")
+            .and_then(|value| value.as_object_mut())
+        {
+            for (qid, answer) in map.iter_mut() {
+                if qid.ends_with("_severity") {
+                    *answer = serde_json::json!({
+                        "type": "score",
+                        "score": 3.0,
+                        "confidence": 0.9,
+                    });
+                }
+            }
+        }
+        answers
+    }
+
+    async fn suspend_jev(
+        release: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+        next_release: &'static str,
+    ) -> (crate::moderation::jev::fake::FakeJev, JevClient) {
+        let server = crate::moderation::jev::fake::FakeJev::start(std::sync::Arc::new(
+            move |body: &serde_json::Value| {
+                if let Some(release) = &release {
+                    *release.lock().unwrap() = Some(next_release.to_string());
+                }
+                (
+                    200,
+                    crate::moderation::jev::fake::envelope(suspended_answers(body)),
+                )
+            },
+        ))
+        .await;
+        let mut config = crate::moderation::jev::JevConfig::new(
+            "test-account".to_string(),
+            "test-token".to_string(),
+            "outer".to_string(),
+        );
+        config.api_base = server.base_url.clone();
+        config.timeout = Duration::from_millis(500);
+        let jev = JevClient::new(config).unwrap();
+        (server, jev)
     }
 
     fn test_cfg() -> CrawlConfig {
@@ -3019,6 +3262,7 @@ mod tests {
             edge_client: EdgeHttpClient::new(edge_base).ok(),
             apps_domain: "outer.test".to_string(),
             edge_ready: ingress,
+            noite: None,
         }
     }
 
@@ -3311,6 +3555,139 @@ mod tests {
         assert!(slugs.contains("hosted-one"), "{slugs:?}");
     }
 
+    /// A verdict computed while classifying an older hosted release must
+    /// never suspend after a cleaner release took over: discard it without
+    /// a crawl check row or watermark, leaving the abuse report queued so
+    /// the next sweep re-crawls the new release.
+    #[tokio::test]
+    async fn hosted_release_move_during_classification_discards_verdict_and_keeps_report_queued() {
+        let (_dir, pool) = test_pool().await;
+        insert_hosted_app(&pool, "hosted-1", "hosted-one", "proj-1").await;
+        let app = load_app(&pool, "hosted-1").await;
+        let now = crate::apps::now_ms();
+        sqlx::query("UPDATE app SET last_crawl_at = ?1 WHERE id = 'hosted-1'")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_report(&pool, "hosted-1", None, "spam", "bad links", now + 1)
+            .await
+            .unwrap();
+        let release = std::sync::Arc::new(std::sync::Mutex::new(Some("release-old".to_string())));
+        let (_fake, jev) = suspend_jev(Some(release.clone()), "release-new").await;
+        let fetch = ReleaseFetch {
+            pages: HashMap::from([(
+                "/".to_string(),
+                MapFetch::page(
+                    "/",
+                    "<html><body><p>severely harmful content</p></body></html>",
+                ),
+            )]),
+            release,
+        };
+        let (result, effects) = crawl_app_at(
+            &pool,
+            &app,
+            &fetch,
+            Some(&jev),
+            &test_cfg(),
+            now + 2,
+            "https://hosted-one.outer.test/",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.verdict, CrawlVerdict::Error);
+        assert!(result.findings.is_empty());
+        assert!(effects.email_to.is_none());
+        assert!(!effects.stop_fleet);
+        let state: String =
+            sqlx::query_scalar("SELECT moderation_state FROM app WHERE id = 'hosted-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "ok", "the stale suspend verdict must not apply");
+        let crawl_checks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM moderation_check \
+             WHERE app_id = 'hosted-1' AND stage = 'crawl'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(crawl_checks, 0, "a discarded verdict writes no crawl row");
+        let reports_open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM moderation_check \
+             WHERE app_id = 'hosted-1' AND stage = 'report' AND reviewed_by IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reports_open, 1, "the abuse report stays queued");
+        let crawled: Option<i64> =
+            sqlx::query_scalar("SELECT last_crawl_at FROM app WHERE id = 'hosted-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(crawled, Some(now), "the watermark is untouched");
+        let mut cfg = test_cfg();
+        cfg.hosted = true;
+        let due = due_apps(&pool, &cfg, now + 2).await.unwrap();
+        assert!(
+            due.iter().any(|app| app.id == "hosted-1"),
+            "the queued report re-crawls the newer release: {due:?}"
+        );
+    }
+
+    /// The same crawl applies its verdict when the bound release is still
+    /// serving, and records which release the verdict belonged to.
+    #[tokio::test]
+    async fn hosted_release_unchanged_applies_its_verdict() {
+        let (_dir, pool) = test_pool().await;
+        insert_hosted_app(&pool, "hosted-1", "hosted-one", "proj-1").await;
+        let app = load_app(&pool, "hosted-1").await;
+        let release = std::sync::Arc::new(std::sync::Mutex::new(Some("release-same".to_string())));
+        let (_fake, jev) = suspend_jev(None, "unused").await;
+        let fetch = ReleaseFetch {
+            pages: HashMap::from([(
+                "/".to_string(),
+                MapFetch::page(
+                    "/",
+                    "<html><body><p>severely harmful content</p></body></html>",
+                ),
+            )]),
+            release,
+        };
+        let now = crate::apps::now_ms();
+        let (result, effects) = crawl_app_at(
+            &pool,
+            &app,
+            &fetch,
+            Some(&jev),
+            &test_cfg(),
+            now,
+            "https://hosted-one.outer.test/",
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.verdict, CrawlVerdict::Suspend);
+        assert!(effects.stop_fleet);
+        let state: String =
+            sqlx::query_scalar("SELECT moderation_state FROM app WHERE id = 'hosted-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "suspended");
+        let (verdict, scores): (String, Option<String>) = sqlx::query_as(
+            "SELECT verdict, scores FROM moderation_check \
+             WHERE app_id = 'hosted-1' AND stage = 'crawl'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(verdict, "suspend");
+        let scores: serde_json::Value = serde_json::from_str(scores.as_deref().unwrap()).unwrap();
+        assert_eq!(scores["release"], "release-same");
+    }
+
     /// The crawl predicates are the same ones native deploys use, and a
     /// hosted hold writes the durable local state plus the existing policy
     /// generation the reconcile sweep applies to Noite.
@@ -3537,6 +3914,41 @@ mod tests {
     /// A hosted app never falls back to a native loopback port: a ready
     /// shared proof selects the edge, and without the hosted crawl path it
     /// is simply not fetched.
+    #[tokio::test]
+    async fn crawl_fetch_binds_and_checks_the_hosted_release() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let noite = crate::platform::NoitePlatform::for_tests(&stub.base);
+        let app = noite_app();
+        let project = crate::platform::project_ref(&app).unwrap();
+        noite
+            .trigger_deploy(&project, "sha-one", "key-one", "test:release")
+            .await
+            .unwrap();
+        let ingress = crawl_ingress();
+        ingress.attest_for_tests();
+        let hosted = HostedCrawl {
+            edge_client: EdgeHttpClient::new("http://127.0.0.1:9").ok(),
+            apps_domain: "outer.test".to_string(),
+            edge_ready: Some(ingress),
+            noite: Some(noite.clone()),
+        };
+        let (fetch, _) = hosted.fetch(&app, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            fetch.release_binding().await.unwrap().as_deref(),
+            Some("sha-one")
+        );
+        assert!(fetch.release_current("sha-one").await.unwrap());
+        noite
+            .trigger_deploy(&project, "sha-two", "key-two", "test:release")
+            .await
+            .unwrap();
+        assert!(!fetch.release_current("sha-one").await.unwrap());
+        assert_eq!(
+            fetch.release_binding().await.unwrap().as_deref(),
+            Some("sha-two")
+        );
+    }
+
     #[test]
     fn hosted_apps_need_the_hosted_crawl_path() {
         let mut app = noite_app();

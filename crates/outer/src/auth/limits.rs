@@ -3,7 +3,7 @@
 //! account creation (3/day per IP). Rows older than the window stay until
 //! the daily prune.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 /// Longest window `check_and_record` is called with (account creation,
 /// 3/day per IP): rows older than `now - RETENTION_MS` are outside every
@@ -31,11 +31,29 @@ pub async fn check_and_record(
     window_ms: i64,
     now: i64,
 ) -> anyhow::Result<Option<u64>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let limited = check_and_record_in(&mut tx, subject, action, limit, window_ms, now).await?;
+    tx.commit().await?;
+    Ok(limited)
+}
+
+/// [`check_and_record`] inside the caller's already-`BEGIN IMMEDIATE`
+/// transaction, so other writes (for example the abuse-report queue row)
+/// commit or roll back with the quota claim. Returns `Ok(None)` when this
+/// call claimed one slot, or `Ok(Some(retry_after_s))` when the window is
+/// full and nothing was inserted.
+pub async fn check_and_record_in(
+    tx: &mut SqliteConnection,
+    subject: &str,
+    action: &str,
+    limit: u32,
+    window_ms: i64,
+    now: i64,
+) -> anyhow::Result<Option<u64>> {
     debug_assert!(
         window_ms <= RETENTION_MS,
         "window wider than the daily prune keeps: bump RETENTION_MS"
     );
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let inserted = sqlx::query(
         "INSERT INTO rate_limit_events (subject, action, created_at) \
          SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM rate_limit_events \
@@ -49,16 +67,27 @@ pub async fn check_and_record(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    tx.commit().await?;
     if inserted == 1 {
         return Ok(None);
     }
-    // Refused: the read only computes the retry time.
-    Ok(Some(
-        check(pool, subject, action, limit, window_ms, now)
-            .await?
-            .unwrap_or(1),
-    ))
+    let since = now - window_ms;
+    let (count, oldest): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT COUNT(*), MIN(created_at) FROM rate_limit_events \
+         WHERE subject = ? AND action = ? AND created_at > ?",
+    )
+    .bind(subject)
+    .bind(action)
+    .bind(since)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count >= i64::from(limit) {
+        let retry_after_s = oldest
+            .map(|first| (first + window_ms - now).max(1))
+            .map(|wait_ms| ((wait_ms + 999) / 1000).max(1) as u64)
+            .unwrap_or(1);
+        return Ok(Some(retry_after_s));
+    }
+    Ok(None)
 }
 
 /// [`check_and_record`] without the record: for limits that count only some

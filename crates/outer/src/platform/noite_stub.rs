@@ -482,6 +482,7 @@ struct Project {
     labels: HashMap<String, String>,
     commits: HashMap<String, CommitRec>,
     main_tip: Option<String>,
+    serving_sha: Option<String>,
     drafts: HashMap<String, String>,
     idem_commits: HashMap<String, String>,
     idem_promote: HashMap<String, String>,
@@ -511,6 +512,7 @@ impl Project {
             labels,
             commits: HashMap::new(),
             main_tip: None,
+            serving_sha: None,
             drafts: HashMap::new(),
             idem_commits: HashMap::new(),
             idem_promote: HashMap::new(),
@@ -620,6 +622,7 @@ impl Project {
     }
 
     fn queue_production(&mut self, sha: &str) -> String {
+        self.serving_sha = Some(sha.to_string());
         self.queue_deploy(sha, "production", "prod")
     }
 
@@ -1219,7 +1222,12 @@ async fn grant(State(state): State<Arc<StubState>>, Json(body): Json<Value>) -> 
 // ---------------------------------------------------------------------------
 
 fn project_json(p: &Project) -> Value {
-    json!({"id": p.id, "slug": p.slug, "labels": p.labels})
+    json!({
+        "id": p.id,
+        "slug": p.slug,
+        "labels": p.labels,
+        "servingSha": p.serving_sha,
+    })
 }
 
 async fn create_project(

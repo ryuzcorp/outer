@@ -159,9 +159,11 @@ fn report_crawl_due(app: &apps::App) -> bool {
 }
 
 /// Validate, rate-limit per client, record the `report` row and kick off a
-/// re-crawl when the hooks are wired. `Err` is an internal failure (rate
-/// ledger or queue write): the relay answers 500 and the edge fails closed,
-/// never with a fabricated report status.
+/// re-crawl when the hooks are wired. The quota claim and queue insert share
+/// one `BEGIN IMMEDIATE` transaction, so a failed queue write never spends a
+/// client's report slot. `Err` is an internal failure (rate ledger or queue
+/// write): the relay answers 500 and the edge fails closed, never with a
+/// fabricated report status.
 pub async fn submit(
     pool: &SqlitePool,
     app: &apps::App,
@@ -185,20 +187,27 @@ pub async fn submit(
         .map(|hooks| hooks.cfg.reports_per_hour)
         .unwrap_or_else(|| CrawlConfig::default().reports_per_hour);
     let subject = format!("report-ip:{}", client.unwrap_or("unknown"));
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if let Some(retry_after) =
-        limits::check_and_record(pool, &subject, "report", per_hour, 3_600_000, now).await?
+        limits::check_and_record_in(&mut tx, &subject, "report", per_hour, 3_600_000, now).await?
     {
+        tx.commit().await?;
         return Ok(Reply::TooMany { retry_after });
     }
-    crawl::record_report(
-        pool,
+    if let Err(err) = crawl::record_report_in(
+        &mut tx,
         &app.id,
         app.last_deploy_sha.as_deref(),
         &reason,
         &details,
         now,
     )
-    .await?;
+    .await
+    {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+    tx.commit().await?;
     // Crawl the reported app right away when the hooks are wired (failures
     // fail open; the sweep retries). Without hooks the row still queues for
     // the admin and the sweep. The hooks and the one crawl policy are the
@@ -384,6 +393,109 @@ mod tests {
             .unwrap();
         assert_eq!(reply, Reply::TooLarge);
     }
+
+    #[tokio::test]
+    async fn failed_queue_insert_leaves_the_report_quota_unspent() {
+        let (_dir, pool) = pool().await;
+        sqlx::query(
+            "CREATE TRIGGER fail_report_insert BEFORE INSERT ON moderation_check \
+             WHEN NEW.stage = 'report' \
+             BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let failed = submit(
+            &pool,
+            &app(),
+            Some("203.0.113.9"),
+            b"reason=spam&details=x",
+            None,
+            1_000,
+        )
+        .await;
+        assert!(failed.is_err(), "the queue write must fail the request");
+        assert_eq!(reports(&pool).await, 0, "no report row was queued");
+        let claimed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events \
+             WHERE subject = 'report-ip:203.0.113.9' AND action = 'report'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(claimed, 0, "a failed queue write spends no quota slot");
+
+        sqlx::query("DROP TRIGGER fail_report_insert")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 0..5 {
+            let reply = submit(
+                &pool,
+                &app(),
+                Some("203.0.113.9"),
+                b"reason=spam&details=x",
+                None,
+                1_000 + i,
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply, Reply::Received, "corrected retry {i}");
+        }
+        let sixth = submit(
+            &pool,
+            &app(),
+            Some("203.0.113.9"),
+            b"reason=spam&details=x",
+            None,
+            1_010,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(sixth, Reply::TooMany { .. }));
+        assert_eq!(reports(&pool).await, 5);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reports_claim_each_slot_at_most_once() {
+        let (_dir, pool) = pool().await;
+        let mut handles = Vec::new();
+        for i in 0..12 {
+            let pool = pool.clone();
+            let app = app();
+            handles.push(tokio::spawn(async move {
+                submit(
+                    &pool,
+                    &app,
+                    Some("203.0.113.9"),
+                    b"reason=spam&details=x",
+                    None,
+                    1_000 + i,
+                )
+                .await
+            }));
+        }
+        let mut received = 0;
+        let mut limited = 0;
+        for handle in handles {
+            match handle.await.unwrap().unwrap() {
+                Reply::Received => received += 1,
+                Reply::TooMany { .. } => limited += 1,
+                other => panic!("unexpected reply {other:?}"),
+            }
+        }
+        assert_eq!((received, limited), (5, 7));
+        assert_eq!(reports(&pool).await, 5);
+        let claimed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rate_limit_events \
+             WHERE subject = 'report-ip:203.0.113.9' AND action = 'report'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(claimed, 5);
+    }
+
     #[test]
     fn report_crawl_never_wakes_a_sleeping_app() {
         assert!(report_crawl_due(&app()), "an awake, clean app crawls now");

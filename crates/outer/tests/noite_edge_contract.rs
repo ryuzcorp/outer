@@ -765,6 +765,7 @@ impl Fixture {
             edge_client: EdgeHttpClient::new(&self.edge_http).ok(),
             apps_domain: self.base_domain.clone(),
             edge_ready: Some(self.ingress.clone()),
+            noite: None,
         }
     }
 
@@ -2246,6 +2247,7 @@ async fn real_wire_edge_auth_contract() {
         edge_client: EdgeHttpClient::new(&dead_base).ok(),
         apps_domain: f.base_domain.clone(),
         edge_ready: Some(wrong_bind),
+        noite: None,
     };
     assert!(
         crawl::fetch_for(&app, Some(&unproven), Duration::from_secs(5)).is_none(),
@@ -2255,6 +2257,7 @@ async fn real_wire_edge_auth_contract() {
         edge_client: EdgeHttpClient::new(&dead_base).ok(),
         apps_domain: f.base_domain.clone(),
         edge_ready: None,
+        noite: None,
     };
     assert!(
         crawl::fetch_for(&app, Some(&no_handle), Duration::from_secs(5)).is_none(),

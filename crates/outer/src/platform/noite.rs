@@ -99,6 +99,8 @@ struct NoiteProject {
     slug: String,
     #[serde(default)]
     labels: HashMap<String, String>,
+    #[serde(default)]
+    serving_sha: Option<String>,
 }
 
 /// One label-filtered project beside its full labels. Operator destination
@@ -917,6 +919,28 @@ impl NoitePlatform {
         res.json()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))
+    }
+
+    /// The SHA the production target currently serves, or `None` before the
+    /// first successful deploy and while the app is stopped. The project
+    /// read uses the service grant's `instance:projects` (Noite's project
+    /// read route).
+    pub async fn serving_sha(&self, project: &ProjectRef) -> Result<Option<String>, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let url = format!("{}/api/v1/projects/{}", self.api_base, Self::encode(id));
+        let res = self
+            .client
+            .get(&url)
+            .bearer_auth(&self.service_bearer)
+            .send()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        let res = check_ok(res).await?;
+        let project: NoiteProject = res
+            .json()
+            .await
+            .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
+        Ok(project.serving_sha)
     }
 
     async fn get_projects(&self, label: &str) -> Result<Vec<NoiteProject>, PlatformError> {
