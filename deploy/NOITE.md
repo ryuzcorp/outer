@@ -36,8 +36,6 @@ Outer's console/MCP. The loopback service API is never a public platform host.
 |---|---|
 | `OUTER_NOITE_API` | Noite `/api/v1` service API base on loopback (default `http://127.0.0.1:8080`). Loopback only (`127.0.0.1`, `::1`, `localhost`): anything else refuses to boot, so the service grant never travels to a remote host. Public platform hosts use the host Tunnel, not this setting. |
 | `OUTER_NOITE_GRANT_FILE` | File holding only the service-grant bearer (unset: no Noite client configured). Prod: `/tls/noite-grant` in the container, i.e. `/srv/outer/tls/noite-grant` on the host (the read-only `:ro` mount). |
-| `OUTER_NOITE_DOGFOOD` | Legacy rollout gate: accounts whose new apps are created on Noite (comma-separated account ids, or `*`; default empty). Production runs every app on Noite. With `*`, `outer app create` refuses every account (use MCP/console, which seed the repo and join the production deploy). |
-| `OUTER_HOSTED_ONLY` | Legacy Noite-only creation gate (Outer-side; default off): `1` forces every new app onto Noite. Boot refuses without `OUTER_NOITE_GRANT_FILE`. While on, `outer app create` refuses every account — use MCP/console. |
 | `OUTER_NOITE_OBJECT_ENDPOINT` | Origin (scheme, host and port) of the presigned snapshot downloads Noite returns: set it to Noite's `S3_PUBLIC_ENDPOINT`. Outer refuses a download URL from any other origin and refuses downloads entirely while unset (listing, creating and restoring snapshots still work). |
 | `OUTER_NOITE_CNAME_TARGET` | Fallback CNAME target for pending custom domains (e.g. `domains.outer.now`). A Noite domain row's server `cnameTarget` (from `NOITE_CF_FALLBACK_HOST`) wins when present; this value covers rows without one. |
 | `OUTER_NOITE_EDGE` | Noite's loopback edge origin for app forwarding, e.g. `http://127.0.0.1:8091`. Keep it on loopback with an explicit port. Unset fails an app request closed with 503. |
@@ -48,9 +46,9 @@ Outer's console/MCP. The loopback service API is never a public platform host.
 | `OUTER_PUBLISH_GATE_LISTEN` | The publish-gate hook's loopback HTTP address, e.g. `127.0.0.1:8788` (loopback IP and explicit port only). Paired with `OUTER_PUBLISH_GATE_SECRET`; one without the other refuses to boot. |
 | `OUTER_PUBLISH_GATE_SECRET` | HMAC-SHA256 secret shared with Noite's `NOITE_PUBLISH_GATE_SECRET` (32-512 bytes, no whitespace). Never logged. |
 
-Setting `OUTER_HOSTED_ONLY=1`, `OUTER_NOITE_DOGFOOD`,
-`OUTER_NOITE_OBJECT_ENDPOINT` or `OUTER_NOITE_CNAME_TARGET` without the grant
-file refuses to boot: a half-configured Noite backend fails loudly, never
+Setting `OUTER_NOITE_API`, `OUTER_NOITE_OBJECT_ENDPOINT`,
+`OUTER_NOITE_CNAME_TARGET` or `OUTER_NOITE_EDGE` without the grant file
+refuses to boot: a half-configured Noite backend fails loudly, never
 silently runs unscoped. A non-loopback `OUTER_NOITE_API` refuses too, even
 with the file set. The API client and the presigned-download client both
 disable redirects, so no service grant or download request follows a 3xx to
@@ -503,9 +501,8 @@ there without receiving Outer user credentials.
   404 counts as done). A failed create's compensation deletes the project
   and leaves local state consistent.
 - **Platform dispatch**: rows without a Noite project id are refused by
-  platform dispatch; production has no local execution path. Legacy
-  `OUTER_NOITE_DOGFOOD`/`OUTER_HOSTED_ONLY` gates only affect default
-  creation, not the fact that all apps run on Noite.
+  platform dispatch; production has no local execution path. Every Outer
+  app is a Noite cloud project.
 
 ## Contract fixtures and canary
 

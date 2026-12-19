@@ -1512,7 +1512,6 @@ mod tests {
         let cfg = crate::config::NoiteConfig {
             api_base: base.clone(),
             grant_file,
-            dogfood_accounts: Vec::new(),
             object_endpoint: None,
             cname_target: None,
             edge_base: None,

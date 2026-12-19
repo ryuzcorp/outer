@@ -176,15 +176,10 @@ pub struct McpState {
     pub billing: crate::billing::BillingState,
     /// What `delete_app` wipes and purges: dirs, edge host, zone.
     pub delete_cfg: crate::apps::delete::DeleteConfig,
-    /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only. The
-    /// dogfood `create_app` path provisions through it; every other tool
-    /// ignores it (slice 1).
+    /// Hosted Noite client (`OUTER_NOITE_*`); `None` leaves no client
+    /// configured, so `create_app` and hosted deploy refuse (local dev and
+    /// tests boot without one).
     pub noite: Option<crate::platform::NoitePlatform>,
-    /// Hosted-only creation (`OUTER_HOSTED_ONLY`): when on, `create_app`
-    /// creates every account's apps hosted on Noite (the dogfood set no
-    /// longer decides) and refuses instead of ever falling back to a
-    /// native create. Off (default) is today's dogfood/native routing.
-    pub hosted_only: bool,
 }
 impl McpState {
     /// `https://<slug>.outer.now`, or the localhost equivalent in dev.
@@ -315,7 +310,6 @@ impl McpState {
                         .with_object_endpoint(&stub.base),
                 )
             },
-            hosted_only: false,
         }
     }
 

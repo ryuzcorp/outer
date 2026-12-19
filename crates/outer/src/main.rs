@@ -250,7 +250,6 @@ async fn platform(config: &Config) -> anyhow::Result<Platform> {
         store,
         domain: config.domain.clone(),
         noite: build_noite(config)?,
-        hosted_only: config.hosted_only,
         data_dir: config.data_dir.clone(),
         jev: jev_client(config)?,
         tool_wait: config.tool_wait,
@@ -975,7 +974,6 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             apps_domain: rt.apps_domain.clone(),
         },
         noite: build_noite(&config)?,
-        hosted_only: config.hosted_only,
         secrets_key: secrets_key.clone(),
         unsub_key: config.outer_secret.as_bytes().to_vec(),
         billing: outer::billing::BillingState::from_config(

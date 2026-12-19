@@ -24,7 +24,7 @@
 //!     through the connector.
 //!   - `real_wire_app_delivery` runs as root on a `--bootstrap-only` fixture
 //!     (no seeded app or preview) and proves the product app path: a
-//!     disposable dogfood account provisions and ships one Worker through the
+//!     disposable test account provisions and ships one Worker through the
 //!     same functions MCP `create_app` uses, and a real HTTP GET through the
 //!     product app proxy over that connector returns the app's own response
 //!     (including its migrated D1 row).
@@ -62,7 +62,7 @@ use axum::body::Body;
 use http_body_util::BodyExt;
 use outer::access::AccessKey;
 use outer::age::AgeKey;
-use outer::apps::{self, Allocation};
+use outer::apps;
 use outer::config::{CrawlConfig, EdgeAuthConfig, NoiteConfig};
 use outer::http::proxy::{self, ProxyState};
 use outer::moderation::crawl::{self, HostedCrawl};
@@ -1501,10 +1501,10 @@ async fn real_wire_unix_connector_transport() {
 
 /// The hosted app path on real hosted Noite, from the product side:
 ///
-/// - one disposable Outer dogfood account creates one app row through the
-///   product service (`apps::create`) and provisions its hosted project
-///   through the same `provision_dogfood_project` the MCP `create_app` path
-///   uses;
+/// - one disposable test account creates one hosted app row through the
+///   product service (`apps::create_hosted`) and provisions its hosted
+///   project through the same `provision_hosted_project` the MCP
+///   `create_app` path uses;
 /// - the real data-fixture Worker is shipped through
 ///   `seed_hosted_project` + `ensure_production_deploy`, the product's
 ///   promote/join contract, and must reach a terminal success on Noite;
@@ -1584,34 +1584,28 @@ async fn real_wire_app_delivery() {
         .expect("clock after the epoch")
         .as_millis();
     let slug = format!("outer-app-{stamp}");
-    let email = format!("dogfood-app-{stamp}@outer.test");
+    let email = format!("disposable-app-{stamp}@outer.test");
     let owner = apps::ensure_account(&f.pool, &email)
         .await
-        .expect("create the disposable dogfood account");
+        .expect("create the disposable test account");
     sqlx::query("UPDATE user SET plan = 'pro' WHERE id = ?1")
         .bind(&owner)
         .execute(&f.pool)
         .await
-        .expect("put the dogfood account on Pro");
-    let mut app = apps::create(
+        .expect("put the test account on Pro");
+    let mut app = apps::create_hosted(
         &f.pool,
         &owner,
         &slug,
         Some("Hosted app path"),
-        &Allocation {
-            uid_range: (210000, 210020),
-            port_range: (18000, 18020),
-        },
         outer::limits::app_limit("pro"),
     )
     .await
-    .expect("create the dogfood app row");
-    assert_eq!(app.platform, outer::platform::PlatformKind::Native);
+    .expect("create the hosted app row");
 
     let noite = NoitePlatform::new(&NoiteConfig {
         api_base: f.noite_api.clone(),
         grant_file: f.grant_file.clone(),
-        dogfood_accounts: vec![owner.clone()],
         object_endpoint: None,
         cname_target: None,
         edge_base: Some(f.edge_http.clone()),
@@ -1619,12 +1613,8 @@ async fn real_wire_app_delivery() {
         edge_socket: Some(f.connector_socket.clone()),
     })
     .expect("the fixture grant must build the product Noite client");
-    assert!(
-        platform::dogfood_client(Some(&noite), &owner).is_some(),
-        "the disposable account must be selected by the product dogfood gate"
-    );
 
-    platform::provision_dogfood_project(&f.pool, &noite, &owner, &mut app)
+    platform::provision_hosted_project(&f.pool, &noite, &owner, &mut app)
         .await
         .expect("provision the hosted project through the product contract");
     assert_eq!(app.platform, outer::platform::PlatformKind::Noite);
@@ -1657,7 +1647,7 @@ async fn real_wire_app_delivery() {
     assert_eq!(
         created["labels"]["outer.owner"].as_str(),
         Some(owner.as_str()),
-        "the hosted project must carry the dogfood owner label"
+        "the hosted project must carry the owner label"
     );
     assert_eq!(
         created["labels"]["outer.app"].as_str(),

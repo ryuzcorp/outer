@@ -5885,7 +5885,7 @@ async fn look_at_app_counts_hourly_quota_then_rate_limits() {
     assert_eq!(fake.calls().len(), crate::browser::LOOKS_PER_HOUR as usize);
 }
 
-/// A dogfood account with a stub-backed hosted app, ready for `look_at_app`.
+/// A stub-backed hosted account with an app, ready for `look_at_app`.
 async fn hosted_look_setup(
     slug: &str,
 ) -> (
@@ -5900,10 +5900,7 @@ async fn hosted_look_setup(
         .await
         .unwrap();
     let stub = crate::platform::noite_stub::spawn().await;
-    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
-        &stub.base,
-        vec![account_id.clone()],
-    ));
+    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
     let (_, body) = call(
         &state,
         Some(&token),
@@ -10056,14 +10053,8 @@ async fn hosted_create_takes_no_native_identity_or_git() {
     let (mut state, _) = setup().await;
     let email = "ana@example.com";
     let token = api_key_for(&state, email).await;
-    let account_id = crate::apps::ensure_account(&state.pool, email)
-        .await
-        .unwrap();
     let stub = crate::platform::noite_stub::spawn().await;
-    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
-        &stub.base,
-        vec![account_id.clone()],
-    ));
+    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
     let (_, body) = call(
         &state,
         Some(&token),
@@ -10109,108 +10100,6 @@ async fn hosted_create_takes_no_native_identity_or_git() {
     assert!(stub.state.deleted().await.is_empty());
 }
 
-/// Hosted-only mode (`OUTER_HOSTED_ONLY`) forces every account's create
-/// hosted — the dogfood set is empty here — with no native identity or
-/// git, and a residual native create (gate on, no client configured)
-/// refuses instead of falling back.
-#[tokio::test]
-async fn hosted_only_create_forces_hosted_for_every_account() {
-    let (mut state, _) = setup().await;
-    let email = "ana@example.com";
-    let token = api_key_for(&state, email).await;
-    let stub = crate::platform::noite_stub::spawn().await;
-    // No dogfood accounts at all: the gate alone decides.
-    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
-    state.hosted_only = true;
-    let (_, body) = call(
-        &state,
-        Some(&token),
-        "create_app",
-        json!({"slug": "hosted-gated", "wait": false}),
-    )
-    .await;
-    assert!(
-        !result(&body)["isError"].as_bool().unwrap_or(false),
-        "hosted-only create failed: {body}"
-    );
-    let app = crate::apps::get_by_slug(&state.pool, "hosted-gated")
-        .await
-        .unwrap()
-        .expect("created app row");
-    assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
-    assert_eq!((app.uid, app.port, app.internal_port), (None, None, None));
-    assert_eq!(app.noite_project_id.as_deref(), Some("h-1"));
-    assert!(
-        state.store.list("git/").await.unwrap().is_empty(),
-        "a hosted-only create must not write a native git prefix"
-    );
-    assert!(
-        !state
-            .delete_cfg
-            .data_dir
-            .join("git/hosted-gated.git")
-            .exists(),
-        "a hosted-only create must not initialize a native mirror"
-    );
-    assert_eq!(stub.state.projects_created(), 1);
-    assert_eq!(stub.state.commits(), 1);
-
-    // A second, also-unflagged account is hosted too: the gate, not the
-    // dogfood set, put it there.
-    let bob = api_key_for(&state, "bob@example.com").await;
-    let (_, body) = call(
-        &state,
-        Some(&bob),
-        "create_app",
-        json!({"slug": "hosted-gated-two", "wait": false}),
-    )
-    .await;
-    assert!(
-        !result(&body)["isError"].as_bool().unwrap_or(false),
-        "second hosted-only create failed: {body}"
-    );
-    let second = crate::apps::get_by_slug(&state.pool, "hosted-gated-two")
-        .await
-        .unwrap()
-        .expect("created app row");
-    assert_eq!(second.platform, crate::platform::PlatformKind::Noite);
-    assert_eq!(
-        (second.uid, second.port, second.internal_port),
-        (None, None, None)
-    );
-    assert_eq!(stub.state.projects_created(), 2);
-
-    // Gate on but no client (boot refuses this; the create path still
-    // refuses rather than silently creating native).
-    state.noite = None;
-    let (_, body) = call(
-        &state,
-        Some(&token),
-        "create_app",
-        json!({"slug": "native-refused", "wait": false}),
-    )
-    .await;
-    assert!(
-        result(&body)["isError"].as_bool().unwrap_or(false),
-        "a native create under hosted-only must refuse: {body}"
-    );
-    let message = result(&body)["structuredContent"]["message"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        message.contains("hosted-only"),
-        "refusal must name hosted-only mode: {body}"
-    );
-    assert!(
-        crate::apps::get_by_slug(&state.pool, "native-refused")
-            .await
-            .unwrap()
-            .is_none(),
-        "the refused create left no app row"
-    );
-    assert!(state.store.list("git/").await.unwrap().is_empty());
-}
-
 /// A hosted seed failure removes the row and the just-created project, leaves
 /// no native artifacts, and leaves the slug claimable for a retry that does
 /// not duplicate the project.
@@ -10219,14 +10108,8 @@ async fn failed_hosted_create_cleans_the_project_and_retries() {
     let (mut state, _) = setup().await;
     let email = "ana@example.com";
     let token = api_key_for(&state, email).await;
-    let account_id = crate::apps::ensure_account(&state.pool, email)
-        .await
-        .unwrap();
     let stub = crate::platform::noite_stub::spawn().await;
-    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
-        &stub.base,
-        vec![account_id],
-    ));
+    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
     stub.state.fail_commits();
     let (_, body) = call(
         &state,
@@ -10293,14 +10176,8 @@ async fn hosted_create_stops_when_a_purge_admits_mid_provision() {
     let (mut state, _) = setup().await;
     let email = "ana@example.com";
     let token = api_key_for(&state, email).await;
-    let account_id = crate::apps::ensure_account(&state.pool, email)
-        .await
-        .unwrap();
     let stub = crate::platform::noite_stub::spawn().await;
-    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
-        &stub.base,
-        vec![account_id],
-    ));
+    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
     stub.state.pause_next_project();
     let create = call(
         &state,
@@ -10409,14 +10286,8 @@ async fn concurrent_hosted_create_provisions_one_project() {
     let (mut state, _) = setup().await;
     let email = "ana@example.com";
     let token = api_key_for(&state, email).await;
-    let account_id = crate::apps::ensure_account(&state.pool, email)
-        .await
-        .unwrap();
     let stub = crate::platform::noite_stub::spawn().await;
-    state.noite = Some(crate::platform::NoitePlatform::for_tests_with_dogfood(
-        &stub.base,
-        vec![account_id],
-    ));
+    state.noite = Some(crate::platform::NoitePlatform::for_tests(&stub.base));
     let args = json!({"slug": "hosted-race", "wait": false});
     let (first, second) = tokio::join!(
         call(&state, Some(&token), "create_app", args.clone()),
@@ -10465,7 +10336,6 @@ async fn noite_mcp_stage_ship_round_trip() {
         api_base: std::env::var("OUTER_NOITE_API")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
         grant_file: std::path::PathBuf::from(grant_file),
-        dogfood_accounts: vec![account_id.clone()],
         object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
         cname_target: None,
         edge_base: std::env::var("OUTER_NOITE_EDGE").ok(),

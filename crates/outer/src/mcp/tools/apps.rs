@@ -153,7 +153,7 @@ async fn seed_app(
     // create refuses outright — there is no native fallback.
     let Some(noite) = ctx.state.noite.as_ref() else {
         return Err(ToolError::internal(format!(
-            "hosted-only mode is on but no Noite client is configured: refusing to create a native app for {slug:?}"
+            "no Noite client is configured (OUTER_NOITE_*): refusing to create {slug:?}"
         )));
     };
     let mut app = apps::create_hosted(
@@ -187,7 +187,7 @@ async fn seed_app(
         // claimable. The project create is idempotent on the owner and
         // slug (Noite's `outer-create-{owner}-{slug}` key), so a retried
         // attempt adopts the project the first one created.
-        crate::platform::provision_dogfood_project(&ctx.state.pool, noite, owner_id, &mut app)
+        crate::platform::provision_hosted_project(&ctx.state.pool, noite, owner_id, &mut app)
             .await?;
         let hosted_id = app
             .noite_project_id

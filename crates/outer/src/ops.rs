@@ -30,12 +30,6 @@ pub struct Platform {
     /// Hosted Noite client (`OUTER_NOITE_*`), when configured. Every
     /// create/deploy runs through it; `None` refuses (see [`create_app`]).
     pub noite: Option<crate::platform::NoitePlatform>,
-    /// Hosted-only creation (`OUTER_HOSTED_ONLY`): named in the refusal
-    /// when no Noite client is configured under it. The hosted path
-    /// itself does not branch on it: with the native backend gone, a
-    /// configured client creates hosted for every account, exactly like
-    /// the MCP tools.
-    pub hosted_only: bool,
     /// Platform data dir: the lifecycle run-guard dir the failed-create
     /// cleanup takes (the same dir `serve` passes as `delete_cfg.data_dir`).
     pub data_dir: std::path::PathBuf,
@@ -73,8 +67,7 @@ pub fn noreply_author(account_id: &str, email: &str, domain: &str) -> Author {
 ///
 /// Activation is the configured Noite client, as on the MCP path: with
 /// the native backend gone there is no native create to fall back to, so
-/// a missing client refuses (naming hosted-only mode when it is on)
-/// before anything is materialized or inserted.
+/// a missing client refuses before anything is materialized or inserted.
 pub async fn create_app(
     p: &Platform,
     owner_email: &str,
@@ -92,7 +85,7 @@ pub async fn create_app(
         .context("resolving the app brand")?;
     let owner_id = apps::ensure_account(&p.pool, owner_email).await?;
     let Some(noite) = p.noite.as_ref() else {
-        anyhow::bail!(no_noite_client_message(slug, p.hosted_only));
+        anyhow::bail!(no_noite_client_message(slug));
     };
     // The app-slot quota and the Jev name check run before any row
     // exists, in the MCP tool's order, so refused text costs nothing and
@@ -139,7 +132,7 @@ pub async fn create_app(
         // (and the project, once its id is known) and the slug stays
         // claimable. The project create is idempotent on the owner and
         // slug, so a retried attempt adopts the first attempt's project.
-        crate::platform::provision_dogfood_project(&p.pool, noite, &owner_id, &mut app).await?;
+        crate::platform::provision_hosted_project(&p.pool, noite, &owner_id, &mut app).await?;
         let hosted_id = app
             .noite_project_id
             .as_deref()
@@ -198,18 +191,11 @@ pub async fn create_app(
 }
 
 /// The missing-client refusal for create, before any row or project
-/// exists. Hosted-only mode is named when on (the boot config refuses
-/// that combination too; this keeps the CLI honest on its own).
-fn no_noite_client_message(slug: &str, hosted_only: bool) -> String {
-    if hosted_only {
-        format!(
-            "{slug:?} cannot be created: hosted-only mode is on but no Noite client is configured (OUTER_NOITE_*): refusing to create a native app"
-        )
-    } else {
-        format!(
-            "{slug:?} cannot be created by the operator CLI: no hosted Noite client is configured (OUTER_NOITE_*), and the native backend was removed; configure Noite or use the MCP create_app tool (or the console), which seeds the hosted repo and joins its production deploy"
-        )
-    }
+/// exists.
+fn no_noite_client_message(slug: &str) -> String {
+    format!(
+        "{slug:?} cannot be created by the operator CLI: no hosted Noite client is configured (OUTER_NOITE_*), and the native backend was removed; configure Noite or use the MCP create_app tool (or the console), which seeds the hosted repo and joins its production deploy"
+    )
 }
 
 /// Join (and, when Noite queued none, trigger) the production deploy of
@@ -326,7 +312,6 @@ mod tests {
             store,
             domain: "outer.localhost".to_string(),
             noite,
-            hosted_only: true,
             data_dir,
             jev: None,
             tool_wait: std::time::Duration::from_secs(5),
@@ -334,11 +319,11 @@ mod tests {
         }
     }
 
-    /// Hosted-only mode with no Noite client configured refuses the
-    /// operator CLI create: there is no native fallback left, so it must
-    /// refuse (naming the missing client) and leave no app row behind.
+    /// With no Noite client configured the operator CLI create refuses:
+    /// there is no native fallback left, so it must refuse (naming the
+    /// missing client) and leave no app row behind.
     #[tokio::test]
-    async fn hosted_only_without_noite_client_refuses_cli_create() {
+    async fn without_noite_client_refuses_cli_create() {
         let dir = tempfile::tempdir().unwrap();
         let pool = crate::db::open(&dir.path().join("outer.sqlite"))
             .await
@@ -358,11 +343,11 @@ mod tests {
             crate::templates::Template::App,
         )
         .await
-        .expect_err("hosted-only without a Noite client must refuse the CLI create");
+        .expect_err("without a Noite client must refuse the CLI create");
         let message = format!("{err:#}");
         assert!(
-            message.contains("hosted-only") && message.contains("no Noite client"),
-            "refusal must name hosted-only mode and the missing client: {message}"
+            message.contains("no hosted Noite client"),
+            "refusal must name the missing client: {message}"
         );
         assert!(
             crate::apps::get_by_slug(&pool, "gated-shop")

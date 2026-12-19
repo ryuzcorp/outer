@@ -66,7 +66,7 @@ pub struct CreateProject<'a> {
 /// Noite, the hosted project id every later call addresses.
 ///
 /// On Noite the `app_id` starts empty: the create carries only
-/// `outer.owner`, and [`provision_dogfood_project`] patches
+/// `outer.owner`, and [`provision_hosted_project`] patches
 /// `outer.app=<app id>` afterwards, which also names the row for
 /// label-filtered lookups. `list_projects` fills `app_id` from the
 /// `outer.app` label when present and falls back to the hosted project id
@@ -403,7 +403,7 @@ pub trait Platform: Send + Sync {
     /// Create the project (Noite: `POST /api/v1/projects` with the labels
     /// `outer.owner`/`outer.app` and an idempotency key, so a retry after
     /// a crash returns the same project instead of a second one). The
-    /// returned `app_id` starts empty: [`provision_dogfood_project`] patches
+    /// returned `app_id` starts empty: [`provision_hosted_project`] patches
     /// `outer.app` afterwards (see [`ProjectRef`]).
     fn create_project(
         &self,
@@ -731,113 +731,6 @@ impl Backend {
     }
 }
 
-pub fn dogfood_for(noite: Option<&NoitePlatform>, owner_id: &str) -> bool {
-    match noite {
-        Some(n) => n.dogfood_for(owner_id),
-        None => false,
-    }
-}
-
-/// The configured Noite client when `owner_id` is in the dogfood set
-/// (`OUTER_NOITE_DOGFOOD`), else `None`: one call that both create paths
-/// and the admin override share, so native stays untouched without it.
-pub fn dogfood_client<'a>(
-    noite: Option<&'a NoitePlatform>,
-    owner_id: &str,
-) -> Option<&'a NoitePlatform> {
-    noite.filter(|n| n.dogfood_for(owner_id))
-}
-
-/// The Noite client for a hosted create: the configured client when
-/// hosted-only mode is on (every account, dogfood set aside), else the
-/// dogfood client for `owner_id`. `None` in hosted-only mode means the
-/// caller must refuse rather than fall back to a native create (boot
-/// already refuses that combination; this keeps any residual native
-/// create path honest).
-pub fn hosted_client<'a>(
-    noite: Option<&'a NoitePlatform>,
-    hosted_only: bool,
-    owner_id: &str,
-) -> Option<&'a NoitePlatform> {
-    if hosted_only {
-        noite
-    } else {
-        dogfood_client(noite, owner_id)
-    }
-}
-
-/// Point an existing app at a hosted project after cutover verification. This
-/// is the same pair of fields [`provision_dogfood_project`] writes, with the
-/// hosted policy row so noite's edge decision hook sees a provisioned app.
-/// The update is idempotent for the same destination and refuses to hijack a
-/// row that already names another project.
-pub async fn adopt_hosted_pointer(
-    pool: &SqlitePool,
-    app: &mut crate::apps::App,
-    hosted_id: &str,
-) -> anyhow::Result<()> {
-    let updated = sqlx::query(
-        "UPDATE app SET platform = 'noite', noite_project_id = ?1 \
-         WHERE id = ?2 AND migration_state <> 'complete' \
-         AND ((platform = 'native' AND noite_project_id IS NULL) \
-              OR (platform = 'noite' AND noite_project_id = ?1))",
-    )
-    .bind(hosted_id)
-    .bind(&app.id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if updated != 1 {
-        let current: Option<(String, Option<String>, String)> = sqlx::query_as(
-            "SELECT platform, noite_project_id, migration_state FROM app WHERE id = ?1",
-        )
-        .bind(&app.id)
-        .fetch_optional(pool)
-        .await?;
-        anyhow::bail!(
-            "app {:?} cannot adopt hosted project {hosted_id:?}: current row is {current:?} \
-             (a completed move or another hosted project owns it)",
-            app.slug
-        );
-    }
-    let now = crate::apps::now_ms();
-    usage::sync_project_owner(pool, &app.id, now).await?;
-    policy::ensure_provisioned(pool, &app.id, now).await?;
-    app.platform = PlatformKind::Noite;
-    app.noite_project_id = Some(hosted_id.to_string());
-    Ok(())
-}
-
-/// Undo [`adopt_hosted_pointer`] on a failed cutover. Only a row that still
-/// names exactly this destination is changed; the migration fence is left in
-/// place, so the native source stays 503 until the operation is rolled back.
-pub async fn restore_native_pointer(
-    pool: &SqlitePool,
-    app_id: &str,
-    expected_hosted_id: &str,
-) -> anyhow::Result<bool> {
-    let updated = sqlx::query(
-        "UPDATE app SET platform = 'native', noite_project_id = NULL \
-         WHERE id = ?1 AND platform = 'noite' AND noite_project_id = ?2 \
-         AND migration_state <> 'complete'",
-    )
-    .bind(app_id)
-    .bind(expected_hosted_id)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    if updated == 1 {
-        policy::forget_app(pool, app_id).await?;
-        // The hosted usage snapshot is owned by the pointer: once the row is
-        // native again the project is no longer a billable hosted app.
-        sqlx::query("DELETE FROM noite_project_owner WHERE app_id = ?1")
-            .bind(app_id)
-            .execute(pool)
-            .await?;
-    }
-    Ok(updated == 1)
-}
-
 /// Best-effort hosted cleanup after a failed create or seed: the local row
 /// is going away, so delete the hosted project it named (if any) without
 /// ever failing the cleanup itself. A missing backend or a failed delete
@@ -1037,7 +930,7 @@ fn seed_key(app_id: &str, message: &str, batch: usize) -> String {
 /// fence already owns refuses the write and the just-created project is
 /// removed. Callers wrap this in their seed-failure cleanup: any error
 /// removes the row again and the slug stays claimable.
-pub async fn provision_dogfood_project(
+pub async fn provision_hosted_project(
     pool: &SqlitePool,
     noite: &NoitePlatform,
     owner_id: &str,
@@ -1045,7 +938,7 @@ pub async fn provision_dogfood_project(
 ) -> anyhow::Result<()> {
     // A switch must never hide data the product still owns: native secrets
     // and native domain claims do not move to Noite here, and their values
-    // cannot be read back. New dogfood apps have neither.
+    // cannot be read back. New hosted apps have neither.
     let secrets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_secret WHERE app_id = ?1")
         .bind(&app.id)
         .fetch_one(pool)
@@ -1356,7 +1249,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let err = provision_dogfood_project(&pool, &noite, &owner, &mut app)
+        let err = provision_hosted_project(&pool, &noite, &owner, &mut app)
             .await
             .unwrap_err();
         assert!(
@@ -1389,7 +1282,7 @@ mod tests {
         .await
         .unwrap();
         let owner = secret_app.owner_id.clone();
-        let err = provision_dogfood_project(&pool, &noite, &owner, &mut secret_app)
+        let err = provision_hosted_project(&pool, &noite, &owner, &mut secret_app)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("local secret"), "{err:#}");
@@ -1405,7 +1298,7 @@ mod tests {
         .await
         .unwrap();
         let owner = domain_app.owner_id.clone();
-        let err = provision_dogfood_project(&pool, &noite, &owner, &mut domain_app)
+        let err = provision_hosted_project(&pool, &noite, &owner, &mut domain_app)
             .await
             .unwrap_err();
         assert!(
@@ -1428,7 +1321,7 @@ mod tests {
         let mut app = make_app(&pool, "stalevis").await;
         app.visibility = crate::apps::Visibility::Public;
         let owner = app.owner_id.clone();
-        provision_dogfood_project(&pool, &noite, &owner, &mut app)
+        provision_hosted_project(&pool, &noite, &owner, &mut app)
             .await
             .expect("the current row is unlisted, already reconciled");
         assert_eq!(app.platform, PlatformKind::Noite);

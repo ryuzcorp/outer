@@ -54,7 +54,7 @@
 //! - **G-create-config:** §4.9 says create takes initial limits and state,
 //!   but the pinned `CreateProjectBody` carries only `slug`, `name`, `labels`
 //!   and `idempotencyKey` (Noite's `NoiteInitPolicy` adds the initial policy
-//!   on a later pin). Until that pin lands, [`crate::platform::provision_dogfood_project`]
+//!   on a later pin). Until that pin lands, [`crate::platform::provision_hosted_project`]
 //!   orders create → labels → reconcile limits (GET then `PUT .../limits`
 //!   only when the plan-owned fields differ), so a retried provision
 //!   converges with no extra write. Narrow fix: carry optional

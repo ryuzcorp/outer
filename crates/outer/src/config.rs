@@ -303,7 +303,6 @@ impl std::fmt::Debug for Config {
             .field("crawl", &self.crawl)
             .field("ops", &self.ops)
             .field("noite", &self.noite)
-            .field("hosted_only", &self.hosted_only)
             .finish()
     }
 }
@@ -399,14 +398,10 @@ pub struct Config {
     /// Operator alerting (L-24): disk/queue/Jev thresholds and the
     /// per-kind mail cooldown (`OUTER_OPS_*`).
     pub ops: crate::ops_alerts::OpsAlertConfig,
-    /// Hosted Noite client (`OUTER_NOITE_*`); `None` is native-only.
+    /// Hosted Noite client (`OUTER_NOITE_*`); `None` means no client is
+    /// configured (local dev/tests boot without one; every app is created
+    /// on Noite, so create/deploy refuse without it).
     pub noite: Option<NoiteConfig>,
-    /// Hosted-only creation (`OUTER_HOSTED_ONLY`, default off): when on,
-    /// every new app is created hosted on Noite (the dogfood set no longer
-    /// decides) and boot refuses without `OUTER_NOITE_GRANT_FILE`. Native
-    /// creation paths refuse instead of falling back. Off leaves today's
-    /// dogfood/native routing untouched.
-    pub hosted_only: bool,
     /// Edge decision-server socket (`OUTER_EDGE_AUTH_*`); `None` leaves the
     /// hook off, and noite-flagged apps that reach the proxy fail closed.
     pub edge_auth: Option<EdgeAuthConfig>,
@@ -432,10 +427,6 @@ pub struct EdgeAuthConfig {
     pub secret: String,
 }
 
-/// Hosted Noite backend (stack spec §7 phase 3, slice 1): how Outer reaches
-/// the Noite `/api/v1` API it provisions dogfood apps on. `None` (no
-/// `OUTER_NOITE_GRANT_FILE`) means native-only: every app stays on the
-/// local fleet/git/store and nothing dials Noite.
 /// The publish-gate hook (stack spec §4.6): the loopback HTTP endpoint
 /// Noite calls synchronously after a build and before activation, with the
 /// deploy coordinates and the extracted text manifest. Outer runs the native
@@ -458,6 +449,10 @@ pub struct PublishGateConfig {
     pub secret: String,
 }
 
+/// Hosted Noite backend (stack spec §7 phase 3, slice 1): how Outer reaches
+/// the Noite `/api/v1` API every app is provisioned on. `None` (no
+/// `OUTER_NOITE_GRANT_FILE`) leaves no client configured, so create and
+/// deploy refuse instead of falling back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoiteConfig {
     /// Hosted Noite API base (`OUTER_NOITE_API`, default
@@ -467,10 +462,6 @@ pub struct NoiteConfig {
     /// (`OUTER_NOITE_GRANT_FILE`, no default): read at boot, never logged.
     /// The bearer lives in this file only, never in env or the repo.
     pub grant_file: std::path::PathBuf,
-    /// Accounts whose new apps are created on Noite (`OUTER_NOITE_DOGFOOD`,
-    /// comma-separated account ids, or `*` for every account; default
-    /// empty): the hosted set.
-    pub dogfood_accounts: Vec<String>,
     /// Expected origin of hosted snapshot download URLs
     /// (`OUTER_NOITE_OBJECT_ENDPOINT`, no default): Noite's configured
     /// `S3_PUBLIC_ENDPOINT`. A presigned download for a different origin is
@@ -840,31 +831,12 @@ impl Config {
                 &mut problems,
             )),
         };
-        // Hosted-only creation gate: `1`/`true` forces every new app onto
-        // Noite; unset/`0`/`false` is off (today's behaviour). Anything
-        // else is a typo worth refusing at boot, like `OUTER_CRAWL_HOSTED`.
-        let hosted_only = match get("OUTER_HOSTED_ONLY") {
-            None | Some("0") | Some("false") => false,
-            Some("1") | Some("true") => true,
-            Some(other) => {
-                problems.push(format!(
-                    "OUTER_HOSTED_ONLY={other:?} must be 1 or 0 (hosted-only creation: every new app is created on Noite)"
-                ));
-                false
-            }
-        };
-        // Hosted Noite is opt-in by grant file: without it every app is
-        // native and nothing dials Noite. A dogfood list or API base
-        // without the file is a misconfiguration, caught here — not a
-        // silent native fallback.
+        // Hosted Noite is configured by grant file: without it no client is
+        // configured and nothing dials Noite. A Noite API base, object
+        // endpoint, CNAME target or edge setting without the file is a
+        // misconfiguration, caught here — never silently ignored.
         let noite = match get("OUTER_NOITE_GRANT_FILE") {
             None => {
-                if get("OUTER_NOITE_DOGFOOD").is_some() {
-                    problems.push(
-                        "OUTER_NOITE_DOGFOOD is set but OUTER_NOITE_GRANT_FILE is not: dogfood needs the hosted Noite client"
-                            .to_string(),
-                    );
-                }
                 if get("OUTER_NOITE_API").is_some() {
                     problems.push(
                         "OUTER_NOITE_API is set but OUTER_NOITE_GRANT_FILE is not: the API base needs the service grant file"
@@ -889,9 +861,15 @@ impl Config {
                             .to_string(),
                     );
                 }
-                if hosted_only {
+                if get("OUTER_NOITE_EDGE_TRUSTED_UID").is_some() {
                     problems.push(
-                        "OUTER_HOSTED_ONLY=1 requires OUTER_NOITE_GRANT_FILE: hosted-only mode refuses to boot without a configured Noite client (every new app is created hosted on Noite)"
+                        "OUTER_NOITE_EDGE_TRUSTED_UID is set but OUTER_NOITE_GRANT_FILE is not: the edge uid is part of the hosted Noite setup"
+                            .to_string(),
+                    );
+                }
+                if get("OUTER_NOITE_EDGE_SOCKET").is_some() {
+                    problems.push(
+                        "OUTER_NOITE_EDGE_SOCKET is set but OUTER_NOITE_GRANT_FILE is not: the connector socket is part of the hosted Noite setup"
                             .to_string(),
                     );
                 }
@@ -1023,14 +1001,6 @@ impl Config {
                 Some(NoiteConfig {
                     api_base,
                     grant_file: PathBuf::from(path),
-                    dogfood_accounts: get("OUTER_NOITE_DOGFOOD")
-                        .map(|raw| {
-                            raw.split(',')
-                                .map(|part| part.trim().to_string())
-                                .filter(|part| !part.is_empty())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default(),
                     object_endpoint,
                     edge_trusted_uid,
                     edge_socket,
@@ -1164,7 +1134,6 @@ impl Config {
             crawl,
             ops,
             noite,
-            hosted_only,
             edge_auth,
             publish_gate,
         };
@@ -1607,47 +1576,6 @@ mod tests {
         assert!(
             missing.is_empty(),
             "deploy/outer.env.example lacks: {missing:?}"
-        );
-    }
-
-    #[test]
-    fn hosted_only_requires_the_noite_grant_file() {
-        // Default off: today's dogfood/native routing is untouched.
-        let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
-        assert!(!cfg.hosted_only);
-
-        // On without the grant file refuses to boot, naming both halves.
-        let err = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_HOSTED_ONLY", "1"),
-        ]))
-        .unwrap_err();
-        assert!(
-            err.iter()
-                .any(|p| p.contains("OUTER_HOSTED_ONLY") && p.contains("OUTER_NOITE_GRANT_FILE")),
-            "{err:?}"
-        );
-
-        // On with the grant file parses hosted-only and keeps the client.
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_HOSTED_ONLY", "1"),
-            ("OUTER_NOITE_GRANT_FILE", "/tmp/noite-grant"),
-        ]))
-        .unwrap();
-        assert!(cfg.hosted_only);
-        assert!(cfg.noite.is_some());
-
-        // A typo is refused at boot, never silently read as off.
-        let err = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_HOSTED_ONLY", "yes"),
-            ("OUTER_NOITE_GRANT_FILE", "/tmp/noite-grant"),
-        ]))
-        .unwrap_err();
-        assert!(
-            err.iter().any(|p| p.contains("OUTER_HOSTED_ONLY=\"yes\"")),
-            "{err:?}"
         );
     }
 
@@ -2822,20 +2750,35 @@ mod tests {
 
     #[test]
     fn noite_client_is_opt_in_by_grant_file() {
-        // No keys: native-only, no problems, nothing dials Noite.
+        // No keys: no Noite client, no problems, local dev/tests boot.
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
         assert!(cfg.noite.is_none());
-        // A dogfood list or API base without the grant file refuses
-        // loudly: slice 1 never silently falls back to native.
+        // A Noite API base, object endpoint, CNAME target or edge setting
+        // without the grant file refuses loudly: nothing is silently ignored.
         for pairs in [
-            vec![("OUTER_STORE", "memory"), ("OUTER_NOITE_DOGFOOD", "acct-1")],
             vec![
                 ("OUTER_STORE", "memory"),
                 ("OUTER_NOITE_API", "http://127.0.0.1:8080"),
             ],
             vec![
                 ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_OBJECT_ENDPOINT", "http://127.0.0.1:9000"),
+            ],
+            vec![
+                ("OUTER_STORE", "memory"),
                 ("OUTER_NOITE_CNAME_TARGET", "domains.noite.now"),
+            ],
+            vec![
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_EDGE", "http://127.0.0.1:8081"),
+            ],
+            vec![
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_EDGE_TRUSTED_UID", "1000"),
+            ],
+            vec![
+                ("OUTER_STORE", "memory"),
+                ("OUTER_NOITE_EDGE_SOCKET", "/run/outer-edge/edge.sock"),
             ],
         ] {
             let err = Config::from_vars(&vars(&pairs)).unwrap_err();
@@ -2853,7 +2796,7 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.iter().any(|p| p.contains("OUTER_NOITE_API")), "{err:?}");
-        // Grant file alone: default loopback base, empty dogfood set.
+        // Grant file alone: default loopback base.
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
             ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
@@ -2916,16 +2859,5 @@ mod tests {
             );
             assert_no_secrets(&err);
         }
-        // Dogfood parses comma-separated, trims, drops empties.
-        let cfg = Config::from_vars(&vars(&[
-            ("OUTER_STORE", "memory"),
-            ("OUTER_NOITE_GRANT_FILE", "/srv/outer/noite-grant"),
-            ("OUTER_NOITE_DOGFOOD", " acct-1,,acct-2 "),
-        ]))
-        .unwrap();
-        assert_eq!(
-            cfg.noite.expect("client").dogfood_accounts,
-            vec!["acct-1".to_string(), "acct-2".to_string()]
-        );
     }
 }

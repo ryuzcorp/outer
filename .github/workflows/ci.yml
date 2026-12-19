@@ -213,7 +213,7 @@ jobs:
           OUTER_NOITE_EDGE_STATE_DIR: ${{ runner.temp }}/noite-edge-fixture
         run: e2e/noite-edge-fixture.sh down "$OUTER_NOITE_EDGE_STATE_DIR" || true
 
-  # Phase 3 app path (stack spec §4.5): a disposable Outer dogfood account
+  # Phase 3 app path (stack spec §4.5): a disposable Outer test account
   # creates one app through the product provisioning contract, ships the real
   # data-fixture Worker to cloud Noite, and a GET /d1 through Outer's actual
   # app proxy must return that app's live D1 row over the real

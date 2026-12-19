@@ -30,7 +30,6 @@ fn contract_client() -> Option<NoitePlatform> {
         api_base: std::env::var("OUTER_NOITE_API")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
         grant_file: PathBuf::from(grant_file),
-        dogfood_accounts: Vec::new(),
         object_endpoint: std::env::var("OUTER_NOITE_OBJECT_ENDPOINT").ok(),
         cname_target: std::env::var("OUTER_NOITE_CNAME_TARGET").ok(),
         edge_base: std::env::var("OUTER_NOITE_EDGE").ok(),

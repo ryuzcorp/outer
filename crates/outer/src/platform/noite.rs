@@ -5,7 +5,7 @@
 //! it is never logged, never appears in errors, and [`NoitePlatform`]
 //! redacts it from `Debug`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -607,7 +607,6 @@ pub struct NoitePlatform {
     /// server `cnameTarget` (older pin, or no `NOITE_CF_FALLBACK_HOST`
     /// upstream; see `platform::settings`). Empty when unset.
     pub(crate) cname_target: String,
-    dogfood_accounts: HashSet<String>,
     grants: Arc<tokio::sync::Mutex<GrantCache>>,
     /// One mutex per key with a mint on the wire: concurrent actions on
     /// that key serialize on it instead of minting twice, while other keys
@@ -642,12 +641,6 @@ struct Materialized {
     puts: Vec<NoitePut>,
     deletes: Vec<String>,
     renames: Vec<NoiteRename>,
-}
-
-/// `*` in `OUTER_NOITE_DOGFOOD` sends every account's new apps to Noite;
-/// otherwise only the listed account ids match.
-fn dogfood_matches(accounts: &HashSet<String>, owner_id: &str) -> bool {
-    accounts.contains(owner_id) || accounts.contains("*")
 }
 
 impl NoitePlatform {
@@ -693,19 +686,9 @@ impl NoitePlatform {
             service_bearer: bearer,
             object_endpoint,
             cname_target: cfg.cname_target.clone().unwrap_or_default(),
-            dogfood_accounts: cfg.dogfood_accounts.iter().cloned().collect(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
             key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         })
-    }
-
-    /// Test client against a stub server with `accounts` in the dogfood set
-    /// (`dogfood_for` decides the hosted create path).
-    #[cfg(test)]
-    pub fn for_tests_with_dogfood(api_base: &str, accounts: Vec<String>) -> Self {
-        let mut client = Self::for_tests(api_base);
-        client.dogfood_accounts = accounts.into_iter().collect();
-        client
     }
 
     /// Test client against a stub server: no grant file involved.
@@ -721,7 +704,6 @@ impl NoitePlatform {
             service_bearer: "outer-test-bearer".to_string(),
             object_endpoint: None,
             cname_target: "domains.noite.test".to_string(),
-            dogfood_accounts: HashSet::new(),
             grants: Arc::new(tokio::sync::Mutex::new(GrantCache::default())),
             key_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
@@ -780,11 +762,6 @@ impl NoitePlatform {
     pub fn with_object_endpoint(mut self, endpoint: &str) -> Self {
         self.object_endpoint = Some(reqwest::Url::parse(endpoint).expect("test endpoint"));
         self
-    }
-
-    /// True when `owner_id` is in the dogfood set, or the set is `*`.
-    pub fn dogfood_for(&self, owner_id: &str) -> bool {
-        dogfood_matches(&self.dogfood_accounts, owner_id)
     }
 
     /// Upsert `set` on the project's labels (service principal). Used to
@@ -1490,7 +1467,6 @@ impl std::fmt::Debug for NoitePlatform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NoitePlatform")
             .field("api_base", &self.api_base)
-            .field("dogfood_accounts", &self.dogfood_accounts.len())
             .finish_non_exhaustive()
     }
 }
@@ -2906,16 +2882,6 @@ mod tests {
     }
 
     #[test]
-    fn dogfood_wildcard_matches_every_account() {
-        let all: HashSet<String> = ["*".to_string()].into_iter().collect();
-        assert!(dogfood_matches(&all, "any-account"));
-        let some: HashSet<String> = ["acct-1".to_string()].into_iter().collect();
-        assert!(dogfood_matches(&some, "acct-1"));
-        assert!(!dogfood_matches(&some, "acct-2"));
-        assert!(!dogfood_matches(&HashSet::new(), "acct-1"));
-    }
-
-    #[test]
     fn new_refuses_a_grant_file_holding_json() {
         // Fail-before: the raw `grant create` output is JSON, not the
         // bearer. Booting with it would 401 every Noite call.
@@ -2925,7 +2891,6 @@ mod tests {
         let cfg = crate::config::NoiteConfig {
             api_base: "http://127.0.0.1:8080".to_string(),
             grant_file: path,
-            dogfood_accounts: Vec::new(),
             object_endpoint: None,
             cname_target: None,
             edge_base: None,
