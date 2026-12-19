@@ -44,7 +44,7 @@ name: outer-noite
 services:
   noite:
     # Keep the reviewed pin in sync with the canary and gate contract.
-    image: ghcr.io/ryuzcorp/noite:0.3.0-beta.18@sha256:27b19ff94a67351a69eb02171bc3fac246bb9f899ff55d0544de141bed50d5c0
+    image: ghcr.io/ryuzcorp/noite:0.3.0-beta.19@sha256:c014b77b92e6d68d4bd75856a7bd373ba5527796cac161a61108d3db9439280c
     mem_limit: ${NOITE_MEM_LIMIT:-6g}
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
