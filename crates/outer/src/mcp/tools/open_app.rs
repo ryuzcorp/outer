@@ -493,8 +493,14 @@ fn split_top_level(s: &str) -> Vec<&str> {
 /// Bindings parsed from the committed Worker config (`void.config.ts`,
 /// falling back to the Astro config and wrangler files): each `binding:
 /// "NAME"` grouped by its block kind (`d1_databases`, `kv_namespaces`,
-/// `r2_buckets`, `durable_objects`, `queues`), with the D1 database name
-/// alongside when present.
+/// `r2_buckets`, `durable_objects`, `queues`, `oidc_tokens`,
+/// `federated_credentials`), with the D1 database name alongside when
+/// present and the identity attrs (`provider`, `audience`, `alg`) on the
+/// identity kinds. Scalar worker config (`ai`, `send_email`,
+/// `version_metadata`, `limits`) carries no `binding:` entries, so it
+/// never appears here; it still deploys — this snapshot only lists
+/// bindings. Entries are passed through unvalidated: Noite shape-checks
+/// them, Cello enforces at deploy.
 fn parse_bindings(config: &str) -> Value {
     let kinds = [
         "d1_databases",
@@ -505,6 +511,8 @@ fn parse_bindings(config: &str) -> Value {
         "services",
         "hyperdrive",
         "analytics_engine_datasets",
+        "oidc_tokens",
+        "federated_credentials",
     ];
     let mut out = json!({});
     for kind in kinds {
@@ -563,6 +571,9 @@ fn parse_bindings(config: &str) -> Value {
                     "kv_name",
                     "queue",
                     "service",
+                    "provider",
+                    "audience",
+                    "alg",
                 ] {
                     if let Some(v) = capture_str(entry, key) {
                         obj[key] = json!(v);
@@ -1035,6 +1046,30 @@ mod tests {
         let ts = "d1_databases: [{binding: 'DB2', database_name: 'x'}]";
         let bindings = parse_bindings(ts);
         assert_eq!(bindings["d1_databases"][0]["binding"], "DB2");
+    }
+
+    #[test]
+    fn identity_bindings_pass_through_with_attrs() {
+        let config =
+            "{\"oidc_tokens\": [{\"binding\": \"AUTH\", \"audience\": \"api.example.com\"}], \
+            \"federated_credentials\": [{\"binding\": \"AWS\", \"provider\": \"aws\"}]}";
+        let bindings = parse_bindings(config);
+        assert_eq!(bindings["oidc_tokens"][0]["binding"], "AUTH");
+        assert_eq!(bindings["oidc_tokens"][0]["audience"], "api.example.com");
+        assert_eq!(bindings["federated_credentials"][0]["binding"], "AWS");
+        assert_eq!(bindings["federated_credentials"][0]["provider"], "aws");
+        // TS form with `alg`; scalar worker config never appears here.
+        let ts = "oidc_tokens: [{binding: 'A', audience: 'aud', alg: 'RS256'}], \
+            ai: {binding: 'AI'}, send_email: [{name: 'mail'}]";
+        let bindings = parse_bindings(ts);
+        assert_eq!(bindings["oidc_tokens"][0]["alg"], "RS256");
+        assert!(bindings.get("ai").is_none());
+        assert!(bindings.get("send_email").is_none());
+        // Entries without a `binding:` still skip, like every other kind.
+        let missing = "federated_credentials: [{provider: 'gcp'}]";
+        assert!(parse_bindings(missing)
+            .get("federated_credentials")
+            .is_none());
     }
 
     #[test]

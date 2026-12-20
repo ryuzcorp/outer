@@ -3,7 +3,11 @@ title: Send email from your app
 description: Notify the app's owner and collaborators over HTTP with no key; Resend for anyone else.
 ---
 
-**Verdict: notify the app's own people with no key; Resend for everyone else.** Every deploy injects two platform-provided Worker env vars, `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN`. Server code calls that URL after a D1 insert (contact form, new signup, alert) and Outer emails the app's owner and opted-in collaborators. SMTP ports 25/465/587 are blocked at the fleet edge, and Void's `sendEmail` needs Cloudflare's `send_email` binding, which is not an accepted deploy key on Outer: a config declaring it fails deploy validation naming the key. The person-facing guide is [Send email from your app](/backend/sending-email).
+**Verdict: notify the app's own people with no key; the `send_email` binding or Resend for everyone else.** Every deploy injects two platform-provided Worker env vars, `OUTER_NOTIFY_URL` and `OUTER_NOTIFY_TOKEN`. Server code calls that URL after a D1 insert (contact form, new signup, alert) and Outer emails the app's owner and opted-in collaborators. SMTP ports 25/465/587 are blocked at the fleet edge. The person-facing guide is [Send email from your app](/backend/sending-email).
+
+## The `send_email` binding
+
+`send_email` is an accepted deploy key: declare it in `void.config.ts` and send through the cohosted delivery proxy (Cello's `send_email` binding), with the same content rules as notify below (one-line subject, text body, no caller-controlled recipients beyond the app's own people unless the copy is abuse-safe). Prefer the keyless notify URL for owner/collaborator mail — it needs no binding and no key.
 
 ## Notify the owner and collaborators
 

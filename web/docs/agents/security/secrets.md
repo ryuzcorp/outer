@@ -22,4 +22,8 @@ Keep keys outside code with `set_secret {app, key, value}`: `value` is required,
 3. Name secret keys exactly; a same-named `vars` entry in code loses and the deploy log names the overwrite.
 4. Keep secrets out of build scripts; `bun install` and `bun run build` never see them.
 
+## Prefer workload identity for cloud providers
+
+Calling AWS, GCP, Anthropic, or OpenAI from a Worker needs no stored key: declare `oidc_tokens` or `federated_credentials` in `void.config.ts` and use the minted short-lived credential instead of `set_secret`. Stored provider keys keep working exactly as before — reach for the binding on new code, leave existing secrets alone. See [Call clouds without storing keys](/agents/security/workload-identity).
+
 For the person-side walkthrough, see [Save API keys as secrets](/security/secrets).
