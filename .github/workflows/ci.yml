@@ -157,7 +157,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.21@sha256:7a7bfcc7123eec38097b6092cc330c719a4a83bb0aaa3c6afe36b23fac0fdc8a
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.22@sha256:3f7a7a0ce217746ccccff64064f2a3451400eaabdecbd8e651c0f30f600a78a9
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
@@ -228,7 +228,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.21@sha256:7a7bfcc7123eec38097b6092cc330c719a4a83bb0aaa3c6afe36b23fac0fdc8a
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.22@sha256:3f7a7a0ce217746ccccff64064f2a3451400eaabdecbd8e651c0f30f600a78a9
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
@@ -283,7 +283,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.21@sha256:7a7bfcc7123eec38097b6092cc330c719a4a83bb0aaa3c6afe36b23fac0fdc8a
+      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.22@sha256:3f7a7a0ce217746ccccff64064f2a3451400eaabdecbd8e651c0f30f600a78a9
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install
