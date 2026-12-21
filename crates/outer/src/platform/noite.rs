@@ -588,19 +588,29 @@ fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
     hits
 }
 
-/// Sustained send rate per gated class: under the 60/min per-principal
-/// gates Noite enforces on grant mint, commit mutation and build admission
+/// Sustained send rate per gated bucket: under the 60/min gates Noite
+/// enforces on grant mint, commit mutation and build admission
 /// (`GRANT_MINT_LIMITER`, `COMMIT_MUTATION_LIMITER`, `BUILD_ADMISSION_LIMITER`:
-/// 60 requests per 60 s window per principal — and minted project grants
-/// inherit the minter's principal, so all of Outer shares one budget per
-/// class). One bucket per class mirrors the server: reads and other ungated
-/// routes never queue behind a spent commit budget.
+/// 60 requests per 60 s window). Since beta.24 the commit-mutation and
+/// build-admission limiters key by principal *and* project, while
+/// grant-mint stays per principal — so Outer mirrors that: one bucket per
+/// (class, project) for commits and builds, one global bucket for grants.
+/// Reads and other ungated routes never queue behind a spent budget, and
+/// one project's spent bucket never slows another project.
 const SEND_REFILL_PER_SEC: f64 = 0.9;
-/// Burst a quiet class may spend at once; sustained traffic then paces at
+/// Burst a quiet bucket may spend at once; sustained traffic then paces at
 /// [`SEND_REFILL_PER_SEC`].
 const SEND_BURST: u32 = 20;
-/// Longest a server `Retry-After` can park classes: one rogue header cannot
-/// park every sweep past two intervals.
+/// Cap on per-project buckets (commits and builds): one stray project id
+/// per request cannot grow the map without bound. Breaching it evicts the
+/// stalest idle bucket; a live 429 pause is never evicted for an idle one.
+const SEND_MAX_PROJECT_BUCKETS: usize = 512;
+/// Idle buckets older than this are pruned when a new project bucket
+/// arrives: a project quiet this long re-enters with a full burst, which
+/// the server's own window would have replenished anyway.
+const SEND_BUCKET_IDLE_TTL: Duration = Duration::from_secs(600);
+/// Longest a server `Retry-After` can park a bucket: one rogue header
+/// cannot park every sweep past two intervals.
 const SEND_MAX_PAUSE: Duration = Duration::from_secs(60);
 /// Pause when a 429 carried no `Retry-After` ask.
 const SEND_DEFAULT_PAUSE: Duration = Duration::from_secs(2);
@@ -610,14 +620,46 @@ const SEND_DEFAULT_PAUSE: Duration = Duration::from_secs(2);
 /// reads would trade real latency for no server budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum GateClass {
-    /// `POST /api/v1/grants` (`grant-mint:{principal}`, 60/min).
+    /// `POST /api/v1/grants` (`grant-mint:{principal}`, 60/min, global).
     Grants,
     /// `POST /api/v1/projects/{id}/commits` and `.../archives`
-    /// (`commit-mutation:{principal}`, 60/min).
+    /// (`commit-mutation:{principal}:{project}`, 60/min per project).
     Commits,
-    /// `POST /api/v1/projects/{id}/builds` (`build-admission:{principal}`,
-    /// 60/min).
+    /// `POST /api/v1/projects/{id}/builds`
+    /// (`build-admission:{principal}:{project}`, 60/min per project).
     Builds,
+}
+
+/// What one request draws from: its [`GateClass`] plus, for the
+/// per-project classes, the project id its route named. Grants carry no
+/// project: the mint limiter stays per principal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GateKey {
+    class: GateClass,
+    project: Option<String>,
+}
+
+impl GateKey {
+    fn grants() -> Self {
+        Self {
+            class: GateClass::Grants,
+            project: None,
+        }
+    }
+
+    fn commits(project: &str) -> Self {
+        Self {
+            class: GateClass::Commits,
+            project: Some(project.to_string()),
+        }
+    }
+
+    fn builds(project: &str) -> Self {
+        Self {
+            class: GateClass::Builds,
+            project: Some(project.to_string()),
+        }
+    }
 }
 
 impl GateClass {
@@ -625,39 +667,50 @@ impl GateClass {
     /// ever gated — the gated shapes have no read-method twin today, and a
     /// future `GET` twin must not inherit a mutating budget — and paths
     /// are absolute (`/api/v1/...`); anything else is ungated.
+    #[cfg(test)]
     pub(crate) fn classify(method: &reqwest::Method, path: &str) -> Option<Self> {
+        Self::route(method, path).map(|key| key.class)
+    }
+
+    /// The bucket one request draws from: its class plus the project id
+    /// the route names for the per-project classes. The id is the raw
+    /// path segment (project ids are URL-safe; decoding would alias the
+    /// same project under two spellings).
+    fn route(method: &reqwest::Method, path: &str) -> Option<GateKey> {
         if *method != reqwest::Method::POST {
             return None;
         }
         let rest = path.strip_prefix("/api/v1/")?;
         if rest == "grants" {
-            return Some(Self::Grants);
+            return Some(GateKey::grants());
         }
         let after_projects = rest.strip_prefix("projects/")?;
         let slash = after_projects.find('/')?;
+        let project = &after_projects[..slash];
         match &after_projects[slash + 1..] {
-            "commits" | "archives" => Some(Self::Commits),
-            "builds" => Some(Self::Builds),
+            "commits" | "archives" => Some(GateKey::commits(project)),
+            "builds" => Some(GateKey::builds(project)),
             _ => None,
         }
     }
 }
 
 /// Client-side limiter for one [`NoitePlatform`]: one token bucket per
-/// [`GateClass`] plus a global pause every send honors after an
+/// [`GateKey`] plus a global pause every send honors after an
 /// unclassifiable 429. `Clone` shares it (every settings adapter and sweep
 /// holds a clone), so concurrent sweeps draw from the same buckets and one
-/// 429 stills only its class.
+/// 429 stills only its (class, project).
 #[derive(Debug)]
 pub(crate) struct NoiteSendGate {
     state: std::sync::Mutex<GateState>,
     burst: u32,
     refill_per_sec: f64,
+    max_project_buckets: usize,
 }
 
 #[derive(Debug)]
 struct GateState {
-    classes: HashMap<GateClass, ClassState>,
+    buckets: HashMap<GateKey, ClassState>,
     /// Park-everything pause from a 429 on a route no class mirrors.
     /// Checked on every send, gated or not.
     global_pause: Option<Instant>,
@@ -676,32 +729,37 @@ impl NoiteSendGate {
     }
 
     fn with_budget(burst: u32, refill_per_sec: f64) -> Self {
-        let mut classes = HashMap::new();
-        for class in [GateClass::Grants, GateClass::Commits, GateClass::Builds] {
-            classes.insert(
-                class,
-                ClassState {
-                    tokens: burst as f64,
-                    last: Instant::now(),
-                    paused_until: None,
-                },
-            );
-        }
+        Self::with_limits(burst, refill_per_sec, SEND_MAX_PROJECT_BUCKETS)
+    }
+
+    fn with_limits(burst: u32, refill_per_sec: f64, max_project_buckets: usize) -> Self {
+        // Grants is global (beta.24 kept grant-mint per principal), so its
+        // bucket is pre-seeded; commits and builds arrive per project.
+        let mut buckets = HashMap::new();
+        buckets.insert(
+            GateKey::grants(),
+            ClassState {
+                tokens: burst as f64,
+                last: Instant::now(),
+                paused_until: None,
+            },
+        );
         Self {
             state: std::sync::Mutex::new(GateState {
-                classes,
+                buckets,
                 global_pause: None,
             }),
             burst,
             refill_per_sec,
+            max_project_buckets,
         }
     }
 
-    /// Wait until one request of `class` may go: ungated (`None`) traffic
-    /// waits only on a global park, never on a class budget or pause. A
+    /// Wait until one request of `key` may go: ungated (`None`) traffic
+    /// waits only on a global park, never on a bucket budget or pause. A
     /// poisoned lock fails open (the bound is a politeness backstop, not
     /// an auth decision).
-    async fn acquire(&self, class: Option<GateClass>) {
+    async fn acquire(&self, key: Option<GateKey>) {
         loop {
             let wait = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -713,19 +771,20 @@ impl NoiteSendGate {
                         Duration::ZERO
                     }
                 };
-                let gated = match class {
+                let gated = match &key {
                     None => Duration::ZERO,
-                    Some(class) => match state.classes.get_mut(&class) {
-                        None => Duration::ZERO,
-                        Some(entry) => match entry.paused_until {
+                    Some(key) => {
+                        let entry =
+                            Self::bucket(&mut state.buckets, key, self.max_project_buckets, now);
+                        match entry.paused_until {
                             Some(until) if now < until => until.saturating_duration_since(now),
                             _ => {
                                 entry.paused_until = None;
                                 Self::take(entry, now, self.burst, self.refill_per_sec)
                                     .unwrap_or(Duration::ZERO)
                             }
-                        },
-                    },
+                        }
+                    }
                 };
                 global.max(gated)
             };
@@ -733,6 +792,65 @@ impl NoiteSendGate {
                 return;
             }
             tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// The bucket for `key`, creating a per-project one on first use. A
+    /// fresh bucket starts full: the server's window would have
+    /// replenished it while we were away. Creation prunes idle buckets
+    /// past [`SEND_BUCKET_IDLE_TTL`] and then, still over
+    /// [`SEND_MAX_PROJECT_BUCKETS`], evicts the stalest idle (never a
+    /// live pause: a parked project keeps its pause).
+    fn bucket<'a>(
+        buckets: &'a mut HashMap<GateKey, ClassState>,
+        key: &GateKey,
+        max_project_buckets: usize,
+        now: Instant,
+    ) -> &'a mut ClassState {
+        if !buckets.contains_key(key) {
+            Self::make_room(buckets, max_project_buckets, now);
+            buckets.insert(
+                key.clone(),
+                ClassState {
+                    tokens: f64::INFINITY,
+                    last: now,
+                    paused_until: None,
+                },
+            );
+        }
+        buckets.get_mut(key).expect("just inserted")
+    }
+
+    /// Drop idle buckets (no live pause, quiet past the TTL); if still
+    /// over budget, evict the stalest idle one, preferring to keep every
+    /// live pause. Only called when a new per-project bucket arrives, so
+    /// the global grants bucket and hot projects are never touched.
+    fn make_room(
+        buckets: &mut HashMap<GateKey, ClassState>,
+        max_project_buckets: usize,
+        now: Instant,
+    ) {
+        let live = |entry: &ClassState| entry.paused_until.is_some_and(|until| now < until);
+        buckets.retain(|key, entry| {
+            key.project.is_none() || live(entry) || now - entry.last < SEND_BUCKET_IDLE_TTL
+        });
+        let mut projects = buckets.keys().filter(|k| k.project.is_some()).count();
+        while projects >= max_project_buckets {
+            let victim = buckets
+                .iter()
+                .filter(|(key, entry)| key.project.is_some() && !live(entry))
+                .min_by_key(|(_, entry)| entry.last)
+                .map(|(key, _)| key.clone())
+                .or_else(|| {
+                    buckets
+                        .iter()
+                        .filter(|(key, _)| key.project.is_some())
+                        .min_by_key(|(_, entry)| entry.last)
+                        .map(|(key, _)| key.clone())
+                });
+            let Some(victim) = victim else { break };
+            buckets.remove(&victim);
+            projects -= 1;
         }
     }
 
@@ -757,18 +875,19 @@ impl NoiteSendGate {
         }
     }
 
-    /// Park `class` after a 429 (`None` parks every class: the 429 came
+    /// Park `key` after a 429 (`None` parks every bucket: the 429 came
     /// from a route no class mirrors, so every budget might be over).
     /// `secs` is the server's `Retry-After` ask, clamped to
     /// [`SEND_MAX_PAUSE`]. The furthest pause wins, so concurrent 429s
-    /// extend rather than shorten it.
-    fn note_rate_limited(&self, class: Option<GateClass>, secs: u64) {
+    /// extend rather than shorten it. A per-project 429 parks only its
+    /// (class, project): other projects keep flowing.
+    fn note_rate_limited(&self, key: Option<GateKey>, secs: u64) {
         let until = Instant::now() + Duration::from_secs(secs.clamp(1, SEND_MAX_PAUSE.as_secs()));
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let longer = |prev: Option<Instant>| prev.map_or(until, |p| p.max(until));
-        match class {
-            Some(class) => {
-                if let Some(entry) = state.classes.get_mut(&class) {
+        match &key {
+            Some(key) => {
+                if let Some(entry) = state.buckets.get_mut(key) {
                     entry.paused_until = Some(longer(entry.paused_until));
                 }
             }
@@ -780,7 +899,7 @@ impl NoiteSendGate {
 }
 
 /// The only way to send to Noite's API: `send` draws from the request's
-/// own [`GateClass`] bucket in the shared [`NoiteSendGate`]. Call sites
+/// own [`GateKey`] bucket in the shared [`NoiteSendGate`]. Call sites
 /// read like reqwest
 /// (`client.get(..).bearer_auth(..).json(..).send()`); only the `send` at
 /// the end is gated.
@@ -824,12 +943,12 @@ impl GatedClient {
     }
 }
 
-/// A reqwest builder that draws from its route class's bucket on `send`.
-/// The class comes from the request's own path ([`GateClass::classify`]),
-/// never from the call site. Only the combinators the platform uses are
-/// forwarded; anything else goes through [`NoitePlatform::http`] on the
-/// raw client (tests and the unauthenticated presigned downloads, which
-/// are not Noite API traffic).
+/// A reqwest builder that draws from its route's bucket on `send`. The key
+/// comes from the request's own path ([`GateClass::route`]), never from
+/// the call site. Only the combinators the platform uses are forwarded;
+/// anything else goes through [`NoitePlatform::http`] on the raw client
+/// (tests and the unauthenticated presigned downloads, which are not
+/// Noite API traffic).
 pub(crate) struct GatedRequestBuilder {
     inner: reqwest::RequestBuilder,
     gate: Arc<NoiteSendGate>,
@@ -892,26 +1011,26 @@ impl GatedRequestBuilder {
         }
     }
 
-    /// Classify the request by its own method and route, draw from that
-    /// class's bucket (ungated routes never wait), then send. The error
-    /// is reqwest's own, like the call sites had; the class rides along
-    /// for [`NoitePlatform::check`].
+    /// Resolve the request's bucket by its own method and route, draw from
+    /// that bucket (ungated routes never wait), then send. The error is
+    /// reqwest's own, like the call sites had; the key rides along for
+    /// [`NoitePlatform::check`].
     pub(crate) async fn send(self) -> Result<GatedResponse, reqwest::Error> {
         let req = self.inner.build()?;
-        let class = GateClass::classify(req.method(), req.url().path());
-        self.gate.acquire(class).await;
+        let key = GateClass::route(req.method(), req.url().path());
+        self.gate.acquire(key.clone()).await;
         let response = self.client.execute(req).await?;
-        Ok(GatedResponse { response, class })
+        Ok(GatedResponse { response, key })
     }
 }
 
-/// A sent response with the [`GateClass`] its request drew from, so
-/// [`NoitePlatform::check`] pauses exactly the class a 429 came from.
+/// A sent response with the [`GateKey`] its request drew from, so
+/// [`NoitePlatform::check`] parks exactly the bucket a 429 came from.
 /// Derefs to the response for status/headers reads; bodies decode after
 /// [`NoitePlatform::check`] unwraps it back to a plain response.
 pub(crate) struct GatedResponse {
     response: reqwest::Response,
-    class: Option<GateClass>,
+    key: Option<GateKey>,
 }
 
 impl std::ops::Deref for GatedResponse {
@@ -1049,8 +1168,8 @@ impl NoitePlatform {
         &self.client
     }
 
-    /// `check_ok` plus the per-class 429 brake: the response carries the
-    /// class its request drew from, and only that class pauses (the
+    /// `check_ok` plus the per-bucket 429 brake: the response carries the
+    /// key its request drew from, and only that bucket pauses (the
     /// server's `Retry-After` ask, else a short default). A 429 from a
     /// route no class mirrors parks everything rather than guessing.
     /// Presigned-download responses keep the free `check_ok`: R2 429s
@@ -1059,7 +1178,7 @@ impl NoitePlatform {
         &self,
         res: GatedResponse,
     ) -> Result<reqwest::Response, PlatformError> {
-        let class = res.class;
+        let key = res.key;
         let out = check_ok(res.response).await;
         if let Err(PlatformError::Api {
             status: 429,
@@ -1068,7 +1187,7 @@ impl NoitePlatform {
         }) = &out
         {
             self.client.gate.note_rate_limited(
-                class,
+                key,
                 retry_after_secs.unwrap_or(SEND_DEFAULT_PAUSE.as_secs()),
             );
         }
@@ -4176,6 +4295,8 @@ mod tests {
     /// critical section at once, no matter the scheduling. The refill
     /// (2/s) keeps the test to ~1.5 s; the 100 ms holds need a >400 ms
     /// scheduling stall to overlap a third task, so the bound is stable.
+    /// All five draw from one project's bucket: per-project keys still
+    /// bound same-project concurrency.
     #[tokio::test]
     async fn send_gate_burst_bounds_concurrent_callers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4186,7 +4307,7 @@ mod tests {
         for _ in 0..5 {
             let (gate, live, peak) = (gate.clone(), live.clone(), peak.clone());
             handles.push(tokio::spawn(async move {
-                gate.acquire(Some(GateClass::Commits)).await;
+                gate.acquire(Some(GateKey::commits("p"))).await;
                 let n = live.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(n, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4218,6 +4339,25 @@ mod tests {
             GateClass::classify(&post, "/api/v1/projects/p-1/builds"),
             Some(Builds)
         );
+        // The route names the project for the per-project classes; grants
+        // stay global.
+        assert_eq!(
+            GateClass::route(&post, "/api/v1/grants"),
+            Some(GateKey::grants())
+        );
+        assert_eq!(
+            GateClass::route(&post, "/api/v1/projects/p-1/commits"),
+            Some(GateKey::commits("p-1"))
+        );
+        assert_eq!(
+            GateClass::route(&post, "/api/v1/projects/p-1/archives"),
+            Some(GateKey::commits("p-1"))
+        );
+        assert_eq!(
+            GateClass::route(&post, "/api/v1/projects/p-1/builds"),
+            Some(GateKey::builds("p-1"))
+        );
+        assert_eq!(GateClass::route(&get, "/api/v1/grants"), None);
         // A future GET twin on any gated shape stays ungated.
         for twin in [
             "/api/v1/grants",
@@ -4250,33 +4390,40 @@ mod tests {
         }
     }
 
-    /// A drained commit bucket never delays reads: ungated traffic skips
-    /// the class budgets entirely, and other classes keep their own.
-    /// Blocking is asserted with timeouts (deterministic: a blocked
-    /// acquire cannot complete, however slow CI is); the instant ones are
-    /// bounded generously instead of asserting exact zeros.
+    /// A drained commit bucket never delays reads — or other projects:
+    /// ungated traffic skips the class budgets entirely, other classes
+    /// keep their own, and commits to project B never wait on project A's
+    /// spent bucket. Blocking is asserted with timeouts (deterministic: a
+    /// blocked acquire cannot complete, however slow CI is); the instant
+    /// ones are bounded generously instead of asserting exact zeros.
     #[tokio::test]
     async fn reads_ignore_an_exhausted_commit_bucket() {
         let gate = NoiteSendGate::with_budget(1, 0.000_1);
-        // Spend the single commit token (refill takes ~3 h).
-        gate.acquire(Some(GateClass::Commits)).await;
-        // Reads and other classes still pass immediately.
-        for class in [None, Some(GateClass::Builds), Some(GateClass::Grants)] {
-            tokio::time::timeout(Duration::from_secs(5), gate.acquire(class))
+        // Spend project A's single commit token (refill takes ~3 h).
+        gate.acquire(Some(GateKey::commits("a"))).await;
+        // Reads, other classes and other projects still pass immediately.
+        for key in [
+            None,
+            Some(GateKey::builds("a")),
+            Some(GateKey::grants()),
+            Some(GateKey::commits("b")),
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), gate.acquire(key))
                 .await
                 .expect("ungated traffic must not queue behind commits")
         }
-        // The drained class stays parked.
+        // The drained bucket stays parked.
         tokio::time::timeout(
             Duration::from_millis(300),
-            gate.acquire(Some(GateClass::Commits)),
+            gate.acquire(Some(GateKey::commits("a"))),
         )
         .await
         .expect_err("an exhausted commit bucket must block");
     }
 
-    /// A 429 on a commit route pauses only the commit class: reads keep
-    /// flowing while commits wait out the server's `Retry-After` ask.
+    /// A 429 on a commit route pauses only that project's commit bucket:
+    /// reads keep flowing while that project's commits wait out the
+    /// server's `Retry-After` ask, and other projects never notice.
     #[tokio::test]
     async fn commit_class_429_pauses_only_commits() {
         use axum::http::{HeaderMap, StatusCode};
@@ -4316,16 +4463,66 @@ mod tests {
             ),
             "unexpected error: {err:#}"
         );
-        // Reads (and other classes) never notice; commits stay parked.
+        // Reads (and other classes) never notice; the parked project's
+        // commits stay parked while another project's flow straight
+        // through: the 429 keyed only its (class, project).
         tokio::time::timeout(Duration::from_secs(5), noche.client.gate.acquire(None))
             .await
             .expect("reads must not wait on a commit-class 429");
         tokio::time::timeout(
+            Duration::from_secs(5),
+            noche.client.gate.acquire(Some(GateKey::commits("other"))),
+        )
+        .await
+        .expect("another project's commits must not wait on this 429");
+        tokio::time::timeout(
             Duration::from_millis(300),
-            noche.client.gate.acquire(Some(GateClass::Commits)),
+            noche.client.gate.acquire(Some(GateKey::commits("p"))),
         )
         .await
         .expect_err("commits must wait out their 429");
+    }
+
+    /// The per-project map is bounded: past the cap the stalest idle
+    /// bucket is evicted, so a fresh project re-enters with a full burst
+    /// while hot buckets keep their state. A live 429 pause is never
+    /// evicted for an idle bucket.
+    #[tokio::test]
+    async fn project_buckets_evict_stalest_idle_first() {
+        let gate = NoiteSendGate::with_limits(1, 0.000_1, 2);
+        // Spend A and B (refill takes ~3 h); the sleeps separate their
+        // idle stamps so the stalest victim is deterministic.
+        gate.acquire(Some(GateKey::commits("a"))).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        gate.acquire(Some(GateKey::commits("b"))).await;
+        // C arrives over the cap of 2: A, stalest and idle, is evicted
+        // while B and C keep their spent state.
+        gate.acquire(Some(GateKey::commits("c"))).await;
+        for spent in ["b", "c"] {
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                gate.acquire(Some(GateKey::commits(spent))),
+            )
+            .await
+            .expect_err("hot buckets must keep their spent state");
+        }
+        // The evicted project re-enters with a full burst (re-inserting
+        // it evicts a hot bucket in turn, so no project asserts follow —
+        // only the global grants one, which is never a victim).
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gate.acquire(Some(GateKey::commits("a"))),
+        )
+        .await
+        .expect("an evicted bucket must re-enter fresh");
+        // The grants bucket is global, never a victim: it still holds its
+        // single token.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            gate.acquire(Some(GateKey::grants())),
+        )
+        .await
+        .expect("the global grants bucket must survive eviction");
     }
 
     /// A 429 from a route no class mirrors parks everything rather than
@@ -4368,10 +4565,10 @@ mod tests {
             ),
             "unexpected error: {err:#}"
         );
-        for class in [None, Some(GateClass::Commits)] {
-            tokio::time::timeout(Duration::from_millis(300), noche.client.gate.acquire(class))
+        for key in [None, Some(GateKey::commits("p"))] {
+            tokio::time::timeout(Duration::from_millis(300), noche.client.gate.acquire(key))
                 .await
-                .expect_err("an unclassified 429 must park every class");
+                .expect_err("an unclassified 429 must park every bucket");
         }
     }
 
