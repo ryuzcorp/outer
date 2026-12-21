@@ -1,6 +1,6 @@
 //! Console and MCP operations on the app's production telemetry.
 
-use super::{data, noite, NoitePlatform, Platform, PlatformError};
+use super::{data, NoitePlatform, Platform, PlatformError};
 use crate::{apps::App, mcp::McpState};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -232,7 +232,7 @@ async fn read_path<T: serde::de::DeserializeOwned>(
         .send()
         .await
         .map_err(|error| PlatformError::Transport(error.without_url().to_string()))?;
-    let bytes = data::read_bounded(noite::check_ok(response).await?, 8 * 1024 * 1024, what).await?;
+    let bytes = data::read_bounded(client.check(response).await?, 8 * 1024 * 1024, what).await?;
     serde_json::from_slice(&bytes).map_err(|_| PlatformError::Transport(format!("invalid {what}")))
 }
 
@@ -616,7 +616,7 @@ pub(crate) async fn triage(
         .send()
         .await
         .map_err(|error| PlatformError::Transport(error.without_url().to_string()))?;
-    let bytes = data::read_bounded(noite::check_ok(response).await?, 1024, "triage result").await?;
+    let bytes = data::read_bounded(client.check(response).await?, 1024, "triage result").await?;
     let result: TriageResult = serde_json::from_slice(&bytes)
         .map_err(|_| PlatformError::Transport("invalid triage result".into()))?;
     Ok(result.updated)

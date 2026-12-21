@@ -71,7 +71,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use super::noite::{check_ok, trim_transport, NoitePlatform};
+use super::noite::{trim_transport, NoitePlatform};
 
 const DEFAULT_LIMIT: usize = 1000;
 const MAX_PAGES_PER_TICK: usize = 8;
@@ -380,7 +380,8 @@ async fn fetch_page(
         .send()
         .await
         .map_err(|err| anyhow::anyhow!("usage feed request failed: {}", trim_transport(&err)))?;
-    let res = check_ok(res)
+    let res = noite
+        .check(res)
         .await
         .map_err(|err| anyhow::anyhow!("usage feed refused: {err:#}"))?;
     res.json()

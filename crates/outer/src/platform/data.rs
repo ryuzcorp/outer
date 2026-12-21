@@ -162,7 +162,7 @@ async fn get(
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-    super::noite::check_ok(res).await
+    noite.check(res).await
 }
 
 /// One action-specific `Idempotency-Key` for a mutating call (§4.2). Noite's
@@ -196,7 +196,7 @@ async fn post_json<B: Serialize>(
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-    super::noite::check_ok(res).await
+    noite.check(res).await
 }
 
 async fn post_empty(
@@ -216,7 +216,7 @@ async fn post_empty(
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-    super::noite::check_ok(res).await
+    noite.check(res).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,7 +250,7 @@ async fn put_bytes(
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-    super::noite::check_ok(res).await
+    noite.check(res).await
 }
 
 async fn get_bytes(
@@ -273,7 +273,7 @@ async fn get_bytes(
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-    let res = super::noite::check_ok(res).await?;
+    let res = noite.check(res).await?;
     let content_type = res
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1002,7 +1002,7 @@ pub async fn snapshot_delete(
         .send()
         .await
         .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-    super::noite::check_ok(res).await?;
+    noite.check(res).await?;
     Ok(())
 }
 

@@ -592,13 +592,244 @@ fn seed_tree<'a>(
     })
 }
 
+/// Sustained Noite send rate: under the 60/min per-principal gates Noite
+/// enforces on grant mint, commit mutation and build admission
+/// (`GRANT_MINT_LIMITER`, `COMMIT_MUTATION_LIMITER` and
+/// `BUILD_ADMISSION_LIMITER`: 60 requests per 60 s window per principal).
+/// One shared bucket for all `/api/v1` traffic keeps every gate under
+/// budget no matter how the sweeps fan out; the burst covers interactive
+/// use and the boot scan paces itself here instead of in each loop.
+const SEND_REFILL_PER_SEC: f64 = 0.9;
+/// Burst a quiet client may spend at once (interactive commits, a small
+/// sweep); sustained traffic then paces at [`SEND_REFILL_PER_SEC`].
+const SEND_BURST: u32 = 20;
+/// Longest a server `Retry-After` can pause the whole client: one rogue
+/// header cannot park every sweep past two intervals.
+const SEND_MAX_PAUSE: Duration = Duration::from_secs(60);
+/// Pause when a 429 carried no `Retry-After` ask.
+const SEND_DEFAULT_PAUSE: Duration = Duration::from_secs(2);
+
+/// Client-side limiter for one [`NoitePlatform`]: a token bucket shared by
+/// every `/api/v1` send plus a global pause the whole client honors after
+/// a 429. `Clone` shares it (every settings adapter and sweep holds a
+/// clone), so concurrent sweeps draw from the same bucket and one 429
+/// stills them all.
+#[derive(Debug)]
+pub(crate) struct NoiteSendGate {
+    state: std::sync::Mutex<GateState>,
+    burst: u32,
+    refill_per_sec: f64,
+}
+
+#[derive(Debug)]
+struct GateState {
+    tokens: f64,
+    last: Instant,
+    paused_until: Option<Instant>,
+}
+
+impl NoiteSendGate {
+    fn production() -> Self {
+        Self::with_budget(SEND_BURST, SEND_REFILL_PER_SEC)
+    }
+
+    fn with_budget(burst: u32, refill_per_sec: f64) -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                tokens: burst as f64,
+                last: Instant::now(),
+                paused_until: None,
+            }),
+            burst,
+            refill_per_sec,
+        }
+    }
+
+    /// Wait until one request may go: past any 429 pause, then past the
+    /// next token. A poisoned lock fails open (the bound is a politeness
+    /// backstop, not an auth decision).
+    async fn acquire(&self) {
+        loop {
+            let wait = {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let now = Instant::now();
+                if let Some(until) = state.paused_until {
+                    if now < until {
+                        until.saturating_duration_since(now)
+                    } else {
+                        state.paused_until = None;
+                        Self::take(&mut state, now, self.burst, self.refill_per_sec)
+                            .unwrap_or(Duration::ZERO)
+                    }
+                } else {
+                    Self::take(&mut state, now, self.burst, self.refill_per_sec)
+                        .unwrap_or(Duration::ZERO)
+                }
+            };
+            if wait.is_zero() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Take a token when one is banked; else how long until the next
+    /// refill mints one.
+    fn take(
+        state: &mut GateState,
+        now: Instant,
+        burst: u32,
+        refill_per_sec: f64,
+    ) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
+        state.tokens = (state.tokens + elapsed * refill_per_sec).min(burst as f64);
+        state.last = now;
+        if state.tokens >= 1.0 {
+            state.tokens -= 1.0;
+            None
+        } else {
+            Some(Duration::from_secs_f64(
+                (1.0 - state.tokens) / refill_per_sec,
+            ))
+        }
+    }
+
+    /// Park the whole client after a 429: `secs` is the server's
+    /// `Retry-After` ask, clamped to [`SEND_MAX_PAUSE`]. The furthest
+    /// pause wins, so concurrent 429s extend rather than shorten it.
+    fn note_rate_limited(&self, secs: u64) {
+        let until = Instant::now() + Duration::from_secs(secs.clamp(1, SEND_MAX_PAUSE.as_secs()));
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.paused_until = Some(state.paused_until.map_or(until, |prev| prev.max(until)));
+    }
+
+    #[cfg(test)]
+    fn paused_until(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .paused_until
+    }
+}
+
+/// The only way to send to Noite's API: every method on it draws from the
+/// shared [`NoiteSendGate`] before the request goes out. Call sites read
+/// like reqwest (`client.get(..).bearer_auth(..).json(..).send()`); only
+/// the `send` at the end is gated.
+#[derive(Debug, Clone)]
+pub(crate) struct GatedClient {
+    inner: reqwest::Client,
+    gate: Arc<NoiteSendGate>,
+}
+
+impl GatedClient {
+    fn new(inner: reqwest::Client, gate: Arc<NoiteSendGate>) -> Self {
+        Self { inner, gate }
+    }
+
+    pub(crate) fn get<U: reqwest::IntoUrl>(&self, url: U) -> GatedRequestBuilder {
+        self.request(reqwest::Method::GET, url)
+    }
+
+    pub(crate) fn post<U: reqwest::IntoUrl>(&self, url: U) -> GatedRequestBuilder {
+        self.request(reqwest::Method::POST, url)
+    }
+
+    pub(crate) fn put<U: reqwest::IntoUrl>(&self, url: U) -> GatedRequestBuilder {
+        self.request(reqwest::Method::PUT, url)
+    }
+
+    pub(crate) fn patch<U: reqwest::IntoUrl>(&self, url: U) -> GatedRequestBuilder {
+        self.request(reqwest::Method::PATCH, url)
+    }
+
+    pub(crate) fn delete<U: reqwest::IntoUrl>(&self, url: U) -> GatedRequestBuilder {
+        self.request(reqwest::Method::DELETE, url)
+    }
+
+    fn request<U: reqwest::IntoUrl>(&self, method: reqwest::Method, url: U) -> GatedRequestBuilder {
+        GatedRequestBuilder {
+            inner: self.inner.request(method, url),
+            gate: self.gate.clone(),
+        }
+    }
+}
+
+/// A reqwest builder that draws from the shared send gate on `send`.
+/// Only the combinators the platform uses are forwarded; anything else
+/// goes through [`NoitePlatform::http`] on the raw client (tests and the
+/// unauthenticated presigned downloads, which are not Noite API traffic).
+pub(crate) struct GatedRequestBuilder {
+    inner: reqwest::RequestBuilder,
+    gate: Arc<NoiteSendGate>,
+}
+
+impl GatedRequestBuilder {
+    pub(crate) fn bearer_auth<T>(self, token: T) -> Self
+    where
+        T: std::fmt::Display,
+    {
+        Self {
+            inner: self.inner.bearer_auth(token),
+            gate: self.gate,
+        }
+    }
+
+    pub(crate) fn json<T>(self, json: &T) -> Self
+    where
+        T: serde::Serialize + ?Sized,
+    {
+        Self {
+            inner: self.inner.json(json),
+            gate: self.gate,
+        }
+    }
+
+    pub(crate) fn header<K, V>(self, key: K, value: V) -> Self
+    where
+        reqwest::header::HeaderName: TryFrom<K>,
+        <reqwest::header::HeaderName as TryFrom<K>>::Error: Into<http::Error>,
+        reqwest::header::HeaderValue: TryFrom<V>,
+        <reqwest::header::HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
+    {
+        Self {
+            inner: self.inner.header(key, value),
+            gate: self.gate,
+        }
+    }
+
+    pub(crate) fn timeout(self, timeout: Duration) -> Self {
+        Self {
+            inner: self.inner.timeout(timeout),
+            gate: self.gate,
+        }
+    }
+
+    pub(crate) fn body<T>(self, body: T) -> Self
+    where
+        T: Into<reqwest::Body>,
+    {
+        Self {
+            inner: self.inner.body(body),
+            gate: self.gate,
+        }
+    }
+
+    /// Draw from the shared bucket (waiting past any 429 pause first),
+    /// then send. The error is reqwest's own, like the call sites had.
+    pub(crate) async fn send(self) -> Result<reqwest::Response, reqwest::Error> {
+        self.gate.acquire().await;
+        self.inner.send().await
+    }
+}
+
 /// The hosted Noite client: loopback `/api/v1` with the service grant.
 /// Build once from [`crate::config::NoiteConfig`]; share by reference.
-/// Clone shares the grant cache and the per-key mint locks (one mint budget
-/// per client).
+/// Clone shares the grant cache, the per-key mint locks and the send gate
+/// (one mint budget and one send budget per client).
 #[derive(Clone)]
 pub struct NoitePlatform {
-    pub(crate) client: reqwest::Client,
+    pub(crate) client: GatedClient,
     pub(crate) api_base: String,
     pub(crate) service_bearer: String,
     /// Expected origin for presigned snapshot downloads (Noite's
@@ -675,6 +906,7 @@ impl NoitePlatform {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| anyhow::anyhow!("building the noite client: {err:#}"))?;
+        let gate = Arc::new(NoiteSendGate::production());
         let object_endpoint = match &cfg.object_endpoint {
             Some(raw) => Some(
                 reqwest::Url::parse(raw)
@@ -683,7 +915,7 @@ impl NoitePlatform {
             None => None,
         };
         Ok(Self {
-            client,
+            client: GatedClient::new(client, gate),
             api_base: cfg.api_base.trim_end_matches('/').to_string(),
             service_bearer: bearer,
             object_endpoint,
@@ -698,10 +930,13 @@ impl NoitePlatform {
     pub fn for_tests(api_base: &str) -> Self {
         Self {
             // Same no-redirect posture as production.
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("test noite client"),
+            client: GatedClient::new(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("test noite client"),
+                Arc::new(NoiteSendGate::production()),
+            ),
             api_base: api_base.trim_end_matches('/').to_string(),
             service_bearer: "outer-test-bearer".to_string(),
             object_endpoint: None,
@@ -717,10 +952,35 @@ impl NoitePlatform {
         &self.api_base
     }
 
-    /// The shared reqwest client (30 s timeout, redirects disabled: the
-    /// loopback service grant must never follow a 3xx off-host).
-    pub(crate) fn http(&self) -> &reqwest::Client {
+    /// The shared gated client (30 s timeout, redirects disabled: the
+    /// loopback service grant must never follow a 3xx off-host). Every
+    /// send draws from the shared bucket; tests use this too, so stub
+    /// traffic shapes like production.
+    pub(crate) fn http(&self) -> &GatedClient {
         &self.client
+    }
+
+    /// `check_ok` plus the global 429 brake: a rate-limited answer pauses
+    /// the whole client (the server's `Retry-After` ask, else a short
+    /// default), so every sweep stills instead of hammering through the
+    /// same limiter window. Presigned-download responses keep the free
+    /// `check_ok`: R2 429s must not park Noite traffic.
+    pub(crate) async fn check(
+        &self,
+        res: reqwest::Response,
+    ) -> Result<reqwest::Response, PlatformError> {
+        let out = check_ok(res).await;
+        if let Err(PlatformError::Api {
+            status: 429,
+            retry_after_secs,
+            ..
+        }) = &out
+        {
+            self.client
+                .gate
+                .note_rate_limited(retry_after_secs.unwrap_or(SEND_DEFAULT_PAUSE.as_secs()));
+        }
+        out
     }
 
     /// A presigned download URL validated against the configured object
@@ -782,7 +1042,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        check_ok(res).await?;
+        self.check(res).await?;
         Ok(())
     }
 
@@ -819,7 +1079,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let project: NoiteProject = res
             .json()
             .await
@@ -890,7 +1150,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        check_ok(res).await?;
+        self.check(res).await?;
         Ok(())
     }
 
@@ -915,7 +1175,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         res.json()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))
@@ -935,7 +1195,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let project: NoiteProject = res
             .json()
             .await
@@ -957,7 +1217,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let page: ProjectPage = res
             .json()
             .await
@@ -989,7 +1249,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let minted: MintedGrant = res
             .json()
             .await
@@ -1053,7 +1313,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         res.json()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))
@@ -1125,7 +1385,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         res.json()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))
@@ -1514,7 +1774,7 @@ impl Platform for NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let project: NoiteProject = res
             .json()
             .await
@@ -1559,7 +1819,7 @@ impl Platform for NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        check_ok(res).await?;
+        self.check(res).await?;
         // The project is gone; drop every mint lock keyed to it so a long
         // run never keeps stale project locks around.
         self.key_locks
@@ -1732,7 +1992,7 @@ impl Platform for NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let found: NoiteSearch = res
             .json()
             .await
@@ -1890,7 +2150,7 @@ impl Platform for NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.check(res).await?;
         let archived: NoiteArchive = res
             .json()
             .await
@@ -2500,7 +2760,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        match check_ok(res).await {
+        match self.check(res).await {
             Ok(_) => Ok(()),
             Err(err) if err.is_not_found() => Ok(()),
             Err(err) => Err(err),
@@ -2592,7 +2852,7 @@ impl NoitePlatform {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        match check_ok(res).await {
+        match self.check(res).await {
             Ok(_) => Ok(()),
             Err(err) if err.is_not_found() => Ok(()),
             Err(err) => Err(err),
@@ -3799,6 +4059,88 @@ mod tests {
             grants.iter().any(|grant| grant.project_id == "p-1"
                 && grant.scopes == vec!["project:read".to_string()]),
             "archive must mint project:read: {grants:?}"
+        );
+    }
+
+    /// Five tasks against a burst-2 gate: at most two hold the critical
+    /// section at once, no matter the scheduling. The refill (2/s) keeps
+    /// the test to ~1.5 s; the 100 ms holds need a >400 ms scheduling
+    /// stall to overlap a third task, so the bound is stable.
+    #[tokio::test]
+    async fn send_gate_burst_bounds_concurrent_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(NoiteSendGate::with_budget(2, 2.0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let (gate, live, peak) = (gate.clone(), live.clone(), peak.clone());
+            handles.push(tokio::spawn(async move {
+                gate.acquire().await;
+                let n = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(n, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                live.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+    }
+
+    /// One 429 through the gated check parks the whole client on the
+    /// server's `Retry-After` ask: later callers wait it out even though
+    /// they never saw the 429 themselves.
+    #[tokio::test]
+    async fn rate_limited_answer_pauses_all_callers() {
+        use axum::http::{HeaderMap, StatusCode};
+        let app = axum::Router::new().fallback(|| async {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::RETRY_AFTER, "2".parse().unwrap());
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                "{\"code\":\"rate_limited\",\"message\":\"slow down\"}",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let noche = NoitePlatform::for_tests(&format!("http://{addr}"));
+        let res = noche
+            .http()
+            .get(format!("http://{addr}/api/v1/projects/p/labels"))
+            .send()
+            .await
+            .unwrap();
+        let err = noche.check(res).await.unwrap_err();
+        server.abort();
+        assert!(
+            matches!(
+                err,
+                PlatformError::Api {
+                    status: 429,
+                    retry_after_secs: Some(2),
+                    ..
+                }
+            ),
+            "unexpected error: {err:#}"
+        );
+        let until = noche
+            .client
+            .gate
+            .paused_until()
+            .expect("a 429 pauses the client");
+        assert!(until > Instant::now() + Duration::from_secs(1));
+        // A caller that never saw the 429 still waits out the ask.
+        // (One-sided: slow CI only grows the elapsed.)
+        let started = Instant::now();
+        noche.client.gate.acquire().await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(1900),
+            "acquire returned after only {:?}",
+            started.elapsed()
         );
     }
 

@@ -89,7 +89,7 @@ use crate::apps::domains::{DomainView, TxtRecord};
 use crate::apps::{App, Visibility};
 use crate::mcp::McpState;
 
-use super::noite::{check_ok, trim_transport, NoitePlatform};
+use super::noite::{trim_transport, GatedRequestBuilder, NoitePlatform};
 use super::{Platform, PlatformError, ProjectRef};
 
 /// The TXT label Noite's direct-Caddy verifier reads
@@ -520,13 +520,13 @@ impl NoiteSettings {
     /// Send one request and decode its JSON body.
     async fn send_json<T: DeserializeOwned>(
         &self,
-        req: reqwest::RequestBuilder,
+        req: GatedRequestBuilder,
     ) -> Result<T, PlatformError> {
         let res = req
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.client.check(res).await?;
         res.json()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))
@@ -646,7 +646,7 @@ impl NoiteSettings {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        check_ok(res).await?;
+        self.client.check(res).await?;
         Ok(())
     }
 
@@ -808,7 +808,7 @@ impl NoiteSettings {
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
-        let res = check_ok(res).await?;
+        let res = self.client.check(res).await?;
         let rows: Vec<DomainWire> = res
             .json()
             .await
