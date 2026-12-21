@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    authed, change_limit, changes_used_today, check_rev, internal, latest_deploy, ok,
-    resets_at_utc, visible_app, Ctx,
+    authed, change_limit, changes_used_today, check_rev, internal, ok, resets_at_utc, visible_app,
+    Ctx,
 };
 use crate::mcp::error::ToolError;
 
@@ -856,21 +856,38 @@ pub async fn open_app_impl(input: OpenAppInput, ctx: &Ctx<'_>) -> Result<Value, 
         None => Value::Null,
     };
 
-    let deploy = match latest_deploy(&ctx.state.pool, &app.id).await? {
-        Some(row) => json!({
-            "status": row.status,
+    // The newest hosted production attempt (attempt id, sha, status); a
+    // Noite failure fails the call, like every other hosted read here.
+    let deploy = match crate::platform::latest_attempt_for(ctx.state, &app, false, "mcp:open_app")
+        .await
+        .map_err(super::platform_err)?
+    {
+        Some(info) => json!({
+            "status": info.status,
             "url": ctx.state.app_url(&app.slug),
-            "sha": row.sha,
+            "sha": info.sha,
+            "deploy_id": info.deploy_id,
         }),
         None => Value::Null,
     };
-    let errors_open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND status = 'open'",
-    )
-    .bind(&app.id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .map_err(internal)?;
+    // Hosted apps group their errors on Noite: the local `error_issue`
+    // table is native legacy, always empty for them, so report the same
+    // open total the console Errors view and `app_errors` show.
+    let errors_open: i64 = match crate::platform::data::backend(ctx.state, &app)
+        .map_err(super::platform_err)?
+    {
+        Some(backend) => crate::platform::observe::overview(&backend, None, None, "mcp:open_app")
+            .await
+            .map_err(super::platform_err)?
+            .open_count(),
+        None => sqlx::query_scalar(
+            "SELECT COUNT(*) FROM error_issue WHERE app_id = ?1 AND status = 'open'",
+        )
+        .bind(&app.id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .map_err(internal)?,
+    };
 
     let caller = authed(ctx)?;
     let plan = super::plan_of(&ctx.state.pool, &caller.account_id).await?;

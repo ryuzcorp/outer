@@ -825,12 +825,6 @@ impl Config {
                 5 * 1024 * 1024 * 1024,
                 &mut problems,
             ),
-            deploy_queue_depth: parse_num(
-                get("OUTER_OPS_QUEUE_DEPTH"),
-                "OUTER_OPS_QUEUE_DEPTH",
-                50,
-                &mut problems,
-            ),
             jev_outage: Duration::from_secs(parse_num(
                 get("OUTER_OPS_JEV_OUTAGE_S"),
                 "OUTER_OPS_JEV_OUTAGE_S",
@@ -1260,12 +1254,6 @@ impl Config {
             problems.push(format!(
                 "OUTER_OPS_DISK_FREE_PCT={} is not a percent; it must be 1-100",
                 self.ops.disk_free_pct
-            ));
-        }
-        if self.ops.deploy_queue_depth < 1 {
-            problems.push(format!(
-                "OUTER_OPS_QUEUE_DEPTH={} would page on an empty queue; it must be at least 1",
-                self.ops.deploy_queue_depth
             ));
         }
         if self.ops.jev_outage < Duration::from_secs(60) {

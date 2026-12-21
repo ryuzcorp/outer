@@ -30,7 +30,6 @@ use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
 
 use super::{guard, nostore_json, ok_json};
 use crate::mcp::McpState;
@@ -68,17 +67,18 @@ async fn app_ctx(
 }
 
 /// The latest successfully deployed sha, or `None` when nothing ever
-/// succeeded. The tree and file views fall back to it; the UI labels it
-/// "live" and compares against it.
-async fn live_sha(pool: &SqlitePool, app_id: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT sha FROM deploy WHERE app_id = ?1 AND status = 'success' \
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(app_id)
-    .fetch_optional(pool)
-    .await
-    .unwrap_or(None)
+/// succeeded (or Noite is unreachable — the tree and file views fall back
+/// to it the same way). The UI labels it "live" and compares against it.
+async fn live_sha(mcp: &McpState, app: &crate::apps::App) -> Option<String> {
+    let backend = crate::platform::data::backend(mcp, app).ok()??;
+    backend
+        .0
+        .deployments_for(&backend.1, false, 100, "console:live_sha")
+        .await
+        .ok()?
+        .into_iter()
+        .find(|info| info.status == "success")
+        .map(|info| info.sha)
 }
 
 /// `sha` is hex before it reaches git; anything else is a 400 naming only
@@ -219,7 +219,7 @@ pub(crate) async fn tree_for(
             return nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &e.to_string());
         }
     }
-    let live = live_sha(&mcp.pool, &app.id).await;
+    let live = live_sha(mcp, app).await;
     let backend = match backend_of(mcp, app) {
         Ok(backend) => backend,
         Err(res) => return *res,
@@ -285,7 +285,7 @@ pub(crate) async fn file_for(
             return *res;
         }
     }
-    let live = live_sha(&mcp.pool, &app.id).await;
+    let live = live_sha(mcp, app).await;
     let backend = match backend_of(mcp, app) {
         Ok(backend) => backend,
         Err(res) => return *res,
@@ -411,7 +411,7 @@ pub(crate) async fn history_for(
             message,
             ..
         }) if message.contains("no commits yet") => {
-            let live = live_sha(&mcp.pool, &app.id).await;
+            let live = live_sha(mcp, app).await;
             return ok_json(json!({
                 "head": Value::Null,
                 "live_sha": live,
@@ -421,7 +421,7 @@ pub(crate) async fn history_for(
         }
         Err(e) => return *plat_err(e, "no such version"),
     };
-    let live = live_sha(&mcp.pool, &app.id).await;
+    let live = live_sha(mcp, app).await;
     ok_json(json!({
         "head": page.head,
         "live_sha": live,
@@ -707,26 +707,13 @@ mod tests {
             .await
             .unwrap()
             .sha;
-        sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, created_at, finished_at) VALUES (?, 'app-groceries', ?, 'success', ?, ?)",
-        )
-        .bind("deploy-one")
-        .bind(&c1)
-        .bind(now - 120_000)
-        .bind(now - 110_000)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, created_at, finished_at) VALUES (?, 'app-groceries', ?, 'success', ?, ?)",
-        )
-        .bind("deploy-two")
-        .bind(&c2)
-        .bind(now - 60_000)
-        .bind(now - 50_000)
-        .execute(pool)
-        .await
-        .unwrap();
+        // Hosted attempts, not local rows: the second commit is live
+        // because its attempt is the newest success.
+        let stub =
+            crate::platform::noite_stub::lookup(mcp.noite.as_ref().expect("test stub").api_base())
+                .expect("test stub");
+        stub.seed_deploy("h-groceries", &c1, "serving").await;
+        stub.seed_deploy("h-groceries", &c2, "serving").await;
         let session = create_session(pool, "acct-ana@example.com").await.unwrap();
         (format!("__Host-outer_sid={session}"), c1, c2)
     }

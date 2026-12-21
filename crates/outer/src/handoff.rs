@@ -1,22 +1,19 @@
-//! Zero-downtime release handoff (loopback flag file + deploy drain).
+//! Zero-downtime release handoff (loopback flag file + deploy gate).
 //!
-//! Releases hand a live `outer` to a newcomer with no listener blackout and
-//! no killed in-flight deploys: the newcomer binds the same port with
-//! `SO_REUSEPORT` while the old container is still serving, then the old
-//! container drains and exits. The two processes share one SQLite file and
-//! one bucket claim, so the handoff needs exactly-one-writer discipline:
+//! Releases hand a live `outer` to a newcomer with no listener blackout:
+//! the newcomer binds the same port with `SO_REUSEPORT` while the old
+//! container is still serving, then the old container marks itself
+//! draining and exits. Deploy execution lives in Noite, so an Outer
+//! restart never kills an in-flight deploy — the drain only refuses new
+//! ones. The two processes share one SQLite file and one bucket claim, so
+//! the handoff needs exactly-one-writer discipline:
 //!
 //! - [`is_active`]: true while `release.sh` holds the handoff open. A fresh
-//!   boot under an active handoff skips [`fail_interrupted`] bookkeeping
-//!   (the old process still owns its in-flight deploy rows), refuses new
-//!   deploys with a retryable error, and delays the background writers
-//!   (cron, backups, sweeps) until the flag clears. The snapshot sync and
-//!   the bucket-owner fence keep running: the newcomer claims at boot and
-//!   the old process stands down on its next tick.
-//! - [`in_flight`]: deploy rows no terminal state has claimed. The old
-//!   process waits for zero before exiting on SIGTERM, so no agent deploy
-
-//!   dies mid-release.
+//!   boot under an active handoff skips interrupted-work bookkeeping,
+//!   refuses new deploys with a retryable error, and delays the background
+//!   writers (cron, backups, sweeps) until the flag clears. The snapshot
+//!   sync and the bucket-owner fence keep running: the newcomer claims at
+//!   boot and the old process stands down on its next tick.
 //!
 //! The flag file holds the heartbeat epoch the release script refreshes
 //! while the handoff is open. A file older than [`FRESH_SECS`] reads as
@@ -111,18 +108,6 @@ pub fn is_active(data_dir: &Path) -> bool {
     false
 }
 
-/// Deploy rows no terminal state has claimed (`queued`, `building`,
-/// `reviewing`, `deploying`, or any future non-terminal state): the same
-/// predicate that closes interrupted deploys, inverted.
-pub async fn in_flight(pool: &SqlitePool) -> anyhow::Result<u64> {
-    let (count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM deploy WHERE status NOT IN ('success', 'failed', 'blocked')",
-    )
-    .fetch_one(pool)
-    .await?;
-    Ok(count.max(0) as u64)
-}
-
 /// How the handoff ended: the release script removed the flag after the old
 /// process exited (`Cleared`), or the heartbeat went stale and this process
 /// reaped it (`Stale`, likely a crashed release with the old process still
@@ -153,43 +138,23 @@ pub async fn wait_until_clear(data_dir: &std::path::Path) -> HandoffEnd {
     }
 }
 
-/// First-signal shutdown gate: mark this process draining (new deploys
-/// refuse with [`DrainRefused`]) and wait for in-flight deploys to reach a
-/// terminal row, so a release handoff — or any stop — never kills an agent
-/// deploy mid-flight. `cancel` is the second signal: a wedged deploy must
-/// not wedge the stop, so it exits the process at once (the next boot's
-/// `fail_interrupted` closes whatever is left behind).
+/// First-signal shutdown gate: mark this process draining so new deploys
+/// refuse with [`DrainRefused`]. Deploy execution lives in Noite, so there
+/// is no local in-flight work to wait for: once the flag is set the old
+/// process exits and the next boot closes whatever the release interrupted.
+/// `cancel` only controls how long the gate holds the shutdown open.
 pub async fn drain_and_wait(
-    pool: &SqlitePool,
+    _pool: &SqlitePool,
     drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cancel: impl Future<Output = ()>,
 ) {
-    let mut cancel = Box::pin(cancel);
     if let Some(drain) = drain {
         drain.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    loop {
-        match in_flight(pool).await {
-            Ok(0) => return,
-            Ok(n) => {
-                tracing::info!(n, "draining: waiting for in-flight deploys before shutdown");
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %format!("{err:#}"),
-                    "drain poll failed; shutting down anyway"
-                );
-                return;
-            }
-        }
-        tokio::select! {
-            () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-            () = &mut cancel => {
-                tracing::warn!("second shutdown signal: exiting with deploys in flight");
-                std::process::exit(1);
-            }
-        }
-    }
+    // Hold the shutdown open until the second signal (or forever, when the
+    // caller passes a pending future): the flag above is what refuses new
+    // deploys during the handoff window.
+    cancel.await;
 }
 
 #[cfg(test)]
@@ -244,38 +209,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn in_flight_counts_only_non_terminal_rows() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query(
-            "CREATE TABLE deploy (id TEXT PRIMARY KEY, app_id TEXT, sha TEXT, status TEXT, created_at INTEGER)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        for (id, status) in [
-            ("d1", "queued"),
-            ("d2", "building"),
-            ("d3", "reviewing"),
-            ("d4", "deploying"),
-            ("d5", "success"),
-            ("d6", "failed"),
-            ("d7", "blocked"),
-        ] {
-            sqlx::query("INSERT INTO deploy (id, app_id, sha, status, created_at) VALUES (?, 'app1', 'abc', ?, 0)")
-                .bind(id)
-                .bind(status)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            in_flight(&pool).await.unwrap(),
-            4,
-            "only the non-terminal rows block the handoff"
-        );
-    }
-
     /// The handoff overlap: two processes bind the same port at once, and a
     /// connection to it succeeds while both are bound.
     #[test]
@@ -320,54 +253,28 @@ mod tests {
         assert!(!path(dir.path()).exists(), "the stale flag is reaped");
     }
 
-    async fn deploy_table(pool: &SqlitePool) {
-        sqlx::query(
-            "CREATE TABLE deploy (id TEXT PRIMARY KEY, app_id TEXT, sha TEXT, status TEXT, created_at INTEGER)",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
     #[tokio::test]
-    async fn drain_waits_for_in_flight_then_returns() {
+    async fn drain_marks_draining_then_returns_with_cancel() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        deploy_table(&pool).await;
-        sqlx::query("INSERT INTO deploy (id, app_id, sha, status, created_at) VALUES ('d1', 'app1', 'abc', 'building', 0)")
-            .execute(&pool)
-            .await
-            .unwrap();
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flip = pool.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            sqlx::query("UPDATE deploy SET status = 'success' WHERE id = 'd1'")
-                .execute(&flip)
-                .await
-                .unwrap();
-        });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            drain_and_wait(&pool, Some(flag.clone()), std::future::pending()),
-        )
-        .await
-        .expect("the drain returns once the deploy lands");
+        // The cancel future resolves at once: the drain marks the process
+        // and returns without waiting on anything (deploy execution lives
+        // in Noite, so there is no local in-flight work to drain).
+        drain_and_wait(&pool, Some(flag.clone()), async {}).await;
         assert!(
             flag.load(std::sync::atomic::Ordering::SeqCst),
             "the drain marks the process so new deploys refuse"
         );
-        assert_eq!(in_flight(&pool).await.unwrap(), 0);
     }
 
     #[tokio::test]
-    async fn drain_returns_at_once_when_idle() {
+    async fn drain_holds_open_while_cancel_pends() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        deploy_table(&pool).await;
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
             drain_and_wait(&pool, None, std::future::pending()),
         )
         .await
-        .expect("an idle drain never blocks");
+        .expect_err("a pending cancel holds the shutdown open");
     }
 }

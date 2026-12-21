@@ -363,15 +363,10 @@ mod tests {
             .await
             .unwrap()
             .sha;
-        sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, created_at, finished_at) VALUES ('dep-one', 'app-groceries', ?, 'success', ?, ?)",
-        )
-        .bind(&c1)
-        .bind(now - 60_000)
-        .bind(now - 50_000)
-        .execute(&pool)
-        .await
-        .unwrap();
+        let stub =
+            crate::platform::noite_stub::lookup(mcp.noite.as_ref().expect("test stub").api_base())
+                .expect("test stub");
+        stub.seed_deploy("h-groceries", &c1, "serving").await;
         let admin = create_session(&pool, "acct-owner@example.com")
             .await
             .unwrap();

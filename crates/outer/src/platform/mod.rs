@@ -273,9 +273,11 @@ pub struct CommitResult {
 }
 
 /// One deployment in the Outer deploy vocabulary (`queued`, `building`,
-/// `deploying`, `success`, `failed`, `cancelled`, `stalled`): the deploy
-/// row id, the commit it drives, the status, and the close reason when
-/// terminal-and-not-success. Noite's target vocabulary
+/// `deploying`, `success`, `failed`, `cancelled`, `stalled`): the attempt
+/// id, the commit it drives, the status, the close reason when
+/// terminal-and-not-success, and the attempt timestamps when Noite serves
+/// them (beta.28+; `None` on older pins, never a zero date). Noite's
+/// target vocabulary
 /// (`checking`/`staging`/`migrating`/`activating`/`serving`/`superseded`/
 /// `stopped`) is mapped by [`outer_deploy_status`]; unknown values pass
 /// through unchanged.
@@ -285,6 +287,10 @@ pub struct DeploymentInfo {
     pub sha: String,
     pub status: String,
     pub error: Option<String>,
+    pub created_at_ms: Option<i64>,
+    pub started_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
     /// The backend's raw status word when it has one (Noite sends
     /// `superseded` for an older attempt a newer target generation closed;
     /// that is a successfully served deploy, not a stalled run).
@@ -325,9 +331,9 @@ pub fn is_terminal_deploy_status(status: &str) -> bool {
 }
 
 impl DeploymentInfo {
-    /// Build from one Noite attempt: the Outer status vocabulary plus the
-    /// close reason when terminal-and-not-success (the same `error` the
-    /// deploy row carries natively).
+    /// Build from one Noite attempt: the Outer status vocabulary, the
+    /// close reason when terminal-and-not-success, and the attempt
+    /// timestamps when the backend serves them.
     pub(crate) fn from_attempt(attempt: &crate::platform::noite::NoiteAttempt) -> Self {
         let status = outer_deploy_status(&attempt.status).to_string();
         let terminal = is_terminal_deploy_status(&status);
@@ -340,6 +346,10 @@ impl DeploymentInfo {
             } else {
                 None
             },
+            created_at_ms: attempt.created_at,
+            started_at_ms: attempt.started_at,
+            finished_at_ms: attempt.finished_at,
+            duration_ms: attempt.duration_ms,
             platform_status: Some(attempt.status.clone()),
         }
     }
@@ -605,6 +615,26 @@ pub fn backend_for(
             app.slug
         ))),
     }
+}
+
+/// The newest attempt on one surface for an app, or `None` before its
+/// first deploy. Errors propagate: list views that must stay resilient map
+/// them to `None` themselves; single-app reads let them fail the call, the
+/// same as every other hosted read. `preview` selects the surface, exactly
+/// like the old local `kind` filter did.
+pub async fn latest_attempt_for(
+    state: &crate::mcp::McpState,
+    app: &crate::apps::App,
+    preview: bool,
+    label: &str,
+) -> Result<Option<DeploymentInfo>, PlatformError> {
+    let Some((noite, project)) = data::backend(state, app)? else {
+        return Err(PlatformError::Internal(anyhow::anyhow!(
+            "no hosted backend for app {}",
+            app.slug
+        )));
+    };
+    noite.latest_deployment_for(&project, preview, label).await
 }
 
 impl Backend {

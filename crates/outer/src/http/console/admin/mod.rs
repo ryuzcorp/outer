@@ -770,20 +770,12 @@ mod tests {
     }
 
     async fn seed_blocked_deploy(pool: &SqlitePool, now: i64) {
-        sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, findings, created_at, finished_at) \
-             VALUES ('dep-blocked', 'app-shop', 'deadbee', 'blocked', \
-             '[{\"path\":\"pages/index.tsx\",\"line\":42,\"category\":\"profanity\",\"signal\":\"jev\",\"score\":0.95}]', \
-             ?1, ?1)",
-        )
-        .bind(now)
-        .execute(pool)
-        .await
-        .unwrap();
+        // The gate check keys the queue now: Noite's attempt id travels as
+        // the check's deploy id, and no local deploy row exists.
         sqlx::query(
             "INSERT INTO moderation_check (id, app_id, deploy_id, sha, stage, findings, scores, verdict, created_at) \
-             VALUES ('chk-1', 'app-shop', 'dep-blocked', 'deadbee', 'gate', \
-             '[{\"path\":\"pages/index.tsx\",\"category\":\"profanity\"}]', '{\"profanity\":0.95}', 'block', ?1)",
+             VALUES ('chk-1', 'app-shop', 'dep-9', 'deadbee', 'gate', \
+             '[{\"path\":\"pages/index.tsx\",\"category\":\"profanity\"}]', '{\"profanity\":0.95}', 'blocked', ?1)",
         )
         .bind(now)
         .execute(pool)
@@ -908,7 +900,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         let item = &items[0];
         assert_eq!(item["kind"], "blocked_deploy");
-        assert_eq!(item["id"], "dep-blocked");
+        assert_eq!(item["id"], "chk-1", "the queue keys on the gate check");
         assert_eq!(item["app_slug"], "shop");
         assert_eq!(item["owner_email"], "ana@example.com");
         assert_eq!(item["sha"], "deadbee");
@@ -925,9 +917,11 @@ mod tests {
         seed_user(&pool, "owner@example.com", now).await;
         seed_app(&pool, "ana@example.com", "shop", now).await;
         seed_blocked_deploy(&pool, now).await;
+        // A newer gate check (a pass on the fixed text) supersedes the
+        // block, like a newer deploy used to.
         sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, created_at, finished_at) \
-             VALUES ('dep-new', 'app-shop', 'cafef00', 'success', ?1, ?1)",
+            "INSERT INTO moderation_check (id, app_id, deploy_id, sha, stage, findings, scores, verdict, created_at) \
+             VALUES ('chk-2', 'app-shop', 'dep-10', 'cafef00', 'gate', '[]', '{}', 'pass', ?1)",
         )
         .bind(now + 1)
         .execute(&pool)
@@ -957,7 +951,7 @@ mod tests {
             post_json(
                 "/api/console/admin/review",
                 &admin,
-                serde_json::json!({"kind": "deploy", "id": "dep-blocked", "verdict": "deny"}),
+                serde_json::json!({"kind": "deploy", "id": "chk-1", "verdict": "deny"}),
             ),
         )
         .await;
@@ -967,12 +961,6 @@ mod tests {
             body,
             serde_json::json!({"reviewed": true, "redeployed": false})
         );
-        let (status,): (String,) =
-            sqlx::query_as("SELECT status FROM deploy WHERE id = 'dep-blocked'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(status, "blocked");
         let (reviewed_by,): (Option<String>,) =
             sqlx::query_as("SELECT reviewed_by FROM moderation_check WHERE id = 'chk-1'")
                 .fetch_one(&pool)
@@ -988,7 +976,7 @@ mod tests {
         // Decided blocks leave the queue.
         let queue = crate::moderation::admin::queue(&pool).await.unwrap();
         assert!(
-            queue.iter().all(|item| item.id != "dep-blocked"),
+            queue.iter().all(|item| item.id != "chk-1"),
             "denied block still queued"
         );
     }
@@ -1008,7 +996,7 @@ mod tests {
             post_json(
                 "/api/console/admin/review",
                 &admin,
-                serde_json::json!({"kind": "deploy", "id": "dep-blocked", "verdict": "allow"}),
+                serde_json::json!({"kind": "deploy", "id": "chk-1", "verdict": "allow"}),
             ),
         )
         .await;
@@ -1414,7 +1402,7 @@ mod tests {
         admin::apply_review(
             &pool,
             admin::ReviewKind::Deploy,
-            "dep-blocked",
+            "chk-1",
             admin::Verdict::Deny,
             "owner@example.com",
             now,
@@ -1467,6 +1455,10 @@ mod tests {
         // The only check is the gate check behind that blocked deploy:
         // gate-stage checks never count as unreviewed after-live checks.
         assert_eq!(body["unreviewed_checks"], 0);
-        assert_eq!(body["deploys_7d"], 1);
+        // Deploy counts are gone with the local table; durations read the
+        // hosted usage feed, empty here.
+        assert!(body.get("deploys_7d").is_none());
+        assert!(body["deploy_p50_ms_7d"].is_null());
+        assert!(body["deploy_p95_ms_7d"].is_null());
     }
 }

@@ -206,6 +206,16 @@ impl Overview {
         })
     }
 
+    /// Open issues across every status tab: the unfiltered total when the
+    /// server sends one, else the filtered page's own count. The badge
+    /// `open_app` reports; the console Errors view renders the same shape.
+    pub(crate) fn open_count(&self) -> i64 {
+        self.total_counts
+            .as_ref()
+            .map(|counts| counts.open)
+            .unwrap_or(self.counts.open)
+    }
+
     pub(crate) fn into_issues(self) -> (Vec<crate::platform::observe::Issue>, i64) {
         (
             self.issues

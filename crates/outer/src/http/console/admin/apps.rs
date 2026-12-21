@@ -147,7 +147,7 @@ async fn api_list(
     .await;
     ok_json(serde_json::json!({
         "apps": page.iter().map(|row| {
-            let mut v = serde_json::json!({
+            serde_json::json!({
                 "slug": row.slug,
                 "name": row.name,
                 "owner_email": row.owner_email,
@@ -155,17 +155,7 @@ async fn api_list(
                 "visibility": row.visibility,
                 "moderation_state": row.moderation_state,
                 "created_at": row.created_at,
-            });
-            v["last_deploy"] = match (&row.deploy_id, &row.deploy_sha, &row.deploy_status, row.deploy_created_at) {
-                (Some(id), Some(sha), Some(status), Some(created_at)) => serde_json::json!({
-                    "id": id,
-                    "sha": sha,
-                    "status": status,
-                    "created_at": created_at,
-                }),
-                _ => serde_json::Value::Null,
-            };
-            v
+            })
         }).collect::<Vec<_>>(),
         "next": next,
     }))
@@ -214,8 +204,7 @@ async fn audit_list(
     .await;
 }
 
-/// One directory row: the app, its owner's email and plan, and the latest
-/// `main` deploy, if the app ever deployed.
+/// One directory row: the app, its owner's email and plan.
 struct ListRow {
     app_id: String,
     slug: String,
@@ -225,10 +214,6 @@ struct ListRow {
     visibility: String,
     moderation_state: String,
     created_at: i64,
-    deploy_id: Option<String>,
-    deploy_sha: Option<String>,
-    deploy_status: Option<String>,
-    deploy_created_at: Option<i64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -249,27 +234,17 @@ async fn list_apps(
         String,
         String,
         i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
     );
     // One static query: empty filters match everything, so the shape never
-    // changes with the query string. The latest deploy per app is the row no
-    // newer row supersedes (same pattern as the moderation queue).
+    // changes with the query string.
     let like = format!("%{}%", escape_like(q.trim()));
     let state_filter = state.unwrap_or("").to_string();
     let plan_filter = plan.unwrap_or("").to_string();
     let (before_at, before_id) = before.unwrap_or((i64::MAX, "\u{10FFFF}".to_string()));
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT a.id, a.slug, a.name, u.email, COALESCE(u.plan, 'free'), \
-                a.visibility, a.moderation_state, a.created_at, \
-                d.id, d.sha, d.status, d.created_at \
+                a.visibility, a.moderation_state, a.created_at \
          FROM app a JOIN user u ON u.id = a.owner_id \
-         LEFT JOIN deploy d ON d.app_id = a.id AND d.kind = 'main' \
-           AND NOT EXISTS (SELECT 1 FROM deploy newer \
-                           WHERE newer.app_id = d.app_id \
-                             AND (newer.created_at, newer.rowid) > (d.created_at, d.rowid)) \
          WHERE (a.slug LIKE ?1 ESCAPE '\\' OR u.email LIKE ?1 ESCAPE '\\') \
            AND (?2 = '' OR a.moderation_state = ?2) \
            AND (?3 = '' OR COALESCE(u.plan, 'free') = ?3) \
@@ -287,20 +262,7 @@ async fn list_apps(
     Ok(rows
         .into_iter()
         .map(
-            |(
-                app_id,
-                slug,
-                name,
-                owner_email,
-                plan,
-                visibility,
-                moderation_state,
-                created_at,
-                deploy_id,
-                deploy_sha,
-                deploy_status,
-                deploy_created_at,
-            )| {
+            |(app_id, slug, name, owner_email, plan, visibility, moderation_state, created_at)| {
                 ListRow {
                     app_id,
                     slug,
@@ -310,10 +272,6 @@ async fn list_apps(
                     visibility,
                     moderation_state,
                     created_at,
-                    deploy_id,
-                    deploy_sha,
-                    deploy_status,
-                    deploy_created_at,
                 }
             },
         )
@@ -481,17 +439,6 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-            sqlx::query(
-                "INSERT INTO deploy (id, app_id, sha, status, kind, created_at, finished_at) \
-                 VALUES (?, ?, 'abc123', 'success', 'main', ?, ?)",
-            )
-            .bind(format!("dep-{slug}"))
-            .bind(id)
-            .bind(created + 10)
-            .bind(created + 20)
-            .execute(&pool)
-            .await
-            .unwrap();
         }
         let admin = create_session(&pool, "acct-owner@example.com")
             .await
@@ -528,8 +475,10 @@ mod tests {
         assert_eq!(apps[0]["plan"], "free");
         assert_eq!(apps[0]["visibility"], "unlisted");
         assert_eq!(apps[0]["moderation_state"], "ok");
-        assert_eq!(apps[0]["last_deploy"]["status"], "success");
-        assert_eq!(apps[0]["last_deploy"]["sha"], "abc123");
+        assert!(
+            apps[0].get("last_deploy").is_none(),
+            "the directory no longer joins deploy state"
+        );
         assert_eq!(apps[1]["slug"], "shop");
         assert_eq!(apps[1]["moderation_state"], "held");
         assert_eq!(apps[1]["plan"], "pro");

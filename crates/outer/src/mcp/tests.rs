@@ -1967,6 +1967,37 @@ async fn app_errors_filters_by_source() {
 }
 
 #[tokio::test]
+async fn open_app_reports_hosted_open_errors() {
+    let (state, _) = setup().await;
+    let ana = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &ana, "groceries").await;
+    // Hosted issues on the stub; the local table stays missing, as in
+    // prod (nothing writes it for hosted apps).
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    for (fp, status) in [
+        ("fp-open-1", "open"),
+        ("fp-open-2", "open"),
+        ("fp-done", "resolved"),
+    ] {
+        stub.seed_issue(
+            &project_id,
+            json!({"fingerprint": fp, "message": "Error: kaboom",
+                   "culprit": "at handler (x:1:2)", "source": "server",
+                   "count": 2, "firstSeenUs": 1_700_000_000_000_000i64,
+                   "lastSeenUs": 1_700_000_001_000_000i64, "status": status}),
+        )
+        .await;
+    }
+    let (_, out) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
+    assert_eq!(
+        result(&out)["structuredContent"]["errors_open"],
+        2,
+        "the agent sees the hosted open total, not a missing local table"
+    );
+}
+
+#[tokio::test]
 async fn concurrent_creates_race_app_quota() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
@@ -2453,7 +2484,6 @@ async fn delete_app_removes_everything_and_frees_the_slug() {
     // redirect behind.
     for table in [
         "app",
-        "deploy",
         "app_secret",
         "app_domain",
         "app_collaborator",
@@ -4997,15 +5027,6 @@ async fn rename_app_moves_everything_and_redirects_without_blocking() {
     )
     .await;
     assert_eq!(result(&claimed)["structuredContent"]["slug"], "groceries");
-    let deploys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = ?1")
-        .bind(&id_before)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        deploys, 0,
-        "the stub create and the asleep rename write no local deploy rows"
-    );
     // The committed rename counted one change.
     let account = crate::apps::ensure_account(&state.pool, "ana@example.com")
         .await
@@ -6721,13 +6742,15 @@ async fn build_capped_create_leaves_the_app_and_names_the_reset() {
         .await
         .unwrap();
     assert!(kept, "a refused seed deploy leaves the created app behind");
-    let deploys: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM deploy WHERE app_id = (SELECT id FROM app WHERE slug = 'groceries')",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
-    assert_eq!(deploys, 0, "a refused deploy starts nothing");
+    // A refused deploy starts nothing on Noite either: the seed attempt
+    // stays the project's only production attempt.
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
+    assert_eq!(
+        stub.deploy_attempts(&project_id).await.len(),
+        1,
+        "a refused deploy starts nothing"
+    );
 }
 
 #[tokio::test]
@@ -7635,10 +7658,16 @@ async fn open_app_orients_ilha_shaped_repo() {
         .unwrap()
         .contains("MCP tools"));
 
-    // Deploy, errors and quota.
+    // Deploy and errors read the hosted project, not local tables: the
+    // deploy names the settled attempt, and the error count is the
+    // hosted open total (zero: this app has no stub issues).
+    assert_eq!(sc["deploy"]["status"], "success", "{sc}");
+    assert_eq!(sc["deploy"]["sha"], sc["head"], "{sc}");
     assert!(
-        sc["deploy"].is_null(),
-        "hosted open_app carries no local deploy row: {sc}"
+        sc["deploy"]["deploy_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("dep-")),
+        "the attempt id keys the console deep link: {sc}"
     );
     assert_eq!(sc["errors_open"], 0);
     assert_eq!(
@@ -8473,15 +8502,14 @@ async fn draft_stage_accumulates_and_diffs_without_spending() {
 
     // Staging spends nothing and starts no deploy.
     assert_eq!(code_changes(&state, "ana@example.com").await, 0);
-    let deploys: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM deploy WHERE app_id = (SELECT id FROM app WHERE slug = 'groceries')",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap();
+    // Staging only appends to the server draft ref: the seed attempt stays
+    // the project's only production attempt.
+    let stub = test_stub(&state).await;
+    let project_id = hosted_project_id(&state, "groceries").await;
     assert_eq!(
-        deploys, 0,
-        "hosted deploys write no local rows; staging starts none"
+        stub.deploy_attempts(&project_id).await.len(),
+        1,
+        "staging starts no deploy"
     );
 
     let (_, diff) = call(
@@ -10015,9 +10043,11 @@ async fn request_review_queues_the_latest_blocked_deploy() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     let app_id = moderation_app(&state, "ana@example.com", "groceries", 1, "ok").await;
+    // Gate blocks key the queue by check id now: Noite's attempt id rides
+    // as the check's deploy id, with no local deploy row.
     sqlx::query(
-        "INSERT INTO deploy (id, app_id, sha, status, created_at) \
-         VALUES ('d-blocked', ?1, 'abc123', 'blocked', 10)",
+        "INSERT INTO moderation_check (id, app_id, deploy_id, sha, stage, findings, scores, verdict, created_at) \
+         VALUES ('chk-1', ?1, 'dep-9', 'abc123', 'gate', '[]', '{}', 'blocked', 10)",
     )
     .bind(&app_id)
     .execute(&state.pool)
@@ -10033,15 +10063,15 @@ async fn request_review_queues_the_latest_blocked_deploy() {
     .await;
     let structured = &result(&body)["structuredContent"]["results"]["request_review"];
     assert_eq!(structured["state"], "ok", "{body}");
-    assert_eq!(structured["blocked_deploy"], "d-blocked/abc123", "{body}");
+    assert_eq!(structured["blocked_deploy"], "chk-1/abc123", "{body}");
     assert_eq!(structured["queued"], true, "{body}");
     let text = result(&body)["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("admin review queue"), "{text}");
 
-    // A newer deploy supersedes the block: nothing is left to review.
+    // A newer gate check supersedes the block: nothing is left to review.
     sqlx::query(
-        "INSERT INTO deploy (id, app_id, sha, status, created_at) \
-         VALUES ('d-newer', ?1, 'def456', 'success', 20)",
+        "INSERT INTO moderation_check (id, app_id, deploy_id, sha, stage, findings, scores, verdict, created_at) \
+         VALUES ('chk-2', ?1, 'dep-10', 'def456', 'gate', '[]', '{}', 'pass', 20)",
     )
     .bind(&app_id)
     .execute(&state.pool)
@@ -10504,18 +10534,8 @@ async fn noite_mcp_stage_ship_round_trip() {
         .unwrap()
         .expect("created app row");
     assert_eq!(app.platform, crate::platform::PlatformKind::Noite);
-    // The native deploy pipeline (process/Cloudflare/store) must never run
-    // for a hosted create: no local deploy row, and exactly one production
-    // attempt drives the seed sha (the auto deploy is joined, not doubled).
-    let local_deploys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = ?1")
-        .bind(&app.id)
-        .fetch_one(&state.pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        local_deploys, 0,
-        "hosted create_app must not invoke the native deploy pipeline"
-    );
+    // Exactly one production attempt drives the seed sha (the auto deploy
+    // is joined, not doubled).
     let project = ProjectRef {
         app_id: app.id.clone(),
         slug: slug.clone(),

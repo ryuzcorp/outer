@@ -417,6 +417,42 @@ struct DeployRec {
     status: String,
     source_ref: String,
     target_id: String,
+    /// Deterministic stand-ins for the beta.28 `createdAt`/`startedAt`/
+    /// `finishedAt`/`durationMs` timing (millis): the attempt index spaces
+    /// creations a minute apart; `createdAt` always rides; queued attempts
+    /// omit the rest; in-flight attempts carry only `startedAt`; terminal
+    /// attempts close five seconds later with a five-second duration.
+    created_at_ms: i64,
+    started_at_ms: Option<i64>,
+    finished_at_ms: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+/// A status with no terminal reading: the stub leaves its attempt open.
+fn deploy_in_flight(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "building" | "checking" | "staging" | "migrating" | "activating" | "deploying"
+    )
+}
+
+fn deploy_timestamps(index: usize, status: &str) -> (i64, Option<i64>, Option<i64>, Option<i64>) {
+    let created = 1_700_000_000_000 + index as i64 * 60_000;
+    if status == "queued" {
+        return (created, None, None, None);
+    }
+    let started = created + 1_000;
+    if deploy_in_flight(status) {
+        return (created, Some(started), None, None);
+    }
+    (created, Some(started), Some(created + 5_000), Some(5_000))
+}
+
+/// One deterministic millis stamp as the wire's ISO-8601 string.
+fn iso_stamp(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|moment| moment.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -611,12 +647,18 @@ impl Project {
 
     fn queue_deploy(&mut self, sha: &str, source_ref: &str, target_id: &str) -> String {
         let id = format!("dep-{}", self.deployments.len() + 1);
+        let (created_at_ms, started_at_ms, finished_at_ms, duration_ms) =
+            deploy_timestamps(self.deployments.len(), "serving");
         self.deployments.push(DeployRec {
             id: id.clone(),
             sha: sha.to_string(),
             status: "serving".to_string(),
             source_ref: source_ref.to_string(),
             target_id: target_id.to_string(),
+            created_at_ms,
+            started_at_ms,
+            finished_at_ms,
+            duration_ms,
         });
         id
     }
@@ -976,12 +1018,18 @@ impl StubState {
         let mut inner = self.inner.lock().await;
         let project = inner.project_or_create(project_id);
         let id = format!("dep-{}", project.deployments.len() + 1);
+        let (created_at_ms, started_at_ms, finished_at_ms, duration_ms) =
+            deploy_timestamps(project.deployments.len(), status);
         project.deployments.push(DeployRec {
             id: id.clone(),
             sha: sha.to_string(),
             status: status.to_string(),
             source_ref: "production".to_string(),
             target_id: "prod".to_string(),
+            created_at_ms,
+            started_at_ms,
+            finished_at_ms,
+            duration_ms,
         });
         id
     }
@@ -2638,6 +2686,10 @@ fn deploy_json(d: &DeployRec) -> Value {
         "sourceRef": d.source_ref,
         "targetId": d.target_id,
         "error": null,
+        "createdAt": iso_stamp(d.created_at_ms),
+        "startedAt": d.started_at_ms.map(iso_stamp),
+        "finishedAt": d.finished_at_ms.map(iso_stamp),
+        "durationMs": d.duration_ms,
     })
 }
 

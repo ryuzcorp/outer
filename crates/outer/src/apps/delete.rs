@@ -73,7 +73,6 @@ fn internal(err: impl Into<anyhow::Error>) -> DeleteError {
 /// keep working if a cascade is ever dropped. The `slug_redirect` rows
 /// touching the slug go in [`crate::apps::delete_row`], not here.
 const CHILD_TABLES: &[&str] = &[
-    "deploy",
     "app_secret",
     "app_domain",
     "app_collaborator",

@@ -40,10 +40,10 @@ pub struct AppLogsInput {
     pub since: Option<u64>,
 }
 
-/// The `deploy_status` branch for Noite apps: attempt ids resolve on their
-/// own (the `preview` flag only scopes native rows), and a missing id
-/// serves the latest deployment plus the recent five — the same keys as
-/// the native answer.
+/// The `deploy_status` branch: attempt ids resolve on their own (the
+/// `preview` flag only scopes which surface a bare id is checked
+/// against), and a missing id serves the latest deployment plus the
+/// recent five.
 async fn noite_deploy_status(
     ctx: &Ctx<'_>,
     app: &crate::apps::App,
@@ -65,8 +65,7 @@ async fn noite_deploy_status(
             Err(err) => return Err(super::platform_err(err)),
         };
         // A deploy id resolves on its own; the surface flag still decides
-        // which history the caller asked for, exactly like the native
-        // `deploy_by(..., kind)` check.
+        // which history the caller asked for (production vs preview).
         match noite
             .deployment_source_ref(project, deploy_id, MCP_READ_LABEL)
             .await
@@ -93,8 +92,7 @@ async fn noite_deploy_status(
         .await;
     }
     // No id: the latest deployment on the requested surface, waiting for
-    // the first one to appear while the wait lasts — the same shape
-    // `await_row` answers natively.
+    // the first one to appear while the wait lasts.
     let deadline = tokio::time::Instant::now() + timeout;
     let latest = loop {
         let latest = noite
@@ -139,8 +137,8 @@ async fn noite_deploy_status(
         input.log.unwrap_or(false),
     )
     .await?;
-    // The recent five ride with the no-id answer, like the native branch,
-    // and they come from the same surface the question named.
+    // The recent five ride with the no-id answer, from the same surface
+    // the question named.
     let recent = noite
         .deployments_for(project, input.preview.unwrap_or(false), 5, MCP_READ_LABEL)
         .await
@@ -161,10 +159,10 @@ async fn noite_deploy_status(
     Ok(deploy)
 }
 
-/// One Noite deployment in the `deploy_json` keys: full detail at a
+/// One Noite deployment in the tool answer keys: full detail at a
 /// terminal state, `{status, deploy_id, sha, next}` while it is still
 /// running. The `log` branch merges the full build log behind the §8.4
-/// notice, like the native branch.
+/// notice.
 #[allow(clippy::too_many_arguments)]
 async fn noite_deploy_answer(
     ctx: &Ctx<'_>,

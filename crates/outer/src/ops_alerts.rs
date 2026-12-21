@@ -41,7 +41,6 @@ pub const KIND_DISK: &str = "ops_disk";
 pub const KIND_EMAIL: &str = "ops_email";
 pub const KIND_JEV: &str = "ops_jev";
 pub const KIND_SUSPENDED: &str = "ops_suspended";
-pub const KIND_QUEUE: &str = "ops_queue";
 /// The monthly email budget crossed 80 % (`ops:email-budget-80` subject).
 pub const KIND_EMAIL_BUDGET_WARN: &str = "ops_email_budget_warn";
 /// The monthly email budget crossed 95 % (`ops:email-budget-95` subject).
@@ -58,8 +57,6 @@ pub struct OpsAlertConfig {
     pub disk_free_pct: u64,
     /// Alert when free space on `OUTER_DATA` drops below these bytes.
     pub disk_free_min_bytes: u64,
-    /// Alert when non-terminal deploy rows reach this count.
-    pub deploy_queue_depth: i64,
     /// Alert when Jev has failed continuously for this long.
     pub jev_outage: Duration,
     /// Alert when the hosted usage feed has not applied for this long.
@@ -73,7 +70,6 @@ impl Default for OpsAlertConfig {
         Self {
             disk_free_pct: 10,
             disk_free_min_bytes: 5 * 1024 * 1024 * 1024,
-            deploy_queue_depth: 50,
             jev_outage: Duration::from_secs(900),
             usage_stale: Duration::from_secs(6 * 3600),
             cooldown: Duration::from_secs(3600),
@@ -187,11 +183,6 @@ pub fn disk_low(free_bytes: u64, total_bytes: u64, cfg: &OpsAlertConfig) -> bool
         || free_bytes < cfg.disk_free_min_bytes
 }
 
-/// Queue alert decision: non-terminal deploy rows at or over the threshold.
-pub fn queue_deep(depth: i64, cfg: &OpsAlertConfig) -> bool {
-    depth >= cfg.deploy_queue_depth
-}
-
 /// Jev outage decision: a live failure streak older than the outage window.
 /// A cleared streak (`consecutive == 0`) or a missing stamp never alerts.
 pub fn jev_outage(
@@ -276,17 +267,6 @@ pub fn disk_free(path: &Path) -> Option<(u64, u64)> {
     let free = stat.f_bavail as u64 * stat.f_frsize as u64;
     let total = stat.f_blocks as u64 * stat.f_frsize as u64;
     Some((free, total))
-}
-
-/// Non-terminal deploy rows: everything that is not success, failed or
-/// blocked. A stuck worker, a wedged build slot and a retry storm all read
-/// as depth here.
-pub async fn deploy_queue_depth(pool: &SqlitePool) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT COUNT(*) FROM deploy WHERE status NOT IN ('success', 'failed', 'blocked')",
-    )
-    .fetch_one(pool)
-    .await?)
 }
 
 /// Slugs currently in the `suspended` moderation state.
@@ -508,32 +488,6 @@ async fn check_usage(ctx: &OpsCtx<'_>, now: i64) {
     .await;
 }
 
-async fn check_queue(ctx: &OpsCtx<'_>, now: i64) {
-    let depth = match deploy_queue_depth(ctx.pool).await {
-        Ok(depth) => depth,
-        Err(err) => {
-            tracing::warn!(error = %format!("{err:#}"), "ops queue depth lookup failed");
-            return;
-        }
-    };
-    if !queue_deep(depth, ctx.cfg) {
-        return;
-    }
-    notify_ops(
-        ctx,
-        KIND_QUEUE,
-        "ops:queue",
-        "Outer deploy queue deep",
-        &format!(
-            "{depth} deploys are queued or in flight (threshold {t}). \
-             A stuck worker or a wedged build slot reads as depth here; check the deploy pipeline.",
-            t = ctx.cfg.deploy_queue_depth,
-        ),
-        now,
-    )
-    .await;
-}
-
 /// The monthly email budget check (L-22): warn at 80 %, crit at 95 %. Both
 /// read this UTC month's `email_month` count; neither blocks any send —
 /// sign-in codes flow until the [`crate::auth::email::EMAIL_MONTHLY_CAP`]
@@ -588,7 +542,6 @@ pub async fn check_all(ctx: &OpsCtx<'_>, now: i64) {
     check_email_budget(ctx, now).await;
     check_jev(ctx, now).await;
     check_suspended(ctx, now).await;
-    check_queue(ctx, now).await;
     check_usage(ctx, now).await;
 }
 
@@ -715,14 +668,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_deep_fires_at_the_threshold() {
-        let cfg = cfg();
-        assert!(!queue_deep(cfg.deploy_queue_depth - 1, &cfg));
-        assert!(queue_deep(cfg.deploy_queue_depth, &cfg));
-        assert!(queue_deep(cfg.deploy_queue_depth + 40, &cfg));
-    }
-
-    #[test]
     fn jev_outage_needs_a_live_streak_past_the_window() {
         let cfg = cfg();
         let window = cfg.jev_outage.as_millis() as i64;
@@ -784,35 +729,43 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path());
 
-        notify_ops(&ctx, KIND_QUEUE, "ops:queue", "subject", "body", NOW).await;
-        assert_eq!(ledger_count(&pool, KIND_QUEUE).await, 1);
+        notify_ops(
+            &ctx,
+            KIND_SUSPENDED,
+            "ops:suspended",
+            "subject",
+            "body",
+            NOW,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
         assert!(codes.lock().unwrap().contains_key("ops@example.com"));
 
         // Inside the cooldown: silent, no new ledger row.
         codes.lock().unwrap().clear();
         notify_ops(
             &ctx,
-            KIND_QUEUE,
-            "ops:queue",
+            KIND_SUSPENDED,
+            "ops:suspended",
             "subject",
             "changed",
             NOW + 1_000,
         )
         .await;
-        assert_eq!(ledger_count(&pool, KIND_QUEUE).await, 1);
+        assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
         assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
 
         // Past the cooldown: sends again.
         notify_ops(
             &ctx,
-            KIND_QUEUE,
-            "ops:queue",
+            KIND_SUSPENDED,
+            "ops:suspended",
             "subject",
             "changed",
             NOW + cfg.cooldown.as_millis() as i64,
         )
         .await;
-        assert_eq!(ledger_count(&pool, KIND_QUEUE).await, 2);
+        assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 2);
     }
 
     #[tokio::test]
@@ -844,37 +797,6 @@ mod tests {
             .unwrap();
         check_suspended(&ctx, NOW + cfg.cooldown.as_millis() as i64).await;
         assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
-    }
-
-    #[tokio::test]
-    async fn queue_depth_counts_only_non_terminal_rows() {
-        let pool = test_pool().await;
-        seed_user(&pool, "u1", "owner@example.com").await;
-        seed_app(&pool, "app1", "shop", "u1").await;
-        for (id, status) in [
-            ("d1", "queued"),
-            ("d2", "building"),
-            ("d3", "reviewing"),
-            ("d4", "deploying"),
-            ("d5", "success"),
-            ("d6", "failed"),
-            ("d7", "blocked"),
-        ] {
-            sqlx::query(
-                "INSERT INTO deploy (id, app_id, sha, status, created_at) \
-                 VALUES (?1, 'app1', 'abc', ?2, 0)",
-            )
-            .bind(id)
-            .bind(status)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        assert_eq!(deploy_queue_depth(&pool).await.unwrap(), 4);
-        assert!(!queue_deep(4, &cfg()));
-        let mut deep = cfg();
-        deep.deploy_queue_depth = 4;
-        assert!(queue_deep(4, &deep));
     }
 
     #[tokio::test]

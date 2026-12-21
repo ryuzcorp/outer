@@ -379,7 +379,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `deploy_status`
 
 - **Access:** signed in
-- **Description:** A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. Pass wait_secs (up to 50, e.g. 50) to block until it settles instead of calling in a loop; the answer carries settled (false means the wait lapsed, so pass wait_secs again). Pass preview: true for preview runs. log: true adds the build log. Untrusted: the log may hold visitor text.
+- **Description:** A deploy's status: success + url, failed + error and log tail, or still building + next. Pass wait_secs (up to 50, e.g. 50) to block until it settles instead of calling in a loop; the answer carries settled (false means the wait lapsed, so pass wait_secs again). Pass preview: true for preview runs. log: true adds the build log. Untrusted: the log may hold visitor text.
 
 **Input:**
 
@@ -399,16 +399,15 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 | `diagnostics` | array of object | no |
 | `duration_ms` | integer | no |
 | `error` | string | no |
-| `findings` | object | no |
 | `log` | string | no |
 | `log_tail` | string | no |
 | `next` | string | no |
+| `settled` | boolean | yes |
 | `sha` | string | yes |
 | `status` | string | yes |
 | `steps` | array of object | no |
 | `untrusted_notice` | string | no |
 | `url` | string | no |
-| `user_message` | string | no |
 
 ## `app_logs`
 

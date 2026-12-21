@@ -506,6 +506,37 @@ pub(crate) struct NoiteAttempt {
     pub(crate) source_ref: Option<String>,
     #[serde(default)]
     pub(crate) error: Option<String>,
+    /// Attempt timing (beta.28 `TargetAttempt` contract): `createdAt` rides
+    /// on every attempt, `startedAt` once it starts, `finishedAt` and
+    /// `durationMs` at terminal. Queued attempts omit the three optionals;
+    /// older pins (beta.27 and earlier) omit everything. The wire stamps
+    /// are ISO-8601 strings, parsed to unix millis here so every reader
+    /// works in one unit; absence reads as unknown, never a zero date,
+    /// while a present-but-unparseable stamp is a protocol violation.
+    #[serde(default, rename = "createdAt", deserialize_with = "iso_millis")]
+    pub(crate) created_at: Option<i64>,
+    #[serde(default, rename = "startedAt", deserialize_with = "iso_millis")]
+    pub(crate) started_at: Option<i64>,
+    #[serde(default, rename = "finishedAt", deserialize_with = "iso_millis")]
+    pub(crate) finished_at: Option<i64>,
+    #[serde(default, rename = "durationMs")]
+    pub(crate) duration_ms: Option<i64>,
+}
+
+/// One ISO-8601 wire stamp as unix millis (`None` stays `None`, so absent
+/// stays absent and `null` never becomes zero).
+fn iso_millis<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    Option::<String>::deserialize(deserializer)?
+        .map(|raw| {
+            chrono::DateTime::parse_from_rfc3339(&raw)
+                .map(|moment| moment.timestamp_millis())
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }
 
 #[derive(Debug, Deserialize)]
@@ -4752,6 +4783,10 @@ mod tests {
             status: "success".to_string(),
             source_ref: source_ref.map(str::to_string),
             error: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            duration_ms: None,
         };
         assert!(!NoitePlatform::attempt_is_preview(&attempt(Some(
             "production"

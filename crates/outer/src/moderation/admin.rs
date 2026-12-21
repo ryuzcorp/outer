@@ -7,20 +7,18 @@
 //! side-effects and the audit rows; this module only reads and writes the
 //! database.
 //!
-//! Queue semantics: a blocked deploy stays queued while it is its app's
-//! latest deploy (a newer deploy supersedes it — the gate re-checked the
-//! new text, so the old row is history, not work). Held/suspended apps and
-//! unreviewed non-gate checks (crawl/report stages) list alongside.
+//! Queue semantics: a gate block stays queued while it is its app's latest
+//! gate check (a newer check supersedes it — the gate re-checked the new
+//! text, so the old row is history, not work). The check carries Noite's
+//! attempt id as its deploy id: hosted deploys never write local rows.
+//! Held/suspended apps and unreviewed non-gate checks (crawl/report stages)
+//! list alongside.
 //!
 //! Beta validation signals (spec §1.3) ride inside [`Stats::beta`].
 //!
-//! Two honest limitations:
-//! (1) `visitor_day` counts every distinct hashed IP per UTC day, owner
-//! included — the database cannot tell the owner apart from a visitor, so
-//! `shared_week1` is an upper bound;
-//! (2) the attempt signal counts deploy attempts, not commits: `usage_day`
-//! aggregates per user-day and cannot be attributed to one app, while
-//! `deploy` is the durable per-app record.
+//! One honest limitation: `visitor_day` counts every distinct hashed IP per
+//! UTC day, owner included — the database cannot tell the owner apart from
+//! a visitor, so `shared_week1` is an upper bound.
 //!
 //! `shared_week1` reads the first seven days of `visitor_day`, which
 //! the local metrics prune keeps past retention for exactly this
@@ -39,19 +37,21 @@ fn parse_json_or_null(raw: Option<String>) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// One blocked deploy with its latest gate check (`queue`).
+/// One unreviewed gate block with its app (`queue`): the check id, app,
+/// owner, sha, findings, scores and stamp. The check row carries Noite's
+/// attempt id as its deploy id; the queue keys on the check id.
 type BlockedRow = (
     String,
     String,
+    String,
+    String,
+    Option<String>,
     Option<String>,
     Option<String>,
     i64,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<i64>,
 );
+/// One gate check reviewed by id: check, app, sha, verdict, slug.
+type ReviewRow = (String, String, Option<String>, Option<String>, String);
 /// The latest check context for a held/suspended app (`queue`).
 type CheckRow = (Option<String>, Option<String>, Option<String>, Option<i64>);
 /// One unreviewed non-gate check (`queue`).
@@ -71,7 +71,7 @@ type FlaggedRow = (
 pub struct QueueItem {
     /// `blocked_deploy` | `held_app` | `suspended_app` | `flagged_check`.
     pub kind: String,
-    /// The deploy id, app id or check id, matching `kind`.
+    /// The gate check id, app id or check id, matching `kind`.
     pub id: String,
     pub app_id: String,
     pub app_slug: String,
@@ -90,47 +90,36 @@ pub struct QueueItem {
 /// held/suspended app, and every unreviewed non-gate check, newest first.
 pub async fn queue(pool: &SqlitePool) -> anyhow::Result<Vec<QueueItem>> {
     let mut items = Vec::new();
-    // Blocked deploys that no newer deploy supersedes, with the latest gate
-    // check's scores and review state (later checks sort first per deploy).
+    // Gate blocks no newer gate check supersedes. The check rows carry
+    // Noite's attempt id, so hosted blocks queue exactly like native ones
+    // did — without any local deploy row.
     let blocked: Vec<BlockedRow> = sqlx::query_as(
-        "SELECT d.id, d.sha, d.findings, c.scores, d.created_at, \
-                a.id, a.slug, u.email, c.reviewed_by, c.reviewed_at \
-         FROM deploy d \
-         JOIN app a ON a.id = d.app_id \
+        "SELECT c.id, c.app_id, a.slug, u.email, c.sha, \
+                c.findings, c.scores, c.created_at \
+         FROM moderation_check c \
+         JOIN app a ON a.id = c.app_id \
          JOIN user u ON u.id = a.owner_id \
-         LEFT JOIN moderation_check c ON c.deploy_id = d.id AND c.stage = 'gate' \
-         WHERE d.status = 'blocked' \
-           AND NOT EXISTS (SELECT 1 FROM deploy newer \
-                           WHERE newer.app_id = d.app_id \
-                             AND (newer.created_at, newer.rowid) > (d.created_at, d.rowid)) \
-         ORDER BY d.created_at DESC, c.created_at DESC",
+         WHERE c.stage = 'gate' AND c.verdict = 'blocked' AND c.reviewed_by IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM moderation_check newer \
+                           WHERE newer.app_id = c.app_id AND newer.stage = 'gate' \
+                             AND (newer.created_at, newer.rowid) > (c.created_at, c.rowid)) \
+         ORDER BY c.created_at DESC",
     )
     .fetch_all(pool)
     .await?;
-    let mut seen_deploys = std::collections::HashSet::new();
-    for (id, sha, findings, scores, created_at, app_id, slug, email, reviewed_by, reviewed_at) in
-        blocked
-    {
-        if !seen_deploys.insert(id.clone()) {
-            continue;
-        }
-        // Decided: an admin already reviewed this block, so it no longer
-        // needs attention.
-        if reviewed_by.is_some() {
-            continue;
-        }
+    for (id, app_id, slug, email, sha, findings, scores, created_at) in blocked {
         items.push(QueueItem {
             kind: "blocked_deploy".to_string(),
             id,
             app_id,
             app_slug: slug,
-            owner_email: email,
-            sha: Some(sha),
+            owner_email: Some(email),
+            sha,
             reason: Some("blocked".to_string()),
             findings: parse_json_or_null(findings),
             scores: parse_json_or_null(scores),
-            reviewed_by,
-            reviewed_at,
+            reviewed_by: None,
+            reviewed_at: None,
             created_at,
         });
     }
@@ -238,20 +227,24 @@ pub async fn apply_review(
 ) -> Result<ReviewApplied, ToolError> {
     match kind {
         ReviewKind::Deploy => {
-            let row: Option<(String, String, String, String, String)> = sqlx::query_as(
-                "SELECT d.id, d.sha, d.status, d.app_id, a.slug FROM deploy d \
-                 JOIN app a ON a.id = d.app_id WHERE d.id = ?1",
+            // The queue keys blocked deploys by gate check id; the check
+            // carries Noite's attempt id, never a local deploy row.
+            let row: Option<ReviewRow> = sqlx::query_as(
+                "SELECT c.id, c.app_id, c.sha, c.verdict, a.slug \
+                 FROM moderation_check c JOIN app a ON a.id = c.app_id \
+                 WHERE c.id = ?1 AND c.stage = 'gate'",
             )
             .bind(id)
             .fetch_optional(pool)
             .await
             .map_err(|err| ToolError::internal(format!("review lookup failed: {err:#}")))?;
-            let Some((deploy_id, sha, status, app_id, slug)) = row else {
-                return Err(ToolError::not_found(format!("no deploy {id:?}")));
+            let Some((check_id, app_id, sha, verdict_word, slug)) = row else {
+                return Err(ToolError::not_found(format!("no blocked deploy {id:?}")));
             };
-            if status != "blocked" {
+            if verdict_word.as_deref() != Some("blocked") {
                 return Err(ToolError::invalid_argument(format!(
-                    "deploy {deploy_id:?} is {status}, only blocked deploys can be reviewed"
+                    "check {check_id:?} is {}, only blocked deploys can be reviewed",
+                    verdict_word.as_deref().unwrap_or("undecided"),
                 )));
             }
             if verdict == Verdict::Allow {
@@ -269,18 +262,18 @@ pub async fn apply_review(
             }
             sqlx::query(
                 "UPDATE moderation_check SET reviewed_by = ?1, reviewed_at = ?2 \
-                 WHERE deploy_id = ?3 AND stage = 'gate'",
+                 WHERE id = ?3",
             )
             .bind(reviewer)
             .bind(now)
-            .bind(&deploy_id)
+            .bind(&check_id)
             .execute(pool)
             .await
             .map_err(|err| ToolError::internal(format!("review update failed: {err:#}")))?;
             Ok(ReviewApplied {
                 app_id,
                 app_slug: slug,
-                sha: Some(sha),
+                sha,
                 redeploy: verdict == Verdict::Allow,
             })
         }
@@ -534,9 +527,9 @@ pub struct PlanCount {
 }
 
 /// The `admin_stats` overview (spec §13): accounts, fleets,
-/// recent deploy health, the moderation queue depth, this UTC month's email
-/// sends against the Cloudflare plan cap (L-22), and the spec §1.3 beta
-/// validation signals in `beta`.
+/// build-duration percentiles from hosted usage records, the moderation
+/// queue depth, this UTC month's email sends against the Cloudflare plan
+/// cap (L-22), and the spec §1.3 beta validation signals in `beta`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Stats {
     pub accounts_total: i64,
@@ -546,10 +539,14 @@ pub struct Stats {
     pub apps_asleep: i64,
     pub apps_held: i64,
     pub apps_suspended: i64,
+    /// Latest-per-app unreviewed gate blocks (the queue's deploy arm).
     pub blocked_deploys: i64,
     pub unreviewed_checks: i64,
-    pub deploys_7d: i64,
-    pub deploy_failure_rate_7d: f64,
+    /// Build duration percentiles over the trailing 7 days of hosted
+    /// `build_ms` usage records (measured builder time when present, else
+    /// wall time), or `None` with no builds. The local `deploy` table is
+    /// gone: per-deploy counts, failure rates and attempt signals have no
+    /// hosted source and are not reported.
     pub deploy_p50_ms_7d: Option<i64>,
     pub deploy_p95_ms_7d: Option<i64>,
     pub beta: BetaSignals,
@@ -576,22 +573,15 @@ pub struct Rate {
 
 /// The spec §1.3 validation signals, measured from the tables the beta
 /// already writes. Windows that have not elapsed are excluded from the
-/// denominator so a fresh sign-up cannot depress the rate.
+/// denominator so a fresh sign-up cannot depress the rate. Deploy-derived
+/// signals (first success, build failures, attempts) are gone with the
+/// local `deploy` table; what remains reads `visitor_day`, `usage_day`
+/// and the `user` plan.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct BetaSignals {
-    pub first_session: Rate,
     pub shared_week1: Rate,
     pub return_week2: Rate,
     pub launch_price: Rate,
-    pub build_failures_7d: i64,
-    pub build_failure_rate_7d: f64,
-    pub attempts_before_first_success: Option<f64>,
-}
-
-/// One entry of the deploy `steps` JSON (`[{name, ms, skipped}]`).
-#[derive(Debug, serde::Deserialize)]
-struct DeployStep {
-    name: String,
 }
 
 fn rate(met: i64, of: i64) -> Rate {
@@ -630,13 +620,15 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
         "SELECT COUNT(*) FROM app WHERE moderation_state = 'suspended'",
     )
     .await?;
+    // Latest-per-app unreviewed gate blocks: the queue's deploy arm, which
+    // keys on the check id now that the `deploy` table is gone.
     let blocked_deploys = count(
         pool,
-        "SELECT COUNT(*) FROM deploy WHERE status = 'blocked' AND NOT EXISTS \
-         (SELECT 1 FROM deploy newer WHERE newer.app_id = deploy.app_id \
-          AND (newer.created_at, newer.rowid) > (deploy.created_at, deploy.rowid)) \
-         AND NOT EXISTS (SELECT 1 FROM moderation_check c \
-          WHERE c.deploy_id = deploy.id AND c.stage = 'gate' AND c.reviewed_by IS NOT NULL)",
+        "SELECT COUNT(*) FROM moderation_check c WHERE c.stage = 'gate' \
+         AND c.verdict = 'blocked' AND c.reviewed_by IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM moderation_check newer \
+          WHERE newer.app_id = c.app_id AND newer.stage = 'gate' \
+          AND (newer.created_at, newer.rowid) > (c.created_at, c.rowid))",
     )
     .await?;
     let unreviewed_checks = count(
@@ -645,46 +637,23 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
          WHERE reviewed_by IS NULL AND stage != 'gate' AND verdict != 'pass'",
     )
     .await?;
-    let week_ago = now - 7 * 24 * 60 * 60 * 1000;
-    let week: Vec<(String, i64, Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT status, created_at, finished_at, steps FROM deploy WHERE created_at >= ?1",
+    // Build durations from hosted usage records: measured builder time when
+    // present, else wall time (the same preference the quota charge uses).
+    // Event time is the record window, so a build delivered after midnight
+    // still counts for the day it ran.
+    let week_cutoff = chrono::DateTime::from_timestamp_millis(now - 7 * 24 * 60 * 60 * 1000)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default();
+    let durations: Vec<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT builder_ms, value FROM app_usage_record \
+         WHERE kind = 'build_ms' AND window >= ?1",
     )
-    .bind(week_ago)
+    .bind(&week_cutoff)
     .fetch_all(pool)
     .await?;
-    let deploys_7d = week.len() as i64;
-    let failed = week
-        .iter()
-        .filter(|(status, _, _, _)| status == "failed" || status == "blocked")
-        .count() as i64;
-    let build_failures_7d = week
-        .iter()
-        .filter(|(status, _, _, steps)| {
-            if status != "failed" {
-                return false;
-            }
-            // The pipeline pushes the failing step before returning, so the
-            // last entry names the stage that failed.
-            let Some(raw) = steps.as_deref() else {
-                return false;
-            };
-            let Ok(parsed) = serde_json::from_str::<Vec<DeployStep>>(raw) else {
-                return false;
-            };
-            matches!(
-                parsed.last().map(|s| s.name.as_str()),
-                Some("worktree" | "install" | "build")
-            )
-        })
-        .count() as i64;
-    let build_failure_rate_7d = if deploys_7d == 0 {
-        0.0
-    } else {
-        build_failures_7d as f64 / deploys_7d as f64
-    };
-    let mut durations: Vec<i64> = week
-        .iter()
-        .filter_map(|(_, created, finished, _)| finished.map(|at| (at - created).max(0)))
+    let mut durations: Vec<i64> = durations
+        .into_iter()
+        .map(|(builder_ms, value)| builder_ms.unwrap_or(value).max(0))
         .collect();
     durations.sort_unstable();
     let percentile = |p: f64| {
@@ -695,14 +664,6 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
             Some(durations[at.min(durations.len() - 1)])
         }
     };
-    let (first_of, first_met): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM deploy d JOIN app a ON a.id = d.app_id \
-         WHERE a.owner_id = u.id AND d.status = 'success' AND d.created_at <= u.createdAt + 86400000) \
-         THEN 1 ELSE 0 END), 0) FROM user u WHERE u.createdAt <= ?1 - 86400000",
-    )
-    .bind(now)
-    .fetch_one(pool)
-    .await?;
     let (shared_of, shared_met): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(CASE WHEN (SELECT COALESCE(SUM(v.visitors), 0) FROM visitor_day v \
          WHERE v.app_id = a.id AND v.day >= a.created_at / 86400000 AND v.day < a.created_at / 86400000 + 7) >= 3 \
@@ -726,38 +687,10 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
     )
     .fetch_one(pool)
     .await?;
-    // The first success is picked by `(created_at, rowid)`: two deploys can
-    // share a millisecond, and the later one must not count as an attempt
-    // before the first success.
-    let attempts: Vec<(i64,)> = sqlx::query_as(
-        "WITH first AS (SELECT app_id, MIN(created_at) AS t FROM deploy WHERE status = 'success' \
-         GROUP BY app_id), \
-         picked AS (SELECT f.app_id, f.t, MIN(d.rowid) AS r FROM first f JOIN deploy d \
-         ON d.app_id = f.app_id AND d.created_at = f.t AND d.status = 'success' GROUP BY f.app_id) \
-         SELECT (SELECT COUNT(*) FROM deploy d WHERE d.app_id = picked.app_id \
-         AND (d.created_at < picked.t OR (d.created_at = picked.t AND d.rowid <= picked.r))) \
-         FROM picked",
-    )
-    .fetch_all(pool)
-    .await?;
-    let mut attempts: Vec<i64> = attempts.into_iter().map(|(n,)| n).collect();
-    attempts.sort_unstable();
-    let attempts_before_first_success = if attempts.is_empty() {
-        None
-    } else if attempts.len() % 2 == 1 {
-        Some(attempts[attempts.len() / 2] as f64)
-    } else {
-        let mid = attempts.len() / 2;
-        Some((attempts[mid - 1] + attempts[mid]) as f64 / 2.0)
-    };
     let beta = BetaSignals {
-        first_session: rate(first_met, first_of),
         shared_week1: rate(shared_met, shared_of),
         return_week2: rate(return_met, return_of),
         launch_price: rate(launch_met, launch_of),
-        build_failures_7d,
-        build_failure_rate_7d,
-        attempts_before_first_success,
     };
     Ok(Stats {
         accounts_total,
@@ -772,12 +705,6 @@ pub async fn stats(pool: &SqlitePool, now: i64) -> anyhow::Result<Stats> {
         apps_suspended,
         blocked_deploys,
         unreviewed_checks,
-        deploys_7d,
-        deploy_failure_rate_7d: if deploys_7d == 0 {
-            0.0
-        } else {
-            failed as f64 / deploys_7d as f64
-        },
         deploy_p50_ms_7d: percentile(0.5),
         deploy_p95_ms_7d: percentile(0.95),
         beta,
@@ -847,82 +774,29 @@ mod tests {
         .unwrap();
     }
 
-    async fn seed_deploy(
+    async fn seed_build_ms(
         pool: &SqlitePool,
-        id: &str,
         app: &str,
-        status: &str,
-        steps: Option<&str>,
-        created_at: i64,
+        owner: &str,
+        record: &str,
+        window: &str,
+        value: i64,
+        builder_ms: Option<i64>,
     ) {
         sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, steps, created_at, finished_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            "INSERT INTO app_usage_record \
+               (app_id, owner_id, project_id, kind, window, record_id, value, builder_ms, updated_at) \
+             VALUES (?1, ?2, 'hosted-x', 'build_ms', ?3, ?4, ?5, ?6, 0)",
         )
-        .bind(id)
         .bind(app)
-        .bind(format!("sha-{id}"))
-        .bind(status)
-        .bind(steps)
-        .bind(created_at)
+        .bind(owner)
+        .bind(window)
+        .bind(record)
+        .bind(value)
+        .bind(builder_ms)
         .execute(pool)
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn first_session_counts_success_within_24h() {
-        let pool = test_pool().await;
-        let now = 1_750_000_000_000;
-        seed_user(
-            &pool,
-            "u-met",
-            "met@x.test",
-            now - 48 * 3_600_000,
-            "free",
-            None,
-        )
-        .await;
-        seed_user(
-            &pool,
-            "u-late",
-            "late@x.test",
-            now - 48 * 3_600_000,
-            "free",
-            None,
-        )
-        .await;
-        seed_user(
-            &pool,
-            "u-new",
-            "new@x.test",
-            now - 2 * 3_600_000,
-            "free",
-            None,
-        )
-        .await;
-        seed_app(&pool, "a-met", "met", "u-met", now - 48 * 3_600_000, 1).await;
-        seed_app(&pool, "a-late", "late", "u-late", now - 48 * 3_600_000, 2).await;
-        let t0 = now - 48 * 3_600_000;
-        seed_deploy(&pool, "d-met", "a-met", "success", None, t0 + 3_600_000).await;
-        seed_deploy(
-            &pool,
-            "d-late",
-            "a-late",
-            "success",
-            None,
-            t0 + 30 * 3_600_000,
-        )
-        .await;
-        let s = stats(&pool, now).await.unwrap();
-        assert_eq!(
-            s.beta.first_session,
-            Rate {
-                met: 1,
-                of: 2,
-                pct: 50.0
-            }
-        );
     }
 
     #[tokio::test]
@@ -998,56 +872,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_failures_count_last_step_in_worktree_install_build() {
+    async fn build_durations_come_from_hosted_usage_records() {
         let pool = test_pool().await;
         let now = 1_750_000_000_000;
         seed_user(&pool, "u-1", "one@x.test", now - 20 * DAY_MS, "free", None).await;
         seed_app(&pool, "a-1", "one", "u-1", now - 20 * DAY_MS, 1).await;
-        let build = r#"[{"name":"install","ms":1},{"name":"build","ms":2}]"#;
-        let migrate = r#"[{"name":"build","ms":1},{"name":"migrate","ms":2}]"#;
-        seed_deploy(&pool, "d-build", "a-1", "failed", Some(build), now - DAY_MS).await;
-        seed_deploy(
-            &pool,
-            "d-migrate",
-            "a-1",
-            "failed",
-            Some(migrate),
-            now - DAY_MS,
-        )
-        .await;
-        seed_deploy(&pool, "d-null", "a-1", "failed", None, now - DAY_MS).await;
-        seed_deploy(
-            &pool,
-            "d-old",
-            "a-1",
-            "failed",
-            Some(build),
-            now - 8 * DAY_MS,
-        )
-        .await;
+        // Measured builder time wins over wall time; wall time covers
+        // unmeasured attempts. The 8-day-old row falls outside the window.
+        for (record, window, value, builder) in [
+            ("r1", "2025-06-10T00:00:00Z", 10_000, Some(100)),
+            ("r2", "2025-06-11T00:00:00Z", 200, None),
+            ("r3", "2025-06-12T00:00:00Z", 9_000, Some(300)),
+            ("r4", "2025-06-13T00:00:00Z", 400, None),
+            ("r-old", "2025-06-01T00:00:00Z", 1, Some(1)),
+        ] {
+            seed_build_ms(&pool, "a-1", "u-1", record, window, value, builder).await;
+        }
         let s = stats(&pool, now).await.unwrap();
-        assert_eq!(s.beta.build_failures_7d, 1);
-        assert_eq!(s.deploys_7d, 3);
-        assert!((s.beta.build_failure_rate_7d - 1.0 / 3.0).abs() < 1e-12);
-    }
-
-    #[tokio::test]
-    async fn attempts_before_first_success_takes_median() {
-        let pool = test_pool().await;
-        let now = 1_750_000_000_000;
-        seed_user(&pool, "u-1", "one@x.test", now - 20 * DAY_MS, "free", None).await;
-        seed_app(&pool, "a-one", "one", "u-1", now - 20 * DAY_MS, 1).await;
-        seed_app(&pool, "a-three", "three", "u-1", now - 20 * DAY_MS, 2).await;
-        seed_deploy(&pool, "d-a1", "a-one", "success", None, now - 3 * DAY_MS).await;
-        seed_deploy(&pool, "d-b1", "a-three", "failed", None, now - 3 * DAY_MS).await;
-        seed_deploy(&pool, "d-b2", "a-three", "failed", None, now - 2 * DAY_MS).await;
-        seed_deploy(&pool, "d-b3", "a-three", "success", None, now - DAY_MS).await;
-        let s = stats(&pool, now).await.unwrap();
-        assert_eq!(s.beta.attempts_before_first_success, Some(2.0));
+        assert_eq!(s.deploy_p50_ms_7d, Some(200));
+        assert_eq!(s.deploy_p95_ms_7d, Some(400));
 
         let empty = test_pool().await;
         let s = stats(&empty, now).await.unwrap();
-        assert_eq!(s.beta.attempts_before_first_success, None);
+        assert_eq!(s.deploy_p50_ms_7d, None);
+        assert_eq!(s.deploy_p95_ms_7d, None);
     }
 
     #[tokio::test]
@@ -1093,58 +941,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attempts_before_first_success_breaks_timestamp_ties_by_rowid() {
-        let pool = test_pool().await;
-        let now = 1_750_000_000_000;
-        seed_user(&pool, "u-1", "one@x.test", now - 20 * DAY_MS, "free", None).await;
-        seed_app(&pool, "a-tie", "tie", "u-1", now - 20 * DAY_MS, 1).await;
-        seed_app(&pool, "a-early", "early", "u-1", now - 20 * DAY_MS, 2).await;
-        // Same millisecond: the success is inserted first, so the failed row
-        // after it is not an attempt made before the first success.
-        seed_deploy(&pool, "d-tie-ok", "a-tie", "success", None, now - DAY_MS).await;
-        seed_deploy(&pool, "d-tie-bad", "a-tie", "failed", None, now - DAY_MS).await;
-        // Same millisecond the other way round: two attempts.
-        seed_deploy(
-            &pool,
-            "d-early-bad",
-            "a-early",
-            "failed",
-            None,
-            now - DAY_MS,
-        )
-        .await;
-        seed_deploy(
-            &pool,
-            "d-early-ok",
-            "a-early",
-            "success",
-            None,
-            now - DAY_MS,
-        )
-        .await;
-        let s = stats(&pool, now).await.unwrap();
-        assert_eq!(s.beta.attempts_before_first_success, Some(1.5));
-    }
-
-    #[tokio::test]
     async fn stats_json_carries_beta_wire_contract() {
         let pool = test_pool().await;
         let s = stats(&pool, 1_750_000_000_000).await.unwrap();
         let v = serde_json::to_value(&s).unwrap();
         let beta = &v["beta"];
-        for key in [
-            "first_session",
-            "shared_week1",
-            "return_week2",
-            "launch_price",
-        ] {
+        for key in ["shared_week1", "return_week2", "launch_price"] {
             assert!(beta[key]["met"].is_number(), "{key}.met");
             assert!(beta[key]["of"].is_number(), "{key}.of");
             assert!(beta[key]["pct"].is_number(), "{key}.pct");
         }
-        assert!(beta["build_failures_7d"].is_number());
-        assert!(beta["build_failure_rate_7d"].is_number());
-        assert!(beta.get("attempts_before_first_success").is_some());
+        assert!(v["blocked_deploys"].is_number());
+        assert!(v.get("deploy_p50_ms_7d").is_some());
+        assert!(v.get("deploy_p95_ms_7d").is_some());
+        assert!(
+            v.get("deploys_7d").is_none(),
+            "dropped with the deploy table"
+        );
+        assert!(
+            beta.get("attempts_before_first_success").is_none(),
+            "dropped with the deploy table"
+        );
     }
 
     #[tokio::test]

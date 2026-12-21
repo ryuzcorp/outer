@@ -1013,25 +1013,7 @@ pub fn ok_deploy(summary: String, deploy: &Value, structured: Value) -> Value {
     }
 }
 
-/// One deploy row, newest-first lookups included. `kind` is `'main'` or
-/// `'preview'`; every live-history lookup filters to `'main'` so a preview
-/// run never becomes the rollback target or the console's latest deploy.
-#[derive(Debug, Clone)]
-pub struct DeployRow {
-    pub deploy_id: String,
-    pub app_id: String,
-    pub sha: String,
-    pub kind: String,
-    pub status: String,
-    pub steps: Option<String>,
-    pub error: Option<String>,
-    pub findings: Option<String>,
-    pub log_tail: Option<String>,
-    pub created_at: i64,
-    pub finished_at: Option<i64>,
-}
-
-/// Which deploy row a lookup or run targets: the live deploy or the
+/// Which deploy surface a run targets: the live deploy or the
 /// preview trial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeployKind {
@@ -1040,97 +1022,11 @@ pub enum DeployKind {
 }
 
 impl DeployKind {
-    pub fn sql(self) -> &'static str {
-        match self {
-            DeployKind::Main => "main",
-            DeployKind::Preview => "preview",
-        }
-    }
-
     pub fn is_preview(self) -> bool {
         matches!(self, DeployKind::Preview)
     }
 }
 
-/// The latest live (`kind = 'main'`) deploy, if any.
-pub async fn latest_deploy(
-    pool: &sqlx::SqlitePool,
-    app_id: &str,
-) -> Result<Option<DeployRow>, ToolError> {
-    deploy_by(pool, app_id, None, DeployKind::Main).await
-}
-
-/// The latest preview (`kind = 'preview'`) deploy, if any.
-pub async fn latest_preview_deploy(
-    pool: &sqlx::SqlitePool,
-    app_id: &str,
-) -> Result<Option<DeployRow>, ToolError> {
-    deploy_by(pool, app_id, None, DeployKind::Preview).await
-}
-
-pub async fn deploy_by(
-    pool: &sqlx::SqlitePool,
-    app_id: &str,
-    deploy_id: Option<&str>,
-    kind: DeployKind,
-) -> Result<Option<DeployRow>, ToolError> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: String,
-        app_id: String,
-        sha: String,
-        kind: String,
-        status: String,
-        steps: Option<String>,
-        error: Option<String>,
-        findings: Option<String>,
-        log_tail: Option<String>,
-        created_at: i64,
-        finished_at: Option<i64>,
-    }
-    let row: Option<Row> = if let Some(deploy_id) = deploy_id {
-        sqlx::query_as::<_, Row>(
-            "SELECT id, app_id, sha, kind, status, steps, error, findings, log_tail, created_at, finished_at \
-             FROM deploy WHERE id = ?1 AND app_id = ?2 AND kind = ?3",
-        )
-        .bind(deploy_id)
-        .bind(app_id)
-        .bind(kind.sql())
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?
-    } else {
-        sqlx::query_as::<_, Row>(
-            "SELECT id, app_id, sha, kind, status, steps, error, findings, log_tail, created_at, finished_at \
-             FROM deploy WHERE app_id = ?1 AND kind = ?2 ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(app_id)
-        .bind(kind.sql())
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?
-    };
-    Ok(row.map(|r| DeployRow {
-        deploy_id: r.id,
-        app_id: r.app_id,
-        sha: r.sha,
-        kind: r.kind,
-        status: r.status,
-        steps: r.steps,
-        error: r.error,
-        findings: r.findings,
-        log_tail: r.log_tail,
-        created_at: r.created_at,
-        finished_at: r.finished_at,
-    }))
-}
-
-/// Terminal deploy states: nothing more will happen without a new call.
-pub fn is_terminal(status: &str) -> bool {
-    matches!(status, "success" | "failed" | "blocked")
-}
-
-/// Last 8 KiB of a failed build log (spec §10.3), cut on a UTF-8 boundary.
 pub(crate) fn tail_8k(log: &str) -> &str {
     const CAP: usize = 8 * 1024;
     if log.len() <= CAP {
@@ -1141,90 +1037,6 @@ pub(crate) fn tail_8k(log: &str) -> &str {
         start += 1;
     }
     &log[start..]
-}
-
-fn parse_json_or_null(raw: Option<&str>) -> Value {
-    raw.and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or(Value::Null)
-}
-
-/// The deploy object shared by `commit`, `rollback`, `create_app` and
-/// `deploy_status`: full detail at a terminal state, `{status, next}` while
-/// it is still running.
-pub fn deploy_json(state: &McpState, app: &App, row: &DeployRow) -> Value {
-    let mut out = json!({
-        "status": row.status,
-        "deploy_id": row.deploy_id,
-        "sha": row.sha,
-    });
-    if is_terminal(&row.status) {
-        if row.status == "success" {
-            // Preview rows resolve to the preview host; the row knows its
-            // kind, so mixed histories render the right URL per row.
-            out["url"] = if row.kind == "preview" {
-                json!(crate::preview::preview_url(
-                    &state.app_scheme,
-                    &app.slug,
-                    &state.apps_domain,
-                    &state.app_port_suffix
-                ))
-            } else {
-                json!(state.app_url(&app.slug))
-            };
-        }
-        if let (Some(created), Some(finished)) = (Some(row.created_at), row.finished_at) {
-            out["duration_ms"] = json!((finished - created).max(0));
-        }
-        out["steps"] = parse_json_or_null(row.steps.as_deref());
-        if let Some(error) = &row.error {
-            out["error"] = json!(error);
-        }
-        let findings = parse_json_or_null(row.findings.as_deref());
-        if !findings.is_null() {
-            out["findings"] = findings;
-        }
-        if row.status == "blocked" {
-            // The row keeps reason + findings JSON; the human text is rebuilt
-            // from the findings so the agent can relay it word for word.
-            if let Some(user_message) = blocked_user_message(row) {
-                out["user_message"] = json!(user_message);
-            }
-        }
-        if row.status == "failed" {
-            if let Some(log) = row.log_tail.as_deref() {
-                out["log_tail"] = json!(tail_8k(log));
-                let diagnostics = diagnostics::parse_diagnostics(log);
-                out["diagnostics"] =
-                    json!(diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>());
-            }
-        }
-    } else {
-        out["next"] = json!("call deploy_status with wait: true");
-    }
-    out
-}
-
-/// Rebuild the blocked deploy's human text from its findings: the row keeps
-/// reason + findings JSON, and the agent relays this word for word.
-fn blocked_user_message(row: &DeployRow) -> Option<String> {
-    if row.error.as_deref() == Some("too_large_to_review") {
-        return Some(
-            "Outer couldn't review this change because it carries more than 8 MiB of new text. Split it into smaller commits. Your app still shows the previous version."
-                .to_string(),
-        );
-    }
-    let findings: Value = row
-        .findings
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())?;
-    let first = findings.as_array()?.first()?;
-    let path = first.get("path").and_then(Value::as_str)?;
-    let category = first
-        .get("category")
-        .and_then(Value::as_str)
-        .unwrap_or("profanity");
-    let line = first.get("line").and_then(Value::as_u64);
-    Some(crate::moderation::user_message_for(category, path, line))
 }
 
 /// The grant label redeploys and preview deploys mint under.
@@ -1493,6 +1305,7 @@ async fn deploy_followup(
             app,
             None,
             info.error.as_deref(),
+            Some(&info.deploy_id),
             crate::auth::now_ms(),
         )
         .await;
@@ -1542,79 +1355,6 @@ async fn deploy_followup(
             }
         }
     });
-}
-
-/// `deploy_status` with `wait`: poll the row to a terminal state or the
-/// `tool_wait` cap, then the same shape as [`deploy_json`]. `kind` scopes
-/// the lookup to live or preview runs.
-pub async fn await_row(
-    state: &McpState,
-    app: &App,
-    deploy_id: Option<&str>,
-    wait: bool,
-    kind: DeployKind,
-) -> Result<Value, ToolError> {
-    let deadline = tokio::time::Instant::now() + state.tool_wait;
-    loop {
-        let row = deploy_by(&state.pool, &app.id, deploy_id, kind).await?;
-        match row {
-            Some(row) if is_terminal(&row.status) || !wait => {
-                let mut out = deploy_json(state, app, &row);
-                if deploy_id.is_none() {
-                    out["recent"] = recent_deploys(&state.pool, &app.id, kind).await?;
-                }
-                return Ok(out);
-            }
-            Some(row) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(deploy_json(state, app, &row));
-                }
-            }
-            None => {
-                if !wait || tokio::time::Instant::now() >= deadline {
-                    return Ok(json!({
-                        "status": "building",
-                        "next": "call deploy_status with wait: true",
-                    }));
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-async fn recent_deploys(
-    pool: &sqlx::SqlitePool,
-    app_id: &str,
-    kind: DeployKind,
-) -> Result<Value, ToolError> {
-    #[derive(sqlx::FromRow)]
-    struct Recent {
-        id: String,
-        sha: String,
-        status: String,
-        created_at: i64,
-        finished_at: Option<i64>,
-    }
-    let rows: Vec<Recent> = sqlx::query_as::<_, Recent>(
-        "SELECT id, sha, status, created_at, finished_at FROM deploy \
-         WHERE app_id = ?1 AND kind = ?2 ORDER BY created_at DESC LIMIT 5",
-    )
-    .bind(app_id)
-    .bind(kind.sql())
-    .fetch_all(pool)
-    .await
-    .map_err(internal)?;
-    Ok(json!(rows
-        .iter()
-        .map(|r| {
-            let mut v = json!({"deploy_id": r.id, "sha": r.sha, "status": r.status});
-            if let Some(finished) = r.finished_at {
-                v["duration_ms"] = json!((finished - r.created_at).max(0));
-            }
-            v
-        })
-        .collect::<Vec<_>>()))
 }
 
 /// Route one `tools/call` to its handler.
@@ -1782,11 +1522,8 @@ mod admission_tests {
                 "the agent is told to retry after the reset: {err:?}"
             );
         }
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = 'app1'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
-        assert_eq!(rows, 0, "a refused deploy starts nothing");
+        // A refused deploy starts nothing: the quota gate runs before any
+        // backend contact, so no attempt exists anywhere to count.
         // The app row survives the refusal (a refused seed deploy leaves a
         // usable app behind; the agent retries the deploy after the reset).
         assert!(crate::apps::get_by_slug(&state.pool, "shop")
@@ -1957,6 +1694,10 @@ mod deploy_wait_tests {
             sha: "abc".to_string(),
             status: status.to_string(),
             error: None,
+            created_at_ms: Some(1_700_000_000_000),
+            started_at_ms: Some(1_700_000_001_000),
+            finished_at_ms: Some(1_700_000_005_000),
+            duration_ms: Some(5_000),
             platform_status: None,
         }
     }

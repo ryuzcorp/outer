@@ -10,8 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    authed, check_app_quota, internal, latest_deploy, latest_preview_deploy, ok, owner_app,
-    platform_err, run_deploy, Ctx, NoArgs,
+    authed, check_app_quota, internal, ok, owner_app, platform_err, run_deploy, Ctx, NoArgs,
 };
 use crate::apps::{self, App, ModerationState, Visibility};
 use crate::collaborators::Role;
@@ -470,7 +469,12 @@ pub(crate) fn app_status(app: &App, last_status: Option<&str>) -> &'static str {
 }
 
 pub async fn app_summary(ctx: &Ctx<'_>, app: &App, role: Role) -> Result<Value, ToolError> {
-    let last = latest_deploy(&ctx.state.pool, &app.id).await?;
+    // One bad app never fails the whole list: Noite failures read as no
+    // deploy, the same resilience the console apps list has.
+    let last = crate::platform::latest_attempt_for(ctx.state, app, false, "mcp:list_apps")
+        .await
+        .ok()
+        .flatten();
     let status = app_status(app, last.as_ref().map(|r| r.status.as_str()));
     let mut v = json!({
         "slug": app.slug,
@@ -507,10 +511,13 @@ pub async fn app_summary(ctx: &Ctx<'_>, app: &App, role: Role) -> Result<Value, 
         v["last_deploy"] = json!({"sha": last.sha, "status": last.status});
     }
     if let Some(preview) = crate::preview::preview_of(app) {
-        let preview_status = latest_preview_deploy(&ctx.state.pool, &app.id)
-            .await?
-            .map(|row| row.status)
-            .unwrap_or_else(|| "building".to_string());
+        let preview_status =
+            crate::platform::latest_attempt_for(ctx.state, app, true, "mcp:list_apps")
+                .await
+                .ok()
+                .flatten()
+                .map(|info| info.status)
+                .unwrap_or_else(|| "building".to_string());
         v["preview"] = json!({
             "url": crate::preview::preview_url(
                 &ctx.state.app_scheme,

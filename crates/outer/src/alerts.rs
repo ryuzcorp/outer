@@ -339,12 +339,15 @@ async fn send_alert(
 
 /// Email the app owner after the agent's commit produced a failed deploy.
 /// At most one email per app per hour; never raises: a dead mailer must
-/// not fail the deploy response.
+/// not fail the deploy response. `deploy_id` is the Noite attempt the
+/// follow-up settled: the mail deep-links the console Deploys view at that
+/// row; without one the mail links the list.
 pub async fn notify_deploy_failed(
     ctx: &Ctx<'_>,
     app: &App,
     failed_step: Option<&str>,
     error: Option<&str>,
+    deploy_id: Option<&str>,
     now: i64,
 ) {
     let prefs = match get_prefs(ctx.pool, &app.owner_id).await {
@@ -386,6 +389,13 @@ pub async fn notify_deploy_failed(
     };
     let step = failed_step.unwrap_or("unknown step");
     let detail = truncate_middle(error.unwrap_or("no detail recorded"), 500);
+    let mut console = console_app_url(ctx.issuer, &app.slug, "deploys");
+    if let Some(id) = deploy_id {
+        console.push_str(&format!(
+            "&deploy={}",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        ));
+    }
     let unsub = unsubscribe_url(
         ctx.issuer,
         &sign_unsubscribe(ctx.key, &app.owner_id, KIND_DEPLOY_FAILED),
@@ -399,7 +409,7 @@ pub async fn notify_deploy_failed(
          Turn off deploy emails:\n{unsub}\n\
          Manage all email alerts:\n{manage}\n",
         slug = app.slug,
-        console = console_app_url(ctx.issuer, &app.slug, "deploys"),
+        console = console,
         manage = console_url(ctx.issuer, "account"),
     );
     send_alert(
@@ -1107,7 +1117,7 @@ mod tests {
         let issuer = "http://outer.localhost:8080";
 
         let ctx = ctx(&pool, &config.email, issuer);
-        notify_deploy_failed(&ctx, &app, Some("build"), Some("boom"), 1_000).await;
+        notify_deploy_failed(&ctx, &app, Some("build"), Some("boom"), None, 1_000).await;
         let first = sent_to(&codes, "owner@example.com").expect("deploy failure emails the owner");
         assert!(
             first.contains("Deploy failed for shop"),
@@ -1120,7 +1130,7 @@ mod tests {
         assert!(!first.contains("**"), "plain text, no markdown: {first}");
 
         // A repeat failure inside the hour stays silent …
-        notify_deploy_failed(&ctx, &app, Some("build"), Some("boom again"), 2_000).await;
+        notify_deploy_failed(&ctx, &app, Some("build"), Some("boom again"), None, 2_000).await;
         assert!(
             !sent_to(&codes, "owner@example.com")
                 .unwrap()
@@ -1133,12 +1143,55 @@ mod tests {
             &app,
             Some("build"),
             Some("later"),
+            None,
             DEPLOY_DEBOUNCE_MS + 2_000,
         )
         .await;
         assert!(sent_to(&codes, "owner@example.com")
             .unwrap()
             .contains("later"));
+    }
+
+    #[tokio::test]
+    async fn deploy_failure_deep_links_the_hosted_attempt() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        let app = test_app("app1", "shop", "u1");
+        let issuer = "http://outer.localhost:8080";
+
+        // With a Noite attempt id, the mail names the exact row the
+        // console Deploys view shows (attempt ids, not local row ids).
+        let id_ctx = ctx(&pool, &config.email, issuer);
+        notify_deploy_failed(
+            &id_ctx,
+            &app,
+            Some("build"),
+            Some("boom"),
+            Some("dep-7"),
+            1_000,
+        )
+        .await;
+        let with_id = sent_to(&codes, "owner@example.com").expect("deploy failure emails");
+        assert!(
+            with_id.contains("/console?app=shop&t=deploys&deploy=dep-7"),
+            "deep-links the hosted attempt: {with_id}"
+        );
+
+        // Without one, the mail links the list, like before.
+        let pool = test_pool().await;
+        seed_user(&pool, "u1", "owner@example.com").await;
+        let list_ctx = ctx(&pool, &config.email, issuer);
+        notify_deploy_failed(&list_ctx, &app, Some("build"), Some("boom"), None, 1_000).await;
+        let without_id = sent_to(&codes, "owner@example.com").expect("deploy failure emails");
+        assert!(
+            without_id.contains("/console?app=shop&t=deploys"),
+            "links the deploys list: {without_id}"
+        );
+        assert!(
+            !without_id.contains("&deploy="),
+            "no dangling param: {without_id}"
+        );
     }
 
     #[tokio::test]
@@ -1159,7 +1212,7 @@ mod tests {
         .unwrap();
         let app = test_app("app1", "shop", "u1");
         let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
-        notify_deploy_failed(&ctx, &app, None, None, 1_000).await;
+        notify_deploy_failed(&ctx, &app, None, None, None, 1_000).await;
         assert_eq!(
             sent_to(&codes, "owner@example.com"),
             None,

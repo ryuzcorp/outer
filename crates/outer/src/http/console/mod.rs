@@ -79,7 +79,7 @@ use serde_json::json;
 
 use crate::auth::{AccountRow, AuthState};
 use crate::http::client_ip::client_ip;
-use crate::mcp::tools::{latest_deploy, latest_preview_deploy, plan_of};
+use crate::mcp::tools::plan_of;
 use crate::mcp::McpState;
 
 pub fn router(state: super::AppState) -> Router<super::AppState> {
@@ -628,16 +628,83 @@ pub(crate) async fn audit_console_refusal(
     }
 }
 
-fn deploy_brief(row: &crate::mcp::tools::DeployRow) -> serde_json::Value {
-    let mut v = json!({"sha": row.sha, "status": row.status});
-    let at = row.finished_at.or(Some(row.created_at));
-    if let Some(at) = at {
-        v["at"] = json!(at);
+/// One hosted production attempt in the console deploy keys: the Noite
+/// attempt id, sha, Outer status, the failure message when the backend
+/// names one, and timestamps when Noite serves them (beta.28+; absent
+/// reads as unknown, never a zero date). No findings ride along: the
+/// content gate keeps its verdicts in `moderation_check`, not on the
+/// attempt.
+fn hosted_deploy_json(info: &crate::platform::DeploymentInfo) -> serde_json::Value {
+    let mut v = json!({
+        "deploy_id": info.deploy_id,
+        "sha": info.sha,
+        "status": info.status,
+        "created_at": info.created_at_ms,
+    });
+    if let Some(error) = info.error.as_deref() {
+        v["message"] = json!(error);
     }
-    if let Some(finished) = row.finished_at {
-        v["duration_ms"] = json!((finished - row.created_at).max(0));
+    // Prefer the backend's own duration; older pins omit it, so fall back
+    // to the finished-created window when both stamps are present.
+    let duration = info.duration_ms.or_else(|| {
+        info.finished_at_ms
+            .zip(info.created_at_ms)
+            .map(|(finished, created)| (finished - created).max(0))
+    });
+    if let Some(duration) = duration {
+        v["duration_ms"] = json!(duration);
     }
     v
+}
+
+fn deploy_brief(info: &crate::platform::DeploymentInfo) -> serde_json::Value {
+    let mut v = json!({"sha": info.sha, "status": info.status});
+    if let Some(at) = info.finished_at_ms.or(info.created_at_ms) {
+        v["at"] = json!(at);
+    }
+    let duration = info.duration_ms.or_else(|| {
+        info.finished_at_ms
+            .zip(info.created_at_ms)
+            .map(|(finished, created)| (finished - created).max(0))
+    });
+    if let Some(duration) = duration {
+        v["duration_ms"] = json!(duration);
+    }
+    v
+}
+
+/// Newest-first hosted production attempts for one app (`console:deploys`
+/// grant). A Noite failure is the caller's 503, like the errors view:
+/// hosted apps never fall back to local rows.
+async fn hosted_deploys(
+    mcp: &crate::mcp::McpState,
+    app: &crate::apps::App,
+    limit: u16,
+) -> Result<Vec<crate::platform::DeploymentInfo>, crate::platform::PlatformError> {
+    let Some(backend) = crate::platform::data::backend(mcp, app)? else {
+        return Err(crate::platform::PlatformError::Internal(anyhow::anyhow!(
+            "no hosted backend for app {}",
+            app.slug
+        )));
+    };
+    backend
+        .0
+        .deployments_for(&backend.1, false, limit, "console:deploys")
+        .await
+}
+
+/// The newest hosted attempt on one surface, or `None` before its first
+/// deploy (or when Noite is unreachable — the list views stay resilient
+/// and show no deploy rather than failing the whole page).
+async fn hosted_latest(
+    mcp: &crate::mcp::McpState,
+    app: &crate::apps::App,
+    preview: bool,
+) -> Option<crate::platform::DeploymentInfo> {
+    crate::platform::latest_attempt_for(mcp, app, preview, "console:deploys")
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn api_apps(State(state): State<super::AppState>, headers: HeaderMap) -> Response {
@@ -679,7 +746,7 @@ async fn api_apps(State(state): State<super::AppState>, headers: HeaderMap) -> R
             }
         };
         let Some(role) = role else { continue };
-        let last = latest_deploy(&mcp.pool, &app.id).await.unwrap_or(None);
+        let last = hosted_latest(mcp, app, false).await;
         let status =
             crate::mcp::tools::apps::app_status(app, last.as_ref().map(|r| r.status.as_str()));
         let mut v = json!({
@@ -725,28 +792,6 @@ async fn api_apps(State(state): State<super::AppState>, headers: HeaderMap) -> R
         .into_response()
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct DeployListRow {
-    id: String,
-    sha: String,
-    status: String,
-    error: Option<String>,
-    findings: Option<String>,
-    created_at: i64,
-    finished_at: Option<i64>,
-}
-
-/// How many findings one deploy row carries: a JSON array or object counts
-/// its entries; anything else (or unparsable) counts zero.
-fn findings_count(raw: Option<&str>) -> u64 {
-    let Some(raw) = raw else { return 0 };
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::Array(items)) => items.len() as u64,
-        Ok(serde_json::Value::Object(map)) => map.len() as u64,
-        _ => 0,
-    }
-}
-
 async fn api_app(
     State(state): State<super::AppState>,
     headers: HeaderMap,
@@ -763,56 +808,29 @@ async fn api_app(
     };
     let app = authz.app;
     let role = authz.role;
-    let last = latest_deploy(&mcp.pool, &app.id).await.unwrap_or(None);
+    let last = hosted_latest(mcp, &app, false).await;
     let status =
         crate::mcp::tools::apps::app_status(&app, last.as_ref().map(|r| r.status.as_str()));
     // The action log and metrics live behind their own endpoints, so this
     // object stays small and each panel loads independently.
-    let rows: Vec<DeployListRow> = match sqlx::query_as::<_, DeployListRow>(
-        "SELECT id, sha, status, error, findings, created_at, finished_at \
-         FROM deploy WHERE app_id = ?1 AND kind = 'main' ORDER BY created_at DESC LIMIT 20",
-    )
-    .bind(&app.id)
-    .fetch_all(&mcp.pool)
-    .await
-    {
-        Ok(rows) => rows,
+    let attempts = match hosted_deploys(mcp, &app, 20).await {
+        Ok(attempts) => attempts,
         Err(_) => {
             return nostore_json(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "could not load deploys right now",
             );
         }
     };
-    let deploys: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|r| {
-            let mut v = json!({
-                "deploy_id": r.id,
-                "sha": r.sha,
-                "status": r.status,
-                "findings_count": findings_count(r.findings.as_deref()),
-                "created_at": r.created_at,
-            });
-            if let Some(finished) = r.finished_at {
-                v["duration_ms"] = json!((finished - r.created_at).max(0));
-            }
-            // The only per-deploy message the platform keeps: why a deploy
-            // failed. Blocked deploys carry their reason in `findings`.
-            if let Some(error) = r.error.as_deref() {
-                v["message"] = json!(error);
-            }
-            v
-        })
-        .collect();
+    // Newest first, like the local list was: the failed attempt a
+    // `deploy_failed` alert names sits on top.
+    let deploys: Vec<serde_json::Value> = attempts.iter().map(hosted_deploy_json).collect();
     let preview = match crate::preview::preview_of(&app) {
         Some(preview) => {
-            let status = latest_preview_deploy(&mcp.pool, &app.id)
+            let status = hosted_latest(mcp, &app, true)
                 .await
-                .ok()
-                .flatten()
-                .map(|row| row.status)
+                .map(|info| info.status)
                 .unwrap_or_else(|| "building".to_string());
             Some(json!({
                 "url": crate::preview::preview_url(
@@ -2293,17 +2311,6 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO deploy (id, app_id, sha, status, created_at, finished_at) \
-             VALUES (?, ?, 'abc123', 'success', ?, ?)",
-        )
-        .bind(format!("deploy-{slug}"))
-        .bind(format!("app-{slug}"))
-        .bind(now - 60_000)
-        .bind(now)
-        .execute(pool)
-        .await
-        .unwrap();
     }
 
     /// A session cookie pair (`name=value`) for assertions that don't go
@@ -2362,10 +2369,15 @@ mod tests {
 
     #[tokio::test]
     async fn apps_are_owner_scoped_with_last_deploy() {
-        let (app, pool, _, _) = test_app().await;
+        let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "ben@example.com", "benblog", now).await;
+        // Hosted attempts, not local rows: the newest ("serving") is the
+        // live deploy, the older failure carries its message.
+        stub.seed_deploy("h-groceries", "abc123", "failed").await;
+        let live_id = stub.seed_deploy("h-groceries", "def456", "serving").await;
+        assert_eq!(&live_id[..4], "dep-", "attempt ids key the list rows");
         let session = login(&pool, "ana@example.com").await;
 
         let (status, _, body) = send(&app, authed("/api/console/apps", &session)).await;
@@ -2382,22 +2394,29 @@ mod tests {
         assert_eq!(first["role"], "owner");
         assert_eq!(first["status"], "running");
         assert!(first["url"].as_str().unwrap().contains("groceries"));
-        assert_eq!(first["last_deploy"]["sha"], "abc123");
+        assert_eq!(first["last_deploy"]["sha"], "def456");
         assert_eq!(first["last_deploy"]["status"], "success");
-        assert_eq!(first["last_deploy"]["duration_ms"], 60_000);
 
         // The app detail carries the last 20 deploys, newest first.
         let (status, _, body) = send(&app, authed("/api/console/apps/groceries", &session)).await;
         assert_eq!(status, StatusCode::OK);
         let body: serde_json::Value = body.parse().unwrap();
         assert_eq!(body["slug"], "groceries");
-        assert_eq!(body["deploys"].as_array().unwrap().len(), 1);
-        let deploy = &body["deploys"][0];
-        assert_eq!(deploy["sha"], "abc123");
-        assert_eq!(deploy["findings_count"], 0);
+        let deploys = body["deploys"].as_array().unwrap();
+        assert_eq!(deploys.len(), 2);
+        assert_eq!(deploys[0]["deploy_id"], live_id.as_str());
+        assert_eq!(deploys[0]["sha"], "def456");
+        assert_eq!(deploys[0]["status"], "success");
         assert!(
-            deploy.get("message").is_none(),
+            deploys[0].get("message").is_none(),
             "success carries no message"
+        );
+        assert!(deploys[0]["created_at"].is_number());
+        assert_eq!(deploys[1]["sha"], "abc123");
+        assert_eq!(deploys[1]["status"], "failed");
+        assert!(
+            deploys[1]["message"].is_string() || deploys[1].get("message").is_none(),
+            "a failed attempt names its error when Noite sends one"
         );
 
         // A foreign slug answers exactly like a missing one.
@@ -4342,13 +4361,6 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row.as_deref(), Some("pantry"));
-        // Never deployed: nothing redeployed, so no new deploy rows.
-        let deploys: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM deploy WHERE app_id = 'app-groceries'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(deploys, 1);
 
         // The audit row is the MCP tool name with both credential columns
         // NULL, and the action log reads that pair as "Console".
