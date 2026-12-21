@@ -299,8 +299,8 @@ fn truncate_middle(text: &str, max_chars: usize) -> String {
 /// failed send retries on the next trigger instead of going silent.
 /// `list_unsubscribe` is the same one-click URL already printed in the
 /// body: it also travels as `List-Unsubscribe` (+ the RFC 8058 one-click
-/// `List-Unsubscribe-Post`) headers, which the Cloudflare Email Sending
-/// REST API accepts as a `headers` object.
+/// `List-Unsubscribe-Post`) headers, which the Noite instance-mail route
+/// allowlists as a `headers` object.
 async fn send_alert(
     ctx: &Ctx<'_>,
     to: &str,

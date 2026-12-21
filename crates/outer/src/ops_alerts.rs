@@ -379,8 +379,8 @@ async fn check_email(ctx: &OpsCtx<'_>, now: i64) {
         "Outer email sending is failing",
         &format!(
             "{n} consecutive email sends failed ({m} since the last success): {detail}\n\n\
-             Sign-in codes, billing mail and alerts all go through Cloudflare Email Service; \
-             a 429 here usually means the service quota is spent.",
+             Sign-in codes, billing mail and alerts all go through hosted Noite instance mail; \
+             a 429 here usually means the instance quota is spent.",
             n = hb.consecutive_failures,
             m = hb
                 .last_ok_ms
@@ -895,15 +895,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloudflare_429_extends_the_email_streak() {
+    async fn noite_429_extends_the_email_streak() {
         let pool = test_pool().await;
         let (base, fake, server) = fake_email_server().await;
-        let sender = EmailSender::cloudflare(
-            "acct-1".to_string(),
-            "cf-secret-token".to_string(),
+        let sender = EmailSender::noite(
+            crate::platform::NoitePlatform::for_tests(&base),
             crate::auth::EmailFrom::parse("Outer <hello@outer.now>"),
         )
-        .with_api_base(base)
         .with_ops_hook(pool.clone());
         // The fake 429s this address and delivers everything else.
         let err = sender
@@ -927,7 +925,7 @@ mod tests {
         server.abort();
     }
 
-    /// Minimal Cloudflare Email Service fake: 429 for `ratelimit`
+    /// Minimal Noite instance-mail fake: 429 for `ratelimit`
     /// recipients, success otherwise. Localhost only, like the sender
     /// fakes in [`crate::auth::tests`].
     async fn fake_email_server() -> (String, FakeInbox, tokio::task::JoinHandle<()>) {
@@ -937,25 +935,22 @@ mod tests {
         let inbox = FakeInbox::default();
         let route_inbox = inbox.clone();
         let app = axum::Router::new().route(
-            "/client/v4/accounts/{account_id}/email/sending/send",
+            "/api/v1/email/send",
             post(move |Json(body): Json<serde_json::Value>| async move {
                 let to = body["to"].as_str().unwrap_or("").to_string();
                 if to.contains("ratelimit") {
                     return (
                         StatusCode::TOO_MANY_REQUESTS,
                         Json(serde_json::json!({
-                            "success": false,
-                            "errors": [{ "code": 10004, "message": "rate limited" }],
+                            "code": "rate_limited",
+                            "message": "instance email rate limit exceeded",
                         })),
                     );
                 }
                 route_inbox.delivered.lock().unwrap().push(to);
                 (
                     StatusCode::OK,
-                    Json(serde_json::json!({
-                        "success": true, "errors": [],
-                        "result": { "delivered": ["x"], "permanent_bounces": [], "queued": [] },
-                    })),
+                    Json(serde_json::json!({ "ok": true, "messageId": "noite-msg-1" })),
                 )
             }),
         );

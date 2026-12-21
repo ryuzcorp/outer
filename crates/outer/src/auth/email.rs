@@ -1,9 +1,12 @@
-//! Sign-in codes by email through Cloudflare Email Service.
+//! Sign-in codes and app notify mail by email through Noite.
 //!
-//! The sender reuses the `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`
-//! pair the config already reads: no extra secret. On localhost without the
-//! pair the code is logged at INFO instead of emailed. Tests capture codes
-//! in memory behind `#[cfg(test)]`.
+//! The sender calls `POST /api/v1/email/send` on the hosted Noite with the
+//! service bearer (the grant must carry `instance:email`): one mechanism
+//! for sign-in codes and every app notify email. The per-instance budget on
+//! Noite's side is separate from project quotas; Outer keeps its own
+//! monthly ledger below. On localhost without a Noite client the code is
+//! logged at INFO instead of emailed. Tests capture codes in memory behind
+//! `#[cfg(test)]`.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -51,8 +54,8 @@ impl EmailFrom {
     }
 }
 
-/// The Cloudflare Email Service plan allows 3,000 sends per calendar month
-/// (UTC). [`EMAIL_MONTHLY_CAP`] is that cap; the counter lives in the
+/// The relay plan allows 3,000 sends per calendar month (UTC).
+/// [`EMAIL_MONTHLY_CAP`] is that cap; the counter lives in the
 /// `email_month` table (`month "YYYY-MM"`, `sent`), and the ops sweep alerts
 /// at 80 % and 95 % ([`crate::ops_alerts`]). At the cap every send refuses
 /// with [`EmailError::BudgetExhausted`] — including sign-in codes, which flow
@@ -108,8 +111,8 @@ pub fn secs_until_next_month_utc() -> u64 {
         .unwrap_or(60)
 }
 
-/// How one send failed. 429 (Cloudflare code 10004) is retryable; anything
-/// else, including a permanent bounce, is not. The API token never appears
+/// How one send failed. Rate limits are retryable; anything
+/// else, including a permanent bounce, is not. No credential ever appears
 /// in any variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmailError {
@@ -151,23 +154,20 @@ impl std::fmt::Display for EmailError {
 
 impl std::error::Error for EmailError {}
 
-/// The code sender. `Cloudflare` hits the Email Sending REST API;
+/// The code sender. `Noite` calls the hosted Noite instance-mail route;
 /// `Log` prints the code for localhost dev; `Capture` keeps codes in
 /// memory for deterministic tests.
 #[derive(Clone)]
 pub enum EmailSender {
-    Cloudflare {
-        client: reqwest::Client,
-        api_base: String,
-        account_id: String,
-        api_token: String,
+    Noite {
+        platform: Box<crate::platform::NoitePlatform>,
         from: EmailFrom,
         /// Operator-alerting failure hook (L-24): `None` unless the boot
-        /// wired `with_ops_hook`. Only the Cloudflare transport reports;
+        /// wired `with_ops_hook`. Only the Noite transport reports;
         /// the localhost log and test capture senders have no provider.
         ops_hook: Option<crate::ops_alerts::OpsMailHook>,
         /// Monthly send budget (L-22): `None` unless the boot wired
-        /// `with_budget`. Only the Cloudflare transport counts; the
+        /// `with_budget`. Only the Noite transport counts; the
         /// localhost log and test capture senders cost nothing.
         budget: Option<sqlx::SqlitePool>,
     },
@@ -181,8 +181,8 @@ pub enum EmailSender {
 impl std::fmt::Debug for EmailSender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cloudflare { from, ops_hook, .. } => f
-                .debug_struct("Cloudflare")
+            Self::Noite { from, ops_hook, .. } => f
+                .debug_struct("Noite")
                 .field("from", from)
                 .field("ops_hook", &ops_hook.is_some())
                 .finish(),
@@ -194,38 +194,29 @@ impl std::fmt::Debug for EmailSender {
 }
 
 impl EmailSender {
-    /// The production sender: Cloudflare Email Service on
-    /// `https://api.cloudflare.com`.
-    pub fn cloudflare(account_id: String, api_token: String, from: EmailFrom) -> Self {
-        Self::Cloudflare {
-            client: reqwest::Client::new(),
-            api_base: "https://api.cloudflare.com".to_string(),
-            account_id,
-            api_token,
+    /// The production sender: instance mail through the hosted Noite with
+    /// the service bearer (the grant must carry `instance:email`).
+    pub fn noite(platform: crate::platform::NoitePlatform, from: EmailFrom) -> Self {
+        Self::Noite {
+            platform: Box::new(platform),
             from,
             ops_hook: None,
             budget: None,
         }
     }
 
-    /// Record every Cloudflare send in the operator heartbeat table
+    /// Record every Noite send in the operator heartbeat table
     /// (L-24): successes clear the email streak, failures extend it. Wired
     /// once at boot; every clone of the sender carries it.
     pub fn with_ops_hook(self, pool: sqlx::SqlitePool) -> Self {
         match self {
-            Self::Cloudflare {
-                client,
-                api_base,
-                account_id,
-                api_token,
+            Self::Noite {
+                platform,
                 from,
                 budget,
                 ..
-            } => Self::Cloudflare {
-                client,
-                api_base,
-                account_id,
-                api_token,
+            } => Self::Noite {
+                platform,
                 from,
                 ops_hook: Some(crate::ops_alerts::OpsMailHook { pool }),
                 budget,
@@ -233,53 +224,22 @@ impl EmailSender {
             other => other,
         }
     }
-    /// Count every Cloudflare send against the monthly plan budget (L-22)
+    /// Count every Noite send against the monthly plan budget (L-22)
     /// and refuse past the cap with [`EmailError::BudgetExhausted`]. Wired
     /// once at boot next to [`Self::with_ops_hook`]; every clone of the
     /// sender carries it. Sign-in codes flow untouched until the hard cap.
     pub fn with_budget(self, pool: sqlx::SqlitePool) -> Self {
         match self {
-            Self::Cloudflare {
-                client,
-                api_base,
-                account_id,
-                api_token,
+            Self::Noite {
+                platform,
                 from,
                 ops_hook,
                 ..
-            } => Self::Cloudflare {
-                client,
-                api_base,
-                account_id,
-                api_token,
+            } => Self::Noite {
+                platform,
                 from,
                 ops_hook,
                 budget: Some(pool),
-            },
-            other => other,
-        }
-    }
-
-    /// Point the sender at a fake API base (tests only).
-    #[cfg(test)]
-    pub fn with_api_base(self, api_base: String) -> Self {
-        match self {
-            Self::Cloudflare {
-                client,
-                account_id,
-                api_token,
-                from,
-                ops_hook,
-                budget,
-                ..
-            } => Self::Cloudflare {
-                client,
-                api_base,
-                account_id,
-                api_token,
-                from,
-                ops_hook,
-                budget,
             },
             other => other,
         }
@@ -295,7 +255,7 @@ impl EmailSender {
             "Your Outer sign-in code is {code}. It expires in 10 minutes.\n\nIf you didn't ask for this, ignore this email."
         );
         match self {
-            Self::Cloudflare { .. } => self.post(to, &subject, &text, &[]).await,
+            Self::Noite { .. } => self.post(to, &subject, &text, &[]).await,
             Self::Log => {
                 tracing::info!(email = %to, code = %code, "sign-in code (localhost log sender)");
                 Ok(())
@@ -330,7 +290,7 @@ impl EmailSender {
         headers: &[(&str, String)],
     ) -> Result<(), EmailError> {
         match self {
-            Self::Cloudflare { .. } => self.post_from(from, to, subject, text, headers).await,
+            Self::Noite { .. } => self.post_from(from, to, subject, text, headers).await,
             Self::Log => {
                 tracing::info!(from = %from.address, email = %to, subject = %subject, "outbound email (localhost log sender)");
                 Ok(())
@@ -347,11 +307,10 @@ impl EmailSender {
         }
     }
 
-    /// [`send_text`] plus extra RFC headers. The Cloudflare Email Sending
-    /// REST API accepts them as a `headers` object (used for
-    /// `List-Unsubscribe` / `List-Unsubscribe-Post` on alert emails); the
-    /// test capture and localhost log senders record them in the stored
-    /// text.
+    /// [`send_text`] plus extra RFC headers. The instance route allowlists
+    /// the names (used for `List-Unsubscribe` / `List-Unsubscribe-Post` on
+    /// alert emails); the test capture and localhost log senders record
+    /// them in the stored text.
     pub async fn send_text_with_headers(
         &self,
         to: &str,
@@ -360,7 +319,10 @@ impl EmailSender {
         headers: &[(&str, String)],
     ) -> Result<(), EmailError> {
         match self {
-            Self::Cloudflare { from, .. } => self.post_from(from, to, subject, text, headers).await,
+            Self::Noite { from, .. } => {
+                self.post_from(&from.clone(), to, subject, text, headers)
+                    .await
+            }
             Self::Log => {
                 tracing::info!(email = %to, subject = %subject, "outbound email (localhost log sender)");
                 Ok(())
@@ -377,10 +339,10 @@ impl EmailSender {
         }
     }
 
-    /// The Cloudflare Email Sending POST behind [`send_code`] and
+    /// The Noite instance-mail POST behind [`send_code`] and
     /// [`send_text`]. Extra headers travel as the `headers` object the
-    /// REST API documents for list management (`List-Unsubscribe`,
-    /// `List-Unsubscribe-Post`); the object is omitted when empty.
+    /// route allowlists for list management (`List-Unsubscribe`,
+    /// `List-Unsubscribe-Post`) and the per-app tag (`X-Outer-App`).
     async fn post(
         &self,
         to: &str,
@@ -388,8 +350,8 @@ impl EmailSender {
         text: &str,
         headers: &[(&str, String)],
     ) -> Result<(), EmailError> {
-        let Self::Cloudflare { from, .. } = self else {
-            unreachable!("post is only called on the Cloudflare sender");
+        let Self::Noite { from, .. } = self else {
+            unreachable!("post is only called on the Noite sender");
         };
         self.post_from(&from.clone(), to, subject, text, headers)
             .await
@@ -405,30 +367,27 @@ impl EmailSender {
         text: &str,
         headers: &[(&str, String)],
     ) -> Result<(), EmailError> {
-        let Self::Cloudflare {
-            client,
-            api_base,
-            account_id,
-            api_token,
+        let Self::Noite {
+            platform,
             ops_hook,
             budget,
             ..
         } = self
         else {
-            unreachable!("post_from is only called on the Cloudflare sender");
+            unreachable!("post_from is only called on the Noite sender");
         };
         // The operator heartbeat hook (L-24), if the boot wired one: every
         // provider failure extends the `ops_email` streak, every success
-        // clears it. Per-recipient bounces stay out (not a provider
+        // clears it. Permanent bounces stay out (not a provider
         // outage), and recording never fails the send. Inline, not
         // spawned: callers observe the row when the send returns.
         let ops_pool = ops_hook.as_ref().map(|hook| hook.pool.clone());
         // Monthly plan budget (L-22): refuse before sending when this UTC
-        // month is spent, so Cloudflare never bills over the 3,000 cap.
+        // month is spent, so the relay never bills over the 3,000 cap.
         // Warnings at 80 % / 95 % (ops sweep) never block; only the hard cap
         // refuses, sign-in codes included. A ledger lookup failure reads as
         // zero (fail open): sign-in must keep flowing through a local DB
-        // hiccup, and the 429 path below still bounds real overshoot.
+        // hiccup, and the Noite-side budget below still bounds real overshoot.
         let budget_pool = budget.clone();
         if let Some(pool) = &budget_pool {
             let month = month_key(crate::auth::now_ms());
@@ -441,155 +400,101 @@ impl EmailSender {
                 });
             }
         }
-        let url = format!("{api_base}/client/v4/accounts/{account_id}/email/sending/send");
-        let mut payload = serde_json::json!({
-            "to": to,
-            "from": { "address": from.address, "name": from.name },
-            "subject": subject,
-            "text": text,
-        });
-        if !headers.is_empty() {
-            payload["headers"] = headers
+        let req = crate::platform::InstanceEmail {
+            from_name: from.name.clone(),
+            from_address: from.address.clone(),
+            to: to.to_string(),
+            subject: subject.to_string(),
+            text: text.to_string(),
+            headers: headers
                 .iter()
-                .map(|(name, value)| (name.to_string(), serde_json::Value::String(value.clone())))
-                .collect::<serde_json::Map<_, _>>()
-                .into();
-        }
-        let response = match client
-            .post(&url)
-            .bearer_auth(api_token)
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                let err = EmailError::Retryable(scrubbed(&err.to_string()));
-                if let Some(pool) = &ops_pool {
-                    crate::ops_alerts::record_heartbeat_err(
-                        pool,
-                        crate::ops_alerts::KIND_EMAIL,
-                        crate::auth::now_ms(),
-                        &err.to_string(),
-                    )
-                    .await;
-                }
-                return Err(err);
-            }
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect(),
         };
-        let status = response.status();
-        let body: serde_json::Value = match response.json().await {
-            Ok(body) => body,
-            Err(err) => {
-                let err =
-                    EmailError::Retryable(format!("email API returned an unreadable body: {err}"));
-                if let Some(pool) = &ops_pool {
-                    crate::ops_alerts::record_heartbeat_err(
-                        pool,
-                        crate::ops_alerts::KIND_EMAIL,
-                        crate::auth::now_ms(),
-                        &err.to_string(),
-                    )
-                    .await;
-                }
-                return Err(err);
-            }
-        };
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || error_code(&body) == Some(10004) {
-            let err = EmailError::Retryable(
-                "email provider is rate limited, try again shortly".to_string(),
-            );
-            if let Some(pool) = &ops_pool {
+        let outcome = platform.send_instance_email(&req).await;
+        // A transport failure must never carry the bearer back to the
+        // caller: the client keeps it out of every variant, and the scrub
+        // below is defense in depth.
+        let heartbeat_err = |pool: &sqlx::SqlitePool, err: &EmailError| {
+            let pool = pool.clone();
+            let detail = err.to_string();
+            async move {
                 crate::ops_alerts::record_heartbeat_err(
-                    pool,
+                    &pool,
                     crate::ops_alerts::KIND_EMAIL,
                     crate::auth::now_ms(),
-                    &err.to_string(),
+                    &detail,
                 )
                 .await;
             }
-            return Err(err);
-        }
-        if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) != Some(true) {
-            let detail = first_error(&body).unwrap_or_else(|| status.to_string());
-            let err =
-                EmailError::Permanent(format!("email provider refused the message ({detail})"));
-            if let Some(pool) = &ops_pool {
-                crate::ops_alerts::record_heartbeat_err(
-                    pool,
-                    crate::ops_alerts::KIND_EMAIL,
-                    crate::auth::now_ms(),
-                    &err.to_string(),
-                )
-                .await;
+        };
+        match outcome {
+            Ok(_) => {
+                if let Some(pool) = ops_pool {
+                    crate::ops_alerts::record_heartbeat_ok(
+                        &pool,
+                        crate::ops_alerts::KIND_EMAIL,
+                        crate::auth::now_ms(),
+                    )
+                    .await;
+                }
+                // The send landed: count it against this UTC month (best
+                // effort, like the heartbeat above).
+                if let Some(pool) = &budget_pool {
+                    record_sent(pool, &month_key(crate::auth::now_ms())).await;
+                }
+                Ok(())
             }
-            return Err(err);
+            // `recipient_rejected` is what Outer's permanent-bounce handling
+            // needs: the address is dead, never retry it. Like a bounce it
+            // stays out of the provider-outage heartbeat.
+            Err(crate::platform::InstanceEmailError::RecipientRejected) => Err(
+                EmailError::Permanent(format!("email to {to} permanently bounced")),
+            ),
+            Err(crate::platform::InstanceEmailError::RateLimited { .. }) => {
+                let err = EmailError::Retryable(
+                    "email provider is rate limited, try again shortly".to_string(),
+                );
+                if let Some(pool) = &ops_pool {
+                    heartbeat_err(pool, &err).await;
+                }
+                Err(err)
+            }
+            Err(crate::platform::InstanceEmailError::InvalidArgument(detail)) => {
+                let err = EmailError::Permanent(format!(
+                    "email provider refused the message (invalid_argument: {detail})"
+                ));
+                if let Some(pool) = &ops_pool {
+                    heartbeat_err(pool, &err).await;
+                }
+                Err(err)
+            }
+            Err(crate::platform::InstanceEmailError::NotConfigured) => {
+                let err = EmailError::Retryable(
+                    "email sending is not configured on Noite; try again shortly".to_string(),
+                );
+                if let Some(pool) = &ops_pool {
+                    heartbeat_err(pool, &err).await;
+                }
+                Err(err)
+            }
+            Err(
+                crate::platform::InstanceEmailError::Upstream(detail)
+                | crate::platform::InstanceEmailError::Transport(detail),
+            ) => {
+                let err = EmailError::Retryable(scrubbed(&detail));
+                if let Some(pool) = &ops_pool {
+                    heartbeat_err(pool, &err).await;
+                }
+                Err(err)
+            }
         }
-        if permanent_bounce(&body, to) {
-            return Err(EmailError::Permanent(format!(
-                "email to {to} permanently bounced"
-            )));
-        }
-        if let Some(pool) = ops_pool {
-            crate::ops_alerts::record_heartbeat_ok(
-                &pool,
-                crate::ops_alerts::KIND_EMAIL,
-                crate::auth::now_ms(),
-            )
-            .await;
-        }
-        // The send landed: count it against this UTC month (best effort, like
-        // the heartbeat above). Bounces count — they were sent.
-        if let Some(pool) = &budget_pool {
-            record_sent(pool, &month_key(crate::auth::now_ms())).await;
-        }
-        Ok(())
     }
 }
 
-/// The recipient counts as permanently bounced when it appears in
-/// `result.permanent_bounces` or `result.suppressed_recipients`.
-fn permanent_bounce(body: &serde_json::Value, to: &str) -> bool {
-    let result = body.get("result");
-    ["permanent_bounces", "suppressed_recipients"]
-        .iter()
-        .any(|key| {
-            result
-                .and_then(|result| result.get(*key))
-                .and_then(|list| list.as_array())
-                .is_some_and(|list| {
-                    list.iter().any(|entry| {
-                        entry.as_str() == Some(to)
-                            || entry.get("address").and_then(|a| a.as_str()) == Some(to)
-                            || entry.get("email").and_then(|a| a.as_str()) == Some(to)
-                    })
-                })
-        })
-}
-
-/// First `errors[0]` as `code:message`, if the API answered `success:false`.
-fn first_error(body: &serde_json::Value) -> Option<String> {
-    body.get("errors")
-        .and_then(|errors| errors.as_array())
-        .and_then(|errors| errors.first())
-        .map(|err| match err.get("code").and_then(|code| code.as_u64()) {
-            Some(code) => format!(
-                "{code}:{}",
-                err.get("message").and_then(|m| m.as_str()).unwrap_or("?")
-            ),
-            None => err.to_string(),
-        })
-}
-
-fn error_code(body: &serde_json::Value) -> Option<u64> {
-    body.get("errors")
-        .and_then(|errors| errors.as_array())
-        .and_then(|errors| errors.first())
-        .and_then(|err| err.get("code"))
-        .and_then(|code| code.as_u64())
-}
-
-/// A transport error must never carry the bearer token back to the caller.
+/// A transport error must never carry the service bearer back to the caller.
+/// The Noite client already keeps it out of every error variant; the scrub
+/// below is defense in depth.
 fn scrubbed(message: &str) -> String {
     if message.len() > 200 {
         format!("email send failed ({})", &message[..200])
@@ -618,17 +523,6 @@ mod tests {
     }
 
     #[test]
-    fn permanent_bounce_matches_string_and_object_entries() {
-        let body = serde_json::json!({ "result": { "permanent_bounces": ["ana@example.com"] } });
-        assert!(permanent_bounce(&body, "ana@example.com"));
-        assert!(!permanent_bounce(&body, "bob@example.com"));
-        let body = serde_json::json!({ "result": { "suppressed_recipients": [{"address": "ana@example.com"}] } });
-        assert!(permanent_bounce(&body, "ana@example.com"));
-        let body = serde_json::json!({ "result": { "delivered": ["ana@example.com"] } });
-        assert!(!permanent_bounce(&body, "ana@example.com"));
-    }
-
-    #[test]
     fn month_key_uses_utc_calendar_month() {
         let nov = chrono::DateTime::parse_from_rfc3339("2026-11-30T23:59:59Z")
             .unwrap()
@@ -652,29 +546,84 @@ mod tests {
         assert_eq!(sent_in_month(&pool, "2026-12").await, 1);
     }
 
-    /// Notify stops at half the monthly email budget so sign-in codes keep
-    /// flowing: at notify's full share a code still sends, and only the
-    /// hard cap refuses it.
-    #[tokio::test]
-    async fn sign_in_codes_still_send_at_notifys_share_of_the_budget() {
+    /// A fake Noite instance-mail route: records the bearer and body, then
+    /// answers by recipient marker — `bounce` is a permanent 5xx, `ratelimit`
+    /// a 429 with `Retry-After`, `refused` a 400, `unconfigured` a 503.
+    struct FakeNoite {
+        base: String,
+        seen: Arc<Mutex<Vec<serde_json::Value>>>,
+        bearer: Arc<Mutex<Vec<String>>>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn fake_noite() -> FakeNoite {
         use std::sync::{Arc, Mutex};
-        let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let route_delivered = delivered.clone();
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let bearer: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let route_seen = seen.clone();
+        let route_bearer = bearer.clone();
         let app = axum::Router::new().route(
-            "/client/v4/accounts/{account_id}/email/sending/send",
+            "/api/v1/email/send",
             axum::routing::post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    route_delivered
-                        .lock()
-                        .unwrap()
-                        .push(body["to"].as_str().unwrap_or("").to_string());
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "success": true, "errors": [],
-                            "result": { "delivered": ["x"], "permanent_bounces": [], "queued": [] },
-                        })),
-                    )
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    use axum::response::IntoResponse as _;
+                    route_seen.lock().unwrap().push(body.clone());
+                    route_bearer.lock().unwrap().push(
+                        headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    let to = body["to"].as_str().unwrap_or("").to_string();
+                    if to.contains("bounce") {
+                        (
+                            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                            axum::Json(serde_json::json!({
+                                "code": "recipient_rejected",
+                                "message": "the recipient address was permanently rejected",
+                            })),
+                        )
+                            .into_response()
+                    } else if to.contains("ratelimit") {
+                        (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "2")],
+                            axum::Json(serde_json::json!({
+                                "code": "rate_limited",
+                                "message": "instance email rate limit exceeded",
+                            })),
+                        )
+                            .into_response()
+                    } else if to.contains("refused") {
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({
+                                "code": "invalid_argument",
+                                "message": "from.address is not on an allowlisted sending domain",
+                            })),
+                        )
+                            .into_response()
+                    } else if to.contains("unconfigured") {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({
+                                "code": "mail_not_configured",
+                                "message": "email sending is not configured",
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "messageId": "noite-msg-1",
+                            })),
+                        )
+                            .into_response()
+                    }
                 },
             ),
         );
@@ -685,14 +634,29 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let pool = crate::auth::test_support::test_pool().await;
-        let sender = EmailSender::cloudflare(
-            "acct-1".to_string(),
-            "cf-secret-token".to_string(),
+        FakeNoite {
+            base,
+            seen,
+            bearer,
+            _server: server,
+        }
+    }
+
+    fn noite_sender(base: &str) -> EmailSender {
+        EmailSender::noite(
+            crate::platform::NoitePlatform::for_tests(base),
             EmailFrom::parse("Outer <hello@outer.now>"),
         )
-        .with_api_base(base)
-        .with_budget(pool.clone());
+    }
+
+    /// Notify stops at half the monthly email budget so sign-in codes keep
+    /// flowing: at notify's full share a code still sends, and only the
+    /// hard cap refuses it.
+    #[tokio::test]
+    async fn sign_in_codes_still_send_at_notifys_share_of_the_budget() {
+        let fake = fake_noite().await;
+        let pool = crate::auth::test_support::test_pool().await;
+        let sender = noite_sender(&fake.base).with_budget(pool.clone());
         let month = month_key(crate::auth::now_ms());
         sqlx::query(
             "INSERT INTO email_month (month, sent) VALUES (?1, ?2) \
@@ -704,52 +668,72 @@ mod tests {
         .await
         .unwrap();
         sender.send_code("ana@example.com", "123456").await.unwrap();
-        assert_eq!(delivered.lock().unwrap().len(), 1);
-        server.abort();
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
+        assert_eq!(fake.bearer.lock().unwrap()[0], "Bearer outer-test-bearer");
+        assert_eq!(fake.seen.lock().unwrap()[0]["to"], "ana@example.com");
     }
 
     #[tokio::test]
-    async fn cloudflare_sender_counts_success_and_refuses_past_the_cap() {
-        use std::sync::{Arc, Mutex};
-        let delivered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let route_delivered = delivered.clone();
-        let app = axum::Router::new().route(
-            "/client/v4/accounts/{account_id}/email/sending/send",
-            axum::routing::post(
-                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
-                    route_delivered
-                        .lock()
-                        .unwrap()
-                        .push(body["to"].as_str().unwrap_or("").to_string());
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "success": true, "errors": [],
-                            "result": { "delivered": ["x"], "permanent_bounces": [], "queued": [] },
-                        })),
-                    )
-                },
-            ),
+    async fn noite_sender_shape_bounce_and_retry() {
+        let fake = fake_noite().await;
+        let sender = noite_sender(&fake.base);
+        sender.send_code("ana@example.com", "123456").await.unwrap();
+        let seen = fake.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["to"], "ana@example.com");
+        assert_eq!(
+            seen[0]["from"],
+            serde_json::json!({ "address": "hello@outer.now", "name": "Outer" })
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .await
-                .unwrap();
-        });
+        assert!(seen[0]["subject"].as_str().unwrap().contains("123456"));
+        assert!(seen[0]["text"].as_str().unwrap().contains("123456"));
+        let bearer = fake.bearer.lock().unwrap().clone();
+        assert_eq!(bearer[0], "Bearer outer-test-bearer");
+
+        let err = sender
+            .send_code("bounce@example.com", "123456")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmailError::Permanent(_)), "{err}");
+        assert!(
+            !err.to_string().contains("outer-test-bearer"),
+            "bearer never leaks"
+        );
+
+        let err = sender
+            .send_code("ratelimit@example.com", "123456")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmailError::Retryable(_)), "{err}");
+        assert!(
+            !err.to_string().contains("outer-test-bearer"),
+            "bearer never leaks"
+        );
+
+        let err = sender
+            .send_code("refused@example.com", "123456")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmailError::Permanent(_)), "{err}");
+        assert!(err.to_string().contains("invalid_argument"));
+
+        let err = sender
+            .send_code("unconfigured@example.com", "123456")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmailError::Retryable(_)), "{err}");
+        assert!(err.to_string().contains("not configured"));
+    }
+
+    #[tokio::test]
+    async fn noite_sender_counts_success_and_refuses_past_the_cap() {
+        let fake = fake_noite().await;
         let pool = crate::auth::test_support::test_pool().await;
-        let sender = EmailSender::cloudflare(
-            "acct-1".to_string(),
-            "cf-secret-token".to_string(),
-            EmailFrom::parse("Outer <hello@outer.now>"),
-        )
-        .with_api_base(base)
-        .with_budget(pool.clone());
+        let sender = noite_sender(&fake.base).with_budget(pool.clone());
         sender.send_text("ana@example.com", "s", "b").await.unwrap();
         let month = month_key(crate::auth::now_ms());
         assert_eq!(sent_in_month(&pool, &month).await, 1);
-        assert_eq!(delivered.lock().unwrap().len(), 1);
+        assert_eq!(fake.seen.lock().unwrap().len(), 1);
         // At the cap the send refuses before any HTTP, with a retry-next-month
         // message: the current month keeps its count and the fake sees nothing.
         sqlx::query("UPDATE email_month SET sent = ?1 WHERE month = ?2")
@@ -772,13 +756,12 @@ mod tests {
             ),
             "{msg}"
         );
-        assert_eq!(delivered.lock().unwrap().len(), 1, "no HTTP past the cap");
+        assert_eq!(fake.seen.lock().unwrap().len(), 1, "no HTTP past the cap");
         assert_eq!(sent_in_month(&pool, &month).await, EMAIL_MONTHLY_CAP);
         // The localhost log sender is unwired and stays unlimited.
         EmailSender::Log
             .send_text("x@example.com", "s", "b")
             .await
             .unwrap();
-        server.abort();
     }
 }

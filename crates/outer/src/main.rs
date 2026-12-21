@@ -675,21 +675,24 @@ async fn edge_connector() -> anyhow::Result<()> {
 }
 
 /// Build the auth module's state from config: issuer from scheme + domain +
-/// port, Cloudflare Email Service when the Cloudflare pair is set, log-only
-/// codes on localhost without it.
-fn auth_state(config: &Config, pool: &sqlx::SqlitePool) -> anyhow::Result<outer::auth::AuthState> {
+/// port, instance mail through the hosted Noite when its client is
+/// configured, log-only codes on localhost without it.
+fn auth_state(
+    config: &Config,
+    pool: &sqlx::SqlitePool,
+    noite: Option<outer::platform::NoitePlatform>,
+) -> anyhow::Result<outer::auth::AuthState> {
     let issuer = platform_url(config);
-    let email = match &config.cloudflare {
-        Some(cf) => outer::auth::EmailSender::cloudflare(
-            cf.account_id.clone(),
-            cf.api_token.clone(),
+    let email = match noite {
+        Some(platform) => outer::auth::EmailSender::noite(
+            platform,
             outer::auth::EmailFrom::parse(&config.email_from),
         ),
         // Codes in the log are a localhost convenience only: off localhost
         // a missing sender must stop the boot, never leak live codes.
         None if config.is_local() => outer::auth::EmailSender::Log,
         None => anyhow::bail!(
-            "no email sender: set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (Cloudflare Email Service)"
+            "no email sender: set OUTER_NOITE_API and OUTER_NOITE_GRANT_FILE (hosted Noite instance mail)"
         ),
     };
     Ok(outer::auth::AuthState {
@@ -853,13 +856,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // One client for the slug/name check: it fails closed when it is `None`
     // on localhost dev, and passes with a warning there.
     let jev = jev_client(&config)?;
-    let mut auth = auth_state(&config, &pool)?;
-    // Operator alerting (L-24): every Cloudflare send records into the
+    // The hosted Noite client doubles as the email transport: sign-in codes
+    // and app notify mail go through its instance-mail route. Built before
+    // auth so the sender holds it; a second handle is built below for the
+    // crawl and hosted-app paths.
+    let email_noite = build_noite(&config)?;
+    let mut auth = auth_state(&config, &pool, email_noite)?;
+    // Operator alerting (L-24): every Noite send records into the
     // `ops_email` heartbeat, so the sweep below sees provider failures
     // (429 included). The sender is cloned everywhere from here, so one
     // hook covers every mail path.
     auth.config.email = auth.config.email.with_ops_hook(pool.clone());
-    // Monthly send budget (L-22): every Cloudflare send counts against this
+    // Monthly send budget (L-22): every Noite send counts against this
     // UTC month's 3,000 cap, and the sender refuses past it with a
     // retry-next-month message (sign-in codes flow until the hard cap).
     auth.config.email = auth.config.email.with_budget(pool.clone());

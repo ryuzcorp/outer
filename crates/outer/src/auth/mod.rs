@@ -85,7 +85,7 @@ pub struct AuthConfig {
     pub access_ttl: Duration,
     /// `OUTER_OAUTH_REFRESH_TTL_D` (90 d).
     pub refresh_ttl: Duration,
-    /// Cloudflare Email Service, or log-only on localhost without the pair.
+    /// Hosted Noite instance mail, or log-only on localhost without Noite.
     pub email: EmailSender,
     /// `OUTER_NOTIFY_FROM`: the address app notify emails send from.
     /// `None` means notify is unconfigured (`POST /v1/notify` 503s).

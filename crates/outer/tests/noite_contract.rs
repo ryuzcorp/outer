@@ -2196,3 +2196,30 @@ async fn commit_ops_apply_and_mismatch_round_trip() {
 
     client.delete_project(&project).await.ok();
 }
+
+/// Instance mail against the contract Noite: the compose wires no SMTP
+/// relay, so a well-formed send answers `mail_not_configured` — proving the
+/// route exists, the bootstrap grant carries `instance:email`, and the
+/// refusal is typed (not a 404, a scope denial, or an auth failure).
+#[tokio::test]
+#[ignore]
+async fn instance_email_reports_mail_not_configured_without_smtp() {
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let err = client
+        .send_instance_email(&outer::platform::InstanceEmail {
+            from_name: "Outer".to_string(),
+            from_address: "hello@outer.now".to_string(),
+            to: "ops@example.com".to_string(),
+            subject: "contract probe".to_string(),
+            text: "the contract compose has no SMTP relay".to_string(),
+            headers: vec![],
+        })
+        .await
+        .expect_err("no SMTP relay: the send must fail");
+    assert!(
+        matches!(err, outer::platform::InstanceEmailError::NotConfigured),
+        "without SMTP the route answers mail_not_configured, got: {err:?}"
+    );
+}

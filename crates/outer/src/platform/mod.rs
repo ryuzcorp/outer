@@ -26,7 +26,7 @@ pub mod usage;
 use sqlx::SqlitePool;
 use std::future::Future;
 
-pub use noite::NoitePlatform;
+pub use noite::{InstanceEmail, InstanceEmailError, InstanceEmailSent, NoitePlatform};
 
 /// Where one app's platform effects run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

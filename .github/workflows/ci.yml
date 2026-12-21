@@ -155,7 +155,7 @@ jobs:
             --principal "$principal_id" \
             --scope instance:projects --scope instance:limits --scope instance:state \
             --scope instance:domains --scope instance:usage --scope instance:grants \
-            --scope instance:audit \
+            --scope instance:audit --scope instance:email \
             --instance --ttl-secs 3600 --label outer-ci)
           bearer=$(printf '%s\n' "$grant_json" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')
           if [ -z "$bearer" ]; then

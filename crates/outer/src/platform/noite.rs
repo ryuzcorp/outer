@@ -162,6 +162,71 @@ struct MintGrantBody {
 struct MintedGrant {
     bearer: String,
 }
+
+/// One instance-mail send: the whole `POST /api/v1/email/send` body minus
+/// `html` (Outer sends text only). Extra headers ride as an object; Noite
+/// allowlists the names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceEmail {
+    pub from_name: String,
+    pub from_address: String,
+    pub to: String,
+    pub subject: String,
+    pub text: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// The accepted send: Noite's relay message id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceEmailSent {
+    pub message_id: String,
+}
+
+/// How one instance-mail send failed. The service bearer never appears in
+/// any variant; `Upstream`/`Transport` carry Noite's `{code, message}` text
+/// or the trimmed transport line, already bearer-free.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceEmailError {
+    /// Noite refused the shape (unknown header, off-allowlist sender, line
+    /// break): the caller's bug, never retried.
+    InvalidArgument(String),
+    /// Noite has no SMTP relay configured.
+    NotConfigured,
+    /// A permanent 5xx on RCPT: drop the address, never retry it.
+    RecipientRejected,
+    /// The per-instance budget is spent; `retry_after_secs` carries Noite's
+    /// `Retry-After` ask when it sent one.
+    RateLimited { retry_after_secs: Option<u64> },
+    /// Noite refused or failed the send any other way.
+    Upstream(String),
+    /// The request never reached Noite.
+    Transport(String),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceEmailBody {
+    from: InstanceEmailFrom,
+    to: String,
+    subject: String,
+    text: String,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    headers: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceEmailFrom {
+    name: String,
+    address: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceEmailSentBody {
+    #[serde(default)]
+    message_id: String,
+}
 /// The `tree` response: the resolved sha, the entries, and whether the cap
 /// cut the listing (`host/source.rs` caps at 5,000 like the local reader).
 #[derive(Debug, Deserialize)]
@@ -1470,6 +1535,64 @@ impl NoitePlatform {
             expires_at: Instant::now() + Duration::from_secs(GRANT_TTL_SECS as u64),
         })
     }
+    /// Instance mail through Noite (`POST /api/v1/email/send`) with the
+    /// service bearer: the grant must carry `instance:email`. Deliberately
+    /// outside the send gate and [`Self::check`]: the route has its own
+    /// Noite-side budget (a 429 here parks nothing else), and the
+    /// per-class 429 brake is for the commit/build/grant budgets the gate
+    /// mirrors. Callers map [`InstanceEmailError`] onto their own failure
+    /// contract; the bearer never appears in any variant.
+    pub async fn send_instance_email(
+        &self,
+        req: &InstanceEmail,
+    ) -> Result<InstanceEmailSent, InstanceEmailError> {
+        let url = format!("{}/api/v1/email/send", self.api_base);
+        let body = InstanceEmailBody {
+            from: InstanceEmailFrom {
+                name: req.from_name.clone(),
+                address: req.from_address.clone(),
+            },
+            to: req.to.clone(),
+            subject: req.subject.clone(),
+            text: req.text.clone(),
+            headers: req.headers.iter().cloned().collect(),
+        };
+        let res = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.service_bearer)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| InstanceEmailError::Transport(trim_transport(&err)))?;
+        let GatedResponse { response, .. } = res;
+        let res = check_ok(response).await.map_err(|err| match err {
+            PlatformError::Api {
+                status,
+                message,
+                retry_after_secs,
+            } => match status {
+                400 => InstanceEmailError::InvalidArgument(message),
+                422 => InstanceEmailError::RecipientRejected,
+                429 => InstanceEmailError::RateLimited { retry_after_secs },
+                503 => InstanceEmailError::NotConfigured,
+                _ => InstanceEmailError::Upstream(message),
+            },
+            PlatformError::Conflict { message, .. } => InstanceEmailError::Upstream(message),
+            PlatformError::Transport(message) => InstanceEmailError::Transport(message),
+            PlatformError::Invalid(message) => InstanceEmailError::Transport(message),
+            PlatformError::Internal(err) => InstanceEmailError::Transport(format!("{err:#}")),
+            PlatformError::Commit(err) => InstanceEmailError::Transport(err.to_string()),
+        })?;
+        let sent: InstanceEmailSentBody = res
+            .json()
+            .await
+            .map_err(|err| InstanceEmailError::Transport(trim_transport(&err)))?;
+        Ok(InstanceEmailSent {
+            message_id: sent.message_id,
+        })
+    }
+
     /// The hosted id every read/write addresses. A native-shaped ref here
     /// is a caller bug: fail loudly instead of addressing the wrong scope.
     pub(crate) fn hosted_id(project: &ProjectRef) -> Result<&str, PlatformError> {
@@ -4306,6 +4429,37 @@ mod tests {
             grants.iter().any(|grant| grant.project_id == "p-1"
                 && grant.scopes == vec!["project:read".to_string()]),
             "archive must mint project:read: {grants:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_email_posts_the_noite_body_and_returns_its_id() {
+        let stub = crate::platform::noite_stub::spawn().await;
+        let platform = NoitePlatform::for_tests(&stub.base);
+        let sent = platform
+            .send_instance_email(&InstanceEmail {
+                from_name: "Outer".to_string(),
+                from_address: "hello@outer.now".to_string(),
+                to: "ana@example.com".to_string(),
+                subject: "Your Outer sign-in code is 123456".to_string(),
+                text: "Your Outer sign-in code is 123456.".to_string(),
+                headers: vec![("X-Outer-App".to_string(), "shop".to_string())],
+            })
+            .await
+            .expect("stub instance mail");
+        assert_eq!(sent.message_id, "stub-email-1");
+        let bodies = stub.state.sent_emails().await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0],
+            serde_json::json!({
+                "from": { "name": "Outer", "address": "hello@outer.now" },
+                "to": "ana@example.com",
+                "subject": "Your Outer sign-in code is 123456",
+                "text": "Your Outer sign-in code is 123456.",
+                "headers": { "X-Outer-App": "shop" },
+            }),
+            "the client posts Noite's wire shape: {bodies:?}"
         );
     }
 

@@ -2738,7 +2738,8 @@ async fn cimd_loopback_redirect_ignores_port() {
     assert_eq!(again.redirect_uris, client.redirect_uris);
 }
 
-/// A fake Cloudflare Email Service: records the request, behaves by address.
+/// A fake Noite instance-mail route: records the bearer and body, answers
+/// by recipient marker.
 struct FakeEmail {
     seen: Arc<Mutex<Vec<serde_json::Value>>>,
     bearer: Arc<Mutex<Vec<String>>>,
@@ -2750,46 +2751,55 @@ async fn fake_email() -> (String, FakeEmail, tokio::task::JoinHandle<()>) {
     let seen_route = seen.clone();
     let bearer_route = bearer.clone();
     let app = Router::new().route(
-        "/client/v4/accounts/{account_id}/email/sending/send",
-        post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
-            seen_route.lock().unwrap().push(body.clone());
-            bearer_route.lock().unwrap().push(
-                headers.get("authorization").unwrap().to_str().unwrap().to_string(),
-            );
-            let to = body["to"].as_str().unwrap_or("").to_string();
-            if to.contains("bounce") {
-                return (
+        "/api/v1/email/send",
+        post(
+            |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                seen_route.lock().unwrap().push(body.clone());
+                bearer_route.lock().unwrap().push(
+                    headers
+                        .get("authorization")
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                let to = body["to"].as_str().unwrap_or("").to_string();
+                if to.contains("bounce") {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({
+                            "code": "recipient_rejected",
+                            "message": "the recipient address was permanently rejected",
+                        })),
+                    );
+                }
+                if to.contains("ratelimit") {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "code": "rate_limited",
+                            "message": "instance email rate limit exceeded",
+                        })),
+                    );
+                }
+                if to.contains("refused") {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "code": "invalid_argument",
+                            "message": "from.address is not on an allowlisted sending domain",
+                        })),
+                    );
+                }
+                (
                     StatusCode::OK,
                     Json(serde_json::json!({
-                        "success": true, "errors": [],
-                        "result": { "delivered": [], "permanent_bounces": [to], "queued": [] },
+                        "ok": true,
+                        "messageId": "noite-msg-1",
                     })),
-                );
-            }
-            if to.contains("ratelimit") {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(serde_json::json!({
-                        "success": false, "errors": [{ "code": 10004, "message": "rate limited" }],
-                    })),
-                );
-            }
-            if to.contains("refused") {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "success": false, "errors": [{ "code": 10001, "message": "email.sending.error.invalid_request_schema" }],
-                    })),
-                );
-            }
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "success": true, "errors": [],
-                    "result": { "delivered": [to], "permanent_bounces": [], "queued": [] },
-                })),
-            )
-        }),
+                )
+            },
+        ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2806,18 +2816,13 @@ async fn fake_email() -> (String, FakeEmail, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn cloudflare_sender_shape_bounce_and_retry() {
+async fn noite_sender_shape_bounce_and_retry() {
     use crate::auth::email::{EmailError, EmailFrom, EmailSender};
     let (base, fake, _server) = fake_email().await;
-    let sender = EmailSender::Cloudflare {
-        client: reqwest::Client::new(),
-        api_base: base,
-        account_id: "acct-1".to_string(),
-        api_token: "cf-secret-token".to_string(),
-        from: EmailFrom::parse("Outer <hello@outer.now>"),
-        ops_hook: None,
-        budget: None,
-    };
+    let sender = EmailSender::noite(
+        crate::platform::NoitePlatform::for_tests(&base),
+        EmailFrom::parse("Outer <hello@outer.now>"),
+    );
 
     sender.send_code("ana@example.com", "123456").await.unwrap();
     let seen = fake.seen.lock().unwrap().clone();
@@ -2830,7 +2835,7 @@ async fn cloudflare_sender_shape_bounce_and_retry() {
     );
     assert!(seen[0]["subject"].as_str().unwrap().contains("123456"));
     assert!(seen[0]["text"].as_str().unwrap().contains("123456"));
-    assert_eq!(bearer[0], "Bearer cf-secret-token");
+    assert_eq!(bearer[0], "Bearer outer-test-bearer");
 
     let err = sender
         .send_code("bounce@example.com", "123456")
@@ -2838,8 +2843,8 @@ async fn cloudflare_sender_shape_bounce_and_retry() {
         .unwrap_err();
     assert!(matches!(err, EmailError::Permanent(_)), "{err}");
     assert!(
-        !err.to_string().contains("cf-secret-token"),
-        "token never leaks"
+        !err.to_string().contains("outer-test-bearer"),
+        "bearer never leaks"
     );
 
     let err = sender
@@ -2848,8 +2853,8 @@ async fn cloudflare_sender_shape_bounce_and_retry() {
         .unwrap_err();
     assert!(matches!(err, EmailError::Retryable(_)), "{err}");
     assert!(
-        !err.to_string().contains("cf-secret-token"),
-        "token never leaks"
+        !err.to_string().contains("outer-test-bearer"),
+        "bearer never leaks"
     );
 
     let err = sender
@@ -2857,7 +2862,7 @@ async fn cloudflare_sender_shape_bounce_and_retry() {
         .await
         .unwrap_err();
     assert!(matches!(err, EmailError::Permanent(_)), "{err}");
-    assert!(err.to_string().contains("10001"));
+    assert!(err.to_string().contains("invalid_argument"));
 }
 
 #[tokio::test]
@@ -2865,12 +2870,10 @@ async fn send_code_at_the_email_cap_tells_the_human_next_month() {
     use crate::auth::email::{month_key, EmailFrom, EmailSender, EMAIL_MONTHLY_CAP};
     let pool = test_pool().await;
     let (mut cfg, _) = test_config();
-    cfg.email = EmailSender::cloudflare(
-        "acct-1".to_string(),
-        "tok".to_string(),
+    cfg.email = EmailSender::noite(
+        crate::platform::NoitePlatform::for_tests("http://127.0.0.1:1"),
         EmailFrom::parse("Outer <hello@outer.now>"),
     )
-    .with_api_base("http://127.0.0.1:1".to_string())
     .with_budget(pool.clone());
     let month = month_key(crate::auth::now_ms());
     sqlx::query("INSERT INTO email_month (month, sent) VALUES (?1, ?2)")

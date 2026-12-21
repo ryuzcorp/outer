@@ -752,6 +752,9 @@ pub(crate) struct StubState {
     next_grant: AtomicUsize,
     /// Grants minted through `/api/v1/grants`, in order.
     grants: tokio::sync::Mutex<Vec<MintedGrant>>,
+    /// Every instance-mail body received through `/api/v1/email/send`, in
+    /// order.
+    sent_emails: tokio::sync::Mutex<Vec<Value>>,
     inner: tokio::sync::Mutex<Inner>,
 }
 
@@ -779,6 +782,12 @@ impl StubState {
     /// Every grant minted through `/api/v1/grants`, in order.
     pub(crate) async fn minted_grants(&self) -> Vec<MintedGrant> {
         self.grants.lock().await.clone()
+    }
+
+    /// Every instance-mail body received through `/api/v1/email/send`, in
+    /// order.
+    pub(crate) async fn sent_emails(&self) -> Vec<Value> {
+        self.sent_emails.lock().await.clone()
     }
 
     /// Make the next commit fail, so the create's seed-failure cleanup runs.
@@ -1026,6 +1035,7 @@ fn router(state: Arc<StubState>) -> Router {
         .route("/ready", get(|| async { Json(json!({})) }))
         .route("/api/v1/grants", post(grant))
         .route("/api/v1/projects", post(create_project).get(list_projects))
+        .route("/api/v1/email/send", post(send_email))
         .route(
             "/api/v1/projects/{id}",
             get(get_project).patch(patch_project).delete(delete_project),
@@ -1206,6 +1216,18 @@ pub(crate) fn spawn_sync() -> NoiteStub {
 
 async fn not_found_json() -> axum::response::Response {
     not_found("stub: no such route")
+}
+
+/// A thin canned double for instance mail: records the body and answers
+/// `{ok: true, messageId}`. Refusal mapping is covered against scripted
+/// fakes in `auth::email`, not here.
+async fn send_email(
+    State(state): State<Arc<StubState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    state.sent_emails.lock().await.push(body);
+    let n = state.sent_emails.lock().await.len();
+    Json(json!({ "ok": true, "messageId": format!("stub-email-{n}") }))
 }
 
 async fn grant(State(state): State<Arc<StubState>>, Json(body): Json<Value>) -> impl IntoResponse {

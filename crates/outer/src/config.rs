@@ -40,11 +40,9 @@ impl std::fmt::Debug for R2Config {
     }
 }
 
-/// Cloudflare account credentials shared by the Jev moderation client,
-/// the email sender and browser rendering
-/// (`CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, with optional
-/// `CLOUDFLARE_ZONE_ID`). `None` is localhost dev only: off localhost
-/// `serve` refuses to boot without an email sender.
+/// Cloudflare account credentials shared by the Jev moderation client and
+/// browser rendering (`CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`, with
+/// optional `CLOUDFLARE_ZONE_ID`). `None` is localhost dev only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CloudflareConfig {
     /// `CLOUDFLARE_ACCOUNT_ID`.
@@ -331,7 +329,8 @@ pub struct Config {
     /// `OUTER_STORE=r2|memory` plus the R2 variables.
     pub store: StoreKind,
     /// Cloudflare pair (`CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_API_TOKEN`,
-    /// optional `CLOUDFLARE_ZONE_ID`) for Jev, email and browser rendering.
+    /// optional `CLOUDFLARE_ZONE_ID`) for Jev and browser rendering.
+    /// Email goes through the hosted Noite, not this pair.
     /// Read only with `OUTER_STORE=r2`; `None` on localhost dev (log-only
     /// email codes, Jev/browser off) and with the memory store. The
     /// snapshot store uses the parent R2 keys in [`StoreKind::R2`]
