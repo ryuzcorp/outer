@@ -18,6 +18,7 @@
 //! | `ops_queue` | non-terminal deploy rows over a depth threshold |
 //! | `ops_email_budget_warn` | this UTC month's sends at 80 % of the 3,000 cap |
 //! | `ops_email_budget_crit` | this UTC month's sends at 95 % of the 3,000 cap |
+//! | `ops_usage_stale` | the hosted usage feed has not applied for over six hours |
 //!
 //! Jev and email outages are tracked in the `ops_heartbeat` table: the
 //! classify call sites and the email sender record ok/err, and the sweep
@@ -45,6 +46,9 @@ pub const KIND_QUEUE: &str = "ops_queue";
 pub const KIND_EMAIL_BUDGET_WARN: &str = "ops_email_budget_warn";
 /// The monthly email budget crossed 95 % (`ops:email-budget-95` subject).
 pub const KIND_EMAIL_BUDGET_CRIT: &str = "ops_email_budget_crit";
+/// The hosted usage feed has not applied for over six hours
+/// (`ops:usage-stale` subject).
+pub const KIND_USAGE_STALE: &str = "ops_usage_stale";
 
 /// Thresholds for the operator sweep. Parsed once from the environment in
 /// [`crate::config`] (`OUTER_OPS_*`); tests build it literally.
@@ -58,6 +62,8 @@ pub struct OpsAlertConfig {
     pub deploy_queue_depth: i64,
     /// Alert when Jev has failed continuously for this long.
     pub jev_outage: Duration,
+    /// Alert when the hosted usage feed has not applied for this long.
+    pub usage_stale: Duration,
     /// At most one mail per alert kind per this window.
     pub cooldown: Duration,
 }
@@ -69,6 +75,7 @@ impl Default for OpsAlertConfig {
             disk_free_min_bytes: 5 * 1024 * 1024 * 1024,
             deploy_queue_depth: 50,
             jev_outage: Duration::from_secs(900),
+            usage_stale: Duration::from_secs(6 * 3600),
             cooldown: Duration::from_secs(3600),
         }
     }
@@ -232,6 +239,29 @@ pub fn email_budget_crit(sent: u64, cap: u64) -> bool {
 /// Snapshot failure decision: the sync tick's last error, if any.
 pub fn snapshot_failed(status: &SnapshotStatus) -> Option<&str> {
     status.last_error.as_deref()
+}
+
+/// Usage-staleness decision: the newest hosted usage applied more than the
+/// threshold ago. `None` (the feed never applied) never alerts on its own:
+/// a fresh boot or a Noite-disabled install has no cursor row, and the
+/// sweep's hosted-app guard skips those anyway. A future stamp (clock skew)
+/// reads as fresh, never stale.
+pub fn usage_stale(last_applied_ms: Option<i64>, now: i64, cfg: &OpsAlertConfig) -> bool {
+    match last_applied_ms {
+        None => false,
+        Some(last) => now.saturating_sub(last) > cfg.usage_stale.as_millis() as i64,
+    }
+}
+
+/// Whether any hosted (Noite) app exists: without one there is no feed to
+/// be stale, so the staleness check stays silent instead of paging about a
+/// cursor row that can never exist.
+async fn has_hosted_apps(pool: &SqlitePool) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM app WHERE platform = 'noite'")
+        .fetch_one(pool)
+        .await
+        .map(|n| n > 0)
+        .unwrap_or(false)
 }
 
 /// Free vs total bytes on `path` via `statvfs`. `None` when the path cannot
@@ -445,6 +475,39 @@ async fn check_suspended(ctx: &OpsCtx<'_>, now: i64) {
     }
 }
 
+/// The hosted usage feed check: when hosted apps exist but the feed has not
+/// applied for over the threshold, page the operator. Build-minutes
+/// admission, the storage freeze and the usage ledger all read the feed's
+/// rows, so a stale feed silently under-reads them; the mail names the lag
+/// in hours and points at the feed, never at any app or owner. `now` is
+/// injected (tests run it on a fake clock).
+async fn check_usage(ctx: &OpsCtx<'_>, now: i64) {
+    if !has_hosted_apps(ctx.pool).await {
+        return;
+    }
+    let last = crate::platform::usage::last_applied_ms(ctx.pool).await;
+    if !usage_stale(last, now, ctx.cfg) {
+        return;
+    }
+    let hours = last.map(|t| minutes_ago(now, t) / 60).unwrap_or(-1);
+    notify_ops(
+        ctx,
+        KIND_USAGE_STALE,
+        "ops:usage-stale",
+        "Outer hosted usage feed stale",
+        &format!(
+            "No hosted usage has applied for {hours} h (threshold {t} h). \
+             Build-minutes admission, the storage freeze and the usage ledger read the \
+             hosted feed's rows, so they are under-reading while it lags. Check the \
+             limits sweep logs for `usage feed` refusals and whether Noite's \
+             `/api/v1/usage` is inside its deadline; this repeats hourly until a page applies.",
+            t = ctx.cfg.usage_stale.as_secs() / 3600,
+        ),
+        now,
+    )
+    .await;
+}
+
 async fn check_queue(ctx: &OpsCtx<'_>, now: i64) {
     let depth = match deploy_queue_depth(ctx.pool).await {
         Ok(depth) => depth,
@@ -516,7 +579,7 @@ async fn check_email_budget(ctx: &OpsCtx<'_>, now: i64) {
     }
 }
 
-/// One sweep tick: all seven checks. Never raises; a dead mailer or a failed
+/// One sweep tick: all eight checks. Never raises; a dead mailer or a failed
 /// lookup only logs.
 pub async fn check_all(ctx: &OpsCtx<'_>, now: i64) {
     check_snapshot(ctx, now).await;
@@ -526,6 +589,7 @@ pub async fn check_all(ctx: &OpsCtx<'_>, now: i64) {
     check_jev(ctx, now).await;
     check_suspended(ctx, now).await;
     check_queue(ctx, now).await;
+    check_usage(ctx, now).await;
 }
 
 /// Run [`check_all`] every `every`; each tick logs and continues.
@@ -967,5 +1031,117 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeInbox {
         delivered: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[test]
+    fn usage_stale_fires_past_the_threshold() {
+        let cfg = cfg();
+        let window = cfg.usage_stale.as_millis() as i64;
+        // Never applied (fresh boot, Noite disabled): silent on its own;
+        // the sweep's hosted-app guard decides those cases.
+        assert!(!usage_stale(None, NOW, &cfg));
+        assert!(!usage_stale(Some(NOW), NOW, &cfg));
+        assert!(!usage_stale(Some(NOW - window), NOW, &cfg));
+        assert!(usage_stale(Some(NOW - window - 1), NOW, &cfg));
+        // A future stamp (clock skew) reads as fresh, never stale.
+        assert!(!usage_stale(Some(NOW + 60_000), NOW, &cfg));
+    }
+
+    async fn seed_hosted_app(pool: &SqlitePool) {
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
+                          last_activity_at, created_at, platform, noite_project_id) \
+             VALUES ('hosted-app', 'hosted-shop', 'u1', 10002, 18201, 18202, 0, 0, \
+                     'noite', 'hosted-proj')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_cursor(pool: &SqlitePool, updated_at: i64) {
+        sqlx::query(
+            "INSERT INTO noite_usage_cursor (id, cursor, updated_at, feed_version) \
+             VALUES ('noite', 'cursor', ?1, 3) \
+             ON CONFLICT(id) DO UPDATE SET updated_at = ?1",
+        )
+        .bind(updated_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_feed_mails_ops_once_per_cooldown() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        let sync = StateSync::new("test-usage");
+        let admins = vec!["ops@example.com".to_string()];
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_hosted_app(&pool).await;
+        let stale = NOW - cfg.usage_stale.as_millis() as i64 - 60_000;
+        seed_cursor(&pool, stale).await;
+
+        check_usage(
+            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
+            NOW,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
+        assert!(codes.lock().unwrap().contains_key("ops@example.com"));
+
+        // Inside the cooldown: silent, no new ledger row.
+        codes.lock().unwrap().clear();
+        check_usage(
+            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
+            NOW + 1_000,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
+        assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
+
+        // A fresh apply clears the alert without any mail.
+        seed_cursor(&pool, NOW).await;
+        check_usage(
+            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
+            NOW + 2_000,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
+    }
+
+    #[tokio::test]
+    async fn usage_check_silent_without_hosted_apps_or_a_fresh_feed() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        let sync = StateSync::new("test-usage-quiet");
+        let admins = vec!["ops@example.com".to_string()];
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_app(&pool, "app1", "shop", "u1").await;
+
+        // A stale cursor but no hosted apps: nothing to be stale.
+        seed_cursor(&pool, NOW - cfg.usage_stale.as_millis() as i64 - 60_000).await;
+        check_usage(
+            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
+            NOW,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 0);
+        assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
+
+        // Hosted apps but a fresh feed: silent.
+        seed_hosted_app(&pool).await;
+        seed_cursor(&pool, NOW).await;
+        check_usage(
+            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
+            NOW,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 0);
+        assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
     }
 }

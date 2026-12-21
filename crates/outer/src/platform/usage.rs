@@ -78,6 +78,76 @@ const MAX_PAGES_PER_TICK: usize = 8;
 /// Late rows inserted behind the keyset cursor (a completion landing after
 /// the sweep passed its minute) are recovered by this cursor-less tail.
 const TAIL_HOURS: i64 = 6;
+/// The tail's page size. Late rows are rare, so small pages keep each call
+/// cheap; the page cap above still bounds a tick and the cursor-less replay
+/// is idempotent, so a flood simply drains over several ticks.
+const TAIL_LIMIT: usize = 200;
+/// Kinds the cursor-less tail re-reads for late rows. The two live-measured
+/// storage gauges (`r2_bytes`, `durable_bytes`) are deliberately absent:
+/// Noite re-measures every project's S3 prefix on each unfiltered call, so a
+/// tail that re-fetched the whole window unfiltered every five minutes blew
+/// the per-call deadline (the prod 504s) and hammered the API (the 429s).
+/// Gauges refresh through the cursor walk as new hourly windows arrive;
+/// nothing reads them sub-hourly (the storage freeze decides hourly), so a
+/// gauge that moves mid-hour surfaces on the next sweep, not the next tick.
+const TAIL_KINDS: &[&str] = &[
+    "requests",
+    "build_ms",
+    "cpu_ms",
+    "memory_bytes",
+    "log_bytes",
+    "d1_bytes",
+];
+/// Jittered exponential backoff for a failing feed (504s, 429s, transport
+/// errors): consecutive failures push the next attempt out, so an outage
+/// sees a trickle instead of a five-minute hammer. The cap is pure in the
+/// failure count; the caller draws `0..=cap` jitter (tests inject it,
+/// production draws from `rand`), so simultaneous ticks spread instead of
+/// retrying in lockstep.
+pub fn backoff_cap_ms(failures: u32) -> i64 {
+    const BASE_MS: i64 = 30_000;
+    const CAP_MS: i64 = 30 * 60_000;
+    let shift = failures.saturating_sub(1).min(10);
+    BASE_MS.saturating_mul(1 << shift).min(CAP_MS)
+}
+
+/// Backoff state for one feed consumer, shared by the ticker and the hourly
+/// sweep so both back off together. In memory only: a restart retries
+/// immediately, and the persisted cursor (not this) is what resumes the
+/// feed, so nothing is lost by forgetting a streak across a boot.
+#[derive(Debug, Default)]
+pub struct FeedBackoff {
+    failures: u32,
+    retry_after_ms: i64,
+}
+
+impl FeedBackoff {
+    /// Whether the next consume must be skipped at `now_ms`.
+    pub fn should_wait(&self, now_ms: i64) -> bool {
+        now_ms < self.retry_after_ms
+    }
+
+    /// A successful consume clears the streak.
+    pub fn record_ok(&mut self) {
+        self.failures = 0;
+        self.retry_after_ms = 0;
+    }
+
+    /// Consecutive failures so far (0 after a success).
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    /// Register a failure at `now_ms`, holding retries until
+    /// `now_ms + jitter_ms`. The caller draws `jitter_ms` from
+    /// `0..=backoff_cap_ms(failures + 1)`; it is clamped here, so tests can
+    /// pass exact edges without an RNG.
+    pub fn record_err(&mut self, now_ms: i64, jitter_ms: i64) {
+        self.failures = self.failures.saturating_add(1);
+        let cap = backoff_cap_ms(self.failures);
+        self.retry_after_ms = now_ms.saturating_add(jitter_ms.clamp(0, cap));
+    }
+}
 const RETAIN_DAYS: i64 = 35;
 /// A feed/page older than two hourly sweeps is no longer evidence for a hard
 /// quota decision. Noite's D1 sampler ticks every 10 min and keeps the last
@@ -170,8 +240,22 @@ pub async fn consume(
     let mut cursor = checkpoint.cursor.clone();
     let mut stored_version = checkpoint.feed_version;
 
+    // Anchor the read at the oldest un-applied position. Noite defaults an
+    // absent `since` to the last 24 h, so after a longer outage the cursor
+    // alone would skip the gap between the cursor and that default forever:
+    // a missed window would never backfill. A cursor that is not a server
+    // cursor shape (hand-written test cursors) keeps the default lookback.
+    let anchored_since = cursor.as_deref().and_then(cursor_window);
+
     for _ in 0..MAX_PAGES_PER_TICK {
-        let mut page = fetch_page(noite, cursor.as_deref(), None).await?;
+        let mut page = fetch_page(
+            noite,
+            cursor.as_deref(),
+            anchored_since.as_deref(),
+            None,
+            DEFAULT_LIMIT,
+        )
+        .await?;
         // First page at a newer capability after a committed cursor: replay
         // once from the source's default lookback so records already behind
         // the old cursor (v2 ids, then v3 builder measurements) are re-read.
@@ -181,7 +265,7 @@ pub async fn consume(
             cursor.is_some(),
         ) {
             cursor = None;
-            page = fetch_page(noite, None, None).await?;
+            page = fetch_page(noite, None, None, None, DEFAULT_LIMIT).await?;
         }
         counts.pages += 1;
         let version = page.feed_version.unwrap_or(1);
@@ -227,20 +311,45 @@ pub async fn consume(
         }
     }
 
-    // Late events behind the keyset cursor and re-emitted gauges. This never
-    // moves the checkpoint; the record id makes every re-apply idempotent.
+    // Late events behind the keyset cursor. This never moves the checkpoint;
+    // the record id makes every re-apply idempotent. One cheap kind-filtered
+    // walk per stored kind (see `TAIL_KINDS`): the old unfiltered tail
+    // re-measured every project's live storage prefix on every call, which
+    // is what blew the per-call deadline.
     let since = iso(now_ms.saturating_sub(TAIL_HOURS * 3_600_000));
-    let mut tail_cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES_PER_TICK {
-        let page = fetch_page(noite, tail_cursor.as_deref(), Some(&since)).await?;
-        counts.pages += 1;
-        let version = page.feed_version.unwrap_or(1);
-        validate_page(&page, version)?;
-        if page.records.is_empty() {
-            apply_page(
+    for kind in TAIL_KINDS {
+        let mut tail_cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES_PER_TICK {
+            let page = fetch_page(
+                noite,
+                tail_cursor.as_deref(),
+                Some(&since),
+                Some(kind),
+                TAIL_LIMIT,
+            )
+            .await?;
+            counts.pages += 1;
+            let version = page.feed_version.unwrap_or(1);
+            validate_page(&page, version)?;
+            if page.records.is_empty() {
+                apply_page(
+                    pool,
+                    &page,
+                    &[],
+                    now_ms,
+                    version,
+                    CursorWrite::Keep,
+                    None,
+                    None,
+                )
+                .await?;
+                break;
+            }
+            counts.records += page.records.len();
+            let page_counts = apply_page(
                 pool,
                 &page,
-                &[],
+                &page.records,
                 now_ms,
                 version,
                 CursorWrite::Keep,
@@ -248,27 +357,38 @@ pub async fn consume(
                 None,
             )
             .await?;
-            break;
-        }
-        counts.records += page.records.len();
-        let page_counts = apply_page(
-            pool,
-            &page,
-            &page.records,
-            now_ms,
-            version,
-            CursorWrite::Keep,
-            None,
-            None,
-        )
-        .await?;
-        merge_counts(&mut counts, page_counts);
-        match page.next_cursor {
-            Some(next) => tail_cursor = Some(next),
-            None => break,
+            merge_counts(&mut counts, page_counts);
+            match page.next_cursor {
+                Some(next) => tail_cursor = Some(next),
+                None => break,
+            }
         }
     }
     Ok(counts)
+}
+
+/// The cursor's window: the oldest position the checkpoint has not
+/// certified. Server cursors are shaped `window|project|kind[|pos]`, so the
+/// text before the first `|` is the window to resume from. Anything else
+/// keeps the server default lookback (returns `None`).
+fn cursor_window(cursor: &str) -> Option<String> {
+    if !cursor.contains('|') {
+        return None;
+    }
+    let window = cursor.split('|').next().filter(|w| !w.is_empty())?;
+    chrono::DateTime::parse_from_rfc3339(window).ok()?;
+    Some(window.to_string())
+}
+
+/// The last successful feed apply (`noite_usage_cursor.updated_at` moves on
+/// every applied page, empty ones included; failures never touch it). `None`
+/// when the feed never applied: Noite disabled or a fresh boot. The
+/// `usage_stale` operator alert reads this.
+pub async fn last_applied_ms(pool: &SqlitePool) -> Option<i64> {
+    sqlx::query_scalar("SELECT updated_at FROM noite_usage_cursor WHERE id = 'noite'")
+        .fetch_optional(pool)
+        .await
+        .unwrap_or(None)
 }
 
 fn merge_counts(into: &mut Counts, from: Counts) {
@@ -363,8 +483,10 @@ async fn fetch_page(
     noite: &NoitePlatform,
     cursor: Option<&str>,
     since: Option<&str>,
+    kind: Option<&str>,
+    limit: usize,
 ) -> anyhow::Result<UsagePage> {
-    let mut url = format!("{}/api/v1/usage?limit={}", noite.api_base(), DEFAULT_LIMIT);
+    let mut url = format!("{}/api/v1/usage?limit={limit}", noite.api_base());
     if let Some(cursor) = cursor {
         url.push_str("&cursor=");
         url.push_str(&encode(cursor));
@@ -372,6 +494,10 @@ async fn fetch_page(
     if let Some(since) = since {
         url.push_str("&since=");
         url.push_str(&encode(since));
+    }
+    if let Some(kind) = kind {
+        url.push_str("&kind=");
+        url.push_str(&encode(kind));
     }
     let res = noite
         .http()
@@ -2379,5 +2505,254 @@ mod tests {
             stored_owner(&pool, "build_ms:deploy:post").await.as_deref(),
             Some("u2")
         );
+    }
+
+    #[test]
+    fn backoff_cap_doubles_to_a_thirty_minute_ceiling() {
+        assert_eq!(backoff_cap_ms(0), 30_000);
+        assert_eq!(backoff_cap_ms(1), 30_000);
+        assert_eq!(backoff_cap_ms(2), 60_000);
+        assert_eq!(backoff_cap_ms(3), 120_000);
+        assert_eq!(backoff_cap_ms(6), 960_000);
+        assert_eq!(backoff_cap_ms(7), 1_800_000);
+        assert_eq!(backoff_cap_ms(100), 1_800_000);
+    }
+
+    #[test]
+    fn feed_backoff_skips_then_recovers() {
+        let mut backoff = FeedBackoff::default();
+        assert!(!backoff.should_wait(1_000));
+        backoff.record_err(1_000, 30_000);
+        assert_eq!(backoff.failures(), 1);
+        assert!(backoff.should_wait(1_000 + 29_999));
+        assert!(!backoff.should_wait(1_000 + 30_000));
+        backoff.record_ok();
+        assert_eq!(backoff.failures(), 0);
+        assert!(!backoff.should_wait(1_000 + 30_000));
+        // Jitter clamps to the cap: a wild draw cannot hold the feed
+        // for longer than the failure count earns.
+        backoff.record_err(5_000, i64::MAX);
+        assert!(backoff.should_wait(5_000 + 29_999));
+        assert!(!backoff.should_wait(5_000 + 30_000));
+    }
+
+    #[test]
+    fn cursor_window_anchors_server_cursors_only() {
+        assert_eq!(
+            cursor_window("2026-12-10T00:00:00Z|hosted-a1|requests").as_deref(),
+            Some("2026-12-10T00:00:00Z")
+        );
+        assert_eq!(
+            cursor_window(
+                "2026-12-10T00:00:00Z|hosted-a1|build_ms|2026-12-10T00:05:00Z|build_ms:deploy:x"
+            )
+            .as_deref(),
+            Some("2026-12-10T00:00:00Z")
+        );
+        assert_eq!(cursor_window("v2-cursor"), None);
+        assert_eq!(cursor_window("not-a-date|hosted-a1|requests"), None);
+        assert_eq!(cursor_window(""), None);
+    }
+
+    #[tokio::test]
+    async fn last_applied_ms_tracks_success_only() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        assert_eq!(last_applied_ms(&pool).await, None);
+        apply(&pool, &[], 42, 3, None).await;
+        assert_eq!(last_applied_ms(&pool).await, Some(42));
+    }
+
+    /// A scripted `/api/v1/usage` stub with Noite-like range semantics: it
+    /// serves `statuses` head-first (a scripted refusal, then success) and
+    /// filters `records` to windows at or after `max(since, cursor window)`
+    /// and strictly past the cursor key, defaulting an absent `since` to
+    /// the last 24 h exactly like Noite.
+    async fn spawn_scripted_usage_stub(
+        statuses: Vec<u16>,
+        records: Vec<serde_json::Value>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::response::IntoResponse as _;
+        use std::collections::VecDeque;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(VecDeque::from(statuses)));
+        let app = axum::Router::new().route(
+            "/api/v1/usage",
+            axum::routing::get({
+                let seen = seen.clone();
+                let pending = pending.clone();
+                move |uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    let pending = pending.clone();
+                    let records = records.clone();
+                    async move {
+                        let raw = uri.query().unwrap_or_default().to_string();
+                        seen.lock().expect("queries").push(raw.clone());
+                        let status = pending.lock().expect("statuses").pop_front().unwrap_or(200);
+                        if status != 200 {
+                            return (
+                                axum::http::StatusCode::from_u16(status)
+                                    .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                                axum::Json(serde_json::json!({
+                                    "code": "upstream_timeout",
+                                    "message": "stub: scripted refusal",
+                                })),
+                            )
+                                .into_response();
+                        }
+                        let query: std::collections::HashMap<String, String> = raw
+                            .split('&')
+                            .filter(|pair| !pair.is_empty())
+                            .filter_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                let v = percent_encoding::percent_decode_str(v)
+                                    .decode_utf8()
+                                    .ok()?
+                                    .into_owned();
+                                Some((k.to_string(), v))
+                            })
+                            .collect();
+                        let day_ago = (chrono::Utc::now() - chrono::Duration::hours(24))
+                            .format("%Y-%m-%dT%H:%M:%SZ")
+                            .to_string();
+                        let since = query.get("since").cloned().unwrap_or(day_ago);
+                        let (floor, triple): (String, (String, String, String, String)) =
+                            match query.get("cursor") {
+                                Some(cursor) => {
+                                    let mut parts = cursor.split('|');
+                                    let w = parts.next().unwrap_or_default().to_string();
+                                    (
+                                        w.clone(),
+                                        (
+                                            w,
+                                            parts.next().unwrap_or_default().to_string(),
+                                            parts.next().unwrap_or_default().to_string(),
+                                            parts.next().unwrap_or_default().to_string(),
+                                        ),
+                                    )
+                                }
+                                None => (
+                                    String::new(),
+                                    (String::new(), String::new(), String::new(), String::new()),
+                                ),
+                            };
+                        let at = since.max(floor);
+                        let mut kept: Vec<&serde_json::Value> = records
+                            .iter()
+                            .filter(|row| {
+                                let w = row["window"].as_str().unwrap_or_default();
+                                let p = row["project"].as_str().unwrap_or_default();
+                                let k = row["kind"].as_str().unwrap_or_default();
+                                w >= at.as_str()
+                                    && (w.to_string(), p.to_string(), k.to_string(), String::new())
+                                        > triple
+                            })
+                            .collect();
+                        kept.sort_by(|a, b| {
+                            (
+                                a["window"].as_str().unwrap_or_default(),
+                                a["project"].as_str().unwrap_or_default(),
+                                a["kind"].as_str().unwrap_or_default(),
+                            )
+                                .cmp(&(
+                                    b["window"].as_str().unwrap_or_default(),
+                                    b["project"].as_str().unwrap_or_default(),
+                                    b["kind"].as_str().unwrap_or_default(),
+                                ))
+                        });
+                        let resume = kept.last().map(|row| {
+                            format!(
+                                "{}|{}|{}",
+                                row["window"].as_str().unwrap_or_default(),
+                                row["project"].as_str().unwrap_or_default(),
+                                row["kind"].as_str().unwrap_or_default()
+                            )
+                        });
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "feedVersion": 3,
+                                "records": kept,
+                                "nextCursor": null,
+                                "resumeCursor": resume,
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted usage stub");
+        let addr = listener.local_addr().expect("scripted usage stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A 504 fails the tick and commits nothing; the recovery replays from
+    /// the cursor window (not Noite's 24 h default lookback), so the missed
+    /// window backfills with no holes and the checkpoint advances. Every
+    /// tail re-read is kind-filtered: no unfiltered sweep re-measures every
+    /// project's storage on each call.
+    #[tokio::test]
+    async fn feed_refusal_then_success_backfills_the_gap() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        sqlx::query(
+            "INSERT INTO noite_usage_cursor (id, cursor, updated_at, feed_version) \
+             VALUES ('noite', '2026-12-10T00:00:00Z|hosted-a1|requests', 1, 3)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let gap = vec![
+            serde_json::json!({"project": "hosted-a1", "kind": "build_ms", "window": "2026-12-10T01:00:00Z", "value": 500, "recordId": "build_ms:deploy:gap1"}),
+            serde_json::json!({"project": "hosted-a1", "kind": "build_ms", "window": "2026-12-10T02:00:00Z", "value": 300, "recordId": "build_ms:deploy:gap2"}),
+        ];
+        let (base, seen) = spawn_scripted_usage_stub(vec![504], gap).await;
+        let noche = NoitePlatform::for_tests(&base);
+
+        let err = consume(&pool, Some(&noche), 2).await.unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err:?}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_usage_record")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "a refused page commits nothing");
+        assert_eq!(
+            load_checkpoint(&pool).await.unwrap().cursor.as_deref(),
+            Some("2026-12-10T00:00:00Z|hosted-a1|requests")
+        );
+
+        let counts = consume(&pool, Some(&noche), 3).await.unwrap();
+        assert!(counts.records >= 2, "{counts:?}");
+        assert_eq!(
+            build_ms_used_on_day(&pool, "u1", "2026-12-10")
+                .await
+                .unwrap(),
+            800,
+            "the missed window backfills once the feed recovers"
+        );
+        assert_eq!(
+            load_checkpoint(&pool).await.unwrap().cursor.as_deref(),
+            Some("2026-12-10T02:00:00Z|hosted-a1|build_ms")
+        );
+
+        let queries = seen.lock().expect("queries").clone();
+        assert!(
+            queries[0].contains("since=2026%2D12%2D10"),
+            "the keyset walk anchors `since` at the cursor window: {queries:?}"
+        );
+        for query in &queries {
+            if query.contains("since=") {
+                assert!(
+                    query.contains("kind=") || query.contains("cursor="),
+                    "no unfiltered tail sweep: {query}"
+                );
+            }
+        }
     }
 }

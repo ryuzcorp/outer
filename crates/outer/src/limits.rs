@@ -550,26 +550,45 @@ fn month_start_ms(now_ms: i64) -> i64 {
 const FEED_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Consume the hosted feed once under the shared guard (see
-/// [`spawn_limits_sweep`]).
+/// [`spawn_limits_sweep`]), honoring the shared jittered backoff: after a
+/// failure (504, 429, transport) ticks skip the feed until the backoff
+/// lapses instead of hammering an ailing upstream every five minutes. A
+/// skipped tick returns empty success, so the hourly sweep still rolls up
+/// native minutes and checks caps. The persisted cursor (not the backoff)
+/// is what resumes the feed, so a skipped tick loses nothing.
 async fn consume_feed(
     pool: &sqlx::SqlitePool,
     noite: Option<&crate::platform::NoitePlatform>,
     now_ms: i64,
     guard: &tokio::sync::Mutex<()>,
+    backoff: &tokio::sync::Mutex<crate::platform::usage::FeedBackoff>,
 ) -> anyhow::Result<crate::platform::usage::Counts> {
+    if backoff.lock().await.should_wait(now_ms) {
+        return Ok(crate::platform::usage::Counts::default());
+    }
     let _ticket = guard.lock().await;
-    crate::platform::usage::consume(pool, noite, now_ms).await
+    let out = crate::platform::usage::consume(pool, noite, now_ms).await;
+    let mut state = backoff.lock().await;
+    match &out {
+        Ok(_) => state.record_ok(),
+        Err(_) => {
+            let cap = crate::platform::usage::backoff_cap_ms(state.failures().saturating_add(1));
+            state.record_err(now_ms, rand::random_range(0..=cap));
+        }
+    }
+    out
 }
 
 /// The frequent feed ticker: same serialized consume as the hourly sweep,
 /// on its own short interval. Detached (like the sweep tasks this binary
-/// spawns); a failed tick warns and the next tick resumes from the
-/// persisted cursor.
+/// spawns); a failed tick warns, arms the shared backoff, and the next
+/// tick resumes from the persisted cursor.
 fn spawn_feed_ticker(
     pool: sqlx::SqlitePool,
     noite: Option<crate::platform::NoitePlatform>,
     interval: std::time::Duration,
     guard: std::sync::Arc<tokio::sync::Mutex<()>>,
+    backoff: std::sync::Arc<tokio::sync::Mutex<crate::platform::usage::FeedBackoff>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(interval);
@@ -579,7 +598,7 @@ fn spawn_feed_ticker(
         loop {
             timer.tick().await;
             let now_ms = chrono::Utc::now().timestamp_millis();
-            if let Err(err) = consume_feed(&pool, noite.as_ref(), now_ms, &guard).await {
+            if let Err(err) = consume_feed(&pool, noite.as_ref(), now_ms, &guard, &backoff).await {
                 tracing::warn!("usage feed ticker: hosted usage feed failed: {err:#}");
             }
         }
@@ -622,13 +641,18 @@ pub async fn hosted_storage_peak_on_month(
 pub fn spawn_limits_sweep(deps: LimitsSweep) -> tokio::task::JoinHandle<()> {
     // One guard serializes every feed consume (hourly sweep and the
     // frequent ticker below) so two ticks never page the same cursor at
-    // once and race the checkpoint.
+    // once and race the checkpoint. One backoff state backs both off
+    // together after a failure.
     let feed_guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let feed_backoff = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::platform::usage::FeedBackoff::default(),
+    ));
     spawn_feed_ticker(
         deps.pool.clone(),
         deps.noite.clone(),
         FEED_TICK_INTERVAL,
         feed_guard.clone(),
+        feed_backoff.clone(),
     );
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -638,7 +662,15 @@ pub fn spawn_limits_sweep(deps: LimitsSweep) -> tokio::task::JoinHandle<()> {
             // Hosted metering first: the storage pass below reads the rows
             // this tick applied. A missed feed tick only delays a gauge; the
             // cursor makes the next tick resume without double-charging.
-            match consume_feed(&deps.pool, deps.noite.as_ref(), now_ms, &feed_guard).await {
+            match consume_feed(
+                &deps.pool,
+                deps.noite.as_ref(),
+                now_ms,
+                &feed_guard,
+                &feed_backoff,
+            )
+            .await
+            {
                 Ok(counts) if counts.records > 0 => tracing::info!(
                     records = counts.records,
                     mapped = counts.mapped,
@@ -673,6 +705,34 @@ pub fn spawn_limits_sweep(deps: LimitsSweep) -> tokio::task::JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused tick arms the shared backoff, and an armed backoff skips
+    /// the feed call instead of redialing: the skip still succeeds so the
+    /// hourly sweep rolls up native minutes regardless. A closed loopback
+    /// port refuses fast and deterministically.
+    #[tokio::test]
+    async fn feed_backoff_skips_after_a_refused_tick() {
+        let pool = pool().await;
+        let noite = crate::platform::NoitePlatform::for_tests("http://127.0.0.1:1");
+        let guard = tokio::sync::Mutex::new(());
+        let backoff = tokio::sync::Mutex::new(crate::platform::usage::FeedBackoff::default());
+        let now = 1_000_000i64;
+        let err = consume_feed(&pool, Some(&noite), now, &guard, &backoff)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("usage feed"), "{err:?}");
+        assert_eq!(backoff.lock().await.failures(), 1);
+
+        // The skip itself is deterministic: an armed gate with a failing
+        // backend still returns empty success without dialing.
+        let armed = tokio::sync::Mutex::new(crate::platform::usage::FeedBackoff::default());
+        armed.lock().await.record_err(now, 30_000);
+        let counts = consume_feed(&pool, Some(&noite), now + 1_000, &guard, &armed)
+            .await
+            .unwrap();
+        assert_eq!(counts, crate::platform::usage::Counts::default());
+        assert_eq!(armed.lock().await.failures(), 1);
+    }
 
     #[test]
     fn free_is_the_default_plan_shape() {
@@ -1259,11 +1319,15 @@ mod hosted_storage_tests {
         });
         let noite = crate::platform::NoitePlatform::for_tests(&format!("http://{addr}"));
         let guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let backoff = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::platform::usage::FeedBackoff::default(),
+        ));
         let ticker = spawn_feed_ticker(
             pool.clone(),
             Some(noite),
             std::time::Duration::from_millis(10),
             guard,
+            backoff,
         );
         tokio::time::timeout(std::time::Duration::from_secs(10), hit.notified())
             .await

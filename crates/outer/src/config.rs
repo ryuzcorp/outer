@@ -823,6 +823,12 @@ impl Config {
                 900,
                 &mut problems,
             )),
+            usage_stale: Duration::from_secs(parse_num(
+                get("OUTER_OPS_USAGE_STALE_S"),
+                "OUTER_OPS_USAGE_STALE_S",
+                6 * 3600,
+                &mut problems,
+            )),
             cooldown: Duration::from_secs(parse_num(
                 get("OUTER_OPS_COOLDOWN_S"),
                 "OUTER_OPS_COOLDOWN_S",
