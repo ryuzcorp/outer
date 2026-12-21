@@ -223,7 +223,7 @@ async fn hosted_deploy(
         .ensure_production_deploy(project, sha, &key, label)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))?;
-    let info =
+    let (info, _) =
         crate::mcp::tools::poll_noite_deploy(noite, project, &info.deploy_id, p.tool_wait, label)
             .await
             .map_err(|err| anyhow::anyhow!("{err}"))?;

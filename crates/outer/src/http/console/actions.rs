@@ -725,7 +725,7 @@ async fn api_rollback(
             &account.id,
             &account.email,
             &body.sha,
-            false,
+            std::time::Duration::ZERO,
         )
         .await?;
         let structured = out.get("structuredContent").cloned().unwrap_or_default();

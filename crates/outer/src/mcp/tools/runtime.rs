@@ -14,8 +14,15 @@ pub struct DeployStatusInput {
     pub app: String,
     /// A deploy id (default: the latest deploy).
     pub deploy_id: Option<String>,
-    /// Wait for a terminal state (default false).
+    /// Wait for a terminal state (default false). Prefer `wait_secs`: one
+    /// long call instead of polling in a loop.
     pub wait: Option<bool>,
+    /// Seconds to block for a terminal state (default: the server tool
+    /// wait; capped at 50 so the call returns before MCP client
+    /// timeouts). Overrides `wait`. The answer carries `settled`: true
+    /// means the deploy reached a terminal state, false means the wait
+    /// lapsed — pass `wait_secs` again instead of polling in a loop.
+    pub wait_secs: Option<u64>,
     /// Look at preview runs instead of live ones (default false).
     pub preview: Option<bool>,
     /// Also return the build log (untrusted: the log may hold visitor
@@ -47,6 +54,7 @@ async fn noite_deploy_status(
 ) -> Result<Value, ToolError> {
     use super::MCP_READ_LABEL;
     let wait = input.wait.unwrap_or(false);
+    let timeout = super::deploy_wait_timeout(wait, input.wait_secs, ctx.state.tool_wait);
     let preview = input.preview.unwrap_or(false);
     if let Some(deploy_id) = input.deploy_id.as_deref() {
         let info = match noite.deployment(project, deploy_id, MCP_READ_LABEL).await {
@@ -79,22 +87,25 @@ async fn noite_deploy_status(
             noite,
             project,
             info,
-            wait,
+            timeout,
             input.log.unwrap_or(false),
         )
         .await;
     }
     // No id: the latest deployment on the requested surface, waiting for
-    // the first one to appear when `wait` holds — the same shape
+    // the first one to appear while the wait lasts — the same shape
     // `await_row` answers natively.
-    let deadline = tokio::time::Instant::now() + ctx.state.tool_wait;
+    let deadline = tokio::time::Instant::now() + timeout;
     let latest = loop {
         let latest = noite
             .latest_deployment_for(project, preview, MCP_READ_LABEL)
             .await
             .map_err(super::platform_err)?;
         match latest {
-            Some(info) if crate::platform::is_terminal_deploy_status(&info.status) || !wait => {
+            Some(info)
+                if crate::platform::is_terminal_deploy_status(&info.status)
+                    || timeout.is_zero() =>
+            {
                 break Some(info);
             }
             Some(info) => {
@@ -103,7 +114,7 @@ async fn noite_deploy_status(
                 }
             }
             None => {
-                if !wait || tokio::time::Instant::now() >= deadline {
+                if timeout.is_zero() || tokio::time::Instant::now() >= deadline {
                     break None;
                 }
             }
@@ -113,7 +124,8 @@ async fn noite_deploy_status(
     let Some(info) = latest else {
         return Ok(json!({
             "status": "building",
-            "next": "call deploy_status with wait: true",
+            "settled": false,
+            "next": "call deploy_status with wait_secs: 50",
         }));
     };
     let mut deploy = noite_deploy_answer(
@@ -123,7 +135,7 @@ async fn noite_deploy_status(
         noite,
         project,
         info,
-        wait,
+        timeout,
         input.log.unwrap_or(false),
     )
     .await?;
@@ -161,28 +173,25 @@ async fn noite_deploy_answer(
     noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     info: crate::platform::DeploymentInfo,
-    wait: bool,
+    timeout: std::time::Duration,
     log: bool,
 ) -> Result<Value, ToolError> {
     use super::MCP_READ_LABEL;
-    let info = if wait && !crate::platform::is_terminal_deploy_status(&info.status) {
-        super::poll_noite_deploy(
-            noite,
-            project,
-            &info.deploy_id,
-            ctx.state.tool_wait,
-            MCP_READ_LABEL,
-        )
-        .await?
+    let (info, settled) = if !timeout.is_zero()
+        && !crate::platform::is_terminal_deploy_status(&info.status)
+    {
+        super::poll_noite_deploy(noite, project, &info.deploy_id, timeout, MCP_READ_LABEL).await?
     } else {
-        info
+        let settled = crate::platform::is_terminal_deploy_status(&info.status);
+        (info, settled)
     };
-    if !crate::platform::is_terminal_deploy_status(&info.status) {
+    if !settled {
         return Ok(json!({
             "status": info.status,
             "deploy_id": info.deploy_id,
             "sha": info.sha,
-            "next": "call deploy_status with wait: true",
+            "settled": false,
+            "next": "call deploy_status with wait_secs: 50",
         }));
     }
     let mut deploy = super::noite_deploy_value(Some(ctx.state.app_url(&app.slug)), &info, None, 0);

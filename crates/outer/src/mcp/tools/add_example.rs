@@ -332,7 +332,7 @@ fn add_summary(
             )
         }
         _ => format!(
-            "Added {added} to {slug}; its deploy is {status}. Call deploy_status {{app, wait: true}} until it reports success at {url}."
+            "Added {added} to {slug}; its deploy is {status}. Call deploy_status {{app, wait_secs: 50}} until it reports settled: true with success at {url}."
         ),
     }
 }

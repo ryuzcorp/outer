@@ -273,7 +273,8 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 | `moves` | array of object | no | File renames. |
 | `patch` | string | no | One unified diff, or a `*** Begin Patch` block. A commit carrying patch carries no other change kind. Hunks apply with exact context; any reject fails the whole commit. |
 | `preview` | boolean | no | Preview the change instead of shipping it (Pro): commits to the preview ref, deploys to the `<slug>--preview` URL with a fresh, empty data namespace, and leaves live untouched. Counts a code change like a live commit. |
-| `wait` | boolean | no | Wait for the deploy (default true). False returns immediately; poll deploy_status (with preview: true for a preview commit). |
+| `wait` | boolean | no | Wait for the deploy (default true). False returns immediately; pass wait_secs instead of polling deploy_status in a loop (with preview: true for a preview commit). |
+| `wait_secs` | integer | no | Seconds to block for the deploy (capped at 50). Overrides `wait`. The deploy carries `settled`: false means the wait lapsed, so pass wait_secs to deploy_status again instead of polling in a loop. |
 | `writes` | array of object | no | Full-file writes (new files or replacements). |
 
 ## `stage`
@@ -359,7 +360,8 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 | --- | --- | --- | --- |
 | `app` | string | yes | The app slug. |
 | `sha` | string | yes | An earlier successfully deployed sha: the new commit copies its tree. |
-| `wait` | boolean | no | Wait for the deploy (default true). |
+| `wait` | boolean | no | Wait for the deploy (default true). `wait_secs` blocks that many seconds instead (capped at 50); the deploy carries `settled`. |
+| `wait_secs` | integer | no | Seconds to block for the deploy (capped at 50). Overrides `wait`. |
 
 ## `preview`
 
@@ -377,7 +379,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `deploy_status`
 
 - **Access:** signed in
-- **Description:** A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. wait: true blocks until it finishes. Pass preview: true for preview runs. log: true adds the build log. Untrusted: the log may hold visitor text.
+- **Description:** A deploy's status: success + url, failed + step and error, blocked + findings, or building + next. Pass wait_secs (up to 50, e.g. 50) to block until it settles instead of calling in a loop; the answer carries settled (false means the wait lapsed, so pass wait_secs again). Pass preview: true for preview runs. log: true adds the build log. Untrusted: the log may hold visitor text.
 
 **Input:**
 
@@ -387,7 +389,8 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 | `deploy_id` | string | no | A deploy id (default: the latest deploy). |
 | `log` | boolean | no | Also return the build log (untrusted: the log may hold visitor text). |
 | `preview` | boolean | no | Look at preview runs instead of live ones (default false). |
-| `wait` | boolean | no | Wait for a terminal state (default false). |
+| `wait` | boolean | no | Wait for a terminal state (default false). Prefer `wait_secs`: one long call instead of polling in a loop. |
+| `wait_secs` | integer | no | Seconds to block for a terminal state (default: the server tool wait; capped at 50 so the call returns before MCP client timeouts). Overrides `wait`. The answer carries `settled`: true means the deploy reached a terminal state, false means the wait lapsed â€” pass `wait_secs` again instead of polling in a loop. |
 **Output (`structuredContent`):**
 
 | Property | Type | Required |

@@ -26,6 +26,7 @@ pub(crate) mod preview;
 pub(crate) mod runtime;
 pub(crate) mod secrets;
 
+use std::future::Future;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -247,28 +248,78 @@ pub async fn platform_write_err(
     }
 }
 
+/// Longest one `wait_secs` may ask a `deploy_status`/`commit`/`rollback`
+/// call to block: past this the MCP client itself times out, so the agent
+/// polls again instead of holding the call open.
+pub const MAX_DEPLOY_WAIT_SECS: u64 = 50;
+
+/// The effective block for one awaited deploy call: an explicit
+/// `wait_secs` wins (capped at [`MAX_DEPLOY_WAIT_SECS`], so an absurd
+/// value cannot outlast the MCP client timeout), otherwise `wait` falls
+/// back to the server `tool_wait` and no wait returns immediately.
+pub fn deploy_wait_timeout(wait: bool, wait_secs: Option<u64>, tool_wait: Duration) -> Duration {
+    match wait_secs {
+        Some(secs) => Duration::from_secs(secs.min(MAX_DEPLOY_WAIT_SECS)),
+        None if wait => tool_wait,
+        None => Duration::ZERO,
+    }
+}
+
+/// Delay before the `tries`-th re-poll: 1 s, 2 s, 4 s, then 5 s. Early
+/// polls stay snappy while a long build stops hammering Noite.
+fn deploy_poll_delay(tries: u32) -> Duration {
+    Duration::from_secs(2u64.pow(tries.min(3))).min(Duration::from_secs(5))
+}
+
+/// Poll `fetch` until the deploy settles (success/failed/cancelled/
+/// stalled) or `timeout` lapses: the last info plus whether it settled.
+/// Backoff between polls; every status read is a `project:read` GET, so
+/// the Noite send gate only ever sees the global pause, never a per-class
+/// budget. The sleeps are plain awaits with no spawned task, so dropping
+/// the call (client disconnect) cancels the wait at once.
+pub async fn wait_for_settled<F, Fut>(
+    mut fetch: F,
+    timeout: Duration,
+) -> Result<(crate::platform::DeploymentInfo, bool), ToolError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<crate::platform::DeploymentInfo, ToolError>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut tries = 0u32;
+    loop {
+        let info = fetch().await?;
+        let settled = crate::platform::is_terminal_deploy_status(&info.status);
+        if settled || tokio::time::Instant::now() >= deadline {
+            return Ok((info, settled));
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(deploy_poll_delay(tries).min(remaining)).await;
+        tries = tries.saturating_add(1);
+    }
+}
+
 /// Poll one Noite deployment to a terminal status (or the tool wait):
-/// the `wait` behind `commit`/`ship`/`check`/`rollback` on Noite.
+/// the `wait` behind `commit`/`ship`/`check`/`rollback` on Noite. The
+/// `bool` reports whether the deploy settled (`false` means the wait
+/// lapsed and the caller should answer the in-progress shape).
 pub async fn poll_noite_deploy(
     noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
     deploy_id: &str,
     timeout: std::time::Duration,
     label: &str,
-) -> Result<crate::platform::DeploymentInfo, ToolError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let info = noite
-            .deployment(project, deploy_id, label)
-            .await
-            .map_err(platform_err)?;
-        if crate::platform::is_terminal_deploy_status(&info.status)
-            || tokio::time::Instant::now() >= deadline
-        {
-            return Ok(info);
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
+) -> Result<(crate::platform::DeploymentInfo, bool), ToolError> {
+    wait_for_settled(
+        || async {
+            noite
+                .deployment(project, deploy_id, label)
+                .await
+                .map_err(platform_err)
+        },
+        timeout,
+    )
+    .await
 }
 
 /// One Noite deploy outcome in the same keys [`outcome_json`] serves:
@@ -285,6 +336,7 @@ pub fn noite_deploy_value(
         "status": info.status,
         "deploy_id": info.deploy_id,
         "sha": info.sha,
+        "settled": crate::platform::is_terminal_deploy_status(&info.status),
     });
     if info.status == "success" {
         if let Some(url) = url {
@@ -322,16 +374,42 @@ pub async fn await_noite_deploy(
     label: &str,
     started: std::time::Instant,
 ) -> Result<Value, ToolError> {
-    // Parity with the native background answer: `wait: false` reports
+    let timeout = if wait {
+        state.tool_wait
+    } else {
+        Duration::ZERO
+    };
+    await_noite_deploy_for(
+        backend, noite, project, url, sha, deploy_id, timeout, label, started,
+    )
+    .await
+}
+
+/// [`await_noite_deploy`] with an explicit wait budget (a resolved
+/// `wait_secs`, capped): `ZERO` answers in-progress without fetching.
+#[allow(clippy::too_many_arguments)]
+pub async fn await_noite_deploy_for(
+    backend: &crate::platform::Backend,
+    noite: &crate::platform::NoitePlatform,
+    project: &crate::platform::ProjectRef,
+    url: Option<String>,
+    sha: &str,
+    deploy_id: &str,
+    timeout: Duration,
+    label: &str,
+    started: std::time::Instant,
+) -> Result<Value, ToolError> {
+    // Parity with the native background answer: a zero wait reports
     // in-progress without fetching, whatever the attempt already did.
-    if !wait {
+    if timeout.is_zero() {
         return Ok(json!({
             "status": "building",
             "sha": sha,
-            "next": "call deploy_status with wait: true",
+            "settled": false,
+            "next": "call deploy_status with wait_secs: 50",
         }));
     }
-    let info = poll_noite_deploy(noite, project, deploy_id, state.tool_wait, label).await?;
+    let (info, _) = poll_noite_deploy(noite, project, deploy_id, timeout, label).await?;
     let log = if info.status == "failed" {
         Some(
             backend
@@ -1248,7 +1326,7 @@ async fn run_deploy_inner(
         let crawl_hosted = state.hosted_crawl.clone();
         let preview = kind.is_preview();
         tokio::spawn(async move {
-            let Ok(info) = poll_noite_deploy(
+            let Ok((info, _)) = poll_noite_deploy(
                 &noite,
                 &project,
                 &deploy_id,
@@ -1277,10 +1355,11 @@ async fn run_deploy_inner(
         return Ok(json!({
             "status": "building",
             "sha": sha,
-            "next": "call deploy_status with wait: true",
+            "settled": false,
+            "next": "call deploy_status with wait_secs: 50",
         }));
     }
-    let info = poll_noite_deploy(
+    let (info, _) = poll_noite_deploy(
         &noite,
         &project,
         &deploy_id,
@@ -1803,5 +1882,77 @@ mod admission_tests {
             .expect_err("today's hosted build spends today's budget");
         assert_eq!(err.code, "quota_exceeded");
         assert_eq!(err.extra.get("used"), Some(&json!(30)));
+    }
+}
+
+#[cfg(test)]
+mod deploy_wait_tests {
+    use super::*;
+
+    fn info(status: &str) -> crate::platform::DeploymentInfo {
+        crate::platform::DeploymentInfo {
+            deploy_id: "dep-1".to_string(),
+            sha: "abc".to_string(),
+            status: status.to_string(),
+            error: None,
+            platform_status: None,
+        }
+    }
+
+    #[test]
+    fn wait_timeout_caps_at_fifty_seconds() {
+        // An absurd budget cannot outlast the MCP client timeout.
+        assert_eq!(
+            deploy_wait_timeout(false, Some(9999), Duration::from_secs(50)),
+            Duration::from_secs(MAX_DEPLOY_WAIT_SECS)
+        );
+        assert_eq!(MAX_DEPLOY_WAIT_SECS, 50);
+    }
+
+    #[test]
+    fn wait_timeout_prefers_wait_secs_then_bool() {
+        let tool_wait = Duration::from_secs(50);
+        assert_eq!(
+            deploy_wait_timeout(true, Some(10), tool_wait),
+            Duration::from_secs(10)
+        );
+        assert_eq!(deploy_wait_timeout(true, None, tool_wait), tool_wait);
+        assert_eq!(deploy_wait_timeout(false, None, tool_wait), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn settle_loop_returns_early_on_terminal() {
+        let mut calls = 0;
+        let (got, settled) = wait_for_settled(
+            || {
+                calls += 1;
+                let status = if calls < 3 { "building" } else { "success" };
+                async move { Ok(info(status)) }
+            },
+            Duration::from_secs(50),
+        )
+        .await
+        .expect("a settling deploy resolves");
+        assert!(settled);
+        assert_eq!(got.status, "success");
+        assert_eq!(calls, 3, "no extra polls after the terminal read");
+    }
+
+    #[tokio::test]
+    async fn settle_loop_times_out_unsettled() {
+        let start = tokio::time::Instant::now();
+        let (got, settled) = wait_for_settled(
+            || async { Ok(info("building")) },
+            Duration::from_millis(1_500),
+        )
+        .await
+        .expect("a timeout is an answer, not an error");
+        assert!(!settled, "a deploy still building is not settled");
+        assert_eq!(got.status, "building");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "backoff never overshoots the deadline: {:?}",
+            start.elapsed()
+        );
     }
 }

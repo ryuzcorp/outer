@@ -447,7 +447,7 @@ fn seed_deploy_lead(slug: &str, url: &str, deploy: &Value) -> String {
             )
         }
         _ => format!(
-            "{slug} was created; its first deploy is {status}. Call deploy_status {{app, wait: true}} until it reports success at {url}."
+            "{slug} was created; its first deploy is {status}. Call deploy_status {{app, wait_secs: 50}} until it reports settled: true with success at {url}."
         ),
     }
 }

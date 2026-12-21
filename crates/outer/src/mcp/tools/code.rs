@@ -411,8 +411,13 @@ pub struct CommitInput {
     /// File renames.
     pub moves: Option<Vec<MoveInput>>,
     /// Wait for the deploy (default true). False returns immediately;
-    /// poll deploy_status (with preview: true for a preview commit).
+    /// pass wait_secs instead of polling deploy_status in a loop (with
+    /// preview: true for a preview commit).
     pub wait: Option<bool>,
+    /// Seconds to block for the deploy (capped at 50). Overrides `wait`.
+    /// The deploy carries `settled`: false means the wait lapsed, so pass
+    /// wait_secs to deploy_status again instead of polling in a loop.
+    pub wait_secs: Option<u64>,
     /// Preview the change instead of shipping it (Pro): commits to the
     /// preview ref, deploys to the `<slug>--preview` URL with a fresh,
     /// empty data namespace, and leaves live untouched. Counts a code
@@ -442,8 +447,11 @@ pub struct RollbackInput {
     pub app: String,
     /// An earlier successfully deployed sha: the new commit copies its tree.
     pub sha: String,
-    /// Wait for the deploy (default true).
+    /// Wait for the deploy (default true). `wait_secs` blocks that many
+    /// seconds instead (capped at 50); the deploy carries `settled`.
     pub wait: Option<bool>,
+    /// Seconds to block for the deploy (capped at 50). Overrides `wait`.
+    pub wait_secs: Option<u64>,
 }
 
 /// The `list` branch: the old `list_files` output, one entry per file
@@ -1079,13 +1087,18 @@ async fn commit_preview_routed(input: CommitInput, ctx: &Ctx<'_>) -> Result<Valu
     let claim = claim_change(&ctx.state.pool, &ctx.state.plans_url(), &app.owner_id).await?;
     let backend = super::backend_for(ctx, &app)?;
     let project = backend.project();
+    let timeout = super::deploy_wait_timeout(
+        input.wait.unwrap_or(true),
+        input.wait_secs,
+        ctx.state.tool_wait,
+    );
     noite_commit_preview(
         ctx,
         &app,
         &backend,
         backend.noite(),
         &project,
-        input.wait,
+        timeout,
         request,
         claim,
         std::time::Instant::now(),
@@ -1112,10 +1125,14 @@ async fn noite_commit(
 ) -> Result<Value, ToolError> {
     use super::{MovedHint, MCP_COMMIT_LABEL};
     let started = std::time::Instant::now();
-    let wait = input.wait.unwrap_or(true);
+    let timeout = super::deploy_wait_timeout(
+        input.wait.unwrap_or(true),
+        input.wait_secs,
+        ctx.state.tool_wait,
+    );
     if input.preview.unwrap_or(false) {
         return noite_commit_preview(
-            ctx, app, backend, noite, project, input.wait, request, claim, started,
+            ctx, app, backend, noite, project, timeout, request, claim, started,
         )
         .await;
     }
@@ -1174,15 +1191,10 @@ async fn noite_commit(
             .await);
         }
     };
-    let deploy = if wait {
-        let info = super::poll_noite_deploy(
-            noite,
-            project,
-            &info.deploy_id,
-            ctx.state.tool_wait,
-            MCP_COMMIT_LABEL,
-        )
-        .await?;
+    let deploy = if !timeout.is_zero() {
+        let (info, _) =
+            super::poll_noite_deploy(noite, project, &info.deploy_id, timeout, MCP_COMMIT_LABEL)
+                .await?;
         let log = if info.status == "failed" {
             Some(
                 backend
@@ -1203,7 +1215,8 @@ async fn noite_commit(
         json!({
             "status": "building",
             "sha": sha,
-            "next": "call deploy_status with wait: true",
+            "settled": false,
+            "next": "call deploy_status with wait_secs: 50",
         })
     };
     super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
@@ -1243,13 +1256,12 @@ async fn noite_commit_preview(
     backend: &crate::platform::Backend,
     noite: &crate::platform::NoitePlatform,
     project: &crate::platform::ProjectRef,
-    wait: Option<bool>,
+    timeout: std::time::Duration,
     request: crate::platform::commit::CommitRequest,
     claim: super::Claim,
     started: std::time::Instant,
 ) -> Result<Value, ToolError> {
     use super::{MovedHint, MCP_COMMIT_LABEL};
-    let wait = wait.unwrap_or(true);
     let caller = super::authed(ctx)?;
     // One stable preview ref per (app, account): Noite mints one preview
     // environment per `source_ref`, so reusing the ref keeps the cap at one
@@ -1321,15 +1333,10 @@ async fn noite_commit_preview(
             .await);
         }
     };
-    let deploy = if wait {
-        let info = super::poll_noite_deploy(
-            noite,
-            project,
-            &launch.deploy_id,
-            ctx.state.tool_wait,
-            MCP_COMMIT_LABEL,
-        )
-        .await?;
+    let deploy = if !timeout.is_zero() {
+        let (info, _) =
+            super::poll_noite_deploy(noite, project, &launch.deploy_id, timeout, MCP_COMMIT_LABEL)
+                .await?;
         let log = if info.status == "failed" {
             Some(
                 backend
@@ -1350,7 +1357,8 @@ async fn noite_commit_preview(
         json!({
             "status": "building",
             "sha": sha,
-            "next": "call deploy_status with wait: true",
+            "settled": false,
+            "next": "call deploy_status with wait_secs: 50",
         })
     };
     super::spawn_quota_email(ctx.state, &app.owner_id, claim.used, claim.limit);
@@ -1712,7 +1720,11 @@ pub async fn rollback(input: RollbackInput, ctx: &Ctx<'_>) -> Result<Value, Tool
         &caller.account_id,
         &caller.email,
         &input.sha,
-        input.wait.unwrap_or(true),
+        super::deploy_wait_timeout(
+            input.wait.unwrap_or(true),
+            input.wait_secs,
+            ctx.state.tool_wait,
+        ),
     )
     .await
 }
@@ -1732,7 +1744,7 @@ async fn noite_rollback_to(
     account_id: &str,
     email: &str,
     sha: &str,
-    wait: bool,
+    timeout: std::time::Duration,
 ) -> Result<Value, ToolError> {
     use super::{MovedHint, MCP_ROLLBACK_LABEL};
     let started = std::time::Instant::now();
@@ -1744,12 +1756,12 @@ async fn noite_rollback_to(
         .map_err(super::platform_err)?
     {
         if !crate::platform::is_terminal_deploy_status(&info.status) {
-            let deploy = if wait {
-                let settled = super::poll_noite_deploy(
+            let deploy = if !timeout.is_zero() {
+                let (settled, _) = super::poll_noite_deploy(
                     noite,
                     project,
                     &info.deploy_id,
-                    state.tool_wait,
+                    timeout,
                     MCP_ROLLBACK_LABEL,
                 )
                 .await?;
@@ -1765,7 +1777,8 @@ async fn noite_rollback_to(
                         "status": settled.status,
                         "deploy_id": settled.deploy_id,
                         "sha": settled.sha,
-                        "next": "call deploy_status with wait: true",
+                        "settled": false,
+                        "next": "call deploy_status with wait_secs: 50",
                     })
                 }
             } else {
@@ -1773,7 +1786,8 @@ async fn noite_rollback_to(
                     "status": info.status,
                     "deploy_id": info.deploy_id,
                     "sha": info.sha,
-                    "next": "call deploy_status with wait: true",
+                    "settled": false,
+                    "next": "call deploy_status with wait_secs: 50",
                 })
             };
             let structured = json!({"commit": {"sha": info.sha}, "deploy": deploy});
@@ -1915,15 +1929,14 @@ async fn noite_rollback_to(
             }
         },
     };
-    let deploy = super::await_noite_deploy(
-        state,
+    let deploy = super::await_noite_deploy_for(
         backend,
         noite,
         project,
         Some(state.app_url(&app.slug)),
         &result.sha,
         &deploy_id,
-        wait,
+        timeout,
         MCP_ROLLBACK_LABEL,
         started,
     )
@@ -1953,7 +1966,7 @@ pub async fn rollback_to(
     account_id: &str,
     email: &str,
     sha: &str,
-    wait: bool,
+    timeout: std::time::Duration,
 ) -> Result<Value, ToolError> {
     check_rev("sha", sha)?;
     // At most one rollback runs per app: a second one fails fast instead of
@@ -1975,7 +1988,7 @@ pub async fn rollback_to(
         account_id,
         email,
         sha,
-        wait,
+        timeout,
     )
     .await
 }

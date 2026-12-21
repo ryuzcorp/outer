@@ -17,7 +17,7 @@ description: Move commits through queue, build, gate, migrations, and Cello depl
 ## Watch a deploy to its terminal state
 
 1. Watch `commit` move from `queued` through terminal states.
-2. Set `OUTER_TOOL_WAIT_S` (default 50 s) as the status wait; past it expect `building` and poll with `deploy_status wait: true`.
+2. Pass `deploy_status {wait_secs: 50}` (capped at 50 s, under MCP client timeouts) to block until the deploy settles instead of polling in a loop; the answer carries `settled` (false means the wait lapsed, so pass `wait_secs` again). `OUTER_TOOL_WAIT_S` (default 50 s) is the server-side wait when no `wait_secs` is given.
 3. Read outcomes as `success`, `failed` (step plus error plus ≤8 KiB tail plus structured `diagnostics` parsed from tsc, oxlint, Vite/esbuild and `bun test` output), or `blocked` (gate findings).
 
 ## Add or remove a dependency

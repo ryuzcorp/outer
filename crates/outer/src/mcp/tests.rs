@@ -1571,7 +1571,8 @@ async fn slow_deploys_return_in_progress() {
     .await;
     let deploy = &result(&creating)["structuredContent"]["deploy"];
     assert_eq!(deploy["status"], "building");
-    assert_eq!(deploy["next"], "call deploy_status with wait: true");
+    assert_eq!(deploy["next"], "call deploy_status with wait_secs: 50");
+    assert_eq!(deploy["settled"], false);
 
     // Polling with wait resolves the production attempt once it settles.
     let (_, status) = call(
@@ -1582,6 +1583,65 @@ async fn slow_deploys_return_in_progress() {
     )
     .await;
     assert_eq!(result(&status)["structuredContent"]["status"], "success");
+    assert_eq!(result(&status)["structuredContent"]["settled"], true);
+}
+
+#[tokio::test]
+async fn deploy_status_wait_secs_settles_early() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    let (_, creating) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "waitsecs", "wait": false}),
+    )
+    .await;
+    assert_eq!(
+        result(&creating)["structuredContent"]["deploy"]["settled"],
+        false
+    );
+    // One long-poll call replaces the loop: the stub attempt is already
+    // serving, so a 50 s budget settles on the first read.
+    let (_, status) = call(
+        &state,
+        Some(&token),
+        "deploy_status",
+        json!({"app": "waitsecs", "wait_secs": 50}),
+    )
+    .await;
+    let body = result(&status)["structuredContent"].clone();
+    assert_eq!(body["status"], "success");
+    assert_eq!(body["settled"], true);
+    assert!(body["url"].as_str().unwrap().contains("waitsecs"));
+}
+
+#[tokio::test]
+async fn commit_wait_secs_settles_early() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    let (_, creating) = call(
+        &state,
+        Some(&token),
+        "create_app",
+        json!({"slug": "cw", "wait": false}),
+    )
+    .await;
+    assert_eq!(
+        result(&creating)["structuredContent"]["deploy"]["settled"],
+        false
+    );
+    // The commit's own wait_secs budget settles the same attempt inline.
+    let (_, committed) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": "cw", "message": "second", "writes": [{"path": "a.ts", "content": "1"}], "wait_secs": 50}),
+    )
+    .await;
+    let deploy = result(&committed)["structuredContent"]["deploy"].clone();
+    assert_eq!(deploy["status"], "success");
+    assert_eq!(deploy["settled"], true);
 }
 
 #[tokio::test]
