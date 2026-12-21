@@ -339,6 +339,11 @@ pub struct Config {
     /// `OUTER_SIGNUP=open|closed` (default closed): open admits anyone passing
     /// the abuse checks, closed admits only allowlisted and admin emails.
     pub signup_open: bool,
+    /// `OUTER_DISPOSABLE_ALLOWLIST`: comma-separated domains exempt from the
+    /// disposable-domain signup block (operator override for blocklist false
+    /// positives; empty = no override). Entries are lowercased; exact-domain
+    /// plus any subdomain matches.
+    pub disposable_allowlist: Vec<String>,
     /// Jev classification gateway (`OUTER_AI_GATEWAY`, default `outer`).
     pub ai_gateway: String,
     /// `OUTER_ADMIN_EMAILS`: comma-separated, normalized to lowercase.
@@ -677,6 +682,15 @@ impl Config {
             .unwrap_or_default();
         let review_logins = get("OUTER_REVIEW_LOGINS_FILE")
             .map(|raw| read_review_logins(Path::new(raw), &mut problems))
+            .unwrap_or_default();
+        let disposable_allowlist = get("OUTER_DISPOSABLE_ALLOWLIST")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|part| part.trim().to_ascii_lowercase())
+                    .map(|part| part.strip_suffix('.').unwrap_or(&part).to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         let terms_version = get("OUTER_TERMS_VERSION").map(str::to_string);
         let outer_secret = get("OUTER_SECRET").unwrap_or("dev").to_string();
@@ -1114,6 +1128,7 @@ impl Config {
             store,
             cloudflare,
             signup_open,
+            disposable_allowlist,
             ai_gateway,
             admin_emails,
             review_logins,
@@ -2259,6 +2274,19 @@ mod tests {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
         assert!(!cfg.signup_open, "closed beta is the default");
         assert!(cfg.admin_emails.is_empty());
+        assert!(cfg.disposable_allowlist.is_empty());
+        let cfg = Config::from_vars(&vars(&[
+            ("OUTER_STORE", "memory"),
+            (
+                "OUTER_DISPOSABLE_ALLOWLIST",
+                " Example.COM. , trusted.example,",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(
+            cfg.disposable_allowlist,
+            vec!["example.com", "trusted.example"]
+        );
         assert_eq!(cfg.terms_version, "dev");
         assert_eq!(cfg.email_from, "Outer <hello@outer.now>");
 

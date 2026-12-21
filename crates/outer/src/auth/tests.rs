@@ -2296,6 +2296,414 @@ async fn otp_verify_is_limited_per_ip() {
     assert_eq!((compared, limited), (30, 30));
 }
 
+/// Ten compared wrong codes inside an hour lock the email out of verify AND
+/// send for 15 minutes, even though each resend burns only its own code.
+#[tokio::test]
+async fn wrong_code_lockout_survives_resends() {
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    auth::send_code(&pool, &config, "lockme@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "lockme@example.com");
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    // First code: five wrongs burn it without tripping the email lockout.
+    for _ in 0..4 {
+        let err = auth::verify_code_core(&pool, &config, "lockme@example.com", wrong, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_code");
+    }
+    let err = auth::verify_code_core(&pool, &config, "lockme@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    assert_eq!(err.retry_after_s, None, "a burned code carries no backoff");
+    // A resend is still allowed: only 5 of the 10 budgeted wrongs are spent.
+    auth::send_code(&pool, &config, "lockme@example.com", None)
+        .await
+        .unwrap();
+    // Second code: four wrongs, then the tenth trips the 15-minute lockout.
+    for _ in 0..4 {
+        let err = auth::verify_code_core(&pool, &config, "lockme@example.com", wrong, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_code");
+    }
+    let err = auth::verify_code_core(&pool, &config, "lockme@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    let retry = err.retry_after_s.expect("the lockout carries a backoff");
+    assert!(
+        (890..=900).contains(&retry),
+        "base lockout is 15 min, got {retry}s"
+    );
+    assert_eq!(
+        err.user_message.as_deref(),
+        Some(format!("Too many attempts. Try again in {retry}s.").as_str())
+    );
+    // Verify refuses whatever code is presented, and send refuses too —
+    // both for this address, which never registered (unknown emails behave
+    // the same as known ones).
+    let err = auth::verify_code_core(&pool, &config, "lockme@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    assert!(err.retry_after_s.is_some());
+    let err = auth::send_code(&pool, &config, "lockme@example.com", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    assert!(err.retry_after_s.is_some());
+    // A different address is unaffected.
+    auth::send_code(&pool, &config, "neighbor@example.com", None)
+        .await
+        .unwrap();
+}
+
+/// A repeat lockout within 24 h doubles the duration (up to 4 h); after a
+/// day of quiet the next lockout restarts at 15 minutes.
+#[tokio::test]
+async fn wrong_code_lockout_escalates_and_resets() {
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    // Seed one full lockout: 10 compared wrongs (5 + resend + 5). The
+    // resend mid-way resets the per-code counter; the per-email one must
+    // not reset.
+    auth::send_code(&pool, &config, "escalate@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "escalate@example.com");
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..5 {
+        let _ = auth::verify_code_core(&pool, &config, "escalate@example.com", wrong, None).await;
+    }
+    auth::send_code(&pool, &config, "escalate@example.com", None)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let _ = auth::verify_code_core(&pool, &config, "escalate@example.com", wrong, None).await;
+    }
+    let err = auth::verify_code_core(&pool, &config, "escalate@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    assert!(err.retry_after_s.is_some());
+    let row: (i64, i64, i64) = sqlx::query_as(
+        "SELECT locked_until_ms, duration_ms, last_locked_at_ms FROM otp_email_lockout \
+         WHERE email = 'escalate@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.1, 15 * 60_000, "first lockout lasts 15 min");
+    // Let the lockout lapse but stay inside the 24 h memory: one more wrong
+    // re-locks for 30 minutes.
+    let now = auth::now_ms();
+    sqlx::query("UPDATE otp_email_lockout SET locked_until_ms = ? WHERE email = ?")
+        .bind(now - 1)
+        .bind("escalate@example.com")
+        .execute(&pool)
+        .await
+        .unwrap();
+    auth::send_code(&pool, &config, "escalate@example.com", None)
+        .await
+        .unwrap();
+    let err = auth::verify_code_core(&pool, &config, "escalate@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    let retry = err.retry_after_s.expect("repeat lockout carries a backoff");
+    assert!(
+        (1790..=1800).contains(&retry),
+        "repeat lockout doubles, got {retry}s"
+    );
+    let duration: i64 = sqlx::query_scalar(
+        "SELECT duration_ms FROM otp_email_lockout WHERE email = 'escalate@example.com'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(duration, 30 * 60_000);
+    // At the 4 h cap a repeat lockout stays at 4 h.
+    sqlx::query(
+        "UPDATE otp_email_lockout SET locked_until_ms = ?, duration_ms = ?, \
+         last_locked_at_ms = ? WHERE email = ?",
+    )
+    .bind(now - 1)
+    .bind(4 * 3_600_000)
+    .bind(now)
+    .bind("escalate@example.com")
+    .execute(&pool)
+    .await
+    .unwrap();
+    auth::send_code(&pool, &config, "escalate@example.com", None)
+        .await
+        .unwrap();
+    let err = auth::verify_code_core(&pool, &config, "escalate@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    let retry = err.retry_after_s.expect("capped lockout carries a backoff");
+    assert!(
+        (14_390..=14_400).contains(&retry),
+        "cap is 4 h, got {retry}s"
+    );
+    // A day of quiet resets the escalation: the next lockout is 15 min.
+    let now = auth::now_ms();
+    sqlx::query(
+        "UPDATE otp_email_lockout SET locked_until_ms = ?, duration_ms = ?, \
+         last_locked_at_ms = ? WHERE email = ?",
+    )
+    .bind(now - 1)
+    .bind(4 * 3_600_000)
+    .bind(now - 25 * 3_600_000)
+    .bind("escalate@example.com")
+    .execute(&pool)
+    .await
+    .unwrap();
+    auth::send_code(&pool, &config, "escalate@example.com", None)
+        .await
+        .unwrap();
+    let err = auth::verify_code_core(&pool, &config, "escalate@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    let retry = err.retry_after_s.expect("reset lockout carries a backoff");
+    assert!(
+        (890..=900).contains(&retry),
+        "quiet day resets to 15 min, got {retry}s"
+    );
+}
+
+/// Proving ownership of the address clears the wrong-code counter, so a
+/// user who finally types the right code starts clean.
+#[tokio::test]
+async fn successful_sign_in_clears_the_wrong_code_counter() {
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    auth::send_code(&pool, &config, "forgiven@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "forgiven@example.com");
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..3 {
+        let err = auth::verify_code_core(&pool, &config, "forgiven@example.com", wrong, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_code");
+    }
+    auth::verify_code_core(&pool, &config, "forgiven@example.com", &code, None)
+        .await
+        .unwrap();
+    let wrongs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM rate_limit_events WHERE action = 'otp_wrong'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(wrongs, 0, "success clears the wrong-code ledger");
+    // Nine more wrongs across resends stay under the lockout: the earlier
+    // three no longer count.
+    auth::send_code(&pool, &config, "forgiven@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "forgiven@example.com");
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..5 {
+        let err = auth::verify_code_core(&pool, &config, "forgiven@example.com", wrong, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.retry_after_s, None,
+            "no lockout after a cleared counter"
+        );
+    }
+    auth::send_code(&pool, &config, "forgiven@example.com", None)
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let err = auth::verify_code_core(&pool, &config, "forgiven@example.com", wrong, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.retry_after_s, None,
+            "nine wrongs stay under the lockout"
+        );
+    }
+    let err = auth::verify_code_core(&pool, &config, "forgiven@example.com", wrong, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    assert!(err.retry_after_s.is_some(), "the tenth wrong locks again");
+}
+
+/// Parallel wrong guesses cannot dodge the lockout: the record and the
+/// escalation decision share one transaction, so exactly one guess of the
+/// tenth comparison trips it and the address stays refused afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_wrong_guesses_trip_one_lockout() {
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    let config = Arc::new(config);
+    auth::send_code(&pool, &config, "race@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "race@example.com");
+    let wrong: &'static str = if code == "000000" { "111111" } else { "000000" };
+    // First burst: five comparisons burn the code, five wrongs recorded.
+    let first = (0..10).map(|_| {
+        let (pool, config) = (pool.clone(), config.clone());
+        tokio::spawn(async move {
+            auth::verify_code_core(&pool, &config, "race@example.com", wrong, None).await
+        })
+    });
+    for guess in first.collect::<Vec<_>>() {
+        let err = guess.await.unwrap().unwrap_err();
+        assert_eq!(err.retry_after_s, None, "five wrongs do not lock: {}", err);
+    }
+    auth::send_code(&pool, &config, "race@example.com", None)
+        .await
+        .unwrap();
+    // Second burst: the tenth compared wrong trips the lockout exactly once.
+    let second = (0..10).map(|_| {
+        let (pool, config) = (pool.clone(), config.clone());
+        tokio::spawn(async move {
+            auth::verify_code_core(&pool, &config, "race@example.com", wrong, None).await
+        })
+    });
+    let mut locked = 0;
+    for guess in second.collect::<Vec<_>>() {
+        let err = guess.await.unwrap().unwrap_err();
+        assert!(
+            err.code == "invalid_code" || err.code == "too_many_attempts",
+            "unexpected {}",
+            err
+        );
+        if err.retry_after_s.is_some() {
+            assert_eq!(err.code, "too_many_attempts");
+            locked += 1;
+        }
+    }
+    assert_eq!(locked, 1, "exactly one parallel guess trips the lockout");
+    let err = auth::send_code(&pool, &config, "race@example.com", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "too_many_attempts");
+    assert!(err.retry_after_s.is_some());
+}
+
+/// Plus-addressing and Gmail dots share one abuse bucket: wrongs under
+/// `u+a` and `u+b` accumulate, and the lockout refuses `u+c` too. Account
+/// identity stays unfolded: the stored row keeps the address as entered.
+#[tokio::test]
+async fn plus_addressing_shares_one_abuse_bucket() {
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    for variant in ["fold+a@example.com", "fold+b@example.com"] {
+        auth::send_code(&pool, &config, variant, None)
+            .await
+            .unwrap();
+        let code = captured(&codes, variant);
+        let wrong = if code == "000000" { "111111" } else { "000000" };
+        for index in 0..5 {
+            let err = auth::verify_code_core(&pool, &config, variant, wrong, None)
+                .await
+                .unwrap_err();
+            if index == 4 {
+                // The fifth wrong of the second variant is the tenth folded
+                // wrong overall: it trips the lockout.
+                if variant == "fold+b@example.com" {
+                    assert_eq!(err.code, "too_many_attempts");
+                    assert!(err.retry_after_s.is_some());
+                }
+            } else {
+                assert_eq!(err.code, "invalid_code");
+            }
+        }
+    }
+    // The folded identity `fold@example.com` is locked under every variant.
+    for variant in ["fold@example.com", "fold+c@example.com"] {
+        let err = auth::send_code(&pool, &config, variant, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "too_many_attempts",
+            "{variant} sends while locked"
+        );
+        assert!(err.retry_after_s.is_some());
+        let err = auth::verify_code_core(&pool, &config, variant, "000000", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, "too_many_attempts",
+            "{variant} verifies while locked"
+        );
+    }
+    // Gmail dots fold into the same bucket; other providers keep theirs.
+    assert_eq!(
+        auth::disposable::canonical_email_for_limits("F.O.O+b@gmail.com"),
+        auth::disposable::canonical_email_for_limits("foo@googlemail.com")
+    );
+    // ... while the stored account keeps the address exactly as entered.
+    auth::send_code(&pool, &config, "kept+q@example.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "kept+q@example.com");
+    let (account_id, _) = auth::verify_code_core(&pool, &config, "kept+q@example.com", &code, None)
+        .await
+        .unwrap();
+    let stored: String = sqlx::query_scalar("SELECT email FROM user WHERE id = ?")
+        .bind(&account_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "kept+q@example.com");
+}
+
+/// Disposable domains are refused at sign-up only: an existing account on a
+/// listed domain keeps signing in, and the operator allowlist admits new
+/// addresses on it.
+#[tokio::test]
+async fn disposable_domains_refused_at_signup_only() {
+    let pool = test_pool().await;
+    let (config, codes) = test_config();
+    // A brand-new address on a blocklisted domain is refused before any
+    // code goes out.
+    let err = auth::send_code(&pool, &config, "new@0-mail.com", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "disposable_email");
+    // An account created before the domain was listed keeps signing in:
+    // existing users never reach the disposable check.
+    let now = auth::now_ms();
+    sqlx::query(
+        "INSERT INTO user (id, email, emailVerified, lastActiveAt, createdAt, updatedAt) \
+         VALUES ('seeded-old', 'old@0-mail.com', 1, ?, ?, ?)",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    auth::send_code(&pool, &config, "old@0-mail.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "old@0-mail.com");
+    auth::verify_code_core(&pool, &config, "old@0-mail.com", &code, None)
+        .await
+        .unwrap();
+    // The operator override admits new addresses on the listed domain.
+    let mut allowed = config.clone();
+    allowed.disposable_allowlist = vec!["0-mail.com".to_string()];
+    auth::send_code(&pool, &allowed, "fresh@0-mail.com", None)
+        .await
+        .unwrap();
+    let code = captured(&codes, "fresh@0-mail.com");
+    auth::verify_code_core(&pool, &allowed, "fresh@0-mail.com", &code, None)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn closed_signup_admits_known_emails_and_refuses_strangers() {
     let pool = test_pool().await;

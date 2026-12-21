@@ -1690,22 +1690,27 @@ async fn sign_in_post(
                     None,
                 ),
                 Err(err) => {
-                    let status = if err.code == "rate_limited" || err.code == "email_budget" {
+                    // Quota errors and the per-email wrong-code lockout
+                    // answer 429 with a `Retry-After` backoff; anything else
+                    // (including a burned code) stays a 400.
+                    let status = if err.should_backoff() {
                         StatusCode::TOO_MANY_REQUESTS
                     } else {
                         StatusCode::BAD_REQUEST
                     };
-                    page(
+                    let message =
+                        crate::auth::pages::friendly_error_with_retry(err.code, err.retry_after_s);
+                    let mut response = page(
                         status,
-                        email_form(
-                            Some(crate::auth::pages::friendly_error(err.code)),
-                            None,
-                            &target,
-                            &attr,
-                            ref_tag,
-                        ),
+                        email_form(Some(&message), None, &target, &attr, ref_tag),
                         None,
-                    )
+                    );
+                    if let Some(retry_after_s) = err.retry_after_s {
+                        response
+                            .headers_mut()
+                            .insert("retry-after", retry_after_s.to_string().parse().unwrap());
+                    }
+                    response
                 }
             }
         }
@@ -1736,21 +1741,34 @@ async fn sign_in_post(
                     }
                     redirect(&target, session)
                 }
-                Err(err) => page(
-                    if err.code == "rate_limited" {
+                Err(err) => {
+                    // Same 429 + `Retry-After` backoff as the email step for
+                    // quota errors and the wrong-code lockout.
+                    let status = if err.should_backoff() {
                         StatusCode::TOO_MANY_REQUESTS
                     } else {
                         StatusCode::BAD_REQUEST
-                    },
-                    code_form(
-                        &crate::auth::normalize_email(&email),
-                        Some(crate::auth::pages::friendly_error(err.code)),
-                        &target,
-                        &attr,
-                        ref_tag,
-                    ),
-                    None,
-                ),
+                    };
+                    let message =
+                        crate::auth::pages::friendly_error_with_retry(err.code, err.retry_after_s);
+                    let mut response = page(
+                        status,
+                        code_form(
+                            &crate::auth::normalize_email(&email),
+                            Some(&message),
+                            &target,
+                            &attr,
+                            ref_tag,
+                        ),
+                        None,
+                    );
+                    if let Some(retry_after_s) = err.retry_after_s {
+                        response
+                            .headers_mut()
+                            .insert("retry-after", retry_after_s.to_string().parse().unwrap());
+                    }
+                    response
+                }
             }
         }
         Some("password") => {

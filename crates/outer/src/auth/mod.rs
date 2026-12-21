@@ -69,6 +69,12 @@ pub struct AuthConfig {
     /// the abuse checks; closed admits only existing accounts and allowlisted
     /// or admin emails, refusing anyone else without recording them.
     pub signup_open: bool,
+    /// `OUTER_DISPOSABLE_ALLOWLIST`: comma-separated domains exempt from the
+    /// disposable-domain signup block (an operator override for false
+    /// positives). Matching is exact-domain plus any subdomain; entries are
+    /// lowercased, and a trailing-dot FQDN root is stripped like everywhere
+    /// else. Empty disables the override.
+    pub disposable_allowlist: Vec<String>,
     /// `OUTER_TERMS_VERSION`.
     pub terms_version: String,
     /// `OUTER_WELL_KNOWN_DIR` (default `<data dir>/well-known`):
@@ -147,6 +153,33 @@ impl AuthError {
             user_message: Some(format!("Too many attempts. Try again in {retry_after_s}s.")),
             retry_after_s: Some(retry_after_s),
         }
+    }
+
+    /// The per-email wrong-code lockout: ten compared wrong codes inside an
+    /// hour refuse this address for a while. Same `too_many_attempts` code
+    /// as a burned code, but with a `retry_after_s` and a `user_message` in
+    /// the `rate_limited` style, so every surface (console, OAuth email
+    /// step, MCP) answers 429/`rate_limited` with a backoff instead of a
+    /// 400/`invalid_argument`.
+    fn too_many_attempts(retry_after_s: u64) -> Self {
+        Self {
+            code: "too_many_attempts",
+            message: format!("too many wrong codes for this email, try again in {retry_after_s}s"),
+            user_message: Some(format!("Too many attempts. Try again in {retry_after_s}s.")),
+            retry_after_s: Some(retry_after_s),
+        }
+    }
+
+    /// True when the caller must back off: quota errors plus the lockout
+    /// variant of `too_many_attempts` (the one carrying a `retry_after_s`).
+    /// Handlers use this for the 429 status and the `Retry-After` header; a
+    /// burned code (`too_many_attempts` without a retry) stays a 400.
+    pub fn should_backoff(&self) -> bool {
+        self.retry_after_s.is_some()
+            && matches!(
+                self.code,
+                "rate_limited" | "email_budget" | "too_many_attempts"
+            )
     }
 }
 
@@ -332,6 +365,17 @@ pub async fn send_code(
     if review_login(cfg, &email).is_some() {
         return Err(password_required());
     }
+    // The wrong-code lockout survives resends, so it is checked before any
+    // send: a locked-out address gets `too_many_attempts` with a backoff
+    // instead of another code. Keyed on the folded address for every email
+    // alike, known or not, so this reveals nothing about registration.
+    let limit_email = disposable::canonical_email_for_limits(&email);
+    if let Some(retry_after_s) = limits::otp_lockout_remaining(pool, &limit_email, now)
+        .await
+        .map_err(|err| AuthError::new("db", format!("{err}")))?
+    {
+        return Err(AuthError::too_many_attempts(retry_after_s));
+    }
     let existing = account_by_email(pool, &email)
         .await
         .map_err(|err| AuthError::new("db", format!("account lookup failed: {err}")))?;
@@ -347,13 +391,12 @@ pub async fn send_code(
     // check (spec §14.3) and the closed-signup gate; existing accounts keep
     // signing in, and reviewer password logins never reach here.
     if existing.is_none() {
-        disposable::check_new_email(&email)?;
+        disposable::check_new_email(&email, &cfg.disposable_allowlist)?;
         check_signup(pool, cfg, &email).await?;
     }
     // The per-email OTP bucket keys on the canonical form (`a+1@x` and
     // `a+2@x` share one limit): the code row itself stays per exact
     // address, and account identity is untouched.
-    let limit_email = disposable::canonical_email_for_limits(&email);
     match limits::check_and_record(
         pool,
         &format!("email:{limit_email}"),
@@ -463,6 +506,18 @@ pub async fn verify_code_attributed(
     if review_login(cfg, &email).is_some() {
         return Err(password_required());
     }
+    // The per-email lockout survives resends: a locked-out address is
+    // refused before any comparison or send, whatever code it presents.
+    // Checked before the per-IP counter so the address-specific backoff
+    // wins; keyed on the folded address for every email alike, known or
+    // not, so this reveals nothing about registration.
+    let limit_email = disposable::canonical_email_for_limits(&email);
+    if let Some(retry_after_s) = limits::otp_lockout_remaining(pool, &limit_email, now)
+        .await
+        .map_err(|err| AuthError::new("db", format!("{err}")))?
+    {
+        return Err(AuthError::too_many_attempts(retry_after_s));
+    }
     // Every verify from one client counts, whatever the address: a client
     // spraying codes across many emails stops here before any comparison.
     if let Some(ip) = client_ip {
@@ -534,6 +589,15 @@ pub async fn verify_code_attributed(
         });
     };
     if !tokens::ct_eq(&tokens::sha256_hex(code.trim()), &code_hash) {
+        // This guess compared against the live code, so it counts toward
+        // the per-email lockout even when it also burns this code: resends
+        // reset the per-code counter, not the per-email one. Recorded in
+        // the same transaction as the escalation decision (see
+        // `record_otp_wrong_and_lockout`), so concurrent guesses cannot
+        // both read a stale count and both dodge the lockout.
+        let locked = limits::record_otp_wrong_and_lockout(pool, &limit_email, now)
+            .await
+            .map_err(|err| AuthError::new("db", format!("{err}")))?;
         if attempts >= OTP_MAX_ATTEMPTS {
             // Burn this code only: a fresh code sent meanwhile has another
             // value and survives.
@@ -543,15 +607,18 @@ pub async fn verify_code_attributed(
                 .execute(pool)
                 .await
                 .map_err(db)?;
-            return Err(AuthError::new(
-                "too_many_attempts",
-                "too many wrong codes, ask for a new one".to_string(),
-            ));
+            return Err(match locked {
+                Some(retry_after_s) => AuthError::too_many_attempts(retry_after_s),
+                None => AuthError::new(
+                    "too_many_attempts",
+                    "too many wrong codes, ask for a new one".to_string(),
+                ),
+            });
         }
-        return Err(AuthError::new(
-            "invalid_code",
-            "that code doesn't match".to_string(),
-        ));
+        return Err(match locked {
+            Some(retry_after_s) => AuthError::too_many_attempts(retry_after_s),
+            None => AuthError::new("invalid_code", "that code doesn't match".to_string()),
+        });
     }
     // Single use: of two concurrent correct guesses only the one whose
     // delete removes the row signs in.
@@ -568,6 +635,12 @@ pub async fn verify_code_attributed(
             "that code was already used".to_string(),
         ));
     }
+    // Proving ownership of the address clears the per-email abuse state:
+    // the wrong-code counter and any lockout row go away together, so a
+    // legitimate user who finally types the right code starts clean.
+    limits::clear_otp_abuse(pool, &limit_email)
+        .await
+        .map_err(|err| AuthError::new("db", format!("{err}")))?;
     let account = match account_by_email(pool, &email)
         .await
         .map_err(|err| AuthError::new("db", format!("{err}")))?
@@ -577,7 +650,7 @@ pub async fn verify_code_attributed(
             // Defense in depth: `send_code` refuses these before minting a
             // code, but a code minted before the domain was listed must not
             // create an account either.
-            disposable::check_new_email(&email)?;
+            disposable::check_new_email(&email, &cfg.disposable_allowlist)?;
             if let Some(ip) = client_ip {
                 if let Some(retry_after_s) = limits::check_and_record(
                     pool,
@@ -730,7 +803,14 @@ pub async fn reviewer_sign_in_attributed(
             Err(err) => return Err(AuthError::new("db", format!("{err}"))),
         }
     }
-    let failures = format!("email:{email}|ip:{}", client_ip.unwrap_or("-"));
+    // The failure bucket folds like every other email-keyed limit
+    // (`a+1@x` and `a+2@x` share it): identity stays exact, only the
+    // abuse key folds.
+    let failures = format!(
+        "email:{}|ip:{}",
+        disposable::canonical_email_for_limits(&email),
+        client_ip.unwrap_or("-")
+    );
     match limits::check(pool, &failures, "password_failure", 5, 900_000, now).await {
         Ok(Some(retry_after_s)) => return Err(AuthError::rate_limited(retry_after_s)),
         Ok(None) => {}
@@ -1246,6 +1326,9 @@ pub async fn prune_expired(pool: &SqlitePool, now: i64) -> anyhow::Result<(u64, 
         .execute(pool)
         .await?
         .rows_affected();
+    // Lockout rows past any escalation memory can never fire again; the
+    // wrong-code ledger rows for them age out with the daily ledger prune.
+    limits::prune_otp_lockouts(pool, now).await?;
     Ok((codes, sessions))
 }
 
@@ -1282,6 +1365,7 @@ pub mod test_support {
             }],
             password_permits: Arc::new(tokio::sync::Semaphore::new(VERIFY_PERMITS)),
             signup_open: true,
+            disposable_allowlist: Vec::new(),
             terms_version: "2026-10-23".to_string(),
             well_known_dir: std::path::PathBuf::from("/nonexistent"),
             google_connected_apps_tokens: Vec::new(),

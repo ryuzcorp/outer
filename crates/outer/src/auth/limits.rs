@@ -140,6 +140,146 @@ pub async fn record(
     Ok(())
 }
 
+/// Wrong emailed codes that lock one canonical email out of verify AND send.
+///
+/// After [`OTP_WRONG_LIMIT`] compared wrong codes inside
+/// [`OTP_WRONG_WINDOW_MS`] for one email, that email is refused for
+/// [`OTP_LOCKOUT_BASE_MS`]; a repeat lockout within [`OTP_LOCKOUT_MEMORY_MS`]
+/// of the previous one doubles the duration, capped at [`OTP_LOCKOUT_MAX_MS`].
+/// Callers pass [`crate::auth::disposable::canonical_email_for_limits`]
+/// output, so `a+1@x` and `a+2@x` (and Gmail dots) share one lockout while
+/// account identity stays unfolded.
+pub const OTP_WRONG_ACTION: &str = "otp_wrong";
+pub const OTP_WRONG_LIMIT: u32 = 10;
+pub const OTP_WRONG_WINDOW_MS: i64 = 3_600_000;
+pub const OTP_LOCKOUT_BASE_MS: i64 = 15 * 60_000;
+pub const OTP_LOCKOUT_MAX_MS: i64 = 4 * 3_600_000;
+pub const OTP_LOCKOUT_MEMORY_MS: i64 = 24 * 3_600_000;
+
+/// Seconds until `locked_until_ms`, rounded up (at least 1).
+fn retry_after_s(locked_until_ms: i64, now: i64) -> u64 {
+    (((locked_until_ms - now).max(1) + 999) / 1000).max(1) as u64
+}
+
+/// The live lockout for `canonical_email`, if any: `Some(retry_after_s)`
+/// while `locked_until_ms` is in the future, else `None`. Unknown emails
+/// read exactly like known ones (the table is keyed on the address alone,
+/// never on account existence), so this reveals nothing about registration.
+pub async fn otp_lockout_remaining(
+    pool: &SqlitePool,
+    canonical_email: &str,
+    now: i64,
+) -> anyhow::Result<Option<u64>> {
+    let locked_until: Option<i64> =
+        sqlx::query_scalar("SELECT locked_until_ms FROM otp_email_lockout WHERE email = ?")
+            .bind(canonical_email)
+            .fetch_optional(pool)
+            .await?;
+    Ok(match locked_until {
+        Some(locked_until_ms) if locked_until_ms > now => Some(retry_after_s(locked_until_ms, now)),
+        _ => None,
+    })
+}
+
+/// Record one compared wrong code for `canonical_email` and, when the
+/// window now holds [`OTP_WRONG_LIMIT`] wrongs, impose (or escalate) the
+/// lockout. Returns `Some(retry_after_s)` exactly when this wrong tripped
+/// the lockout.
+///
+/// The insert, the count and the lockout upsert run in one `BEGIN IMMEDIATE`
+/// transaction, matching the claim-before-compare pattern in
+/// `verify_code_attributed`: concurrent guesses serialize on the write lock,
+/// so no two of them can both read a stale count and both skip the lockout.
+/// Only compared guesses reach here (unclaimable ones never compared), so
+/// the count is exactly the number of wrong comparisons.
+pub async fn record_otp_wrong_and_lockout(
+    pool: &SqlitePool,
+    canonical_email: &str,
+    now: i64,
+) -> anyhow::Result<Option<u64>> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("INSERT INTO rate_limit_events (subject, action, created_at) VALUES (?, ?, ?)")
+        .bind(format!("email:{canonical_email}"))
+        .bind(OTP_WRONG_ACTION)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM rate_limit_events \
+         WHERE subject = ? AND action = ? AND created_at > ?",
+    )
+    .bind(format!("email:{canonical_email}"))
+    .bind(OTP_WRONG_ACTION)
+    .bind(now - OTP_WRONG_WINDOW_MS)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count < i64::from(OTP_WRONG_LIMIT) {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT duration_ms, last_locked_at_ms FROM otp_email_lockout WHERE email = ?",
+    )
+    .bind(canonical_email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    // A repeat lockout within a day of the previous one doubles; anything
+    // older (or a first lockout) restarts at the base. The cap is 4 h.
+    let duration_ms = match row {
+        Some((previous_ms, last_locked_at_ms))
+            if now - last_locked_at_ms < OTP_LOCKOUT_MEMORY_MS =>
+        {
+            (previous_ms.saturating_mul(2)).min(OTP_LOCKOUT_MAX_MS)
+        }
+        _ => OTP_LOCKOUT_BASE_MS,
+    };
+    let locked_until_ms = now + duration_ms;
+    sqlx::query(
+        "INSERT INTO otp_email_lockout \
+           (email, locked_until_ms, duration_ms, lockouts, last_locked_at_ms) \
+         VALUES (?, ?, ?, 1, ?) \
+         ON CONFLICT(email) DO UPDATE SET \
+           locked_until_ms = excluded.locked_until_ms, \
+           duration_ms = excluded.duration_ms, \
+           lockouts = lockouts + 1, \
+           last_locked_at_ms = excluded.last_locked_at_ms",
+    )
+    .bind(canonical_email)
+    .bind(locked_until_ms)
+    .bind(duration_ms)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(retry_after_s(locked_until_ms, now)))
+}
+
+/// A successful sign-in clears the abuse state for `canonical_email`: the
+/// wrong-code events and the lockout row go away together, so proving
+/// ownership of the address resets both the counter and any escalation.
+pub async fn clear_otp_abuse(pool: &SqlitePool, canonical_email: &str) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM rate_limit_events WHERE subject = ? AND action = ?")
+        .bind(format!("email:{canonical_email}"))
+        .bind(OTP_WRONG_ACTION)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM otp_email_lockout WHERE email = ?")
+        .bind(canonical_email)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Drop lockout rows whose lockout ended over [`OTP_LOCKOUT_MEMORY_MS`] ago:
+/// past any escalation memory, they can never fire again.
+pub async fn prune_otp_lockouts(pool: &SqlitePool, now: i64) -> anyhow::Result<u64> {
+    let result = sqlx::query("DELETE FROM otp_email_lockout WHERE locked_until_ms < ?")
+        .bind(now - OTP_LOCKOUT_MEMORY_MS)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 /// Delete ledger rows older than `older_than_ms` (the daily prune).
 pub async fn prune(pool: &SqlitePool, older_than_ms: i64) -> anyhow::Result<u64> {
     let result = sqlx::query("DELETE FROM rate_limit_events WHERE created_at < ?")
