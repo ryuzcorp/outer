@@ -53,7 +53,7 @@ impl SnapshotConfig {
         format!("{}/owner.json", self.key_prefix)
     }
 
-    /// Hourly and release copies live here, never the live key.
+    /// Daily and release copies live here, never the live key.
     fn history_prefix(&self) -> String {
         format!("{}/history/", self.key_prefix)
     }
@@ -170,12 +170,13 @@ impl DbLock {
     }
 }
 
-/// Hourly copies younger than this are all kept; older ones collapse to one
-/// per day, days older than [`HISTORY_KEEP_DAILY_DAYS`] go, at most
-/// [`HISTORY_PRUNE_MAX_DELETES`] deletions per pass (oldest first).
-const HISTORY_KEEP_HOURLY: chrono::Duration = chrono::Duration::hours(48);
-const HISTORY_KEEP_DAILY_DAYS: i64 = 30;
-const HISTORY_PRUNE_MAX_DELETES: usize = 10;
+/// History keeps the newest [`HISTORY_KEEP_DAILY`] daily copies (one per UTC
+/// day) plus the newest [`HISTORY_KEEP_RELEASE`] pre-release copies.
+/// Anything else under the history prefix goes: legacy hourly copies (the
+/// writer used to file one per UTC hour) are all deleted, since the daily
+/// writer files a different key shape and never reuses them.
+const HISTORY_KEEP_DAILY: usize = 3;
+const HISTORY_KEEP_RELEASE: usize = 3;
 
 /// The bucket's current snapshot identity, from its meta object (reused: no
 /// new companion key; re-read fresh before every upload attempt). `instance`
@@ -228,16 +229,16 @@ fn check_lineage(
     }
 }
 
-/// One prune pass, oldest first: hourly copies past 48 h collapse to the
-/// first copy of each day, days past 30 d go. Release copies and unknown
-/// keys are never selected. Pure over the key list and `now` for testing.
-fn select_history_prune(
-    keys: &[String],
-    history_prefix: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Vec<String> {
+/// Prune selection: keep the newest [`HISTORY_KEEP_DAILY`] daily copies and
+/// the newest [`HISTORY_KEEP_RELEASE`] release copies; delete every legacy
+/// hourly copy and anything past the caps. Unknown keys are never selected.
+/// Pure over the key list for testing. Key shapes sort chronologically, so
+/// "newest" is a string sort.
+fn select_history_prune(keys: &[String], history_prefix: &str) -> Vec<String> {
     const SUFFIX: &str = ".sqlite.zst";
-    let mut hourly: Vec<(chrono::DateTime<chrono::Utc>, &str)> = Vec::new();
+    let mut daily: Vec<&str> = Vec::new();
+    let mut release: Vec<&str> = Vec::new();
+    let mut delete: Vec<String> = Vec::new();
     for key in keys {
         let Some(rest) = key.strip_prefix(history_prefix) else {
             continue;
@@ -245,37 +246,50 @@ fn select_history_prune(
         let Some(stamp) = rest.strip_suffix(SUFFIX) else {
             continue;
         };
-        if stamp.starts_with("release-") {
+        if let Some(dated) = stamp.strip_prefix("release-") {
+            if parse_release_stamp(dated).is_some() {
+                release.push(key.as_str());
+            }
+            // Unknown `release-*` shapes stay: not ours, not touched.
             continue;
         }
-        let Some(at) = parse_hour_stamp(stamp) else {
-            continue;
-        };
-        hourly.push((at, key.as_str()));
-    }
-    hourly.sort();
-    let mut kept_days = std::collections::BTreeSet::new();
-    let mut delete = Vec::new();
-    for (at, key) in hourly {
-        if now.signed_duration_since(at) <= HISTORY_KEEP_HOURLY {
-            continue;
-        }
-        let oldest = (now - chrono::Duration::days(HISTORY_KEEP_DAILY_DAYS)).date_naive();
-        if at.date_naive() < oldest {
-            delete.push(key.to_string());
-        } else if kept_days.insert(at.date_naive()) {
-            // First surviving copy of this day: the daily keeper.
-        } else {
+        if parse_day_stamp(stamp).is_some() {
+            daily.push(key.as_str());
+        } else if parse_hour_stamp(stamp).is_some() {
+            // Legacy hourly copy: the daily writer never reuses this shape.
             delete.push(key.to_string());
         }
+        // Anything else stays: not ours, not touched.
     }
-    delete.truncate(HISTORY_PRUNE_MAX_DELETES);
+    daily.sort();
+    release.sort();
+    for old in daily
+        .iter()
+        .take(daily.len().saturating_sub(HISTORY_KEEP_DAILY))
+    {
+        delete.push(old.to_string());
+    }
+    for old in release
+        .iter()
+        .take(release.len().saturating_sub(HISTORY_KEEP_RELEASE))
+    {
+        delete.push(old.to_string());
+    }
+    delete.sort();
     delete
 }
 
-/// Parse an hourly stamp (`<UTC yyyy-mm-ddTHH>`). Split explicitly: chrono's
-/// `NaiveDateTime` parser wants minutes too, so an hour-only format never
-/// parses. Anything the writer never emits is not a history key.
+/// Parse a daily stamp (`<UTC yyyy-mm-dd>`). Anything the writer never
+/// emits is not a history key.
+fn parse_day_stamp(stamp: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(stamp, "%Y-%m-%d").ok()
+}
+
+/// Parse a legacy hourly stamp (`<UTC yyyy-mm-ddTHH>`), filed by the writer
+/// before the daily scheme. Only the prune selector and the list fallback
+/// still read it, so existing copies are cleaned up and stay restorable by
+/// name until they are. Split explicitly: chrono's `NaiveDateTime` parser
+/// wants minutes too, so an hour-only format never parses.
 fn parse_hour_stamp(stamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let (date, hour) = stamp.split_once('T')?;
     if hour.len() != 2 {
@@ -284,6 +298,18 @@ fn parse_hour_stamp(stamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
     let h: u32 = hour.parse().ok()?;
     date.and_hms_opt(h, 0, 0).map(|naive| naive.and_utc())
+}
+
+/// Parse a release stamp (`<UTC yyyy-mm-ddTHH-MM-SSZ>-<hex sha>`), for prune
+/// selection only (listing reads the timestamp out of the key name).
+fn parse_release_stamp(stamp: &str) -> Option<(chrono::NaiveDateTime, &str)> {
+    let (ts, sha) = stamp.rsplit_once('-')?;
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H-%M-%SZ")
+        .ok()
+        .map(|at| (at, sha))
 }
 
 /// Snapshot health for `/ready`: whether this host still owns the bucket
@@ -701,7 +727,7 @@ impl StateSync {
             generation,
             "outer state snapshot uploaded"
         );
-        file_hourly_copy(store, cfg, &packed, &hash, raw.len()).await;
+        file_daily_copy(store, cfg, &packed, &hash, raw.len()).await;
         prune_history(store, cfg).await;
         Ok(packed_len)
     }
@@ -802,27 +828,27 @@ async fn file_history_meta(
     }
 }
 
-/// Hourly copy, first per UTC hour wins. Best-effort (the live snapshot
+/// Daily copy, first per UTC day wins. Best-effort (the live snapshot
 /// already landed); a failure warns and the next upload retries. A new copy
-/// files its checksum companion alongside; an hour another upload already
+/// files its checksum companion alongside; a day another upload already
 /// filed stays exactly as it is, companion or not — a copy without one
 /// restores only with `--no-verify`.
-async fn file_hourly_copy(
+async fn file_daily_copy(
     store: &Store,
     cfg: &SnapshotConfig,
     packed: &[u8],
     raw_hash: &str,
     raw_len: usize,
 ) {
-    let hour = chrono::Utc::now().format("%Y-%m-%dT%H");
-    let key = format!("{}{hour}.sqlite.zst", cfg.history_prefix());
+    let day = chrono::Utc::now().format("%Y-%m-%d");
+    let key = format!("{}{day}.sqlite.zst", cfg.history_prefix());
     match store.get(&key).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             if let Err(e) = store.put(&key, packed.to_vec()).await {
                 tracing::warn!(key, error = %e, "state history copy failed; next upload retries");
             } else {
-                file_history_meta(store, &key, raw_hash, packed.len(), raw_len, "hourly").await;
+                file_history_meta(store, &key, raw_hash, packed.len(), raw_len, "daily").await;
             }
         }
         Err(e) => {
@@ -842,7 +868,7 @@ async fn prune_history(store: &Store, cfg: &SnapshotConfig) {
             return;
         }
     };
-    for key in select_history_prune(&keys, &prefix, chrono::Utc::now()) {
+    for key in select_history_prune(&keys, &prefix) {
         if let Err(e) = store.delete(&key).await {
             tracing::warn!(key, error = %e, "state history prune delete failed");
         }
@@ -879,6 +905,7 @@ pub async fn release_copy(
         now.format("%Y-%m-%dT%H-%M-%SZ"),
     );
     store.put(&key, bytes.clone()).await?;
+    prune_history(store, cfg).await;
     // The companion records the sha256 of the raw database the copy decodes
     // to, so `state restore --key` verifies before replacing anything. A
     // copy whose bytes don't decode stays filed but unrestorable without
@@ -1285,13 +1312,14 @@ async fn snapshot_written_at(
     Ok(name_timestamp(key, &cfg.history_prefix()))
 }
 
-/// Timestamps baked into history key names: hourly
-/// `<prefix><UTC yyyy-mm-ddTHH>.sqlite.zst` and release
+/// Timestamps baked into history key names: daily
+/// `<prefix><UTC yyyy-mm-dd>.sqlite.zst`, legacy hourly
+/// `<prefix><UTC yyyy-mm-ddTHH>.sqlite.zst`, and release
 /// `<prefix>release-<UTC ts>-<sha>.sqlite.zst`. Pure for testing.
 fn name_timestamp(key: &str, history_prefix: &str) -> Option<String> {
     let rest = key.strip_prefix(history_prefix)?;
     let stem = rest.strip_suffix(".sqlite.zst")?;
-    if parse_hour_stamp(stem).is_some() {
+    if parse_day_stamp(stem).is_some() || parse_hour_stamp(stem).is_some() {
         return Some(stem.to_string());
     }
     let dated = stem.strip_prefix("release-")?;
@@ -1779,30 +1807,43 @@ mod tests {
         pool.close().await;
     }
 
-    fn history_key_at(days_ago: i64, hour: u32) -> String {
+    fn history_key_at(days_ago: i64) -> String {
+        let day = (chrono::Utc::now() - chrono::Duration::days(days_ago))
+            .format("%Y-%m-%d")
+            .to_string();
+        format!("outer/state/history/{day}.sqlite.zst")
+    }
+    fn legacy_hour_key_at(days_ago: i64, hour: u32) -> String {
         let day = (chrono::Utc::now() - chrono::Duration::days(days_ago))
             .format("%Y-%m-%d")
             .to_string();
         format!("outer/state/history/{day}T{hour:02}.sqlite.zst")
     }
-    /// An upload files an hourly history copy (first copy per hour wins)
-    /// while the live key keeps advancing, and the same upload prunes: old
-    /// hourly copies collapse to one per day, days past 30 d go, release
-    /// copies and unknown keys stay, and the live key is never touched.
+    /// An upload files a daily history copy (first copy per UTC day wins)
+    /// while the live key keeps advancing, and the same upload prunes: only
+    /// the newest 3 daily copies and 3 release copies stay, legacy hourly
+    /// copies all go, unknown keys stay, and the live key is never touched.
     #[tokio::test]
-    async fn hourly_history_copy_and_prune() {
+    async fn daily_history_copy_and_prune() {
         let (_dir, store, cfg, pool) = seed_store().await;
         let sync = super::StateSync::new("host-1");
         sync.claim(&store, &cfg).await.expect("claim");
         let first_live = live_bytes(&store, &cfg).await;
 
-        // Seeded old copies the coming upload must prune (or keep).
-        let seeds = [(3, 6), (3, 7), (10, 6), (31, 6)];
-        for &(days, hour) in &seeds {
+        // Seeded old copies the coming upload must prune (or keep): three
+        // past daily keepers plus overflow, legacy hourly shapes, and junk.
+        let seeds = [5, 4, 3, 2];
+        for &days in &seeds {
             store
-                .put(&history_key_at(days, hour), b"old".to_vec())
+                .put(&history_key_at(days), b"old".to_vec())
                 .await
                 .expect("seed old history");
+        }
+        for (days, hour) in [(40, 6), (1, 7)] {
+            store
+                .put(&legacy_hour_key_at(days, hour), b"old".to_vec())
+                .await
+                .expect("seed legacy hourly history");
         }
         let release = "outer/state/history/release-2026-01-01T00-00-00Z-abc123.sqlite.zst";
         store
@@ -1828,15 +1869,13 @@ mod tests {
             .list("outer/state/history/")
             .await
             .expect("list history");
-        // Only copies the two uploads wrote: the seeded old keys are checked
-        // by the prune asserts below. At most one per hour — the current
-        // hour keeps its first copy (an hour flip mid-test files a second
-        // one with the new bytes instead).
-        let seeds: Vec<String> = seeds
-            .into_iter()
-            .map(|(d, h)| history_key_at(d, h))
-            .collect();
-        let hourly: Vec<&String> = keys
+        // The two uploads wrote today's copy (the seed wrote the first one,
+        // the second upload saw the day already filed): it holds uploaded
+        // bytes, and only it plus the seeded keys checked below may exist
+        // outside release/junk/companions.
+        let seeds: Vec<String> = seeds.into_iter().map(history_key_at).collect();
+        let today = history_key_at(0);
+        let daily: Vec<&String> = keys
             .iter()
             .filter(|k| {
                 !k.contains("release-")
@@ -1845,31 +1884,38 @@ mod tests {
                     && !seeds.contains(k)
             })
             .collect();
-        let mut saw_first = false;
-        for key in &hourly {
-            let bytes = store
-                .get(key.as_str())
-                .await
-                .expect("read history")
-                .expect("history copy");
-            assert!(
-                bytes == first_live || bytes == second_live,
-                "history holds only uploaded bytes: {key}"
-            );
-            saw_first = saw_first || bytes == first_live;
-        }
-        assert!(saw_first, "first copy survives: {keys:?}");
-        // Prune: one daily keeper per old day, old days go, release and
+        assert_eq!(
+            daily,
+            vec![&today],
+            "one daily copy for today; have {keys:?}"
+        );
+        let bytes = store
+            .get(today.as_str())
+            .await
+            .expect("read history")
+            .expect("history copy");
+        assert!(
+            bytes == first_live || bytes == second_live,
+            "history holds only uploaded bytes: {today}"
+        );
+        // Prune: the newest 3 daily copies stay (today plus the two newest
+        // seeds), older seeds and every legacy hourly copy go, release and
         // unknown keys stay, the live key advances untouched.
         for kept in [
-            history_key_at(3, 6),
-            history_key_at(10, 6),
+            history_key_at(2),
+            history_key_at(3),
+            today.clone(),
             release.to_string(),
             "outer/state/history/junk.sqlite.zst".to_string(),
         ] {
             assert!(keys.contains(&kept), "kept {kept}; have {keys:?}");
         }
-        for dropped in [history_key_at(3, 7), history_key_at(31, 6)] {
+        for dropped in [
+            history_key_at(4),
+            history_key_at(5),
+            legacy_hour_key_at(40, 6),
+            legacy_hour_key_at(1, 7),
+        ] {
             assert!(!keys.contains(&dropped), "dropped {dropped}; have {keys:?}");
         }
         assert_sidecar_matches_meta(&store, &cfg).await;
@@ -1920,59 +1966,44 @@ mod tests {
         assert!(check_lineage(&present(None), None, "abc").is_err());
     }
 
-    /// Prune boundaries with an injected clock: exactly 48 h is kept,
-    /// 48 h + 1 s collapses to one per day, day 30 is kept, day 31 goes,
-    /// release copies and unknown keys are never selected, and deletions
-    /// are bounded oldest-first.
+    /// Prune selection: the newest 3 daily copies stay, every legacy hourly
+    /// copy goes, the newest 3 release copies stay, unknown keys are never
+    /// selected. Pure over the key list — no clock involved.
     #[test]
-    fn history_prune_boundaries() {
+    fn history_prune_selects_dailies_releases_and_legacy_hourly() {
         use super::select_history_prune;
-        use chrono::Duration;
-        let now = chrono::DateTime::parse_from_rfc3339("2026-11-14T15:00:00Z")
-            .expect("fixed now")
-            .to_utc();
         let prefix = "outer/state/history/";
-        let hour_key = |at: chrono::DateTime<chrono::Utc>| {
-            format!("{prefix}{}.sqlite.zst", at.format("%Y-%m-%dT%H"))
-        };
+        let day_key = |day: &str| format!("{prefix}{day}.sqlite.zst");
+        let release_key = |ts: &str, sha: &str| format!("{prefix}release-{ts}-{sha}.sqlite.zst");
         let keys = vec![
-            hour_key(now - Duration::hours(48)),
-            hour_key(now - Duration::hours(48) - Duration::seconds(1)),
-            hour_key(now - Duration::hours(49)),
-            hour_key(now - Duration::days(30)),
-            hour_key(now - Duration::days(30) - Duration::hours(1)),
-            hour_key(now - Duration::days(31)),
-            format!("{prefix}release-2026-01-01T00-00-00Z-abc123.sqlite.zst"),
+            day_key("2026-11-10"),
+            day_key("2026-11-11"),
+            day_key("2026-11-12"),
+            day_key("2026-11-13"),
+            day_key("2026-11-14"),
+            format!("{prefix}2026-11-14T15.sqlite.zst"),
+            format!("{prefix}2026-01-01T00.sqlite.zst"),
+            release_key("2026-01-01T00-00-00Z", "abc123"),
+            release_key("2026-06-01T00-00-00Z", "def456"),
+            release_key("2026-11-01T00-00-00Z", "aaa111"),
+            release_key("2026-11-14T15-04-22Z", "bbb222"),
             format!("{prefix}junk.sqlite.zst"),
+            format!("{prefix}release-junk.sqlite.zst"),
         ];
-        let delete = select_history_prune(&keys, prefix, now);
-        // 48 h + 1 s and 49 h share a UTC day: the earlier hour is the
-        // daily keeper, the later one goes. Day 30 keeps its earliest
-        // hour; day 31 goes. Sorted oldest-first.
+        let delete = select_history_prune(&keys, prefix);
+        // Dailies keep 11-12/11-13/11-14; both legacy hourly shapes go even
+        // though one is from the newest day; releases keep the newest 3;
+        // junk and a malformed `release-*` key stay.
         assert_eq!(
             delete,
             vec![
-                hour_key(now - Duration::days(31)),
-                hour_key(now - Duration::days(30)),
-                hour_key(now - Duration::hours(48) - Duration::seconds(1)),
+                format!("{prefix}2026-01-01T00.sqlite.zst"),
+                day_key("2026-11-10"),
+                day_key("2026-11-11"),
+                format!("{prefix}2026-11-14T15.sqlite.zst"),
+                release_key("2026-01-01T00-00-00Z", "abc123"),
             ]
         );
-        // A day with more deletions than the bound keeps the oldest-first
-        // prefix of the deletion list.
-        let many: Vec<String> = (0..15)
-            .map(|h| {
-                hour_key(
-                    (now - Duration::days(10))
-                        .date_naive()
-                        .and_hms_opt(h, 0, 0)
-                        .expect("hour")
-                        .and_utc(),
-                )
-            })
-            .collect();
-        let delete = select_history_prune(&many, prefix, now);
-        assert_eq!(delete.len(), super::HISTORY_PRUNE_MAX_DELETES);
-        assert_eq!(delete, many[1..11].to_vec());
     }
 
     /// The pre-release copy files the live snapshot under a
@@ -2499,12 +2530,12 @@ mod tests {
     }
 
     /// `--key` restores a history copy: diverge the live database, restore
-    /// the hour's first copy, the old row is back and the diverged database
+    /// the day's copy, the old row is back and the diverged database
     /// moves aside.
     #[tokio::test]
     async fn force_restore_history_key_rolls_back() {
         let (_dir, store, cfg, pool) = seed_store().await;
-        // The seed upload filed the hour's first copy (one row); diverge and
+        // The seed upload filed the day's copy (one row); diverge and
         // upload again so the live snapshot carries two.
         sqlx::query("INSERT INTO kv (k, v) VALUES ('b', '2')")
             .execute(&pool)
@@ -2522,7 +2553,7 @@ mod tests {
             .into_iter()
             .map(|e| e.key)
             .find(|k| k.contains("/history/"))
-            .expect("hourly copy listed");
+            .expect("daily copy listed");
         let report = super::force_restore(
             &store,
             &cfg,
@@ -2671,7 +2702,7 @@ mod tests {
         assert!(
             keys.iter()
                 .any(|k| k.contains("/history/") && k.ends_with(".sqlite.zst")),
-            "hourly listed; have {keys:?}"
+            "daily listed; have {keys:?}"
         );
         assert!(
             !keys
@@ -2720,14 +2751,20 @@ mod tests {
     #[tokio::test]
     async fn prune_removes_checksum_companions() {
         let (_dir, store, cfg, pool) = seed_store().await;
-        let old = history_key_at(40, 6);
-        let companion = format!("{old}.meta.json");
-        for key in [&old, &companion] {
+        // Four seeded dailies plus today's copy: only the newest 3 stay, so
+        // the oldest goes — with its checksum companion.
+        for days_ago in [43, 42, 41, 40] {
             store
-                .put(key, b"old".to_vec())
+                .put(&history_key_at(days_ago), b"old".to_vec())
                 .await
                 .expect("seed old copy");
         }
+        let old = history_key_at(43);
+        let companion = format!("{old}.meta.json");
+        store
+            .put(&companion, b"old".to_vec())
+            .await
+            .expect("seed old companion");
         sqlx::query("INSERT INTO kv (k, v) VALUES ('b', '2')")
             .execute(&pool)
             .await
@@ -2753,6 +2790,10 @@ mod tests {
     #[test]
     fn history_name_timestamps_parse() {
         let prefix = "outer/state/history/";
+        assert_eq!(
+            super::name_timestamp("outer/state/history/2026-11-25.sqlite.zst", prefix),
+            Some("2026-11-25".to_string())
+        );
         assert_eq!(
             super::name_timestamp("outer/state/history/2026-11-25T03.sqlite.zst", prefix),
             Some("2026-11-25T03".to_string())
