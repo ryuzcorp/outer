@@ -1162,7 +1162,7 @@ pub async fn run_deploy(
     sha: &str,
     wait: bool,
 ) -> Result<Value, ToolError> {
-    run_deploy_inner(state, app, sha, wait, DeployKind::Main).await
+    run_deploy_inner(state, app, sha, wait, DeployKind::Main, None).await
 }
 
 /// The preview counterpart: the pipeline runs under the preview identity
@@ -1175,7 +1175,54 @@ pub async fn run_preview_deploy(
     sha: &str,
     wait: bool,
 ) -> Result<Value, ToolError> {
-    run_deploy_inner(state, app, sha, wait, DeployKind::Preview).await
+    run_deploy_inner(state, app, sha, wait, DeployKind::Preview, None).await
+}
+
+/// Retry a failed deploy row: re-run the same sha as a NEW production
+/// attempt through the shared deploy machinery below (same gates, same
+/// follow-up — only the idempotency key is fresh, so Noite queues a new
+/// attempt instead of replaying the failed one). The sha must name a
+/// terminal, non-success production attempt for this app: an unknown sha
+/// refuses as `invalid_argument` (nothing was spent or triggered), a live
+/// sha refuses as `conflict` (poll `deploy_status`), and a successful sha
+/// refuses as `invalid_argument` (roll back to it instead).
+pub async fn retry_deploy(state: &McpState, app: &App, sha: &str) -> Result<Value, ToolError> {
+    let backend = crate::platform::backend_for(state, app).map_err(platform_err)?;
+    let project = backend.project();
+    let attempt = backend
+        .noite()
+        .production_attempt_for(&project, sha, MCP_DEPLOY_LABEL)
+        .await
+        .map_err(platform_err)?;
+    match attempt {
+        None => {
+            return Err(ToolError::invalid_argument(format!(
+                "no deploy attempt for sha {sha:?}: retry a sha from the deploy list"
+            )));
+        }
+        Some(info) if info.status == "success" => {
+            return Err(ToolError::invalid_argument(format!(
+                "sha {sha:?} already deployed successfully: roll back to it instead of retrying"
+            )));
+        }
+        Some(info) if crate::platform::is_terminal_deploy_status(&info.status) => {
+            // Failed, cancelled or stalled: a fresh attempt may proceed.
+        }
+        Some(info) => {
+            return Err(ToolError::conflict(
+                format!(
+                    "a deploy for sha {sha:?} is already {}: poll deploy_status instead of retrying",
+                    info.status
+                ),
+                sha,
+            ));
+        }
+    }
+    // Fresh key per call: `ensure_production_deploy` under the default
+    // `deploy` key would replay the failed attempt (same sha, same key),
+    // which is exactly what a retry must not do.
+    let key = write_key_for("retry", &[&app.id, sha, &crate::auth::now_ms().to_string()]);
+    run_deploy_inner(state, app, sha, false, DeployKind::Main, Some(key)).await
 }
 
 async fn run_deploy_inner(
@@ -1184,10 +1231,14 @@ async fn run_deploy_inner(
     sha: &str,
     wait: bool,
     kind: DeployKind,
+    // A retry's fresh key: trigger a NEW attempt under it instead of
+    // joining the sha's existing attempt. `None` keeps the join-or-trigger
+    // under the default `deploy` key.
+    idempotency_key: Option<String>,
 ) -> Result<Value, ToolError> {
     // Plan admission lives HERE, not at the callers: every redeploy path —
-    // seed deploys, promotes, renames, rollbacks, commits and the admin
-    // re-review — funnels through this function, so a new caller cannot skip
+    // seed deploys, promotes, renames, rollbacks, retries, commits and the
+    // admin re-review — funnels through this function, so a new caller cannot skip
     // the gates. The explicit checks before the git work stay: they fail
     // fast before anything is written, and the rollback path refunds its
     // budget on them. This inner gate is the backstop for the quota spent
@@ -1217,11 +1268,22 @@ async fn run_deploy_inner(
     let started = std::time::Instant::now();
     let (deploy_id, url) = match kind {
         DeployKind::Main => {
-            let key = write_key_for("deploy", &[&app.id, sha]);
-            let info = noite
-                .ensure_production_deploy(&project, sha, &key, MCP_DEPLOY_LABEL)
-                .await
-                .map_err(platform_err)?;
+            let info = match idempotency_key {
+                // A retry carries a fresh key and must queue a NEW attempt:
+                // `ensure_production_deploy` would join (replay) the failed
+                // attempt for this sha instead.
+                Some(key) => noite
+                    .trigger_deploy(&project, sha, &key, MCP_DEPLOY_LABEL)
+                    .await
+                    .map_err(platform_err)?,
+                None => {
+                    let key = write_key_for("deploy", &[&app.id, sha]);
+                    noite
+                        .ensure_production_deploy(&project, sha, &key, MCP_DEPLOY_LABEL)
+                        .await
+                        .map_err(platform_err)?
+                }
+            };
             (info.deploy_id, Some(state.app_url(&app.slug)))
         }
         DeployKind::Preview => {

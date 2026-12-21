@@ -1284,6 +1284,7 @@ export function DeploysView({
   // first; /apps/{slug} has no last_deploy field).
   const liveSha = app.deploys.find((d) => d.status === "success")?.sha ?? null;
   const confirmTarget = atom<ConsoleDeploy | null>(null);
+  const retryTarget = atom<ConsoleDeploy | null>(null);
   const confirmPreviewAction = atom<"promote" | "discard" | null>(null);
   const busy = atom(false);
   const error = atom<string | null>(null);
@@ -1301,6 +1302,26 @@ export function DeploysView({
         `Rolled back to ${shortSha(target.sha)}: deploy ${out.deploy?.status ?? "building"}.`,
       );
       confirmTarget.set(null);
+      onRolledBack();
+    } catch (err: unknown) {
+      error.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function retry(target: ConsoleDeploy): Promise<void> {
+    if (busy()) {
+      return;
+    }
+    busy.set(true);
+    error.set(null);
+    try {
+      const out = await deploysActions.retryDeploy.run({ slug: app.slug, sha: target.sha });
+      notice.set(
+        `Retried ${shortSha(target.sha)}: deploy ${out.deploy?.status ?? "building"}.`,
+      );
+      retryTarget.set(null);
       onRolledBack();
     } catch (err: unknown) {
       error.set(err instanceof Error ? err.message : String(err));
@@ -1355,6 +1376,7 @@ export function DeploysView({
     );
   }
   const target = confirmTarget();
+  const retrying = retryTarget();
   return (
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       {notice() && (
@@ -1410,6 +1432,8 @@ export function DeploysView({
       {app.deploys.map((d) => {
         const open = expanded.includes(d.deploy_id);
         const canRollback = d.status === "success" && d.sha !== liveSha;
+        const retryable =
+          d.status === "failed" || d.status === "cancelled" || d.status === "stalled";
         return (
           <section class={`${collapsible()} ${x(ui.minW0, v.coll)}`} key={d.deploy_id} aria-label={`Deploy ${shortSha(d.sha)}`}>
             <div class={x(v.collTitle, ui.flex, ui.minW0, ui.itemsCenter, v.gap25, ui.textSm)}>
@@ -1436,6 +1460,17 @@ export function DeploysView({
                   onclick={() => confirmTarget.set(d)}
                 >
                   Roll back
+                </button>
+              )}
+              {retryable && (
+                <button
+                  type="button"
+                  class={`${button({ variant: "ghost", size: "sm" })} ${x(ui.hairline, v.bordered, ui.shrink0)}`}
+                  title={`Retry deploy ${shortSha(d.sha)}`}
+                  aria-label={`Retry deploy ${shortSha(d.sha)}`}
+                  onclick={() => retryTarget.set(d)}
+                >
+                  Retry
                 </button>
               )}
               <span class={x(ui.shrink0, ui.whitespaceNowrap, ui.textXs, ui.opacity60)}>
@@ -1506,6 +1541,20 @@ export function DeploysView({
                       </span>
                     </div>
                   )}
+                  {retryable && (
+                    <div class={x(ui.flex, ui.minW0, ui.gap3)}>
+                      <span class={x(v.w90, ui.shrink0, ui.opacity60)}>Retry</span>
+                      <span class={x(ui.flex, ui.minW0, ui.flex1)}>
+                        <button
+                          type="button"
+                          class={`${button({ variant: "outline", size: "sm" })} ${x(ui.minW0, ui.shrink0)}`}
+                          onclick={() => retryTarget.set(d)}
+                        >
+                          <span class={x(ui.truncate)}>Retry this deploy</span>
+                        </button>
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1549,6 +1598,48 @@ export function DeploysView({
                 onclick={() => void rollback(target)}
               >
                 {busy() ? "Rolling back…" : "Roll back"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {retrying && (
+        <div class={x(v.overlay)} role="dialog" aria-modal="true" aria-label="Confirm retry">
+          <button type="button" class={dialogBackdrop()} aria-label="Close" onclick={() => retryTarget.set(null)} />
+          <div class={`${dialogContent()} ${x(ui.minW0)}`}>
+            <h3 class={x(ui.mb2, ui.minW0, ui.truncate, ui.textBase, ui.fontSemibold)} title={retrying.sha}>
+              Retry deploy {shortSha(retrying.sha)}?
+            </h3>
+            {retrying.message && (
+              <p class={x(ui.mb2, ui.minW0, ui.truncate, ui.textSm, ui.opacity70)} title={retrying.message}>
+                {retrying.message}
+              </p>
+            )}
+            <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity70)}>
+              Queues a new production attempt for the same commit. The
+              failed attempt stays in the list.
+            </p>
+            {error() && (
+              <div class={`${alert({ variant: "destructive" })} ${x(ui.mt3, ui.minW0)}`} role="alert">
+                <span class={x(ui.minW0, ui.breakWords)}>{error()}</span>
+              </div>
+            )}
+            <div class={dialogFooter()}>
+              <button
+                type="button"
+                class={button({ variant: "ghost" })}
+                disabled={busy()}
+                onclick={() => retryTarget.set(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class={button()}
+                disabled={busy()}
+                onclick={() => void retry(retrying)}
+              >
+                {busy() ? "Retrying…" : "Retry"}
               </button>
             </div>
           </div>

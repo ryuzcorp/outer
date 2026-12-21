@@ -4860,6 +4860,127 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn console_retry_refuses_unknown_sha_without_triggering() {
+        let (app, pool, stub) = test_app_with_stub().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let ana = login(&pool, "ana@example.com").await;
+
+        let (status, _, body) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/retry",
+                &ana,
+                serde_json::json!({"sha": "0123456789abcdef0123456789abcdef01234567"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let body: serde_json::Value = body.parse().unwrap();
+        assert_eq!(body["error"], "invalid_argument");
+
+        // Refused before the trigger: no attempt was queued on Noite.
+        assert!(stub.deploy_attempts("h-groceries").await.is_empty());
+        let rows = action_rows(&pool).await;
+        assert!(
+            rows.iter().any(|(tool, outcome, code)| tool == "retry"
+                && outcome == "error"
+                && *code == Some("invalid_argument".to_string())),
+            "{rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn console_retry_requeues_a_failed_deploy_as_a_new_attempt() {
+        let (app, pool, stub) = test_app_with_stub().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let sha = "f".repeat(40);
+        let first = stub.seed_deploy("h-groceries", &sha, "failed").await;
+        let ana = login(&pool, "ana@example.com").await;
+
+        let (status, _, body) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/retry",
+                &ana,
+                serde_json::json!({"sha": sha}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: serde_json::Value = body.parse().unwrap();
+        assert_eq!(body["sha"], sha);
+        assert_eq!(body["deploy"]["status"], "building");
+
+        // A NEW attempt for the same sha: the failed one is never replayed
+        // (the default `deploy` idempotency key would have returned it).
+        let attempts = stub.deploy_attempts("h-groceries").await;
+        assert_eq!(attempts.len(), 2, "{attempts:?}");
+        assert!(attempts.iter().all(|(_, s, _)| s == &sha), "{attempts:?}");
+        assert!(
+            attempts.iter().any(|(id, _, _)| id == &first),
+            "{attempts:?}"
+        );
+        assert!(
+            attempts.iter().any(|(id, _, _)| id != &first),
+            "{attempts:?}"
+        );
+
+        let rows = action_rows(&pool).await;
+        assert!(
+            rows.iter()
+                .any(|(tool, outcome, _)| tool == "retry" && outcome == "ok"),
+            "{rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn console_retry_refuses_successful_and_live_shas() {
+        let (app, pool, stub) = test_app_with_stub().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // The stub serves `serving`, which maps onto `success`.
+        stub.seed_deploy("h-groceries", &"s".repeat(40), "serving")
+            .await;
+        stub.seed_deploy("h-groceries", &"b".repeat(40), "building")
+            .await;
+        let ana = login(&pool, "ana@example.com").await;
+
+        // A successful sha is rolled back to, never retried.
+        let (status, _, body) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/retry",
+                &ana,
+                serde_json::json!({"sha": "s".repeat(40)}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "invalid_argument"
+        );
+
+        // A live sha is already running: poll it instead.
+        let (status, _, body) = send(
+            &app,
+            post_json(
+                "/api/console/apps/groceries/retry",
+                &ana,
+                serde_json::json!({"sha": "b".repeat(40)}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body.parse::<serde_json::Value>().unwrap()["error"],
+            "conflict"
+        );
+    }
+
     async fn seed_pro_app(pool: &SqlitePool, owner: &str, slug: &str, now: i64) {
         // seed_app inserts the account row too; the plan flips after.
         seed_app(pool, owner, slug, now).await;

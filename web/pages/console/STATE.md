@@ -37,17 +37,24 @@ each: states, writer, known gap.
   revalidate), a generation counter drops superseded filter pages, and
   directory writes invalidate the list prefix.
 
-## Later machines (untouched)
+## Later machines
 
-- Actions pagination (`loadingMore|moreError`): `loadMoreActions` appends;
-  gap: poll reload resets the list mid-scroll.
-- Logs follow (`LogLine[]` + follow flag in `views/logs.tsx`); gap: no key.
+- Actions pagination (`loadingMore|moreError`): `loadMoreActions` appends,
+  and the quiet poll merges via `mergeActionsPoll` (`_islands/api.ts`):
+  fresh rows prepend deduped by id, appended older rows stay, the older
+  cursor wins while kept rows exist. Gap: none known.
+- Logs follow (`LogLine[]` + follow flag in `views/logs.tsx`, keyed by
+  `followGen` generation + `followSlug`): superseded streams and app
+  switches stop instead of feeding the view. Gap: none known.
 - Errors adoption/jump (`pendingJump` in shell, `views/errors.tsx`); gap: jump
   consumed on mount only.
 - WebMCP confirm slot (`pendingConfirm` + `createConfirmHandler`); gap: one
   slot, concurrent calls overwrite.
-- Deploy ops (expand rows in `ui.expanded`, `onPickSha`, retry); gap: retry
-  reuses the shell `reload`.
+- Deploy ops (expand rows in `ui.expanded`, `onPickSha`, retry): failed /
+  cancelled / stalled rows offer Retry (confirm dialog), which calls
+  `POST /api/console/apps/:slug/retry` — the shared `retry_deploy` Noite
+  path (fresh idempotency key, same gates as every redeploy) — then
+  refreshes the detail. Gap: none known.
 - D1 grid/editor (`views/d1.tsx` local state); gap: no shell keying.
 - URL route + overlays (`route` atom, `mergeRoute`/`readRoute`, drawer,
   palette, create/account modals, and the `?upgrade=1` flag that opens the

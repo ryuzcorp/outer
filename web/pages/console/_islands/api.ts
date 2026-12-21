@@ -13,8 +13,7 @@ export class ApiError extends Error {
     let message = `request failed: ${status}`;
     if (body !== null && typeof body === "object") {
       const human =
-        (body as Record<string, unknown>).user_message ??
-        (body as Record<string, unknown>).message;
+        (body as Record<string, unknown>).user_message ?? (body as Record<string, unknown>).message;
       if (typeof human === "string" && human.length > 0) {
         message = human;
       }
@@ -135,6 +134,25 @@ export interface LogLine {
  */
 export function liveDeploySha(deploys: ConsoleDeploy[]): string | null {
   return deploys.find((d) => d.status === "success")?.sha ?? null;
+}
+
+/**
+ * Merge a quiet actions poll into the panel the user may have paged
+ * deeper into: fresh rows prepend (deduped by id) while appended older
+ * rows stay, and the older cursor wins whenever kept rows exist — so the
+ * 10 s poll never resets the list mid-scroll. Pure (tested in
+ * `api.test.ts`).
+ */
+export function mergeActionsPoll(
+  existing: { actions: ActionEntry[]; next: string | null },
+  fresh: ActionsPage,
+): { actions: ActionEntry[]; next: string | null } {
+  const seen = new Set(fresh.actions.map((a) => a.id));
+  const kept = existing.actions.filter((a) => !seen.has(a.id));
+  return {
+    actions: [...fresh.actions, ...kept],
+    next: kept.length > 0 ? existing.next : fresh.next,
+  };
 }
 
 export interface LogFilter {
