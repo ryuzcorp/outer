@@ -17,12 +17,7 @@ import { label } from "coatx/label";
 import { nativeSelect, nativeSelectIcon, nativeSelectWrapper } from "coatx/native-select";
 import { switchRoot, switchThumb } from "coatx/switch";
 import { x, ui } from "../ui.stylex.ts";
-import {
-  action,
-  followLogs,
-  type LogsPage,
-  type QueryLogsInput,
-} from "../actions/observe.ts";
+import { action, followLogs, type LogsPage, type QueryLogsInput } from "../actions/observe.ts";
 import { CopyButton, type Panel } from "../common.tsx";
 import { when, type LogLine } from "../api.ts";
 import { ChevronDownIcon, LogsIcon } from "../icons.tsx";
@@ -106,6 +101,12 @@ export function LogsView({
   const hasMore = atom(panel.kind === "ready" && panel.value.length >= PAGE_SIZE);
   const following = atom(false);
   const followNote = atom<string | null>(null);
+  // Follow sessions are keyed: the generation drops lines from a
+  // superseded stream (rapid Follow/Stop/Follow, reconnect races), and
+  // the slug stops a stream that outlived its app (the shell reuses one
+  // LogsView across apps, so an old tail must never feed the new view).
+  const followGen = atom(0);
+  const followSlug = atom<string | null>(null);
   const wrap = atom(true);
   const q = atom("");
   const stream = atom("");
@@ -123,6 +124,11 @@ export function LogsView({
   if (!dirty() && panel.kind === "loading" && lines() === null) {
     busy.set(true);
   }
+  // The shell reuses one LogsView across apps: a follow started for
+  // another app stops here instead of feeding its tail into this view.
+  if (following() && followSlug() !== null && followSlug() !== slug) {
+    stopFollow("Switched app; follow stopped.");
+  }
 
   let ctrl: AbortController | null = null;
   function stopFollow(note: string | null = null): void {
@@ -139,13 +145,24 @@ export function LogsView({
     const since = tail.length > 0 ? tail[tail.length - 1].seq : null;
     const next = new AbortController();
     ctrl = next;
+    const my = followGen() + 1;
+    followGen.set(my);
+    followSlug.set(slug);
     following.set(true);
     followNote.set(null);
     followLogs(
       slug,
-      { q: q() || undefined, stream: stream() || undefined, level: level() || undefined, ...rangeFrom(range()) },
+      {
+        q: q() || undefined,
+        stream: stream() || undefined,
+        level: level() || undefined,
+        ...rangeFrom(range()),
+      },
       since,
       (fresh: LogLine[]) => {
+        if (followGen() !== my) {
+          return;
+        }
         const merged = [...(lines() ?? []), ...fresh].slice(-MAX_KEPT);
         lines.set(merged);
         followNote.set(null);
@@ -155,6 +172,9 @@ export function LogsView({
         }
       },
       (message: string) => {
+        if (followGen() !== my) {
+          return;
+        }
         followNote.set(message);
       },
       next.signal,
@@ -257,7 +277,11 @@ export function LogsView({
       <section class={`${card()} ${x(ui.minW0)}`} aria-label="Log filters">
         <div class={`${cardContent()} ${x(ui.minW0, ui.gap3)}`}>
           <div class={x(s.filterRow)}>
-            <label class={`${fieldLabel()} ${x(ui.minW0, ui.flex1)}`} for="log-search" title="Substring match, case-insensitive">
+            <label
+              class={`${fieldLabel()} ${x(ui.minW0, ui.flex1)}`}
+              for="log-search"
+              title="Substring match, case-insensitive"
+            >
               Search
               <input
                 type="search"
@@ -318,10 +342,20 @@ export function LogsView({
             </div>
           </div>
           <div class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap2, ui.minW0)}>
-            <button type="button" class={button({ variant: "secondary", size: "sm" })} disabled={busy()} onclick={applyFilters}>
+            <button
+              type="button"
+              class={button({ variant: "secondary", size: "sm" })}
+              disabled={busy()}
+              onclick={applyFilters}
+            >
               Search
             </button>
-            <button type="button" class={button({ size: "sm" })} disabled={busy()} onclick={refresh}>
+            <button
+              type="button"
+              class={button({ size: "sm" })}
+              disabled={busy()}
+              onclick={refresh}
+            >
               Refresh
             </button>
             <button
@@ -349,7 +383,10 @@ export function LogsView({
               </Switch>
               Wrap
             </span>
-            <span class={x(ui.minW0, ui.flex1, ui.truncate, ui.textXs, ui.opacity60)} title={`${shown.length.toLocaleString()} lines shown`}>
+            <span
+              class={x(ui.minW0, ui.flex1, ui.truncate, ui.textXs, ui.opacity60)}
+              title={`${shown.length.toLocaleString()} lines shown`}
+            >
               {shown.length.toLocaleString()} lines shown
               {following() ? " · live" : ""}
             </span>
@@ -375,15 +412,13 @@ export function LogsView({
           ) : (
             <ol id="log-list" class={`log-list${wrap() ? "" : " nowrap"}`}>
               {shown.map((entry) => (
-                <li
-                  key={entry.seq}
-                  class={`log-line is-${entry.stream}`}
-                  title={when(entry.ts)}
-                >
+                <li key={entry.seq} class={`log-line is-${entry.stream}`} title={when(entry.ts)}>
                   <span class="log-stream" aria-hidden="true">
                     {entry.stream === "stderr" ? "!" : ">"}
                   </span>
-                  <code class={x(s.logCode)} title={entry.mapped ? entry.line : undefined}>{entry.mapped ?? entry.line}</code>
+                  <code class={x(s.logCode)} title={entry.mapped ? entry.line : undefined}>
+                    {entry.mapped ?? entry.line}
+                  </code>
                   <span class={x(ui.flex, ui.shrink0, ui.itemsStart, ui.gap1)}>
                     {entry.fingerprint && (
                       <button
@@ -403,7 +438,12 @@ export function LogsView({
           )}
           {hasMore() && shown.length > 0 && (
             <div class={x(ui.flex, ui.minW0, ui.justifyCenter, ui.mt3)}>
-              <button type="button" class={button({ size: "sm" })} disabled={busy()} onclick={loadOlder}>
+              <button
+                type="button"
+                class={button({ size: "sm" })}
+                disabled={busy()}
+                onclick={loadOlder}
+              >
                 {busy() ? "Loading…" : "Load older"}
               </button>
             </div>

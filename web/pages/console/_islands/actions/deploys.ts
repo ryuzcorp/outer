@@ -1,4 +1,5 @@
-// Console deploys actions: roll back to an earlier successful deploy.
+// Console deploys actions: roll back to an earlier successful deploy,
+// or retry a failed one.
 import { request } from "./http.ts";
 import type { ConsoleAction } from "./settings.ts";
 
@@ -111,11 +112,52 @@ const discardPreview: ConsoleAction<PreviewInput, DiscardPreviewOutput> = {
   },
 };
 
+export interface RetryInput {
+  slug: string;
+  sha: string;
+}
+
+export interface RetryDeploy {
+  status: string;
+  [key: string]: unknown;
+}
+
+export interface RetryOutput {
+  sha: string | null;
+  deploy: RetryDeploy | null;
+}
+
+const retryDeploy: ConsoleAction<RetryInput, RetryOutput> = {
+  name: "retry",
+  title: "Retry a failed deploy",
+  description:
+    "Retry a failed deploy row: queues a new production attempt for the same sha without waiting. The sha must name a terminal, non-success deploy. Returns {sha, deploy}; the UI refreshes the deploy list to show the new build.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      slug: { type: "string" },
+      sha: { type: "string" },
+    },
+    required: ["slug", "sha"],
+  },
+  readOnly: false,
+  consequential: true,
+  untrusted: true,
+  run(input, _ctx, signal) {
+    return request<RetryOutput>(
+      "POST",
+      `/api/console/apps/${encodeURIComponent(input.slug)}/retry`,
+      { sha: input.sha },
+      signal,
+    );
+  },
+};
+
 export const actions: ConsoleAction<unknown, unknown>[] = [
   rollbackApp as ConsoleAction<unknown, unknown>,
   promotePreview as ConsoleAction<unknown, unknown>,
   discardPreview as ConsoleAction<unknown, unknown>,
+  retryDeploy as ConsoleAction<unknown, unknown>,
 ];
 
-export const deploysActions = { rollbackApp, promotePreview, discardPreview };
-
+export const deploysActions = { rollbackApp, promotePreview, discardPreview, retryDeploy };

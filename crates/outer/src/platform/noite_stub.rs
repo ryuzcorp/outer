@@ -969,6 +969,41 @@ impl StubState {
         self.inner.lock().await.projects.contains_key(project_id)
     }
 
+    /// Seed one production deployment attempt with an explicit status
+    /// (e.g. a `failed` row for the console retry tests). Returns the
+    /// attempt id.
+    pub(crate) async fn seed_deploy(&self, project_id: &str, sha: &str, status: &str) -> String {
+        let mut inner = self.inner.lock().await;
+        let project = inner.project_or_create(project_id);
+        let id = format!("dep-{}", project.deployments.len() + 1);
+        project.deployments.push(DeployRec {
+            id: id.clone(),
+            sha: sha.to_string(),
+            status: status.to_string(),
+            source_ref: "production".to_string(),
+            target_id: "prod".to_string(),
+        });
+        id
+    }
+
+    /// `(attempt id, sha, status)` for a project's production attempts,
+    /// newest first (the console retry tests use it to prove a retry
+    /// queued a NEW attempt instead of replaying the failed one).
+    pub(crate) async fn deploy_attempts(&self, project_id: &str) -> Vec<(String, String, String)> {
+        let inner = self.inner.lock().await;
+        inner
+            .projects
+            .get(project_id)
+            .map(|p| {
+                p.deployments
+                    .iter()
+                    .rev()
+                    .map(|d| (d.id.clone(), d.sha.clone(), d.status.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Seed or update one domain claim on a project.
     pub(crate) async fn seed_domain(&self, project_id: &str, hostname: &str, status: &str) {
         let mut inner = self.inner.lock().await;

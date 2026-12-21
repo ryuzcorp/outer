@@ -32,6 +32,7 @@ import { ui, x } from "./ui.stylex.ts";
 
 import {
   api,
+  mergeActionsPoll,
   type ActionsPage,
   type AccountSummary,
   type ApiKeysSummary,
@@ -864,6 +865,18 @@ export function Console() {
               // First pages only: appended pages stay out of the cache so
               // a revisit revalidates the same first page it primed.
               swr.set(urls.actions, page);
+              const latest = actions();
+              if (quiet && latest.kind === "ready" && latest.state.actions.length > 0) {
+                // The user may have paged deeper: prepend the fresh rows
+                // instead of resetting the list mid-scroll (loading and
+                // error flags of the in-flight page survive the poll).
+                const merged = mergeActionsPoll(latest.state, page);
+                actions.set({
+                  kind: "ready",
+                  state: { ...latest.state, actions: merged.actions, next: merged.next },
+                });
+                return;
+              }
               actions.set({
                 kind: "ready",
                 state: {

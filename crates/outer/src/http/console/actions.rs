@@ -22,7 +22,9 @@ use super::{authorized_app, guard, ok_json};
 use crate::auth::AccountRow;
 use crate::http::AppState;
 use crate::mcp::error::ToolError;
-use crate::mcp::tools::{claim_change, plan_of, platform_err, refund_change, run_deploy};
+use crate::mcp::tools::{
+    claim_change, plan_of, platform_err, refund_change, retry_deploy, run_deploy,
+};
 use crate::mcp::McpState;
 use crate::platform::settings;
 
@@ -43,6 +45,7 @@ pub fn routes() -> Router<AppState> {
             put(api_secret_put).delete(api_secret_delete),
         )
         .route("/api/console/apps/{slug}/rollback", post(api_rollback))
+        .route("/api/console/apps/{slug}/retry", post(api_retry))
         .route(
             "/api/console/apps/{slug}/preview/promote",
             post(api_preview_promote),
@@ -736,6 +739,45 @@ async fn api_rollback(
     }
     .await;
     audited(mcp, &account, &app, admin, "rollback", &summary, result).await
+}
+
+#[derive(Debug, Deserialize)]
+struct RetryBody {
+    sha: String,
+}
+
+/// `POST /api/console/apps/:slug/retry {sha}`: retry a failed deploy row
+/// without waiting. The sha must name a terminal, non-success production
+/// attempt (the deploy list carries full shas); the retry queues a NEW
+/// attempt for the same sha through the shared [`retry_deploy`] path — the
+/// same Noite trigger the MCP redeploys use, never a second mechanism.
+/// Admits collaborators like the MCP rollback. Audited under `retry`.
+async fn api_retry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(body): Json<RetryBody>,
+) -> Response {
+    let mcp = &state.mcp;
+    let (account, app, admin) = match mutation_app(mcp, &headers, &slug).await {
+        Ok(pair) => pair,
+        Err(res) => return *res,
+    };
+    let summary = format!("retry {}", body.sha);
+    let result = async {
+        if body.sha.len() > 128 {
+            return Err(ToolError::invalid_argument(
+                "sha must be a commit sha from the deploy list",
+            ));
+        }
+        let out = retry_deploy(mcp, &app, &body.sha).await?;
+        Ok(json!({
+            "sha": body.sha,
+            "deploy": out,
+        }))
+    }
+    .await;
+    audited(mcp, &account, &app, admin, "retry", &summary, result).await
 }
 
 /// `POST /api/console/apps/:slug/preview/promote`: the MCP
