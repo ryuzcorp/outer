@@ -15,7 +15,7 @@ name: outer-noite-contract
 
 services:
   noite:
-    image: ghcr.io/ryuzcorp/noite:0.3.0-beta.27@sha256:8f8c760067d267c7d2c21f2f0103013198bb0be4a5d3bd3c317de690811efef9
+    image: ghcr.io/ryuzcorp/noite:0.3.0-beta.28@sha256:280577c76172b175cdb00c071e353ebb0756c26cde7d1e62443aae535e0bbc78
     environment:
       RUST_LOG: noite_runner=info,tower_http=info
       BASE_DOMAIN: noite.localhost
