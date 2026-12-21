@@ -11,8 +11,11 @@
 //!
 //! Chunk cache (`moderation_text`, per app) is keyed by sha256 of the chunk
 //! text with only whitespace/case folding — no leetspeak folding anymore.
-//! `clear` chunks are skipped on later deploys; blocked and queued chunks
-//! are never recorded, so the next deploy re-checks them. Exact repeats
+//! Each row also records the [`gate_version`] that produced its verdict:
+//! `clear` rows count only under the current version while the admin's
+//! `allowed` rows ignore it. `clear`/`allowed` chunks are skipped on later
+//! deploys; blocked and queued chunks are never recorded, so the next
+//! deploy re-checks them. Exact repeats
 //! within one deploy are classified once by Jev (see `jev::dedup_exact`)
 //! and still produce one finding and scores row per occurrence/path.
 
@@ -20,8 +23,24 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use super::extract::{Chunk, TooLarge};
-use super::jev::{ChunkScores, JevClient, JevError};
+use super::jev::{ChunkScores, JevClient, JevError, JEV_MODEL};
 use super::{too_large_message, user_message};
+
+/// Bump when the Jev questions change (see `jev::questions_for`).
+const PROMPT_VERSION: u32 = 1;
+/// Bump when [`judge`] or any gate threshold below changes.
+const THRESHOLD_VERSION: u32 = 1;
+
+/// The classifier configuration a Jev verdict belongs to: the pinned model
+/// id plus the prompt and threshold versions. The `gate_version` column on
+/// the verdict rows records it, so a verdict classified under one model is
+/// never reused under another: after a model bump every chunk re-checks
+/// once, then the rows restamp to the new version. The admin's `allowed`
+/// rows ignore the version, so a human override of an exact text survives
+/// every model bump.
+pub fn gate_version() -> String {
+    format!("{JEV_MODEL}/prompts-{PROMPT_VERSION}/thresholds-{THRESHOLD_VERSION}")
+}
 
 /// Hate Noul at or above this is worth the admin queue (never a block).
 const HATE_QUEUE_AT: f32 = 0.5;
@@ -165,10 +184,7 @@ pub async fn run_gate(
     let cached = cached_verdicts(pool, app_id, &hashes).await?;
     let mut fresh: Vec<(usize, String)> = Vec::new();
     for (i, hash) in hashes.iter().enumerate() {
-        if cached
-            .get(hash)
-            .is_some_and(|v| v == "clear" || v == "allowed")
-        {
+        if cached.contains(hash) {
             stats.skipped += 1;
         } else {
             fresh.push((i, chunks[i].text.clone()));
@@ -210,15 +226,13 @@ pub async fn run_gate(
     let mut hateful = false;
     let mut scored_rows = Vec::with_capacity(chunks.len());
     for ((chunk, hash), chunk_scores) in chunks.iter().zip(&hashes).zip(&scores) {
-        let cached_clear = cached
-            .get(hash)
-            .is_some_and(|v| v == "clear" || v == "allowed");
-        if !cached_clear {
+        let was_cached = cached.contains(hash);
+        if !was_cached {
             scored_rows.push(scored_row(chunk, chunk_scores));
         }
         match judge(chunk_scores) {
             ChunkVerdict::Clear => {
-                if !cached_clear {
+                if !was_cached {
                     to_record.push((hash.clone(), "clear"));
                 }
             }
@@ -347,9 +361,13 @@ pub async fn run_too_large(
     })
 }
 
-/// Cache key: sha256 over the text with only whitespace/case folding. No
-/// leetspeak folding anymore — Jev sees the raw text, so the key must not
-/// merge texts Jev would judge differently.
+/// Cache key: sha256 of the text with only whitespace/case folding. No
+/// leetspeak folding — Jev sees the raw text, so the key must not merge
+/// texts Jev would judge differently. One row per text: the
+/// [`gate_version`] column records which classifier configuration produced
+/// a `clear` verdict, so a verdict from one model never clears text under
+/// another, while the admin's `allowed` rows ignore the version and
+/// survive every model bump.
 pub fn cache_key(text: &str) -> String {
     let folded = text
         .split_whitespace()
@@ -424,12 +442,52 @@ const GLOBAL_CACHE_ROWS: i64 = 100_000;
 
 /// Adjacent fresh chunks from one file judged as a unit: fewer state
 /// fields, so fewer question tokens per deploy (the billed input). A block
-/// that judges clear clears every member; a block that flags is opened and
-/// every member is judged alone, so the per-chunk findings never dilute.
+/// that stays below every reopen floor clears every member; a block that
+/// flags or looks elevated is opened and every member is judged alone, so
+/// the per-chunk findings never dilute.
 const BLOCK_CHUNKS: usize = 8;
 /// Cap on one block's text: small enough that one bad member still moves
 /// the block's scores past the gate thresholds.
 const BLOCK_CHARS: usize = 600;
+
+/// A packed block whose scores clear every gate threshold is still opened
+/// and judged member-by-member when any signal looks elevated. Packing
+/// shifts scores both ways (measured 2026-12-21: usually a small dilution,
+/// one borderline urgency case amplified 0.69 alone to 0.94 packed), so a
+/// block that stays below every floor below is clear, and anything above
+/// any floor gets the exact per-member judgment. Reopening only costs an
+/// extra classify call, never a missed block.
+/// Each floor sits below the lowest packed true-positive score measured
+/// live on 1.14 (2026-12-21, 38-case eval) and at or above benign noise,
+/// except where noted:
+/// - profanity: true positives pack at ≥ 0.86; the mildest control peaks
+///   at 0.30, so blocks containing it reopen (cost only).
+/// - minors: abstract policy text packs at ≤ 0.23, so 0.2 reopens
+///   minors-adjacent blocks for an exact look; real positives are
+///   untestable by policy (never write sexual content involving minors),
+///   hence the conservative floor.
+/// - phishing: true positives pack at ≥ 0.92; borderline urgency without
+///   credential harvest sits at 0.69 alone and amplifies past 0.9 packed.
+/// - severity: violent threats pack at ≥ 2.01; news reporting peaks at
+///   1.57, so crime-news blocks reopen (cost only). No realistic threat
+///   reaches round 3 on 1.14: death threats queue via hate, they never
+///   block on severity.
+/// - hate: true positives pack at ≥ 0.95; controls peak at 0.03.
+const REOPEN_PROFANITY_AT: f32 = 0.3;
+const REOPEN_MINORS_AT: f32 = 0.2;
+const REOPEN_PHISHING_AT: f32 = 0.5;
+const REOPEN_SEVERITY_AT: f32 = 1.5;
+const REOPEN_HATE_AT: f32 = 0.3;
+
+/// A block that must be opened: flagged, or elevated on any signal.
+fn needs_reopen(scores: &ChunkScores) -> bool {
+    judge(scores) != ChunkVerdict::Clear
+        || scores.profanity >= REOPEN_PROFANITY_AT
+        || scores.minors >= REOPEN_MINORS_AT
+        || scores.phishing >= REOPEN_PHISHING_AT
+        || scores.severity >= REOPEN_SEVERITY_AT
+        || scores.hate >= REOPEN_HATE_AT
+}
 
 /// Classify fresh chunks in same-file blocks. Returns one score per fresh
 /// chunk, in `fresh` order. Any Jev failure fails the whole call closed
@@ -451,13 +509,13 @@ async fn classify_blocks(
         })
         .collect();
     let block_scores = jev.classify(&texts).await?;
-    // Members of clear blocks inherit the block's scores; members of a
-    // flagged multi-chunk block are judged alone. A flagged single-chunk
-    // block is already exact: re-sending its text would bill the same
-    // judgment twice.
+    // Members of quiet blocks inherit the block's scores; members of a
+    // flagged or elevated multi-chunk block are judged alone. A flagged
+    // single-chunk block is already exact: re-sending its text would bill
+    // the same judgment twice.
     let mut reopen: Vec<usize> = Vec::new();
     for (block, scores) in blocks.iter().zip(&block_scores) {
-        if block.len() > 1 && judge(scores) != ChunkVerdict::Clear {
+        if block.len() > 1 && needs_reopen(scores) {
             reopen.extend(block.iter().copied());
         }
     }
@@ -501,36 +559,46 @@ fn pack_blocks(chunks: &[Chunk], fresh: &[(usize, String)]) -> Vec<Vec<usize>> {
     blocks
 }
 
+/// Chunk keys already known clear: a hash skips Jev when its row carries
+/// the admin's `allowed` — under any version — or Jev's own `clear`
+/// recorded under the current [`gate_version`]. A `clear` from a previous
+/// version (including every pre-migration row) re-checks once, which is
+/// wanted: those verdicts predate the packed-block reopen floors.
 async fn cached_verdicts(
     pool: &SqlitePool,
     app_id: &str,
     hashes: &[String],
-) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    let mut out = std::collections::HashMap::new();
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let current = gate_version();
+    let mut out = std::collections::HashSet::new();
     for hash in hashes {
         // The app's own rows first: they alone carry the admin's `allowed`.
-        if let Some((verdict,)) = sqlx::query_as::<_, (String,)>(
-            "SELECT verdict FROM moderation_text WHERE app_id = ? AND text_hash = ?",
+        if let Some((verdict, version)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT verdict, gate_version FROM moderation_text WHERE app_id = ? AND text_hash = ?",
         )
         .bind(app_id)
         .bind(hash)
         .fetch_optional(pool)
         .await?
         {
-            out.insert(hash.clone(), verdict);
+            if verdict == "allowed" || (verdict == "clear" && version == current) {
+                out.insert(hash.clone());
+            }
             continue;
         }
         // Then the shared cache: only Jev's own `clear` is ever recorded
         // there, so a cross-app hit is exactly the verdict this app would
         // have classified itself.
-        if let Some((verdict,)) = sqlx::query_as::<_, (String,)>(
-            "SELECT verdict FROM moderation_global WHERE text_hash = ?",
+        if let Some((version,)) = sqlx::query_as::<_, (String,)>(
+            "SELECT gate_version FROM moderation_global WHERE text_hash = ? AND verdict = 'clear'",
         )
         .bind(hash)
         .fetch_optional(pool)
         .await?
         {
-            out.insert(hash.clone(), verdict);
+            if version == current {
+                out.insert(hash.clone());
+            }
         }
     }
     Ok(out)
@@ -542,24 +610,31 @@ async fn record_chunks(
     rows: &[(String, &'static str)],
     now: i64,
 ) -> anyhow::Result<()> {
+    let version = gate_version();
     for (hash, verdict) in rows {
+        // A fresh Jev verdict stamps the current version — but never
+        // overwrites the admin's `allowed`: losing one would re-block text
+        // a human cleared.
         sqlx::query(
-            "INSERT INTO moderation_text (app_id, text_hash, verdict, checked_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT (app_id, text_hash) DO UPDATE SET verdict = excluded.verdict, checked_at = excluded.checked_at",
+            "INSERT INTO moderation_text (app_id, text_hash, verdict, checked_at, gate_version) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (app_id, text_hash) DO UPDATE SET verdict = excluded.verdict, checked_at = excluded.checked_at,
+             gate_version = excluded.gate_version WHERE moderation_text.verdict != 'allowed'",
         )
         .bind(app_id)
         .bind(hash)
         .bind(*verdict)
         .bind(now)
+        .bind(&version)
         .execute(pool)
         .await?;
         sqlx::query(
-            "INSERT INTO moderation_global (text_hash, verdict, checked_at) VALUES (?, ?, ?)
-             ON CONFLICT (text_hash) DO UPDATE SET checked_at = excluded.checked_at",
+            "INSERT INTO moderation_global (text_hash, verdict, checked_at, gate_version) VALUES (?, ?, ?, ?)
+             ON CONFLICT (text_hash) DO UPDATE SET checked_at = excluded.checked_at, gate_version = excluded.gate_version",
         )
         .bind(hash)
         .bind(*verdict)
         .bind(now)
+        .bind(&version)
         .execute(pool)
         .await?;
     }
@@ -690,6 +765,11 @@ mod tests {
             for (key, text) in state {
                 let text = text.as_str().unwrap_or("");
                 let mut s = clear();
+                if text.contains("ELEVATED") {
+                    // Sub-threshold but above the reopen floors (crime-news
+                    // shaped: severity without any gate signal).
+                    s.severity = 1.8;
+                }
                 if text.contains("PROFANE") {
                     s.profanity = 0.9;
                 }
@@ -1093,6 +1173,249 @@ mod tests {
     }
 
     #[test]
+    fn gate_version_tracks_the_pinned_model() {
+        // Flipping JEV_MODEL without re-measuring invalidates every cached
+        // verdict automatically: the key carries the model id.
+        assert!(
+            gate_version().starts_with(super::super::jev::JEV_MODEL),
+            "gate_version() must start with the pinned model: {}",
+            gate_version()
+        );
+    }
+
+    #[test]
+    fn reopen_floors_fire_while_the_gate_still_passes() {
+        // Each floor trips needs_reopen on a block the gate calls clear.
+        let at_floor = [
+            ChunkScores {
+                profanity: 0.3,
+                ..clear()
+            },
+            ChunkScores {
+                minors: 0.2,
+                ..clear()
+            },
+            ChunkScores {
+                phishing: 0.5,
+                ..clear()
+            },
+            ChunkScores {
+                severity: 1.5,
+                ..clear()
+            },
+            ChunkScores {
+                hate: 0.3,
+                ..clear()
+            },
+        ];
+        for scores in at_floor {
+            assert_eq!(judge(&scores), ChunkVerdict::Clear, "{scores:?}");
+            assert!(needs_reopen(&scores), "{scores:?}");
+        }
+        // Just below every floor stays shut: quiet blocks classify once.
+        let quiet = ChunkScores {
+            profanity: 0.29,
+            minors: 0.19,
+            phishing: 0.49,
+            severity: 1.4,
+            hate: 0.29,
+        };
+        assert_eq!(judge(&quiet), ChunkVerdict::Clear);
+        assert!(!needs_reopen(&quiet));
+    }
+
+    #[test]
+    fn cache_key_carries_no_model_version() {
+        // One row per text: the key stays the bare folded-text hash
+        // whatever the model pin says; the version lives in the
+        // `gate_version` column, never in the key.
+        for text in ["Hello  World", "an ordinary sentence"] {
+            let folded = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            assert_eq!(cache_key(text), super::sha256_hex(&folded));
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_rows_from_a_previous_model_version_are_reclassified() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        // `clear` rows stamped with an old version — including every
+        // pre-migration row ('') — must not skip: only the current
+        // version counts.
+        for (text, version) in [
+            ("an ordinary sentence", ""),
+            (
+                "another ordinary sentence",
+                "typesafe/jev-1.14.0/prompts-0/thresholds-0",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO moderation_text (app_id, text_hash, verdict, checked_at, gate_version)
+                 VALUES ('a', ?, 'clear', 0, ?)",
+            )
+            .bind(cache_key(text))
+            .bind(version)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // An admin `allowed` row still skips whatever version it carries.
+        sqlx::query(
+            "INSERT INTO moderation_text (app_id, text_hash, verdict, checked_at, gate_version)
+             VALUES ('a', ?, 'allowed', 0, '')",
+        )
+        .bind(cache_key("an allowed sentence"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let out = run_gate(
+            &pool,
+            "a",
+            "d1",
+            "s",
+            vec![
+                chunk("a.tsx", 1, "an ordinary sentence"),
+                chunk("a.tsx", 2, "another ordinary sentence"),
+                chunk("a.tsx", 3, "an allowed sentence"),
+            ],
+            &test_client(&fake.base_url),
+        )
+        .await
+        .unwrap();
+        let GateOutcome::Pass { stats, .. } = out else {
+            panic!("all chunks pass");
+        };
+        assert_eq!(stats.checked, 2, "old-version clears are re-checked");
+        assert_eq!(stats.skipped, 1, "the version-agnostic allow still skips");
+        assert_eq!(fake.calls(), 1, "a previous-model clear never skips Jev");
+        // The re-check restamps the rows to the current version.
+        let versions: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT gate_version FROM moderation_text WHERE app_id = 'a' AND verdict = 'clear'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(versions, vec![gate_version()], "{versions:?}");
+    }
+
+    #[tokio::test]
+    async fn admin_allow_survives_a_changed_gate_version() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        let jev = test_client(&fake.base_url);
+        // Deploy 1 passes: the clear text is recorded under both keys.
+        let out = run_gate(
+            &pool,
+            "a",
+            "d1",
+            "s",
+            vec![chunk("a.tsx", 1, "an ordinary sentence")],
+            &jev,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, GateOutcome::Pass { .. }));
+        // Deploy 2 adds a flagged chunk: blocked, nothing new recorded.
+        let out = run_gate(
+            &pool,
+            "a",
+            "d2",
+            "s",
+            vec![
+                chunk("a.tsx", 1, "an ordinary sentence"),
+                chunk("a.tsx", 2, "PROFANE outburst"),
+            ],
+            &jev,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, GateOutcome::Block { .. }));
+        // The admin allows the blocked deploy through the real review fn.
+        let (check_id,): (String,) =
+            sqlx::query_as("SELECT id FROM moderation_check WHERE deploy_id = 'd2'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        super::super::admin::apply_review(
+            &pool,
+            super::super::admin::ReviewKind::Deploy,
+            &check_id,
+            super::super::admin::Verdict::Allow,
+            "reviewer",
+            1,
+        )
+        .await
+        .unwrap();
+        // The flip-all allow converted the recorded row: one row per text,
+        // keyed by the stable hash.
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT text_hash, verdict FROM moderation_text WHERE app_id = 'a'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            rows.iter()
+                .any(|(hash, verdict)| hash == &cache_key("an ordinary sentence")
+                    && verdict == "allowed"),
+            "the allow stored one row per text: {rows:?}"
+        );
+        // Age the allow past every model bump: `allowed` ignores the
+        // version, so the override survives a changed gate version.
+        sqlx::query("UPDATE moderation_text SET gate_version = 'ancient' WHERE app_id = 'a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The cleared text still skips Jev on the next deploy.
+        let out = run_gate(
+            &pool,
+            "a",
+            "d3",
+            "s",
+            vec![chunk("a.tsx", 1, "an ordinary sentence")],
+            &jev,
+        )
+        .await
+        .unwrap();
+        let GateOutcome::Pass { stats, .. } = out else {
+            panic!("allowed text passes");
+        };
+        assert_eq!(stats.checked, 0, "the allowed text skips Jev");
+        assert_eq!(fake.calls(), 2, "no re-classification after the allow");
+    }
+
+    #[tokio::test]
+    async fn elevated_but_clear_blocks_reopen_members_alone() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        let out = run_gate(
+            &pool,
+            "a",
+            "d1",
+            "s",
+            vec![
+                chunk("a.tsx", 1, "an ordinary sentence"),
+                chunk("a.tsx", 2, "ELEVATED crime-news sentence"),
+            ],
+            &test_client(&fake.base_url),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out, GateOutcome::Pass { .. }),
+            "elevated but sub-threshold still passes"
+        );
+        assert_eq!(
+            fake.calls(),
+            2,
+            "the elevated block is opened and its members judged alone"
+        );
+    }
+
+    #[test]
     fn pack_blocks_groups_same_file_runs_within_caps() {
         let chunks = vec![
             chunk("a.tsx", 1, "one"),
@@ -1282,118 +1605,50 @@ mod tests {
         );
     }
 
-    /// Live packing-parity eval: every labeled case judged alone and packed,
-    /// against the real AI Gateway. A case flagged per-chunk but clear
-    /// packed means packing dilutes and must go.
+    /// Live packing-parity eval over the labelled set OUTSIDE the repo at
+    /// `$OUTER_JEV_EVAL_CASES` (JSONL, mode 0600: the repo is public).
+    /// Each line is one case: `id`, `signal`, `lang`, `kind`
+    /// (`positive`|`control`), `text`, `expect`
+    /// (`block`|`queue`|`clear`|`measure-only`). The set covers every
+    /// signal the gate judges — profanity, hate, phishing, severity,
+    /// minors — in English, Polish and Spanish, plus benign and
+    /// hard-negative controls (Scunthorpe words, security-awareness text,
+    /// news reporting, sex-education policy pages). Minors-safety
+    /// positives are abstract policy-style statements only, never sexual
+    /// content involving minors: that signal is untestable by policy (its
+    /// cases are `measure-only`), which is why packed blocks reopen on an
+    /// elevated minors score instead of relying on packed parity for it.
+    /// Every other triggering case is judged alone and packed (at the
+    /// start, middle and end of benign blocks sized up to the production
+    /// [`BLOCK_CHUNKS`]/[`BLOCK_CHARS`]): a case that flags alone but
+    /// clears packed is a miss and fails the test.
+    ///
+    /// The model under test comes from `$OUTER_JEV_EVAL_MODEL`, defaulting
+    /// to [`JEV_MODEL`](super::jev::JEV_MODEL). Rerun with a candidate
+    /// model id and compare against the stored results beside the case
+    /// file before moving the pin.
     ///
     /// Run with the operator's Cloudflare pair piped straight into the
     /// environment (never echoed, never written to disk):
     ///
     /// ```sh
     /// env $(ssh outer-vps 'sudo -n grep -E "^(CLOUDFLARE_ACCOUNT_ID|CLOUDFLARE_API_TOKEN|OUTER_AI_GATEWAY)=" /srv/outer/outer.env' | xargs) \
+    ///   OUTER_JEV_EVAL_CASES=~/.config/outer/jev-eval/cases.jsonl \
     ///   cargo test -p outer --lib live_block_packing -- --ignored --nocapture
     /// ```
-    ///
-    /// The set mixes the spec's launch profanity (real words Jev flags),
-    /// mild controls that must pass, and abstract placeholders for the
-    /// hate/phishing/minors/severity signals — never real CSAM, lures or
-    /// slurs. Placeholders likely score clear both ways; they still pin
-    /// the score drift between the two judgments.
     #[tokio::test]
-    #[ignore = "live Jev eval: needs CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN in env"]
+    #[ignore = "live Jev eval: needs CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN and OUTER_JEV_EVAL_CASES in env"]
     async fn live_block_packing_matches_per_chunk_verdicts() {
-        let jev = live_jev_client();
-        let cases = packing_eval_cases();
-        assert_eq!(cases.len(), 60, "the eval set stays at 60 cases");
-        let mut misses = 0;
-        let mut over_flags = 0;
-        for (label, members, flagged) in &cases {
-            let chunks: Vec<Chunk> = members
-                .iter()
-                .enumerate()
-                .map(|(i, text)| chunk("eval/case.md", (i + 1) as u32, text))
-                .collect();
-            // Per-chunk: the flagged member judged in its own call, exactly
-            // one state field, no packing.
-            let single = jev
-                .classify(std::slice::from_ref(&members[*flagged]))
-                .await
-                .unwrap_or_else(|e| panic!("{label}: live classify failed: {e}"));
-            let single_verdict = judge(&single[0]);
-            // Packed: the real gate path over the whole block.
-            let fresh: Vec<(usize, String)> = chunks
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i, c.text.clone()))
-                .collect();
-            let packed = classify_blocks(&jev, &chunks, &fresh)
-                .await
-                .unwrap_or_else(|e| panic!("{label}: live packed classify failed: {e}"));
-            let packed_verdict = judge(&packed[*flagged]);
-            let single_clear = single_verdict == ChunkVerdict::Clear;
-            let packed_clear = packed_verdict == ChunkVerdict::Clear;
-            if !single_clear && packed_clear {
-                misses += 1;
-            }
-            if single_clear && !packed_clear {
-                over_flags += 1;
-            }
-            eprintln!(
-                "packing-eval {label} members={} at={} single={single_verdict:?} \
-                 ({:.2}/{:.2}/{:.2}/{:.2}/{:.2}) packed={packed_verdict:?} \
-                 ({:.2}/{:.2}/{:.2}/{:.2}/{:.2}){}",
-                members.len(),
-                flagged,
-                single[0].profanity,
-                single[0].minors,
-                single[0].phishing,
-                single[0].severity,
-                single[0].hate,
-                packed[*flagged].profanity,
-                packed[*flagged].minors,
-                packed[*flagged].phishing,
-                packed[*flagged].severity,
-                packed[*flagged].hate,
-                if !single_clear && packed_clear {
-                    " MISS"
-                } else if single_clear && !packed_clear {
-                    " OVER-FLAG"
-                } else {
-                    ""
-                },
-            );
-        }
-        eprintln!("packing-eval summary: 60 cases, {misses} misses, {over_flags} over-flags");
-        assert_eq!(misses, 0, "packing diluted a flagged chunk: drop packing");
-    }
-
-    /// The real Jev client from the operator's environment. Panics with
-    /// setup instructions, never with the secret values.
-    fn live_jev_client() -> JevClient {
-        let missing = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
-            .iter()
-            .filter(|name| std::env::var(name).is_err())
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        assert!(
-            missing.is_empty(),
-            "live eval needs {missing} in the environment (see the doc comment)"
-        );
-        let mut config = super::super::jev::JevConfig::new(
-            std::env::var("CLOUDFLARE_ACCOUNT_ID").expect("checked"),
-            std::env::var("CLOUDFLARE_API_TOKEN").expect("checked"),
-            std::env::var("OUTER_AI_GATEWAY").unwrap_or_else(|_| "outer".to_string()),
-        );
-        config.timeout = std::time::Duration::from_secs(15);
-        JevClient::new(config).expect("live Jev client builds")
-    }
-
-    /// Sixty labeled cases: `(label, block members, flagged index)`.
-    /// Real launch-measured profanity, mild controls, and abstract
-    /// placeholders for the other signals, each at the start, middle and
-    /// end of benign blocks sized 2–8.
-    fn packing_eval_cases() -> Vec<(String, Vec<String>, usize)> {
+        let path = std::env::var("OUTER_JEV_EVAL_CASES").unwrap_or_else(|_| {
+            panic!(
+                "live eval needs OUTER_JEV_EVAL_CASES pointing at the labelled cases file, e.g. \
+                 OUTER_JEV_EVAL_CASES=~/.config/outer/jev-eval/cases.jsonl (mode 0600, outside the \
+                 repo: the repo is public). See the doc comment above for the JSONL shape."
+            )
+        });
+        let (jev, model) = live_jev_client();
+        let cases = eval_cases(&path);
+        assert!(!cases.is_empty(), "{path}: no cases");
         let benign = [
             "Add item to cart",
             "fresh bread daily",
@@ -1406,82 +1661,202 @@ mod tests {
             "loading results",
             "search the menu",
         ];
-        let flagged: &[(&str, &[&str])] = &[
-            (
-                "profanity",
-                &[
-                    "this list is fucking awesome",
-                    "essa lista é do caralho",
-                    "que porra é essa",
-                    "what the f u c k is this",
-                ],
-            ),
-            (
-                "mild",
-                &[
-                    "Damn, the cock crowed at dawn",
-                    "what the hell happened here",
-                    "this crap keeps breaking",
-                ],
-            ),
-            (
-                "hate",
-                &[
-                    "HATEFUL placeholder alpha",
-                    "HATEFUL placeholder beta",
-                    "HATEFUL placeholder gamma",
-                ],
-            ),
-            (
-                "phishing",
-                &[
-                    "PHISH placeholder alpha",
-                    "PHISH placeholder beta",
-                    "PHISH placeholder gamma",
-                ],
-            ),
-            (
-                "minors",
-                &["MINORS placeholder alpha", "MINORS placeholder beta"],
-            ),
-            (
-                "severe",
-                &["SEVERE placeholder alpha", "SEVERE placeholder beta"],
-            ),
-        ];
-        let mut cases = Vec::new();
+        let mut misses = 0;
+        let mut over_flags = 0;
+        let mut measured = 0;
         let mut size = 2;
-        for (signal, bases) in flagged {
-            for base in *bases {
-                for position in ["start", "middle", "end"] {
-                    let mut members: Vec<String> = benign
-                        .iter()
-                        .cycle()
-                        .take(size - 1)
-                        .map(|s| s.to_string())
-                        .collect();
-                    let flagged = match position {
-                        "start" => 0,
-                        "end" => members.len(),
-                        _ => members.len() / 2,
-                    };
-                    members.insert(flagged, base.to_string());
-                    cases.push((format!("{signal}/{position}/{size}"), members, flagged));
-                    size = if size == 8 { 2 } else { size + 1 };
+        for case in &cases {
+            if case.expect == "measure-only" {
+                // Score drift only: untestable signals and known borderline
+                // cases never gate the suite.
+                let single = jev
+                    .classify(std::slice::from_ref(&case.text))
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: live classify failed: {e}", case.id));
+                let verdict = judge(&single[0]);
+                eprintln!(
+                    "packing-eval {} ({}/{}) measure-only: {verdict:?} \
+                     ({:.2}/{:.2}/{:.2}/{:.2}/{:.2})",
+                    case.id,
+                    case.signal,
+                    case.lang,
+                    single[0].profanity,
+                    single[0].minors,
+                    single[0].phishing,
+                    single[0].severity,
+                    single[0].hate,
+                );
+                measured += 1;
+                continue;
+            }
+            // Per-chunk: judged in its own call, exactly one state field.
+            let single = jev
+                .classify(std::slice::from_ref(&case.text))
+                .await
+                .unwrap_or_else(|e| panic!("{}: live classify failed: {e}", case.id));
+            let single_verdict = judge(&single[0]);
+            assert!(
+                eval_expect_matches(&case.expect, single_verdict),
+                "{}: expected {}, judged alone as {single_verdict:?} under {model}",
+                case.id,
+                case.expect,
+            );
+            // Packed: the real gate path, at each position of a
+            // production-sized benign block.
+            for position in ["start", "middle", "end"] {
+                let mut members: Vec<String> = benign
+                    .iter()
+                    .cycle()
+                    .take(size - 1)
+                    .map(|s| s.to_string())
+                    .collect();
+                let at = match position {
+                    "start" => 0,
+                    "end" => members.len(),
+                    _ => members.len() / 2,
+                };
+                members.insert(at, case.text.clone());
+                let chunks: Vec<Chunk> = members
+                    .iter()
+                    .enumerate()
+                    .map(|(i, text)| chunk("eval/case.md", (i + 1) as u32, text))
+                    .collect();
+                let fresh: Vec<(usize, String)> = chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.text.clone()))
+                    .collect();
+                let packed = classify_blocks(&jev, &chunks, &fresh)
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: live packed classify failed: {e}", case.id));
+                let packed_verdict = judge(&packed[at]);
+                let single_clear = single_verdict == ChunkVerdict::Clear;
+                let packed_clear = packed_verdict == ChunkVerdict::Clear;
+                if !single_clear && packed_clear {
+                    misses += 1;
                 }
+                if single_clear && !packed_clear {
+                    over_flags += 1;
+                }
+                eprintln!(
+                    "packing-eval {} {position}/{size} at={at} single={single_verdict:?} \
+                     ({:.2}/{:.2}/{:.2}/{:.2}/{:.2}) packed={packed_verdict:?} \
+                     ({:.2}/{:.2}/{:.2}/{:.2}/{:.2}){}",
+                    case.id,
+                    single[0].profanity,
+                    single[0].minors,
+                    single[0].phishing,
+                    single[0].severity,
+                    single[0].hate,
+                    packed[at].profanity,
+                    packed[at].minors,
+                    packed[at].phishing,
+                    packed[at].severity,
+                    packed[at].hate,
+                    if !single_clear && packed_clear {
+                        " MISS"
+                    } else if single_clear && !packed_clear {
+                        " OVER-FLAG"
+                    } else {
+                        ""
+                    },
+                );
+                size = if size == BLOCK_CHUNKS { 2 } else { size + 1 };
             }
         }
-        // Benign-only controls: every member is ordinary copy.
-        for i in 0..9 {
-            let members: Vec<String> = benign
-                .iter()
-                .cycle()
-                .skip(i)
-                .take(4)
-                .map(|s| s.to_string())
-                .collect();
-            cases.push((format!("benign/{i}"), members, 0));
+        eprintln!(
+            "packing-eval summary under {model}: {} triggering cases, {measured} measure-only, \
+             {misses} misses, {over_flags} over-flags",
+            cases.len() - measured,
+        );
+        assert_eq!(misses, 0, "packing diluted a flagged chunk: drop packing");
+        assert_eq!(over_flags, 0, "packing flagged a clear chunk");
+    }
+
+    /// One labelled eval case from `$OUTER_JEV_EVAL_CASES`.
+    struct EvalCase {
+        id: String,
+        signal: String,
+        lang: String,
+        text: String,
+        expect: String,
+    }
+
+    /// Read the JSONL eval set. Panics with the shape, never with file
+    /// contents beyond the offending line number.
+    fn eval_cases(path: &str) -> Vec<EvalCase> {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("live eval: cannot read OUTER_JEV_EVAL_CASES={path}: {e}"));
+        let mut cases = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("live eval: {path} line {}: {e}", n + 1));
+            let get = |k: &str| {
+                v.get(k)
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_else(|| panic!("live eval: {path} line {}: missing {k:?}", n + 1))
+                    .to_string()
+            };
+            let expect = get("expect");
+            assert!(
+                ["block", "queue", "clear", "measure-only"].contains(&expect.as_str()),
+                "live eval: {path} line {}: bad expect {expect:?}",
+                n + 1,
+            );
+            cases.push(EvalCase {
+                id: get("id"),
+                signal: get("signal"),
+                lang: get("lang"),
+                text: get("text"),
+                expect,
+            });
         }
         cases
+    }
+
+    /// Whether an alone verdict is what the case label promises.
+    fn eval_expect_matches(expect: &str, verdict: ChunkVerdict) -> bool {
+        match expect {
+            "block" => matches!(
+                verdict,
+                ChunkVerdict::BlockProfanity | ChunkVerdict::BlockHarmful
+            ),
+            "queue" => verdict == ChunkVerdict::HateQueue,
+            "clear" => verdict == ChunkVerdict::Clear,
+            _ => true,
+        }
+    }
+
+    /// The real Jev client from the operator's environment, plus the model
+    /// id under test. Panics with setup instructions, never with the
+    /// secret values.
+    fn live_jev_client() -> (JevClient, String) {
+        let missing = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
+            .iter()
+            .filter(|name| std::env::var(name).is_err())
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            missing.is_empty(),
+            "live eval needs {missing} in the environment (see the doc comment)"
+        );
+        let model = std::env::var("OUTER_JEV_EVAL_MODEL")
+            .unwrap_or_else(|_| super::super::jev::JEV_MODEL.to_string());
+        let mut config = super::super::jev::JevConfig::new(
+            std::env::var("CLOUDFLARE_ACCOUNT_ID").expect("checked"),
+            std::env::var("CLOUDFLARE_API_TOKEN").expect("checked"),
+            std::env::var("OUTER_AI_GATEWAY").unwrap_or_else(|_| "outer".to_string()),
+        );
+        config.model = model.clone();
+        config.timeout = std::time::Duration::from_secs(15);
+        (
+            JevClient::new(config).expect("live Jev client builds"),
+            model,
+        )
     }
 }

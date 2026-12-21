@@ -77,6 +77,10 @@ pub struct JevConfig {
     pub api_token: String,
     pub gateway: String,
     pub timeout: Duration,
+    /// The Workers AI model id. Always [`JEV_MODEL`] in production; the
+    /// live packing eval overrides it from the environment to compare a
+    /// candidate model before the pin moves.
+    pub model: String,
 }
 
 /// The token is a live credential: `Debug` names it, never its value,
@@ -89,6 +93,7 @@ impl std::fmt::Debug for JevConfig {
             .field("api_token", &"<redacted>")
             .field("gateway", &self.gateway)
             .field("timeout", &self.timeout)
+            .field("model", &self.model)
             .finish()
     }
 }
@@ -101,6 +106,7 @@ impl JevConfig {
             api_token,
             gateway,
             timeout: DEFAULT_TIMEOUT,
+            model: JEV_MODEL.to_string(),
         }
     }
 }
@@ -287,7 +293,7 @@ impl JevClient {
             }
         }
         let body = serde_json::json!({
-            "model": JEV_MODEL,
+            "model": self.config.model,
             "input": { "state": state, "questions": questions },
         });
         let mut attempt = self.post(&url, &body).await;

@@ -1516,6 +1516,13 @@ async fn discard_if_release_moved<F: PageFetch>(
 
 fn hash_pages(pages: &[FetchedPage]) -> String {
     let mut hasher = Sha256::new();
+    // The classifier version prefixes the hash, so a model bump re-crawls
+    // every app once instead of trusting the previous model's pass: a
+    // stored hash from an older version simply never matches. No migration:
+    // the first post-bump sweep re-classifies unchanged pages, then the
+    // new rows carry the new hash again.
+    hasher.update(super::gate::gate_version().as_bytes());
+    hasher.update([0]);
     for page in pages {
         hasher.update(page.path.as_bytes());
         hasher.update([0]);
@@ -3225,6 +3232,94 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(rows, 1, "the skipped crawl writes no new check row");
+    }
+
+    #[tokio::test]
+    async fn pages_hashed_under_a_previous_model_version_recrawl_once() {
+        let (_dir, pool) = test_pool().await;
+        insert_app(&pool, "a", "shop").await;
+        let server = crate::moderation::jev::fake::FakeJev::start(std::sync::Arc::new(
+            |body: &serde_json::Value| {
+                (
+                    200,
+                    crate::moderation::jev::fake::envelope(
+                        crate::moderation::jev::fake::clear_answers(body),
+                    ),
+                )
+            },
+        ))
+        .await;
+        let mut config = crate::moderation::jev::JevConfig::new(
+            "test-account".to_string(),
+            "test-token".to_string(),
+            "outer".to_string(),
+        );
+        config.api_base = server.base_url.clone();
+        config.timeout = Duration::from_millis(500);
+        let jev = JevClient::new(config).unwrap();
+        let pages = || {
+            let mut map = HashMap::new();
+            map.insert("/".to_string(), MapFetch::page("/", "<h1>Same</h1>"));
+            map
+        };
+        let app = load_app(&pool, "a").await;
+        let (first, _) = crawl_app(
+            &pool,
+            &app,
+            &MapFetch { pages: pages() },
+            Some(&jev),
+            &test_cfg(),
+            1_000_000,
+        )
+        .await
+        .unwrap();
+        assert!(!first.skipped_unchanged);
+        assert_eq!(server.calls(), 1);
+        // Rewrite the stored hash to the pre-version shape: the next sweep
+        // must not trust the previous model's pass.
+        let (scores,): (Option<String>,) =
+            sqlx::query_as("SELECT scores FROM moderation_check WHERE app_id = 'a' ORDER BY created_at DESC LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(scores.as_deref().unwrap_or("{}")).unwrap();
+        value["pages_hash"] = serde_json::json!("legacy-unversioned-hash");
+        sqlx::query("UPDATE moderation_check SET scores = ?1 WHERE app_id = 'a'")
+            .bind(value.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (second, _) = crawl_app(
+            &pool,
+            &app,
+            &MapFetch { pages: pages() },
+            Some(&jev),
+            &test_cfg(),
+            2_000_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !second.skipped_unchanged,
+            "a previous-model hash never skips Jev"
+        );
+        assert_eq!(server.calls(), 2, "unchanged pages re-classify once");
+        let (third, _) = crawl_app(
+            &pool,
+            &app,
+            &MapFetch { pages: pages() },
+            Some(&jev),
+            &test_cfg(),
+            3_000_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            third.skipped_unchanged,
+            "the new versioned hash skips again"
+        );
+        assert_eq!(server.calls(), 2);
     }
 
     #[tokio::test]
