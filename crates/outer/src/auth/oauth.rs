@@ -614,22 +614,34 @@ async fn authorize_post(
                     None,
                 ),
                 Err(err) => {
-                    let status = if err.code == "rate_limited" || err.code == "email_budget" {
+                    // The per-email wrong-code lockout answers 429 here
+                    // too: `should_backoff` covers quota errors plus the
+                    // lockout variant of `too_many_attempts` (a burned code
+                    // stays a 400). The `Retry-After` header carries the
+                    // same backoff as the message.
+                    let status = if err.should_backoff() {
                         StatusCode::TOO_MANY_REQUESTS
                     } else {
                         StatusCode::BAD_REQUEST
                     };
-                    html(
+                    let message = pages::friendly_error_with_retry(err.code, err.retry_after_s);
+                    let mut response = html(
                         status,
                         pages::email_page(
                             &client,
                             &pending.id,
                             &pending.csrf,
-                            Some(pages::friendly_error(err.code)),
+                            Some(&message),
                             None,
                         ),
                         None,
-                    )
+                    );
+                    if let Some(retry_after_s) = err.retry_after_s {
+                        response
+                            .headers_mut()
+                            .insert("retry-after", retry_after_s.to_string().parse().unwrap());
+                    }
+                    response
                 }
             }
         }
@@ -679,20 +691,33 @@ async fn authorize_post(
                         session,
                     )
                 }
-                Err(err) => html(
-                    if err.code == "rate_limited" {
+                Err(err) => {
+                    // Same 429 + `Retry-After` backoff as the email step for
+                    // quota errors and the wrong-code lockout; a burned or
+                    // expired code stays a 400.
+                    let status = if err.should_backoff() {
                         StatusCode::TOO_MANY_REQUESTS
                     } else {
                         StatusCode::BAD_REQUEST
-                    },
-                    pages::code_page(
-                        &super::normalize_email(&email),
-                        &pending.id,
-                        &pending.csrf,
-                        Some(pages::friendly_error(err.code)),
-                    ),
-                    None,
-                ),
+                    };
+                    let message = pages::friendly_error_with_retry(err.code, err.retry_after_s);
+                    let mut response = html(
+                        status,
+                        pages::code_page(
+                            &super::normalize_email(&email),
+                            &pending.id,
+                            &pending.csrf,
+                            Some(&message),
+                        ),
+                        None,
+                    );
+                    if let Some(retry_after_s) = err.retry_after_s {
+                        response
+                            .headers_mut()
+                            .insert("retry-after", retry_after_s.to_string().parse().unwrap());
+                    }
+                    response
+                }
             }
         }
         "password" => {

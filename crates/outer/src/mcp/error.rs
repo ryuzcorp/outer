@@ -132,6 +132,13 @@ impl ToolError {
             // Month-scale backoff for the spent email budget: the retry starts
             // next month, not in a minute. The `user_message` still names it.
             "email_budget" => Self::rate_limited(message, err.retry_after_s.unwrap_or(3600)),
+            // The per-email wrong-code lockout carries a backoff, so the
+            // agent waits instead of retrying into a refusal; a burned code
+            // (no backoff) stays `invalid_argument` like the other
+            // code-shape errors.
+            "too_many_attempts" if err.retry_after_s.is_some() => {
+                Self::rate_limited(message, err.retry_after_s.unwrap_or(60))
+            }
             "forbidden" | "closed_beta" => Self::forbidden(message),
             "invalid_email" | "invalid_code" | "too_many_attempts" | "code_expired"
             | "invalid_token" | "terms_required" => Self::invalid_argument(message),

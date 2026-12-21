@@ -222,6 +222,20 @@ pub fn error_page(title: &str, message: &str) -> Markup {
     )
 }
 
+/// The retry-aware form of [`friendly_error`]: a lockout
+/// (`too_many_attempts` carrying a backoff) names its wait in the same
+/// `user_message` style as the auth module (`Too many attempts. Try again
+/// in {s}s.`) instead of telling the user to ask for a new code, which
+/// would not arrive.
+pub fn friendly_error_with_retry(code: &str, retry_after_s: Option<u64>) -> String {
+    match (code, retry_after_s) {
+        ("too_many_attempts", Some(retry_after_s)) => {
+            format!("Too many attempts. Try again in {retry_after_s}s.")
+        }
+        _ => friendly_error(code).to_string(),
+    }
+}
+
 /// Human-readable OAuth failures become closed-signup and rate-limit text on
 /// the email page; anything else becomes a 400 error page.
 pub fn friendly_error(code: &str) -> &str {

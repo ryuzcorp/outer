@@ -86,11 +86,29 @@ pub fn canonical_email_for_limits(email: &str) -> String {
     }
 }
 
-/// Refuse a new sign-up on a blocklisted domain. Existing accounts never
-/// reach this (the caller checks only unknown emails), and reviewer password
-/// logins never reach it either.
-pub fn check_new_email(email: &str) -> Result<(), super::AuthError> {
-    if is_disposable_email(email) {
+/// True when `domain` is overridden by the operator allowlist
+/// (`OUTER_DISPOSABLE_ALLOWLIST`): exact-domain plus any subdomain, so
+/// allowlisting `example.com` also admits `mail.example.com`. Matching is
+/// case-insensitive; entries are lowercased at parse time.
+pub fn is_allowlisted_domain(domain: &str, allowlist: &[String]) -> bool {
+    let domain = domain.trim().to_ascii_lowercase();
+    let domain = domain.strip_suffix('.').unwrap_or(&domain);
+    allowlist.iter().any(|entry| {
+        let entry = entry.trim().to_ascii_lowercase();
+        let entry = entry.strip_suffix('.').unwrap_or(&entry);
+        !entry.is_empty() && (domain == entry || domain.ends_with(&format!(".{entry}")))
+    })
+}
+
+/// Refuse a new sign-up on a blocklisted domain, unless the operator
+/// allowlisted it. Existing accounts never reach this (the caller checks
+/// only unknown emails), and reviewer password logins never reach it either.
+pub fn check_new_email(email: &str, allowlist: &[String]) -> Result<(), super::AuthError> {
+    if is_disposable_email(email)
+        && !email
+            .rsplit_once('@')
+            .is_some_and(|(_, domain)| is_allowlisted_domain(domain, allowlist))
+    {
         return Err(super::AuthError {
             code: "disposable_email",
             message: format!("{email:?} is on a disposable email domain"),
@@ -163,5 +181,20 @@ mod tests {
             canonical_email_for_limits("a+b@x.com."),
             canonical_email_for_limits("a+c@x.com")
         );
+    }
+
+    #[test]
+    fn allowlist_exempts_listed_domains_and_subdomains() {
+        let allow: Vec<String> = vec!["0-mail.com".to_string()];
+        assert!(check_new_email("u@0-mail.com", &allow).is_ok());
+        assert!(check_new_email("u@sub.0-mail.com", &allow).is_ok());
+        assert!(check_new_email("u@0-Mail.COM.", &allow).is_ok());
+        // Still refused without the override, or for other domains.
+        assert!(check_new_email("u@0-mail.com", &[]).is_err());
+        assert!(check_new_email("u@0-mail.com.example.com", &allow).is_ok());
+        assert!(check_new_email("u@example.com", &[]).is_ok());
+        assert!(is_allowlisted_domain("sub.0-mail.com", &allow));
+        assert!(!is_allowlisted_domain("0-mail.com.example.com", &allow));
+        assert!(!is_allowlisted_domain("other.com", &allow));
     }
 }

@@ -704,6 +704,7 @@ fn auth_state(
             review_logins: config.review_logins.clone(),
             password_permits: Arc::new(tokio::sync::Semaphore::new(outer::auth::VERIFY_PERMITS)),
             signup_open: config.signup_open,
+            disposable_allowlist: config.disposable_allowlist.clone(),
             terms_version: config.terms_version.clone(),
             well_known_dir: config.well_known_dir.clone(),
             google_connected_apps_tokens: config.google_connected_apps_tokens.clone(),
