@@ -598,6 +598,7 @@ fn line_chunks(display: &str, text: &str) -> Vec<Chunk> {
 /// (and reader) sees it.
 pub(crate) fn html_chunks(display: &str, text: &str) -> Vec<Chunk> {
     let mut out = html_attr_chunks(display, text);
+    out.extend(inline_script_chunks(display, text));
     let mut in_skip = false; // inside <script> or <style>
     let mut in_comment = false;
     for (i, raw) in text.lines().enumerate() {
@@ -744,6 +745,14 @@ fn html_attr_chunks(display: &str, text: &str) -> Vec<Chunk> {
 /// would shift byte positions on non-ASCII text). `None` when nothing
 /// closes it.
 fn find_close_tag(text: &str, from: usize, name: &str) -> Option<usize> {
+    close_tag_range(text, from, name).map(|(_, end)| end)
+}
+
+/// The byte range of the first case-insensitive `</name …>` tag at or
+/// after `from`: `(tag start, first offset past `>`)`. A `</script>`
+/// inside a JS string still closes (HTML raw-text rules, mirroring the
+/// crawl extractor), so inline bodies never swallow the rest of the page.
+fn close_tag_range(text: &str, from: usize, name: &str) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     let mut i = from;
     while i < bytes.len() {
@@ -757,7 +766,7 @@ fn find_close_tag(text: &str, from: usize, name: &str) -> Option<usize> {
                     .is_some_and(|c| c.is_whitespace() || c == '/' || c == '>');
             if is_close {
                 if let Some(end) = tag_end(text, i) {
-                    return Some(end + 1);
+                    return Some((i, end + 1));
                 }
             }
             i += 2;
@@ -1230,10 +1239,17 @@ fn generated_classes(value: &str) -> bool {
 /// line numbers. Comments and identifiers never reach the visitor;
 /// import/export sources are recorded and skipped.
 fn script_chunks(display: &str, text: &str) -> Vec<Chunk> {
-    let allocator = Allocator::default();
     let Ok(source_type) = SourceType::from_path(display) else {
         return Vec::new();
     };
+    script_chunks_with(display, text, source_type, 1)
+}
+
+/// [`script_chunks`] with an explicit source type and a 1-based `base`
+/// added to every line: inline bodies parse as plain JS and report file
+/// lines, not body-relative ones.
+fn script_chunks_with(display: &str, text: &str, source_type: SourceType, base: u32) -> Vec<Chunk> {
+    let allocator = Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, text, source_type).parse();
     if parsed.program.is_empty() {
         return Vec::new();
@@ -1247,10 +1263,98 @@ fn script_chunks(display: &str, text: &str) -> Vec<Chunk> {
         .filter(|(_, s)| is_copy_like(s))
         .map(|(offset, s)| Chunk {
             path: display.to_string(),
-            line: line_of(&starts, offset) as u32,
+            line: base + line_of(&starts, offset) as u32 - 1,
             text: s,
         })
         .collect()
+}
+
+/// String literals and template quasis inside inline `<script>` bodies:
+/// the same JS extraction bundles get, so text a page's own script renders
+/// from literals is still classified. `application/ld+json` (and other
+/// JSON script types) are data, not code: their values extract like any
+/// other JSON. Any other `type` (text templates and the like) stays
+/// skipped, exactly like before.
+fn inline_script_chunks(display: &str, text: &str) -> Vec<Chunk> {
+    let html_starts = line_starts(text);
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !text[i..].starts_with('<') {
+            i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            continue;
+        }
+        let Some(open_end) = tag_end(text, i) else {
+            break;
+        };
+        let tag = &text[i + 1..open_end];
+        let name_end = tag
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
+            i = open_end + 1;
+            continue;
+        }
+        if !tag[..name_end].eq_ignore_ascii_case("script") {
+            i = open_end + 1;
+            continue;
+        }
+        let script_type = parse_tag_attrs(tag)
+            .get("type")
+            .cloned()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let body_start = open_end + 1;
+        let Some((close_start, close_end)) = close_tag_range(text, body_start, "script") else {
+            break;
+        };
+        let body = &text[body_start..close_start];
+        if !body.trim().is_empty() {
+            // The body's first line is the file line its `>` sits on.
+            let base = line_of(&html_starts, body_start as u32) as u32;
+            if is_json_script(&script_type) {
+                if let Some(values) = json_string_values(body) {
+                    let body_starts = line_starts(body);
+                    for (offset, value) in values {
+                        if is_copy_like(&value) {
+                            out.push(Chunk {
+                                path: display.to_string(),
+                                line: base + line_of(&body_starts, offset) as u32 - 1,
+                                text: value,
+                            });
+                        }
+                    }
+                }
+            } else if is_js_script(&script_type) {
+                if let Ok(source_type) = SourceType::from_path("inline.js") {
+                    out.extend(script_chunks_with(display, body, source_type, base));
+                }
+            }
+        }
+        i = close_end;
+    }
+    out
+}
+
+/// Untyped and JavaScript-typed scripts hold code.
+fn is_js_script(script_type: &str) -> bool {
+    matches!(
+        script_type,
+        "" | "module"
+            | "text/javascript"
+            | "application/javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+    )
+}
+
+/// JSON data islands hold values, never code.
+fn is_json_script(script_type: &str) -> bool {
+    matches!(
+        script_type,
+        "application/ld+json" | "application/json" | "importmap"
+    )
 }
 
 struct Strings {
@@ -1436,7 +1540,7 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
             ("dist/bundle.js", "const a = 'fuck';"),
             (
                 "dist/client/index.html",
-                "<html><body><p>oh shit</p><script>const a = 'ignored';</script></body></html>",
+                "<html><body><p>oh shit</p><script>const a = 'rendered bye';</script></body></html>",
             ),
             ("pages/ok.ts", "const a = 'clean';"),
         ]);
@@ -1451,7 +1555,12 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
                 .any(|(p, _, t)| p == &"dist/client/index.html" && t.contains("oh shit")),
             "{got:?}"
         );
-        assert!(!got.iter().any(|(_, _, t)| t.contains("ignored")));
+        // Inline script string literals extract like bundle strings do.
+        assert!(
+            got.iter()
+                .any(|(p, _, t)| p == &"dist/client/index.html" && t.contains("rendered bye")),
+            "{got:?}"
+        );
     }
 
     #[test]
@@ -1751,7 +1860,7 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
              <input type=\"text\" placeholder=\"search the menu\" value=\"\">\n\
              <input type=\"hidden\" value=\"a3f9c1e27b4d8f0a1234567890abcdef\">\n\
              <button aria-label=\"order now\">Order</button>\n\
-             <script>const alt = \"not copy\";</script>\n\
+             <script>const alt = \"inline copy\";</script>\n\
              <style>.a { color: red; }</style>\n\
              <!-- a hidden note -->\n\
              <p>hello world</p></body></html>",
@@ -1776,11 +1885,9 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
             !got.iter().any(|(_, _, t)| t.contains("viewport")),
             "{got:?}"
         );
-        assert!(
-            !got.iter().any(|(_, _, t)| t.contains("not copy")),
-            "{got:?}"
-        );
         assert!(!got.iter().any(|(_, _, t)| t.contains("color")), "{got:?}");
+        // …while the inline script's own string still reaches Jev.
+        assert!(got.iter().any(|(_, _, t)| *t == "inline copy"), "{got:?}");
         assert!(
             !got.iter().any(|(_, _, t)| t.contains("hidden note")),
             "{got:?}"
@@ -1870,5 +1977,47 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
         assert!(got.contains(&"a small loaf"), "{got:?}");
         assert!(got.contains(&"hi"), "{got:?}");
         assert!(!got.iter().any(|t| t.contains("textPath")), "{got:?}");
+    }
+
+    #[test]
+    fn inline_scripts_extract_like_bundles_and_json_ld_like_json() {
+        let chunks = html_chunks(
+            "public/index.html",
+            "<html><head>\n\
+             <script type=\"application/ld+json\">\n\
+             {\"@context\": \"https://schema.org\", \"name\": \"ld loaf\"}\n\
+             </script>\n\
+             <script type=\"text/template\"><p>not code</p></script>\n\
+             </head><body>\n\
+             <script>\n\
+             const greeting = 'hi fuck';\n\
+             </script>\n\
+             <script>const early = \"ends\";</script>\n\
+             <p>after</p></body></html>",
+        );
+        let got = texts(&chunks);
+        // Bundle-style strings with file lines.
+        assert!(
+            got.contains(&("public/index.html", 8, "hi fuck")),
+            "{got:?}"
+        );
+        assert!(got.contains(&("public/index.html", 10, "ends")), "{got:?}");
+        // JSON-LD: values in, keys and URLs out.
+        assert!(got.iter().any(|(_, _, t)| *t == "ld loaf"), "{got:?}");
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("schema.org")),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("@context")),
+            "{got:?}"
+        );
+        // Unknown script types stay skipped.
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("not code")),
+            "{got:?}"
+        );
+        // The page after the scripts still reads.
+        assert!(got.iter().any(|(_, _, t)| *t == "after"), "{got:?}");
     }
 }

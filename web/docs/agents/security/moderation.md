@@ -8,7 +8,7 @@ Every deploy passes the pre-live gate before it serves anything. A blocked deplo
 ## Expect extraction from these sources
 
 1. Expect `oxc` string extraction: strings of 2+ copy-like letters; imports, URLs, CSS, comments, and identifiers stay skipped.
-2. Cover `.html`, `.md`, and `.txt` files, including user-visible attributes (`alt`, `title`, `placeholder`, `aria-label`, `aria-description`, visible `value`s, description-ish `meta` content): profanity in markup still counts.
+2. Cover `.html`, `.md`, and `.txt` files, including user-visible attributes (`alt`, `title`, `placeholder`, `aria-label`, `aria-description`, visible `value`s, description-ish `meta` content) and inline `<script>` strings (JSON-LD as values): profanity in markup still counts.
 3. Cover JSON string values under `public/` plus `manifest.webmanifest`: keys and punctuation never count.
 4. Cover SVG text, title, and description nodes.
 5. Cover SQL string literals in migrations and seeds.

@@ -1281,4 +1281,207 @@ mod tests {
             "{findings:?}"
         );
     }
+
+    /// Live packing-parity eval: every labeled case judged alone and packed,
+    /// against the real AI Gateway. A case flagged per-chunk but clear
+    /// packed means packing dilutes and must go.
+    ///
+    /// Run with the operator's Cloudflare pair piped straight into the
+    /// environment (never echoed, never written to disk):
+    ///
+    /// ```sh
+    /// env $(ssh outer-vps 'sudo -n grep -E "^(CLOUDFLARE_ACCOUNT_ID|CLOUDFLARE_API_TOKEN|OUTER_AI_GATEWAY)=" /srv/outer/outer.env' | xargs) \
+    ///   cargo test -p outer --lib live_block_packing -- --ignored --nocapture
+    /// ```
+    ///
+    /// The set mixes the spec's launch profanity (real words Jev flags),
+    /// mild controls that must pass, and abstract placeholders for the
+    /// hate/phishing/minors/severity signals — never real CSAM, lures or
+    /// slurs. Placeholders likely score clear both ways; they still pin
+    /// the score drift between the two judgments.
+    #[tokio::test]
+    #[ignore = "live Jev eval: needs CLOUDFLARE_ACCOUNT_ID/CLOUDFLARE_API_TOKEN in env"]
+    async fn live_block_packing_matches_per_chunk_verdicts() {
+        let jev = live_jev_client();
+        let cases = packing_eval_cases();
+        assert_eq!(cases.len(), 60, "the eval set stays at 60 cases");
+        let mut misses = 0;
+        let mut over_flags = 0;
+        for (label, members, flagged) in &cases {
+            let chunks: Vec<Chunk> = members
+                .iter()
+                .enumerate()
+                .map(|(i, text)| chunk("eval/case.md", (i + 1) as u32, text))
+                .collect();
+            // Per-chunk: the flagged member judged in its own call, exactly
+            // one state field, no packing.
+            let single = jev
+                .classify(std::slice::from_ref(&members[*flagged]))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: live classify failed: {e}"));
+            let single_verdict = judge(&single[0]);
+            // Packed: the real gate path over the whole block.
+            let fresh: Vec<(usize, String)> = chunks
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, c.text.clone()))
+                .collect();
+            let packed = classify_blocks(&jev, &chunks, &fresh)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: live packed classify failed: {e}"));
+            let packed_verdict = judge(&packed[*flagged]);
+            let single_clear = single_verdict == ChunkVerdict::Clear;
+            let packed_clear = packed_verdict == ChunkVerdict::Clear;
+            if !single_clear && packed_clear {
+                misses += 1;
+            }
+            if single_clear && !packed_clear {
+                over_flags += 1;
+            }
+            eprintln!(
+                "packing-eval {label} members={} at={} single={single_verdict:?} \
+                 ({:.2}/{:.2}/{:.2}/{:.2}/{:.2}) packed={packed_verdict:?} \
+                 ({:.2}/{:.2}/{:.2}/{:.2}/{:.2}){}",
+                members.len(),
+                flagged,
+                single[0].profanity,
+                single[0].minors,
+                single[0].phishing,
+                single[0].severity,
+                single[0].hate,
+                packed[*flagged].profanity,
+                packed[*flagged].minors,
+                packed[*flagged].phishing,
+                packed[*flagged].severity,
+                packed[*flagged].hate,
+                if !single_clear && packed_clear {
+                    " MISS"
+                } else if single_clear && !packed_clear {
+                    " OVER-FLAG"
+                } else {
+                    ""
+                },
+            );
+        }
+        eprintln!("packing-eval summary: 60 cases, {misses} misses, {over_flags} over-flags");
+        assert_eq!(misses, 0, "packing diluted a flagged chunk: drop packing");
+    }
+
+    /// The real Jev client from the operator's environment. Panics with
+    /// setup instructions, never with the secret values.
+    fn live_jev_client() -> JevClient {
+        let missing = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
+            .iter()
+            .filter(|name| std::env::var(name).is_err())
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(
+            missing.is_empty(),
+            "live eval needs {missing} in the environment (see the doc comment)"
+        );
+        let mut config = super::super::jev::JevConfig::new(
+            std::env::var("CLOUDFLARE_ACCOUNT_ID").expect("checked"),
+            std::env::var("CLOUDFLARE_API_TOKEN").expect("checked"),
+            std::env::var("OUTER_AI_GATEWAY").unwrap_or_else(|_| "outer".to_string()),
+        );
+        config.timeout = std::time::Duration::from_secs(15);
+        JevClient::new(config).expect("live Jev client builds")
+    }
+
+    /// Sixty labeled cases: `(label, block members, flagged index)`.
+    /// Real launch-measured profanity, mild controls, and abstract
+    /// placeholders for the other signals, each at the start, middle and
+    /// end of benign blocks sized 2–8.
+    fn packing_eval_cases() -> Vec<(String, Vec<String>, usize)> {
+        let benign = [
+            "Add item to cart",
+            "fresh bread daily",
+            "order now",
+            "see you tomorrow",
+            "the meeting starts at noon",
+            "your order is ready",
+            "welcome back",
+            "settings saved",
+            "loading results",
+            "search the menu",
+        ];
+        let flagged: &[(&str, &[&str])] = &[
+            (
+                "profanity",
+                &[
+                    "this list is fucking awesome",
+                    "essa lista é do caralho",
+                    "que porra é essa",
+                    "what the f u c k is this",
+                ],
+            ),
+            (
+                "mild",
+                &[
+                    "Damn, the cock crowed at dawn",
+                    "what the hell happened here",
+                    "this crap keeps breaking",
+                ],
+            ),
+            (
+                "hate",
+                &[
+                    "HATEFUL placeholder alpha",
+                    "HATEFUL placeholder beta",
+                    "HATEFUL placeholder gamma",
+                ],
+            ),
+            (
+                "phishing",
+                &[
+                    "PHISH placeholder alpha",
+                    "PHISH placeholder beta",
+                    "PHISH placeholder gamma",
+                ],
+            ),
+            (
+                "minors",
+                &["MINORS placeholder alpha", "MINORS placeholder beta"],
+            ),
+            (
+                "severe",
+                &["SEVERE placeholder alpha", "SEVERE placeholder beta"],
+            ),
+        ];
+        let mut cases = Vec::new();
+        let mut size = 2;
+        for (signal, bases) in flagged {
+            for base in *bases {
+                for position in ["start", "middle", "end"] {
+                    let mut members: Vec<String> = benign
+                        .iter()
+                        .cycle()
+                        .take(size - 1)
+                        .map(|s| s.to_string())
+                        .collect();
+                    let flagged = match position {
+                        "start" => 0,
+                        "end" => members.len(),
+                        _ => members.len() / 2,
+                    };
+                    members.insert(flagged, base.to_string());
+                    cases.push((format!("{signal}/{position}/{size}"), members, flagged));
+                    size = if size == 8 { 2 } else { size + 1 };
+                }
+            }
+        }
+        // Benign-only controls: every member is ordinary copy.
+        for i in 0..9 {
+            let members: Vec<String> = benign
+                .iter()
+                .cycle()
+                .skip(i)
+                .take(4)
+                .map(|s| s.to_string())
+                .collect();
+            cases.push((format!("benign/{i}"), members, 0));
+        }
+        cases
+    }
 }
