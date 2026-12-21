@@ -462,7 +462,7 @@ grant_json=$(noite-runner admin grant create \
   --principal "$principal_id" \
   --scope instance:projects --scope instance:limits --scope instance:state \
   --scope instance:domains --scope instance:usage --scope instance:grants \
-  --scope instance:audit \
+  --scope instance:audit --scope instance:email \
   --instance --ttl-secs 31536000 --label outer-prod)
 bearer=$(printf '%s\n' "$grant_json" | sed -n 's/.*"bearer": "\([^"]*\)".*/\1/p')
 if [ -z "$bearer" ]; then

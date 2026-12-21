@@ -44,7 +44,7 @@ name: outer-noite
 services:
   noite:
     # Keep the reviewed pin in sync with the canary and gate contract.
-    image: ghcr.io/ryuzcorp/noite:0.3.0-beta.24@sha256:27d081c4106870232a472d4e2b5a35768cca459e36fa888b28417444fafc6b96
+    image: ghcr.io/ryuzcorp/noite:0.3.0-beta.26@sha256:c5adb75adf8f5c95e41e122580c01609dff555e68019aa8a272857b0426b5d86
     mem_limit: ${NOITE_MEM_LIMIT:-6g}
     restart: unless-stopped
     # Above the runner's 25 s stop budget (NOITE_STOP_BUDGET_MS): it stops
@@ -105,6 +105,20 @@ services:
       # 120s, not Noite's 10s default: the default fail-closes legitimately
       # chunky apps (measured ~13s gate classification for a 14k-chunk app).
       NOITE_PUBLISH_GATE_TIMEOUT_SECS: "120"
+      # Instance mail (Outer's sign-in codes and app notify mail go through
+      # POST /api/v1/email/send). Cloudflare Email Service SMTP: user
+      # `api_token`, password an account token with Email Sending. The
+      # From allowlist names Outer's sending domains. Unset SMTP = the route
+      # answers mail_not_configured. NOITE_EMAIL_DOMAIN is deliberately not
+      # passed: it would turn on tenant project mail (<slug>@domain) from
+      # Outer's sending domains.
+      NOITE_SMTP_HOST: ${NOITE_SMTP_HOST:-}
+      NOITE_SMTP_PORT: ${NOITE_SMTP_PORT:-}
+      NOITE_SMTP_SECURITY: ${NOITE_SMTP_SECURITY:-}
+      NOITE_SMTP_USERNAME: ${NOITE_SMTP_USERNAME:-}
+      NOITE_SMTP_PASSWORD: ${NOITE_SMTP_PASSWORD:-}
+      NOITE_INSTANCE_EMAIL_FROM_DOMAINS: ${NOITE_INSTANCE_EMAIL_FROM_DOMAINS:-}
+      NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT: ${NOITE_INSTANCE_EMAIL_MONTHLY_LIMIT:-}
       # Custom domains via Cloudflare for SaaS (optional, all-or-nothing
       # pair): set NOITE_CF_API_TOKEN + NOITE_CF_ZONE_ID together in
       # /srv/outer-noite/noite.env to let Noite register/poll/delete CF
