@@ -22,11 +22,8 @@
 //!
 
 use anyhow::Context as _;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use sqlx::SqlitePool;
 
 /// Bind `listen` with `SO_REUSEPORT` (and `SO_REUSEADDR`): during a release
 /// handoff the newcomer binds the same loopback port while the old container
@@ -139,22 +136,16 @@ pub async fn wait_until_clear(data_dir: &std::path::Path) -> HandoffEnd {
 }
 
 /// First-signal shutdown gate: mark this process draining so new deploys
-/// refuse with [`DrainRefused`]. Deploy execution lives in Noite, so there
-/// is no local in-flight work to wait for: once the flag is set the old
-/// process exits and the next boot closes whatever the release interrupted.
-/// `cancel` only controls how long the gate holds the shutdown open.
-pub async fn drain_and_wait(
-    _pool: &SqlitePool,
-    drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    cancel: impl Future<Output = ()>,
-) {
+/// refuse with [`DrainRefused`], then return at once so the server shuts
+/// down cleanly — connections drain, the final snapshot writes, and only
+/// then the process exits. Deploy execution lives in Noite, so there is no
+/// local in-flight work to wait for; hanging here instead would push the
+/// shutdown past `docker stop`'s `-t` timeout into a SIGKILL that skips
+/// the snapshot and stalls the release.
+pub async fn drain_and_wait(drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
     if let Some(drain) = drain {
         drain.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    // Hold the shutdown open until the second signal (or forever, when the
-    // caller passes a pending future): the flag above is what refuses new
-    // deploys during the handoff window.
-    cancel.await;
 }
 
 #[cfg(test)]
@@ -254,27 +245,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_marks_draining_then_returns_with_cancel() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+    async fn drain_marks_draining_and_returns_at_once() {
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // The cancel future resolves at once: the drain marks the process
-        // and returns without waiting on anything (deploy execution lives
-        // in Noite, so there is no local in-flight work to drain).
-        drain_and_wait(&pool, Some(flag.clone()), async {}).await;
+        // One signal must proceed to a clean shutdown, not hang for a
+        // second: hanging pushes `docker stop` past its `-t` timeout into
+        // a SIGKILL that skips the final snapshot.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            drain_and_wait(Some(flag.clone())),
+        )
+        .await
+        .expect("the drain returns at once so the snapshot still writes");
         assert!(
             flag.load(std::sync::atomic::Ordering::SeqCst),
             "the drain marks the process so new deploys refuse"
         );
-    }
-
-    #[tokio::test]
-    async fn drain_holds_open_while_cancel_pends() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            drain_and_wait(&pool, None, std::future::pending()),
-        )
-        .await
-        .expect_err("a pending cancel holds the shutdown open");
     }
 }

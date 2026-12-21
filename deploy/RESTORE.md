@@ -150,8 +150,8 @@ ssh <ssh-target> "docker run --rm --pull=never --env-file /srv/outer/outer.env -
   -v /srv/outer/tls:/tls:ro -v /srv/outer/legal:/legal:ro \
   -v $DRILL:/scratch \"$IMG\" state restore --force"
 ssh <ssh-target> "sqlite3 $DRILL/outer.sqlite 'pragma integrity_check;'"
-ssh <ssh-target> "sqlite3 $DRILL/outer.sqlite 'select (select count(*) from \"user\"), (select count(*) from app), (select count(*) from deploy), (select count(*) from apikey), (select count(*) from session);'"
-ssh <ssh-target> 'sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" "select (select count(*) from \"user\"), (select count(*) from app), (select count(*) from deploy), (select count(*) from apikey), (select count(*) from session);"'
+ssh <ssh-target> "sqlite3 $DRILL/outer.sqlite 'select (select count(*) from \"user\"), (select count(*) from app), (select count(*) from apikey), (select count(*) from session);'"
+ssh <ssh-target> 'sqlite3 -readonly "file:/srv/outer/data/outer.sqlite?mode=ro" "select (select count(*) from \"user\"), (select count(*) from app), (select count(*) from apikey), (select count(*) from session);"'
 ssh <ssh-target> "ls -la $DRILL && rm -rf $DRILL"
 ```
 
@@ -166,3 +166,8 @@ database. Then delete the scratch dir — the drill leaves nothing behind.
 > integrity `ok`, row counts `4|8|26|5|15` (user|app|deploy|apikey|session)
 > identical to the live read-only query, `_sqlx_migrations` max 8 on both
 > sides, scratch dir and container removed.
+>
+> Note: the `deploy` column left with table 0027 (all apps hosted in Noite,
+> which owns deploy execution), so the count queries above read
+> `user|app|apikey|session` and the next quarterly drill sets the new
+> baseline.

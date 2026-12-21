@@ -1225,12 +1225,11 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     );
     // Plain HTTP on the loopback listener: TLS terminates at Cloudflare and
     // cloudflared on the host forwards to us.
-    let shutdown_pool = pool.clone();
     let served = axum::serve(
         tokio::net::TcpListener::from_std(listener)?,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(drain_and_wait(shutdown_pool, drain))
+    .with_graceful_shutdown(drain_and_wait(drain))
     .await;
     if let Some(task) = edge_task {
         task.abort();
@@ -1271,12 +1270,13 @@ async fn shutdown_signal() {
 }
 
 /// First shutdown signal (Ctrl-C/SIGTERM): the lib gate refuses new deploys
-/// and waits for in-flight ones to finish, so a release handoff — or any
-/// stop — never kills an agent deploy mid-flight. The second signal exits
-/// at once.
-async fn drain_and_wait(pool: sqlx::SqlitePool, drain: Option<Arc<std::sync::atomic::AtomicBool>>) {
+/// and the server shuts down cleanly — final snapshot included — so a
+/// release handoff never stalls past `docker stop`'s `-t` timeout into a
+/// snapshot-skipping SIGKILL. Deploy execution lives in Noite, so no
+/// in-flight deploy dies with the process.
+async fn drain_and_wait(drain: Option<Arc<std::sync::atomic::AtomicBool>>) {
     shutdown_signal().await;
-    outer::handoff::drain_and_wait(&pool, drain, shutdown_signal()).await;
+    outer::handoff::drain_and_wait(drain).await;
 }
 
 /// `outer version`: the release line and the build commit, so an operator

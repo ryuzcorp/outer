@@ -7,10 +7,11 @@
 # How a handoff works: the newcomer container binds the loopback origin port
 # (127.0.0.1:8443) with SO_REUSEPORT while the old one is still serving (the
 # kernel splits new connections), and the old container drains on SIGTERM
-# (refuses new deploys, exits once in-flight ones finish), and the compose
-# service is recreated last onto the same image, overlapping the newcomer
-# the same way. At no point is the origin without a listener, and no
-# in-flight deploy dies with its process.
+# (refuses new deploys, then shuts down cleanly including the final
+# snapshot), and the compose service is recreated last onto the same image,
+# overlapping the newcomer the same way. At no point is the origin without
+# a listener. Deploy execution lives in Noite, so no in-flight deploy dies
+# with its process.
 #
 # Coordination is the handoff flag file (/srv/outer/data/handoff): the
 # release script writes the heartbeat epoch into it every minute while the
@@ -112,27 +113,6 @@ wait_for_listening() {
     done
 }
 
-# In-flight deploys (non-terminal rows) block nothing by themselves — the
-# old container drains them on SIGTERM — but an old container that predates
-# the drain still dies with them, so wait for an idle moment first (bounded:
-# the drain and the newcomer's catch-up cover whatever starts after).
-wait_for_idle_deploys() {
-    local deadline count
-    deadline=$((SECONDS + 900))
-    while true; do
-        count="$(sqlite3 /srv/outer/data/outer.sqlite \
-            "SELECT COUNT(*) FROM deploy WHERE status NOT IN ('success', 'failed', 'blocked');")"
-        if [[ "$count" == "0" ]]; then
-            return 0
-        fi
-        if [[ $SECONDS -ge $deadline ]]; then
-            echo "remote: $count deploy(s) still in flight after 15 min; proceeding (the drain covers them)" >&2
-            return 0
-        fi
-        sleep 10
-    done
-}
-
 # Record the new image, keeping the previous tag for rollback. Same
 # semantics as the old stop-start rollout: re-releasing the running image
 # keeps the existing rollback target.
@@ -167,7 +147,6 @@ handoff_to() {
         echo "remote: image $image not loaded" >&2
         return 1
     }
-    wait_for_idle_deploys
     handoff_heartbeat_start
     docker rm -f outer-next >/dev/null 2>&1 || true
     # Same volumes, env and host network as the compose service
@@ -192,9 +171,11 @@ handoff_to() {
         handoff_abort
         return 1
     }
-    # Drain the old container: SIGTERM refuses new deploys and the process
-    # exits once in-flight ones finish. -t 900 bounds a wedged deploy with
-    # SIGKILL; the newcomer's handoff catch-up closes whatever is left.
+    # Drain the old container: one SIGTERM refuses new deploys and the
+    # process shuts down cleanly, final snapshot included (deploy execution
+    # lives in Noite, so nothing in flight dies with it). -t 900 is the
+    # backstop: SIGKILL skips the snapshot, and the newcomer's handoff
+    # catch-up closes whatever is left.
     docker stop -t 900 "$old" || {
         handoff_abort
         return 1
