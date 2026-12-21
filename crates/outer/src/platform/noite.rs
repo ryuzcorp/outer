@@ -1563,6 +1563,24 @@ impl NoitePlatform {
         self.mint_grant(&owned, &["project:deploy"], label).await
     }
 
+    /// A minted `project:deploy` + `project:read` bearer for commits. Noite
+    /// quotes file text (the closest-window hint on a zero-match edit) only
+    /// to bearers that may read the project; deploy alone gets counts.
+    async fn commit_grant(
+        &self,
+        project: &ProjectRef,
+        label: &str,
+    ) -> Result<ProjectGrant, PlatformError> {
+        let id = Self::hosted_id(project)?;
+        let owned = ProjectRef {
+            app_id: project.app_id.clone(),
+            slug: project.slug.clone(),
+            noite_project_id: Some(id.to_string()),
+        };
+        self.mint_grant(&owned, &["project:deploy", "project:read"], label)
+            .await
+    }
+
     /// A minted `project:preview` bearer for one user action: preview
     /// creates and deletes.
     async fn preview_grant(
@@ -2381,7 +2399,7 @@ impl Platform for NoitePlatform {
         let base_sha = self
             .resolve_base(project, req.base.as_deref(), false, label)
             .await?;
-        let grant = self.deploy_grant(project, label).await?;
+        let grant = self.commit_grant(project, label).await?;
         let ops = Self::commit_ops(&req);
         let body = NoiteCommitsBody {
             message: req.message,
@@ -2514,7 +2532,7 @@ impl NoitePlatform {
         let _ = self
             .resolve_base(project, content_base, tip.is_none(), label)
             .await?;
-        let grant = self.deploy_grant(project, label).await?;
+        let grant = self.commit_grant(project, label).await?;
         let ops = Self::commit_ops(req);
         let body = NoiteCommitsBody {
             message: req.message.clone(),
