@@ -98,8 +98,8 @@ export interface ConsoleDeploy {
   deploy_id: string;
   sha: string;
   status: string;
-  findings_count: number;
-  created_at: number;
+  /** Attempt start, when Noite serves it (beta.28+); null on older pins. */
+  created_at: number | null;
   duration_ms?: number;
   message?: string;
 }

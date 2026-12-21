@@ -2364,6 +2364,8 @@ export function Console() {
                       }}
                       jumpToIssue={pendingJump()}
                       onJumpConsumed={() => pendingJump.set(null)}
+                      jumpToDeploy={r.view === "deploys" ? r.deploy : null}
+                      onDeployJumpConsumed={() => navigate({ deploy: null }, true)}
                       onRetry={reload}
                       onSecretsChanged={reloadFresh}
                       onRefreshDetail={refreshDetail}
@@ -2708,6 +2710,9 @@ function ViewBody(props: {
   /** A Logs "View issue" pick for the Errors view to expand, then consume. */
   jumpToIssue: string | null;
   onJumpConsumed: () => void;
+  /** A `?deploy=` deep link for the Deploys view to expand, then consume. */
+  jumpToDeploy: string | null;
+  onDeployJumpConsumed: () => void;
   onCollaboratorsChanged: () => void;
   onAddDomain: (hostname: string) => Promise<void>;
   onRefreshDomains: () => Promise<void>;
@@ -2750,6 +2755,8 @@ function ViewBody(props: {
           onToggle={props.onToggleExpand}
           onRolledBack={props.onRefreshDetail}
           onShowChanges={props.onShowChanges}
+          jumpToDeploy={props.jumpToDeploy}
+          onJumpConsumed={props.onDeployJumpConsumed}
         />
       );
     case "code":

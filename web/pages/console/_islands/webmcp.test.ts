@@ -397,6 +397,7 @@ describe("console bridge", () => {
     acctab: "account",
     range: 24,
     sha: null,
+    deploy: null,
     codeTab: null,
     upgrade: false,
     db: "",

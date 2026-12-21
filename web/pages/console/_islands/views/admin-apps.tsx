@@ -49,13 +49,6 @@ import { api, apiPost, when } from "../api.ts";
 import { swr } from "../swr.ts";
 import { adminAppsQuery, appRowActions, type AdminAppsParams } from "./admin-apps-query.ts";
 
-export interface AdminAppDeploy {
-  id: string;
-  sha: string;
-  status: string;
-  created_at: number;
-}
-
 export interface AdminAppRow {
   slug: string;
   name: string | null;
@@ -64,7 +57,6 @@ export interface AdminAppRow {
   visibility: string;
   moderation_state: string;
   created_at: number;
-  last_deploy: AdminAppDeploy | null;
 }
 
 export interface AdminAppsPage {
@@ -238,10 +230,9 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
         <h2 class={`${cardTitle()} ${x(ui.m0, ui.minW0)}`}>All apps</h2>
         <p class={`${x(ui.textSm, ui.opacity70, ui.minW0, ui.m0)}`}>
-          Every app on Outer. Opening one signs you in as its admin: reads and
-          writes are audited, and acting on an app needs a fresh sign-in
-          (15&nbsp;min) — if the Console sends you through sign-in, come back
-          and retry.
+          Every app on Outer. Opening one signs you in as its admin: reads and writes are audited,
+          and acting on an app needs a fresh sign-in (15&nbsp;min) — if the Console sends you
+          through sign-in, come back and retry.
         </p>
         <div class={x(ui.minW0, ui.flex, ui.flexWrap, ui.itemsEnd, ui.gap2)}>
           <label class={`${field()} ${x(ui.minW0, ui.flex1)}`}>
@@ -319,16 +310,26 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
           </div>
         ) : null}
         {loading() ? (
-          <div class={`${skeleton()} ${x(ui.wFull, s.skel)}`} role="status" aria-label="Loading apps" />
+          <div
+            class={`${skeleton()} ${x(ui.wFull, s.skel)}`}
+            role="status"
+            aria-label="Loading apps"
+          />
         ) : error() !== null ? (
           <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0)}`} role="alert">
             <span class={x(ui.minW0)}>{error()}</span>
-            <button type="button" class={button({ size: "sm", variant: "outline" })} onclick={search}>
+            <button
+              type="button"
+              class={button({ size: "sm", variant: "outline" })}
+              onclick={search}
+            >
               Retry
             </button>
           </div>
         ) : rows().length === 0 ? (
-          <div class={`${x(ui.textSm, ui.textCenter, ui.opacity70, ui.minW0, ui.m0, s.py6)}`}>No apps match.</div>
+          <div class={`${x(ui.textSm, ui.textCenter, ui.opacity70, ui.minW0, ui.m0, s.py6)}`}>
+            No apps match.
+          </div>
         ) : (
           <div class={`${tableContainer()} ${x(ui.minW0)}`}>
             <table class={table()}>
@@ -338,7 +339,6 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
                   <th class={tableHead()}>Owner</th>
                   <th class={tableHead()}>Plan</th>
                   <th class={tableHead()}>State</th>
-                  <th class={tableHead()}>Last deploy</th>
                   <th class={tableHead()}>Created</th>
                   <th class={tableHead()}>Actions</th>
                 </tr>
@@ -365,17 +365,20 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
                       <span class={x(ui.truncate)}>{row.owner_email}</span>
                     </td>
                     <td class={tableCell()}>
-                      <span class={row.plan === "pro" ? badge() : badge({ variant: "outline" })}>{row.plan}</span>
+                      <span class={row.plan === "pro" ? badge() : badge({ variant: "outline" })}>
+                        {row.plan}
+                      </span>
                     </td>
                     <td class={tableCell()}>
-                      <span class={row.moderation_state === "suspended" ? badge({ variant: "destructive" }) : badge({ variant: "outline" })}>{row.moderation_state}</span>
-                    </td>
-                    <td class={tableCell()} title={row.last_deploy?.sha ?? "never deployed"}>
-                      {row.last_deploy === null ? (
-                        <span class={x(ui.opacity60)}>never</span>
-                      ) : (
-                        `${row.last_deploy.status} · ${row.last_deploy.sha.slice(0, 8)}`
-                      )}
+                      <span
+                        class={
+                          row.moderation_state === "suspended"
+                            ? badge({ variant: "destructive" })
+                            : badge({ variant: "outline" })
+                        }
+                      >
+                        {row.moderation_state}
+                      </span>
                     </td>
                     <td class={tableCell()}>{when(row.created_at)}</td>
                     <td class={tableCell()}>
@@ -436,11 +439,21 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
         ) : null}
       </div>
       {pending() !== null ? (
-        <Dialog open={true} onOpenChange={(open) => { if (!open) pending.set(null); }}>
+        <Dialog
+          open={true}
+          onOpenChange={(open) => {
+            if (!open) pending.set(null);
+          }}
+        >
           <DialogBackdrop class={dialogBackdrop()} />
-          <DialogContent class={dialogContent({ size: "sm" })} aria-label={`Confirm ${pending()!.kind} ${pending()!.slug}`}>
+          <DialogContent
+            class={dialogContent({ size: "sm" })}
+            aria-label={`Confirm ${pending()!.kind} ${pending()!.slug}`}
+          >
             <DialogTitle class={dialogTitle()} title={`${pending()!.kind} ${pending()!.slug}`}>
-              {pending()!.kind === "suspend" ? `Suspend ${pending()!.slug}?` : `Delete ${pending()!.slug}?`}
+              {pending()!.kind === "suspend"
+                ? `Suspend ${pending()!.slug}?`
+                : `Delete ${pending()!.slug}?`}
             </DialogTitle>
             <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0, ui.opacity70)}>
               {pending()!.kind === "suspend"
@@ -471,7 +484,10 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
               </label>
             ) : null}
             {modalError() !== null ? (
-              <div class={`${alert({ variant: "destructive" })} ${x(ui.minW0, s.mt3)}`} role="alert">
+              <div
+                class={`${alert({ variant: "destructive" })} ${x(ui.minW0, s.mt3)}`}
+                role="alert"
+              >
                 <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>{modalError()}</span>
               </div>
             ) : null}
@@ -484,15 +500,14 @@ export function AdminAllAppsCard({ onOpenApp }: { onOpenApp: (slug: string) => v
                 Cancel
               </button>
               <button
-                class={button({ size: "sm", variant: pending()!.kind === "delete" ? "destructive" : "default" })}
+                class={button({
+                  size: "sm",
+                  variant: pending()!.kind === "delete" ? "destructive" : "default",
+                })}
                 disabled={busy()}
                 onclick={() => void runPending()}
               >
-                {busy()
-                  ? "Working…"
-                  : pending()!.kind === "suspend"
-                    ? "Suspend app"
-                    : "Delete app"}
+                {busy() ? "Working…" : pending()!.kind === "suspend" ? "Suspend app" : "Delete app"}
               </button>
             </div>
           </DialogContent>

@@ -32,6 +32,7 @@ function route(over: Partial<Route>): Route {
     acctab: "account",
     range: 24,
     sha: null,
+    deploy: null,
     codeTab: null,
     upgrade: false,
     db: "",
@@ -185,6 +186,20 @@ describe("range param", () => {
     expect(hrefFor(route({ app: "groceries", view: "overview", range: 24 }), { range: 720 })).toBe(
       "/console?app=groceries&t=overview&r=720",
     );
+  });
+});
+
+describe("deploy deep link", () => {
+  test("?deploy= rides the URL and survives a reload, defaulting to null", () => {
+    const href = hrefFor(route({ app: "groceries", view: "deploys" }), { deploy: "dep-9" });
+    expect(href).toBe("/console?app=groceries&t=deploys&r=24&deploy=dep-9");
+    stubSearch(new URL(href, "https://outer.now").search);
+    expect(readRoute()).toMatchObject({ app: "groceries", view: "deploys", deploy: "dep-9" });
+    expect(routeUrl(route({ app: "groceries", view: "deploys" }))).toBe(
+      "/console?app=groceries&t=deploys&r=24",
+    );
+    stubSearch("?app=groceries&t=deploys&r=24");
+    expect(readRoute().deploy).toBeNull();
   });
 });
 

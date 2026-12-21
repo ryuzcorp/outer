@@ -66,6 +66,10 @@ export interface Route {
   // The Code view's pinned version; null means the live sha. Other views
   // ignore it, and it survives view switches so Code keeps its place.
   sha: string | null;
+  // The Deploys view's deep-linked row (the `deploy_failed` alert mail
+  // links it): the view expands it on mount, then drops the param. Other
+  // views ignore it; it survives view switches the way `sha` does.
+  deploy: string | null;
   // The Code view's section; null means files. The Deploys "what changed"
   // link sets it so the diff shows immediately.
   codeTab: "files" | "changes" | null;
@@ -94,7 +98,11 @@ const D1_DEFAULTS: Pick<Route, "db" | "table" | "page" | "size" | "sort" | "f" |
 };
 
 export function toViewId(raw: string | null): ViewId {
-  if (VIEWS.some((v) => v.id === raw) || ACCOUNT_VIEWS.some((v) => v.id === raw) || DATA_VIEWS.some((v) => v.id === raw)) {
+  if (
+    VIEWS.some((v) => v.id === raw) ||
+    ACCOUNT_VIEWS.some((v) => v.id === raw) ||
+    DATA_VIEWS.some((v) => v.id === raw)
+  ) {
     return raw as ViewId;
   }
   return "overview";
@@ -161,7 +169,6 @@ export function linkTo(e: Event, go: () => void): void {
   go();
 }
 
-
 export function toRange(raw: string | null): number {
   const hours = Number(raw);
   return RANGES.some((r) => r.hours === hours) ? hours : 24;
@@ -169,7 +176,17 @@ export function toRange(raw: string | null): number {
 
 export function readRoute(): Route {
   if (typeof window === "undefined") {
-    return { app: null, view: "overview", acctab: "account", range: 24, sha: null, codeTab: null, upgrade: false, ...D1_DEFAULTS };
+    return {
+      app: null,
+      view: "overview",
+      acctab: "account",
+      range: 24,
+      sha: null,
+      deploy: null,
+      codeTab: null,
+      upgrade: false,
+      ...D1_DEFAULTS,
+    };
   }
   const q = new URLSearchParams(window.location.search);
   const ct = q.get("ct");
@@ -183,15 +200,17 @@ export function readRoute(): Route {
     rawView === null || !Object.hasOwn(LEGACY_ACCOUNT_TABS, rawView)
       ? undefined
       : LEGACY_ACCOUNT_TABS[rawView];
-  const mapped = view === "account" || legacy === undefined
-    ? toAccountRoute(view)
-    : { view: "account" as const, acctab: legacy };
+  const mapped =
+    view === "account" || legacy === undefined
+      ? toAccountRoute(view)
+      : { view: "account" as const, acctab: legacy };
   return {
     app: q.get("app"),
     view: mapped?.view ?? view,
     acctab: mapped?.acctab ?? toAcctab(q.get("acctab")),
     range: toRange(q.get("r")),
     sha: q.get("sha"),
+    deploy: q.get("deploy"),
     codeTab: ct === "changes" ? "changes" : ct === "files" ? "files" : null,
     upgrade: q.get("upgrade") === "1",
     db: q.get("db") ?? "",
@@ -217,6 +236,9 @@ export function routeUrl(route: Route): string {
   q.set("r", String(route.range));
   if (route.sha) {
     q.set("sha", route.sha);
+  }
+  if (route.deploy) {
+    q.set("deploy", route.deploy);
   }
   if (route.codeTab) {
     q.set("ct", route.codeTab);
@@ -246,11 +268,7 @@ export function promoCodeFromSearch(search: string): string {
 // rail (the backend serves foreign apps to admins and 404s truly-missing
 // slugs, so the shell loads and lets the backend decide); everyone else
 // only opens rail apps, so an unknown slug is a local 404 without a fetch.
-export function canOpenApp(
-  isAdmin: boolean,
-  ownSlugs: readonly string[],
-  slug: string,
-): boolean {
+export function canOpenApp(isAdmin: boolean, ownSlugs: readonly string[], slug: string): boolean {
   return isAdmin || ownSlugs.includes(slug);
 }
 
@@ -287,7 +305,6 @@ export type Panel<T> =
 
 export type { ActionEntry };
 
-
 export interface ActionsState {
   actions: ActionEntry[];
   next: string | null;
@@ -302,7 +319,15 @@ export type ActionsPanel =
 
 // Copy button (Noite's $lib/ui/copy-button, per-instance feedback). The
 // hover hint is a ui-sdk tooltip; the trigger keeps the accessible label.
-export function CopyButton({ value, label, class: klass }: { value: string; label: string; class?: string }) {
+export function CopyButton({
+  value,
+  label,
+  class: klass,
+}: {
+  value: string;
+  label: string;
+  class?: string;
+}) {
   const copied = atom(false);
   return (
     <Tooltip>
@@ -330,9 +355,7 @@ export function CopyButton({ value, label, class: klass }: { value: string; labe
       >
         {copied() ? <CheckIcon /> : <CopyIcon />}
       </TooltipTrigger>
-      <TooltipContent class={tooltipContent()}>
-        {copied() ? "Copied" : label}
-      </TooltipContent>
+      <TooltipContent class={tooltipContent()}>{copied() ? "Copied" : label}</TooltipContent>
     </Tooltip>
   );
 }

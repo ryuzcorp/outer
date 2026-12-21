@@ -29,7 +29,6 @@ function deploy(sha: string, status: string): ConsoleDeploy {
     deploy_id: `deploy-${sha}`,
     sha,
     status,
-    findings_count: 0,
     created_at: 0,
   };
 }
