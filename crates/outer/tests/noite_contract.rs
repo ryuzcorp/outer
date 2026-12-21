@@ -1966,7 +1966,18 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
     }
 
     // A stale blob pin is a coded blob_conflict (raw POST: the adapter's
-    // materializer would refuse it locally first).
+    // materializer would refuse it locally first). The pin is the file's
+    // real blob with one hex digit flipped: a pin of zeros is not an
+    // "expect absent" sentinel, an absent file conflicts too.
+    let real_blob = client
+        .read_file(&project, Some(&advanced), "index.html", "contract:read")
+        .await
+        .expect("read of the advanced tip failed")
+        .blob;
+    let mut stale_pin = real_blob.clone().into_bytes();
+    let last = stale_pin.len() - 1;
+    stale_pin[last] = if stale_pin[last] == b'0' { b'1' } else { b'0' };
+    let stale_pin = String::from_utf8(stale_pin).expect("hex stays utf8");
     let grant = client
         .mint_grant(&project, &["project:deploy"], "contract:pin")
         .await
@@ -1983,7 +1994,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
             "author": {"name": "contract", "email": "contract@outer.now"},
             "parent": advanced,
             "puts": [{"path": "index.html", "content": "<h1>x</h1>\n",
-                      "expectBlob": "0".repeat(40)}],
+                      "expectBlob": stale_pin}],
             "idempotencyKey": format!("outer-ci-pin-{slug}"),
         }))
         .send()
@@ -2015,13 +2026,13 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
     assert_eq!(
         body.pointer("/details/expected")
             .and_then(serde_json::Value::as_str),
-        Some("0000000000000000000000000000000000000000"),
+        Some(stale_pin.as_str()),
         "blob details must name the expected blob: {body}"
     );
-    assert!(
+    assert_eq!(
         body.pointer("/details/current")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|current| current.len() == 40),
+            .and_then(serde_json::Value::as_str),
+        Some(real_blob.as_str()),
         "blob details must name the current blob: {body}"
     );
 
