@@ -1968,11 +1968,6 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
 /// Server-side edit ops (spec §4.6): exact edits, line edits, inserts and
 /// patches apply against the base tree, and a failing exact edit refuses
 /// with a typed `edit_mismatch`.
-///
-/// Beta-gated: the probe edit below fails with a typed mismatch only on a
-/// server that owns edit semantics. Anything else (an unknown-op refusal
-/// from an older server) skips cleanly, so the suite stays green while
-/// the rollout propagates.
 #[tokio::test]
 #[ignore]
 async fn commit_ops_apply_and_mismatch_round_trip() {
@@ -2036,10 +2031,7 @@ async fn commit_ops_apply_and_mismatch_round_trip() {
         }
     };
 
-    // Capability probe: an edit that matches nothing. A server that owns
-    // edit semantics refuses with a typed mismatch. Anything else — an
-    // older server refusing the unknown op, or one that ignores it and
-    // lands the commit — means this server predates ops, so skip.
+    // An edit that matches nothing refuses with a typed mismatch.
     let probe = client
         .commit_direct(
             &project,
@@ -2064,17 +2056,9 @@ async fn commit_ops_apply_and_mismatch_round_trip() {
     let mismatches = match probe {
         Err(PlatformError::Commit(err)) => match *err {
             outer::platform::commit::CommitError::EditMismatches(mismatches) => mismatches,
-            other => {
-                eprintln!("probe refusal is not a mismatch ({other}): skipping");
-                client.delete_project(&project).await.ok();
-                return;
-            }
+            other => panic!("zero-match edit must refuse with a mismatch, got {other}"),
         },
-        outcome => {
-            eprintln!("probe edit did not mismatch ({outcome:?}): skipping");
-            client.delete_project(&project).await.ok();
-            return;
-        }
+        outcome => panic!("zero-match edit must refuse with a mismatch, got {outcome:?}"),
     };
     assert_eq!(mismatches.0.len(), 1, "one probe edit must fail once");
     assert_eq!(mismatches.0[0].matches, 0);
