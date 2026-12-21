@@ -715,6 +715,253 @@ async fn reads_tree_file_search_history_detail_diff_round_trip() {
         "diff must request two-dot mode"
     );
 
+    // Line-count budgets and search options pass through to the server. A
+    // fourth commit adds a binary file and a generated bundle carrying the
+    // same query term. Binary rides base64 puts (text puts refuse NUL
+    // content); files past the 256 KB commit cap refuse at commit time,
+    // so the tree cap path has no live probe.
+    post_seed_commit(
+        &client,
+        &project,
+        &format!("{slug}-4"),
+        "seed caps probe",
+        serde_json::json!({"puts": [
+            {"path": "bin.dat", "contentBase64": "YQBiCg=="},
+            {"path": "dist/bundle.js", "content": "console.log(\"hello world\");\n"},
+        ]}),
+    )
+    .await;
+    let capped = client
+        .read_tree(&project, None, None, "contract:read")
+        .await
+        .expect("capped read_tree failed");
+    let capped_entry = |path: &str| {
+        capped
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path} missing from the tip tree"))
+    };
+    let bin = capped_entry("bin.dat");
+    assert_eq!(bin.lines, None, "binary reports no line count");
+    let binfile = client
+        .read_file(&project, None, "bin.dat", "contract:read")
+        .await
+        .expect("binary read_file failed");
+    assert!(binfile.binary, "binary content flags binary");
+
+    // The generated bundle stays out of default search but answers when
+    // the gate opens; regex, whole words, case folding and path globs
+    // reach the server unchanged.
+    let plain = client
+        .search(
+            &project,
+            None,
+            "hello world",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("plain search failed");
+    assert!(
+        plain
+            .hits
+            .iter()
+            .any(|h| h.path == "pages/index.tsx" && h.line == 2),
+        "the tip still carries the seeded line"
+    );
+    assert!(
+        plain.hits.iter().all(|h| h.path != "dist/bundle.js"),
+        "generated files stay out by default: {:?}",
+        plain.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+    let generated = client
+        .search(
+            &project,
+            None,
+            "hello world",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: true,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("generated search failed");
+    assert!(
+        generated.hits.iter().any(|h| h.path == "dist/bundle.js"),
+        "include_generated opts back in: {:?}",
+        generated.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+    let regexed = client
+        .search(
+            &project,
+            None,
+            "hell. world",
+            &SearchOptions {
+                regex: true,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("regex search failed");
+    assert!(
+        regexed
+            .hits
+            .iter()
+            .any(|h| h.path == "pages/index.tsx" && h.line == 2),
+        "regex reaches the server"
+    );
+    let worded = client
+        .search(
+            &project,
+            None,
+            "hell",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: true,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("word search failed");
+    assert!(
+        worded.hits.is_empty(),
+        "whole words must not match inside hello: {:?}",
+        worded.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+    let folded = client
+        .search(
+            &project,
+            None,
+            "HELLO WORLD",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: true,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("case-insensitive search failed");
+    assert!(
+        folded
+            .hits
+            .iter()
+            .any(|h| h.path == "pages/index.tsx" && h.line == 2),
+        "case folding reaches the server"
+    );
+    let globbed = client
+        .search(
+            &project,
+            None,
+            "hello world",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: vec!["pages/*.tsx".to_string()],
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await
+        .expect("glob search failed");
+    assert!(
+        !globbed.hits.is_empty() && globbed.hits.iter().all(|h| h.path.starts_with("pages/")),
+        "path globs narrow the search: {:?}",
+        globbed.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+
+    // Shape validation is the server's: an uncompilable regex and a `..`
+    // glob both refuse with a 400.
+    let bad_regex = client
+        .search(
+            &project,
+            None,
+            "(unclosed",
+            &SearchOptions {
+                regex: true,
+                case_insensitive: false,
+                word: false,
+                paths: Vec::new(),
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await;
+    match bad_regex {
+        Err(PlatformError::Api {
+            status: 400,
+            message,
+            ..
+        }) => assert!(
+            message.contains("regular expression"),
+            "the refusal names the regex: {message}"
+        ),
+        other => panic!("an uncompilable regex must refuse with a 400, got: {other:?}"),
+    }
+    let bad_glob = client
+        .search(
+            &project,
+            None,
+            "hello world",
+            &SearchOptions {
+                regex: false,
+                case_insensitive: false,
+                word: false,
+                paths: vec!["../x".to_string()],
+                include_generated: false,
+                context: 0,
+                limit: 200,
+            },
+            "contract:read",
+        )
+        .await;
+    match bad_glob {
+        Err(PlatformError::Api {
+            status: 400,
+            message,
+            ..
+        }) => assert_eq!(
+            message, "Invalid request",
+            "the `..` glob refusal message is the server's exact wording"
+        ),
+        other => panic!("a `..` glob must refuse with a 400, got: {other:?}"),
+    }
+
     client.delete_project(&project).await.ok();
 }
 
@@ -1078,6 +1325,43 @@ async fn data_round_trip_on_a_deployed_project() {
         })
         .collect();
     assert_eq!(keys.len(), 1, "expected exactly the snapshot row");
+    // Sort and search ride the same rows endpoint: both probe rows match
+    // "snapshot", newest id first.
+    let ordered = data::d1_rows(
+        &client,
+        &project,
+        "demo",
+        "outer_contract_probe",
+        &data::D1RowsQuery {
+            page: 0,
+            page_size: 10,
+            sort: Some(data::D1SortQuery {
+                column: "id".to_string(),
+                desc: true,
+            }),
+            filters: Vec::new(),
+            search: "snapshot".to_string(),
+        },
+        label,
+    )
+    .await
+    .expect("sorted rows failed");
+    assert_eq!(ordered.total, 2, "both probe rows match the search");
+    let note_column = ordered
+        .columns
+        .iter()
+        .position(|c| c == "note")
+        .expect("note column");
+    let ordered_notes: Vec<String> = ordered
+        .rows
+        .iter()
+        .map(|row| row[note_column].clone().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        ordered_notes,
+        vec!["after-snapshot".to_string(), "before-snapshot".to_string()],
+        "sort desc puts the later insert first"
+    );
     let deleted = data::d1_delete_rows(
         &client,
         &project,
@@ -1644,7 +1928,8 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         "exactly one attempt must drive the seed sha"
     );
 
-    // Advance main, then replay a stale base: a coded tip_moved conflict.
+    // Advance main, then replay a stale base: a typed tip_moved refusal
+    // naming the current tip.
     let advanced = client
         .commit_direct(
             &project,
@@ -1672,10 +1957,13 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         )
         .await
         .expect_err("a stale CAS base must conflict");
-    assert!(
-        matches!(&conflict, PlatformError::Conflict { code, .. } if code == "tip_moved"),
-        "a stale base must answer tip_moved, got: {conflict}"
-    );
+    match &conflict {
+        PlatformError::Commit(err) => assert!(
+            matches!(&**err, outer::platform::commit::CommitError::Conflict { current_sha } if *current_sha == advanced),
+            "a stale base must name the current tip, got: {conflict}"
+        ),
+        other => panic!("a stale base must refuse with a typed conflict, got: {other}"),
+    }
 
     // A stale blob pin is a coded blob_conflict (raw POST: the adapter's
     // materializer would refuse it locally first).
@@ -1711,6 +1999,30 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         body.get("code").and_then(serde_json::Value::as_str),
         Some("blob_conflict"),
         "a stale blob pin must code blob_conflict: {body}"
+    );
+    assert_eq!(
+        body.pointer("/details/kind")
+            .and_then(serde_json::Value::as_str),
+        Some("blob_conflict"),
+        "a stale blob pin must carry typed details: {body}"
+    );
+    assert_eq!(
+        body.pointer("/details/path")
+            .and_then(serde_json::Value::as_str),
+        Some("index.html"),
+        "blob details must name the path: {body}"
+    );
+    assert_eq!(
+        body.pointer("/details/expected")
+            .and_then(serde_json::Value::as_str),
+        Some("0000000000000000000000000000000000000000"),
+        "blob details must name the expected blob: {body}"
+    );
+    assert!(
+        body.pointer("/details/current")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|current| current.len() == 40),
+        "blob details must name the current blob: {body}"
     );
 
     // Idempotency replays an identical request: the same direct commit
@@ -1886,6 +2198,41 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         .await
         .expect("a repeat preview delete must read as done");
 
+    // A promote against a stale parent refuses with typed `tip_moved`
+    // naming the current main tip. Move main first, then promote the
+    // draft against the old tip.
+    let bumped = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "bump before promote",
+                Some(patch_base.clone()),
+                "<h1>bumped</h1>\n",
+                &format!("outer-ci-bump-{slug}"),
+            ),
+            "contract:bump",
+        )
+        .await
+        .expect("bump commit failed")
+        .sha;
+    let stale = client
+        .promote(
+            &project,
+            &draft,
+            Some(&patch_base),
+            &format!("outer-ci-promote-stale-{slug}"),
+            "contract:ship",
+        )
+        .await
+        .expect_err("a stale promote parent must conflict");
+    match &stale {
+        PlatformError::Commit(err) => assert!(
+            matches!(&**err, outer::platform::commit::CommitError::Conflict { current_sha } if *current_sha == bumped),
+            "a stale promote must name the current tip, got: {stale}"
+        ),
+        other => panic!("a stale promote must refuse with a typed conflict, got: {other}"),
+    }
+
     // Promote moves main, and Noite's normal deploy path deploys the moved
     // tip by itself: wait for that automatic attempt and let it settle.
     // The ship path must then join that finished attempt — that is the
@@ -1895,7 +2242,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         .promote(
             &project,
             &draft,
-            Some(&patch_base),
+            Some(&bumped),
             &format!("outer-ci-promote-{slug}"),
             "contract:ship",
         )

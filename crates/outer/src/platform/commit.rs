@@ -3,6 +3,8 @@
 //! refused. Noite applies the ops server-side; the error texts stay
 //! byte-identical so agents read the same refusals with no local engine.
 
+use serde::Deserialize;
+
 /// Most files one commit may write or edit, so a folder of uploads fits.
 /// Line-anchored edits and inserts count here too; a `patch` touches at most
 /// this many files.
@@ -260,7 +262,11 @@ pub enum CommitError {
 /// One exact-match edit that failed: its index into the request's `edits`,
 /// the match count (0, or more than 1 without `replace_all`), and — for
 /// zero matches — the file region the `old` text most resembles.
-#[derive(Debug, Clone)]
+///
+/// The shape mirrors Noite's `details.failures` entries, so the adapter
+/// deserialises them directly instead of mapping a mirror struct.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EditFailure {
     /// Index into the request's `edits` array (0-based).
     pub index: usize,
@@ -269,13 +275,18 @@ pub struct EditFailure {
     /// How many times `old` occurred in the base file.
     pub matches: usize,
     /// The best-matching window, for zero matches only.
+    #[serde(default)]
     pub closest: Option<ClosestRegion>,
 }
 
 /// The file window a zero-match edit most resembles: 1-based inclusive
 /// line numbers with the window rendered as numbered text (at most
 /// [`MAX_CLOSEST_LINES`] lines, in `read_files` numbering).
-#[derive(Debug, Clone)]
+///
+/// The shape mirrors Noite's `details` closest window, so the adapter
+/// deserialises it directly.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClosestRegion {
     /// First line of the window (1-based).
     pub start_line: u64,

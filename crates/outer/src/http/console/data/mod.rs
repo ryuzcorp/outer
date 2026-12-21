@@ -266,12 +266,14 @@ mod tests {
     }
 
     /// Stub-backed state: guard and allowlist paths run fully against the
-    /// hosted Noite stub.
+    /// hosted Noite stub. The stub rides along for per-test scripted
+    /// replies (D1/R2/DO engines are the server's, covered live).
     async fn test_state() -> (
         axum::Router,
         sqlx::SqlitePool,
         tempfile::TempDir,
         crate::store::Store,
+        std::sync::Arc<crate::platform::noite_stub::StubState>,
     ) {
         let pool = test_pool().await;
         let (config, _) = test_config();
@@ -284,13 +286,8 @@ mod tests {
         // Owned by the caller through the tuple: the dir lives exactly as
         // long as the test instead of being leaked.
         let data_dir = tempfile::tempdir().unwrap();
-        // The hosted project's Durable Object classes the DO panel lists.
-        if let Some(stub) =
-            crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
-        {
-            stub.seed_do_class("h-groceries", "Counter").await;
-            stub.seed_do_class("h-groceries", "RateLimiter").await;
-        }
+        let stub = crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
+            .expect("test stub");
         let missing = std::path::Path::new("/nonexistent-site");
         let app = crate::http::router(crate::http::AppState {
             pool: pool.clone(),
@@ -300,7 +297,7 @@ mod tests {
             site: crate::http::site::SiteDir::new(missing),
             legal: crate::http::legal::LegalDir::missing(),
         });
-        (app, pool, data_dir, store)
+        (app, pool, data_dir, store, stub)
     }
 
     async fn seed_app(pool: &sqlx::SqlitePool, owner: &str, slug: &str, now: i64) {
@@ -344,7 +341,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_endpoints_need_session_and_same_origin() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;
@@ -373,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn data_endpoints_hide_foreign_apps() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "bob@example.com", "bakery", now).await;
@@ -392,7 +389,7 @@ mod tests {
     }
     #[tokio::test]
     async fn data_panels_stay_owner_only_for_collaborators() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         // Collaborators count only while the owner is Pro (spec §7.4): the
@@ -450,9 +447,18 @@ mod tests {
 
     #[tokio::test]
     async fn r2_put_and_delete_audit_console_rows() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, stub) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // The delete count is scripted (KV semantics are the server's,
+        // covered live); the test asserts auditing and the put echo.
+        stub.script(
+            "POST",
+            "r2-delete",
+            200,
+            serde_json::json!({"ok": true, "deleted": 1}),
+        )
+        .await;
         let cookie = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
             &app,
@@ -496,7 +502,7 @@ mod tests {
     /// never arms an intent and never writes an audit row or object.
     #[tokio::test]
     async fn a_disconnect_before_admission_starts_nothing() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;
@@ -537,9 +543,18 @@ mod tests {
 
     #[tokio::test]
     async fn do_classes_list_and_unknown_class_is_400() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, stub) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
+        // Scripted classes (listing is the server's, covered live);
+        // unknown classes 404 without a script.
+        stub.script(
+            "GET",
+            "do-classes",
+            200,
+            serde_json::json!({"classes": ["Counter", "RateLimiter"]}),
+        )
+        .await;
         let cookie = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
             &app,
@@ -584,7 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn do_probe_is_best_effort_null() {
-        let (app, pool, _, _) = test_state().await;
+        let (app, pool, _, _, _) = test_state().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         let cookie = login(&pool, "ana@example.com").await;

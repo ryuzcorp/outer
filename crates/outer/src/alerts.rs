@@ -1566,26 +1566,37 @@ mod tests {
         (stub, client)
     }
 
-    async fn seed_hosted_issue(
+    /// One wire issue in the stub's overview shape.
+    fn wire_issue(fp: &str, message: &str, count: i64, first_ms: i64) -> serde_json::Value {
+        serde_json::json!({
+            "fingerprint": fp,
+            "message": message,
+            "culprit": "at handler (x:1:2)",
+            "source": "server",
+            "count": count,
+            "firstSeenUs": first_ms * 1000,
+            "lastSeenUs": first_ms * 1000,
+            "status": "open",
+            "regressed": false,
+            "statusAtUs": null,
+        })
+    }
+
+    /// One scripted error group for the sweep (grouping is the server's,
+    /// covered live).
+    async fn script_overview(
         state: &crate::platform::noite_stub::StubState,
-        project: &str,
-        fp: &str,
-        message: &str,
-        count: i64,
-        first_ms: i64,
+        issues: Vec<serde_json::Value>,
     ) {
         state
-            .seed_issue(
-                project,
+            .script(
+                "GET",
+                "errors",
+                200,
                 serde_json::json!({
-                    "fingerprint": fp,
-                    "message": message,
-                    "culprit": "at handler (x:1:2)",
-                    "source": "server",
-                    "count": count,
-                    "firstSeenUs": first_ms * 1000,
-                    "lastSeenUs": first_ms * 1000,
-                    "status": "open",
+                    "issues": issues,
+                    "counts": {"open": 1, "resolved": 0, "ignored": 0},
+                    "s5xxLastHour": 0,
                 }),
             )
             .await;
@@ -1843,13 +1854,12 @@ mod tests {
         let now = 100_000_000;
         let issuer = "http://outer.localhost:8080";
         let (stub, client) = stub_client().await;
-        seed_hosted_issue(
+        // The sweep reads apps in slug order (blog, then shop): one
+        // script per app. Blog is quiet; shop bursts.
+        script_overview(&stub.state, vec![]).await;
+        script_overview(
             &stub.state,
-            "h-shop",
-            "fp1",
-            "Error: kaboom",
-            12,
-            now - 60_000,
+            vec![wire_issue("fp1", "Error: kaboom", 12, now - 60_000)],
         )
         .await;
 
@@ -1879,13 +1889,15 @@ mod tests {
         // burst still sends while shop is inside its 6 h window. (The
         // capture map is keyed by recipient, so the blog mail overwrites
         // shop's there; the ledger rows are the per-app truth.)
-        seed_hosted_issue(
+        // Sweep order is slug order (blog, then shop): one script each.
+        script_overview(
             &stub.state,
-            "h-blog",
-            "fp-b",
-            "Error: kaboom",
-            12,
-            now + 60_000,
+            vec![wire_issue("fp1", "Error: kaboom", 12, now - 60_000)],
+        )
+        .await;
+        script_overview(
+            &stub.state,
+            vec![wire_issue("fp-b", "Error: kaboom", 12, now + 60_000)],
         )
         .await;
         check_error_spikes(&ctx, Some(&client), now + 120_000).await;
@@ -1897,15 +1909,13 @@ mod tests {
         assert_eq!(spike_sends(&pool, "app1").await, 1, "shop still debounced");
         assert_eq!(spike_sends(&pool, "app2").await, 1);
 
-        // Past the 6 h debounce a fresh burst on shop sends again.
+        // Past the 6 h debounce a fresh burst on shop sends again (blog,
+        // first in slug order, stays quiet).
         let later = now + SPIKE_DEBOUNCE_MS + 60_000;
-        seed_hosted_issue(
+        script_overview(&stub.state, vec![]).await;
+        script_overview(
             &stub.state,
-            "h-shop",
-            "fp3",
-            "Error: again",
-            12,
-            later - 60_000,
+            vec![wire_issue("fp3", "Error: again", 12, later - 60_000)],
         )
         .await;
         check_error_spikes(&ctx, Some(&client), later).await;
@@ -1924,27 +1934,27 @@ mod tests {
         seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
         let now = 100_000_000;
         let (stub, client) = stub_client().await;
-        seed_hosted_issue(
+        // One group: the stale fingerprint plus two fresh ones sharing a
+        // message.
+        script_overview(
             &stub.state,
-            "h-shop",
-            "old",
-            "Error: kaboom",
-            4,
-            now - 2 * 86_400_000,
+            vec![
+                wire_issue("old", "Error: kaboom", 4, now - 2 * 86_400_000),
+                wire_issue(
+                    "fp-abc-123",
+                    "TypeError: Cannot read properties of null",
+                    1,
+                    now - 60_000,
+                ),
+                wire_issue(
+                    "fp-def-456",
+                    "TypeError: Cannot read properties of null",
+                    1,
+                    now - 60_000,
+                ),
+            ],
         )
         .await;
-        // Two fresh fingerprints, one message: named once, never hashed.
-        for fp in ["fp-abc-123", "fp-def-456"] {
-            seed_hosted_issue(
-                &stub.state,
-                "h-shop",
-                fp,
-                "TypeError: Cannot read properties of null",
-                1,
-                now - 60_000,
-            )
-            .await;
-        }
 
         let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");
         check_error_spikes(&ctx, Some(&client), now).await;
@@ -1986,13 +1996,9 @@ mod tests {
         seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
         let now = 100_000_000;
         let (stub, client) = stub_client().await;
-        seed_hosted_issue(
+        script_overview(
             &stub.state,
-            "h-shop",
-            "fp1",
-            "Error: kaboom",
-            12,
-            now - 60_000,
+            vec![wire_issue("fp1", "Error: kaboom", 12, now - 60_000)],
         )
         .await;
 
@@ -2016,22 +2022,15 @@ mod tests {
         seed_app_row(&pool, "app2", "blog", "u2", "noite", Some("h-blog")).await;
         let now = 100_000_000;
         let (stub, client) = stub_client().await;
-        seed_hosted_issue(
+        // Insertion order (shop, blog): one script each.
+        script_overview(
             &stub.state,
-            "h-shop",
-            "fp1",
-            "Error: kaboom",
-            12,
-            now - 60_000,
+            vec![wire_issue("fp1", "Error: kaboom", 12, now - 60_000)],
         )
         .await;
-        seed_hosted_issue(
+        script_overview(
             &stub.state,
-            "h-blog",
-            "fp2",
-            "Error: kaboom",
-            12,
-            now - 60_000,
+            vec![wire_issue("fp2", "Error: kaboom", 12, now - 60_000)],
         )
         .await;
 
@@ -2056,13 +2055,9 @@ mod tests {
         seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
         let now = 100_000_000;
         let (stub, client) = stub_client().await;
-        seed_hosted_issue(
+        script_overview(
             &stub.state,
-            "h-shop",
-            "fp1",
-            "Error: kaboom",
-            12,
-            now - 60_000,
+            vec![wire_issue("fp1", "Error: kaboom", 12, now - 60_000)],
         )
         .await;
 
@@ -2086,13 +2081,9 @@ mod tests {
         seed_app_row(&pool, "app1", "shop", "u1", "noite", Some("h-shop")).await;
         let now = 100_000_000;
         let (stub, client) = stub_client().await;
-        seed_hosted_issue(
+        script_overview(
             &stub.state,
-            "h-shop",
-            "fp1",
-            "Error: kaboom",
-            12,
-            now - 60_000,
+            vec![wire_issue("fp1", "Error: kaboom", 12, now - 60_000)],
         )
         .await;
         let ctx = ctx(&pool, &config.email, "http://outer.localhost:8080");

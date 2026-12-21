@@ -718,7 +718,14 @@ mod tests {
         (format!("__Host-outer_sid={session}"), c1, c2)
     }
 
-    async fn harness() -> (Router, SqlitePool, String, String, String) {
+    async fn harness() -> (
+        Router,
+        SqlitePool,
+        String,
+        String,
+        String,
+        std::sync::Arc<crate::platform::noite_stub::StubState>,
+    ) {
         let (config, _codes) = test_config();
         let pool = test_pool().await;
         let auth = AuthState {
@@ -736,12 +743,15 @@ mod tests {
             legal: crate::http::legal::LegalDir::missing(),
         });
         let (cookie, c1, c2) = seed(&pool, &mcp, &config).await;
-        (app, pool, cookie, c1, c2)
+        let stub =
+            crate::platform::noite_stub::lookup(mcp.noite.as_ref().expect("test stub").api_base())
+                .expect("test stub");
+        (app, pool, cookie, c1, c2, stub)
     }
 
     #[tokio::test]
     async fn tree_defaults_to_live_and_lists_sizes() {
-        let (app, _, cookie, _, c2) = harness().await;
+        let (app, _, cookie, _, c2, _) = harness().await;
         let (status, body) = send(
             &app,
             authed("/api/console/apps/groceries/code/tree", &cookie),
@@ -759,7 +769,7 @@ mod tests {
 
     #[tokio::test]
     async fn tree_version_picker_and_prefix() {
-        let (app, _, cookie, c1, _) = harness().await;
+        let (app, _, cookie, c1, _, _) = harness().await;
         let (status, body) = send(
             &app,
             authed(
@@ -812,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_text_binary_oversized_and_missing() {
-        let (app, _, cookie, c1, c2) = harness().await;
+        let (app, _, cookie, c1, c2, _) = harness().await;
         let (status, body) = send(
             &app,
             authed(
@@ -897,7 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_lists_commits_with_messages() {
-        let (app, _, cookie, c1, c2) = harness().await;
+        let (app, _, cookie, c1, c2, _) = harness().await;
         let (status, body) = send(
             &app,
             authed("/api/console/apps/groceries/code/history", &cookie),
@@ -934,7 +944,39 @@ mod tests {
 
     #[tokio::test]
     async fn diff_reports_stats_and_patch() {
-        let (app, _, cookie, c1, c2) = harness().await;
+        let (app, _, cookie, c1, c2, stub) = harness().await;
+        // Files+patch are scripted (diff generation is the server's,
+        // covered live): the test asserts the console's stats, parent
+        // and patch mapping.
+        let files = serde_json::json!([
+            {"path": "pages/about.tsx", "status": "added", "additions": 10, "deletions": 0},
+            {"path": "README.md", "status": "deleted", "additions": 0, "deletions": 3},
+            {"path": "notes/todo.txt", "status": "modified", "additions": 1, "deletions": 0},
+        ]);
+        let patch = "diff --git a/notes/todo.txt b/notes/todo.txt\n--- a/notes/todo.txt\n+++ b/notes/todo.txt\n@@ -1,2 +1,3 @@\n milk\n eggs\n+bread\n";
+        stub.script(
+            "GET",
+            "commit-detail",
+            200,
+            serde_json::json!({"files": files, "patch": patch}),
+        )
+        .await;
+        stub.script(
+            "GET",
+            "commit-detail",
+            200,
+            serde_json::json!({
+                "files": [
+                    {"path": "README.md", "status": "added", "additions": 1, "deletions": 0},
+                    {"path": "pages/index.tsx", "status": "added", "additions": 5, "deletions": 0},
+                    {"path": "pages/about.tsx", "status": "added", "additions": 10, "deletions": 0},
+                    {"path": "notes/todo.txt", "status": "added", "additions": 2, "deletions": 0},
+                    {"path": "AGENTS.md", "status": "added", "additions": 3, "deletions": 0},
+                ],
+                "patch": "root",
+            }),
+        )
+        .await;
         let (status, body) = send(
             &app,
             authed(
@@ -988,7 +1030,30 @@ mod tests {
 
     #[tokio::test]
     async fn compare_matches_diff_and_empty_matches_itself() {
-        let (app, _, cookie, c1, c2) = harness().await;
+        let (app, _, cookie, c1, c2, stub) = harness().await;
+        // Files+patch are scripted (diff generation is the server's,
+        // covered live): the test asserts the console's compare mapping.
+        stub.script(
+            "GET",
+            "diff",
+            200,
+            serde_json::json!({
+                "files": [
+                    {"path": "pages/about.tsx", "status": "added", "additions": 10, "deletions": 0},
+                    {"path": "README.md", "status": "deleted", "additions": 0, "deletions": 3},
+                    {"path": "notes/todo.txt", "status": "modified", "additions": 1, "deletions": 0},
+                ],
+                "patch": "bread",
+            }),
+        )
+        .await;
+        stub.script(
+            "GET",
+            "diff",
+            200,
+            serde_json::json!({"files": [], "patch": ""}),
+        )
+        .await;
         let (status, body) = send(
             &app,
             authed(
@@ -1026,7 +1091,7 @@ mod tests {
 
     #[tokio::test]
     async fn code_scoping_matches_the_app_endpoints() {
-        let (app, pool, cookie, _, _) = harness().await;
+        let (app, pool, cookie, _, _, _) = harness().await;
         // A stranger's slug answers 404 exactly like a missing one.
         let now = crate::auth::now_ms();
         sqlx::query(
@@ -1065,7 +1130,7 @@ mod tests {
 
     #[tokio::test]
     async fn code_reads_admit_collaborators() {
-        let (app, pool, _, _, c2) = harness().await;
+        let (app, pool, _, _, c2, _) = harness().await;
         // Collaborators count only while the owner is Pro (spec §7.4).
         sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
             .execute(&pool)

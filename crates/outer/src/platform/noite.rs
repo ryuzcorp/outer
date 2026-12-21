@@ -687,19 +687,18 @@ fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
 /// Sustained send rate per gated bucket: under the 60/min gates Noite
 /// enforces on grant mint, commit mutation and build admission
 /// (`GRANT_MINT_LIMITER`, `COMMIT_MUTATION_LIMITER`, `BUILD_ADMISSION_LIMITER`:
-/// 60 requests per 60 s window). Since beta.24 the commit-mutation and
-/// build-admission limiters key by principal *and* project, while
-/// grant-mint stays per principal — so Outer mirrors that: one bucket per
-/// (class, project) for commits and builds, one global bucket for grants.
-/// Reads and other ungated routes never queue behind a spent budget, and
-/// one project's spent bucket never slows another project.
+/// 60 requests per 60 s window). Since beta.29 every limiter keys by
+/// principal *and* project — so Outer mirrors that: one bucket per
+/// (class, project) for grants, commits and builds. Reads and other
+/// ungated routes never queue behind a spent budget, and one project's
+/// spent bucket never slows another project.
 const SEND_REFILL_PER_SEC: f64 = 0.9;
 /// Burst a quiet bucket may spend at once; sustained traffic then paces at
 /// [`SEND_REFILL_PER_SEC`].
 const SEND_BURST: u32 = 20;
-/// Cap on per-project buckets (commits and builds): one stray project id
-/// per request cannot grow the map without bound. Breaching it evicts the
-/// stalest idle bucket; a live 429 pause is never evicted for an idle one.
+/// Cap on per-project buckets: one stray project id per request cannot
+/// grow the map without bound. Breaching it evicts the stalest idle
+/// bucket; a live 429 pause is never evicted for an idle one.
 const SEND_MAX_PROJECT_BUCKETS: usize = 512;
 /// Idle buckets older than this are pruned when a new project bucket
 /// arrives: a project quiet this long re-enters with a full burst, which
@@ -716,7 +715,10 @@ const SEND_DEFAULT_PAUSE: Duration = Duration::from_secs(2);
 /// reads would trade real latency for no server budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum GateClass {
-    /// `POST /api/v1/grants` (`grant-mint:{principal}`, 60/min, global).
+    /// `POST /api/v1/grants`
+    /// (`grant-mint:{principal}:{project}`, 60/min per project). The
+    /// project rides in the POST body, so the mint call passes its key
+    /// explicitly; the path alone classifies nothing.
     Grants,
     /// `POST /api/v1/projects/{id}/commits` and `.../archives`
     /// (`commit-mutation:{principal}:{project}`, 60/min per project).
@@ -726,34 +728,35 @@ pub(crate) enum GateClass {
     Builds,
 }
 
-/// What one request draws from: its [`GateClass`] plus, for the
-/// per-project classes, the project id its route named. Grants carry no
-/// project: the mint limiter stays per principal.
+/// What one request draws from: its [`GateClass`] plus the project id it
+/// addresses. The route names the project for commits and builds; the
+/// mint call passes its own key explicitly (the project is body-only on
+/// `POST /api/v1/grants`), never by parsing JSON in the gate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GateKey {
     class: GateClass,
-    project: Option<String>,
+    project: String,
 }
 
 impl GateKey {
-    fn grants() -> Self {
+    fn grants(project: &str) -> Self {
         Self {
             class: GateClass::Grants,
-            project: None,
+            project: project.to_string(),
         }
     }
 
     fn commits(project: &str) -> Self {
         Self {
             class: GateClass::Commits,
-            project: Some(project.to_string()),
+            project: project.to_string(),
         }
     }
 
     fn builds(project: &str) -> Self {
         Self {
             class: GateClass::Builds,
-            project: Some(project.to_string()),
+            project: project.to_string(),
         }
     }
 }
@@ -769,17 +772,15 @@ impl GateClass {
     }
 
     /// The bucket one request draws from: its class plus the project id
-    /// the route names for the per-project classes. The id is the raw
-    /// path segment (project ids are URL-safe; decoding would alias the
-    /// same project under two spellings).
+    /// the route names. The id is the raw path segment (project ids are
+    /// URL-safe; decoding would alias the same project under two
+    /// spellings). `POST /api/v1/grants` classifies nothing: its project
+    /// rides in the body, so the mint call passes its key explicitly.
     fn route(method: &reqwest::Method, path: &str) -> Option<GateKey> {
         if *method != reqwest::Method::POST {
             return None;
         }
         let rest = path.strip_prefix("/api/v1/")?;
-        if rest == "grants" {
-            return Some(GateKey::grants());
-        }
         let after_projects = rest.strip_prefix("projects/")?;
         let slash = after_projects.find('/')?;
         let project = &after_projects[..slash];
@@ -829,20 +830,12 @@ impl NoiteSendGate {
     }
 
     fn with_limits(burst: u32, refill_per_sec: f64, max_project_buckets: usize) -> Self {
-        // Grants is global (beta.24 kept grant-mint per principal), so its
-        // bucket is pre-seeded; commits and builds arrive per project.
-        let mut buckets = HashMap::new();
-        buckets.insert(
-            GateKey::grants(),
-            ClassState {
-                tokens: burst as f64,
-                last: Instant::now(),
-                paused_until: None,
-            },
-        );
+        // Every bucket arrives per project (beta.29 keys grant-mint by
+        // principal and project too), so the map starts empty: the first
+        // send for a (class, project) opens its bucket full.
         Self {
             state: std::sync::Mutex::new(GateState {
-                buckets,
+                buckets: HashMap::new(),
                 global_pause: None,
             }),
             burst,
@@ -891,10 +884,10 @@ impl NoiteSendGate {
         }
     }
 
-    /// The bucket for `key`, creating a per-project one on first use. A
-    /// fresh bucket starts full: the server's window would have
-    /// replenished it while we were away. Creation prunes idle buckets
-    /// past [`SEND_BUCKET_IDLE_TTL`] and then, still over
+    /// The bucket for `key`, creating it on first use. A fresh bucket
+    /// starts full: the server's window would have replenished it while
+    /// we were away. Creation prunes idle buckets past
+    /// [`SEND_BUCKET_IDLE_TTL`] and then, still over
     /// [`SEND_MAX_PROJECT_BUCKETS`], evicts the stalest idle (never a
     /// live pause: a parked project keeps its pause).
     fn bucket<'a>(
@@ -919,34 +912,29 @@ impl NoiteSendGate {
 
     /// Drop idle buckets (no live pause, quiet past the TTL); if still
     /// over budget, evict the stalest idle one, preferring to keep every
-    /// live pause. Only called when a new per-project bucket arrives, so
-    /// the global grants bucket and hot projects are never touched.
+    /// live pause. Only called when a new bucket arrives, so hot buckets
+    /// are never touched.
     fn make_room(
         buckets: &mut HashMap<GateKey, ClassState>,
         max_project_buckets: usize,
         now: Instant,
     ) {
         let live = |entry: &ClassState| entry.paused_until.is_some_and(|until| now < until);
-        buckets.retain(|key, entry| {
-            key.project.is_none() || live(entry) || now - entry.last < SEND_BUCKET_IDLE_TTL
-        });
-        let mut projects = buckets.keys().filter(|k| k.project.is_some()).count();
-        while projects >= max_project_buckets {
+        buckets.retain(|_, entry| live(entry) || now - entry.last < SEND_BUCKET_IDLE_TTL);
+        while buckets.len() >= max_project_buckets {
             let victim = buckets
                 .iter()
-                .filter(|(key, entry)| key.project.is_some() && !live(entry))
+                .filter(|(_, entry)| !live(entry))
                 .min_by_key(|(_, entry)| entry.last)
                 .map(|(key, _)| key.clone())
                 .or_else(|| {
                     buckets
                         .iter()
-                        .filter(|(key, _)| key.project.is_some())
                         .min_by_key(|(_, entry)| entry.last)
                         .map(|(key, _)| key.clone())
                 });
             let Some(victim) = victim else { break };
             buckets.remove(&victim);
-            projects -= 1;
         }
     }
 
@@ -1035,20 +1023,23 @@ impl GatedClient {
             inner: self.inner.request(method, url),
             gate: self.gate.clone(),
             client: self.inner.clone(),
+            key: None,
         }
     }
 }
 
 /// A reqwest builder that draws from its route's bucket on `send`. The key
-/// comes from the request's own path ([`GateClass::route`]), never from
-/// the call site. Only the combinators the platform uses are forwarded;
-/// anything else goes through [`NoitePlatform::http`] on the raw client
-/// (tests and the unauthenticated presigned downloads, which are not
-/// Noite API traffic).
+/// comes from the request's own path ([`GateClass::route`]), or from an
+/// explicit [`Self::gate_key`] override when the path cannot name the
+/// project (`POST /api/v1/grants` carries it in the body). Only the
+/// combinators the platform uses are forwarded; anything else goes
+/// through [`NoitePlatform::http`] on the raw client (tests and the
+/// unauthenticated presigned downloads, which are not Noite API traffic).
 pub(crate) struct GatedRequestBuilder {
     inner: reqwest::RequestBuilder,
     gate: Arc<NoiteSendGate>,
     client: reqwest::Client,
+    key: Option<GateKey>,
 }
 
 impl GatedRequestBuilder {
@@ -1060,6 +1051,7 @@ impl GatedRequestBuilder {
             inner: self.inner.bearer_auth(token),
             gate: self.gate,
             client: self.client,
+            key: self.key,
         }
     }
 
@@ -1071,6 +1063,19 @@ impl GatedRequestBuilder {
             inner: self.inner.json(json),
             gate: self.gate,
             client: self.client,
+            key: self.key,
+        }
+    }
+
+    /// Draw from `key` instead of the route's bucket: for the mint call,
+    /// whose project rides in the POST body where
+    /// [`GateClass::route`] cannot see it.
+    pub(crate) fn gate_key(self, key: GateKey) -> Self {
+        Self {
+            inner: self.inner,
+            gate: self.gate,
+            client: self.client,
+            key: Some(key),
         }
     }
 
@@ -1085,6 +1090,7 @@ impl GatedRequestBuilder {
             inner: self.inner.header(key, value),
             gate: self.gate,
             client: self.client,
+            key: self.key,
         }
     }
 
@@ -1093,6 +1099,7 @@ impl GatedRequestBuilder {
             inner: self.inner.timeout(timeout),
             gate: self.gate,
             client: self.client,
+            key: self.key,
         }
     }
 
@@ -1104,16 +1111,20 @@ impl GatedRequestBuilder {
             inner: self.inner.body(body),
             gate: self.gate,
             client: self.client,
+            key: self.key,
         }
     }
 
-    /// Resolve the request's bucket by its own method and route, draw from
-    /// that bucket (ungated routes never wait), then send. The error is
-    /// reqwest's own, like the call sites had; the key rides along for
-    /// [`NoitePlatform::check`].
+    /// Draw from the override when set, else resolve the bucket by the
+    /// request's own method and route (ungated routes never wait), then
+    /// send. The error is reqwest's own, like the call sites had; the key
+    /// rides along for [`NoitePlatform::check`], so a 429 on a mint parks
+    /// only that project's grants bucket.
     pub(crate) async fn send(self) -> Result<GatedResponse, reqwest::Error> {
         let req = self.inner.build()?;
-        let key = GateClass::route(req.method(), req.url().path());
+        let key = self
+            .key
+            .or_else(|| GateClass::route(req.method(), req.url().path()));
         self.gate.acquire(key.clone()).await;
         let response = self.client.execute(req).await?;
         Ok(GatedResponse { response, key })
@@ -1138,7 +1149,7 @@ impl std::ops::Deref for GatedResponse {
 /// The hosted Noite client: loopback `/api/v1` with the service grant.
 /// Build once from [`crate::config::NoiteConfig`]; share by reference.
 /// Clone shares the grant cache, the per-key mint locks and the send gate
-/// (one mint budget and one send budget per gate class per client).
+/// (one mint budget and one send budget per (class, project) per client).
 #[derive(Clone)]
 pub struct NoitePlatform {
     pub(crate) client: GatedClient,
@@ -1553,6 +1564,7 @@ impl NoitePlatform {
             .post(&url)
             .bearer_auth(&self.service_bearer)
             .json(&body)
+            .gate_key(GateKey::grants(&body.project_id))
             .send()
             .await
             .map_err(|err| PlatformError::Transport(trim_transport(&err)))?;
@@ -1940,190 +1952,124 @@ impl NoitePlatform {
             renames,
         }
     }
-
-    /// Map a commits-API refusal onto the commit vocabulary agents read.
-    /// A stale blob pin rebuilds the typed `BlobConflict` (message and
-    /// `path`/`blob` extras identical to the local engine's); an edit
-    /// mismatch rebuilds the typed `EditMismatches` (message and `edits`
-    /// extra identical). Everything else travels as the API error it is:
-    /// 400s read as `invalid_argument` with Noite's own message, 404s as
-    /// `not_found`. Anything unparseable falls back to the unmapped error,
-    /// never to a new shape.
-    fn map_commit_error(err: PlatformError) -> PlatformError {
-        use crate::platform::commit::{CommitError, EditMismatches};
-        match &err {
-            PlatformError::Conflict { code, message } if code == "blob_conflict" => {
-                match parse_blob_conflict(message) {
-                    Some(parts) => PlatformError::Commit(Box::new(CommitError::BlobConflict {
-                        path: parts.path,
-                        expected: parts.expected,
-                        current: parts.current,
-                    })),
-                    None => err,
-                }
-            }
-            PlatformError::Api { status: 400, .. } => match parse_edit_mismatches(&err) {
-                Some(list) => PlatformError::Commit(Box::new(CommitError::EditMismatches(
-                    EditMismatches(list),
-                ))),
-                None => err,
-            },
-            _ => err,
-        }
-    }
 }
 
-/// The parsed halves of Noite's `blob_conflict` message
-/// (`blob conflict in {path}: expected {expected}, current {current}`).
-struct BlobConflictParts {
-    path: String,
-    expected: String,
-    current: String,
+/// The wire `details` object on a commits-family refusal, mirroring
+/// Noite's `CommitErrorDetails` (`kind` plus the refusal facts). Every
+/// commit, promote and draft-delete refusal the engine reports as a
+/// typed value carries one; anything else (caps, shapes, budgets) has
+/// none and travels as the plain coded error. Absent `current` tips
+/// read as `None`: Noite withholds them from callers without read scope
+/// as well as serialising explicit nulls.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CommitErrorDetails {
+    #[serde(rename_all = "camelCase")]
+    TipMoved {
+        #[serde(rename = "ref")]
+        refname: String,
+        current: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    BlobConflict {
+        path: String,
+        expected: String,
+        current: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    EditMismatches {
+        failures: Vec<crate::platform::commit::EditFailure>,
+    },
+    #[serde(rename_all = "camelCase")]
+    LineRangeOutOfRange {
+        path: String,
+        start_line: u64,
+        end_line: u64,
+        total: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    InsertOutOfRange {
+        path: String,
+        after_line: u64,
+        total: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    OverlappingLines { path: String },
+    #[serde(rename_all = "camelCase")]
+    PatchReject {
+        file: String,
+        hunk: usize,
+        reason: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FileNotFound { path: String },
+    #[serde(rename_all = "camelCase")]
+    UnknownBase {
+        base: String,
+        current: Option<String>,
+    },
 }
 
-/// Parse Noite's `blob_conflict` message back into parts. Strict: any
-/// deviation returns `None` and the caller keeps the unmapped error.
-/// `<deleted>` (no base file) reads as `<missing>`, the local engine's
-/// word for the same state.
-fn parse_blob_conflict(message: &str) -> Option<BlobConflictParts> {
-    let rest = message.strip_prefix("blob conflict in ")?;
-    let (path, rest) = rest.split_once(": expected ")?;
-    let (expected, current) = rest.split_once(", current ")?;
-    if path.is_empty() || expected.is_empty() || current.is_empty() {
-        return None;
-    }
-    if expected.len() != 40 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    if current != "<deleted>"
-        && (current.len() != 40 || !current.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return None;
-    }
-    Some(BlobConflictParts {
-        path: path.to_string(),
-        expected: expected.to_string(),
-        current: if current == "<deleted>" {
-            "<missing>".to_string()
-        } else {
-            current.to_string()
-        },
-    })
-}
-
-/// Parse Noite's `invalid_argument` edit-mismatch message back into the
-/// typed failures (`exact edits do not match: edit {i} in {path:?}
-/// matched {n} times ...`, zero matches carrying a `closest lines`
-/// window). Strict: any deviation returns `None` and the caller keeps the
-/// unmapped error with Noite's own text.
-fn parse_edit_mismatches(err: &PlatformError) -> Option<Vec<crate::platform::commit::EditFailure>> {
-    use crate::platform::commit::{ClosestRegion, EditFailure};
-    let PlatformError::Api { message, .. } = err else {
-        return None;
-    };
-    let mut rest = message.strip_prefix("exact edits do not match:")?;
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    loop {
-        // Failures join with `; ` (the first follows the header's colon
-        // with one space); every failure starts `edit {index} in "..."`.
-        rest = rest.strip_prefix(' ').unwrap_or(rest);
-        let head = format!("edit {index} in \"");
-        rest = rest.strip_prefix(head.as_str())?;
-        // The path is Rust-debug-quoted (paths carry no control
-        // characters, so only `\\` and `\"` escapes occur); scan it
-        // escape-aware.
-        let mut path = String::new();
-        let mut chars = rest.chars();
-        let mut closed = false;
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next()? {
-                    '\\' => path.push('\\'),
-                    '"' => path.push('"'),
-                    'n' => path.push('\n'),
-                    'r' => path.push('\r'),
-                    't' => path.push('\t'),
-                    '0' => path.push('\0'),
-                    _ => return None,
-                }
-            } else if c == '"' {
-                closed = true;
-                break;
+/// Map a commits-family refusal's `details` onto the commit vocabulary
+/// agents read. `None` (no `details`, or an unknown future `kind` the
+/// typed enum cannot name) falls through to the plain coded error, so
+/// an unfamiliar refusal degrades to its code and message, never to a
+/// new shape.
+fn typed_commit_error(details: Option<CommitErrorDetails>) -> Option<PlatformError> {
+    use crate::platform::commit::{CommitError, EditMismatches};
+    let err = match details? {
+        CommitErrorDetails::TipMoved { refname, current } => {
+            let current_sha = current.unwrap_or_default();
+            if refname.starts_with("refs/drafts/") {
+                CommitError::PreviewConflict { current_sha }
             } else {
-                path.push(c);
+                CommitError::Conflict { current_sha }
             }
         }
-        if !closed {
-            return None;
-        }
-        rest = chars.as_str();
-        let rest_after_matches = rest.strip_prefix(" matched ")?;
-        let digits: String = rest_after_matches
-            .chars()
-            .take_while(|c| c.is_numeric())
-            .collect();
-        if digits.is_empty() {
-            return None;
-        }
-        let matches: usize = digits.parse().ok()?;
-        rest = &rest_after_matches[digits.len()..];
-        rest = rest.strip_prefix(" times (need exactly 1, or set replace_all)")?;
-        let mut closest = None;
-        if let Some(after) = rest.strip_prefix("; closest lines ") {
-            let (range, after) = after.split_once(":\n")?;
-            let (start, end) = range.split_once('-')?;
-            let start_line: u64 = start.parse().ok()?;
-            let end_line: u64 = end.parse().ok()?;
-            // The hint is a fixed template carrying the same range; the
-            // window is everything before its line. Either template may
-            // occur, each followed by the message end or `; ` plus the
-            // next failure.
-            let ws_hint = format!(
-                "\ndiffers only in whitespace; use line_edits lines {start_line}-{end_line} instead"
-            );
-            let adjust_hint = format!(
-                "\nadjust `old` to match that text, or use line_edits lines {start_line}-{end_line}"
-            );
-            let mut found = None;
-            for (hint, whitespace_only) in [(&ws_hint, true), (&adjust_hint, false)] {
-                let mut search_from = 0;
-                while let Some(at) = after[search_from..].find(hint.as_str()) {
-                    let abs = search_from + at;
-                    let tail = &after[abs + hint.len()..];
-                    if tail.is_empty() || tail.starts_with("; ") {
-                        found = Some((abs, whitespace_only, tail));
-                        break;
-                    }
-                    search_from = abs + 1;
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let (at, whitespace_only, tail) = found?;
-            closest = Some(ClosestRegion {
-                start_line,
-                end_line,
-                text: after[..at].to_string(),
-                whitespace_only,
-            });
-            // The shared path below strips one `; ` separator (or ends the
-            // message), so the tail keeps it.
-            rest = tail;
-        }
-        out.push(EditFailure {
-            index,
+        CommitErrorDetails::BlobConflict {
             path,
-            matches,
-            closest,
-        });
-        if rest.is_empty() {
-            return Some(out);
+            expected,
+            current,
+        } => CommitError::BlobConflict {
+            path,
+            expected,
+            // No base file reads as the local engine's `<missing>`.
+            current: current.unwrap_or_else(|| "<missing>".to_string()),
+        },
+        CommitErrorDetails::EditMismatches { failures } => {
+            CommitError::EditMismatches(EditMismatches(failures))
         }
-        rest = rest.strip_prefix("; ")?;
-        index += 1;
-    }
+        CommitErrorDetails::LineRangeOutOfRange {
+            path,
+            start_line,
+            end_line,
+            total,
+        } => CommitError::OutOfRange {
+            path,
+            start_line,
+            end_line,
+            total,
+        },
+        CommitErrorDetails::InsertOutOfRange {
+            path,
+            after_line,
+            total,
+        } => CommitError::InsertOutOfRange {
+            path,
+            after_line,
+            total,
+        },
+        CommitErrorDetails::OverlappingLines { path } => CommitError::OverlappingLines { path },
+        CommitErrorDetails::PatchReject { file, hunk, reason } => {
+            CommitError::PatchReject { file, hunk, reason }
+        }
+        CommitErrorDetails::FileNotFound { path } => CommitError::NotFound { path },
+        CommitErrorDetails::UnknownBase { base, current } => CommitError::UnknownBase {
+            base,
+            current: current.unwrap_or_else(|| "<unborn>".to_string()),
+        },
+    };
+    Some(PlatformError::Commit(Box::new(err)))
 }
 
 /// Never log the bearer — not even inside a `Debug`.
@@ -2580,8 +2526,7 @@ impl Platform for NoitePlatform {
                 &grant.bearer,
                 &body,
             )
-            .await
-            .map_err(Self::map_commit_error)?;
+            .await?;
         // Noite commits skip the local formatter: nothing is rewritten and
         // nothing is skipped.
         Ok(CommitResult {
@@ -2713,8 +2658,7 @@ impl NoitePlatform {
                 &grant.bearer,
                 &body,
             )
-            .await
-            .map_err(Self::map_commit_error)?;
+            .await?;
         Ok(CommitResult {
             sha: created.sha,
             formatted: Vec::new(),
@@ -3278,16 +3222,27 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
                 .map(str::to_string)
         })
         .unwrap_or_else(|| format!("request failed with {status}"));
-    // Commit refusals carry the retry detail (an edit mismatch names the
-    // path, the match count and the closest window): keep enough of it that
-    // the mapped MCP error reads the same as the local engine's.
+    // A typed commits-family refusal maps onto the commit vocabulary from
+    // `details`, never by matching the message: an unknown future `kind`
+    // (or no `details` at all) falls through to the plain coded error.
+    let details: Option<CommitErrorDetails> = body
+        .as_ref()
+        .and_then(|body| body.get("details"))
+        .and_then(|details| serde_json::from_value(details.clone()).ok());
+    if let Some(err) = typed_commit_error(details) {
+        return Err(err);
+    }
+    // Refusals without `details` (caps, budgets, a promote refused without
+    // moving the tip, idempotency and rollback conflicts) keep enough of
+    // the message that the unmapped MCP error still names the path.
     let mut message = message.chars().take(8000).collect::<String>();
     if message.is_empty() {
         message = format!("request failed with {status}");
     }
-    // A coded 409 (`tip_moved`, `blob_conflict`) is the caller's to retry:
-    // it surfaces as `Conflict` so write paths map it onto the existing
-    // conflict errors instead of `internal`.
+    // A coded 409 is the caller's to retry: it surfaces as `Conflict` so
+    // write paths map it onto a conflict instead of `internal`. Every
+    // `tip_moved` carries `details` and mapped above; what lands here has
+    // none.
     if status == reqwest::StatusCode::CONFLICT {
         if let Some(code) = body.as_ref().and_then(|body| {
             body.get("code")
@@ -4284,7 +4239,6 @@ mod tests {
         let stub = crate::platform::noite_stub::spawn().await;
         let platform = NoitePlatform::for_tests(&stub.base);
         let project = stub_project();
-        let big = "x".repeat(256 * 1024 + 1);
         stub_commit(
             &stub.base,
             serde_json::json!({
@@ -4293,7 +4247,6 @@ mod tests {
                     {"path": "two.txt", "content": "one\ntwo"},
                     {"path": "empty.txt", "content": ""},
                     {"path": "bin.dat", "content": "a\u{0}b\n"},
-                    {"path": "big.txt", "content": big},
                 ],
             }),
         )
@@ -4311,7 +4264,8 @@ mod tests {
             assert!(entry["lines"].is_null(), "lines without flag: {entry}");
         }
         // The platform asks `lines=true`, so text files carry counts and
-        // binary/oversized files stay null.
+        // binary files stay null. Oversized budgets are the server's job
+        // (covered live); the double counts every text file.
         let tree = platform
             .read_tree(&project, None, None, "test:read")
             .await
@@ -4326,7 +4280,6 @@ mod tests {
         assert_eq!(lines("two.txt"), Some(2));
         assert_eq!(lines("empty.txt"), Some(0));
         assert_eq!(lines("bin.dat"), None);
-        assert_eq!(lines("big.txt"), None);
     }
 
     #[tokio::test]
@@ -4363,43 +4316,26 @@ mod tests {
             }),
         )
         .await;
-        let client = reqwest::Client::new();
-        let three: Value = client
-            .get(format!(
-                "{}/api/v1/projects/p-1/diff?base=main&head=refs%2Fdrafts%2Fdx",
-                stub.base
-            ))
-            .send()
-            .await
-            .expect("three-dot send")
-            .json()
-            .await
-            .expect("three-dot body");
-        let paths = |value: &Value| {
-            let mut paths: Vec<String> = value["files"]
-                .as_array()
-                .expect("files")
-                .iter()
-                .map(|f| f["path"].as_str().expect("path").to_string())
-                .collect();
-            paths.sort();
-            paths
-        };
-        assert_eq!(paths(&three), vec!["x.ts"], "default is three-dot");
-        let two: Value = client
-            .get(format!(
-                "{}/api/v1/projects/p-1/diff?base=main&head=refs%2Fdrafts%2Fdx&mode=two-dot",
-                stub.base
-            ))
-            .send()
-            .await
-            .expect("two-dot send")
-            .json()
-            .await
-            .expect("two-dot body");
-        assert_eq!(paths(&two), vec!["b.ts", "x.ts"]);
         // Outer's platform call must request two-dot: the literal diff shows
         // main's added file as deleted alongside the draft's addition.
+        // Merge-base semantics live on the server (covered live), so the
+        // reply is scripted and the test asserts the request mode.
+        stub.state
+            .script(
+                "GET",
+                "diff",
+                200,
+                serde_json::json!({
+                    "baseSha": "stub-base",
+                    "headSha": "stub-head",
+                    "files": [
+                        {"path": "b.ts", "status": "deleted", "additions": 0, "deletions": 1},
+                        {"path": "x.ts", "status": "added", "additions": 1, "deletions": 0},
+                    ],
+                    "patch": "",
+                }),
+            )
+            .await;
         let compared = platform
             .diff(&project, "main", "refs/drafts/dx", "test:read")
             .await
@@ -4414,13 +4350,21 @@ mod tests {
             files,
             vec![("b.ts".to_string(), 'D'), ("x.ts".to_string(), 'A')]
         );
+        assert!(
+            stub.state
+                .diff_queries()
+                .await
+                .iter()
+                .any(|q| q.contains("two-dot")),
+            "the adapter must ask two-dot mode"
+        );
     }
 
-    /// Archives are read-scoped in Noite: the stub refuses a deploy-only
-    /// token, and the adapter's archive call must mint `project:read`
-    /// (fail-before: it minted `project:deploy`, so the stub refused it).
+    /// The adapter's archive call mints `project:read` (fail-before: it
+    /// minted `project:deploy`). Scope refusal itself is the server's job
+    /// (covered live); the thin double answers every grant.
     #[tokio::test]
-    async fn archive_mints_read_scope_and_stub_refuses_deploy_only() {
+    async fn archive_mints_read_scope() {
         let stub = crate::platform::noite_stub::spawn().await;
         let platform = NoitePlatform::for_tests(&stub.base);
         let project = stub_project();
@@ -4432,23 +4376,6 @@ mod tests {
             }),
         )
         .await;
-
-        let deploy = platform
-            .mint_grant(&project, &["project:deploy"], "test:deploy")
-            .await
-            .expect("deploy grant");
-        let refused = reqwest::Client::new()
-            .post(format!("{}/api/v1/projects/p-1/archives", stub.base))
-            .bearer_auth(&deploy.bearer)
-            .json(&serde_json::json!({}))
-            .send()
-            .await
-            .expect("deploy-only archive send");
-        assert_eq!(
-            refused.status(),
-            reqwest::StatusCode::FORBIDDEN,
-            "a deploy-only token must not archive"
-        );
 
         let info = platform
             .archive(&project, None, "test:archive")
@@ -4528,8 +4455,10 @@ mod tests {
         use GateClass::*;
         let post = reqwest::Method::POST;
         let get = reqwest::Method::GET;
-        // The three mirrored gates: POST only.
-        assert_eq!(GateClass::classify(&post, "/api/v1/grants"), Some(Grants));
+        // The mirrored gates: POST only. The mint path classifies
+        // nothing: its project rides in the body, so the mint call passes
+        // its key explicitly.
+        assert_eq!(GateClass::classify(&post, "/api/v1/grants"), None);
         assert_eq!(
             GateClass::classify(&post, "/api/v1/projects/p-1/commits"),
             Some(Commits)
@@ -4542,12 +4471,8 @@ mod tests {
             GateClass::classify(&post, "/api/v1/projects/p-1/builds"),
             Some(Builds)
         );
-        // The route names the project for the per-project classes; grants
-        // stay global.
-        assert_eq!(
-            GateClass::route(&post, "/api/v1/grants"),
-            Some(GateKey::grants())
-        );
+        // The route names the project; grants classify nothing by path.
+        assert_eq!(GateClass::route(&post, "/api/v1/grants"), None);
         assert_eq!(
             GateClass::route(&post, "/api/v1/projects/p-1/commits"),
             Some(GateKey::commits("p-1"))
@@ -4604,11 +4529,13 @@ mod tests {
         let gate = NoiteSendGate::with_budget(1, 0.000_1);
         // Spend project A's single commit token (refill takes ~3 h).
         gate.acquire(Some(GateKey::commits("a"))).await;
-        // Reads, other classes and other projects still pass immediately.
+        // Reads, other classes and other projects still pass immediately —
+        // including project A's own grants bucket, which no global mint
+        // budget parks.
         for key in [
             None,
             Some(GateKey::builds("a")),
-            Some(GateKey::grants()),
+            Some(GateKey::grants("a")),
             Some(GateKey::commits("b")),
         ] {
             tokio::time::timeout(Duration::from_secs(5), gate.acquire(key))
@@ -4711,21 +4638,88 @@ mod tests {
         }
         // The evicted project re-enters with a full burst (re-inserting
         // it evicts a hot bucket in turn, so no project asserts follow —
-        // only the global grants one, which is never a victim).
+        // except a fresh grants bucket for another project, which mints
+        // independently of every commit bucket).
         tokio::time::timeout(
             Duration::from_secs(5),
             gate.acquire(Some(GateKey::commits("a"))),
         )
         .await
         .expect("an evicted bucket must re-enter fresh");
-        // The grants bucket is global, never a victim: it still holds its
-        // single token.
         tokio::time::timeout(
             Duration::from_secs(5),
-            gate.acquire(Some(GateKey::grants())),
+            gate.acquire(Some(GateKey::grants("g"))),
         )
         .await
-        .expect("the global grants bucket must survive eviction");
+        .expect("another project's grants bucket mints independently");
+    }
+
+    /// Two projects mint independently: a 429 on one project's mint
+    /// pauses only that project's grants bucket, never another project's
+    /// mint (or its commits).
+    #[tokio::test]
+    async fn mint_429_pauses_only_that_projects_grants() {
+        use axum::http::{HeaderMap, StatusCode};
+        let app = axum::Router::new().route(
+            "/api/v1/grants",
+            axum::routing::post(|| async {
+                let mut headers = HeaderMap::new();
+                headers.insert(axum::http::header::RETRY_AFTER, "60".parse().unwrap());
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    headers,
+                    "{\"code\":\"rate_limited\",\"message\":\"slow down\"}",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let noche = NoitePlatform::for_tests(&format!("http://{addr}"));
+        // The mint call names its project explicitly, so the 429 keys
+        // that project's grants bucket.
+        let res = noche
+            .client
+            .post(format!("http://{addr}/api/v1/grants"))
+            .bearer_auth("test-bearer")
+            .json(&serde_json::json!({"projectId": "p"}))
+            .gate_key(GateKey::grants("p"))
+            .send()
+            .await
+            .unwrap();
+        let err = noche.check(res).await.unwrap_err();
+        server.abort();
+        assert!(
+            matches!(
+                err,
+                PlatformError::Api {
+                    status: 429,
+                    retry_after_secs: Some(60),
+                    ..
+                }
+            ),
+            "unexpected error: {err:#}"
+        );
+        // Another project's mint (and this project's commits) keep
+        // flowing; only this project's grants wait out the 429.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            noche.client.gate.acquire(Some(GateKey::grants("other"))),
+        )
+        .await
+        .expect("another project's mint must not wait on this 429");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            noche.client.gate.acquire(Some(GateKey::commits("p"))),
+        )
+        .await
+        .expect("this project's commits must not wait on a mint 429");
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            noche.client.gate.acquire(Some(GateKey::grants("p"))),
+        )
+        .await
+        .expect_err("this project's grants must wait out their 429");
     }
 
     /// A 429 from a route no class mirrors parks everything rather than
@@ -4800,56 +4794,149 @@ mod tests {
     }
 
     #[test]
-    fn blob_conflict_parses_server_format() {
-        let parts = parse_blob_conflict(
-            "blob conflict in pages/index.tsx: expected aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, current bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        )
-        .unwrap();
-        assert_eq!(parts.path, "pages/index.tsx");
-        assert_eq!(parts.expected, "a".repeat(40));
-        assert_eq!(parts.current, "b".repeat(40));
+    fn typed_details_map_to_commit_errors() {
+        use crate::platform::commit::CommitError;
+        let map = |details: serde_json::Value| {
+            let details: Option<CommitErrorDetails> = serde_json::from_value(details).ok();
+            typed_commit_error(details)
+        };
+        let commit = |err: PlatformError| match err {
+            PlatformError::Commit(err) => *err,
+            other => panic!("a typed refusal must map to a commit error, got: {other}"),
+        };
+        // A moved `main` retries against `current`.
+        let err = commit(
+            map(
+                serde_json::json!({"kind": "tip_moved", "ref": "refs/heads/main",
+                "current": "b".repeat(40), "expected": "a".repeat(40)}),
+            )
+            .unwrap(),
+        );
+        assert!(
+            matches!(err, CommitError::Conflict { current_sha } if current_sha == "b".repeat(40))
+        );
+        // A moved draft ref reads as a preview conflict instead.
+        let err = commit(
+            map(
+                serde_json::json!({"kind": "tip_moved", "ref": "refs/drafts/d-1",
+                "current": "b".repeat(40), "expected": "a".repeat(40)}),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(err, CommitError::PreviewConflict { .. }));
         // A missing base file reads as the local engine's `<missing>`.
-        let parts = parse_blob_conflict(
-            "blob conflict in gone.txt: expected aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, current <deleted>",
-        )
-        .unwrap();
-        assert_eq!(parts.current, "<missing>");
-        // Anything else falls back to the unmapped error.
-        assert!(parse_blob_conflict("blob conflict in x").is_none());
-        assert!(parse_blob_conflict("nope").is_none());
+        let err = commit(
+            map(
+                serde_json::json!({"kind": "blob_conflict", "path": "gone.txt",
+                "expected": "a".repeat(40), "current": null}),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(err, CommitError::BlobConflict { current, .. } if current == "<missing>"));
+        // Edit mismatches carry index, path, count and the closest window.
+        let err = commit(
+            map(serde_json::json!({"kind": "edit_mismatches", "failures": [
+                {"index": 0, "path": "app.ts", "matches": 0,
+                 "closest": {"startLine": 1, "endLine": 3, "text": "1│ a", "whitespaceOnly": true}},
+                {"index": 1, "path": "other.ts", "matches": 2}]}))
+            .unwrap(),
+        );
+        let CommitError::EditMismatches(list) = err else {
+            panic!("edit details must map to mismatches");
+        };
+        assert_eq!(list.0.len(), 2);
+        assert_eq!(list.0[0].path, "app.ts");
+        assert!(list.0[0].closest.as_ref().unwrap().whitespace_only);
+        assert!(list.0[1].closest.is_none());
+        // The remaining range, patch, missing-file and base refusals map
+        // onto their existing variants.
+        let err = commit(
+            map(
+                serde_json::json!({"kind": "line_range_out_of_range", "path": "a.txt",
+                "startLine": 9, "endLine": 10, "total": 3}),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(err, CommitError::OutOfRange { total: 3, .. }));
+        let err = commit(
+            map(
+                serde_json::json!({"kind": "insert_out_of_range", "path": "a.txt",
+                "afterLine": 9, "total": 3}),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(err, CommitError::InsertOutOfRange { .. }));
+        let err =
+            commit(map(serde_json::json!({"kind": "overlapping_lines", "path": "a.txt"})).unwrap());
+        assert!(matches!(err, CommitError::OverlappingLines { .. }));
+        let err = commit(
+            map(serde_json::json!({"kind": "patch_reject", "file": "a.txt", "hunk": 2, "reason": "context"}))
+            .unwrap(),
+        );
+        assert!(matches!(err, CommitError::PatchReject { hunk: 2, .. }));
+        let err =
+            commit(map(serde_json::json!({"kind": "file_not_found", "path": "gone.txt"})).unwrap());
+        assert!(matches!(err, CommitError::NotFound { .. }));
+        let err = commit(
+            map(serde_json::json!({"kind": "unknown_base", "base": "dead", "current": null}))
+                .unwrap(),
+        );
+        assert!(matches!(err, CommitError::UnknownBase { current, .. } if current == "<unborn>"));
+        // Without read scope `current` is omitted outright (not null):
+        // same fallback.
+        let err = commit(map(serde_json::json!({"kind": "unknown_base", "base": "dead"})).unwrap());
+        assert!(matches!(err, CommitError::UnknownBase { current, .. } if current == "<unborn>"));
+        // An unknown future `kind` (or no `details` at all) degrades to the
+        // plain coded error instead of failing to deserialise.
+        assert!(map(serde_json::json!({"kind": "future_kind", "path": "a.txt"})).is_none());
+        assert!(typed_commit_error(None).is_none());
     }
 
-    #[test]
-    fn edit_mismatches_parse_server_format() {
-        use crate::platform::commit::CommitError;
-        let message = "exact edits do not match: edit 0 in \"app.ts\" matched 0 times (need exactly 1, or set replace_all); closest lines 1-3:\n1│ a\n2│ b\n3│ c\nadjust `old` to match that text, or use line_edits lines 1-3;  edit 1 in \"other.ts\" matched 2 times (need exactly 1, or set replace_all)";
-        let err = PlatformError::Api {
-            status: 400,
-            message: message.to_string(),
-            retry_after_secs: None,
-        };
-        let list = parse_edit_mismatches(&err).unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].index, 0);
-        assert_eq!(list[0].path, "app.ts");
-        assert_eq!(list[0].matches, 0);
-        let closest = list[0].closest.as_ref().unwrap();
-        assert_eq!((closest.start_line, closest.end_line), (1, 3));
-        assert!(!closest.whitespace_only);
-        assert!(closest.text.contains('b'));
-        assert_eq!(list[1].matches, 2);
-        assert!(list[1].closest.is_none());
-        // Rendering the parsed failures reproduces the server text
-        // byte-identically, so agents read the identical message.
-        let rendered =
-            CommitError::EditMismatches(crate::platform::commit::EditMismatches(list)).to_string();
-        assert_eq!(rendered, message);
-        // Anything else falls back to the unmapped error.
-        let other = PlatformError::Api {
-            status: 400,
-            message: "bad patch: nope".to_string(),
-            retry_after_secs: None,
-        };
-        assert!(parse_edit_mismatches(&other).is_none());
+    /// A typed `tip_moved` body maps end to end: `check` answers the commit
+    /// conflict carrying `current`, with no extra read.
+    #[tokio::test]
+    async fn check_maps_typed_tip_moved_to_commit_conflict() {
+        use axum::http::StatusCode;
+        let current = "b".repeat(40);
+        let body = serde_json::json!({
+            "code": "tip_moved",
+            "message": "tip moved",
+            "details": {"kind": "tip_moved", "ref": "refs/heads/main",
+                "current": current, "expected": "a".repeat(40)},
+        })
+        .to_string();
+        let app = axum::Router::new().route(
+            "/api/v1/projects/p/commits",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async {
+                    (
+                        StatusCode::CONFLICT,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let noche = NoitePlatform::for_tests(&format!("http://{addr}"));
+        let res = noche
+            .http()
+            .post(format!("http://{addr}/api/v1/projects/p/commits"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        let err = noche.check(res).await.unwrap_err();
+        server.abort();
+        match err {
+            PlatformError::Commit(err) => assert!(
+                matches!(&*err, crate::platform::commit::CommitError::Conflict { current_sha } if *current_sha == current),
+                "typed tip_moved must carry current, got: {err}"
+            ),
+            other => panic!("typed tip_moved must map to a commit error, got: {other}"),
+        }
     }
 }

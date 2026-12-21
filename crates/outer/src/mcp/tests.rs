@@ -842,6 +842,18 @@ async fn create_commit_read_history_roundtrip() {
     assert!(commit["commit"].get("format_skipped").is_none());
     let sha2 = commit["commit"]["sha"].as_str().unwrap().to_string();
 
+    // Matching is the server's job (covered live): the reply is scripted,
+    // and the test asserts Outer's grouping plus the untrusted notice.
+    test_stub(&state)
+        .await
+        .script_search(crate::platform::noite_stub::ScriptedSearch {
+            sha: String::new(),
+            hits: vec![
+                json!({"path": "pages/index.tsx", "line": 1, "text": "<h1>Vegetables</h1>", "context": false}),
+            ],
+            truncated: false,
+        })
+        .await;
     let (_, search) = call(
         &state,
         Some(&token),
@@ -868,6 +880,20 @@ async fn create_commit_read_history_roundtrip() {
         2
     );
 
+    // The detail is scripted (diff generation is the server's, covered
+    // live): the test asserts the content mapping and text-only patch.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "commit-detail",
+            200,
+            json!({
+                "files": [{"path": "pages/index.tsx", "status": "modified", "additions": 1, "deletions": 1}],
+                "patch": "diff --git a/pages/index.tsx b/pages/index.tsx\n--- a/pages/index.tsx\n+++ b/pages/index.tsx\n@@ -1 +1 @@\n-<h1>Groceries</h1>\n+<h1>Vegetables</h1>\n",
+            }),
+        )
+        .await;
     let (_, shown) = call(
         &state,
         Some(&token),
@@ -940,8 +966,10 @@ async fn edit_match_semantics_name_path_and_count() {
         .await
         .fail_next_commit(
             400,
-            "edit_mismatch",
+            "invalid_argument",
             "exact edits do not match: edit 0 in \"pages/index.tsx\" matched 0 times (need exactly 1, or set replace_all)",
+            Some(json!({"kind": "edit_mismatches", "failures": [
+                {"index": 0, "path": "pages/index.tsx", "matches": 0}]})),
         )
         .await;
     let (_, zero) = call(
@@ -962,8 +990,10 @@ async fn edit_match_semantics_name_path_and_count() {
         .await
         .fail_next_commit(
             400,
-            "edit_mismatch",
+            "invalid_argument",
             "exact edits do not match: edit 0 in \"dup.txt\" matched 2 times (need exactly 1, or set replace_all)",
+            Some(json!({"kind": "edit_mismatches", "failures": [
+                {"index": 0, "path": "dup.txt", "matches": 2}]})),
         )
         .await;
     let (_, two) = call(
@@ -1755,7 +1785,21 @@ async fn app_logs_serves_hosted_journal_and_method_not_allowed() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
-    // The hosted journal serves the stub's canned entries.
+    // The journal is scripted (filtering is the server's, covered live):
+    // the test asserts how Outer maps the entries.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "logs",
+            200,
+            json!([
+                {"seq": 11, "tsUs": 1_700_000_011_000_000i64, "stream": "stdout", "body": "hello hosted"},
+                {"seq": 12, "tsUs": 1_700_000_012_000_000i64, "stream": "stderr", "body": "ERROR hosted boom"},
+                {"seq": 13, "tsUs": 1_700_000_013_000_000i64, "stream": "stdout", "body": "hosted tail"},
+            ]),
+        )
+        .await;
     let (_, logs) = call(
         &state,
         Some(&token),
@@ -1787,25 +1831,39 @@ async fn app_errors_groups_scope_and_shape() {
     create_app(&state, &ana, "groceries").await;
     let app_id = app_id(&state, "groceries").await;
 
-    // Seed hosted issues on the stub, the way Noite would serve them.
+    // Issues are scripted (grouping is the server's, covered live): the
+    // test asserts how Outer maps the groups, shapes and counts.
     let stub = test_stub(&state).await;
-    let project_id = hosted_project_id(&state, "groceries").await;
     let fp1 = "a".repeat(64);
     let fp2 = "b".repeat(64);
-    stub.seed_issue(
-        &project_id,
-        json!({"fingerprint": fp1, "message": "Error: kaboom user-1",
-               "culprit": "at handler (file:///app/index.js:10:5)", "source": "server",
-               "count": 1, "firstSeenUs": 1_700_000_001_000_000i64,
-               "lastSeenUs": 1_700_000_001_000_000i64, "status": "open"}),
-    )
-    .await;
-    stub.seed_issue(
-        &project_id,
-        json!({"fingerprint": fp2, "message": "TypeError: bad id 42",
-               "culprit": "", "source": "server", "count": 1,
-               "firstSeenUs": 1_700_000_002_000_000i64,
-               "lastSeenUs": 1_700_000_003_000_000i64, "status": "open"}),
+    // The wire rides newest-first (the server's ordering, covered live):
+    // the tool preserves it.
+    let wire = json!({
+        "issues": [
+            {"fingerprint": fp2, "message": "TypeError: bad id 42",
+             "culprit": "", "source": "server", "count": 1,
+             "firstSeenUs": 1_700_000_002_000_000i64,
+             "lastSeenUs": 1_700_000_003_000_000i64, "status": "open",
+             "regressed": false, "statusAtUs": null},
+            {"fingerprint": fp1, "message": "Error: kaboom user-1",
+             "culprit": "at handler (file:///app/index.js:10:5)", "source": "server",
+             "count": 1, "firstSeenUs": 1_700_000_001_000_000i64,
+             "lastSeenUs": 1_700_000_001_000_000i64, "status": "open",
+             "regressed": false, "statusAtUs": null},
+        ],
+        "counts": {"open": 2, "resolved": 0, "ignored": 0},
+        "s5xxLastHour": 0,
+    });
+    // Default, `status=open`, `status=resolved`: one script per call.
+    stub.script("GET", "errors", 200, wire.clone()).await;
+    stub.script("GET", "errors", 200, wire.clone()).await;
+    stub.script(
+        "GET",
+        "errors",
+        200,
+        json!({
+            "issues": [], "counts": {"open": 2, "resolved": 0, "ignored": 0}, "s5xxLastHour": 0,
+        }),
     )
     .await;
 
@@ -1900,26 +1958,42 @@ async fn app_errors_filters_by_source() {
     let (state, _) = setup().await;
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
+    // Filtered groups are scripted (filtering is the server's): the test
+    // asserts how Outer maps each source slice.
     let stub = test_stub(&state).await;
-    let project_id = hosted_project_id(&state, "groceries").await;
-    stub.seed_issue(
-        &project_id,
-        json!({"fingerprint": "srv1", "message": "Error: server kaboom",
-               "culprit": "", "source": "server", "count": 1,
-               "firstSeenUs": 1_700_000_000_000_000i64,
-               "lastSeenUs": 1_700_000_000_000_000i64, "status": "open"}),
-    )
-    .await;
-    stub.seed_issue(
-        &project_id,
-        json!({"fingerprint": "br1",
-               "message": "TypeError: cannot read property of undefined",
-               "culprit": "at render (https://groceries.outer.now/assets/app.js:1:100)",
-               "source": "browser", "count": 1,
-               "firstSeenUs": 1_700_000_001_000_000i64,
-               "lastSeenUs": 1_700_000_001_000_000i64, "status": "open"}),
-    )
-    .await;
+    let server_wire = json!({
+        "issues": [
+            {"fingerprint": "srv1", "message": "Error: server kaboom",
+             "culprit": "", "source": "server", "count": 1,
+             "firstSeenUs": 1_700_000_000_000_000i64,
+             "lastSeenUs": 1_700_000_000_000_000i64, "status": "open",
+             "regressed": false, "statusAtUs": null},
+        ],
+        "counts": {"open": 1, "resolved": 0, "ignored": 0},
+        "s5xxLastHour": 0,
+    });
+    let browser_wire = json!({
+        "issues": [
+            {"fingerprint": "br1",
+             "message": "TypeError: cannot read property of undefined",
+             "culprit": "at render (https://groceries.outer.now/assets/app.js:1:100)",
+             "source": "browser", "count": 1,
+             "firstSeenUs": 1_700_000_001_000_000i64,
+             "lastSeenUs": 1_700_000_001_000_000i64, "status": "open",
+             "regressed": false, "statusAtUs": null},
+        ],
+        "counts": {"open": 1, "resolved": 0, "ignored": 0},
+        "s5xxLastHour": 0,
+    });
+    let both_wire = json!({
+        "issues": [server_wire["issues"][0].clone(), browser_wire["issues"][0].clone()],
+        "counts": {"open": 2, "resolved": 0, "ignored": 0},
+        "s5xxLastHour": 0,
+    });
+    // `source=server`, `source=browser`, unfiltered: one script per call.
+    stub.script("GET", "errors", 200, server_wire).await;
+    stub.script("GET", "errors", 200, browser_wire).await;
+    stub.script("GET", "errors", 200, both_wire).await;
     // An unknown source is the caller's bug.
     let (_, bad) = call(
         &state,
@@ -1972,23 +2046,36 @@ async fn open_app_reports_hosted_open_errors() {
     let ana = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &ana, "groceries").await;
     // Hosted issues on the stub; the local table stays missing, as in
-    // prod (nothing writes it for hosted apps).
-    let stub = test_stub(&state).await;
-    let project_id = hosted_project_id(&state, "groceries").await;
-    for (fp, status) in [
-        ("fp-open-1", "open"),
-        ("fp-open-2", "open"),
-        ("fp-done", "resolved"),
-    ] {
-        stub.seed_issue(
-            &project_id,
-            json!({"fingerprint": fp, "message": "Error: kaboom",
-                   "culprit": "at handler (x:1:2)", "source": "server",
-                   "count": 2, "firstSeenUs": 1_700_000_000_000_000i64,
-                   "lastSeenUs": 1_700_000_001_000_000i64, "status": status}),
+    // prod (nothing writes it for hosted apps). The group is scripted.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "errors",
+            200,
+            json!({
+                "issues": [
+                    {"fingerprint": "fp-open-1", "message": "Error: kaboom",
+                     "culprit": "at handler (x:1:2)", "source": "server",
+                     "count": 2, "firstSeenUs": 1_700_000_000_000_000i64,
+                     "lastSeenUs": 1_700_000_001_000_000i64, "status": "open",
+                     "regressed": false, "statusAtUs": null},
+                    {"fingerprint": "fp-open-2", "message": "Error: kaboom",
+                     "culprit": "at handler (x:1:2)", "source": "server",
+                     "count": 2, "firstSeenUs": 1_700_000_000_000_000i64,
+                     "lastSeenUs": 1_700_000_001_000_000i64, "status": "open",
+                     "regressed": false, "statusAtUs": null},
+                    {"fingerprint": "fp-done", "message": "Error: kaboom",
+                     "culprit": "at handler (x:1:2)", "source": "server",
+                     "count": 2, "firstSeenUs": 1_700_000_000_000_000i64,
+                     "lastSeenUs": 1_700_000_001_000_000i64, "status": "resolved",
+                     "regressed": false, "statusAtUs": null},
+                ],
+                "counts": {"open": 2, "resolved": 1, "ignored": 0},
+                "s5xxLastHour": 0,
+            }),
         )
         .await;
-    }
     let (_, out) = call(&state, Some(&ana), "open_app", json!({"app": "groceries"})).await;
     assert_eq!(
         result(&out)["structuredContent"]["errors_open"],
@@ -3714,17 +3801,13 @@ async fn collaborator_may_triage_errors() {
     invite(&state, &owner, "groceries", "bruno@example.com").await;
     let bruno = api_key_for(&state, "bruno@example.com").await;
     let stranger = api_key_for(&state, "stranger@example.com").await;
+    // Triage replies are scripted (the transition is the server's):
+    // the test asserts the mapped status each round trip.
     let stub = test_stub(&state).await;
-    let project_id = hosted_project_id(&state, "groceries").await;
-    let now_us = crate::apps::now_ms() * 1000;
-    stub.seed_issue(
-        &project_id,
-        json!({"fingerprint": "fp1", "message": "Error: kaboom",
-               "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
-               "firstSeenUs": now_us - 1_000_000, "lastSeenUs": now_us - 500_000,
-               "status": "open"}),
-    )
-    .await;
+    for _ in 0..3 {
+        stub.script("PATCH", "errors", 200, json!({"updated": 1}))
+            .await;
+    }
     // A collaborator triages like the owner: resolve, ignore, reopen.
     let (_, resolved) = call(
         &state,
@@ -4639,17 +4722,32 @@ async fn error_triage_tools_move_issues() {
     let bob = api_key_for(&state, "bob@example.com").await;
     create_app(&state, &ana, "groceries").await;
     let app_id = app_id(&state, "groceries").await;
+    // Triage and the follow-up group are scripted (transitions and
+    // grouping are the server's): the test asserts Outer's mapping,
+    // auditing and refusal paths.
     let stub = test_stub(&state).await;
-    let project_id = hosted_project_id(&state, "groceries").await;
-    let now_us = crate::apps::now_ms() * 1000;
-    stub.seed_issue(
-        &project_id,
-        json!({"fingerprint": "fp1", "message": "Error: kaboom",
-               "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
-               "firstSeenUs": now_us - 1_000_000, "lastSeenUs": now_us - 500_000,
-               "status": "open"}),
-    )
-    .await;
+    let resolved_wire = json!({
+        "issues": [
+            {"fingerprint": "fp1", "message": "Error: kaboom",
+             "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+             "firstSeenUs": 1_700_000_000_000_000i64,
+             "lastSeenUs": 1_700_000_001_000_000i64, "status": "resolved",
+             "regressed": false, "statusAtUs": 1_700_000_002_000_000i64},
+        ],
+        "counts": {"open": 0, "resolved": 1, "ignored": 0},
+        "s5xxLastHour": 0,
+    });
+    // Resolve, the resolved group, the unknown fingerprint (no update,
+    // which the tool maps to not_found), ignore, reopen.
+    stub.script("PATCH", "errors", 200, json!({"updated": 1}))
+        .await;
+    stub.script("GET", "errors", 200, resolved_wire).await;
+    stub.script("PATCH", "errors", 200, json!({"updated": 0}))
+        .await;
+    stub.script("PATCH", "errors", 200, json!({"updated": 1}))
+        .await;
+    stub.script("PATCH", "errors", 200, json!({"updated": 1}))
+        .await;
     // Resolve moves the issue out of the open list.
     let (_, out) = call(
         &state,
@@ -6122,6 +6220,22 @@ async fn look_at_app_hosted_quota_failure_mints_and_renders_nothing() {
 #[tokio::test]
 async fn app_logs_hosted_reads_noite_entries() {
     let (state, stub, token, _account) = hosted_look_setup("hosted-logs").await;
+    // Tail and cursor pages are scripted (filtering is the server's):
+    // the test asserts the tail limit, the `since` cursor and the
+    // `next_since` the tool maps.
+    let tail = json!([
+        {"seq": 12, "tsUs": 1_700_000_012_000_000i64, "stream": "stderr", "body": "ERROR hosted boom"},
+        {"seq": 13, "tsUs": 1_700_000_013_000_000i64, "stream": "stdout", "body": "hosted tail"},
+    ]);
+    stub.state.script("GET", "logs", 200, tail).await;
+    stub.state.script(
+        "GET",
+        "logs",
+        200,
+        json!([
+            {"seq": 13, "tsUs": 1_700_000_013_000_000i64, "stream": "stdout", "body": "hosted tail"},
+        ]),
+    ).await;
     let (_, body) = call(
         &state,
         Some(&token),
@@ -7173,6 +7287,10 @@ async fn read_files_symbol_extraction() {
 }
 
 /// `search_code` v2: globs, context, case/word and regex, grouped by file.
+///
+/// Matching itself is the server's job (covered live): every reply below
+/// is scripted, and the test asserts Outer's grouping, context folding
+/// and the request options it sent.
 #[tokio::test]
 async fn search_code_v2_filters_and_grouping() {
     let (state, _) = setup().await;
@@ -7189,6 +7307,36 @@ async fn search_code_v2_filters_and_grouping() {
     )
     .await;
     assert!(result(&committed).get("isError").is_none());
+
+    // Scripted replies are consumed in call order: one per search below.
+    // (The bad shapes at the end have their own scripts, queued just
+    // before them below, so they consume nothing here.)
+    let stub = test_stub(&state).await;
+    for hits in [
+        vec![json!({"path": "notes.txt", "line": 1, "text": "hello there", "context": false})],
+        vec![
+            json!({"path": "src/app.ts", "line": 1, "text": "const greeting = \"Hello\";", "context": false}),
+            json!({"path": "src/app.ts", "line": 2, "text": "console.log(greeting);", "context": true}),
+            json!({"path": "src/shout.ts", "line": 1, "text": "HELLO world", "context": false}),
+            json!({"path": "notes.txt", "line": 1, "text": "hello there", "context": false}),
+        ],
+        vec![],
+        vec![
+            json!({"path": "src/app.ts", "line": 1, "text": "const greeting = \"Hello\";", "context": false}),
+            json!({"path": "src/shout.ts", "line": 1, "text": "HELLO world", "context": false}),
+        ],
+        vec![json!({"path": "notes.txt", "line": 1, "text": "hello there", "context": false})],
+        vec![
+            json!({"path": "pages/index.tsx", "line": 1, "text": "<h1>Groceries</h1>", "context": false}),
+        ],
+    ] {
+        stub.script_search(crate::platform::noite_stub::ScriptedSearch {
+            sha: String::new(),
+            hits,
+            truncated: false,
+        })
+        .await;
+    }
 
     // Case-sensitive default: only the lowercase file hits.
     let (_, found) = call(
@@ -7221,6 +7369,14 @@ async fn search_code_v2_filters_and_grouping() {
     let app = files.iter().find(|f| f["path"] == "src/app.ts").unwrap();
     assert_eq!(app["matches"][0]["line"], 1);
     assert_eq!(app["matches"][0]["after"][0], "console.log(greeting);");
+    // The fold request rides the wire: options are recorded, not matched.
+    let queries = stub.search_queries().await;
+    assert!(
+        queries
+            .iter()
+            .any(|q| q.contains("caseInsensitive") && q.contains("context")),
+        "the adapter must send the fold options: {queries:?}"
+    );
 
     // Whole words: `hell` matches nothing inside `hello`.
     let (_, found) = call(
@@ -7269,6 +7425,12 @@ async fn search_code_v2_filters_and_grouping() {
         .clone();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["path"], "notes.txt");
+    // The glob rides the wire as repeated `paths` keys.
+    let queries = stub.search_queries().await;
+    assert!(
+        queries.iter().any(|q| q.contains("notes.*")),
+        "the adapter must send the path globs: {queries:?}"
+    );
 
     // Regex still works.
     let (_, found) = call(
@@ -7286,18 +7448,47 @@ async fn search_code_v2_filters_and_grouping() {
         1
     );
 
-    // Bad shapes are the caller's bug.
-    for args in [
-        json!({"app": "groceries", "query": "hello", "context": 9}),
-        json!({"app": "groceries", "query": "(unclosed", "regex": true}),
-        json!({"app": "groceries", "query": "hello", "paths": ["../x"]}),
+    // Bad shapes are the caller's bug. `context` refuses tool-side; the
+    // server's refusals ride scripts (the double owns no validation),
+    // queued now so the six searches above keep consuming their per-call
+    // replies. The live suite pins the real refusals.
+    stub.script(
+        "GET",
+        "search",
+        400,
+        json!({"code": "invalid_argument", "message": "query is not a valid POSIX extended regular expression"}),
+    )
+    .await;
+    stub.script(
+        "GET",
+        "search",
+        400,
+        json!({"code": "invalid_glob", "message": "Invalid request"}),
+    )
+    .await;
+    for (args, want) in [
+        (
+            json!({"app": "groceries", "query": "hello", "context": 9}),
+            "invalid_argument",
+        ),
+        (
+            json!({"app": "groceries", "query": "(unclosed", "regex": true}),
+            "invalid_argument",
+        ),
+        (
+            json!({"app": "groceries", "query": "hello", "paths": ["../x"]}),
+            "invalid_argument",
+        ),
     ] {
-        let (_, bad) = call(&state, Some(&token), "search_code", args).await;
-        assert_eq!(is_error(&bad)["error"], "invalid_argument");
+        let (_, bad) = call(&state, Some(&token), "search_code", args.clone()).await;
+        assert_eq!(is_error(&bad)["error"], want, "{args}");
     }
 }
 
 /// Generated files stay out of results unless `include_generated` opts back in.
+///
+/// The gate itself is the server's (covered live): both replies are
+/// scripted, and the test asserts the flag Outer sent plus the mapping.
 #[tokio::test]
 async fn search_code_skips_generated_by_default() {
     let (state, _) = setup().await;
@@ -7315,6 +7506,31 @@ async fn search_code_skips_generated_by_default() {
     )
     .await;
     assert!(result(&committed).get("isError").is_none());
+
+    let stub = test_stub(&state).await;
+    stub
+        .script_search(crate::platform::noite_stub::ScriptedSearch {
+            sha: String::new(),
+            hits: vec![
+                json!({"path": "src/app.ts", "line": 1, "text": "const marker_xyz = 1;", "context": false}),
+            ],
+            truncated: false,
+        })
+        .await;
+    stub.script_search(crate::platform::noite_stub::ScriptedSearch {
+        sha: String::new(),
+        hits: [
+            "src/app.ts",
+            "dist/bundle.js",
+            "node_modules/pkg/index.js",
+            "package-lock.json",
+        ]
+        .into_iter()
+        .map(|path| json!({"path": path, "line": 1, "text": "marker", "context": false}))
+        .collect(),
+        truncated: false,
+    })
+    .await;
 
     let (_, found) = call(
         &state,
@@ -7337,6 +7553,17 @@ async fn search_code_skips_generated_by_default() {
         json!({"app": "groceries", "query": "marker_xyz", "include_generated": true}),
     )
     .await;
+    // The gate rides the wire: the second call opts back in.
+    let queries = stub.search_queries().await;
+    assert_eq!(queries.len(), 2, "{queries:?}");
+    assert!(
+        !queries[0].contains("includeGenerated"),
+        "default search leaves the gate shut: {queries:?}"
+    );
+    assert!(
+        queries[1].contains("includeGenerated"),
+        "the opt-in rides the wire: {queries:?}"
+    );
     let mut paths: Vec<&str> = result(&found)["structuredContent"]["files"]
         .as_array()
         .unwrap()
@@ -7373,6 +7600,23 @@ async fn search_code_symbol_kind() {
     )
     .await;
     assert!(result(&committed).get("isError").is_none());
+
+    // Word hits are scripted (matching is the server's, covered live):
+    // the declaration split reads the committed files, which are real.
+    test_stub(&state)
+        .await
+        .script_search(crate::platform::noite_stub::ScriptedSearch {
+            sha: String::new(),
+            hits: vec![
+                json!({"path": "src/store.ts", "line": 1, "text": "export const count = 0;", "context": false}),
+                json!({"path": "src/store.ts", "line": 3, "text": "  console.log(count);", "context": false}),
+                json!({"path": "src/app.ts", "line": 1, "text": "import { count } from \"./store\";", "context": false}),
+                json!({"path": "src/app.ts", "line": 2, "text": "count;", "context": false}),
+                json!({"path": "notes.txt", "line": 1, "text": "count the carts", "context": false}),
+            ],
+            truncated: false,
+        })
+        .await;
 
     let (_, found) = call(
         &state,
@@ -7864,6 +8108,26 @@ async fn open_app_changed_since_lists_only_deltas() {
     )
     .await;
     assert!(result(&edited).get("isError").is_none());
+    // The delta list is scripted (diff generation is the server's,
+    // covered live): line counts still come from the stored trees.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "diff",
+            200,
+            json!({
+                "baseSha": base.clone(),
+                "headSha": "stub-head",
+                "files": [
+                    {"path": "a.txt", "status": "modified", "additions": 1, "deletions": 1},
+                    {"path": "b.txt", "status": "deleted", "additions": 0, "deletions": 1},
+                    {"path": "c.txt", "status": "added", "additions": 1, "deletions": 0},
+                ],
+                "patch": "",
+            }),
+        )
+        .await;
     let (_, body) = call(
         &state,
         Some(&token),
@@ -8029,37 +8293,48 @@ async fn query_setup(slug: &str, bindings: &[(&str, &str)]) -> QueryApp {
     set_plan(&state, "ana@example.com", "pro").await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, slug).await;
-    // Seed the stub's D1 (the hosted query path) with the fixture tables.
-    let app = crate::apps::get_by_slug(&state.pool, slug)
-        .await
-        .unwrap()
-        .unwrap();
-    let project_id = app.noite_project_id.clone().expect("hosted app");
+    // The binding list is scripted (discovery is the server's, covered
+    // live); each test scripts the raw-query rows it needs.
     let stub = crate::platform::noite_stub::lookup(state.noite.as_ref().unwrap().api_base())
         .expect("test stub");
-    let mut sql = String::from(
-        "CREATE TABLE users (id INTEGER, name TEXT); INSERT INTO users VALUES (1, 'ada'); CREATE TABLE MANYROWS (id INTEGER, name TEXT); CREATE TABLE BIGONE (big TEXT); CREATE TABLE HUGEROWS (id INTEGER, pad TEXT);",
-    );
-    for i in 1..=250 {
-        sql.push_str(&format!("INSERT INTO MANYROWS VALUES ({i}, 'n{i}');"));
-    }
-    sql.push_str(&format!(
-        "INSERT INTO BIGONE VALUES ('{}');",
-        "x".repeat(300_000)
-    ));
-    let pad = "y".repeat(2000);
-    for i in 1..=200 {
-        sql.push_str(&format!("INSERT INTO HUGEROWS VALUES ({i}, '{pad}');"));
-    }
-    for (binding, _) in bindings {
-        stub.seed_d1_sql(&project_id, binding, &sql).await;
-    }
+    let names: Vec<serde_json::Value> = bindings
+        .iter()
+        .map(|(binding, _)| serde_json::Value::String(binding.to_string()))
+        .collect();
+    stub.script(
+        "GET",
+        "d1-databases",
+        200,
+        serde_json::json!({"databases": names}),
+    )
+    .await;
     let statedir = tempfile::tempdir().unwrap();
     QueryApp {
         state,
         token,
         statedir,
     }
+}
+
+/// One scripted raw-query page for the db_query tests.
+async fn script_query_page(
+    state: &McpState,
+    columns: Vec<&str>,
+    rows: Vec<Vec<Option<String>>>,
+    truncated: bool,
+) {
+    let stub = test_stub(state).await;
+    stub.script(
+        "POST",
+        "d1-query",
+        200,
+        serde_json::json!({
+            "columns": columns,
+            "rows": rows,
+            "truncated": truncated,
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -8191,6 +8466,14 @@ async fn app_metrics_collaborator_may_read() {
 #[tokio::test]
 async fn db_query_reads_rows_through_the_console_path() {
     let q = query_setup("groceries", &[("DB", "app-db")]).await;
+    // One scripted page (execution is the server's, covered live).
+    script_query_page(
+        &q.state,
+        vec!["id", "name"],
+        vec![vec![Some("1".to_string()), Some("ada".to_string())]],
+        false,
+    )
+    .await;
     let (_, out) = call(
         &q.state,
         Some(&q.token),
@@ -8219,6 +8502,36 @@ async fn db_query_reads_rows_through_the_console_path() {
 #[tokio::test]
 async fn db_query_caps_rows_values_and_bytes() {
     let q = query_setup("groceries", &[("DB", "app-db")]).await;
+    // Scripted volumes (execution is the server's, covered live): the
+    // test asserts Outer's row, cell and byte caps. Binding resolution
+    // re-lists per call, so each of the three queries needs its own
+    // databases script.
+    let stub = test_stub(&q.state).await;
+    for _ in 0..2 {
+        stub.script(
+            "GET",
+            "d1-databases",
+            200,
+            serde_json::json!({"databases": ["DB"]}),
+        )
+        .await;
+    }
+    let many: Vec<Vec<Option<String>>> = (1..=250)
+        .map(|i| vec![Some(i.to_string()), Some(format!("n{i}"))])
+        .collect();
+    script_query_page(&q.state, vec!["id", "name"], many, false).await;
+    script_query_page(
+        &q.state,
+        vec!["big"],
+        vec![vec![Some("x".repeat(300_000))]],
+        false,
+    )
+    .await;
+    let pad = "y".repeat(2000);
+    let wide: Vec<Vec<Option<String>>> = (1..=200)
+        .map(|i| vec![Some(i.to_string()), Some(pad.clone())])
+        .collect();
+    script_query_page(&q.state, vec!["id", "pad"], wide, false).await;
     // 250 rows in, 200 out.
     let (_, out) = call(
         &q.state,
@@ -8295,6 +8608,15 @@ async fn db_query_refuses_writes_before_touching_cello() {
     // No refused shape ever reached cello.
     assert!(!q.statedir.path().join("calls.log").exists());
     // An engine refusal (missing table) is still the caller's bug.
+    test_stub(&q.state)
+        .await
+        .script(
+            "POST",
+            "d1-query",
+            400,
+            serde_json::json!({"code": "bad_query", "message": "stub: no such table: FAILME"}),
+        )
+        .await;
     let (_, out) = call(
         &q.state,
         Some(&q.token),
@@ -8310,6 +8632,14 @@ async fn db_query_refuses_writes_before_touching_cello() {
 #[tokio::test]
 async fn db_query_binds_params_server_side() {
     let q = query_setup("groceries", &[("DB", "app-db")]).await;
+    // Substitution mapping is Outer's; execution is the server's.
+    script_query_page(
+        &q.state,
+        vec!["id", "name"],
+        vec![vec![Some("1".to_string()), Some("ada".to_string())]],
+        false,
+    )
+    .await;
     let (_, out) = call(
         &q.state,
         Some(&q.token),
@@ -8371,6 +8701,13 @@ async fn db_query_collaborator_may_read() {
     )
     .await;
     assert_eq!(is_error(&refused)["error"], "invalid_argument");
+    script_query_page(
+        &q.state,
+        vec!["cid", "name"],
+        vec![vec![Some("0".to_string()), Some("id".to_string())]],
+        false,
+    )
+    .await;
     let (_, out) = call(
         &q.state,
         Some(&bruno),
@@ -8386,6 +8723,13 @@ async fn db_query_collaborator_may_read() {
 async fn db_query_resolves_the_default_binding() {
     let q = query_setup("groceries", &[("DB", "app-db")]).await;
     // An explicit binding works, including PRAGMA table_info.
+    script_query_page(
+        &q.state,
+        vec!["cid", "name"],
+        vec![vec![Some("0".to_string()), Some("id".to_string())]],
+        false,
+    )
+    .await;
     let (_, out) = call(
         &q.state,
         Some(&q.token),
@@ -8395,6 +8739,16 @@ async fn db_query_resolves_the_default_binding() {
     .await;
     assert!(result(&out).get("isError").is_none(), "{out}");
     // An unknown binding names the problem before any cello call.
+    // Binding resolution re-lists per call: one more databases script.
+    test_stub(&q.state)
+        .await
+        .script(
+            "GET",
+            "d1-databases",
+            200,
+            serde_json::json!({"databases": ["DB"]}),
+        )
+        .await;
     let (_, out) = call(
         &q.state,
         Some(&q.token),
@@ -8424,6 +8778,15 @@ async fn db_query_resolves_the_default_binding() {
 
     // An app with no deployed D1 binding fails before any cello call.
     create_app(&q2.state, &q2.token, "plain").await;
+    test_stub(&q2.state)
+        .await
+        .script(
+            "GET",
+            "d1-databases",
+            200,
+            serde_json::json!({"databases": []}),
+        )
+        .await;
     let (_, out) = call(
         &q2.state,
         Some(&q2.token),
@@ -8512,6 +8875,26 @@ async fn draft_stage_accumulates_and_diffs_without_spending() {
         "staging starts no deploy"
     );
 
+    // The staged diff is scripted (diff generation is the server's,
+    // covered live): the test asserts Outer's mapping of files + patch.
+    // A staged draft has a base, so `check` diffs base..draft.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "diff",
+            200,
+            json!({
+                "baseSha": base.clone(),
+                "headSha": "stub-draft-tip",
+                "files": [
+                    {"path": "notes.txt", "status": "added", "additions": 1, "deletions": 0},
+                    {"path": "lib/moderate.ts", "status": "deleted", "additions": 0, "deletions": 1},
+                ],
+                "patch": "diff --git a/notes.txt b/notes.txt\nnew file\n+hello\n",
+            }),
+        )
+        .await;
     let (_, diff) = call(
         &state,
         Some(&token),
@@ -8572,9 +8955,19 @@ async fn draft_check_fail_returns_structured_diagnostics() {
         json!({"app": "groceries", "writes": [{"path": "notes.txt", "content": "hi\n"}]}),
     )
     .await;
+    // The failed build is scripted (build execution is the server's):
+    // the stored record carries the scripted status/log so polls and
+    // log pages read back consistently, and the test asserts Outer's
+    // diagnostics mapping.
     let stub = crate::platform::noite_stub::lookup(state.noite.as_ref().unwrap().api_base())
         .expect("test stub");
-    stub.fail_builds(DRAFT_TSC_LOG).await;
+    stub.script(
+        "POST",
+        "builds",
+        200,
+        serde_json::json!({"status": "failed", "log": DRAFT_TSC_LOG}),
+    )
+    .await;
 
     let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
     let check = &result(&checked)["structuredContent"]["check"];
@@ -8665,6 +9058,22 @@ async fn draft_ship_rebases_onto_a_moved_head() {
                "writes": [{"path": "lib/other.ts", "content": "export {};\n"}]}),
     )
     .await;
+    // The draft still differs (scripted: diff generation is the server's),
+    // so the ship rebuilds instead of short-circuiting landed.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "diff",
+            200,
+            json!({
+                "baseSha": "stub-base",
+                "headSha": "stub-draft",
+                "files": [{"path": "pages/index.tsx", "status": "modified", "additions": 1, "deletions": 1}],
+                "patch": "",
+            }),
+        )
+        .await;
     let (_, shipped) = call_and_await_outcome(
         &state,
         &token,
@@ -8712,12 +9121,29 @@ async fn draft_ship_conflict_keeps_the_draft() {
     )
     .await;
     let current = result(&moved)["structuredContent"]["commit"]["sha"].clone();
+    // The draft still differs from the moved head (scripted: diff
+    // generation is the server's), so the ship attempts the rebase
+    // rebuild and the scripted refusal below answers it.
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "diff",
+            200,
+            json!({
+                "files": [{"path": "notes.txt", "status": "added", "additions": 1, "deletions": 0}],
+                "patch": "",
+            }),
+        )
+        .await;
     test_stub(&state)
         .await
         .fail_next_commit(
             400,
-            "edit_mismatch",
+            "invalid_argument",
             "exact edits do not match: edit 0 in \"pages/index.tsx\" matched 0 times (need exactly 1, or set replace_all)",
+            Some(json!({"kind": "edit_mismatches", "failures": [
+                {"index": 0, "path": "pages/index.tsx", "matches": 0}]})),
         )
         .await;
 
@@ -8942,6 +9368,21 @@ async fn draft_patch_refuses_mixing_and_second_patch() {
         "invalid_argument"
     );
     // The first refusal kept nothing partial: the draft still holds the write.
+    // The diff is scripted (generation is the server's, covered live).
+    test_stub(&state)
+        .await
+        .script(
+            "GET",
+            "diff",
+            200,
+            json!({
+                "baseSha": "stub-base",
+                "headSha": "stub-draft",
+                "files": [{"path": "x.txt", "status": "added", "additions": 1, "deletions": 0}],
+                "patch": "",
+            }),
+        )
+        .await;
     let (_, diff) = call(
         &state,
         Some(&token),
@@ -8971,6 +9412,9 @@ async fn draft_stale_expect_blob_conflicts_at_stage() {
             409,
             "blob_conflict",
             "blob conflict in pages/index.tsx: expected 0000000000000000000000000000000000000000, current aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            Some(json!({"kind": "blob_conflict", "path": "pages/index.tsx",
+                "expected": "0000000000000000000000000000000000000000",
+                "current": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})),
         )
         .await;
     let (_, denied) = call(
@@ -9472,11 +9916,25 @@ async fn read_files_lenient_shapes() {
 }
 
 /// `search_code` takes a bare string for `paths` (and a `glob` alias).
+/// The match is scripted (matching is the server's, covered live): the
+/// test asserts the leniency mapping plus the glob on the wire.
 #[tokio::test]
 async fn search_code_paths_string() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    let stub = test_stub(&state).await;
+    for _ in 0..2 {
+        stub
+            .script_search(crate::platform::noite_stub::ScriptedSearch {
+                sha: String::new(),
+                hits: vec![
+                    json!({"path": "pages/index.tsx", "line": 1, "text": "<h1>Groceries</h1>", "context": false}),
+                ],
+                truncated: false,
+            })
+            .await;
+    }
 
     let (_, found) = call(
         &state,
@@ -9499,6 +9957,17 @@ async fn search_code_paths_string() {
     )
     .await;
     assert!(result(&found).get("isError").is_none(), "{found:?}");
+    // Both lenient forms send the glob; the mismatch shape never reaches it.
+    let queries = stub.search_queries().await;
+    assert_eq!(queries.len(), 2, "{queries:?}");
+    assert!(
+        queries[0].contains("pages/*.tsx"),
+        "the string form sends its glob: {queries:?}"
+    );
+    assert!(
+        queries[1].contains("\"*.tsx\""),
+        "the alias sends its glob: {queries:?}"
+    );
 
     let (_, bad) = call(
         &state,
@@ -9528,6 +9997,32 @@ async fn show_commit_budget_stats_and_filter() {
         .as_str()
         .unwrap()
         .to_string();
+    // Detail files+patch are scripted (diff generation is the server's,
+    // covered live): the test asserts Outer's budgeting, stats and
+    // path-narrowing over them.
+    let stub = test_stub(&state).await;
+    stub.script(
+        "GET",
+        "commit-detail",
+        200,
+        serde_json::json!({"files": [], "patch": ""}),
+    )
+    .await;
+    let big_patch = format!(
+        "diff --git a/big.txt b/big.txt\n--- /dev/null\n+++ b/big.txt\n{}diff --git a/note.txt b/note.txt\n--- /dev/null\n+++ b/note.txt\n+small\n",
+        "+line\n".repeat(6000),
+    );
+    let big_detail = serde_json::json!({
+        "files": [
+            {"path": "big.txt", "status": "added", "additions": 6000, "deletions": 0},
+            {"path": "note.txt", "status": "added", "additions": 1, "deletions": 0},
+        ],
+        "patch": big_patch,
+    });
+    stub.script("GET", "commit-detail", 200, big_detail.clone())
+        .await;
+    // The `paths` call narrows Outer-side; the reply carries everything.
+    stub.script("GET", "commit-detail", 200, big_detail).await;
     let (_, shown) = call(
         &state,
         Some(&token),
@@ -9620,8 +10115,14 @@ async fn commit_edit_mismatch_reports_all_failures() {
         .await
         .fail_next_commit(
             400,
-            "edit_mismatch",
+            "invalid_argument",
             "exact edits do not match: edit 0 in \"app.ts\" matched 0 times (need exactly 1, or set replace_all); closest lines 1-3:\n1│ const a = 1;\n2│ const b = 2;\n3│ const c = 3;\nadjust `old` to match that text, or use line_edits lines 1-3; edit 1 in \"other.ts\" matched 2 times (need exactly 1, or set replace_all)",
+            Some(json!({"kind": "edit_mismatches", "failures": [
+                {"index": 0, "path": "app.ts", "matches": 0,
+                 "closest": {"startLine": 1, "endLine": 3,
+                    "text": "1│ const a = 1;\n2│ const b = 2;\n3│ const c = 3;",
+                    "whitespaceOnly": false}},
+                {"index": 1, "path": "other.ts", "matches": 2}]})),
         )
         .await;
     let (_, failed) = call(
@@ -9669,8 +10170,13 @@ async fn commit_edit_mismatch_reports_all_failures() {
         .await
         .fail_next_commit(
             400,
-            "edit_mismatch",
+            "invalid_argument",
             "exact edits do not match: edit 0 in \"app.ts\" matched 0 times (need exactly 1, or set replace_all); closest lines 1-3:\n1│ const a = 1;\n2│ const b = 2;\n3│ const c = 3;\nadjust `old` to match that text, or use line_edits lines 1-3",
+            Some(json!({"kind": "edit_mismatches", "failures": [
+                {"index": 0, "path": "app.ts", "matches": 0,
+                 "closest": {"startLine": 1, "endLine": 3,
+                    "text": "1│ const a = 1;\n2│ const b = 2;\n3│ const c = 3;",
+                    "whitespaceOnly": false}}]})),
         )
         .await;
     let (_, staged) = call(
@@ -9704,6 +10210,7 @@ async fn commit_duplicate_write_refuses() {
             400,
             "duplicate_write",
             "a.txt is written more than once in one commit",
+            None,
         )
         .await;
 
@@ -9741,6 +10248,7 @@ async fn commit_patch_mixed_with_writes_refuses() {
             400,
             "patch_mixed",
             "a commit carrying patch cannot also carry writes",
+            None,
         )
         .await;
 

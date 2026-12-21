@@ -986,7 +986,13 @@ mod tests {
         (status, body)
     }
 
-    async fn router_app(pool: &SqlitePool, _state: &tempfile::TempDir) -> Router {
+    async fn router_app(
+        pool: &SqlitePool,
+        _state: &tempfile::TempDir,
+    ) -> (
+        Router,
+        std::sync::Arc<crate::platform::noite_stub::StubState>,
+    ) {
         let (config, _codes) = test_config();
         let auth = AuthState {
             pool: pool.clone(),
@@ -994,26 +1000,21 @@ mod tests {
         };
         seed_app(pool).await;
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
-        // The hosted project's D1 database the panel reads and writes.
-        if let Some(stub) =
-            crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
-        {
-            stub.seed_d1_sql(
-                "h-acme",
-                "DB",
-                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); \
-                 INSERT INTO users (id, name) VALUES (1, 'ana'), (2, 'bea');",
-            )
-            .await;
-        }
-        crate::http::router(crate::http::AppState {
-            pool: pool.clone(),
-            sync: StateSync::new("test"),
-            auth,
-            mcp,
-            site: crate::http::site::SiteDir::new(std::path::Path::new("/nonexistent-site")),
-            legal: crate::http::legal::LegalDir::missing(),
-        })
+        // The hosted stub behind the panel, for per-test scripted D1
+        // replies (the engine is the server's, covered live).
+        let stub = crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())
+            .expect("test stub");
+        (
+            crate::http::router(crate::http::AppState {
+                pool: pool.clone(),
+                sync: StateSync::new("test"),
+                auth,
+                mcp,
+                site: crate::http::site::SiteDir::new(std::path::Path::new("/nonexistent-site")),
+                legal: crate::http::legal::LegalDir::missing(),
+            }),
+            stub,
+        )
     }
 
     async fn login(pool: &SqlitePool, email: &str) -> String {
@@ -1027,7 +1028,7 @@ mod tests {
     async fn guards_owner_and_same_origin() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, _stub) = router_app(&pool, &state).await;
         // A second owner with their own app: cross-owner reads are 404.
         let now = crate::auth::now_ms();
         sqlx::query(
@@ -1084,7 +1085,7 @@ mod tests {
     async fn frozen_restore_refuses_before_touching_backups() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, _stub) = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         sqlx::query(
             "UPDATE app SET storage_frozen_at = 1, storage_frozen_detail = 'D1 over cap' \
@@ -1115,7 +1116,7 @@ mod tests {
     async fn d1_stays_owner_only_for_collaborators() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, _stub) = router_app(&pool, &state).await;
         // Collaborators count only while the owner is Pro (spec §7.4): the
         // 403 below is the owner check, not a missing role.
         sqlx::query("UPDATE user SET plan = 'pro' WHERE email = 'ana@example.com'")
@@ -1176,8 +1177,22 @@ mod tests {
     async fn tables_round_trip_through_router() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, stub) = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
+        stub.script(
+            "GET",
+            "d1-databases",
+            200,
+            serde_json::json!({"databases": ["DB"]}),
+        )
+        .await;
+        stub.script(
+            "GET",
+            "d1-tables",
+            200,
+            serde_json::json!({"databaseId": "DB", "tables": [{"name": "users", "rowCount": 2}]}),
+        )
+        .await;
         let (status, body) =
             authed_get(&app, "/api/console/apps/acme/data/d1/databases", &ana).await;
         assert_eq!(status, StatusCode::OK);
@@ -1202,7 +1217,7 @@ mod tests {
     async fn writes_audit_with_console_client() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, stub) = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         let write = |body: serde_json::Value| {
             let app = &app;
@@ -1224,6 +1239,16 @@ mod tests {
         let (status, _, body) = write(json!({"op": "insert", "values": {"name": "bea"}})).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["ok"], true);
+        // The refused shape is scripted (column checks are the server's,
+        // covered live): queued after the good insert, which rides the
+        // {ok: true} default.
+        stub.script(
+            "POST",
+            "d1-write",
+            400,
+            serde_json::json!({"code": "bad_query", "message": "stub: no such column \"nope\""}),
+        )
+        .await;
         // Refused writes still audit (invalid_argument, no values in the log).
         let (status, _, body) = write(json!({"op": "insert", "values": {"nope": "x"}})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1267,8 +1292,15 @@ mod tests {
     async fn bulk_delete_audits_and_caps() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, stub) = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
+        stub.script(
+            "POST",
+            "d1-delete-rows",
+            200,
+            serde_json::json!({"ok": true, "deleted": 2}),
+        )
+        .await;
         let (status, _, body) = send(
             &app,
             same_origin(Request::post(
@@ -1297,7 +1329,7 @@ mod tests {
     async fn an_unknown_console_restore_audits_invalid_argument_and_404() {
         let pool = test_pool().await;
         let state = tempfile::tempdir().unwrap();
-        let app = router_app(&pool, &state).await;
+        let (app, _stub) = router_app(&pool, &state).await;
         let ana = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
             &app,

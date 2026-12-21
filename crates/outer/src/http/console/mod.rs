@@ -2975,25 +2975,48 @@ mod tests {
         let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        stub.seed_issue(
-            "h-groceries",
+        // Group slices are scripted (grouping is the server's, covered
+        // live): the test asserts the console's shape, counts and scope
+        // mapping per slice.
+        let full = serde_json::json!({
+            "issues": [
+                {"fingerprint": "fp1", "message": "Error: kaboom",
+                 "culprit": "at handler (x:1:2)", "source": "server", "count": 3,
+                 "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": (now - 500) * 1000,
+                 "status": "open", "regressed": false, "statusAtUs": null,
+                 "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "events": []},
+                {"fingerprint": "fp-web", "message": "TypeError: null is not an object",
+                 "culprit": "at onClick (app.js:9:3)", "source": "browser", "count": 5,
+                 "firstSeenUs": (now - 900) * 1000, "lastSeenUs": (now - 600) * 1000,
+                 "status": "open", "regressed": false, "statusAtUs": null,
+                 "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "events": []},
+            ],
+            "counts": {"open": 2, "resolved": 0, "ignored": 0},
+            "s5xxLastHour": 0,
+        });
+        // Default, `status=open`, `source=server`, `status=open&source=browser`:
+        // one script per call (bad shapes refuse console-side).
+        stub.script("GET", "errors", 200, full.clone()).await;
+        stub.script("GET", "errors", 200, full.clone()).await;
+        stub.script(
+            "GET",
+            "errors",
+            200,
             serde_json::json!({
-                "fingerprint": "fp1", "message": "Error: kaboom",
-                "culprit": "at handler (x:1:2)", "source": "server", "count": 3,
-                "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": (now - 500) * 1000,
-                "status": "open", "regressed": false, "statusAtUs": null,
-                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "events": [],
+                "issues": [full["issues"][0].clone()],
+                "counts": {"open": 1, "resolved": 0, "ignored": 0},
+                "s5xxLastHour": 0,
             }),
         )
         .await;
-        stub.seed_issue(
-            "h-groceries",
+        stub.script(
+            "GET",
+            "errors",
+            200,
             serde_json::json!({
-                "fingerprint": "fp-web", "message": "TypeError: null is not an object",
-                "culprit": "at onClick (app.js:9:3)", "source": "browser", "count": 5,
-                "firstSeenUs": (now - 900) * 1000, "lastSeenUs": (now - 600) * 1000,
-                "status": "open", "regressed": false, "statusAtUs": null,
-                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "events": [],
+                "issues": [full["issues"][1].clone()],
+                "counts": {"open": 1, "resolved": 0, "ignored": 0},
+                "s5xxLastHour": 0,
             }),
         )
         .await;
@@ -3107,33 +3130,22 @@ mod tests {
         .await
         .unwrap();
     }
-    /// Seed one issue on the stub project behind `groceries` (hosted app).
-    async fn seed_issue(
-        stub: &crate::platform::noite_stub::StubState,
-        fp: &str,
-        status: &str,
-        resolved_at: Option<i64>,
-        now: i64,
-        source: &str,
-    ) {
-        stub.seed_issue(
-            "h-groceries",
-            serde_json::json!({
-                "fingerprint": fp,
-                "message": "Error: kaboom",
-                "culprit": "at handler (x:1:2)",
-                "source": source,
-                "count": 2,
-                "firstSeenUs": (now - 60_000) * 1000,
-                "lastSeenUs": (now - 1_000) * 1000,
-                "status": status,
-                "regressed": status == "open" && resolved_at.is_some(),
-                "statusAtUs": resolved_at.map(|ms| ms * 1000),
-                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
-                "events": [],
-            }),
-        )
-        .await;
+    /// One scripted overview row in the stub's wire shape.
+    fn wire_issue(fp: &str, status: &str, regressed: bool, now: i64) -> serde_json::Value {
+        serde_json::json!({
+            "fingerprint": fp,
+            "message": "Error: kaboom",
+            "culprit": "at handler (x:1:2)",
+            "source": "server",
+            "count": 2,
+            "firstSeenUs": (now - 60_000) * 1000,
+            "lastSeenUs": (now - 1_000) * 1000,
+            "status": status,
+            "regressed": regressed,
+            "statusAtUs": null,
+            "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            "events": [],
+        })
     }
 
     async fn seed_log(pool: &SqlitePool, seq: i64, ts_secs: i64, stream: &str, line: &str) {
@@ -3155,32 +3167,22 @@ mod tests {
         let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        seed_issue(&stub, "fp-open", "open", None, now, "server").await;
-        seed_issue(
-            &stub,
-            "fp-regressed",
-            "open",
-            Some(now - 30_000),
-            now,
-            "server",
-        )
-        .await;
-        seed_issue(
-            &stub,
-            "fp-resolved",
-            "resolved",
-            Some(now - 30_000),
-            now,
-            "server",
-        )
-        .await;
-        seed_issue(
-            &stub,
-            "fp-ignored",
-            "ignored",
-            Some(now - 30_000),
-            now,
-            "server",
+        // One scripted group (grouping is the server's, covered live):
+        // the test asserts the console's tab counts and regressed flags.
+        stub.script(
+            "GET",
+            "errors",
+            200,
+            serde_json::json!({
+                "issues": [
+                    wire_issue("fp-open", "open", false, now),
+                    wire_issue("fp-regressed", "open", true, now),
+                    wire_issue("fp-resolved", "resolved", false, now),
+                    wire_issue("fp-ignored", "ignored", false, now),
+                ],
+                "counts": {"open": 2, "resolved": 1, "ignored": 1},
+                "s5xxLastHour": 0,
+            }),
         )
         .await;
         let session = login(&pool, "ana@example.com").await;
@@ -3219,7 +3221,24 @@ mod tests {
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
         seed_app(&pool, "ben@example.com", "benblog", now).await;
-        seed_issue(&stub, "fp1", "open", None, now, "server").await;
+        // Triage replies plus the emptied open tab are scripted
+        // (transitions are the server's): the test asserts the console's
+        // mapping, refusal paths and auditing.
+        stub.script("PATCH", "errors", 200, serde_json::json!({"updated": 1}))
+            .await;
+        stub.script(
+            "GET",
+            "errors",
+            200,
+            serde_json::json!({
+                "issues": [], "counts": {"open": 0, "resolved": 1, "ignored": 0}, "s5xxLastHour": 0,
+            }),
+        )
+        .await;
+        stub.script("PATCH", "errors", 200, serde_json::json!({"updated": 1}))
+            .await;
+        stub.script("PATCH", "errors", 200, serde_json::json!({"updated": 1}))
+            .await;
         let session = login(&pool, "ana@example.com").await;
         // Resolve moves the issue out of the open tab.
         let (status, _, body) = send(
@@ -3374,6 +3393,22 @@ mod tests {
         seed_log(&pool, 0, now / 1000, "stdout", "local stale line").await;
         sqlx::query("UPDATE app SET platform = 'noite', noite_project_id = 'h-1' WHERE id = 'app-groceries'")
             .execute(&pool).await.unwrap();
+        // Tail, metrics and stream pages are scripted (filtering is the
+        // server's, covered live on shapes): the test asserts the console
+        // mapping and that local rows never leak in.
+        let journal = serde_json::json!([
+            {"seq": 11, "tsUs": 1_700_000_011_000_000i64, "stream": "stdout", "body": "hello hosted"},
+            {"seq": 12, "tsUs": 1_700_000_012_000_000i64, "stream": "stderr", "body": "ERROR hosted boom"},
+            {"seq": 13, "tsUs": 1_700_000_013_000_000i64, "stream": "stdout", "body": "hosted tail"},
+        ]);
+        // Initial page (?limit=2 tails to the last two), then the stream's
+        // polls; extras are harmless.
+        stub.state.script("GET", "logs", 200, serde_json::json!([
+            {"seq": 12, "tsUs": 1_700_000_012_000_000i64, "stream": "stderr", "body": "ERROR hosted boom"},
+            {"seq": 13, "tsUs": 1_700_000_013_000_000i64, "stream": "stdout", "body": "hosted tail"},
+        ])).await;
+        stub.state.script("GET", "logs", 200, journal.clone()).await;
+        stub.state.script("GET", "logs", 200, journal).await;
         let session = login(&pool, "ana@example.com").await;
 
         let (status, _, body) = send(
@@ -3480,9 +3515,10 @@ mod tests {
         let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        for fp in ["fp1", "fp2", "fp3"] {
-            seed_issue(&stub, fp, "open", None, now, "server").await;
-        }
+        // One scripted bulk update (transitions are the server's): unknown
+        // fingerprints fall through to the {updated: 0} default.
+        stub.script("PATCH", "errors", 200, serde_json::json!({"updated": 2}))
+            .await;
         let session = login(&pool, "ana@example.com").await;
         let bulk = |action: &str, fps: serde_json::Value| {
             post_json(
@@ -3524,22 +3560,31 @@ mod tests {
         let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        stub.seed_issue(
-            "h-groceries",
-            serde_json::json!({
-                "fingerprint": "fp1", "message": "Error: kaboom",
-                "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
-                "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": now * 1000,
-                "status": "open", "regressed": false, "statusAtUs": null,
-                "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-                "events": [{
-                    "tsUs": now * 1000,
-                    "logs": ["Error: kaboom"],
-                    "frames": [{"function": "handler", "location": "x:1:2", "inApp": true}],
-                }],
-            }),
-        )
-        .await;
+        // One scripted detail (aggregation is the server's, covered live
+        // on shapes): the test asserts the console's sparkline and
+        // recent-lines mapping.
+        stub
+            .script(
+                "GET",
+                "error-detail",
+                200,
+                serde_json::json!({
+                    "issue": {
+                        "fingerprint": "fp1", "message": "Error: kaboom",
+                        "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+                        "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": now * 1000,
+                        "status": "open", "regressed": false, "statusAtUs": null,
+                        "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    },
+                    "events": [{
+                        "tsUs": now * 1000,
+                        "logs": ["Error: kaboom"],
+                        "frames": [{"function": "handler", "location": "x:1:2", "inApp": true}],
+                    }],
+                    "hourlyStartMs": now - 23 * 3_600_000,
+                }),
+            )
+            .await;
         let fp = "fp1";
         let session = login(&pool, "ana@example.com").await;
         let (status, _, body) = send(
@@ -3583,39 +3628,29 @@ mod tests {
         let (app, pool, stub) = test_app_with_stub().await;
         let now = crate::auth::now_ms();
         seed_app(&pool, "ana@example.com", "groceries", now).await;
-        let ts = now / 1000;
-        stub.append_log(
-            "h-groceries",
-            0,
-            ts * 1_000_000,
-            "stdout",
-            "INFO serving on :8080",
-        )
-        .await;
-        stub.append_log(
-            "h-groceries",
-            1,
-            ts * 1_000_000,
-            "stdout",
-            "console.log hello visitor",
-        )
-        .await;
-        stub.append_log(
-            "h-groceries",
-            2,
-            ts * 1_000_000,
-            "stderr",
-            "ERROR disk full on vol-9",
-        )
-        .await;
-        stub.append_log(
-            "h-groceries",
-            3,
-            ts * 1_000_000,
-            "stderr",
-            "WARN retrying fetch",
-        )
-        .await;
+        // Filtered pages are scripted (filtering is the server's, covered
+        // live on shapes): the test asserts the console's mapping, paging
+        // and bad-shape refusal per query. Bad shapes refuse console-side
+        // and consume nothing.
+        let ts_us = now / 1000 * 1_000_000;
+        let entry = |seq: i64, stream: &str, body: &str| serde_json::json!({"seq": seq, "tsUs": ts_us, "stream": stream, "body": body});
+        let serving = entry(0, "stdout", "INFO serving on :8080");
+        let hello = entry(1, "stdout", "console.log hello visitor");
+        let disk = entry(2, "stderr", "ERROR disk full on vol-9");
+        let retry = entry(3, "stderr", "WARN retrying fetch");
+        // ?q=DISK, ?stream=stderr&level=warn, the hour window, the empty
+        // window, ?limit=2 tail, ?limit=2&before=: one script per call.
+        for page in [
+            vec![disk.clone()],
+            vec![retry.clone()],
+            vec![serving.clone(), hello.clone(), disk.clone(), retry.clone()],
+            vec![],
+            vec![disk.clone(), retry.clone()],
+            vec![serving.clone(), hello.clone()],
+        ] {
+            stub.script("GET", "logs", 200, serde_json::Value::Array(page))
+                .await;
+        }
         let session = login(&pool, "ana@example.com").await;
         let get = |qs: &str| authed(&format!("/api/console/apps/groceries/logs{qs}"), &session);
         // Substring search is case-insensitive; stream and level filter.
@@ -3660,7 +3695,7 @@ mod tests {
         assert_eq!(tail[1]["line"].as_str().unwrap(), "WARN retrying fetch");
         assert_eq!(
             tail[1]["ts"].as_i64().unwrap(),
-            ts * 1000,
+            ts_us / 1000,
             "console log timestamps are unix ms, like every other console time"
         );
         let before = tail[0]["seq"].as_u64().unwrap();
@@ -5304,7 +5339,46 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        seed_issue(&stub, "fp1", "open", None, now, "server").await;
+        // Issues are scripted (grouping is the server's, covered live):
+        // the list, the detail, and the two triage calls each consume
+        // one script.
+        stub.script(
+            "GET",
+            "errors",
+            200,
+            serde_json::json!({
+                "issues": [
+                    {"fingerprint": "fp1", "message": "Error: kaboom",
+                     "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+                     "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": now * 1000,
+                     "status": "open", "regressed": false, "statusAtUs": null},
+                ],
+                "counts": {"open": 1, "resolved": 0, "ignored": 0},
+                "s5xxLastHour": 0,
+            }),
+        )
+        .await;
+        stub.script(
+            "GET",
+            "error-detail",
+            200,
+            serde_json::json!({
+                "issue": {
+                    "fingerprint": "fp1", "message": "Error: kaboom",
+                    "culprit": "at handler (x:1:2)", "source": "server", "count": 1,
+                    "firstSeenUs": (now - 1_000) * 1000, "lastSeenUs": now * 1000,
+                    "status": "open", "regressed": false, "statusAtUs": null,
+                    "hourly": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                },
+                "events": [],
+                "hourlyStartMs": now - 23 * 3_600_000,
+            }),
+        )
+        .await;
+        stub.script("PATCH", "errors", 200, serde_json::json!({"updated": 1}))
+            .await;
+        stub.script("PATCH", "errors", 200, serde_json::json!({"updated": 1}))
+            .await;
         let bruno = login(&pool, "bruno@example.com").await;
         let stranger = login(&pool, "stranger@example.com").await;
 

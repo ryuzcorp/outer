@@ -108,13 +108,7 @@ async fn noite_add_example(
             if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
                 tracing::warn!("add_example refund failed: {refund:#}");
             }
-            return Err(super::platform_write_err(
-                backend,
-                MCP_EXAMPLE_LABEL,
-                e,
-                MovedHint::Commit,
-            )
-            .await);
+            return Err(super::platform_write_err(e, MovedHint::Commit));
         }
     };
     let sha = outcome.sha;
@@ -134,13 +128,7 @@ async fn noite_add_example(
         Err(err) => {
             // The commit exists, so the change counts even though no deploy
             // runs: report the mapping error, like a blocked native deploy.
-            return Err(super::platform_write_err(
-                backend,
-                MCP_EXAMPLE_LABEL,
-                err,
-                MovedHint::Commit,
-            )
-            .await);
+            return Err(super::platform_write_err(err, MovedHint::Commit));
         }
     };
     let deploy = super::await_noite_deploy(

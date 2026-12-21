@@ -193,8 +193,9 @@ pub fn write_key_for(prefix: &str, parts: &[&str]) -> String {
     format!("outer-{prefix}-{}", &hex[..40])
 }
 
-/// Which retry hint a moved tip carries: a direct commit re-reads and
-/// retries with the fresh base; a ship restages the draft on the new head.
+/// Which retry hint a moved tip carries: a direct commit retries with the
+/// fresh base the typed refusal names; a ship restages the draft on the
+/// new head.
 pub enum MovedHint {
     Commit,
     Ship,
@@ -202,49 +203,46 @@ pub enum MovedHint {
 
 /// A [`PlatformError`](crate::platform::PlatformError) from a write path as
 /// a tool error. Commit refusals keep the existing commit errors (identical
-/// messages on both backends); a moved tip re-reads the fresh head first
-/// so the retry hint names it, exactly like the native conflict does. A
-/// stale blob pin already names the path and both blobs.
-pub async fn platform_write_err(
-    backend: &crate::platform::Backend,
-    label: &str,
-    err: crate::platform::PlatformError,
-    hint: MovedHint,
-) -> ToolError {
+/// messages on both backends); a moved tip carries the fresh head in the
+/// typed error itself. A stale blob pin already names the path and both
+/// blobs. Any other coded conflict (a promote the server refused without
+/// moving the tip, an idempotency mismatch) surfaces as the plain coded
+/// platform error.
+pub fn platform_write_err(err: crate::platform::PlatformError, hint: MovedHint) -> ToolError {
     use crate::platform::PlatformError as E;
     match err {
-        E::Commit(err) => ToolError::from_commit(*err),
-        E::Conflict { code, message } if code == "tip_moved" => {
-            let tip = backend
-                .history(None, None, 0, 1, label)
-                .await
-                .ok()
-                .and_then(|page| {
-                    page.head
-                        .or_else(|| page.commits.first().map(|entry| entry.sha.clone()))
-                })
-                .unwrap_or_default();
-            match hint {
-                MovedHint::Commit => ToolError::conflict(
-                    format!("tip moved under this commit: main is {tip}"),
-                    &tip,
-                )
-                .with_user(format!(
-                    "Someone changed the code since you read it. Read the latest files and retry with base {tip}."
-                )),
-                MovedHint::Ship => ToolError::conflict(
-                    format!(
-                        "the draft no longer promotes cleanly: main moved to {tip}; restage the draft on the new head and ship again ({message})"
-                    ),
-                    &tip,
-                )
-                .with_user(format!(
-                    "Someone changed the code since this draft was staged. Read the latest files, restage the draft and ship again with the new head {tip}."
-                )),
+        E::Commit(err) => match *err {
+            crate::platform::commit::CommitError::Conflict { current_sha }
+            | crate::platform::commit::CommitError::PreviewConflict { current_sha } => {
+                moved_tip_err(hint, &current_sha)
             }
-        }
+            other => ToolError::from_commit(other),
+        },
         E::Conflict { message, .. } => ToolError::new("conflict", message),
         other => platform_err(other),
+    }
+}
+
+/// A moved tip as a tool error: the retry hint names the fresh head the
+/// typed error already carries.
+fn moved_tip_err(hint: MovedHint, tip: &str) -> ToolError {
+    match hint {
+        MovedHint::Commit => ToolError::conflict(
+            format!("tip moved under this commit: main is {tip}"),
+            tip,
+        )
+        .with_user(format!(
+            "Someone changed the code since you read it. Read the latest files and retry with base {tip}."
+        )),
+        MovedHint::Ship => ToolError::conflict(
+            format!(
+                "the draft no longer promotes cleanly: main moved to {tip}; restage the draft on the new head and ship again"
+            ),
+            tip,
+        )
+        .with_user(format!(
+            "Someone changed the code since this draft was staged. Read the latest files, restage the draft and ship again with the new head {tip}."
+        )),
     }
 }
 

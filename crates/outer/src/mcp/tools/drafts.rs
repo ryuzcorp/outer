@@ -731,13 +731,7 @@ async fn noite_ship(
                                 "Someone changed the code since this draft was staged. Read the latest files, stage a fix and ship again with base {current}."
                             )))
                         }
-                        other => Err(super::platform_write_err(
-                            backend,
-                            MCP_SHIP_LABEL,
-                            other,
-                            MovedHint::Ship,
-                        )
-                        .await),
+                        other => Err(super::platform_write_err(other, MovedHint::Ship)),
                     };
                 }
             };
@@ -810,9 +804,7 @@ async fn noite_ship(
         Err(err) => {
             // The commit exists, so the change counts even though no deploy
             // runs: report the mapping error, like a blocked native deploy.
-            return Err(
-                super::platform_write_err(backend, MCP_SHIP_LABEL, err, MovedHint::Ship).await,
-            );
+            return Err(super::platform_write_err(err, MovedHint::Ship));
         }
     };
     let deploy = super::await_noite_deploy(
@@ -849,31 +841,43 @@ async fn noite_ship(
     ))
 }
 
-/// Map a failed ship commit. A moved `main` (coded `tip_moved`, or the
-/// plain 409 Noite's response policy genericizes) is a conflict naming the
-/// fresh tip; the local draft stays so the agent can diff and retry.
-/// Everything else maps onto the existing write errors.
+/// Map a failed ship commit. A moved `main` (typed `tip_moved` details, or
+/// the plain 409 of a promote the server refused without moving the tip —
+/// a non-fast-forward draft) is a conflict naming the fresh tip; the local
+/// draft stays so the agent can diff and retry. Everything else maps onto
+/// the existing write errors.
 async fn ship_commit_err(
     backend: &crate::platform::Backend,
     err: crate::platform::PlatformError,
 ) -> ToolError {
     use super::{MovedHint, MCP_SHIP_LABEL};
     use crate::platform::PlatformError as E;
-    let moved = match &err {
-        E::Conflict { code, .. } => code == "tip_moved",
-        E::Api { status, .. } => *status == 409,
-        _ => false,
+    // The typed refusal already carries the moved tip; a plain 409 (a
+    // non-fast-forward promote) re-reads the head it did not move.
+    let embedded_tip = match &err {
+        E::Commit(err) => match &**err {
+            crate::platform::commit::CommitError::Conflict { current_sha }
+            | crate::platform::commit::CommitError::PreviewConflict { current_sha } => {
+                Some(current_sha.clone())
+            }
+            _ => None,
+        },
+        _ => None,
     };
+    let moved = embedded_tip.is_some() || matches!(&err, E::Api { status, .. } if *status == 409);
     if moved {
-        let tip = backend
-            .history(None, None, 0, 1, MCP_SHIP_LABEL)
-            .await
-            .ok()
-            .and_then(|page| {
-                page.head
-                    .or_else(|| page.commits.first().map(|entry| entry.sha.clone()))
-            })
-            .unwrap_or_default();
+        let tip = match embedded_tip {
+            Some(tip) if !tip.is_empty() => tip,
+            _ => backend
+                .history(None, None, 0, 1, MCP_SHIP_LABEL)
+                .await
+                .ok()
+                .and_then(|page| {
+                    page.head
+                        .or_else(|| page.commits.first().map(|entry| entry.sha.clone()))
+                })
+                .unwrap_or_default(),
+        };
         return ToolError::conflict(
             format!(
                 "the draft no longer applies on the current main tip: main is {tip}; diff the draft, stage a fix and ship again"
@@ -884,7 +888,7 @@ async fn ship_commit_err(
             "Someone changed the code since this draft was staged. Read the latest files, stage a fix and ship again with base {tip}."
         ));
     }
-    super::platform_write_err(backend, MCP_SHIP_LABEL, err, MovedHint::Ship).await
+    super::platform_write_err(err, MovedHint::Ship)
 }
 
 /// Ship the draft as ONE commit through the normal commit path (gate,
@@ -1131,25 +1135,42 @@ async fn noite_stage(
     {
         // A moved tip after a dropped response is the ambiguous case: the
         // commit may have landed. Say so instead of re-keying onto the new
-        // tip and applying the same ops twice.
-        let moved = matches!(&err, crate::platform::PlatformError::Conflict { code, .. } if code == "tip_moved" || code == "idempotency_key_mismatch");
-        if moved {
-            return Err(ToolError::conflict(
-                format!(
-                    "the server draft for {} moved while this stage was in flight; it may already have landed. Run check {{app, diff: true}} before staging the same change again",
-                    app.slug
-                ),
-                &noite
+        // tip and applying the same ops twice. The typed refusal already
+        // carries the draft tip; an idempotency mismatch (no details)
+        // re-reads it.
+        let (is_moved, moved_tip) = match &err {
+            crate::platform::PlatformError::Commit(err) => match &**err {
+                crate::platform::commit::CommitError::PreviewConflict { current_sha } => {
+                    (true, Some(current_sha.clone()))
+                }
+                _ => (false, None),
+            },
+            crate::platform::PlatformError::Conflict { code, .. }
+                if code == "idempotency_key_mismatch" =>
+            {
+                (true, None)
+            }
+            _ => (false, None),
+        };
+        if is_moved {
+            let tip = match moved_tip {
+                Some(tip) if !tip.is_empty() => tip,
+                _ => noite
                     .draft_tip(project, &draft_id, MCP_STAGE_LABEL)
                     .await
                     .ok()
                     .flatten()
                     .unwrap_or_default(),
+            };
+            return Err(ToolError::conflict(
+                format!(
+                    "the server draft for {} moved while this stage was in flight; it may already have landed. Run check {{app, diff: true}} before staging the same change again",
+                    app.slug
+                ),
+                &tip,
             ));
         }
-        return Err(
-            super::platform_write_err(backend, MCP_STAGE_LABEL, err, MovedHint::Commit).await,
-        );
+        return Err(super::platform_write_err(err, MovedHint::Commit));
     }
     // Only after the server accepted the commit does the local draft move:
     // a failed or timed-out stage leaves the previous local ops intact so a

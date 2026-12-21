@@ -1161,13 +1161,7 @@ async fn noite_commit(
             if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
                 tracing::warn!("commit refund failed: {refund:#}");
             }
-            return Err(super::platform_write_err(
-                backend,
-                MCP_COMMIT_LABEL,
-                err,
-                MovedHint::Commit,
-            )
-            .await);
+            return Err(super::platform_write_err(err, MovedHint::Commit));
         }
     };
     let sha = outcome.sha.clone();
@@ -1182,13 +1176,7 @@ async fn noite_commit(
         Err(err) => {
             // The commit exists, so the change counts even though no deploy
             // runs: report the mapping error, like a blocked native deploy.
-            return Err(super::platform_write_err(
-                backend,
-                MCP_COMMIT_LABEL,
-                err,
-                MovedHint::Commit,
-            )
-            .await);
+            return Err(super::platform_write_err(err, MovedHint::Commit));
         }
     };
     let deploy = if !timeout.is_zero() {
@@ -1308,13 +1296,7 @@ async fn noite_commit_preview(
             if let Err(refund) = refund_change(&ctx.state.pool, &app.owner_id).await {
                 tracing::warn!("commit refund failed: {refund:#}");
             }
-            return Err(super::platform_write_err(
-                backend,
-                MCP_COMMIT_LABEL,
-                err,
-                MovedHint::Commit,
-            )
-            .await);
+            return Err(super::platform_write_err(err, MovedHint::Commit));
         }
     };
     let sha = outcome.sha;
@@ -1324,13 +1306,7 @@ async fn noite_commit_preview(
     {
         Ok(launch) => launch,
         Err(err) => {
-            return Err(super::platform_write_err(
-                backend,
-                MCP_COMMIT_LABEL,
-                err,
-                MovedHint::Commit,
-            )
-            .await);
+            return Err(super::platform_write_err(err, MovedHint::Commit));
         }
     };
     let deploy = if !timeout.is_zero() {
@@ -1896,10 +1872,7 @@ async fn noite_rollback_to(
                     ),
                     other => ToolError::from_commit(other),
                 },
-                other => {
-                    super::platform_write_err(backend, MCP_ROLLBACK_LABEL, other, MovedHint::Commit)
-                        .await
-                }
+                other => super::platform_write_err(other, MovedHint::Commit),
             });
         }
     };
@@ -1919,13 +1892,7 @@ async fn noite_rollback_to(
         {
             Ok(info) => info.deploy_id,
             Err(err) => {
-                return Err(super::platform_write_err(
-                    backend,
-                    MCP_ROLLBACK_LABEL,
-                    err,
-                    MovedHint::Commit,
-                )
-                .await);
+                return Err(super::platform_write_err(err, MovedHint::Commit));
             }
         },
     };
