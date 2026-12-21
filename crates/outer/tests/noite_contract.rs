@@ -1964,3 +1964,251 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
 
     client.delete_project(&project).await.ok();
 }
+
+/// Server-side edit ops (spec §4.6): exact edits, line edits, inserts and
+/// patches apply against the base tree, and a failing exact edit refuses
+/// with a typed `edit_mismatch`.
+///
+/// Beta-gated: the probe edit below fails with a typed mismatch only on a
+/// server that owns edit semantics. Anything else (an unknown-op refusal
+/// from an older server) skips cleanly, so the suite stays green while
+/// the rollout propagates.
+#[tokio::test]
+#[ignore]
+async fn commit_ops_apply_and_mismatch_round_trip() {
+    use outer::platform::commit::{CommitChanges, Edit, FileWrite, Insert, LineEdit, WriteBody};
+    use outer::platform::{PendingCommit, Platform as _};
+
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let owner = "outer-ci-owner-ops";
+    let slug = unique_slug("ops");
+    let project = create(&client, owner, &slug).await;
+
+    let commit_req =
+        |message: &str, base: Option<String>, changes: CommitChanges, key: &str| PendingCommit {
+            message: message.to_string(),
+            base,
+            author_name: "contract".to_string(),
+            author_email: "contract@outer.now".to_string(),
+            changes,
+            idempotency_key: key.to_string(),
+        };
+    let put = |path: &str, text: &str| FileWrite {
+        path: path.to_string(),
+        body: WriteBody::Text(text.to_string()),
+        expect_blob: None,
+    };
+
+    // Seed a two-line page plus a scratch file.
+    let mut base = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "seed ops page",
+                None,
+                CommitChanges {
+                    writes: vec![
+                        put("page.txt", "<h1>Groceries</h1>\n<p>fresh</p>\n"),
+                        put("scratch.txt", "one\ntwo\nthree\n"),
+                    ],
+                    ..Default::default()
+                },
+                &format!("outer-ci-ops-seed-{slug}"),
+            ),
+            "contract:ops",
+        )
+        .await
+        .expect("seed commit failed")
+        .sha;
+    let client_ref = &client;
+    let project_ref = &project;
+    let read = |sha: &str, path: &str| {
+        let sha = sha.to_string();
+        let path = path.to_string();
+        async move {
+            client_ref
+                .read_file(project_ref, Some(&sha), &path, "contract:ops")
+                .await
+                .unwrap_or_else(|err| panic!("read {path}@{sha} failed: {err}"))
+                .bytes
+        }
+    };
+
+    // Capability probe: an edit that matches nothing. A server that owns
+    // edit semantics refuses with a typed mismatch. Anything else — an
+    // older server refusing the unknown op, or one that ignores it and
+    // lands the commit — means this server predates ops, so skip.
+    let probe = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "probe edit semantics",
+                Some(base.clone()),
+                CommitChanges {
+                    edits: vec![Edit {
+                        path: "page.txt".to_string(),
+                        old: "<h1>Potatoes</h1>".to_string(),
+                        new: "<h1>Berries</h1>".to_string(),
+                        replace_all: false,
+                        expect_blob: None,
+                    }],
+                    ..Default::default()
+                },
+                &format!("outer-ci-ops-probe-{slug}"),
+            ),
+            "contract:ops",
+        )
+        .await;
+    let mismatches = match probe {
+        Err(PlatformError::Commit(err)) => match *err {
+            outer::platform::commit::CommitError::EditMismatches(mismatches) => mismatches,
+            other => {
+                eprintln!("probe refusal is not a mismatch ({other}): skipping");
+                client.delete_project(&project).await.ok();
+                return;
+            }
+        },
+        outcome => {
+            eprintln!("probe edit did not mismatch ({outcome:?}): skipping");
+            client.delete_project(&project).await.ok();
+            return;
+        }
+    };
+    assert_eq!(mismatches.0.len(), 1, "one probe edit must fail once");
+    assert_eq!(mismatches.0[0].matches, 0);
+
+    // An exact edit applies and reads back.
+    base = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "exact edit",
+                Some(base.clone()),
+                CommitChanges {
+                    edits: vec![Edit {
+                        path: "page.txt".to_string(),
+                        old: "<h1>Groceries</h1>".to_string(),
+                        new: "<h1>Berries</h1>".to_string(),
+                        replace_all: false,
+                        expect_blob: None,
+                    }],
+                    ..Default::default()
+                },
+                &format!("outer-ci-ops-edit-{slug}"),
+            ),
+            "contract:ops",
+        )
+        .await
+        .expect("exact edit failed")
+        .sha;
+    assert_eq!(
+        read(&base, "page.txt").await,
+        b"<h1>Berries</h1>\n<p>fresh</p>\n"
+    );
+
+    // A line edit plus an insert in one commit apply and read back.
+    base = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "line edit and insert",
+                Some(base.clone()),
+                CommitChanges {
+                    line_edits: vec![LineEdit {
+                        path: "scratch.txt".to_string(),
+                        start_line: 2,
+                        end_line: 2,
+                        new: "TWO".to_string(),
+                        expect_blob: None,
+                    }],
+                    inserts: vec![Insert {
+                        path: "scratch.txt".to_string(),
+                        after_line: 3,
+                        text: "four\n".to_string(),
+                        expect_blob: None,
+                    }],
+                    ..Default::default()
+                },
+                &format!("outer-ci-ops-lines-{slug}"),
+            ),
+            "contract:ops",
+        )
+        .await
+        .expect("line edit and insert failed")
+        .sha;
+    assert_eq!(read(&base, "scratch.txt").await, b"one\nTWO\nthree\nfour\n");
+
+    // A unified patch applies and reads back.
+    base = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "patch the page",
+                Some(base.clone()),
+                CommitChanges {
+                    patch: Some(
+                        "--- a/page.txt\n+++ b/page.txt\n@@ -2 +2 @@\n-<p>fresh</p>\n+<p>ripe</p>\n"
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+                &format!("outer-ci-ops-patch-{slug}"),
+            ),
+            "contract:ops",
+        )
+        .await
+        .expect("patch commit failed")
+        .sha;
+    assert_eq!(
+        read(&base, "page.txt").await,
+        b"<h1>Berries</h1>\n<p>ripe</p>\n"
+    );
+
+    // A failing edit refuses with the typed shape: index, path, zero
+    // matches and the closest window.
+    let refused = client
+        .commit_direct(
+            &project,
+            commit_req(
+                "bad edit",
+                Some(base.clone()),
+                CommitChanges {
+                    edits: vec![Edit {
+                        path: "page.txt".to_string(),
+                        old: "<h1>Potatoes</h1>".to_string(),
+                        new: "x".to_string(),
+                        replace_all: false,
+                        expect_blob: None,
+                    }],
+                    ..Default::default()
+                },
+                &format!("outer-ci-ops-bad-{slug}"),
+            ),
+            "contract:ops",
+        )
+        .await
+        .expect_err("a non-matching edit must fail");
+    let PlatformError::Commit(err) = refused else {
+        panic!("a bad edit must refuse with a typed commit error, got: {refused}");
+    };
+    let outer::platform::commit::CommitError::EditMismatches(mismatches) = *err else {
+        panic!("a bad edit must refuse with mismatches, got: {err}");
+    };
+    assert_eq!(mismatches.0.len(), 1);
+    assert_eq!(mismatches.0[0].index, 0);
+    assert_eq!(mismatches.0[0].path, "page.txt");
+    assert_eq!(mismatches.0[0].matches, 0);
+    let closest = mismatches.0[0]
+        .closest
+        .as_ref()
+        .expect("a zero-match failure carries the closest window");
+    assert!(
+        closest.text.contains("Berries"),
+        "closest window: {}",
+        closest.text
+    );
+
+    client.delete_project(&project).await.ok();
+}

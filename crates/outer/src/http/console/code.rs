@@ -555,7 +555,7 @@ mod tests {
     use crate::auth::test_support::{test_config, test_pool};
     use crate::auth::{create_session, AuthConfig, AuthState};
     use crate::mcp::McpState;
-    use crate::platform::commit::{Author, CommitRequest, Edit, FileWrite, WriteBody};
+    use crate::platform::commit::{Author, CommitRequest, FileWrite, WriteBody};
     use crate::store::snapshot::StateSync;
     use axum::body::Body;
     use axum::http::Request;
@@ -688,19 +688,16 @@ mod tests {
             message: "add about, drop notes".to_string(),
             base: None,
             changes: crate::platform::commit::CommitChanges {
-                writes: vec![text(
-                    "pages/about.tsx",
-                    "export default function About() {\n  return <p>us</p>;\n}\n",
-                )],
-                edits: vec![Edit {
-                    path: "notes/todo.txt".to_string(),
-                    old: "eggs\n".to_string(),
-                    new: "eggs\nbread\n".to_string(),
-                    replace_all: false,
-                    expect_blob: None,
-                }],
+                // Full-file write, not an edit: the harness seeds trees,
+                // and op application is the server's job (thin stub).
+                writes: vec![
+                    text(
+                        "pages/about.tsx",
+                        "export default function About() {\n  return <p>us</p>;\n}\n",
+                    ),
+                    text("notes/todo.txt", "milk\neggs\nbread\n"),
+                ],
                 deletes: vec!["README.md".to_string()],
-                moves: vec![],
                 ..Default::default()
             },
             author: author(),

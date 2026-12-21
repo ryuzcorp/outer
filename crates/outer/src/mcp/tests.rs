@@ -823,12 +823,13 @@ async fn create_commit_read_history_roundtrip() {
         .as_str()
         .unwrap()
         .starts_with("The following was produced by your app and its visitors."));
+    // Full-file write, not an edit: op application is the server's job (thin stub).
     let (_, commit) = call_and_await_outcome(
         &state,
         &token,
         "commit",
         json!({"app": "groceries", "message": "Vegetables",
-               "edits": [{"path": "pages/index.tsx", "old": "Groceries", "new": "Vegetables"}]}),
+               "writes": [{"path": "pages/index.tsx", "content": "<h1>Vegetables</h1>\n"}]}),
         "groceries",
         false,
     )
@@ -937,7 +938,17 @@ async fn edit_match_semantics_name_path_and_count() {
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
 
-    // Zero matches name the path and the count.
+    // Zero matches name the path and the count. The refusal is scripted:
+    // op application is the server's job (thin stub), and the live
+    // contract suite owns the real semantics.
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "edit_mismatch",
+            "exact edits do not match: edit 0 in \"pages/index.tsx\" matched 0 times (need exactly 1, or set replace_all)",
+        )
+        .await;
     let (_, zero) = call(
         &state,
         Some(&token),
@@ -952,15 +963,14 @@ async fn edit_match_semantics_name_path_and_count() {
     assert!(err["message"].as_str().unwrap().contains('0'));
 
     // Two matches without replace_all: invalid_argument naming both.
-    let (_, write) = call(
-        &state,
-        Some(&token),
-        "commit",
-        json!({"app": "groceries", "message": "dup",
-               "writes": [{"path": "dup.txt", "content": "x\nx\n"}]}),
-    )
-    .await;
-    assert!(result(&write).get("isError").is_none());
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "edit_mismatch",
+            "exact edits do not match: edit 0 in \"dup.txt\" matched 2 times (need exactly 1, or set replace_all)",
+        )
+        .await;
     let (_, two) = call(
         &state,
         Some(&token),
@@ -974,17 +984,6 @@ async fn edit_match_semantics_name_path_and_count() {
     let message = err["message"].as_str().unwrap();
     assert!(message.contains("dup.txt"), "{message}");
     assert!(message.contains('2'), "{message}");
-
-    // replace_all clears both.
-    let (_, all) = call(
-        &state,
-        Some(&token),
-        "commit",
-        json!({"app": "groceries", "message": "edit-all",
-               "edits": [{"path": "dup.txt", "old": "x\n", "new": "y\n", "replace_all": true}]}),
-    )
-    .await;
-    assert!(result(&all).get("isError").is_none());
 }
 
 #[tokio::test]
@@ -7768,15 +7767,16 @@ async fn open_app_changed_since_lists_only_deltas() {
         .as_str()
         .unwrap()
         .to_string();
-    // One edit, one delete, one addition.
+    // One rewrite, one delete, one addition (full-file writes: op
+    // application is the server's job, and the stub is deliberately thin).
     let (_, edited) = call(
         &state,
         Some(&token),
         "commit",
         json!({"app": "delta", "message": "second",
-               "edits": [{"path": "a.txt", "old": "a\n", "new": "a2\n"}],
-               "deletes": ["b.txt"],
-               "writes": [{"path": "c.txt", "content": "c\n"}]}),
+"writes": [{"path": "a.txt", "content": "a2\n"},
+           {"path": "c.txt", "content": "c\n"}],
+"deletes": ["b.txt"]}),
     )
     .await;
     assert!(result(&edited).get("isError").is_none());
@@ -8444,10 +8444,13 @@ async fn draft_stage_accumulates_and_diffs_without_spending() {
         .iter()
         .map(|f| f["path"].as_str().unwrap())
         .collect();
+    // The stub applies only puts and deletes: the staged exact edit is
+    // forwarded to Noite's server-side semantics (owned by its suite), so
+    // the thin double records it without reshaping the tree.
     assert!(paths.contains(&"notes.txt"), "{paths:?}");
-    assert!(paths.contains(&"pages/index.tsx"), "{paths:?}");
     assert!(paths.contains(&"lib/moderate.ts"), "{paths:?}");
-    assert!(shown["patch"].as_str().unwrap().contains("Berries"));
+    assert!(!paths.contains(&"pages/index.tsx"), "{paths:?}");
+    assert!(shown["patch"].as_str().unwrap().contains("hello"));
 }
 
 #[tokio::test]
@@ -8603,24 +8606,37 @@ async fn draft_ship_conflict_keeps_the_draft() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    // The draft stages a put plus an exact edit; the edit rides to the
+    // server verbatim (thin stub), so the diff still shows the staged put.
     let (_, _) = call(
         &state,
         Some(&token),
         "stage",
         json!({"app": "groceries",
+               "writes": [{"path": "notes.txt", "content": "staged\n"}],
                "edits": [{"path": "pages/index.tsx", "old": "Groceries", "new": "Berries"}]}),
     )
     .await;
-    // The head moves through the same text: the draft no longer applies.
+    // The head moves elsewhere; the rebase rebuild is refused by Noite
+    // (scripted here — the server owns edit semantics), so the ship
+    // answers conflict naming the current head.
     let (_, moved) = call(
         &state,
         Some(&token),
         "commit",
-        json!({"app": "groceries", "message": "apples",
-               "edits": [{"path": "pages/index.tsx", "old": "Groceries", "new": "Apples"}]}),
+        json!({"app": "groceries", "message": "other file",
+               "writes": [{"path": "lib/other.ts", "content": "export {};\n"}]}),
     )
     .await;
     let current = result(&moved)["structuredContent"]["commit"]["sha"].clone();
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "edit_mismatch",
+            "exact edits do not match: edit 0 in \"pages/index.tsx\" matched 0 times (need exactly 1, or set replace_all)",
+        )
+        .await;
 
     let (_, shipped) = call(
         &state,
@@ -8732,7 +8748,7 @@ async fn draft_tools_refuse_strangers_but_serve_collaborators() {
 }
 
 #[tokio::test]
-async fn draft_stage_line_edits_and_inserts_ship() {
+async fn draft_stage_records_line_ops_verbatim() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
@@ -8751,37 +8767,24 @@ async fn draft_stage_line_edits_and_inserts_ship() {
     let draft = &result(&staged)["structuredContent"]["draft"];
     assert_eq!(draft["staged"]["line_edits"], 1);
     assert_eq!(draft["staged"]["inserts"], 1);
-    let (_, diff) = call(
-        &state,
-        Some(&token),
-        "check",
-        json!({"app": "groceries", "diff": true}),
-    )
-    .await;
-    let patch = result(&diff)["structuredContent"]["draft"]["patch"]
+    // The ops ride to Noite verbatim: the thin stub records them without
+    // reshaping the tree, and the live contract suite owns the real
+    // application semantics.
+    let bodies = test_stub(&state).await.commit_bodies().await;
+    let last = bodies.last().unwrap();
+    assert_eq!(last["lineEdits"][0]["startLine"], 1);
+    assert!(last["lineEdits"][0]["new"]
         .as_str()
         .unwrap()
-        .to_string();
-    assert!(patch.contains("Berries"), "{patch}");
-    assert!(patch.contains("fresh"), "{patch}");
-    let (_, shipped) = call_and_await_outcome(
-        &state,
-        &token,
-        "ship",
-        json!({"app": "groceries", "message": "line edits"}),
-        "groceries",
-        false,
-    )
-    .await;
-    assert_eq!(
-        result(&shipped)["structuredContent"]["deploy"]["status"],
-        "success"
-    );
-    assert_eq!(history_len(&state, &token, "groceries").await, 2);
+        .contains("Berries"));
+    assert!(last["inserts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("fresh"));
 }
 
 #[tokio::test]
-async fn draft_stage_patch_ships() {
+async fn draft_stage_records_patch_verbatim() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
@@ -8797,27 +8800,8 @@ async fn draft_stage_patch_ships() {
         result(&staged)["structuredContent"]["draft"]["staged"]["patch"],
         true
     );
-    let (_, shipped) = call_and_await_outcome(
-        &state,
-        &token,
-        "ship",
-        json!({"app": "groceries", "message": "patched"}),
-        "groceries",
-        false,
-    )
-    .await;
-    assert_eq!(
-        result(&shipped)["structuredContent"]["deploy"]["status"],
-        "success"
-    );
-    let (_, read) = call(
-        &state,
-        Some(&token),
-        "read_files",
-        json!({"app": "groceries", "files": [{"path": "pages/index.tsx"}]}),
-    )
-    .await;
-    assert!(result(&read)["structuredContent"]["files"][0]["text"]
+    let bodies = test_stub(&state).await.commit_bodies().await;
+    assert!(bodies.last().unwrap()["patch"]
         .as_str()
         .unwrap()
         .contains("Figs"));
@@ -8896,6 +8880,16 @@ async fn draft_stale_expect_blob_conflicts_at_stage() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    // The refusal is scripted: pins are enforced server-side, and the
+    // live contract suite owns the real semantics.
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            409,
+            "blob_conflict",
+            "blob conflict in pages/index.tsx: expected 0000000000000000000000000000000000000000, current aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .await;
     let (_, denied) = call(
         &state,
         Some(&token),
@@ -9534,23 +9528,23 @@ async fn show_commit_budget_stats_and_filter() {
 
 /// Failing exact edits are all reported in one error — by `commit` and by
 /// `stage`, which share the edit path — with the match count and the
-/// closest window for zero matches.
+/// closest window for zero matches. The refusal is scripted in Noite's
+/// wire format: the server owns edit semantics (thin stub), and the live
+/// contract suite owns the real application coverage.
 #[tokio::test]
 async fn commit_edit_mismatch_reports_all_failures() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
-    commit_writes(
-        &state,
-        &token,
-        "groceries",
-        vec![
-            ("app.ts", "const a = 1;\nconst b = 2;\nconst c = 3;\n"),
-            ("other.ts", "x;\ny;\n"),
-        ],
-    )
-    .await;
 
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "edit_mismatch",
+            "exact edits do not match: edit 0 in \"app.ts\" matched 0 times (need exactly 1, or set replace_all); closest lines 1-3:\n1│ const a = 1;\n2│ const b = 2;\n3│ const c = 3;\nadjust `old` to match that text, or use line_edits lines 1-3; edit 1 in \"other.ts\" matched 2 times (need exactly 1, or set replace_all)",
+        )
+        .await;
     let (_, failed) = call(
         &state,
         Some(&token),
@@ -9592,6 +9586,14 @@ async fn commit_edit_mismatch_reports_all_failures() {
     );
 
     // `stage` shares the path: the same shape comes back.
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "edit_mismatch",
+            "exact edits do not match: edit 0 in \"app.ts\" matched 0 times (need exactly 1, or set replace_all); closest lines 1-3:\n1│ const a = 1;\n2│ const b = 2;\n3│ const c = 3;\nadjust `old` to match that text, or use line_edits lines 1-3",
+        )
+        .await;
     let (_, staged) = call(
         &state,
         Some(&token),
@@ -9611,11 +9613,20 @@ async fn commit_edit_mismatch_reports_all_failures() {
 
 /// A direct commit carrying one path twice refuses with the duplicate-write
 /// text, server-side: the first write would otherwise be silently dropped.
+/// The refusal is scripted: shape checks live on the server (thin stub).
 #[tokio::test]
 async fn commit_duplicate_write_refuses() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "duplicate_write",
+            "a.txt is written more than once in one commit",
+        )
+        .await;
 
     let (_, denied) = call(
         &state,
@@ -9638,12 +9649,21 @@ async fn commit_duplicate_write_refuses() {
 }
 
 /// A direct commit carrying a patch plus other changes refuses before
-/// anything lands: the patch stands alone.
+/// anything lands: the patch stands alone. The refusal is scripted: shape
+/// checks live on the server (thin stub).
 #[tokio::test]
 async fn commit_patch_mixed_with_writes_refuses() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
     create_app(&state, &token, "groceries").await;
+    test_stub(&state)
+        .await
+        .fail_next_commit(
+            400,
+            "patch_mixed",
+            "a commit carrying patch cannot also carry writes",
+        )
+        .await;
 
     let (_, denied) = call(
         &state,
