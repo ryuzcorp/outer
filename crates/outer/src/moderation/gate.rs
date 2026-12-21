@@ -178,11 +178,10 @@ pub async fn run_gate(
 
     let mut scores = vec![ChunkScores::default(); chunks.len()];
     if !fresh.is_empty() {
-        let texts: Vec<String> = fresh.iter().map(|(_, t)| t.clone()).collect();
         // The operator outage streak (L-24): a classify attempt either
         // clears it or extends it. Cached-only runs attempt nothing and
         // leave the streak alone.
-        let fresh_scores = match jev.classify(&texts).await {
+        let block_scores = match classify_blocks(jev, &chunks, &fresh).await {
             Ok(scores) => {
                 crate::ops_alerts::record_heartbeat_ok(pool, crate::ops_alerts::KIND_JEV, now)
                     .await;
@@ -199,7 +198,7 @@ pub async fn run_gate(
                 return Err(GateError::Unavailable(err));
             }
         };
-        for ((i, _), s) in fresh.iter().zip(fresh_scores) {
+        for ((i, _), s) in fresh.iter().zip(block_scores) {
             scores[*i] = s;
         }
     }
@@ -417,6 +416,91 @@ fn sha256_hex(s: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Rows kept per app in `moderation_text`: years of deploys at the current
+/// volume, then the oldest verdicts fall out and re-classify on demand.
+const APP_CACHE_ROWS: i64 = 50_000;
+/// Rows kept in the shared `moderation_global` table.
+const GLOBAL_CACHE_ROWS: i64 = 100_000;
+
+/// Adjacent fresh chunks from one file judged as a unit: fewer state
+/// fields, so fewer question tokens per deploy (the billed input). A block
+/// that judges clear clears every member; a block that flags is opened and
+/// every member is judged alone, so the per-chunk findings never dilute.
+const BLOCK_CHUNKS: usize = 8;
+/// Cap on one block's text: small enough that one bad member still moves
+/// the block's scores past the gate thresholds.
+const BLOCK_CHARS: usize = 600;
+
+/// Classify fresh chunks in same-file blocks. Returns one score per fresh
+/// chunk, in `fresh` order. Any Jev failure fails the whole call closed
+/// with no partial scores, exactly like a direct classification.
+async fn classify_blocks(
+    jev: &JevClient,
+    chunks: &[Chunk],
+    fresh: &[(usize, String)],
+) -> Result<Vec<ChunkScores>, JevError> {
+    let blocks = pack_blocks(chunks, fresh);
+    let texts: Vec<String> = blocks
+        .iter()
+        .map(|members| {
+            members
+                .iter()
+                .map(|&i| chunks[i].text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
+    let block_scores = jev.classify(&texts).await?;
+    // Members of clear blocks inherit the block's scores; members of a
+    // flagged multi-chunk block are judged alone. A flagged single-chunk
+    // block is already exact: re-sending its text would bill the same
+    // judgment twice.
+    let mut reopen: Vec<usize> = Vec::new();
+    for (block, scores) in blocks.iter().zip(&block_scores) {
+        if block.len() > 1 && judge(scores) != ChunkVerdict::Clear {
+            reopen.extend(block.iter().copied());
+        }
+    }
+    let mut member_scores: std::collections::HashMap<usize, ChunkScores> =
+        std::collections::HashMap::new();
+    if !reopen.is_empty() {
+        let texts: Vec<String> = reopen.iter().map(|&i| chunks[i].text.clone()).collect();
+        for (i, scores) in reopen.iter().zip(jev.classify(&texts).await?) {
+            member_scores.insert(*i, scores);
+        }
+    }
+    let mut out = Vec::with_capacity(fresh.len());
+    for (block, scores) in blocks.iter().zip(&block_scores) {
+        for &i in block {
+            out.push(member_scores.get(&i).copied().unwrap_or(*scores));
+        }
+    }
+    Ok(out)
+}
+
+/// Group fresh chunk indices into same-file, adjacent blocks of at most
+/// [`BLOCK_CHUNKS`] chunks and [`BLOCK_CHARS`] characters. Single-chunk
+/// leftovers (huge chunks, file boundaries) travel alone.
+fn pack_blocks(chunks: &[Chunk], fresh: &[(usize, String)]) -> Vec<Vec<usize>> {
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut chars = 0;
+    for (i, _) in fresh {
+        let len = chunks[*i].text.chars().count();
+        let same_file = blocks
+            .last()
+            .and_then(|block| block.last())
+            .is_some_and(|last| chunks[*last].path == chunks[*i].path);
+        let full = blocks.last().map(Vec::len).unwrap_or(0) >= BLOCK_CHUNKS;
+        if !same_file || full || chars + len > BLOCK_CHARS {
+            blocks.push(Vec::new());
+            chars = 0;
+        }
+        blocks.last_mut().expect("just pushed").push(*i);
+        chars += len;
+    }
+    blocks
+}
+
 async fn cached_verdicts(
     pool: &SqlitePool,
     app_id: &str,
@@ -424,10 +508,24 @@ async fn cached_verdicts(
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
     let mut out = std::collections::HashMap::new();
     for hash in hashes {
+        // The app's own rows first: they alone carry the admin's `allowed`.
         if let Some((verdict,)) = sqlx::query_as::<_, (String,)>(
             "SELECT verdict FROM moderation_text WHERE app_id = ? AND text_hash = ?",
         )
         .bind(app_id)
+        .bind(hash)
+        .fetch_optional(pool)
+        .await?
+        {
+            out.insert(hash.clone(), verdict);
+            continue;
+        }
+        // Then the shared cache: only Jev's own `clear` is ever recorded
+        // there, so a cross-app hit is exactly the verdict this app would
+        // have classified itself.
+        if let Some((verdict,)) = sqlx::query_as::<_, (String,)>(
+            "SELECT verdict FROM moderation_global WHERE text_hash = ?",
+        )
         .bind(hash)
         .fetch_optional(pool)
         .await?
@@ -455,7 +553,45 @@ async fn record_chunks(
         .bind(now)
         .execute(pool)
         .await?;
+        sqlx::query(
+            "INSERT INTO moderation_global (text_hash, verdict, checked_at) VALUES (?, ?, ?)
+             ON CONFLICT (text_hash) DO UPDATE SET checked_at = excluded.checked_at",
+        )
+        .bind(hash)
+        .bind(*verdict)
+        .bind(now)
+        .execute(pool)
+        .await?;
     }
+    enforce_caps(pool, app_id, APP_CACHE_ROWS, GLOBAL_CACHE_ROWS).await
+}
+
+/// Drop the oldest `clear` rows past the caps. Eviction only
+/// re-classifies later, it never lets unreviewed text through. The
+/// admin's `allowed` rows are never evicted: losing one would re-block
+/// text a human cleared.
+async fn enforce_caps(
+    pool: &SqlitePool,
+    app_id: &str,
+    app_cap: i64,
+    global_cap: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "DELETE FROM moderation_text WHERE app_id = ? AND verdict = 'clear' AND text_hash NOT IN
+         (SELECT text_hash FROM moderation_text WHERE app_id = ? AND verdict = 'clear' ORDER BY checked_at DESC LIMIT ?)",
+    )
+    .bind(app_id)
+    .bind(app_id)
+    .bind(app_cap)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "DELETE FROM moderation_global WHERE text_hash NOT IN
+         (SELECT text_hash FROM moderation_global ORDER BY checked_at DESC LIMIT ?)",
+    )
+    .bind(global_cap)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -954,5 +1090,195 @@ mod tests {
         assert_eq!(cache_key("a\n\tb"), cache_key("A B"));
         assert_ne!(cache_key("f.u.c.k"), cache_key("fuck"));
         assert_ne!(cache_key("damn"), cache_key("Damn!"));
+    }
+
+    #[test]
+    fn pack_blocks_groups_same_file_runs_within_caps() {
+        let chunks = vec![
+            chunk("a.tsx", 1, "one"),
+            chunk("a.tsx", 2, "two"),
+            chunk("b.tsx", 3, "three"),
+            chunk("b.tsx", 4, &"x".repeat(1000)),
+            chunk("b.tsx", 5, "five"),
+        ];
+        let fresh: Vec<(usize, String)> = chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.text.clone()))
+            .collect();
+        let blocks = pack_blocks(&chunks, &fresh);
+        // Same-file adjacency packs; the new file and the oversized chunk
+        // each start a block.
+        assert_eq!(blocks, vec![vec![0, 1], vec![2], vec![3], vec![4]]);
+    }
+
+    #[tokio::test]
+    async fn clear_blocks_classify_once_per_block() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        let chunks = vec![
+            chunk("a.tsx", 1, "an ordinary sentence"),
+            chunk("a.tsx", 2, "another ordinary sentence"),
+            chunk("b.tsx", 3, "yet another ordinary sentence"),
+        ];
+        let out = run_gate(&pool, "a", "d1", "s", chunks, &test_client(&fake.base_url))
+            .await
+            .unwrap();
+        assert!(matches!(out, GateOutcome::Pass { .. }));
+        let recorded = fake.requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "one call for two blocks");
+        let state = recorded[0]
+            .body
+            .pointer("/input/state")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(state.len(), 2, "same-file chunks share one state field");
+    }
+
+    #[tokio::test]
+    async fn flagged_block_reopens_members_alone() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        // Same file, one block: the clean neighbor must not take the blame.
+        let out = run_gate(
+            &pool,
+            "a",
+            "d1",
+            "s",
+            vec![
+                chunk("a.tsx", 1, "an ordinary sentence"),
+                chunk("a.tsx", 2, "PROFANE outburst here"),
+            ],
+            &test_client(&fake.base_url),
+        )
+        .await
+        .unwrap();
+        let GateOutcome::Block { findings, .. } = out else {
+            panic!("the profane member blocks");
+        };
+        assert_eq!(fake.calls(), 2, "block pass plus the reopened members");
+        assert_eq!(findings.len(), 1, "only the profane member: {findings:?}");
+        assert_eq!(findings[0].line, 2);
+    }
+
+    #[tokio::test]
+    async fn global_cache_skips_text_cleared_for_another_app() {
+        let (_dir, pool) = test_pool().await;
+        sqlx::query("INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) VALUES ('b', 't', 'o', 2, 0, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fake = FakeJev::start(marker_responder()).await;
+        let jev = test_client(&fake.base_url);
+        let chunks = || vec![chunk("a.tsx", 1, "an ordinary shared sentence")];
+        run_gate(&pool, "a", "d1", "s", chunks(), &jev)
+            .await
+            .unwrap();
+        let calls = fake.calls();
+        let out = run_gate(&pool, "b", "d2", "s", chunks(), &jev)
+            .await
+            .unwrap();
+        let GateOutcome::Pass { stats, .. } = out else {
+            panic!("shared clear text passes");
+        };
+        assert_eq!(stats.checked, 0, "the global hit skips Jev");
+        assert_eq!(fake.calls(), calls, "no second classification");
+    }
+
+    #[tokio::test]
+    async fn admin_allow_never_crosses_apps() {
+        let (_dir, pool) = test_pool().await;
+        sqlx::query("INSERT INTO app (id, slug, owner_id, uid, last_activity_at, created_at) VALUES ('b', 't', 'o', 2, 0, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // An admin cleared this text for app `a` only.
+        sqlx::query(
+            "INSERT INTO moderation_text (app_id, text_hash, verdict, checked_at) VALUES ('a', ?, 'allowed', 0)",
+        )
+        .bind(cache_key("some allowed sentence"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fake = FakeJev::start(marker_responder()).await;
+        let out = run_gate(
+            &pool,
+            "b",
+            "d1",
+            "s",
+            vec![chunk("a.tsx", 1, "some allowed sentence")],
+            &test_client(&fake.base_url),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, GateOutcome::Pass { .. }));
+        assert_eq!(fake.calls(), 1, "app b classifies the text itself");
+    }
+
+    #[tokio::test]
+    async fn caps_evict_oldest_clear_rows_but_keep_allowed() {
+        let (_dir, pool) = test_pool().await;
+        for (hash, verdict, at) in [
+            ("old-clear", "clear", 1),
+            ("allowed-row", "allowed", 1),
+            ("new-clear", "clear", 2),
+        ] {
+            sqlx::query(
+                "INSERT INTO moderation_text (app_id, text_hash, verdict, checked_at) VALUES ('a', ?, ?, ?)",
+            )
+            .bind(hash)
+            .bind(verdict)
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO moderation_global (text_hash, verdict, checked_at) VALUES (?, 'clear', ?)",
+            )
+            .bind(format!("g-{hash}"))
+            .bind(at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        enforce_caps(&pool, "a", 1, 1).await.unwrap();
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT text_hash FROM moderation_text WHERE app_id = 'a' ORDER BY text_hash",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, vec!["allowed-row", "new-clear"], "{remaining:?}");
+        let global: Vec<String> =
+            sqlx::query_scalar("SELECT text_hash FROM moderation_global ORDER BY text_hash")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(global.len(), 1, "oldest global row falls out: {global:?}");
+    }
+
+    #[tokio::test]
+    async fn profanity_in_an_image_alt_still_blocks() {
+        let (_dir, pool) = test_pool().await;
+        let fake = FakeJev::start(marker_responder()).await;
+        let chunks = super::super::extract::html_chunks(
+            "public/index.html",
+            "<html><body><img src=\"/x.jpg\" alt=\"a PROFANE photo\"><p>lovely day</p></body></html>",
+        );
+        assert!(
+            chunks.iter().any(|c| c.text.contains("PROFANE")),
+            "the alt text is extracted: {chunks:?}"
+        );
+        let out = run_gate(&pool, "a", "d1", "s", chunks, &test_client(&fake.base_url))
+            .await
+            .unwrap();
+        let GateOutcome::Block { findings, .. } = out else {
+            panic!("alt-text profanity blocks");
+        };
+        assert!(
+            findings.iter().any(|f| f.excerpt.contains("PROFANE")),
+            "{findings:?}"
+        );
     }
 }

@@ -8,19 +8,21 @@ Every deploy passes the pre-live gate before it serves anything. A blocked deplo
 ## Expect extraction from these sources
 
 1. Expect `oxc` string extraction: strings of 2+ copy-like letters; imports, URLs, CSS, comments, and identifiers stay skipped.
-2. Cover `.html`, `.md`, and `.txt` files.
-3. Cover JSON strings under `public/` plus `manifest.webmanifest`.
-4. Cover SVG text nodes.
+2. Cover `.html`, `.md`, and `.txt` files, including user-visible attributes (`alt`, `title`, `placeholder`, `aria-label`, `aria-description`, visible `value`s, description-ish `meta` content): profanity in markup still counts.
+3. Cover JSON string values under `public/` plus `manifest.webmanifest`: keys and punctuation never count.
+4. Cover SVG text, title, and description nodes.
 5. Cover SQL string literals in migrations and seeds.
 6. Cover prerendered `dist/` HTML.
 7. Cover the slug plus app name.
+8. Expect machine tokens to stay skipped: hashes, uuids, base64 blobs, and filenames are never rendered prose.
 
 ## Respect extraction caps and dedup
 
 1. Stay under 3000 files, 1 MiB per file, and 8 MiB of text.
 2. Expect larger inputs to block as `too_large_to_review`.
-3. Hash each chunk with sha256 and skip chunks already cleared for the app.
+3. Hash each chunk with sha256 and skip chunks already cleared for the app — or cleared for any app (a human admin's allow still applies to that app only).
 4. Treat only new text as reviewable.
+5. Expect identical AI Gateway batches to reuse the gateway cache (24 h): redeploys and retries of the same text are not billed twice.
 
 ## Predict the Jev decision
 

@@ -7,9 +7,11 @@ Outer shares one domain between the platform and every app, so one bad app can h
 
 ## Pass the pre-live gate
 
-The gate reads what visitors can read: page text, text files, and public
-data strings. It also reads SVG text, SQL strings in migrations and seeds,
-the built HTML, and the slug plus app name.
+The gate reads what visitors can read: page text (including image
+descriptions, tooltips, placeholders, and search snippets), text files,
+and public data strings. It also reads SVG text, titles and descriptions,
+SQL strings in migrations and seeds, the built HTML, and the slug plus
+app name.
 
 - Strong profanity, slurs, masked spellings, and the most severe content block the deploy. Mild words ("damn", "hell", "crap") pass.
 - A blocked deploy keeps the old version serving. Fix the flagged lines and commit again.

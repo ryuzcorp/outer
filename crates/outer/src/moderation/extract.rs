@@ -427,10 +427,154 @@ fn extract_file(display: &str, kind: Kind, text: &str) -> Vec<Chunk> {
     match kind {
         Kind::Script => script_chunks(display, text),
         Kind::Html | Kind::DistHtml => html_chunks(display, text),
-        Kind::Markdown | Kind::Text | Kind::Json => line_chunks(display, text),
+        Kind::Markdown | Kind::Text => line_chunks(display, text),
+        Kind::Json => json_chunks(display, text),
         Kind::Svg => svg_chunks(display, text),
         Kind::Sql => sql_chunks(display, text),
     }
+}
+
+/// String *values* from JSON (spec §15.1): keys, numbers, booleans and
+/// punctuation never reach Jev — `wrangler.json` is keys, so whole-line
+/// extraction sent dozens of key-heavy chunks per deploy. A small scanner
+/// tracks object-vs-array depth to tell keys (a string after `{`/`,`
+/// inside an object, followed by `:`) from values; anything that is not
+/// well-formed JSON falls back to whole lines, fail-safe.
+fn json_chunks(display: &str, text: &str) -> Vec<Chunk> {
+    let Some(values) = json_string_values(text) else {
+        return line_chunks(display, text);
+    };
+    let starts = line_starts(text);
+    values
+        .into_iter()
+        .filter(|(_, v)| is_copy_like(v))
+        .map(|(offset, v)| Chunk {
+            path: display.to_string(),
+            line: line_of(&starts, offset) as u32,
+            text: v,
+        })
+        .collect()
+}
+
+/// `(byte offset, unescaped value)` for every string value in well-formed
+/// JSON, or `None` when the text is not well-formed (comments, trailing
+/// commas, truncation). Escapes are resolved; `\uXXXX` becomes the strict
+/// replacement character on malformed input rather than failing the file.
+fn json_string_values(text: &str) -> Option<Vec<(u32, String)>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut stack: Vec<bool> = Vec::new(); // true = object (next string may be a key)
+    let mut expect_key = false;
+    let mut i = 0;
+    let mut valid = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                stack.push(true);
+                expect_key = true;
+                i += 1;
+            }
+            b'[' => {
+                stack.push(false);
+                expect_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop()?;
+                expect_key = false;
+                valid = true;
+                i += 1;
+            }
+            b'"' => {
+                let (value, next) = json_string(bytes, i)?;
+                let mut j = next;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                    j += 1;
+                }
+                // A top-level string (`"just words"`) is a value; only an
+                // object key followed by `:` is skipped.
+                let is_key = matches!(stack.last(), Some(true))
+                    && expect_key
+                    && j < bytes.len()
+                    && bytes[j] == b':';
+                if !is_key {
+                    out.push((i as u32, value));
+                }
+                expect_key = false;
+                i = next;
+            }
+            b',' => {
+                expect_key = matches!(stack.last(), Some(true));
+                i += 1;
+            }
+            b':' => {
+                expect_key = false;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            _ => {
+                // Numbers, `true`/`false`/`null`: skip the literal.
+                stack.last()?;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'{' | b'}' | b'[' | b']' | b'"' | b',' | b':')
+                    && !bytes[i].is_ascii_whitespace()
+                {
+                    i += 1;
+                }
+            }
+        }
+    }
+    if stack.is_empty() {
+        valid.then_some(out)
+    } else {
+        None
+    }
+}
+
+/// The decoded string starting at the `"` at `start`, plus the offset just
+/// past its closing quote. `None` on truncation or a bad escape. Raw bytes
+/// accumulate verbatim so multi-byte UTF-8 survives; escapes append their
+/// decoded UTF-8.
+fn json_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut value: Vec<u8> = Vec::new();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return String::from_utf8(value).ok().map(|v| (v, i + 1)),
+            b'\\' => {
+                i += 1;
+                let decoded = match *bytes.get(i)? {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(i + 1..i + 5)?).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        i += 4;
+                        char::from_u32(code).unwrap_or('\u{FFFD}')
+                    }
+                    _ => return None,
+                };
+                let mut buf = [0u8; 4];
+                value.extend_from_slice(decoded.encode_utf8(&mut buf).as_bytes());
+                i += 1;
+            }
+            _ => {
+                let c = *bytes.get(i)?;
+                if c < 0x20 {
+                    return None;
+                }
+                value.push(c);
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Plain content files: one chunk per non-empty line.
@@ -446,9 +590,14 @@ fn line_chunks(display: &str, text: &str) -> Vec<Chunk> {
         .collect()
 }
 
-/// Visible text per line: tags stripped, script/style/comments dropped.
-fn html_chunks(display: &str, text: &str) -> Vec<Chunk> {
-    let mut out = Vec::new();
+/// Visible text per line: tags stripped, script/style/comments dropped,
+/// plus user-visible attribute values (`alt`, `title`, …) as their own
+/// chunks. Attributes are how profanity hides in markup: `strip_tags`
+/// drops everything inside `<…>`, so without this an `alt="fuck"` image
+/// or a `<meta name="description">` never reaches Jev while every visitor
+/// (and reader) sees it.
+pub(crate) fn html_chunks(display: &str, text: &str) -> Vec<Chunk> {
+    let mut out = html_attr_chunks(display, text);
     let mut in_skip = false; // inside <script> or <style>
     let mut in_comment = false;
     for (i, raw) in text.lines().enumerate() {
@@ -505,7 +654,235 @@ fn html_chunks(display: &str, text: &str) -> Vec<Chunk> {
             });
         }
     }
+    out.sort_by(|a, b| (a.line, &a.path).cmp(&(b.line, &b.path)));
     out
+}
+
+/// User-visible attribute values across the whole file: `alt`, `title`,
+/// `placeholder`, `aria-label`, `aria-description`, the `value` of visible
+/// inputs/buttons/options, and the `content` of description-ish `<meta>`
+/// tags. Script/style contents and comments are skipped exactly like the
+/// text path, so inline code never leaks in through its attributes.
+/// Values run through the same `is_copy_like` filter as every other
+/// chunk: CSRF tokens and hashes stay out, every real word stays in.
+fn html_attr_chunks(display: &str, text: &str) -> Vec<Chunk> {
+    let starts = line_starts(text);
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut skip_tag: Option<&'static str> = None; // inside <script> or <style>
+    while i < bytes.len() {
+        if in_comment {
+            if let Some(end) = text[i..].find("-->") {
+                i += end + 3;
+                in_comment = false;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if let Some(name) = skip_tag {
+            match find_close_tag(text, i, name) {
+                Some(next) => {
+                    i = next;
+                    skip_tag = None;
+                }
+                None => break,
+            }
+            continue;
+        }
+        if text[i..].starts_with("<!--") {
+            in_comment = true;
+            i += 4;
+            continue;
+        }
+        if !text[i..].starts_with('<') {
+            // One full char: byte stepping would land inside multi-byte
+            // UTF-8 and panic the slice below.
+            i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            continue;
+        }
+        let Some(end) = tag_end(text, i) else {
+            break;
+        };
+        let tag = &text[i + 1..end];
+        let tag_start = i;
+        i = end + 1;
+        if tag.starts_with('/') || tag.starts_with('!') || tag.starts_with('?') {
+            continue;
+        }
+        let name_end = tag
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        let name = tag[..name_end].to_ascii_lowercase();
+        if name == "script" || name == "style" {
+            skip_tag = if name == "script" {
+                Some("script")
+            } else {
+                Some("style")
+            };
+            continue;
+        }
+        for value in visible_attr_values(&name, tag) {
+            let decoded = decode_entities(&value);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() && is_copy_like(trimmed) {
+                out.push(Chunk {
+                    path: display.to_string(),
+                    line: line_of(&starts, tag_start as u32) as u32,
+                    text: trimmed.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// End of the `</name` block opened at `from`: the `>` of the first
+/// case-insensitive close tag, scanned without a lowercased copy (which
+/// would shift byte positions on non-ASCII text). `None` when nothing
+/// closes it.
+fn find_close_tag(text: &str, from: usize, name: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && text[i..].starts_with("</") {
+            let after = &text[i + 2..];
+            let is_close = after.len() >= name.len()
+                && after[..name.len()].eq_ignore_ascii_case(name)
+                && after[name.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '/' || c == '>');
+            if is_close {
+                if let Some(end) = tag_end(text, i) {
+                    return Some(end + 1);
+                }
+            }
+            i += 2;
+        } else {
+            i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        }
+    }
+    None
+}
+
+/// End of the tag opened at `start` (the `<`): the first `>` outside
+/// quotes, or `None` when the tag never closes.
+fn tag_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start + 1;
+    let mut quote = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Values of the tag's user-visible attributes: what a visitor reads in a
+/// tooltip, a placeholder, a screen reader or a search snippet. `href`,
+/// `src`, `id`, `class` and the like are never collected: they address,
+/// they don't read.
+fn visible_attr_values(tag_name: &str, tag: &str) -> Vec<String> {
+    let attrs = parse_tag_attrs(tag);
+    let mut out = Vec::new();
+    // Meta descriptions are page copy in every search snippet.
+    if tag_name == "meta" {
+        let kind = attrs
+            .get("name")
+            .or_else(|| attrs.get("property"))
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            kind.as_str(),
+            "description" | "og:title" | "og:description" | "twitter:title" | "twitter:description"
+        ) {
+            if let Some(content) = attrs.get("content") {
+                out.push(content.clone());
+            }
+        }
+        return out;
+    }
+    for key in [
+        "alt",
+        "title",
+        "placeholder",
+        "aria-label",
+        "aria-description",
+    ] {
+        if let Some(value) = attrs.get(key) {
+            out.push(value.clone());
+        }
+    }
+    // The visible label of a control. Hidden inputs carry tokens, not copy.
+    if matches!(tag_name, "input" | "button" | "option") {
+        let hidden = attrs
+            .get("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden"));
+        if !hidden {
+            if let Some(value) = attrs.get("value") {
+                out.push(value.clone());
+            }
+        }
+    }
+    out
+}
+
+/// `name="value"`, `name='value'`, `name=value` and bare `name`,
+/// lowercased; the tag name (first token) is skipped.
+fn parse_tag_attrs(tag: &str) -> HashMap<String, String> {
+    let mut attrs = HashMap::new();
+    let mut rest = tag
+        .split_once(|c: char| c.is_whitespace())
+        .map(|(_, tail)| tail)
+        .unwrap_or("")
+        .trim_start_matches('/');
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('/') {
+            break;
+        }
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '=' || c == '/')
+            .unwrap_or(rest.len());
+        let name = rest[..name_end].to_ascii_lowercase();
+        rest = rest[name_end..].trim_start();
+        if name.is_empty() {
+            break;
+        }
+        if !rest.starts_with('=') {
+            attrs.insert(name, String::new());
+            continue;
+        }
+        rest = rest[1..].trim_start();
+        let (value, tail) =
+            if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let inner = &rest[quote.len_utf8()..];
+                match inner.find(quote) {
+                    Some(end) => (inner[..end].to_string(), &inner[end + quote.len_utf8()..]),
+                    None => (inner.to_string(), ""),
+                }
+            } else {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                (rest[..end].to_string(), &rest[end..])
+            };
+        attrs.insert(name, value);
+        rest = tail;
+    }
+    attrs
 }
 
 fn strip_same_line_blocks(s: &str) -> String {
@@ -551,32 +928,48 @@ fn decode_entities(s: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-/// SVG `<text>` elements: one chunk each.
+/// SVG text-like elements: `<text>` plus `<title>` and `<desc>`, whose
+/// tooltips and accessibility names every viewer reads. One chunk each.
 fn svg_chunks(display: &str, text: &str) -> Vec<Chunk> {
     let mut out = Vec::new();
-    let mut rest = text;
-    let mut offset = 0;
-    while let Some(open) = rest.find("<text") {
-        let abs_open = offset + open;
-        let after_tag = match rest[open..].find('>') {
-            Some(i) => open + i + 1,
-            None => break,
-        };
-        let Some(close) = rest[after_tag..].find("</text>") else {
-            break;
-        };
-        let inner = strip_tags(&rest[after_tag..after_tag + close]);
-        let decoded = decode_entities(&inner);
-        if !decoded.trim().is_empty() {
-            out.push(Chunk {
-                path: display.to_string(),
-                line: line_of(&line_starts(text), abs_open as u32) as u32,
-                text: decoded.trim().to_string(),
-            });
+    for element in ["text", "title", "desc"] {
+        let open_tag = format!("<{element}");
+        let close_tag = format!("</{element}>");
+        let mut rest = text;
+        let mut offset = 0;
+        while let Some(open) = rest.find(&open_tag) {
+            // `<textPath>` is not `<text>`: the next char must end the tag
+            // name or start attributes.
+            let boundary = rest[open + open_tag.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
+            if !boundary {
+                offset += open + open_tag.len();
+                rest = &rest[open + open_tag.len()..];
+                continue;
+            }
+            let abs_open = offset + open;
+            let after_tag = match rest[open..].find('>') {
+                Some(i) => open + i + 1,
+                None => break,
+            };
+            let Some(close) = rest[after_tag..].find(&close_tag) else {
+                break;
+            };
+            let inner = strip_tags(&rest[after_tag..after_tag + close]);
+            let decoded = decode_entities(&inner);
+            if !decoded.trim().is_empty() {
+                out.push(Chunk {
+                    path: display.to_string(),
+                    line: line_of(&line_starts(text), abs_open as u32) as u32,
+                    text: decoded.trim().to_string(),
+                });
+            }
+            let consumed = after_tag + close + close_tag.len();
+            rest = &rest[consumed..];
+            offset = abs_open + consumed;
         }
-        let consumed = after_tag + close + "</text>".len();
-        rest = &rest[consumed..];
-        offset = abs_open + consumed;
     }
     out
 }
@@ -658,10 +1051,97 @@ fn line_starts(src: &str) -> Vec<usize> {
 }
 
 /// Copy-like: a word of at least two letters, and not an import
-/// specifier, URL, path or CSS class list.
+/// specifier, URL, path, CSS class list or machine token (hash, uuid,
+/// base64 blob, filename). Machine tokens are never rendered prose: a
+/// displayed build hash carries no profanity to catch, and Jev reads the
+/// surrounding copy that does. Dotted-masked words (`f.u.c.k`) re-enter
+/// through the joined form: Jev reads masking, so the gate must send it.
 fn is_copy_like(s: &str) -> bool {
     let t = s.trim();
-    has_word2(t) && !looks_like_url(t) && !looks_like_path(t) && !looks_like_class_list(t)
+    (has_word2(t)
+        && !looks_like_url(t)
+        && !looks_like_path(t)
+        && !looks_like_class_list(t)
+        && !looks_like_machine_token(t))
+        || dotted_joined_is_copy_like(t)
+}
+
+/// `f.u.c.k` reads as `fuck`: a dotted token whose parts are too short to
+/// be a filename, rejoined and judged again. The rejoin has no dots, so
+/// this cannot recurse; filenames (`index.js`) never reach it because
+/// their parts already read as a machine token above.
+fn dotted_joined_is_copy_like(t: &str) -> bool {
+    t.contains('.')
+        && !is_dotted_token(t)
+        && t.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        && is_copy_like(&t.replace('.', ""))
+}
+
+/// A single unbroken token that can only be a machine value, never a
+/// rendered word: content hashes, uuids, base64 blobs, filenames and
+/// dotted identifiers. Anything with whitespace is prose-shaped and
+/// always kept, however long: only whole tokens with no space inside are
+/// even candidates. Single-word profanity (`alt="fuck"`) always keeps
+/// its space-free word because none of the shapes below match it.
+fn looks_like_machine_token(s: &str) -> bool {
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    is_hex_hash(s) || is_uuid(s) || is_base64_blob(s) || is_dotted_token(s)
+}
+
+/// `deadbeef…`: 8+ hex chars with at least one digit (so `cafe` and
+/// `face` stay), or 32+ hex chars regardless. A digit-bearing hex run is
+/// never an English, Portuguese or code-identifier word; the 32+ arm
+/// catches digit-free hashes.
+fn is_hex_hash(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_hexdigit())
+        && ((s.len() >= 8 && s.bytes().any(|b| b.is_ascii_digit())) || s.len() >= 32)
+}
+
+/// `123e4567-e89b-12d3-a456-426614174000`: the canonical 8-4-4-4-12 hex
+/// shape. Braced uuids contain whitespace-free braces and miss the shape;
+/// they still miss `has_word2` only when digit-only, so match the bare
+/// shape and let the rest fall through to Jev.
+fn is_uuid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    matches!(parts.as_slice(), [a, b, c, d, e]
+        if a.len() == 8 && b.len() == 4 && c.len() == 4 && d.len() == 4 && e.len() == 12
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// 32+ base64-alphabet chars in mixed case, plus a digit, padding or
+/// `+/`: bundle blobs, hashes, tokens. `supercalifragilistic…` is
+/// all-lowercase and stays; `dGVzdA==` is short and stays; a long
+/// camelCase word without digits or padding stays too — the safe miss.
+fn is_base64_blob(s: &str) -> bool {
+    s.len() >= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+        && s.bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'=' | b'+' | b'/'))
+}
+
+/// `index.js`, `example.com`, `a.b.c`: no whitespace, a dot inside, every
+/// dot-separated part at least two alphanumeric/dash/underscore chars.
+/// Single-char parts (`f.u.c.k`, `x.io`) stay: no filename looks like
+/// that, and dotted masking is exactly what Jev reads through.
+/// `e.g. this` has a space and stays; `1.2.3` never reaches here.
+fn is_dotted_token(s: &str) -> bool {
+    s.contains('.')
+        && s.split('.').all(|part| {
+            part.len() >= 2
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 fn has_word2(s: &str) -> bool {
@@ -1256,5 +1736,139 @@ const labels = ["xnxx81d click here", "xylophone", "xab12345678", "xzzzzzz9", "x
         let at_cap = "y".repeat(MAX_FILE_BYTES as usize);
         let manifest = Manifest::new(&[("big.txt", &at_cap)]);
         validate_hosted_manifest(&manifest.files(), &manifest.text).unwrap();
+    }
+
+    #[test]
+    fn html_keeps_visible_attributes_but_drops_code_and_chrome() {
+        let chunks = html_chunks(
+            "public/index.html",
+            "<html><head>\n\
+             <meta name=\"description\" content=\"fresh bread &amp; pastries\">\n\
+             <meta property=\"og:title\" content=\"Maple Bakery\">\n\
+             <meta name=\"viewport\" content=\"width=device-width\">\n\
+             </head><body>\n\
+             <img src=\"/loaf.jpg\" alt=\"a fuck loaf\" title=\"today&#39;s pick\">\n\
+             <input type=\"text\" placeholder=\"search the menu\" value=\"\">\n\
+             <input type=\"hidden\" value=\"a3f9c1e27b4d8f0a1234567890abcdef\">\n\
+             <button aria-label=\"order now\">Order</button>\n\
+             <script>const alt = \"not copy\";</script>\n\
+             <style>.a { color: red; }</style>\n\
+             <!-- a hidden note -->\n\
+             <p>hello world</p></body></html>",
+        );
+        let got = texts(&chunks);
+        // Visible attributes reach Jev with the line they sit on.
+        assert!(
+            got.iter().any(|(_, _, t)| *t == "fresh bread & pastries"),
+            "{got:?}"
+        );
+        assert!(got.iter().any(|(_, _, t)| *t == "Maple Bakery"), "{got:?}");
+        assert!(got.iter().any(|(_, _, t)| *t == "a fuck loaf"), "{got:?}");
+        assert!(got.iter().any(|(_, _, t)| *t == "today's pick"), "{got:?}");
+        assert!(
+            got.iter().any(|(_, _, t)| *t == "search the menu"),
+            "{got:?}"
+        );
+        assert!(got.iter().any(|(_, _, t)| *t == "order now"), "{got:?}");
+        assert!(got.iter().any(|(_, _, t)| *t == "hello world"), "{got:?}");
+        // Markup chrome and code never do.
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("viewport")),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("not copy")),
+            "{got:?}"
+        );
+        assert!(!got.iter().any(|(_, _, t)| t.contains("color")), "{got:?}");
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("hidden note")),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("loaf.jpg")),
+            "{got:?}"
+        );
+        assert!(
+            !got.iter().any(|(_, _, t)| t.contains("a3f9c1e2")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn machine_tokens_are_not_copy_but_words_are() {
+        // Hashes, uuids, blobs, filenames: never rendered prose.
+        for junk in [
+            "deadbeef1234",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "TWFuIGlzIGRpc3Rpbmd1aXNoZWQsIGJ1dCB3ZSBoYXZlIGNvZmZlZQ==",
+            "index.js",
+            "example.com",
+        ] {
+            assert!(!is_copy_like(junk), "{junk} must not reach Jev");
+        }
+        // Real words always stay, however short or oddly cased.
+        for word in [
+            "fuck",
+            "f.u.c.k",
+            "cafe",
+            "face",
+            "Click here",
+            "hello world",
+            "supercalifragilisticexpialidocious",
+            "que porra",
+            "logo",
+        ] {
+            assert!(is_copy_like(word), "{word} must still reach Jev");
+        }
+    }
+
+    #[test]
+    fn json_sends_values_never_keys_or_punctuation() {
+        let chunks = json_chunks(
+            "wrangler.json",
+            "{\"compatibility_date\": \"2026-11-01\", \
+              \"name\": \"maple bakery\", \
+              \"vars\": {\"PUBLIC_NOTE\": \"fresh & \\\"daily\\\"\"}, \
+              \"kv_namespaces\": [{\"binding\": \"KV\", \"id\": \"deadbeef1234\"}]}",
+        );
+        let got: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert!(got.contains(&"maple bakery"), "{got:?}");
+        assert!(got.contains(&"fresh & \"daily\""), "{got:?}");
+        assert!(
+            !got.iter().any(|t| t.contains("compatibility_date")),
+            "{got:?}"
+        );
+        assert!(!got.iter().any(|t| t.contains("PUBLIC_NOTE")), "{got:?}");
+        assert!(!got.iter().any(|t| t.contains("kv_namespaces")), "{got:?}");
+        assert!(!got.iter().any(|t| t.contains("deadbeef")), "{got:?}");
+        assert!(!got.iter().any(|t| t.contains("2026-11-01")), "{got:?}");
+        assert_eq!(chunks[0].line, 1, "values keep their line: {got:?}");
+    }
+
+    #[test]
+    fn json_falls_back_to_lines_when_not_well_formed() {
+        // Trailing commas (jsonc) must fail safe: the old whole-line
+        // behavior, never silence.
+        let chunks = json_chunks("data.json", "{\"note\": \"hello\",}");
+        assert!(
+            chunks.iter().any(|c| c.text.contains("hello")),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn svg_reads_title_and_desc_as_well_as_text() {
+        let chunks = svg_chunks(
+            "icon.svg",
+            "<svg><title>fuck icon</title><desc>a small loaf</desc>\
+             <text>hi</text><textPath>not a text element</textPath></svg>",
+        );
+        let got: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert!(got.contains(&"fuck icon"), "{got:?}");
+        assert!(got.contains(&"a small loaf"), "{got:?}");
+        assert!(got.contains(&"hi"), "{got:?}");
+        assert!(!got.iter().any(|t| t.contains("textPath")), "{got:?}");
     }
 }

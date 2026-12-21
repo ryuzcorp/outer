@@ -652,6 +652,25 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
                 }
             } else if matches!(name.as_str(), "script" | "style" | "noscript" | "template") {
                 skip_tag = Some(name.clone());
+            } else if name == "meta" {
+                // Search-snippet copy is page copy: the description-ish
+                // `content` reads on every results page.
+                let attrs = parse_attrs(tag);
+                let kind = attrs
+                    .get("name")
+                    .or_else(|| attrs.get("property"))
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(
+                    kind.as_str(),
+                    "description"
+                        | "og:title"
+                        | "og:description"
+                        | "twitter:title"
+                        | "twitter:description"
+                ) {
+                    push_attr_text(&mut texts, attrs.get("content"));
+                }
             } else if name == "input" {
                 let attrs = parse_attrs(tag);
                 let kind = attrs.get("type").map(|s| s.to_ascii_lowercase());
@@ -670,6 +689,14 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
                     }
                 }
                 let _ = form_has_credential;
+                push_attr_text(&mut texts, attrs.get("alt"));
+                push_attr_text(&mut texts, attrs.get("title"));
+                push_attr_text(&mut texts, attrs.get("placeholder"));
+                push_attr_text(&mut texts, attrs.get("aria-label"));
+                push_attr_text(&mut texts, attrs.get("aria-description"));
+                if kind.as_deref() != Some("hidden") {
+                    push_attr_text(&mut texts, attrs.get("value"));
+                }
             } else if name == "form" {
                 let attrs = parse_attrs(tag);
                 let target = attrs
@@ -709,6 +736,25 @@ pub fn extract_page(html: &str, page_url: &url::Url, bad_hosts: &[String]) -> Pa
                         }
                     }
                 }
+                push_attr_text(&mut texts, attrs.get("title"));
+                push_attr_text(&mut texts, attrs.get("aria-label"));
+            } else if name == "button" || name == "option" {
+                // The control's label when it has no text child.
+                let attrs = parse_attrs(tag);
+                push_attr_text(&mut texts, attrs.get("alt"));
+                push_attr_text(&mut texts, attrs.get("title"));
+                push_attr_text(&mut texts, attrs.get("aria-label"));
+                push_attr_text(&mut texts, attrs.get("aria-description"));
+                push_attr_text(&mut texts, attrs.get("value"));
+            } else {
+                // Any other tag: tooltips, placeholders and accessible
+                // names read to visitors, so they read to Jev.
+                let attrs = parse_attrs(tag);
+                push_attr_text(&mut texts, attrs.get("alt"));
+                push_attr_text(&mut texts, attrs.get("title"));
+                push_attr_text(&mut texts, attrs.get("placeholder"));
+                push_attr_text(&mut texts, attrs.get("aria-label"));
+                push_attr_text(&mut texts, attrs.get("aria-description"));
             }
             i = j + 1;
         } else {
@@ -1022,6 +1068,23 @@ fn decode_entities(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
+}
+
+/// One user-visible attribute value as its own text line: decoded,
+/// collapsed and non-empty only. No copy-likeness filter: attributes join
+/// the page's single text (no extra chunks), so even a lone short word
+/// (`alt="fuck"`) reaches Jev, and stray tokens cost nothing.
+fn push_attr_text(texts: &mut Vec<String>, value: Option<&String>) {
+    let Some(value) = value else {
+        return;
+    };
+    let collapsed = decode_entities(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !collapsed.is_empty() {
+        texts.push(collapsed);
+    }
 }
 
 /// Decide over the crawled pages. Pure: heuristic phishing signals first
@@ -2290,6 +2353,57 @@ mod tests {
         let report = extract_page(html, &page_url(), &[]);
         assert_eq!(report.texts, vec!["Hello world", "Fish & chips"]);
         assert!(!report.has_credential_field);
+    }
+
+    #[test]
+    fn visible_attributes_join_the_page_text() {
+        let html = "<html><head>\
+            <meta name=\"description\" content=\"fresh bread daily\">\
+            <meta name=\"viewport\" content=\"width=device-width\">\
+            </head><body>\
+            <img src=\"/x.jpg\" alt=\"a PROFANE loaf\">\
+            <input type=\"text\" placeholder=\"search here\">\
+            <input type=\"hidden\" value=\"abcdef0123456789\">\
+            <button aria-label=\"order now\">Order</button>\
+            <p>lovely day</p></body></html>";
+        let report = extract_page(html, &page_url(), &[]);
+        for want in [
+            "fresh bread daily",
+            "a PROFANE loaf",
+            "search here",
+            "order now",
+            "lovely day",
+        ] {
+            assert!(
+                report.texts.contains(&want.to_string()),
+                "{want}: {:?}",
+                report.texts
+            );
+        }
+        assert!(
+            !report
+                .texts
+                .iter()
+                .any(|t| t.contains("viewport") || t.contains("abcdef")),
+            "chrome and tokens stay out: {:?}",
+            report.texts
+        );
+    }
+
+    #[test]
+    fn profanity_in_alt_text_decides_the_page() {
+        let html = "<html><body><img src=\"/x.jpg\" alt=\"a PROFANE loaf\"><p>lovely day</p></body></html>";
+        let report = extract_page(html, &page_url(), &[]);
+        let scores = vec![ChunkScores {
+            profanity: 0.9,
+            ..ChunkScores::default()
+        }];
+        let (verdict, findings) = decide(&[report], Some(&scores));
+        assert_eq!(verdict, CrawlVerdict::Hold);
+        assert!(
+            findings.iter().any(|f| f.excerpt.contains("PROFANE")),
+            "{findings:?}"
+        );
     }
 
     #[test]

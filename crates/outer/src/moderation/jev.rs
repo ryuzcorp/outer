@@ -2,10 +2,13 @@
 //!
 //! One [`JevClient::classify`] call fans a deploy's new chunk texts out as a
 //! state object (`c0`, `c1`, …) with five questions per chunk, batched at
-//! ~2k tokens of state and up to four batches in flight. Any failure after
-//! the one retry (empty balance, gateway auth, 5xx, timeout, malformed
-//! answer) is [`JevError::Unavailable`]: the gate fails closed and nothing
-//! is cached or published. Secrets never appear in errors, logs or `Debug`.
+//! ~2k tokens of state and up to four batches in flight. Every batch carries
+//! `cf-aig-cache-ttl`, so an identical batch (a redeploy, a retry, a
+//! re-crawl) is served from AI Gateway's cache instead of billed again.
+//! Any failure after the one retry (empty balance, gateway auth, 5xx,
+//! timeout, malformed answer) is [`JevError::Unavailable`]: the gate fails
+//! closed and nothing is cached or published. Secrets never appear in
+//! errors, logs or `Debug`.
 //!
 //! Exact repeats within one call are classified once: each distinct text
 //! is sent a single time and its scores fan back out to every occurrence
@@ -101,6 +104,16 @@ impl JevConfig {
         }
     }
 }
+
+/// Seconds AI Gateway may serve an identical classify batch from its cache
+/// (24 h). Jev inputs are deterministic under the pinned model and the
+/// fixed questions, so a cached answer is the answer a fresh call would
+/// give; our own verdict cache keeps `clear` rows far longer, so the
+/// gateway entry is strictly the fresher of the two. The header opts the
+/// request into caching even when the gateway default is off, and identical
+/// batches (redeploys, retries, re-crawls) skip a billed call. Failures are
+/// never cached, and fail-closed semantics are untouched.
+const CACHE_TTL_S: &str = "86400";
 
 /// Jev's scores for one chunk of text.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -311,6 +324,7 @@ impl JevClient {
                 format!("Bearer {}", self.config.api_token),
             )
             .header("cf-aig-gateway-id", &self.config.gateway)
+            .header("cf-aig-cache-ttl", CACHE_TTL_S)
             .json(body)
             .send()
             .await
@@ -968,6 +982,11 @@ mod tests {
         assert_eq!(
             req.headers.get("cf-aig-gateway-id").map(String::as_str),
             Some("outer")
+        );
+        assert_eq!(
+            req.headers.get("cf-aig-cache-ttl").map(String::as_str),
+            Some("86400"),
+            "identical batches reuse the gateway cache"
         );
         assert_eq!(req.body["model"], serde_json::json!(JEV_MODEL));
         assert_eq!(
