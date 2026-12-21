@@ -177,14 +177,6 @@ struct NoiteTree {
 struct NoiteTreeEntry {
     path: String,
     size: u64,
-    /// Git blob id (40 hex): the materializer seeds its scratch mirror
-    /// with it. Defaults for servers that omit it; the materializer then
-    /// fetches the blob it needs.
-    #[serde(default)]
-    sha: String,
-    /// Blob mode (`100644`, `100755`, `120000`). Same default rule.
-    #[serde(default)]
-    mode: String,
     /// Line count from `?lines=true`: `None` on servers that omit the
     /// field, for binary blobs and above the text cap.
     #[serde(default)]
@@ -314,6 +306,56 @@ struct NoiteRename {
     to: String,
 }
 
+/// One exact-match edit, applied server-side against the base commit
+/// (mirrors Noite's `CommitEdit`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteEdit {
+    path: String,
+    old: String,
+    new: String,
+    replace_all: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expect_blob: Option<String>,
+}
+
+/// One line-range replacement, applied server-side (mirrors Noite's
+/// `CommitLineEdit`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteLineEdit {
+    path: String,
+    start_line: u64,
+    end_line: u64,
+    new: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expect_blob: Option<String>,
+}
+
+/// One after-line insertion, applied server-side (mirrors Noite's
+/// `CommitInsert`).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NoiteInsert {
+    path: String,
+    after_line: u64,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expect_blob: Option<String>,
+}
+
+/// The op half of a commits body, split out so the tuple never grows.
+#[derive(Debug, Default)]
+struct CommitBodyOps {
+    puts: Vec<NoitePut>,
+    edits: Vec<NoiteEdit>,
+    line_edits: Vec<NoiteLineEdit>,
+    inserts: Vec<NoiteInsert>,
+    patch: Option<String>,
+    deletes: Vec<String>,
+    renames: Vec<NoiteRename>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NoiteAuthor {
@@ -330,6 +372,14 @@ struct NoiteCommitsBody {
     author: NoiteAuthor,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     puts: Vec<NoitePut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<NoiteEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    line_edits: Vec<NoiteLineEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inserts: Vec<NoiteInsert>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     deletes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -536,60 +586,6 @@ fn fold_context(matches: Vec<NoiteMatch>, radius: u64) -> Vec<SearchHit> {
         }
     }
     hits
-}
-
-/// Rebuild one tree from a flat path list, with `mktree --missing` per
-/// directory: `mktree` takes basenames only, so nested paths become
-/// post-order directory trees. Missing blobs are allowed on purpose (see
-/// the materializer); the server's blob ids still reach the tree entries,
-/// which is what the `expect_blob` pins compare.
-fn seed_tree<'a>(
-    git_dir: &'a str,
-    entries: Vec<(Vec<String>, String, String)>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, PlatformError>> + Send + 'a>>
-{
-    Box::pin(async move {
-        // Split this level into files and subdirectories, and recurse into
-        // each subdirectory first so its tree id exists for the parent.
-        let mut files: Vec<String> = Vec::new();
-        let mut dirs: std::collections::BTreeMap<String, Vec<(Vec<String>, String, String)>> =
-            std::collections::BTreeMap::new();
-        for (mut path, mode, sha) in entries {
-            if path.is_empty() {
-                continue;
-            }
-            if path.len() == 1 {
-                let name = path.remove(0);
-                files.push(format!("{mode} blob {sha}\t{name}\n"));
-            } else {
-                let name = path.remove(0);
-                dirs.entry(name).or_default().push((path, mode, sha));
-            }
-        }
-        let mut index = String::new();
-        for (name, children) in dirs {
-            let subtree = seed_tree(git_dir, children).await?;
-            index.push_str(&format!("040000 tree {subtree}\t{name}\n"));
-        }
-        for line in files {
-            index.push_str(&line);
-        }
-        let out = crate::platform::git::manifest::run_git_stdin(
-            &[git_dir, "mktree", "--missing"],
-            index.as_bytes(),
-            &[],
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .map_err(|err| {
-            PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}"))
-        })?;
-        String::from_utf8(out)
-            .map(|tree| tree.trim().to_string())
-            .map_err(|err| {
-                PlatformError::Internal(anyhow::anyhow!("seeding the base tree: {err:#}"))
-            })
-    })
 }
 
 /// Sustained send rate per gated class: under the 60/min per-principal
@@ -924,7 +920,6 @@ impl std::ops::Deref for GatedResponse {
         &self.response
     }
 }
-
 /// The hosted Noite client: loopback `/api/v1` with the service grant.
 /// Build once from [`crate::config::NoiteConfig`]; share by reference.
 /// Clone shares the grant cache, the per-key mint locks and the send gate
@@ -968,14 +963,6 @@ fn key_lock_for(
         locks.retain(|_, candidate| Arc::strong_count(candidate) > 1);
     }
     lock
-}
-
-/// One materialized commit: the full-file puts plus the deletes and
-/// renames the commits API takes.
-struct Materialized {
-    puts: Vec<NoitePut>,
-    deletes: Vec<String>,
-    renames: Vec<NoiteRename>,
 }
 
 impl NoitePlatform {
@@ -1553,301 +1540,298 @@ impl NoitePlatform {
         }
     }
 
-    /// Materialize `req`'s ops against the tree at `base_rev` (`None` reads
-    /// head) into the full-file puts, deletes and renames the commits API
-    /// takes, returning the resolved base sha (`None` for a root commit).
-    ///
-    /// The ops run through the same `validate_request` + `apply_changes` +
-    /// `require_existing` the native commit runs, on a scratch bare mirror
-    /// seeded with the base tree — blob ids are content hashes, so the
-    /// seeded mirror enforces the same `expect_blob` CAS and the same
-    /// validation errors. A 404 on an explicit base reads as `UnknownBase`
-    /// (like the native commit); a missing head or draft ref reads as an
-    /// empty base for a root or first-draft commit.
-    async fn materialize(
+    /// Resolve the commit's parent: the tree at `base_rev` (`None` reads
+    /// head). A 404 on an explicit base reads as `UnknownBase`; a missing
+    /// head or draft ref reads as an empty base for a root or first-draft
+    /// commit. The ops themselves apply server-side, so no tree is listed
+    /// and no listing cap applies.
+    async fn resolve_base(
         &self,
         project: &ProjectRef,
-        req: &PendingCommit,
         base_rev: Option<&str>,
         new_ref: bool,
         label: &str,
-    ) -> Result<(Materialized, Option<String>), PlatformError> {
-        use crate::platform::commit::{CommitError, CommitRequest};
-        // Shape validation first, with no IO: message, caps, paths and
-        // single-file rules fail exactly like the native commit.
-        let creq = CommitRequest {
-            message: req.message.clone(),
-            base: req.base.clone(),
-            changes: req.changes.clone(),
-            author: crate::platform::commit::Author {
-                name: req.author_name.clone(),
-                email: req.author_email.clone(),
-            },
-        };
-        let (_message, mut files) = crate::platform::git::commit::validate_request(&creq)
-            .map_err(|err| PlatformError::Commit(Box::new(err)))?;
-        let mut deletes = req.changes.deletes.clone();
-        let mut moves: Vec<crate::platform::commit::Move> = req
-            .changes
-            .moves
-            .iter()
-            .map(|m| crate::platform::commit::Move {
-                from: m.from.clone(),
-                to: m.to.clone(),
-            })
-            .collect();
-        // Every path whose base content the ops read: writes carry their
-        // bytes, moves and deletes only need existence, everything else
-        // (edits, line edits, inserts, patch hunks) needs the blob.
-        let mut content_paths = Vec::new();
-        for edit in req.changes.edits.iter() {
-            content_paths.push(edit.path.clone());
-        }
-        for edit in req.changes.line_edits.iter() {
-            content_paths.push(edit.path.clone());
-        }
-        for insert in req.changes.inserts.iter() {
-            content_paths.push(insert.path.clone());
-        }
-        if let Some(patch) = req.changes.patch.as_deref() {
-            content_paths.extend(
-                crate::platform::git::commit::patch_base_paths(patch)
-                    .map_err(|err| PlatformError::Commit(Box::new(err)))?,
-            );
-        }
-        content_paths.sort();
-        content_paths.dedup();
-        let (base_sha, entries) = match self.fetch_tree(project, base_rev, label).await? {
-            Some((sha, entries, truncated)) => {
-                if truncated {
-                    return Err(PlatformError::Commit(Box::new(CommitError::BadPatch(
-                        "the repository tree exceeds Noite's 5,000-file listing cap, so this change cannot be materialized safely; split the app or remove files".to_string(),
-                    ))));
-                }
-                (Some(sha), entries)
-            }
-            None if new_ref || base_rev.is_none() => (None, Vec::new()),
+    ) -> Result<Option<String>, PlatformError> {
+        use crate::platform::commit::CommitError;
+        match self.fetch_tree(project, base_rev, label).await? {
+            Some((sha, _, _)) => Ok(Some(sha)),
+            None if new_ref || base_rev.is_none() => Ok(None),
             None => {
                 let current = match self.fetch_tree(project, None, label).await? {
                     Some((sha, _, _)) => sha,
                     None => "<unborn>".to_string(),
                 };
-                return Err(PlatformError::Commit(Box::new(CommitError::UnknownBase {
+                Err(PlatformError::Commit(Box::new(CommitError::UnknownBase {
                     base: base_rev.unwrap_or("<unborn>").to_string(),
                     current,
-                })));
-            }
-        };
-        // Seed the scratch mirror with the base tree, then fetch every
-        // content path into it. Blob ids are content hashes, so fetched
-        // blobs land under their real ids and `expect_blob` checks read
-        // the same pins the server would.
-        let scratch =
-            tempfile::TempDir::new().map_err(|err| PlatformError::Internal(err.into()))?;
-        let bare = scratch.path().join("seed.git");
-        let bare_str = bare.display().to_string();
-        crate::platform::git::manifest::run_git(
-            &["init", "--bare", "-q", &bare_str],
-            &[],
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .map_err(|err| {
-            PlatformError::Internal(anyhow::anyhow!("seeding the scratch mirror: {err:#}"))
-        })?;
-        let git_dir = format!("--git-dir={}", bare.display());
-        let mut fetched: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        // Content reads go through the caller's revision (a draft ref when
-        // the base is one), never the resolved sha alone: a draft-only
-        // commit is invisible to Noite's sha reads.
-        let read_rev = base_rev.or(base_sha.as_deref());
-        if base_sha.is_some() {
-            for path in &content_paths {
-                let content = self
-                    .read_file(
-                        &ProjectRef {
-                            app_id: project.app_id.clone(),
-                            slug: project.slug.clone(),
-                            noite_project_id: project.noite_project_id.clone(),
-                        },
-                        read_rev,
-                        path,
-                        label,
-                    )
-                    .await
-                    .map_err(|err| match err {
-                        PlatformError::Api { status: 404, .. } => {
-                            PlatformError::Commit(Box::new(CommitError::NotFound {
-                                path: path.clone(),
-                            }))
-                        }
-                        other => other,
-                    })?;
-                if content.binary {
-                    return Err(PlatformError::Commit(Box::new(CommitError::InvalidEdit {
-                        path: path.clone(),
-                        reason: "file is not UTF-8 text",
-                    })));
-                }
-                if content.truncated {
-                    return Err(PlatformError::Commit(Box::new(CommitError::TextTooLarge {
-                        path: path.clone(),
-                    })));
-                }
-                let text = String::from_utf8(content.bytes).map_err(|_| {
-                    PlatformError::Commit(Box::new(CommitError::InvalidEdit {
-                        path: path.clone(),
-                        reason: "file is not UTF-8 text",
-                    }))
-                })?;
-                let blob = crate::platform::git::manifest::run_git_stdin(
-                    &[&git_dir, "hash-object", "-w", "--stdin"],
-                    text.as_bytes(),
-                    &[],
-                    std::time::Duration::from_secs(30),
-                )
-                .await
-                .map_err(|err| PlatformError::Internal(anyhow::anyhow!("hashing {path}: {err:#}")))
-                .and_then(|out| {
-                    String::from_utf8(out).map_err(|err| {
-                        PlatformError::Internal(anyhow::anyhow!("hashing {path}: {err:#}"))
-                    })
-                })?;
-                fetched.insert(path.clone(), blob.trim().to_string());
+                })))
             }
         }
-        // Only the content paths were fetched. Every other entry keeps the
-        // server's own blob id so `expect_blob` compares the pins the server
-        // would; the object itself need not exist here (`--missing`), and no
-        // op reads it — writes carry their bytes, deletes/moves only need the
-        // entry, and anything that needs base text is in `content_paths`.
-        let tree_entries: Vec<(Vec<String>, String, String)> = entries
+    }
+
+    /// The op half of a commits body: writes as puts, deletes and renames
+    /// as-is, and the edit ops verbatim — Noite applies them server-side
+    /// against the base tree. Per-file pins travel on the op that named
+    /// them, exactly like the mirror engine's CAS check read them.
+    fn commit_ops(req: &PendingCommit) -> CommitBodyOps {
+        use crate::platform::commit::WriteBody;
+        let puts = req
+            .changes
+            .writes
             .iter()
-            .map(|entry| {
-                let mode = if entry.mode.is_empty() {
-                    "100644"
-                } else {
-                    entry.mode.as_str()
+            .map(|w| {
+                // `Base64` already carries the encoded string; it rides
+                // through verbatim (encoding it again would land the
+                // base64 text as the file's bytes).
+                let (content, content_base64) = match &w.body {
+                    WriteBody::Text(text) => (Some(text.clone()), None),
+                    WriteBody::Base64(encoded) => (None, Some(encoded.clone())),
                 };
-                let blob = fetched
-                    .get(&entry.path)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| {
-                        if entry.sha.is_empty() {
-                            // Servers always send the blob id; the placeholder
-                            // only covers a hypothetical omission on paths no
-                            // op reads.
-                            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-                        } else {
-                            entry.sha.as_str()
-                        }
-                    });
-                (
-                    entry.path.split('/').map(str::to_string).collect(),
-                    mode.to_string(),
-                    blob.to_string(),
-                )
+                NoitePut {
+                    path: w.path.clone(),
+                    content,
+                    content_base64,
+                    expect_blob: w.expect_blob.clone(),
+                }
             })
             .collect();
-        let tree = seed_tree(&git_dir, tree_entries).await?;
-        // The synthetic parent the ops apply against (the server parents
-        // the real commit on the resolved base itself).
-        let synth = if base_sha.is_some() {
-            let synth = crate::platform::git::manifest::run_git(
-                &[&git_dir, "commit-tree", &tree, "-m", "outer materialize"],
-                &[
-                    ("GIT_AUTHOR_NAME", "outer"),
-                    ("GIT_AUTHOR_EMAIL", "outer@invalid"),
-                    ("GIT_COMMITTER_NAME", "outer"),
-                    ("GIT_COMMITTER_EMAIL", "outer@invalid"),
-                ],
-                std::time::Duration::from_secs(30),
-            )
-            .await
-            .map_err(|err| {
-                PlatformError::Internal(anyhow::anyhow!("seeding the base commit: {err:#}"))
-            })?;
-            Some(synth.trim().to_string())
-        } else {
-            None
-        };
-        crate::platform::git::commit::apply_changes(
-            &bare,
-            synth.as_deref(),
-            &req.changes,
-            &mut files,
-            &mut deletes,
-            &mut moves,
-        )
-        .await
-        .map_err(|err| PlatformError::Commit(Box::new(err)))?;
-        crate::platform::git::commit::require_existing(&bare, synth.as_deref(), &deletes, &moves)
-            .await
-            .map_err(|err| PlatformError::Commit(Box::new(err)))?;
-        // Assemble the API puts: per-file pins travel from the first op
-        // that named one, exactly like the local CAS check reads them.
-        let mut pins: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for write in req.changes.writes.iter() {
-            if let Some(pin) = write.expect_blob.as_deref() {
-                pins.entry(write.path.clone())
-                    .or_insert_with(|| pin.to_string());
-            }
-        }
-        for edit in req.changes.edits.iter() {
-            if let Some(pin) = edit.expect_blob.as_deref() {
-                pins.entry(edit.path.clone())
-                    .or_insert_with(|| pin.to_string());
-            }
-        }
-        for edit in req.changes.line_edits.iter() {
-            if let Some(pin) = edit.expect_blob.as_deref() {
-                pins.entry(edit.path.clone())
-                    .or_insert_with(|| pin.to_string());
-            }
-        }
-        for insert in req.changes.inserts.iter() {
-            if let Some(pin) = insert.expect_blob.as_deref() {
-                pins.entry(insert.path.clone())
-                    .or_insert_with(|| pin.to_string());
-            }
-        }
-        let mut puts = Vec::with_capacity(files.len());
-        for file in files {
-            let pin = pins.remove(&file.path);
-            match String::from_utf8(file.bytes) {
-                Ok(text) => puts.push(NoitePut {
-                    path: file.path,
-                    content: Some(text),
-                    content_base64: None,
-                    expect_blob: pin,
-                }),
-                Err(raw) => puts.push(NoitePut {
-                    path: file.path,
-                    content: None,
-                    content_base64: Some(base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        raw.as_bytes(),
-                    )),
-                    expect_blob: pin,
-                }),
-            }
-        }
-        let renames = moves
-            .into_iter()
+        let edits = req
+            .changes
+            .edits
+            .iter()
+            .map(|e| NoiteEdit {
+                path: e.path.clone(),
+                old: e.old.clone(),
+                new: e.new.clone(),
+                replace_all: e.replace_all,
+                expect_blob: e.expect_blob.clone(),
+            })
+            .collect();
+        let line_edits = req
+            .changes
+            .line_edits
+            .iter()
+            .map(|e| NoiteLineEdit {
+                path: e.path.clone(),
+                start_line: e.start_line,
+                end_line: e.end_line,
+                new: e.new.clone(),
+                expect_blob: e.expect_blob.clone(),
+            })
+            .collect();
+        let inserts = req
+            .changes
+            .inserts
+            .iter()
+            .map(|i| NoiteInsert {
+                path: i.path.clone(),
+                after_line: i.after_line,
+                text: i.text.clone(),
+                expect_blob: i.expect_blob.clone(),
+            })
+            .collect();
+        let renames = req
+            .changes
+            .moves
+            .iter()
             .map(|m| NoiteRename {
-                from: m.from,
-                to: m.to,
+                from: m.from.clone(),
+                to: m.to.clone(),
             })
             .collect();
-        Ok((
-            Materialized {
-                puts,
-                deletes,
-                renames,
+        CommitBodyOps {
+            puts,
+            edits,
+            line_edits,
+            inserts,
+            patch: req.changes.patch.clone(),
+            deletes: req.changes.deletes.clone(),
+            renames,
+        }
+    }
+
+    /// Map a commits-API refusal onto the commit vocabulary agents read.
+    /// A stale blob pin rebuilds the typed `BlobConflict` (message and
+    /// `path`/`blob` extras identical to the local engine's); an edit
+    /// mismatch rebuilds the typed `EditMismatches` (message and `edits`
+    /// extra identical). Everything else travels as the API error it is:
+    /// 400s read as `invalid_argument` with Noite's own message, 404s as
+    /// `not_found`. Anything unparseable falls back to the unmapped error,
+    /// never to a new shape.
+    fn map_commit_error(err: PlatformError) -> PlatformError {
+        use crate::platform::commit::{CommitError, EditMismatches};
+        match &err {
+            PlatformError::Conflict { code, message } if code == "blob_conflict" => {
+                match parse_blob_conflict(message) {
+                    Some(parts) => PlatformError::Commit(Box::new(CommitError::BlobConflict {
+                        path: parts.path,
+                        expected: parts.expected,
+                        current: parts.current,
+                    })),
+                    None => err,
+                }
+            }
+            PlatformError::Api { status: 400, .. } => match parse_edit_mismatches(&err) {
+                Some(list) => PlatformError::Commit(Box::new(CommitError::EditMismatches(
+                    EditMismatches(list),
+                ))),
+                None => err,
             },
-            base_sha,
-        ))
+            _ => err,
+        }
+    }
+}
+
+/// The parsed halves of Noite's `blob_conflict` message
+/// (`blob conflict in {path}: expected {expected}, current {current}`).
+struct BlobConflictParts {
+    path: String,
+    expected: String,
+    current: String,
+}
+
+/// Parse Noite's `blob_conflict` message back into parts. Strict: any
+/// deviation returns `None` and the caller keeps the unmapped error.
+/// `<deleted>` (no base file) reads as `<missing>`, the local engine's
+/// word for the same state.
+fn parse_blob_conflict(message: &str) -> Option<BlobConflictParts> {
+    let rest = message.strip_prefix("blob conflict in ")?;
+    let (path, rest) = rest.split_once(": expected ")?;
+    let (expected, current) = rest.split_once(", current ")?;
+    if path.is_empty() || expected.is_empty() || current.is_empty() {
+        return None;
+    }
+    if expected.len() != 40 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if current != "<deleted>"
+        && (current.len() != 40 || !current.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(BlobConflictParts {
+        path: path.to_string(),
+        expected: expected.to_string(),
+        current: if current == "<deleted>" {
+            "<missing>".to_string()
+        } else {
+            current.to_string()
+        },
+    })
+}
+
+/// Parse Noite's `invalid_argument` edit-mismatch message back into the
+/// typed failures (`exact edits do not match: edit {i} in {path:?}
+/// matched {n} times ...`, zero matches carrying a `closest lines`
+/// window). Strict: any deviation returns `None` and the caller keeps the
+/// unmapped error with Noite's own text.
+fn parse_edit_mismatches(err: &PlatformError) -> Option<Vec<crate::platform::commit::EditFailure>> {
+    use crate::platform::commit::{ClosestRegion, EditFailure};
+    let PlatformError::Api { message, .. } = err else {
+        return None;
+    };
+    let mut rest = message.strip_prefix("exact edits do not match:")?;
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    loop {
+        // Failures join with `; ` (the first follows the header's colon
+        // with one space); every failure starts `edit {index} in "..."`.
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
+        let head = format!("edit {index} in \"");
+        rest = rest.strip_prefix(head.as_str())?;
+        // The path is Rust-debug-quoted (paths carry no control
+        // characters, so only `\\` and `\"` escapes occur); scan it
+        // escape-aware.
+        let mut path = String::new();
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next()? {
+                    '\\' => path.push('\\'),
+                    '"' => path.push('"'),
+                    'n' => path.push('\n'),
+                    'r' => path.push('\r'),
+                    't' => path.push('\t'),
+                    '0' => path.push('\0'),
+                    _ => return None,
+                }
+            } else if c == '"' {
+                closed = true;
+                break;
+            } else {
+                path.push(c);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        rest = chars.as_str();
+        let rest_after_matches = rest.strip_prefix(" matched ")?;
+        let digits: String = rest_after_matches
+            .chars()
+            .take_while(|c| c.is_numeric())
+            .collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let matches: usize = digits.parse().ok()?;
+        rest = &rest_after_matches[digits.len()..];
+        rest = rest.strip_prefix(" times (need exactly 1, or set replace_all)")?;
+        let mut closest = None;
+        if let Some(after) = rest.strip_prefix("; closest lines ") {
+            let (range, after) = after.split_once(":\n")?;
+            let (start, end) = range.split_once('-')?;
+            let start_line: u64 = start.parse().ok()?;
+            let end_line: u64 = end.parse().ok()?;
+            // The hint is a fixed template carrying the same range; the
+            // window is everything before its line. Either template may
+            // occur, each followed by the message end or `; ` plus the
+            // next failure.
+            let ws_hint = format!(
+                "\ndiffers only in whitespace; use line_edits lines {start_line}-{end_line} instead"
+            );
+            let adjust_hint = format!(
+                "\nadjust `old` to match that text, or use line_edits lines {start_line}-{end_line}"
+            );
+            let mut found = None;
+            for (hint, whitespace_only) in [(&ws_hint, true), (&adjust_hint, false)] {
+                let mut search_from = 0;
+                while let Some(at) = after[search_from..].find(hint.as_str()) {
+                    let abs = search_from + at;
+                    let tail = &after[abs + hint.len()..];
+                    if tail.is_empty() || tail.starts_with("; ") {
+                        found = Some((abs, whitespace_only, tail));
+                        break;
+                    }
+                    search_from = abs + 1;
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let (at, whitespace_only, tail) = found?;
+            closest = Some(ClosestRegion {
+                start_line,
+                end_line,
+                text: after[..at].to_string(),
+                whitespace_only,
+            });
+            // The shared path below strips one `; ` separator (or ends the
+            // message), so the tail keeps it.
+            rest = tail;
+        }
+        out.push(EditFailure {
+            index,
+            path,
+            matches,
+            closest,
+        });
+        if rest.is_empty() {
+            return Some(out);
+        }
+        rest = rest.strip_prefix("; ")?;
+        index += 1;
     }
 }
 
@@ -2275,19 +2259,24 @@ impl Platform for NoitePlatform {
         label: &str,
     ) -> Result<CommitResult, PlatformError> {
         let id = Self::hosted_id(project)?.to_string();
-        let (material, base_sha) = self
-            .materialize(project, &req, req.base.as_deref(), false, label)
+        let base_sha = self
+            .resolve_base(project, req.base.as_deref(), false, label)
             .await?;
         let grant = self.deploy_grant(project, label).await?;
+        let ops = Self::commit_ops(&req);
         let body = NoiteCommitsBody {
             message: req.message,
             author: NoiteAuthor {
                 name: req.author_name,
                 email: req.author_email,
             },
-            puts: material.puts,
-            deletes: material.deletes,
-            renames: material.renames,
+            puts: ops.puts,
+            edits: ops.edits,
+            line_edits: ops.line_edits,
+            inserts: ops.inserts,
+            patch: ops.patch,
+            deletes: ops.deletes,
+            renames: ops.renames,
             parent: base_sha,
             copy_tree_from: None,
             mode: None,
@@ -2300,7 +2289,8 @@ impl Platform for NoitePlatform {
                 &grant.bearer,
                 &body,
             )
-            .await?;
+            .await
+            .map_err(Self::map_commit_error)?;
         // Noite commits skip the local formatter: nothing is rewritten and
         // nothing is skipped.
         Ok(CommitResult {
@@ -2375,12 +2365,11 @@ impl Platform for NoitePlatform {
 /// previews and the latest-deploy lookup. Native apps never reach these;
 /// their tools stay on the existing table/fleet paths.
 impl NoitePlatform {
-    /// Commit `req`'s ops onto `refs/drafts/<draft>`, materialized exactly
-    /// like [`Platform::commit_direct`]. Content is always computed from
-    /// `content_base` (the recorded main base), never from the draft tip:
-    /// ops are cumulative from that base, so stage 2 must not replay stage
-    /// 1 on a tree that already contains it. The draft commit is parented
-    /// on (and CAS'd against) `parent`, the exact tip the caller read.
+    /// Commit `req`'s ops onto `refs/drafts/<draft>`, sent exactly like
+    /// [`Platform::commit_direct`]. The content base only validates the
+    /// base still exists (the commit parents — and CAS's — on `parent`,
+    /// the exact tip the caller read). Noite applies the ops server-side
+    /// against that parent.
     ///
     /// Noite's commits API cannot move an existing draft ref to a parent
     /// other than its tip; callers that need a fresh base commit to a new
@@ -2400,19 +2389,27 @@ impl NoitePlatform {
             .fetch_tree(project, Some(&draft_ref), label)
             .await?
             .map(|(sha, _, _)| sha);
-        let (material, _) = self
-            .materialize(project, req, content_base, tip.is_none(), label)
+        // Existence only: the base must still resolve (an explicit base
+        // that vanished reads as `UnknownBase`); the ops apply against
+        // `parent` server-side.
+        let _ = self
+            .resolve_base(project, content_base, tip.is_none(), label)
             .await?;
         let grant = self.deploy_grant(project, label).await?;
+        let ops = Self::commit_ops(req);
         let body = NoiteCommitsBody {
             message: req.message.clone(),
             author: NoiteAuthor {
                 name: req.author_name.clone(),
                 email: req.author_email.clone(),
             },
-            puts: material.puts,
-            deletes: material.deletes,
-            renames: material.renames,
+            puts: ops.puts,
+            edits: ops.edits,
+            line_edits: ops.line_edits,
+            inserts: ops.inserts,
+            patch: ops.patch,
+            deletes: ops.deletes,
+            renames: ops.renames,
             parent: parent.map(str::to_string),
             copy_tree_from: None,
             mode: Some("draft".to_string()),
@@ -2425,7 +2422,8 @@ impl NoitePlatform {
                 &grant.bearer,
                 &body,
             )
-            .await?;
+            .await
+            .map_err(Self::map_commit_error)?;
         Ok(CommitResult {
             sha: created.sha,
             formatted: Vec::new(),
@@ -2460,6 +2458,10 @@ impl NoitePlatform {
                 email: author_email.to_string(),
             },
             puts: Vec::new(),
+            edits: Vec::new(),
+            line_edits: Vec::new(),
+            inserts: Vec::new(),
+            patch: None,
             deletes: Vec::new(),
             renames: Vec::new(),
             parent: parent.map(str::to_string),
@@ -2985,7 +2987,10 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
                 .map(str::to_string)
         })
         .unwrap_or_else(|| format!("request failed with {status}"));
-    let mut message = message.chars().take(300).collect::<String>();
+    // Commit refusals carry the retry detail (an edit mismatch names the
+    // path, the match count and the closest window): keep enough of it that
+    // the mapped MCP error reads the same as the local engine's.
+    let mut message = message.chars().take(8000).collect::<String>();
     if message.is_empty() {
         message = format!("request failed with {status}");
     }
@@ -4388,5 +4393,59 @@ mod tests {
         assert!(NoitePlatform::attempt_is_preview(&attempt(Some(
             "refs/heads/feature"
         ))));
+    }
+
+    #[test]
+    fn blob_conflict_parses_server_format() {
+        let parts = parse_blob_conflict(
+            "blob conflict in pages/index.tsx: expected aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, current bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap();
+        assert_eq!(parts.path, "pages/index.tsx");
+        assert_eq!(parts.expected, "a".repeat(40));
+        assert_eq!(parts.current, "b".repeat(40));
+        // A missing base file reads as the local engine's `<missing>`.
+        let parts = parse_blob_conflict(
+            "blob conflict in gone.txt: expected aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, current <deleted>",
+        )
+        .unwrap();
+        assert_eq!(parts.current, "<missing>");
+        // Anything else falls back to the unmapped error.
+        assert!(parse_blob_conflict("blob conflict in x").is_none());
+        assert!(parse_blob_conflict("nope").is_none());
+    }
+
+    #[test]
+    fn edit_mismatches_parse_server_format() {
+        use crate::platform::commit::CommitError;
+        let message = "exact edits do not match: edit 0 in \"app.ts\" matched 0 times (need exactly 1, or set replace_all); closest lines 1-3:\n1│ a\n2│ b\n3│ c\nadjust `old` to match that text, or use line_edits lines 1-3;  edit 1 in \"other.ts\" matched 2 times (need exactly 1, or set replace_all)";
+        let err = PlatformError::Api {
+            status: 400,
+            message: message.to_string(),
+            retry_after_secs: None,
+        };
+        let list = parse_edit_mismatches(&err).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].index, 0);
+        assert_eq!(list[0].path, "app.ts");
+        assert_eq!(list[0].matches, 0);
+        let closest = list[0].closest.as_ref().unwrap();
+        assert_eq!((closest.start_line, closest.end_line), (1, 3));
+        assert!(!closest.whitespace_only);
+        assert!(closest.text.contains('b'));
+        assert_eq!(list[1].matches, 2);
+        assert!(list[1].closest.is_none());
+        // Rendering the parsed failures reproduces the server text
+        // byte-identically, so agents read the identical message.
+        let rendered =
+            CommitError::EditMismatches(crate::platform::commit::EditMismatches(list)).to_string();
+        assert_eq!(rendered, message);
+        // Anything else falls back to the unmapped error.
+        let other = PlatformError::Api {
+            status: 400,
+            message: "bad patch: nope".to_string(),
+            retry_after_secs: None,
+        };
+        assert!(parse_edit_mismatches(&other).is_none());
     }
 }

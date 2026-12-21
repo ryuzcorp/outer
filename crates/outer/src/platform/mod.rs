@@ -242,9 +242,9 @@ pub struct ArchiveInfo {
 /// One commit the write path carries: the message, the head CAS (`base`),
 /// the caller identity, the full change set (writes, edits, line edits,
 /// inserts, patch, deletes, moves — exactly what `commit`/`stage` accept),
-/// and the idempotency key that makes a retry safe. The backends apply the
-/// same order with the same validation; Noite materializes the ops into
-/// full-file puts before sending them.
+/// and the idempotency key that makes a retry safe. Noite applies the ops
+/// server-side against the base tree; per-file pins travel on the op that
+/// named them.
 #[derive(Debug, Clone)]
 pub struct PendingCommit {
     pub message: String,
@@ -773,6 +773,57 @@ pub async fn cleanup_hosted_project(noite: Option<&NoitePlatform>, app: &crate::
     }
 }
 
+/// One decoded seed file: repo-relative path plus raw bytes.
+struct SeedFile {
+    path: String,
+    bytes: Vec<u8>,
+}
+
+/// Collect a directory tree into files with `/`-separated relative paths,
+/// skipping `.git` anywhere and anything that is not a regular file.
+fn collect_dir(dir: &std::path::Path) -> anyhow::Result<Vec<SeedFile>> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<SeedFile>,
+    ) -> anyhow::Result<()> {
+        let mut entries: Vec<std::path::PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            entries.push(entry?.path());
+        }
+        entries.sort();
+        for path in entries {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            if rel.components().any(|c| c.as_os_str() == ".git") {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                walk(root, &path, out)?;
+            } else if meta.is_file() {
+                let rel_str = rel
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path {}", rel.display()))?
+                    .to_string();
+                // Symlink targets and `.git` already excluded; separators are
+                // `/` on this platform's template trees.
+                let bytes = std::fs::read(&path)?;
+                out.push(SeedFile {
+                    path: rel_str,
+                    bytes,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out)?;
+    Ok(out)
+}
+
 /// Materialize the template seed into a freshly provisioned (empty) hosted
 /// project: one root commit carrying the same files the local mirror
 /// imported, batched to Noite's 100-write / 25 MiB commit cap.
@@ -790,14 +841,14 @@ pub async fn seed_hosted_project(
     message: &str,
 ) -> anyhow::Result<String> {
     use crate::platform::commit::{FileWrite, WriteBody};
-    let files = crate::platform::git::commit::collect_dir(seed_dir)?;
+    let files = collect_dir(seed_dir)?;
     anyhow::ensure!(!files.is_empty(), "the template seed has no files");
     // Batch conservatively under the 25 MiB decoded cap: base64 inflates a
     // put by ~4/3, so 18 MiB of decoded bytes stays under Noite's 40 MiB
     // commit body even when every file is binary.
     const BATCH_BYTES: usize = 18 * 1024 * 1024;
-    let mut batches: Vec<Vec<crate::platform::git::commit::RawFile>> = Vec::new();
-    let mut batch: Vec<crate::platform::git::commit::RawFile> = Vec::new();
+    let mut batches: Vec<Vec<SeedFile>> = Vec::new();
+    let mut batch: Vec<SeedFile> = Vec::new();
     let mut batch_bytes = 0usize;
     for file in files {
         if !batch.is_empty() && (batch.len() >= 100 || batch_bytes + file.bytes.len() > BATCH_BYTES)

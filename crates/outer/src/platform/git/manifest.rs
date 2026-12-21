@@ -3,19 +3,25 @@
 //! Noite owns app repositories (stack spec §4.6): Outer never mirrors,
 //! bundles or publishes a bare repo any more — the old store-backed
 //! manifest sync (`GitConfig`/`GitSync`/`ensure_synced`/`publish`) was
-//! deleted with the native backend. What remains is the local plumbing
-//! the Noite commit materialisation (`platform::noite`) and the template
-//! sync still run against scratch/sample repos: spawn git with a locked
-//! env, a timeout, and its own process group so a timed-out step's
-//! grandchildren die with it.
+//! deleted with the native backend, as was the commit materialisation.
+//! What remains is the local plumbing the template sync runs plus the
+//! test-only bare-repo readers: spawn git with a locked env, a timeout,
+//! and its own process group so a timed-out step's grandchildren die
+//! with it.
 
+#[cfg(test)]
 use std::process::Stdio;
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use anyhow::Context as _;
 
 /// Run git with an explicit env (no inherited HOME config), a timeout, and
 /// its own process group so a timed-out step's grandchildren die with it.
+/// Test-only now that the mirror engine is gone (production reads go
+/// through Noite): `#[cfg(test)]` keeps prod builds free of dead code.
+#[cfg(test)]
 pub(crate) async fn run_git(
     args: &[&str],
     env: &[(&str, &str)],
@@ -25,22 +31,13 @@ pub(crate) async fn run_git(
 }
 
 /// [`run_git`] with raw stdout (blob bytes are not UTF-8).
+#[cfg(test)]
 pub(crate) async fn run_git_raw(
     args: &[&str],
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
     run_git_inner(args, None, env, timeout).await
-}
-
-/// [`run_git`] with stdin bytes; returns raw stdout.
-pub(crate) async fn run_git_stdin(
-    args: &[&str],
-    stdin: &[u8],
-    env: &[(&str, &str)],
-    timeout: Duration,
-) -> anyhow::Result<Vec<u8>> {
-    run_git_inner(args, Some(stdin.to_vec()), env, timeout).await
 }
 
 /// Locked-down env for git children that touch app content: start from
@@ -58,6 +55,7 @@ pub(crate) fn lock_tokio_git_env(cmd: &mut tokio::process::Command) {
         .env("GIT_TERMINAL_PROMPT", "0");
 }
 
+#[cfg(test)]
 async fn run_git_inner(
     args: &[&str],
     stdin: Option<Vec<u8>>,

@@ -9609,6 +9609,62 @@ async fn commit_edit_mismatch_reports_all_failures() {
     );
 }
 
+/// A direct commit carrying one path twice refuses with the duplicate-write
+/// text, server-side: the first write would otherwise be silently dropped.
+#[tokio::test]
+async fn commit_duplicate_write_refuses() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+
+    let (_, denied) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": "groceries", "message": "dup",
+               "writes": [{"path": "a.txt", "content": "one\n"},
+                          {"path": "a.txt", "content": "two\n"}]}),
+    )
+    .await;
+    let err = is_error(&denied);
+    assert_eq!(err["error"], "invalid_argument");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("written more than once"),
+        "{err}"
+    );
+}
+
+/// A direct commit carrying a patch plus other changes refuses before
+/// anything lands: the patch stands alone.
+#[tokio::test]
+async fn commit_patch_mixed_with_writes_refuses() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+
+    let (_, denied) = call(
+        &state,
+        Some(&token),
+        "commit",
+        json!({"app": "groceries", "message": "mixed",
+               "patch": "--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1 @@\n+hi\n",
+               "writes": [{"path": "x.txt", "content": "x\n"}]}),
+    )
+    .await;
+    let err = is_error(&denied);
+    assert_eq!(err["error"], "invalid_argument");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot also carry"),
+        "{err}"
+    );
+}
+
 /// Every `-32602` names the tool and carries the rejected shape in `data`.
 #[tokio::test]
 async fn invalid_params_name_tool_and_shape() {

@@ -193,26 +193,7 @@ impl DraftOps {
 
 #[cfg(test)]
 mod tests {
-    use super::super::commit::validate_request;
     use super::*;
-    use crate::platform::commit::{Author, CommitRequest};
-
-    fn author() -> Author {
-        Author {
-            name: "test".to_string(),
-            email: "test@example.com".to_string(),
-        }
-    }
-
-    /// Build the [`CommitRequest`] the merged ops validate as.
-    fn to_request(ops: DraftOps, author: &Author) -> Result<CommitRequest, CommitError> {
-        Ok(CommitRequest {
-            message: "draft".to_string(),
-            base: None,
-            changes: ops.into_changes()?,
-            author: author.clone(),
-        })
-    }
 
     fn ops_write(path: &str, content: &str) -> DraftOps {
         DraftOps {
@@ -227,16 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_changes_fail_like_commit() {
-        let req = to_request(DraftOps::default(), &author()).unwrap();
-        let err = match validate_request(&req) {
-            Ok(_) => panic!("empty draft validates"),
-            Err(e) => e,
-        };
-        assert!(matches!(err, CommitError::EmptyChange));
-    }
-
-    #[test]
     fn write_needs_exactly_one_body() {
         let mut ops = ops_write("a.txt", "hi");
         ops.writes[0].base64 = Some("aGk=".to_string());
@@ -245,15 +216,44 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_write_across_stage_calls_fails_merged() {
-        let mut ops = ops_write("a.txt", "one");
-        ops.append(ops_write("a.txt", "two")).unwrap();
-        let req = to_request(ops, &author()).unwrap();
-        let err = match validate_request(&req) {
-            Ok(_) => panic!("duplicate write validates"),
-            Err(e) => e,
-        };
-        assert!(matches!(err, CommitError::DuplicateWrite { .. }));
+    fn into_changes_passes_ops_through_verbatim() {
+        let mut ops = ops_write("a.txt", "hi");
+        ops.edits.push(DraftEdit {
+            path: "b.txt".to_string(),
+            old: "x".to_string(),
+            new: "y".to_string(),
+            replace_all: true,
+            expect_blob: Some("0".repeat(40)),
+        });
+        ops.line_edits.push(DraftLineEdit {
+            path: "c.txt".to_string(),
+            start_line: 1,
+            end_line: 2,
+            new: String::new(),
+            expect_blob: None,
+        });
+        ops.inserts.push(DraftInsert {
+            path: "d.txt".to_string(),
+            after_line: 0,
+            text: "t\n".to_string(),
+            expect_blob: None,
+        });
+        ops.patch = Some("diff --git a/a b/a\n".to_string());
+        ops.deletes.push("gone.txt".to_string());
+        ops.moves.push(DraftMove {
+            from: "m.txt".to_string(),
+            to: "n.txt".to_string(),
+        });
+        let changes = ops.into_changes().unwrap();
+        assert_eq!(changes.writes.len(), 1);
+        assert_eq!(changes.edits.len(), 1);
+        assert_eq!(changes.line_edits.len(), 1);
+        assert_eq!(changes.inserts.len(), 1);
+        assert!(changes.patch.is_some());
+        assert_eq!(changes.deletes, vec!["gone.txt".to_string()]);
+        assert_eq!(changes.moves.len(), 1);
+        assert!(changes.edits[0].replace_all);
+        assert_eq!(changes.line_edits[0].start_line, 1);
     }
 
     #[test]
@@ -268,18 +268,6 @@ mod tests {
                 ..Default::default()
             })
             .unwrap_err();
-        assert!(matches!(err, CommitError::MixedPatch));
-    }
-
-    #[test]
-    fn patch_mixed_with_other_ops_fails_like_commit() {
-        let mut ops = ops_write("a.txt", "one");
-        ops.patch = Some("diff --git a/a b/a\n".to_string());
-        let req = to_request(ops, &author()).unwrap();
-        let err = match validate_request(&req) {
-            Ok(_) => panic!("mixed patch validates"),
-            Err(e) => e,
-        };
         assert!(matches!(err, CommitError::MixedPatch));
     }
 }

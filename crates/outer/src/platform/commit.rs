@@ -1,8 +1,7 @@
 //! The commit change-set vocabulary the platform trait carries: what one
 //! commit writes, edits, moves and deletes, and every way it can be
-//! refused. Moved out of `git::commit` so `platform` no longer depends
-//! on the local git module for its shared shapes;
-//! `git::commit` keeps the local apply/publish engine for slice 2B.
+//! refused. Noite applies the ops server-side; the error texts stay
+//! byte-identical so agents read the same refusals with no local engine.
 
 /// Most files one commit may write or edit, so a folder of uploads fits.
 /// Line-anchored edits and inserts count here too; a `patch` touches at most
