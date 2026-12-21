@@ -38,6 +38,10 @@ RUN bun install --frozen-lockfile \
 # Same Rust as rust-toolchain.toml (scripts/check-pins.sh refuses drift).
 FROM docker.io/library/rust:1.100.0-bookworm AS build
 WORKDIR /src
+# mold over the default bfd link: the LTO release link is link-bound.
+RUN apt-get update && apt-get install -y --no-install-recommends mold \
+ && rm -rf /var/lib/apt/lists/*
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 # Global args reach a stage only when redeclared in it: without this the
 # build would always bake `unknown` even when release.sh passes the sha.
 ARG OUTER_GIT_SHA

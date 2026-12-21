@@ -60,7 +60,7 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq nftables iproute2 util-linux jq curl shellcheck
+          sudo apt-get install -y -qq nftables iproute2 util-linux jq curl shellcheck mold
       # The production pin fails closed without a real signed edge
       # authority, so the serve proof is the ignored Rust contract probe
       # (`cloud_canary_edge_auth_serve`). Compile it here as the
@@ -70,6 +70,9 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build the edge-contract probe (unprivileged)
+        env:
+          # mold over the default bfd link, same as ci.yml.
+          RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           # Cargo embeds an absolute CARGO_BIN_EXE_outer in the test. The
           # non-login connector uid cannot traverse the runner's home.

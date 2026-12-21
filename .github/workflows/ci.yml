@@ -16,12 +16,50 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Path filter for pull requests only. Pushes to main always run every job:
+  # deploy/release.sh refuses a release when a required job is skipped, so a
+  # push run must never skip. On PRs, docs-only changes skip the Rust and
+  # Noite lanes and Rust-only changes skip the docs lane. When the filter
+  # step is skipped (push), the outputs fall back to 'true'.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust || 'true' }}
+      web: ${{ steps.filter.outputs.web || 'true' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'docker/Dockerfile'
+              - '.dockerignore'
+              - 'deploy/noite.pin'
+              - 'deploy/noite.compose.yaml'
+              - 'e2e/**'
+              - '.github/workflows/ci.yml'
+            web:
+              - 'web/**'
+              - '.github/workflows/ci.yml'
+
   rust:
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    env:
+      # mold over the default bfd link: the test harnesses are big links.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       # Actions are pinned by commit SHA (a moved tag can't change CI); the
       # Rust toolchain comes from rust-toolchain.toml.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
@@ -30,6 +68,8 @@ jobs:
 
   docs:
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.web == 'true'
     defaults:
       run:
         working-directory: web
@@ -70,11 +110,17 @@ jobs:
   # the `rust` job above never runs them).
   noite-contract:
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     permissions:
       contents: read
       packages: read
+    env:
+      # mold over the default bfd link: the contract probe harnesses are big links.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start cloud Noite
@@ -153,13 +199,18 @@ jobs:
   # A mutable repository variable can race unrelated PRs and main pushes.
   noite-edge-contract:
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     permissions:
       contents: read
       packages: read
     env:
       OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.23@sha256:68b6a1717e38146f51a4cfeb4c63435161d6bd8e0a3d9a3cbe8d66b699bcc5b2
+      # mold over the default bfd link: the contract probe harnesses are big links.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start the real-wire edge fixture
@@ -224,13 +275,18 @@ jobs:
   noite-app-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     permissions:
       contents: read
       packages: read
     env:
       OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.23@sha256:68b6a1717e38146f51a4cfeb4c63435161d6bd8e0a3d9a3cbe8d66b699bcc5b2
+      # mold over the default bfd link: the contract probe harnesses are big links.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start the real-wire edge fixture
@@ -279,13 +335,18 @@ jobs:
   noite-publish-gate-contract:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     permissions:
       contents: read
       packages: read
     env:
       OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.23@sha256:68b6a1717e38146f51a4cfeb4c63435161d6bd8e0a3d9a3cbe8d66b699bcc5b2
+      # mold over the default bfd link: the contract probe harnesses are big links.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Start the publish-gate fixture
