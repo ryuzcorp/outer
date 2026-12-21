@@ -1207,7 +1207,9 @@ pub async fn do_instances(
 pub fn tool_err(err: PlatformError) -> crate::mcp::error::ToolError {
     use crate::mcp::error::ToolError;
     match err {
-        PlatformError::Api { status, message } => match status {
+        PlatformError::Api {
+            status, message, ..
+        } => match status {
             404 => ToolError::not_found(message),
             400 | 422 => ToolError::invalid_argument(message),
             403 => ToolError::forbidden(message),
@@ -1265,6 +1267,7 @@ pub fn d1_err(
         PlatformError::Api {
             status: 400 | 422,
             message,
+            ..
         } => D1Error::BadQuery(message.clone()),
         _ => D1Error::Unavailable(anyhow!(err.to_string())),
     }
@@ -1357,6 +1360,7 @@ mod tests {
         let err = PlatformError::Api {
             status: 404,
             message: "gone".into(),
+            retry_after_secs: None,
         };
         assert!(tool_err_mutation(err).message.contains("gone"));
     }
@@ -1603,6 +1607,7 @@ mod tests {
         let not_found = || PlatformError::Api {
             status: 404,
             message: "gone".into(),
+            retry_after_secs: None,
         };
         assert!(matches!(
             d1_err(not_found(), Some("DB"), None),
@@ -1616,7 +1621,8 @@ mod tests {
             d1_err(
                 PlatformError::Api {
                     status: 400,
-                    message: "bad".into()
+                    message: "bad".into(),
+                    retry_after_secs: None,
                 },
                 None,
                 None

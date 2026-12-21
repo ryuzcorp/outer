@@ -32,6 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::apps::{self, App};
@@ -48,6 +49,19 @@ const MAX_ROWS_PER_PASS: usize = 200;
 /// Requeue bound inside one pass: a transition racing the apply is retried
 /// immediately a few times, then left pending for the next tick.
 const APPLY_ATTEMPTS: usize = 3;
+/// Gap between apps in the full drift scan. The scan is sequential (no
+/// fan-out to bound), but the boot scan still touches every hosted app back
+/// to back, and that burst trips Noite's rate limit (429). The gap spreads
+/// it: ~21 apps take ~10 s instead of landing at once.
+pub(crate) const FULL_SCAN_PACING: Duration = Duration::from_millis(500);
+/// Extra jitter on top of the pacing so two restarts close together do not
+/// beat in lockstep against the same limiter window.
+const FULL_SCAN_JITTER: Duration = Duration::from_millis(500);
+/// Pause after a 429 that carried no `Retry-After` ask, before the next app.
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(2);
+/// Upper bound on honoring a `Retry-After` ask: one rogue header cannot park
+/// the sweep past two intervals.
+const RATE_LIMIT_PAUSE_MAX: Duration = Duration::from_secs(60);
 
 /// Which host surface the edge is authorizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,6 +551,9 @@ pub async fn sweep_once(
             if !seen.insert(app_id.clone()) {
                 continue;
             }
+            if counts.requested > 0 {
+                tokio::time::sleep(pace_delay()).await;
+            }
             counts.requested += 1;
             match reconcile_app(pool, noite, &app_id, now_ms).await {
                 Ok(Outcome::Applied) => counts.applied += 1,
@@ -544,12 +561,47 @@ pub async fn sweep_once(
                 Ok(Outcome::Gone) => {}
                 Err(err) => {
                     counts.failed += 1;
-                    tracing::warn!(app = %app_id, error = %format!("{err:#}"), "hosted policy drift check failed; retrying");
+                    if let Some(pause) = rate_limit_pause(&err) {
+                        tracing::warn!(app = %app_id, pause = ?pause, error = %format!("{err:#}"), "hosted policy drift check rate-limited; pausing the scan");
+                        tokio::time::sleep(pause).await;
+                    } else {
+                        tracing::warn!(app = %app_id, error = %format!("{err:#}"), "hosted policy drift check failed; retrying");
+                    }
                 }
             }
         }
     }
     Ok(counts)
+}
+
+/// Jittered gap before the next drift check in a full scan. `rand`, not a
+/// counter: a counter would re-sync every scan into the same rhythm.
+fn pace_delay() -> Duration {
+    let jitter_ms = rand::random::<u64>() % FULL_SCAN_JITTER.as_millis() as u64;
+    FULL_SCAN_PACING + Duration::from_millis(jitter_ms)
+}
+
+/// How long the full scan waits after Noite rate-limits one app: the
+/// server's `Retry-After` ask when it sent one, else [`RATE_LIMIT_PAUSE`].
+/// Anything else (or a non-platform error) is not a slow-down signal.
+/// Capped by [`RATE_LIMIT_PAUSE_MAX`], floored at one second so a `0`
+/// never busy-loops the scan.
+pub(crate) fn rate_limit_pause(err: &anyhow::Error) -> Option<Duration> {
+    let plat = err.downcast_ref::<crate::platform::PlatformError>()?;
+    match plat {
+        crate::platform::PlatformError::Api {
+            status: 429,
+            retry_after_secs,
+            ..
+        } => Some(
+            retry_after_secs
+                .map(Duration::from_secs)
+                .unwrap_or(RATE_LIMIT_PAUSE)
+                .min(RATE_LIMIT_PAUSE_MAX)
+                .max(Duration::from_secs(1)),
+        ),
+        _ => None,
+    }
 }
 
 /// Reconcile every pending hosted app `owner_id` owns, immediately (best
@@ -695,26 +747,26 @@ async fn apply_app(
             ]),
         )
         .await
-        .map_err(|err| anyhow::anyhow!("updating hosted labels: {err:#}"))?;
+        .context("updating hosted labels")?;
 
     // 2. Effective state from the one precedence.
     let desired = crate::apps::serving::noite_state(app).to_string();
     let current = settings
         .get_state("admin:reconcile")
         .await
-        .map_err(|err| anyhow::anyhow!("reading hosted state: {err:#}"))?;
+        .context("reading hosted state")?;
     if current.state != desired {
         settings
             .set_state(&desired)
             .await
-            .map_err(|err| anyhow::anyhow!("setting hosted state {desired:?}: {err:#}"))?;
+            .with_context(|| format!("setting hosted state {desired:?}"))?;
     }
 
     // 3. Plan limits and indexing.
     settings
         .apply_plan_limits(plan, app.visibility, app.always_on)
         .await
-        .map_err(|err| anyhow::anyhow!("reconciling hosted limits: {err:#}"))?;
+        .context("reconciling hosted limits")?;
 
     // 3b. Browser-telemetry switch: the local row is the intent. Absent
     // on Noite (older pin) writes nothing; a refusal fails the pass so
@@ -722,24 +774,23 @@ async fn apply_app(
     settings
         .reconcile_browser_telemetry(app.browser_telemetry, "admin:reconcile")
         .await
-        .map_err(|err| anyhow::anyhow!("reconciling hosted browser telemetry: {err:#}"))?;
+        .context("reconciling hosted browser telemetry")?;
 
     // 4. Domains: remove every claim when a downgrade/transfer asked for it,
     // then record only verified claims at this generation.
     let mut claims: Vec<DomainClaim> = settings
         .list_domains("admin:reconcile")
         .await
-        .map_err(|err| anyhow::anyhow!("listing hosted domains: {err:#}"))?;
+        .context("listing hosted domains")?;
     if demote != 0 {
         for claim in &claims {
             match settings.remove_domain(&claim.hostname).await {
                 Ok(_) => {}
                 Err(err) if err.is_not_found() => {}
                 Err(err) => {
-                    return Err(anyhow::anyhow!(
-                        "removing hosted custom domain {}: {err:#}",
-                        claim.hostname
-                    ));
+                    return Err(err).with_context(|| {
+                        format!("removing hosted custom domain {}", claim.hostname)
+                    });
                 }
             }
         }
@@ -979,6 +1030,85 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn rate_limit_pause_honors_the_server_ask() {
+        use crate::platform::PlatformError as E;
+        let asked = anyhow::anyhow!(E::Api {
+            status: 429,
+            message: "slow down".to_string(),
+            retry_after_secs: Some(9),
+        });
+        assert_eq!(rate_limit_pause(&asked), Some(Duration::from_secs(9)));
+        // No ask: the fixed pause, not a hammer-through.
+        let bare = anyhow::anyhow!(E::Api {
+            status: 429,
+            message: "slow down".to_string(),
+            retry_after_secs: None,
+        });
+        assert_eq!(rate_limit_pause(&bare), Some(RATE_LIMIT_PAUSE));
+        // A rogue ask cannot park the sweep.
+        let rogue = anyhow::anyhow!(E::Api {
+            status: 429,
+            message: "slow down".to_string(),
+            retry_after_secs: Some(3600),
+        });
+        assert_eq!(rate_limit_pause(&rogue), Some(RATE_LIMIT_PAUSE_MAX));
+        // Anything else is not a slow-down signal.
+        let other = anyhow::anyhow!(E::Api {
+            status: 500,
+            message: "boom".to_string(),
+            retry_after_secs: Some(5),
+        });
+        assert_eq!(rate_limit_pause(&other), None);
+        assert_eq!(rate_limit_pause(&anyhow::anyhow!("plain failure")), None);
+    }
+
+    #[test]
+    fn full_scan_pacing_is_a_real_gap() {
+        assert!(FULL_SCAN_PACING >= Duration::from_millis(100));
+        assert!(pace_delay() >= FULL_SCAN_PACING);
+        assert!(pace_delay() < FULL_SCAN_PACING + FULL_SCAN_JITTER + Duration::from_millis(1));
+    }
+
+    /// Every route 429s with a 1 s `Retry-After`: the full scan must still
+    /// finish every app (failed, retried next tick) and must arrive paced —
+    /// the elapsed floor pins the pacing the boot burst tripped over.
+    #[tokio::test]
+    async fn full_scan_survives_a_rate_limited_noite() {
+        use axum::http::{HeaderMap, StatusCode};
+        let app = axum::Router::new().fallback(|| async {
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::RETRY_AFTER, "1".parse().unwrap());
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                "{\"code\":\"rate_limited\",\"message\":\"slow down\"}",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, pool) = pool().await;
+        seed_user(&pool, "u1", "pro").await;
+        seed_app(&pool, "h1", "one", "u1", "noite").await;
+        seed_app(&pool, "h2", "two", "u1", "noite").await;
+        ensure_provisioned(&pool, "h1", 1).await.unwrap();
+        ensure_provisioned(&pool, "h2", 1).await.unwrap();
+        let noche = crate::platform::NoitePlatform::for_tests(&format!("http://{addr}"));
+        let started = std::time::Instant::now();
+        let counts = sweep_once(&pool, Some(&noche), true, 1).await.unwrap();
+        let elapsed = started.elapsed();
+        server.abort();
+        assert_eq!(counts.requested, 2);
+        assert_eq!(counts.failed, 2);
+        // One pacing gap between the two apps: the scan never lands as one
+        // burst. (One-sided: slow CI only grows the elapsed.)
+        assert!(
+            elapsed >= FULL_SCAN_PACING,
+            "full scan of 2 apps took only {elapsed:?}"
+        );
     }
 
     #[tokio::test]

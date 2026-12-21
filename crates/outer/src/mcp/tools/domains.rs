@@ -166,6 +166,7 @@ async fn set_hosted_domain(
             Err(PlatformError::Api {
                 status: 400,
                 message,
+                ..
             }) => {
                 let claims = hosted
                     .add_domain_tracked(&ctx.state.pool, &existing.hostname)

@@ -43,6 +43,7 @@ pub(crate) async fn export_for_owner(
         crate::platform::PlatformError::Api {
             status: 404,
             message,
+            ..
         } if message.contains("no commits yet") => ToolError::not_found(format!(
             "{} has no commits yet; nothing to export",
             app.slug

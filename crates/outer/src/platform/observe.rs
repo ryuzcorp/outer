@@ -352,6 +352,7 @@ pub(crate) async fn detail(
         return Err(PlatformError::Api {
             status: 404,
             message: "unknown issue".into(),
+            retry_after_secs: None,
         });
     }
     let detail: Detail = read(backend, &format!("/{fingerprint}"), "console:error_detail").await?;

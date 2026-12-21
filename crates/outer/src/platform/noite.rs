@@ -2609,6 +2609,8 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
     if status.is_success() {
         return Ok(res);
     }
+    // Capture the rate-limit ask before `json()` consumes the response.
+    let retry_after = retry_after_secs(&res);
     let body = res.json::<serde_json::Value>().await.ok();
     let message = body
         .as_ref()
@@ -2637,7 +2639,21 @@ pub(crate) async fn check_ok(res: reqwest::Response) -> Result<reqwest::Response
     Err(PlatformError::Api {
         status: status.as_u16(),
         message,
+        retry_after_secs: retry_after,
     })
+}
+
+/// Noite's `Retry-After` ask in seconds, when it sent a delta-seconds one.
+/// HTTP-dates are not worth clock-skew math for a sweep pause; a missing or
+/// unparsable value reads as no ask. Clamped so a rogue header cannot park
+/// a sweep for an hour.
+pub(crate) fn retry_after_secs(res: &reqwest::Response) -> Option<u64> {
+    if res.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let raw = res.headers().get(reqwest::header::RETRY_AFTER)?;
+    let secs: u64 = raw.to_str().ok()?.trim().parse().ok()?;
+    Some(secs.clamp(1, 300))
 }
 
 /// Transport errors render long (URLs, timeouts); keep the first line.

@@ -1410,6 +1410,7 @@ pub async fn history(input: HistoryInput, ctx: &Ctx<'_>) -> Result<Value, ToolEr
         Err(crate::platform::PlatformError::Api {
             status: 404,
             message,
+            ..
         }) if message.contains("no commits yet") => {
             return empty_history();
         }
@@ -2005,6 +2006,7 @@ mod tests {
             E::Api {
                 status: 404,
                 message: "no such file".to_string(),
+                retry_after_secs: None,
             },
         );
         assert_eq!(code, "not_found");
@@ -2013,6 +2015,7 @@ mod tests {
             E::Api {
                 status: 429,
                 message: "slow down".to_string(),
+                retry_after_secs: Some(7),
             },
         );
         assert_eq!(code, "rate_limited");

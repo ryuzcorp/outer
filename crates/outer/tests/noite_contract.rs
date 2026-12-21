@@ -1458,6 +1458,7 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
             Err(PlatformError::Api {
                 status: 400,
                 message,
+                ..
             }) => {
                 assert!(
                     message.contains("TXT") || message.contains("DNS"),

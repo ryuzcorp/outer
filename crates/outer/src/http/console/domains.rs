@@ -243,10 +243,12 @@ async fn api_add(
                     crate::platform::PlatformError::Api {
                         status: 400,
                         message,
+                        ..
                     } => domains::DomainError::InvalidArgument(message),
                     crate::platform::PlatformError::Api {
                         status: 409,
                         message,
+                        ..
                     } => domains::DomainError::Conflict(message),
                     other => domains::DomainError::Unavailable(other.to_string()),
                 })?;

@@ -102,7 +102,9 @@ pub fn platform_err(err: crate::platform::PlatformError) -> ToolError {
         // still beats a generic `internal`.
         E::Conflict { code, message } => ToolError::new("conflict", format!("{code}: {message}")),
         E::Invalid(message) => ToolError::invalid_argument(message),
-        E::Api { status, message } => match status {
+        E::Api {
+            status, message, ..
+        } => match status {
             404 => ToolError::not_found(message),
             400 => ToolError::invalid_argument(message),
             409 => ToolError::new("conflict", message),

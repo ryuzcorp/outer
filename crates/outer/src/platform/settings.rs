@@ -1846,7 +1846,9 @@ mod tests {
         let err = hosted.list_domains("console:domains").await.unwrap_err();
         server.abort();
         match err {
-            PlatformError::Api { status, message } => {
+            PlatformError::Api {
+                status, message, ..
+            } => {
                 assert_eq!(status, 500);
                 assert!(message.contains("stub: down"), "{message}");
             }
@@ -1880,7 +1882,9 @@ mod tests {
         let err = hosted.verify_domain("shop.example.com").await.unwrap_err();
         server.abort();
         match err {
-            PlatformError::Api { status, message } => {
+            PlatformError::Api {
+                status, message, ..
+            } => {
                 assert_eq!(status, 400);
                 assert!(message.contains("no TXT record"), "{message}");
             }

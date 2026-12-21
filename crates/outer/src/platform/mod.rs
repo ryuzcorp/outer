@@ -364,9 +364,15 @@ pub enum PlatformError {
     #[error("noite request failed: {0}")]
     Transport(String),
     /// Noite answered 4xx/5xx. The message comes from Noite's `{code,
-    /// message}` body; the bearer is never part of it.
+    /// message}` body; the bearer is never part of it. `retry_after_secs`
+    /// carries Noite's `Retry-After` delta when it sent one (429s), so
+    /// sweeps can honor the server's ask instead of hammering through it.
     #[error("noite refused ({status}): {message}")]
-    Api { status: u16, message: String },
+    Api {
+        status: u16,
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     /// Noite answered 409 with a coded body: `tip_moved` (a stale CAS
     /// parent) or `blob_conflict` (a stale per-file pin). The message is
     /// Noite's own; callers map it onto the existing conflict errors.

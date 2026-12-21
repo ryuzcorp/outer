@@ -122,6 +122,7 @@ fn plat_err(err: crate::platform::PlatformError, missing: &str) -> Box<Response>
         crate::platform::PlatformError::Api {
             status: 400,
             message,
+            ..
         } => nostore_json(StatusCode::BAD_REQUEST, "invalid_argument", &message).into(),
         crate::platform::PlatformError::Api { status: 429, .. } => nostore_json(
             StatusCode::TOO_MANY_REQUESTS,
@@ -408,6 +409,7 @@ pub(crate) async fn history_for(
         Err(crate::platform::PlatformError::Api {
             status: 404,
             message,
+            ..
         }) if message.contains("no commits yet") => {
             let live = live_sha(&mcp.pool, &app.id).await;
             return ok_json(json!({
