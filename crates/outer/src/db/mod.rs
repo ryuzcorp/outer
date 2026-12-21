@@ -29,6 +29,30 @@ pub async fn open(path: &Path) -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Open a private in-memory database and apply every migration from
+/// `migrations/`: the test equivalent of [`open`] when no file path is
+/// needed. `sqlite::memory:` mints a unique `file:sqlx-in-memory-N` URI per
+/// pool, so parallel tests stay isolated while the pool's own connections
+/// share one database. Nothing touches `$TMPDIR`; nothing to clean up.
+#[cfg(test)]
+pub async fn open_ephemeral() -> anyhow::Result<SqlitePool> {
+    use std::str::FromStr as _;
+    let options = SqliteConnectOptions::from_str("sqlite::memory:")?
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        // Same recursive-triggers guarantee as [`open`]: `INSERT OR REPLACE`
+        // must not bypass the append-only `BEFORE DELETE` journal guards.
+        .pragma("recursive_triggers", "ON")
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

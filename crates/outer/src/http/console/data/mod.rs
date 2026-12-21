@@ -270,7 +270,7 @@ mod tests {
     async fn test_state() -> (
         axum::Router,
         sqlx::SqlitePool,
-        std::path::PathBuf,
+        tempfile::TempDir,
         crate::store::Store,
     ) {
         let pool = test_pool().await;
@@ -281,9 +281,9 @@ mod tests {
         };
         let mcp = McpState::for_tests(pool.clone(), auth.clone());
         let store = mcp.store.clone();
-        let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path().to_path_buf();
-        std::mem::forget(dir);
+        // Owned by the caller through the tuple: the dir lives exactly as
+        // long as the test instead of being leaked.
+        let data_dir = tempfile::tempdir().unwrap();
         // The hosted project's Durable Object classes the DO panel lists.
         if let Some(stub) =
             crate::platform::noite_stub::lookup(mcp.noite.as_ref().unwrap().api_base())

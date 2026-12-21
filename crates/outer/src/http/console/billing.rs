@@ -838,11 +838,7 @@ mod tests {
         SqlitePool,
         Arc<Mutex<HashMap<String, String>>>,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("webhook.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
+        let pool = crate::db::open_ephemeral().await.unwrap();
         let (config, codes) = crate::auth::test_support::test_config();
         let auth = crate::auth::AuthState {
             pool: pool.clone(),

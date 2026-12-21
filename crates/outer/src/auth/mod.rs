@@ -1389,14 +1389,9 @@ pub mod test_support {
     }
 
     pub async fn test_pool() -> SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("auth.sqlite"))
-            .await
-            .unwrap();
-        // `TempDir` would delete the database while the pool is open; leak it
-        // so oneshot tests keep a live database for their whole run.
-        std::mem::forget(dir);
-        pool
+        // Private in-memory database: no temp dir, nothing to leak, and every
+        // caller shares this one helper instead of its own forgotten `TempDir`.
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     pub fn captured(codes: &Arc<Mutex<HashMap<String, String>>>, email: &str) -> String {

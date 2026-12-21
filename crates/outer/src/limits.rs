@@ -771,12 +771,7 @@ mod tests {
     }
 
     async fn pool() -> sqlx::SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("limits.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
-        pool
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     async fn seed_user(pool: &sqlx::SqlitePool, id: &str, plan: &str) {
@@ -1078,12 +1073,7 @@ mod hosted_storage_tests {
     use super::*;
 
     async fn pool() -> sqlx::SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("hosted-limits.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
-        pool
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     async fn seed(pool: &sqlx::SqlitePool, frozen: bool) {

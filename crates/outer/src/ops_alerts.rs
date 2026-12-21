@@ -928,7 +928,6 @@ mod tests {
         let admins = vec!["ops@example.com".to_string()];
         let data_dir = tempfile::tempdir().unwrap();
         let data_path = data_dir.path().to_path_buf();
-        std::mem::forget(data_dir);
         let month = crate::auth::email::month_key(NOW);
         async fn seed(pool: &SqlitePool, month: &str, sent: i64) {
             sqlx::query(

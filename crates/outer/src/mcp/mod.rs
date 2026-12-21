@@ -180,6 +180,12 @@ pub struct McpState {
     /// configured, so `create_app` and hosted deploy refuse (local dev and
     /// tests boot without one).
     pub noite: Option<crate::platform::NoitePlatform>,
+    /// Test-only owner of the temp dir `delete_cfg.data_dir` points into.
+    /// `for_tests` keeps it here so the dir lives exactly as long as the
+    /// state (and its clones) instead of being leaked; `None` in production.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub test_data_dir: Option<Arc<tempfile::TempDir>>,
 }
 impl McpState {
     /// `https://<slug>.outer.now`, or the localhost equivalent in dev.
@@ -272,11 +278,11 @@ fn rpc_result(id: Value, result: Value) -> Response {
 #[cfg(test)]
 impl McpState {
     /// A live state for tests: memory store, temp dirs, the hosted stub,
-    /// no network. The data dir is leaked so local state survives the test.
+    /// no network. The temp data dir is owned by the returned state (see
+    /// `test_data_dir`), so it lives exactly as long as the test needs it.
     pub fn for_tests(pool: SqlitePool, auth: AuthState) -> Self {
         let dir = tempfile::tempdir().expect("mcp test dir");
         let data_dir = dir.path().to_path_buf();
-        std::mem::forget(dir);
         Self {
             pool,
             auth,
@@ -310,6 +316,7 @@ impl McpState {
                         .with_object_endpoint(&stub.base),
                 )
             },
+            test_data_dir: Some(Arc::new(dir)),
         }
     }
 

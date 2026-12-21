@@ -295,12 +295,7 @@ mod tests {
     }
 
     async fn pool() -> sqlx::SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("notify_http.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
-        pool
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     async fn seed(pool: &sqlx::SqlitePool, slug: &str, app_id: &str, owner: &str) {

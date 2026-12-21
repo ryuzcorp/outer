@@ -475,12 +475,7 @@ mod tests {
     const T0: i64 = NOW - 100 * DAY_MS;
 
     async fn pool() -> SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("inactivity.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
-        pool
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     async fn seed_user(pool: &SqlitePool, id: &str, email: &str, plan: &str) {

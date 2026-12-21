@@ -305,12 +305,7 @@ mod tests {
     }
 
     async fn pool() -> SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
-        pool
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     #[derive(Debug, sqlx::FromRow)]

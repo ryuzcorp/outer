@@ -577,11 +577,7 @@ mod tests {
 
     /// A live state for tool calls: memory store, temp dirs, no network.
     async fn tool_state(store: Store) -> McpState {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("outer.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
+        let pool = crate::db::open_ephemeral().await.unwrap();
         let (auth_cfg, _) = crate::auth::test_support::test_config();
         let auth_state = crate::auth::AuthState {
             pool: pool.clone(),

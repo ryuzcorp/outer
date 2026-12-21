@@ -1865,12 +1865,7 @@ mod tests {
     const NOW: i64 = 1_700_000_000;
 
     async fn pool() -> SqlitePool {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = crate::db::open(&dir.path().join("billing.sqlite"))
-            .await
-            .unwrap();
-        std::mem::forget(dir);
-        pool
+        crate::db::open_ephemeral().await.unwrap()
     }
 
     async fn seed_user(pool: &SqlitePool, id: &str, email: &str) {

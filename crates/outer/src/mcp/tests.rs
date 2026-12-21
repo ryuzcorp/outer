@@ -18,12 +18,7 @@ use crate::store::Store;
 type Codes = Arc<Mutex<HashMap<String, String>>>;
 
 async fn setup() -> (McpState, Codes) {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = crate::db::open(&dir.path().join("outer.sqlite"))
-        .await
-        .unwrap();
-    // The pool holds the path open; the dir must outlive the test.
-    std::mem::forget(dir);
+    let pool = crate::db::open_ephemeral().await.unwrap();
     let (auth_cfg, codes) = auth_ts::test_config();
     let auth_state = crate::auth::AuthState {
         pool: pool.clone(),
@@ -8997,11 +8992,7 @@ const APPLY_VOID: &str = "export default {\n  cloudflare: {\n    // vice:binding
 const APPLY_PACKAGE: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
 
 async fn setup_apply() -> (McpState, Codes) {
-    let dir = tempfile::tempdir().unwrap();
-    let pool = crate::db::open(&dir.path().join("outer.sqlite"))
-        .await
-        .unwrap();
-    std::mem::forget(dir);
+    let pool = crate::db::open_ephemeral().await.unwrap();
     let (auth_cfg, codes) = auth_ts::test_config();
     let auth_state = crate::auth::AuthState {
         pool: pool.clone(),
