@@ -10,13 +10,13 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `docs`
 
 - **Access:** anyone (no token needed)
-- **Description:** The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews or look. The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies.
+- **Description:** The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews, look, coatx or ui-sdk. `coatx` and `ui-sdk` are the component API references (`coatx/<name>` reads one component page). The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies.
 
 **Input:**
 
 | Property | Type | Required | Description |
 | --- | --- | --- | --- |
-| `topic` | string | no | Which agent guide to read: omit for the Outer overview plus the topic list, or pick quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews or look. The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies. |
+| `topic` | string | no | Which agent guide to read: omit for the Outer overview plus the topic list, or pick quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews, look, coatx or ui-sdk. `coatx` and `ui-sdk` are the component API references from the vendored VICE bundle (`coatx/<name>` reads one component page). The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies. |
 **Output (`structuredContent`):**
 
 | Property | Type | Required |
@@ -64,7 +64,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 ## `create_app`
 
 - **Access:** signed in
-- **Description:** Create an app and deploy it: {slug, name?, description?, template?, examples?, wait?}. Examples like ["passkeys"] seed working features in the first commit. Name (1-60 chars) and description (1-160 chars) brand the app; both default from the slug. Template "app" is an interactive Ilha + Void app, "website" an Astro content site (default "app"). Waits for the first deploy by default.
+- **Description:** Create an app and deploy it: {slug, name?, description?, template?, examples?, wait?}. Examples like ["passkeys"] seed working features in the first commit. Name (1-60 chars) and description (1-160 chars) brand the app; both default from the slug. Template "app" is an interactive Ilha + Void app, "website" an Astro content site (default "app"). Every app builds on ilha components and state, @ilha/ui-sdk widgets, and coatx recipes for surfaces and controls, with StyleX for layout. Waits for the first deploy by default.
 
 **Input:**
 
@@ -74,7 +74,7 @@ Every Outer tool in `tools/list` order, rendered from the registry. Generated â€
 | `examples` | array of string | no | Ready features to seed in the first commit: applied onto the empty template before it, so the app is born with working pages. Unknown names are refused before anything is created. |
 | `name` | string | no | Display name, 1â€“60 chars, no control chars (defaults to the slug title-cased: `kalkulator-pizzy` â†’ `Kalkulator Pizzy`). Written to the repo's `brand.json` with the accent; the app row keeps the same name. Checked by the same content check as the slug. |
 | `slug` | string | yes | URL name: lowercase letters, digits and dashes, 1-48 chars. Brand and account-page names (paypal, apple, bank, login, â€¦) and names flagged by the content check are refused. |
-| `template` | string | no | Which starter to seed from: "app" (interactive Ilha + Void app) or "website" (Astro + Ilha-islands content site). Defaults to "app"; any other value is refused. Pick "website" for landing pages, portfolios, blogs and event pages; "app" for anything with accounts, live state or dashboards. |
+| `template` | string | no | Which starter to seed from: "app" (interactive Ilha + Void app) or "website" (Astro + Ilha-islands content site). Defaults to "app"; any other value is refused. Pick "website" for landing pages, portfolios, blogs and event pages; "app" for anything with accounts, live state or dashboards. Both starters carry the ilha + @ilha/ui-sdk + coatx stack: build pages from ilha components and state, @ilha/ui-sdk widgets for interactive parts, and coatx recipes for surfaces and controls, with StyleX for layout. |
 | `wait` | boolean | no | Wait for the first deploy (default true). False returns immediately; poll deploy_status. |
 
 ## `list_apps`

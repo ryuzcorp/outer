@@ -44,9 +44,10 @@ A misspelled template (`"Website"`, `"static"`) refuses the same way: only
 `"app"` and `"website"` exist.
 
 Apps created before the VICE stack refuse every example: their
-`package.json` has no `coatx` dependency and they carry the old `outer:`
-markers, so even a file-only example would break their Tailwind/daisyUI
-build. Copy the example's files by hand instead.
+`package.json` does not list the mandatory ilha + @ilha/ui-sdk + coatx
+dependencies (and they carry the old `outer:` markers), so even a file-only
+example would break their pre-stack build. Copy the example's files by hand
+instead.
 
 ## Minimum versions
 

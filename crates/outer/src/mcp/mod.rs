@@ -41,7 +41,7 @@ pub const LATEST_PROTOCOL: &str = "2025-11-25";
 /// length test pins it at or under 512 chars. It states what the server
 /// offers — never workflow orders, how the model should behave, or pointers
 /// to documents that can change without the connector changing.
-pub const INSTRUCTIONS: &str = "Outer is an app cloud for AI agents: each app is an Ilha + Void site at https://<slug>.outer.now, with code, a D1 database, files, secrets and scheduled jobs. Drafts stage edits, deploys build and publish, previews trial changes before going live. Tools also cover logs, errors and metrics, database queries and backups, sharing and visitor access, collaborators, custom domains, and account keys and connections.";
+pub const INSTRUCTIONS: &str = "Outer is an app cloud for AI agents: each app is an Ilha + Void site at https://<slug>.outer.now, with code, a D1 database, files, secrets and scheduled jobs. Every app builds on ilha, @ilha/ui-sdk and coatx. Drafts stage edits, deploys build and publish, previews trial changes before going live. Tools also cover logs, errors and metrics, database queries and backups, sharing and visitor access, collaborators, custom domains, and account keys and connections.";
 
 /// The stable public asset the `initialize` icons point at (the square
 /// transparent master in `apps/website/public/brand/mark.svg`).

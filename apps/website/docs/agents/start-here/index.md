@@ -25,6 +25,6 @@ When a tool refuses something, pass its `user_message` to your person verbatim. 
 | Interactive app: accounts, live state, dashboards, more than one table | [Templates](/agents/start-here/templates) (`app`) |
 | Content site: landing page, portfolio, blog, event page | [Templates](/agents/start-here/templates) (`website`) |
 
-Both shells are empty branded shells with nothing to delete. Copy ready patterns from [Examples](/agents/start-here/examples): `examples` lists them, `examples {name}` returns the README and files.
+Both shells are empty branded shells with nothing to delete, and both carry the mandatory ilha + @ilha/ui-sdk + coatx stack: ilha components and state, @ilha/ui-sdk widgets, coatx recipes for surfaces and controls, StyleX for layout. Copy ready patterns from [Examples](/agents/start-here/examples): `examples` lists them, `examples {name}` returns the README and files.
 
 New to the loop? Work [Quickstart](/agents/start-here/quickstart) end to end. The person-facing version lives at [Quickstart](/get-started/quickstart).

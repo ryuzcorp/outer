@@ -5,6 +5,10 @@ description: Pick the app or website shell, then copy proven patterns from the e
 
 Every `create_app` seeds an empty branded shell from one of two pinned minimal templates: nothing to delete, no demo to strip out. The default is `app`. Pass `template: "website"` for the content-site shell. Both build with `bun run build` and deploy through the same [Pipeline](/agents/deploy/pipeline).
 
+## The stack is mandatory
+
+Every app builds on ilha components and state, @ilha/ui-sdk widgets for interactive parts, and coatx recipes for surfaces and controls, with StyleX (`stylex.create`) for layout only — no React, Tailwind, other UI kits, or hardcoded colours. The [Ilha](/agents/frontend/ilha) and [Void](/agents/frontend/void) guides show the pieces; component APIs live in `docs {topic: "coatx"}` and `docs {topic: "ui-sdk"}`.
+
 ## Brand the app at creation
 
 Pass `name` (1–60 chars) and `description` (1–160 chars) to `create_app`: both land in the repo-root `brand.json` with a deterministic accent colour in a purplish-blue band (HSL with hue 230 + FNV-1a(slug) mod 60, saturation 62%, lightness 48%), and the app's pages, manifest and icons pick them up. Leave them out and the name defaults to the slug title-cased (`grocery-list` → `Grocery List`) with the description matching it. Both are content-checked like the slug, with the same refusal.
@@ -19,7 +23,7 @@ Pass `name` (1–60 chars) and `description` (1–160 chars) to `create_app`: bo
 | Grocery list, dashboard, anything with accounts or live data | `app` |
 | Starts static, might grow accounts later | `app` — a site that outgrows islands wants loaders and actions, not more of them |
 
-Both live in [ryuzcorp/vice](https://github.com/ryuzcorp/vice) ([vice.ryuz.eu](https://vice.ryuz.eu)): `templates/app/` and `templates/website/`. A new app gets a copy of one folder as its first commit, so its repo starts at the project root. The person-facing picker lives at [Pick a template](/get-started/templates).
+Both live in [ryuzcorp/vice](https://github.com/ryuzcorp/vice) ([ryuzcorp.com/vice](https://ryuzcorp.com/vice)): `templates/app/` and `templates/website/`. A new app gets a copy of one folder as its first commit, so its repo starts at the project root. The person-facing picker lives at [Pick a template](/get-started/templates).
 
 ## Know what each ships
 

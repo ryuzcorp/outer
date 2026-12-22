@@ -16,7 +16,8 @@ Choose this template for content sites: landing pages, portfolios, blogs, event 
 1. Write interactive parts as plain Ilha components in `src/islands/`.
 2. Use `client:load` above the fold and `client:idle` or `client:visible` below it.
 3. Keep island props JSON only.
-4. Test islands with `renderHtml(Component)` from `ilha/test`.
+4. Build island UI from @ilha/ui-sdk components and style it with coatx recipes — never another UI kit (see [Style with coatx and StyleX](/agents/design/styling)).
+5. Test islands with `renderHtml(Component)` from `ilha/test`.
 
 ## Opt server routes out of prerendering
 

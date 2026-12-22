@@ -495,6 +495,24 @@ pub(crate) async fn vendor_test_templates_with(
 mod tests {
     use super::*;
 
+    /// Both `AGENTS.md` overlays mandate the stack mechanically: every
+    /// materialized app carries them ahead of the template's own guide, so
+    /// they must name ilha, @ilha/ui-sdk and coatx as mandatory.
+    #[test]
+    fn agents_overlays_mandate_the_stack() {
+        for (name, overlay) in [
+            ("agents-app.md", AGENTS_OVERLAY_APP),
+            ("agents-website.md", AGENTS_OVERLAY_WEBSITE),
+        ] {
+            for required in ["ilha", "@ilha/ui-sdk", "coatx", "mandatory"] {
+                assert!(
+                    overlay.contains(required),
+                    "{name} lacks {required:?}:\n{overlay}"
+                );
+            }
+        }
+    }
+
     const AUTHOR: [(&str, &str); 4] = [
         ("GIT_AUTHOR_NAME", "t"),
         ("GIT_AUTHOR_EMAIL", "t@example.com"),

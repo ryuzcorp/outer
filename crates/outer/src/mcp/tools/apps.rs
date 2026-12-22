@@ -37,7 +37,10 @@ pub struct CreateAppInput {
     /// "website" (Astro + Ilha-islands content site). Defaults to "app";
     /// any other value is refused. Pick "website" for landing pages,
     /// portfolios, blogs and event pages; "app" for anything with accounts,
-    /// live state or dashboards.
+    /// live state or dashboards. Both starters carry the ilha +
+    /// @ilha/ui-sdk + coatx stack: build pages from ilha components and
+    /// state, @ilha/ui-sdk widgets for interactive parts, and coatx
+    /// recipes for surfaces and controls, with StyleX for layout.
     pub template: Option<String>,
     /// Ready features to seed in the first commit: applied onto the empty
     /// template before it, so the app is born with working pages. Unknown
@@ -355,10 +358,10 @@ pub async fn create_app(input: CreateAppInput, ctx: &Ctx<'_>) -> Result<Value, T
     let summary = if added.is_empty() {
         let shell = match template {
             crate::templates::Template::App => format!(
-                "{lead} It's an empty app shell: build what your user asked for. Pages go in pages/ (list them in pages/_nav.ts). {hint}",
+                "{lead} It's an empty app shell: build what your user asked for with ilha components and @ilha/ui-sdk widgets styled by coatx recipes. Pages go in pages/ (list them in pages/_nav.ts). {hint}",
             ),
             crate::templates::Template::Website => format!(
-                "{lead} It's an empty website shell: build what your user asked for. Content lives in Astro pages (islands for interactive parts). {hint}",
+                "{lead} It's an empty website shell: build what your user asked for with Astro pages and Ilha islands (@ilha/ui-sdk widgets, coatx styling). Content lives in Astro pages (islands for interactive parts). {hint}",
             ),
         };
         format!(

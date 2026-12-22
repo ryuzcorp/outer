@@ -286,7 +286,7 @@ pub fn registry() -> Vec<ToolDef> {
     vec![
         tool_out::<account::DocsInput>(
             "docs",
-            "The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews or look. The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies.",
+            "The Outer guide: omit topic for the overview (what Outer is, how clients connect, the account ground rules) plus the topic list, or pick a topic: quickstart, templates, ilha, void, website, cello, d1, storage, backups, kv, auth, cron, queues, websockets, sse, email, sandboxes, limits, moderation, deploy, custom-domains, export, previews, look, coatx or ui-sdk. `coatx` and `ui-sdk` are the component API references (`coatx/<name>` reads one component page). The ilha guide covers writing code; deploy covers the build pipeline and adding dependencies.",
             Public, false,
             output_schema(
                 &[
@@ -327,7 +327,7 @@ pub fn registry() -> Vec<ToolDef> {
         ),
         tool::<app_inputs::CreateAppInput>(
             "create_app",
-            "Create an app and deploy it: {slug, name?, description?, template?, examples?, wait?}. Examples like [\"passkeys\"] seed working features in the first commit. Name (1-60 chars) and description (1-160 chars) brand the app; both default from the slug. Template \"app\" is an interactive Ilha + Void app, \"website\" an Astro content site (default \"app\"). Waits for the first deploy by default.",
+            "Create an app and deploy it: {slug, name?, description?, template?, examples?, wait?}. Examples like [\"passkeys\"] seed working features in the first commit. Name (1-60 chars) and description (1-160 chars) brand the app; both default from the slug. Template \"app\" is an interactive Ilha + Void app, \"website\" an Astro content site (default \"app\"). Every app builds on ilha components and state, @ilha/ui-sdk widgets, and coatx recipes for surfaces and controls, with StyleX for layout. Waits for the first deploy by default.",
             Account, false,
         ),
         tool_out::<NoArgs>(
@@ -773,6 +773,43 @@ mod tests {
                     tool.description
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+
+    /// The app-creation path mandates the stack mechanically, not just in
+    /// prose: the server instructions, `create_app`'s own description and
+    /// its input schema must name ilha, @ilha/ui-sdk and coatx, so a client
+    /// that reads only `initialize` or `tools/list` still learns the
+    /// mandate.
+    #[test]
+    fn create_app_description_mandates_the_stack() {
+        for required in ["ilha", "@ilha/ui-sdk", "coatx"] {
+            assert!(
+                crate::mcp::INSTRUCTIONS.contains(required),
+                "server instructions lack {required:?}: {}",
+                crate::mcp::INSTRUCTIONS
+            );
+        }
+        let tool = registry()
+            .into_iter()
+            .find(|tool| tool.name == "create_app")
+            .expect("create_app is registered");
+        for required in ["ilha", "@ilha/ui-sdk", "coatx"] {
+            assert!(
+                tool.description.contains(required),
+                "create_app description lacks {required:?}: {}",
+                tool.description
+            );
+            assert!(
+                tool.input_schema.to_string().contains(required),
+                "create_app input schema lacks {required:?}: {}",
+                tool.input_schema
+            );
         }
     }
 }
