@@ -101,6 +101,7 @@ jobs:
       - run: shellcheck .githooks/pre-{commit,push} deploy/*.sh scripts/*.sh
       - run: bash deploy/test-release-preflight.sh
       - run: scripts/check-pins.sh
+      - run: scripts/check-vice-fixtures.sh
       - run: scripts/check-migrations.sh
         env:
           OUTER_MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
