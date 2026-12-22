@@ -79,20 +79,24 @@ if grep -qE '^(\.github/workflows/.*\.yml|rust-toolchain\.toml|docker/Dockerfile
   fi
 fi
 
-if grep -q '^web/' <<<"$paths"; then
-  if [ -x web/node_modules/.bin/vp ]; then
-    if (cd web && ./node_modules/.bin/vp staged); then
-      report "web vp staged" 0
-    else
-      report "web vp staged" 1
-    fi
+if grep -qE '^(apps/|packages/|package\.json|bun\.lock|scripts/assemble-site\.mjs)' <<<"$paths"; then
+  if [ -x node_modules/.bin/vp ]; then
+    for app in apps/website apps/dashboard; do
+      if grep -q "^$app/" <<<"$paths"; then
+        if (cd "$app" && ../../node_modules/.bin/vp staged); then
+          report "$app vp staged" 0
+        else
+          report "$app vp staged" 1
+        fi
+      fi
+    done
   else
-    echo "pre-commit: WARN: web/node_modules/.bin/vp not installed, skipping web staged checks"
+    echo "pre-commit: WARN: node_modules/.bin/vp not installed, skipping web staged checks"
   fi
 fi
 
-if grep -q '^web/pages/_landing/' <<<"$paths"; then
-  if (cd web && bun run typecheck:landing); then
+if grep -q '^apps/website/pages/_landing/' <<<"$paths"; then
+  if (cd apps/website && bun run typecheck:landing); then
     report "landing typecheck" 0
   else
     report "landing typecheck" 1

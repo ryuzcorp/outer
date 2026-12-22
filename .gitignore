@@ -3,6 +3,10 @@
 *.sqlite
 *.sqlite-*
 .env
-/web/node_modules/
-/web/.blume/
-/web/dist/
+/node_modules/
+/apps/*/node_modules/
+/packages/*/node_modules/
+/apps/*/dist/
+/apps/*/.blume/
+/apps/*/.astro/
+/dist/

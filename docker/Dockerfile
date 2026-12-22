@@ -17,22 +17,28 @@
 # default commit is baked in: the value always names the built source.
 ARG OUTER_GIT_SHA=unknown
 
-# --- web site (Blume) -----------------------------------------------------------
+# --- web site (website + dashboard) -------------------------------------------
 # The platform host serves this static build for humans and agents; the MCP
-# `docs` tool serves the same Markdown from `web/docs/guides/`. Installed with
-# bun: npm's resolver stalls on Astro's dependency tree (250k+ placements,
-# no lockfile after hours), while `bun install` finishes in seconds.
+# `docs` tool serves the same Markdown from `apps/website/docs/`. Installed
+# with bun: npm's resolver stalls on Astro's dependency tree (250k+
+# placements, no lockfile after hours), while `bun install` finishes in
+# seconds. One workspace install up front (a docs change must not reinstall
+# packages), then one layer per app (a console change must not rebuild the
+# docs): the root script merges both builds into `dist/site`.
 FROM docker.io/oven/bun:1.4-slim AS site
-WORKDIR /site/web
-COPY web/package.json web/bun.lock web/blume.config.ts web/tsconfig.json web/components.ts ./
-COPY web/components ./components
-COPY web/docs ./docs
-COPY web/public ./public
-COPY web/pages ./pages
-COPY web/scripts ./scripts
-RUN bun install --frozen-lockfile \
- && bun ./node_modules/blume/bin/blume.mjs build \
- && bun ./scripts/strip-private-sitemap.mjs
+WORKDIR /site
+COPY package.json bun.lock ./
+COPY apps/website/package.json ./apps/website/
+COPY apps/dashboard/package.json ./apps/dashboard/
+COPY packages/outer-stylex/package.json ./packages/outer-stylex/
+RUN bun install --frozen-lockfile
+COPY packages/outer-stylex ./packages/outer-stylex
+COPY apps/website ./apps/website
+RUN (cd apps/website && bun run build)
+COPY apps/dashboard ./apps/dashboard
+COPY scripts/assemble-site.mjs ./scripts/
+RUN (cd apps/dashboard && bun run build) \
+ && bun ./scripts/assemble-site.mjs
 
 # --- outer binary -------------------------------------------------------------
 # Same Rust as rust-toolchain.toml (scripts/check-pins.sh refuses drift).
@@ -47,11 +53,12 @@ ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 ARG OUTER_GIT_SHA
 COPY Cargo.toml Cargo.lock ./
 # The whole crates/ tree: sources pull files in with include_str!/sqlx
-# migrate! (web/docs, migrations), and listing subdirectories here broke the
-# image twice when a new one appeared. `web/docs` rides along too: the MCP
-# `docs` tool and `outer docs tools` embed it with include_str!.
+# migrate! (apps/website/docs, migrations), and listing subdirectories here
+# broke the image twice when a new one appeared. The website docs ride along
+# too: the MCP `docs` tool and `outer docs tools` embed them with
+# include_str!.
 COPY crates ./crates
-COPY web ./web
+COPY apps/website/docs ./apps/website/docs
 RUN --mount=type=cache,id=outer-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=outer-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=outer-target,target=/src/target,sharing=locked \
@@ -72,7 +79,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && mkdir -p /data
 COPY --from=build /out/outer /usr/local/bin/outer
 # The built web site, served on the platform host from OUTER_SITE_DIR.
-COPY --from=site /site/web/dist /usr/share/outer/site
+COPY --from=site /site/dist/site /usr/share/outer/site
 # Apache-2.0 §4(a) and §4(d): the image carries the License and the NOTICE.
 COPY LICENSE NOTICE /licenses/
 WORKDIR /data

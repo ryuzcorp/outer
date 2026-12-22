@@ -1,4 +1,4 @@
-//! The `docs` topics: Markdown embedded from `web/docs/agents/**/*.md`.
+//! The `docs` topics: Markdown embedded from `apps/website/docs/agents/**/*.md`.
 //!
 //! The agent pages carry Blume frontmatter (`title`/`description`) for the
 //! website; the MCP tool serves them as plain Markdown with that block
@@ -9,99 +9,99 @@
 pub const TOPICS: &[(&str, &str)] = &[
     (
         "quickstart",
-        include_str!("../../../../web/docs/agents/start-here/quickstart.md"),
+        include_str!("../../../../apps/website/docs/agents/start-here/quickstart.md"),
     ),
     (
         "templates",
-        include_str!("../../../../web/docs/agents/start-here/templates.md"),
+        include_str!("../../../../apps/website/docs/agents/start-here/templates.md"),
     ),
     (
         "ilha",
-        include_str!("../../../../web/docs/agents/frontend/ilha.md"),
+        include_str!("../../../../apps/website/docs/agents/frontend/ilha.md"),
     ),
     (
         "void",
-        include_str!("../../../../web/docs/agents/frontend/void.md"),
+        include_str!("../../../../apps/website/docs/agents/frontend/void.md"),
     ),
     (
         "website",
-        include_str!("../../../../web/docs/agents/frontend/website.md"),
+        include_str!("../../../../apps/website/docs/agents/frontend/website.md"),
     ),
     (
         "cello",
-        include_str!("../../../../web/docs/agents/platform/cello.md"),
+        include_str!("../../../../apps/website/docs/agents/platform/cello.md"),
     ),
     (
         "d1",
-        include_str!("../../../../web/docs/agents/backend/database.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/database.md"),
     ),
     (
         "storage",
-        include_str!("../../../../web/docs/agents/backend/files.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/files.md"),
     ),
     (
         "backups",
-        include_str!("../../../../web/docs/agents/backend/backups.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/backups.md"),
     ),
     (
         "limits",
-        include_str!("../../../../web/docs/agents/platform/limits.md"),
+        include_str!("../../../../apps/website/docs/agents/platform/limits.md"),
     ),
     (
         "moderation",
-        include_str!("../../../../web/docs/agents/security/moderation.md"),
+        include_str!("../../../../apps/website/docs/agents/security/moderation.md"),
     ),
     (
         "deploy",
-        include_str!("../../../../web/docs/agents/deploy/pipeline.md"),
+        include_str!("../../../../apps/website/docs/agents/deploy/pipeline.md"),
     ),
     (
         "custom-domains",
-        include_str!("../../../../web/docs/agents/deploy/custom-domains.md"),
+        include_str!("../../../../apps/website/docs/agents/deploy/custom-domains.md"),
     ),
     (
         "export",
-        include_str!("../../../../web/docs/agents/deploy/export.md"),
+        include_str!("../../../../apps/website/docs/agents/deploy/export.md"),
     ),
     (
         "auth",
-        include_str!("../../../../web/docs/agents/backend/auth.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/auth.md"),
     ),
     (
         "cron",
-        include_str!("../../../../web/docs/agents/backend/cron.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/cron.md"),
     ),
     (
         "queues",
-        include_str!("../../../../web/docs/agents/backend/queues.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/queues.md"),
     ),
     (
         "websockets",
-        include_str!("../../../../web/docs/agents/backend/websockets.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/websockets.md"),
     ),
     (
         "sse",
-        include_str!("../../../../web/docs/agents/backend/sse.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/sse.md"),
     ),
     (
         "kv",
-        include_str!("../../../../web/docs/agents/backend/kv.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/kv.md"),
     ),
     (
         "email",
-        include_str!("../../../../web/docs/agents/backend/email.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/email.md"),
     ),
     (
         "sandboxes",
-        include_str!("../../../../web/docs/agents/backend/sandboxes.md"),
+        include_str!("../../../../apps/website/docs/agents/backend/sandboxes.md"),
     ),
     (
         "look",
-        include_str!("../../../../web/docs/agents/testing/look.md"),
+        include_str!("../../../../apps/website/docs/agents/testing/look.md"),
     ),
     (
         "previews",
-        include_str!("../../../../web/docs/agents/testing/previews.md"),
+        include_str!("../../../../apps/website/docs/agents/testing/previews.md"),
     ),
 ];
 

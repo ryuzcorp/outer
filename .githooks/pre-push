@@ -37,8 +37,8 @@ if grep -Eq '(\.rs$|(^|/)(Cargo\.(lock|toml)|rust-toolchain\.toml)$)' <<<"$chang
     ran+=("clippy FAILED"); fail=1
   fi
 fi
-if grep -q '^web/' <<<"$changed"; then
-  if (cd web && bun run build && bun ./scripts/check-landing-links.mjs); then
+if grep -qE '^(apps/|packages/|scripts/assemble-site\.mjs|package\.json|bun\.lock)' <<<"$changed"; then
+  if bun run build && bun ./apps/website/scripts/check-landing-links.mjs ./dist/site; then
     ran+=("web build OK")
   else
     ran+=("web build FAILED"); fail=1

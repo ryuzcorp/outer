@@ -1,0 +1,17 @@
+{
+  "name": "outer-stylex",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Shared StyleX Astro integration for Outer's web apps (website landing + dashboard console).",
+  "type": "module",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "dependencies": {
+    "@babel/core": "^7.29.17",
+    "@babel/plugin-syntax-typescript": "^7.27.1",
+    "@stylexjs/babel-plugin": "^0.19.2"
+  },
+  "peerDependencies": {
+    "astro": "^7.0.0"
+  }
+}

@@ -1,6 +1,6 @@
 # Outer
 
-<img src="web/public/logo.svg" alt="Outer logo" width="72" />
+<img src="apps/website/public/logo.svg" alt="Outer logo" width="72" />
 
 **Your agent builds it. Outer runs it.**
 

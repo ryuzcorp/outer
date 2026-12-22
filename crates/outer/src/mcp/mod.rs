@@ -44,7 +44,7 @@ pub const LATEST_PROTOCOL: &str = "2025-11-25";
 pub const INSTRUCTIONS: &str = "Outer is an app cloud for AI agents: each app is an Ilha + Void site at https://<slug>.outer.now, with code, a D1 database, files, secrets and scheduled jobs. Drafts stage edits, deploys build and publish, previews trial changes before going live. Tools also cover logs, errors and metrics, database queries and backups, sharing and visitor access, collaborators, custom domains, and account keys and connections.";
 
 /// The stable public asset the `initialize` icons point at (the square
-/// transparent master in `web/public/brand/mark.svg`).
+/// transparent master in `apps/website/public/brand/mark.svg`).
 pub const SERVER_ICON_SRC: &str = "https://outer.now/brand/mark.svg";
 /// The service homepage, served as `websiteUrl` in `initialize`.
 pub const SERVER_WEBSITE_URL: &str = "https://outer.now/";

@@ -578,7 +578,7 @@ impl Config {
         // relative dir would resolve against the wrong place. Production
         // already passes an absolute dir, so this only changes localhost.
         let data_dir = absolutize(PathBuf::from(get("OUTER_DATA").unwrap_or("./data")));
-        let site_dir = PathBuf::from(get("OUTER_SITE_DIR").unwrap_or("./web/dist"));
+        let site_dir = PathBuf::from(get("OUTER_SITE_DIR").unwrap_or("./dist/site"));
         let legal_dir = get("OUTER_LEGAL_DIR").map(PathBuf::from);
         let listen = match get("OUTER_LISTEN").unwrap_or(DEFAULT_LISTEN).parse() {
             Ok(addr) => addr,
@@ -1854,9 +1854,9 @@ mod tests {
     }
 
     #[test]
-    fn site_dir_defaults_to_web_dist_and_overrides() {
+    fn site_dir_defaults_to_dist_site_and_overrides() {
         let cfg = Config::from_vars(&vars(&[("OUTER_STORE", "memory")])).unwrap();
-        assert_eq!(cfg.site_dir, PathBuf::from("./web/dist"));
+        assert_eq!(cfg.site_dir, PathBuf::from("./dist/site"));
         let cfg = Config::from_vars(&vars(&[
             ("OUTER_STORE", "memory"),
             ("OUTER_SITE_DIR", "/usr/share/outer/site"),

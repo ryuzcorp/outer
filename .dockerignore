@@ -1,5 +1,6 @@
 target/
 .git/
-web/node_modules/
-web/dist/
-web/.blume/
+node_modules/
+dist/
+.blume/
+.astro/
