@@ -837,6 +837,12 @@ impl Config {
                 6 * 3600,
                 &mut problems,
             )),
+            usage_stale_remind: Duration::from_secs(parse_num(
+                get("OUTER_OPS_USAGE_STALE_REMIND_S"),
+                "OUTER_OPS_USAGE_STALE_REMIND_S",
+                24 * 3600,
+                &mut problems,
+            )),
             cooldown: Duration::from_secs(parse_num(
                 get("OUTER_OPS_COOLDOWN_S"),
                 "OUTER_OPS_COOLDOWN_S",
@@ -1265,6 +1271,12 @@ impl Config {
         if self.ops.cooldown < Duration::from_secs(60) {
             problems.push(
                 "OUTER_OPS_COOLDOWN_S must be at least 60: a shorter cooldown spams the admins"
+                    .to_string(),
+            );
+        }
+        if self.ops.usage_stale_remind < Duration::from_secs(60) {
+            problems.push(
+                "OUTER_OPS_USAGE_STALE_REMIND_S must be at least 60: a shorter remind spams the admins"
                     .to_string(),
             );
         }

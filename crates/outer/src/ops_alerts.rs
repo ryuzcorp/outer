@@ -61,6 +61,11 @@ pub struct OpsAlertConfig {
     pub jev_outage: Duration,
     /// Alert when the hosted usage feed has not applied for this long.
     pub usage_stale: Duration,
+    /// While the usage feed stays stale, remind at most once per this
+    /// window. First detection still mails immediately; a
+    /// cleared-then-regressed feed mails immediately too (recovery wipes
+    /// the dedupe row).
+    pub usage_stale_remind: Duration,
     /// At most one mail per alert kind per this window.
     pub cooldown: Duration,
 }
@@ -72,6 +77,7 @@ impl Default for OpsAlertConfig {
             disk_free_min_bytes: 5 * 1024 * 1024 * 1024,
             jev_outage: Duration::from_secs(900),
             usage_stale: Duration::from_secs(6 * 3600),
+            usage_stale_remind: Duration::from_secs(24 * 3600),
             cooldown: Duration::from_secs(3600),
         }
     }
@@ -291,18 +297,34 @@ fn minutes_ago(now: i64, since: i64) -> i64 {
 /// instead of going silent). No unsubscribe headers: admins cannot opt out
 /// of platform pages. Never raises.
 async fn notify_ops(ctx: &OpsCtx<'_>, kind: &str, key: &str, subject: &str, body: &str, now: i64) {
-    if ctx.admins.is_empty() {
-        return;
-    }
-    let debounced = match crate::alerts::should_send(
-        ctx.pool,
-        key,
+    notify_ops_with_window(
+        ctx,
         kind,
+        key,
+        subject,
+        body,
         now,
         ctx.cfg.cooldown.as_millis() as i64,
     )
-    .await
-    {
+    .await;
+}
+
+/// [`notify_ops`] with an explicit dedupe window instead of the shared
+/// cooldown. Only the usage-stale check uses this (its 24 h remind);
+/// every other kind goes through [`notify_ops`] unchanged.
+async fn notify_ops_with_window(
+    ctx: &OpsCtx<'_>,
+    kind: &str,
+    key: &str,
+    subject: &str,
+    body: &str,
+    now: i64,
+    window_ms: i64,
+) {
+    if ctx.admins.is_empty() {
+        return;
+    }
+    let debounced = match crate::alerts::should_send(ctx.pool, key, kind, now, window_ms).await {
         Ok(debounced) => debounced,
         Err(err) => {
             tracing::warn!(kind, error = %format!("{err:#}"), "ops alert debounce lookup failed");
@@ -467,10 +489,22 @@ async fn check_usage(ctx: &OpsCtx<'_>, now: i64) {
     }
     let last = crate::platform::usage::last_applied_ms(ctx.pool).await;
     if !usage_stale(last, now, ctx.cfg) {
+        // Recovery wipes this key's dedupe row (scoped to this subject and
+        // kind only), so a later regression mails immediately instead of
+        // waiting out the remind window.
+        if let Err(err) = sqlx::query("DELETE FROM alert_send WHERE subject = ?1 AND kind = ?2")
+            .bind("ops:usage-stale")
+            .bind(KIND_USAGE_STALE)
+            .execute(ctx.pool)
+            .await
+        {
+            tracing::warn!(error = %format!("{err:#}"), "ops usage recovery cleanup failed");
+        }
         return;
     }
     let hours = last.map(|t| minutes_ago(now, t) / 60).unwrap_or(-1);
-    notify_ops(
+    let remind = ctx.cfg.usage_stale_remind.as_secs() / 3600;
+    notify_ops_with_window(
         ctx,
         KIND_USAGE_STALE,
         "ops:usage-stale",
@@ -480,10 +514,12 @@ async fn check_usage(ctx: &OpsCtx<'_>, now: i64) {
              Build-minutes admission, the storage freeze and the usage ledger read the \
              hosted feed's rows, so they are under-reading while it lags. Check the \
              limits sweep logs for `usage feed` refusals and whether Noite's \
-             `/api/v1/usage` is inside its deadline; this repeats hourly until a page applies.",
+             `/api/v1/usage` is inside its deadline; first detection mails at once, \
+             then this reminds at most once every {remind} h while the feed stays stale.",
             t = ctx.cfg.usage_stale.as_secs() / 3600,
         ),
         now,
+        ctx.cfg.usage_stale_remind.as_millis() as i64,
     )
     .await;
 }
@@ -993,44 +1029,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_feed_mails_ops_once_per_cooldown() {
+    async fn stale_feed_mails_then_reminds_daily() {
         let pool = test_pool().await;
         let (config, codes) = test_config();
         let sync = StateSync::new("test-usage");
         let admins = vec!["ops@example.com".to_string()];
         let cfg = cfg();
         let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path());
         seed_user(&pool, "u1", "owner@example.com").await;
         seed_hosted_app(&pool).await;
         let stale = NOW - cfg.usage_stale.as_millis() as i64 - 60_000;
+        let hour = cfg.cooldown.as_millis() as i64;
+        let remind = cfg.usage_stale_remind.as_millis() as i64;
         seed_cursor(&pool, stale).await;
 
-        check_usage(
-            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
-            NOW,
-        )
-        .await;
+        // First detection: mails immediately.
+        check_usage(&ctx, NOW).await;
         assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
         assert!(codes.lock().unwrap().contains_key("ops@example.com"));
 
-        // Inside the cooldown: silent, no new ledger row.
+        // Still stale an hour later: silent (no more hourly repeats).
         codes.lock().unwrap().clear();
-        check_usage(
-            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
-            NOW + 1_000,
-        )
-        .await;
+        check_usage(&ctx, NOW + hour).await;
         assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
         assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
 
-        // A fresh apply clears the alert without any mail.
-        seed_cursor(&pool, NOW).await;
-        check_usage(
-            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
-            NOW + 2_000,
-        )
-        .await;
+        // Still stale a full remind later: mails again.
+        check_usage(&ctx, NOW + remind).await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 2);
+
+        // A fresh apply clears the alert without any mail and wipes the
+        // dedupe row, so a regression mails immediately again.
+        seed_cursor(&pool, NOW + remind).await;
+        check_usage(&ctx, NOW + remind).await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 0);
+        seed_cursor(&pool, stale).await;
+        check_usage(&ctx, NOW + remind + 1_000).await;
         assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
+
+        // Other kinds still use the shared hourly cooldown.
+        notify_ops(&ctx, KIND_JEV, "ops:jev", "subject", "body", NOW).await;
+        assert_eq!(ledger_count(&pool, KIND_JEV).await, 1);
+        notify_ops(&ctx, KIND_JEV, "ops:jev", "subject", "body", NOW + hour).await;
+        assert_eq!(ledger_count(&pool, KIND_JEV).await, 2);
     }
 
     #[tokio::test]
@@ -1057,6 +1099,27 @@ mod tests {
         // Hosted apps but a fresh feed: silent.
         seed_hosted_app(&pool).await;
         seed_cursor(&pool, NOW).await;
+        check_usage(
+            &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
+            NOW,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 0);
+        assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
+    }
+
+    #[tokio::test]
+    async fn usage_check_silent_when_the_feed_never_applied() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        let sync = StateSync::new("test-usage-never");
+        let admins = vec!["ops@example.com".to_string()];
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_hosted_app(&pool).await;
+
+        // No cursor row at all (`None` last-applied): never alerts.
         check_usage(
             &ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path()),
             NOW,
