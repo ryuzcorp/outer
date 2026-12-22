@@ -726,7 +726,10 @@ async fn review_held(ctx: &Ctx<'_>, app: App) -> Result<Value, ToolError> {
     .await
     .map_err(internal)?;
     let deps = EffectDeps {
+        pool: ctx.state.pool.clone(),
         sender: ctx.state.auth.config.email.clone(),
+        issuer: ctx.state.auth.config.issuer.clone(),
+        key: ctx.state.unsub_key.clone(),
         apps_domain: ctx.state.apps_domain.clone(),
     };
     crawl::apply_effects(&deps, &app, &effects).await;

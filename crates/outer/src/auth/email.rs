@@ -247,8 +247,9 @@ impl EmailSender {
 
     /// Send one sign-in code. The code itself goes in the body; failures
     /// name the reason, never the token. The test sender captures the bare
-    /// code (existing sign-in tests verify with it), while [`send_text`]
-    /// captures subject plus body.
+    /// code (existing sign-in tests verify with it), while
+    /// [`send_text_no_optout`](Self::send_text_no_optout) captures subject
+    /// plus body.
     pub async fn send_code(&self, to: &str, code: &str) -> Result<(), EmailError> {
         let subject = format!("Your Outer sign-in code is {code}");
         let text = format!(
@@ -271,17 +272,30 @@ impl EmailSender {
         }
     }
 
-    /// Send one free-form message (collaborator invites). Same transport,
+    /// Raw send without opt-out handling: only for the auth exception
+    /// (sign-in codes, which the recipient just asked for) and for tests.
+    /// Every other mail MUST go through
+    /// [`crate::alerts::send_managed`], which checks the opt-out, appends
+    /// the footer and sets the `List-Unsubscribe` headers. Same transport,
     /// same failure contract as [`send_code`].
-    pub async fn send_text(&self, to: &str, subject: &str, text: &str) -> Result<(), EmailError> {
-        self.send_text_with_headers(to, subject, text, &[]).await
+    pub async fn send_text_no_optout(
+        &self,
+        to: &str,
+        subject: &str,
+        text: &str,
+    ) -> Result<(), EmailError> {
+        self.send_text_with_headers_no_optout(to, subject, text, &[])
+            .await
     }
 
-    /// [`send_text_with_headers`] with an explicit sender identity (app
-    /// notify emails). Same transport and failure contract; the caller
-    /// owns the `From` display name. The test capture keys the stored
-    /// message by recipient, like the default-identity path.
-    pub async fn send_text_from(
+    /// [`send_text_with_headers_no_optout`](Self::send_text_with_headers_no_optout)
+    /// with an explicit sender identity (app notify emails). Same transport
+    /// and failure contract; the caller owns the `From` display name. The
+    /// test capture keys the stored message by recipient, like the
+    /// default-identity path. Only for managed sends that already handled
+    /// opt-out, footer and headers themselves (see
+    /// [`crate::notify::send_all`]).
+    pub async fn send_text_from_no_optout(
         &self,
         from: &EmailFrom,
         to: &str,
@@ -307,11 +321,12 @@ impl EmailSender {
         }
     }
 
-    /// [`send_text`] plus extra RFC headers. The instance route allowlists
-    /// the names (used for `List-Unsubscribe` / `List-Unsubscribe-Post` on
-    /// alert emails); the test capture and localhost log senders record
-    /// them in the stored text.
-    pub async fn send_text_with_headers(
+    /// [`send_text_no_optout`](Self::send_text_no_optout) plus extra RFC
+    /// headers. The instance route allowlists the names (used for
+    /// `List-Unsubscribe` / `List-Unsubscribe-Post` on alert emails); the
+    /// test capture and localhost log senders record them in the stored
+    /// text. Only for managed sends (see [`crate::alerts::send_managed`]).
+    pub async fn send_text_with_headers_no_optout(
         &self,
         to: &str,
         subject: &str,
@@ -339,8 +354,8 @@ impl EmailSender {
         }
     }
 
-    /// The Noite instance-mail POST behind [`send_code`] and
-    /// [`send_text`]. Extra headers travel as the `headers` object the
+    /// The Noite instance-mail POST behind [`send_code`](Self::send_code)
+    /// and the raw sends. Extra headers travel as the `headers` object the
     /// route allowlists for list management (`List-Unsubscribe`,
     /// `List-Unsubscribe-Post`) and the per-app tag (`X-Outer-App`).
     async fn post(
@@ -730,7 +745,10 @@ mod tests {
         let fake = fake_noite().await;
         let pool = crate::auth::test_support::test_pool().await;
         let sender = noite_sender(&fake.base).with_budget(pool.clone());
-        sender.send_text("ana@example.com", "s", "b").await.unwrap();
+        sender
+            .send_text_no_optout("ana@example.com", "s", "b")
+            .await
+            .unwrap();
         let month = month_key(crate::auth::now_ms());
         assert_eq!(sent_in_month(&pool, &month).await, 1);
         assert_eq!(fake.seen.lock().unwrap().len(), 1);
@@ -743,7 +761,7 @@ mod tests {
             .await
             .unwrap();
         let err = sender
-            .send_text("bob@example.com", "s", "b")
+            .send_text_no_optout("bob@example.com", "s", "b")
             .await
             .expect_err("the capped month refuses");
         let msg = err.to_string();
@@ -760,7 +778,7 @@ mod tests {
         assert_eq!(sent_in_month(&pool, &month).await, EMAIL_MONTHLY_CAP);
         // The localhost log sender is unwired and stays unlimited.
         EmailSender::Log
-            .send_text("x@example.com", "s", "b")
+            .send_text_no_optout("x@example.com", "s", "b")
             .await
             .unwrap();
     }

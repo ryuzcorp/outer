@@ -79,7 +79,14 @@ async fn api_account(State(state): State<crate::http::AppState>, headers: Header
         Err(res) => return *res,
     };
     match accounts::account_summary(&mcp.pool, &account.id).await {
-        Ok(summary) => match crate::alerts::get_prefs(&mcp.pool, &account.id).await {
+        Ok(summary) => match crate::alerts::effective_prefs(
+            &mcp.pool,
+            &mcp.unsub_key,
+            &account.id,
+            &summary.email,
+        )
+        .await
+        {
             Ok(prefs) => ok_json(json!({
                 "email": summary.email,
                 "plan": summary.plan,
@@ -109,7 +116,11 @@ async fn api_account(State(state): State<crate::http::AppState>, headers: Header
                     "error_spike": prefs.error_spike,
                     "quota": prefs.quota,
                     "inactivity": prefs.inactivity,
+                    "billing": prefs.billing,
+                    "collaboration": prefs.collaboration,
+                    "ops": prefs.ops,
                 },
+                "is_admin": crate::auth::is_admin(&mcp.auth.config, &summary.email),
                 "resets_at": summary.resets_at,
             })),
             Err(err) => err_json(AccountError::internal(format!("{err:#}"))),
@@ -471,6 +482,8 @@ async fn api_delete_account(
         billing: &mcp.billing,
         sender: &mcp.auth.config.email,
         mcp_url: &mcp_url,
+        issuer: &mcp.auth.config.issuer,
+        unsub_key: &mcp.unsub_key,
         noite: mcp.noite.as_ref(),
     };
     match accounts::delete_account(&deps, &account.id, &confirm).await {
@@ -501,11 +514,18 @@ struct PrefsBody {
     error_spike: Option<bool>,
     quota: Option<bool>,
     inactivity: Option<bool>,
+    billing: Option<bool>,
+    collaboration: Option<bool>,
+    ops: Option<bool>,
+    /// When true, turn every toggle off at once (other fields ignored).
+    all_off: Option<bool>,
 }
 
-/// `POST /api/console/alerts/prefs {deploy_failed?, error_spike?,
-/// quota?, inactivity?}`: flip the caller's email-alert toggles. At least
-/// one toggle must be present; absent toggles stay as they are. Audited as
+/// `POST /api/console/alerts/prefs {deploy_failed?, ..., all_off?}`: flip
+/// the caller's email toggles. At least one toggle (or `all_off`) must be
+/// present; absent toggles stay as they are. Switching a toggle back on
+/// also lifts an opt-out made through a mail link before the account
+/// existed, so the switch shows the true state. Audited as
 /// `update_alert_prefs` like every other account mutation.
 async fn api_update_prefs(
     State(state): State<crate::http::AppState>,
@@ -522,27 +542,64 @@ async fn api_update_prefs(
         && body.error_spike.is_none()
         && body.quota.is_none()
         && body.inactivity.is_none()
+        && body.billing.is_none()
+        && body.collaboration.is_none()
+        && body.ops.is_none()
+        && body.all_off != Some(true)
     {
         return err_json(AccountError::invalid_argument(
             "no toggles provided".to_string(),
-            "Pass at least one of deploy_failed, error_spike, quota or inactivity.".to_string(),
+            "Pass at least one of deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, or all_off.".to_string(),
         ));
     }
-    let patch = crate::alerts::PrefsPatch {
-        deploy_failed: body.deploy_failed,
-        error_spike: body.error_spike,
-        quota: body.quota,
-        inactivity: body.inactivity,
+    // Non-admins cannot flip the operator toggle through this endpoint; the
+    // ops mail only ever goes to OUTER_ADMIN_EMAILS.
+    if body.ops.is_some() && !crate::auth::is_admin(&mcp.auth.config, &account.email) {
+        return err_json(AccountError::invalid_argument(
+            "admin only".to_string(),
+            "Only an Outer admin can change the operator toggle.".to_string(),
+        ));
+    }
+    let patch = if body.all_off == Some(true) {
+        crate::alerts::PrefsPatch {
+            deploy_failed: Some(false),
+            error_spike: Some(false),
+            quota: Some(false),
+            inactivity: Some(false),
+            billing: Some(false),
+            collaboration: Some(false),
+            ops: Some(false),
+        }
+    } else {
+        crate::alerts::PrefsPatch {
+            deploy_failed: body.deploy_failed,
+            error_spike: body.error_spike,
+            quota: body.quota,
+            inactivity: body.inactivity,
+            billing: body.billing,
+            collaboration: body.collaboration,
+            ops: body.ops,
+        }
     };
     let result: Result<serde_json::Value, AccountError> = async {
-        let prefs = crate::alerts::set_prefs(&mcp.pool, &account.id, &patch, started)
+        crate::alerts::set_prefs(&mcp.pool, &account.id, &patch, started)
             .await
             .map_err(|err| AccountError::internal(format!("{err:#}")))?;
+        crate::alerts::clear_email_optouts(&mcp.pool, &mcp.unsub_key, &account.email, &patch)
+            .await
+            .map_err(|err| AccountError::internal(format!("{err:#}")))?;
+        let prefs =
+            crate::alerts::effective_prefs(&mcp.pool, &mcp.unsub_key, &account.id, &account.email)
+                .await
+                .map_err(|err| AccountError::internal(format!("{err:#}")))?;
         Ok(json!({
             "deploy_failed": prefs.deploy_failed,
             "error_spike": prefs.error_spike,
             "quota": prefs.quota,
             "inactivity": prefs.inactivity,
+            "billing": prefs.billing,
+            "collaboration": prefs.collaboration,
+            "ops": prefs.ops,
         }))
     }
     .await;
@@ -552,8 +609,8 @@ async fn api_update_prefs(
         &account.id,
         "update_alert_prefs",
         &format!(
-            "update_alert_prefs deploy_failed={:?} error_spike={:?} quota={:?} inactivity={:?}",
-            body.deploy_failed, body.error_spike, body.quota, body.inactivity
+            "update_alert_prefs deploy_failed={:?} error_spike={:?} quota={:?} inactivity={:?} billing={:?} collaboration={:?} ops={:?} all_off={:?}",
+            body.deploy_failed, body.error_spike, body.quota, body.inactivity, body.billing, body.collaboration, body.ops, body.all_off
         ),
         outcome,
         error_code,
@@ -563,6 +620,42 @@ async fn api_update_prefs(
     match result {
         Ok(body) => ok_json(body),
         Err(err) => err_json(err),
+    }
+}
+
+/// Where "Manage email alerts" points for `scope`: the console account
+/// page's Email notifications section, or the app page for per-app notify
+/// scopes.
+async fn manage_for_scope(pool: &sqlx::SqlitePool, issuer: &str, scope: &str) -> String {
+    if let Some(app_id) = scope.strip_prefix(crate::alerts::SCOPE_NOTIFY_PREFIX) {
+        if crate::alerts::is_notify_scope(scope) {
+            let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM app WHERE id = ?1")
+                .bind(app_id)
+                .fetch_optional(pool)
+                .await
+                .unwrap_or(None);
+            if let Some(slug) = slug {
+                return format!("{}/console?app={slug}", issuer.trim_end_matches('/'));
+            }
+        }
+    }
+    crate::alerts::manage_url(issuer)
+}
+
+/// The confirm-page sentence for `scope`. The billing scope says plainly
+/// that payment and deletion warnings stop.
+fn confirm_sentence(scope: &str) -> String {
+    if scope == crate::alerts::SCOPE_BILLING {
+        "Click below to stop getting billing emails from Outer. \
+         Payment failure, Pro ending and app deletion warnings will stop. \
+         Change your mind anytime in the console under Account."
+            .to_string()
+    } else {
+        format!(
+            "Click below to stop getting {} emails from Outer. \
+             Change your mind anytime in the console under Account.",
+            crate::alerts::scope_label(scope),
+        )
     }
 }
 
@@ -579,25 +672,28 @@ async fn unsubscribe_confirm(
     let issuer = state.mcp.auth.config.issuer.clone();
     let key = state.mcp.unsub_key.clone();
     let token = query.get("token").cloned().unwrap_or_default();
-    let manage = format!("{}/console?t=account", issuer.trim_end_matches('/'));
-    let Some((_, scope)) = crate::alerts::verify_unsubscribe(&key, &token) else {
+    let Some(target) = crate::alerts::verify_unsubscribe_any(&key, &token) else {
         return unsubscribe_page(
             "Link not valid",
             "This unsubscribe link is not valid. It may be from an older email — \
              manage email alerts in the console under Account.",
-            &manage,
+            &crate::alerts::manage_url(&issuer),
         );
     };
+    let scope = match &target {
+        crate::alerts::UnsubTarget::Account(_, scope) => scope.clone(),
+        crate::alerts::UnsubTarget::Email(_, scope) => scope.clone(),
+    };
+    let manage = manage_for_scope(&state.mcp.pool, &issuer, &scope).await;
     unsubscribe_page(
         "Confirm unsubscribe",
         &format!(
-            "Click below to stop getting {} emails from Outer. \
-             Change your mind anytime in the console under Account. \
+            "{} \
              <form method=\"post\" action=\"/console/alerts/unsubscribe\"> \
              <input type=\"hidden\" name=\"token\" value=\"{token}\"> \
              <button type=\"submit\">Turn off {} emails</button></form>",
-            scope_label(&scope),
-            scope_label(&scope),
+            confirm_sentence(&scope),
+            crate::alerts::scope_label(&scope),
         ),
         &manage,
     )
@@ -618,7 +714,6 @@ async fn unsubscribe_apply(
 ) -> Response {
     let issuer = state.mcp.auth.config.issuer.clone();
     let key = state.mcp.unsub_key.clone();
-    let manage = format!("{}/console?t=account", issuer.trim_end_matches('/'));
     let form_token = std::str::from_utf8(&body).ok().and_then(|text| {
         text.split('&').find_map(|pair| {
             let (name, value) = pair.split_once('=')?;
@@ -628,20 +723,36 @@ async fn unsubscribe_apply(
     let token = form_token
         .or_else(|| query.get("token").cloned())
         .unwrap_or_default();
-    let Some((user_id, scope)) = crate::alerts::verify_unsubscribe(&key, &token) else {
+    let Some(target) = crate::alerts::verify_unsubscribe_any(&key, &token) else {
         return unsubscribe_page(
             "Link not valid",
             "This unsubscribe link is not valid. It may be from an older email — \
              manage email alerts in the console under Account.",
-            &manage,
+            &crate::alerts::manage_url(&issuer),
         );
     };
+    let (user_id, email_hash, scope) = match target {
+        crate::alerts::UnsubTarget::Account(user_id, scope) => (Some(user_id), None, scope),
+        crate::alerts::UnsubTarget::Email(email_hash, scope) => (None, Some(email_hash), scope),
+    };
+    let manage = manage_for_scope(&state.mcp.pool, &issuer, &scope).await;
     let started = now_ms();
-    match crate::alerts::apply_unsubscribe(&state.mcp.pool, &user_id, &scope, started).await {
-        Ok(_) => {
+    let applied = if let Some(user_id) = &user_id {
+        crate::alerts::apply_unsubscribe(&state.mcp.pool, &key, user_id, &scope, started)
+            .await
+            .is_ok()
+    } else if let Some(email_hash) = &email_hash {
+        crate::alerts::apply_unsubscribe_email(&state.mcp.pool, email_hash, &scope, started)
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    if applied {
+        if let Some(user_id) = &user_id {
             accounts::record_account_action(
                 &state.mcp.pool,
-                &user_id,
+                user_id,
                 "update_alert_prefs",
                 &format!("unsubscribe {scope} via email link"),
                 "ok",
@@ -649,21 +760,22 @@ async fn unsubscribe_apply(
                 started,
             )
             .await;
-            unsubscribe_page(
-                "Unsubscribed",
-                &format!(
-                    "You will no longer get {} emails from Outer. \
-                     Change your mind anytime in the console under Account.",
-                    scope_label(&scope),
-                ),
-                &manage,
-            )
         }
-        Err(_) => unsubscribe_page(
+        unsubscribe_page(
+            "Unsubscribed",
+            &format!(
+                "You will no longer get {} emails from Outer. \
+                 Change your mind anytime in the console under Account.",
+                crate::alerts::scope_label(&scope),
+            ),
+            &manage,
+        )
+    } else {
+        unsubscribe_page(
             "Something went wrong",
             "Outer could not update your email settings. Try again from the console under Account.",
             &manage,
-        ),
+        )
     }
 }
 
@@ -688,18 +800,6 @@ fn unsubscribe_page(title: &str, message: &str, manage: &str) -> Response {
         ),
     )
         .into_response()
-}
-
-/// Human label for an unsubscribe scope, for the confirmation page and
-/// (through [`crate::alerts`]) the email footers.
-fn scope_label(scope: &str) -> &'static str {
-    match scope {
-        crate::alerts::KIND_DEPLOY_FAILED => "deploy failure",
-        crate::alerts::KIND_ERROR_SPIKE => "error spike",
-        crate::alerts::SCOPE_ALL => "alert",
-        crate::alerts::SCOPE_INACTIVITY => "inactivity reminder",
-        _ => "quota",
-    }
 }
 
 #[cfg(test)]

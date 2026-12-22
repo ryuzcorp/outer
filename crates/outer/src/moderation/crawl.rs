@@ -530,6 +530,26 @@ pub struct CrawlResult {
     pub skipped_unchanged: bool,
 }
 
+/// Which safety notice a crawl mail carries: the debounce ledger keys one
+/// mail per app per kind per day, so a flapping hold cannot page the owner
+/// on every flap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrawlMailKind {
+    Hold,
+    Suspend,
+    Lift,
+}
+
+impl CrawlMailKind {
+    fn ledger_kind(&self) -> &'static str {
+        match self {
+            CrawlMailKind::Hold => "moderation_hold",
+            CrawlMailKind::Suspend => "moderation_suspend",
+            CrawlMailKind::Lift => "moderation_lift",
+        }
+    }
+}
+
 /// Side effects the caller performs after [`crawl_app`] records the verdict:
 /// the crawl owns the database rows, the caller owns the fleet, the edge and
 /// the mailbox.
@@ -538,6 +558,7 @@ pub struct CrawlEffects {
     pub email_to: Option<String>,
     pub email_subject: Option<String>,
     pub email_body: Option<String>,
+    pub email_kind: Option<CrawlMailKind>,
     pub stop_fleet: bool,
     pub purge_host: bool,
 }
@@ -1672,6 +1693,7 @@ async fn hold_lift(pool: &SqlitePool, app: &App) -> anyhow::Result<CrawlEffects>
         .await?;
     if let Some(email_to) = owner_email {
         effects.email_to = Some(email_to);
+        effects.email_kind = Some(CrawlMailKind::Lift);
         effects.email_subject = Some(format!("Outer lifted the hold on {}", app.slug));
         effects.email_body = Some(format!(
             "Outer lifted the hold on https://{slug}.outer.now: a crawl of its rendered pages came back clean, so visitors see the app again.\n\
@@ -1720,6 +1742,10 @@ async fn escalate(
         });
     };
     let first = findings.first();
+    let email_kind = match verdict {
+        CrawlVerdict::Suspend => CrawlMailKind::Suspend,
+        _ => CrawlMailKind::Hold,
+    };
     let (email_subject, email_body) = match verdict {
         CrawlVerdict::Suspend => (
             format!("Outer suspended {} for review", app.slug),
@@ -1769,6 +1795,7 @@ async fn escalate(
         email_to: Some(email_to),
         email_subject: Some(email_subject),
         email_body: Some(email_body),
+        email_kind: Some(email_kind),
         stop_fleet: stop,
         purge_host: true,
     })
@@ -1878,13 +1905,45 @@ pub async fn apply_effects(deps: &EffectDeps, app: &App, effects: &CrawlEffects)
     // effective state travels through the hosted policy reconcile; reaching
     // Cloudflare or a local fleet here would be a side effect on the wrong
     // platform.
-    if let (Some(to), Some(subject), Some(body)) = (
+    let (Some(to), Some(subject), Some(body), Some(kind)) = (
         &effects.email_to,
         &effects.email_subject,
         &effects.email_body,
-    ) {
-        if let Err(err) = deps.sender.send_text(to, subject, body).await {
-            tracing::warn!(slug = %app.slug, error = %err.to_string(), "crawl email failed");
+        &effects.email_kind,
+    ) else {
+        return;
+    };
+    // Safety notices carry no narrower scope: the footer and one-click link
+    // stop all mail, and the why-line says so plainly.
+    let ctx = crate::alerts::Ctx {
+        pool: &deps.pool,
+        sender: &deps.sender,
+        issuer: &deps.issuer,
+        key: &deps.key,
+    };
+    match crate::alerts::send_managed(
+        &ctx,
+        crate::alerts::ManagedMail {
+            to,
+            user_id: Some(&app.owner_id),
+            scope: crate::alerts::SCOPE_ALL,
+            subject: subject.clone(),
+            body: body.clone(),
+            why: "You get this because Outer's review flagged your app; this link stops all Outer mail, including safety notices.",
+            manage: None,
+            debounce: Some((
+                app.id.clone(),
+                kind.ledger_kind(),
+                24 * 3_600_000,
+            )),
+            now: crate::apps::now_ms(),
+        },
+    )
+    .await
+    {
+        crate::alerts::SendOutcome::Sent | crate::alerts::SendOutcome::Suppressed => {}
+        crate::alerts::SendOutcome::Failed => {
+            tracing::warn!(slug = %app.slug, "crawl email failed");
         }
     }
 }
@@ -1910,11 +1969,15 @@ pub async fn prepare_deploy_crawl(pool: &SqlitePool, app: &App) -> App {
     }
 }
 
-/// What performing a crawl's side effects needs: the mailbox and the
-/// apps domain. Shared by the sweep and the proxy's report path.
+/// What performing a crawl's side effects needs: the pool, mailbox, issuer
+/// and unsubscribe key behind the safety-notice mail, plus the apps
+/// domain. Shared by the sweep and the proxy's report path.
 #[derive(Clone)]
 pub struct EffectDeps {
+    pub pool: sqlx::SqlitePool,
     pub sender: crate::auth::EmailSender,
+    pub issuer: String,
+    pub key: Vec<u8>,
     pub apps_domain: String,
 }
 

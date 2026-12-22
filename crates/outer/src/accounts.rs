@@ -346,6 +346,8 @@ pub struct DeleteAccountDeps<'a> {
     pub billing: &'a crate::billing::BillingState,
     pub sender: &'a crate::auth::EmailSender,
     pub mcp_url: &'a str,
+    pub issuer: &'a str,
+    pub unsub_key: &'a [u8],
     /// Hosted backend for `platform = 'noite'` apps (see
     /// [`crate::apps::delete::DeleteDeps`]).
     pub noite: Option<&'a crate::platform::NoitePlatform>,
@@ -676,8 +678,32 @@ async fn transfer_app_to_heir(
              deps.mcp_url
          )
     };
-    if let Err(err) = deps.sender.send_text(&heir.email, &subject, &text).await {
-        tracing::warn!(app = %slug, email = %heir.email, "ownership transfer email failed: {err:#}");
+    let alert_ctx = crate::alerts::Ctx {
+        pool: deps.pool,
+        sender: deps.sender,
+        issuer: deps.issuer,
+        key: deps.unsub_key,
+    };
+    match crate::alerts::send_managed(
+        &alert_ctx,
+        crate::alerts::ManagedMail {
+            to: &heir.email,
+            user_id: Some(&heir.id),
+            scope: crate::alerts::SCOPE_COLLABORATION,
+            subject,
+            body: text,
+            why: "You get this because collaboration notices are on for your account.",
+            manage: None,
+            debounce: None,
+            now: now_ms,
+        },
+    )
+    .await
+    {
+        crate::alerts::SendOutcome::Sent | crate::alerts::SendOutcome::Suppressed => {}
+        crate::alerts::SendOutcome::Failed => {
+            tracing::warn!(app = %slug, email = %heir.email, "ownership transfer email failed");
+        }
     }
     Ok(Some(TransferredApp {
         slug: slug.to_string(),

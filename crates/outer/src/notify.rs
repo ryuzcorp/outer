@@ -315,32 +315,115 @@ pub async fn claim_quota(
     })
 }
 
+/// Whether `email` opted out of this app's notify mail: the per-app
+/// one-click opt-out or the global one. The in-app toggles
+/// (`app.notify_owner`, `app_collaborator.notify`) are checked by
+/// [`recipients`]; this covers the link-based opt-outs, which have no
+/// account-gated toggle.
+pub async fn notify_opted_out(
+    pool: &SqlitePool,
+    key: &[u8],
+    app_id: &str,
+    email: &str,
+) -> anyhow::Result<bool> {
+    let id = crate::alerts::email_id(key, email);
+    for scope in [
+        crate::alerts::notify_scope(app_id),
+        crate::alerts::SCOPE_ALL.to_string(),
+    ] {
+        let hit: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM email_optout WHERE email_hash = ?1 AND scope = ?2")
+                .bind(&id)
+                .bind(&scope)
+                .fetch_optional(pool)
+                .await?;
+        if hit.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Lift the per-app one-click opt-out, e.g. when the recipient switches
+/// notify back on in the console app page.
+pub async fn clear_notify_optout(
+    pool: &SqlitePool,
+    key: &[u8],
+    app_id: &str,
+    email: &str,
+) -> anyhow::Result<()> {
+    let id = crate::alerts::email_id(key, email);
+    sqlx::query("DELETE FROM email_optout WHERE email_hash = ?1 AND scope = ?2")
+        .bind(&id)
+        .bind(crate::alerts::notify_scope(app_id))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Send one copy per recipient (no shared To list), counting successes. A
 /// failed copy warns with the error kind only — the detail carries the
 /// address, which never reaches a log line — and the call continues with
-/// the rest.
+/// the rest. An opted-out recipient is skipped, never queued; every copy
+/// carries the same one-click `List-Unsubscribe` headers as owner mail,
+/// scoped to this app.
 pub async fn send_all(
+    pool: &SqlitePool,
+    key: &[u8],
+    issuer: &str,
     sender: &EmailSender,
     from: &crate::auth::email::EmailFrom,
-    app_slug: &str,
+    app: &crate::apps::App,
     recipients: &[String],
     subject: &str,
     text: &str,
 ) -> usize {
+    let scope = crate::alerts::notify_scope(&app.id);
     let mut sent = 0usize;
-    for _to in recipients {
-        let headers = [(String::from("X-Outer-App"), app_slug.to_string())];
+    for to in recipients {
+        let suppressed = notify_opted_out(pool, key, &app.id, to)
+            .await
+            .unwrap_or(false);
+        if suppressed {
+            tracing::info!(app = %app.slug, "notify send suppressed by opt-out");
+            continue;
+        }
+        let user_id: Option<String> = sqlx::query_scalar("SELECT id FROM user WHERE email = ?1")
+            .bind(to)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+        let token = match &user_id {
+            Some(id) => crate::alerts::sign_unsubscribe(key, id, &scope),
+            None => crate::alerts::sign_unsubscribe_email(key, to, &scope),
+        };
+        let unsub = crate::alerts::unsubscribe_url(issuer, &token);
+        let text = format!(
+            "{text}\n\n---\nYou get this because the app {slug} sends you notifications.\n\
+             Turn off app notification emails:\n{unsub}\n\
+             Manage all email alerts:\n{manage}\n",
+            slug = app.slug,
+            manage = crate::alerts::manage_url(issuer),
+        );
+        let headers = [
+            (String::from("X-Outer-App"), app.slug.clone()),
+            (String::from("List-Unsubscribe"), format!("<{unsub}>")),
+            (
+                String::from("List-Unsubscribe-Post"),
+                String::from("List-Unsubscribe=One-Click"),
+            ),
+        ];
         let header_refs: Vec<(&str, String)> = headers
             .iter()
             .map(|(name, value)| (name.as_str(), value.clone()))
             .collect();
         match sender
-            .send_text_from(from, _to, subject, text, &header_refs)
+            .send_text_from_no_optout(from, to, subject, &text, &header_refs)
             .await
         {
             Ok(()) => sent += 1,
             Err(err) => tracing::warn!(
-                app = %app_slug,
+                app = %app.slug,
                 kind = err.kind(),
                 "notify send failed for a recipient"
             ),

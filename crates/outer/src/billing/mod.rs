@@ -420,12 +420,15 @@ fn verify_link_token(domain: &[u8], sign_key: &[u8], token: &str, now_secs: i64)
 }
 
 /// What a webhook call needs beyond the pool: the mailer for past-due mail,
-/// billing for the upgrade links that mail carries.
+/// billing for the upgrade links that mail carries, and the issuer plus
+/// unsubscribe key that mail's opt-out footer carries.
 pub struct WebhookCtx<'a> {
     pub pool: &'a SqlitePool,
     pub sender: &'a EmailSender,
     pub billing: &'a BillingState,
     pub apps_domain: String,
+    pub issuer: &'a str,
+    pub key: &'a [u8],
 }
 
 /// How the webhook answered: applied, or already seen. `stopped` names the
@@ -840,7 +843,14 @@ pub async fn apply_event(
     };
     tx.commit().await?;
     pending
-        .run_after_commit(ctx.sender, ctx.billing, now_secs)
+        .run_after_commit(
+            ctx.pool,
+            ctx.sender,
+            ctx.billing,
+            ctx.issuer,
+            ctx.key,
+            now_secs,
+        )
         .await;
     Ok(ApplyOutcome::Applied {
         account_id: transition.account_id,
@@ -857,19 +867,49 @@ struct PendingEffects {
 }
 
 impl PendingEffects {
-    async fn run_after_commit(&self, sender: &EmailSender, billing: &BillingState, now_secs: i64) {
+    async fn run_after_commit(
+        &self,
+        pool: &SqlitePool,
+        sender: &EmailSender,
+        billing: &BillingState,
+        issuer: &str,
+        key: &[u8],
+        now_secs: i64,
+    ) {
         if let Some((account_id, email)) = &self.past_due_mail {
             // Day-0 mail (spec §14.2): the send may fail and the plan
-            // change stands, like the collaborator invite.
+            // change stands, like the collaborator invite. An opted-out
+            // account is skipped, never queued.
             let portal = billing.portal_link_url(account_id, now_secs);
             let text = format!(
                 "Your Outer Pro payment failed. Update your payment details within 7 days to keep Pro (20 apps, 1,000 changes a day): {portal}\n\nAfter 7 days your account returns to Free: every app but your two oldest stops, and Pro features pause until you resubscribe. An app access gate stays on until you turn it off. Your code and data stay."
             );
-            if let Err(err) = sender
-                .send_text(email, "Outer Pro payment failed — 7 days to update", &text)
-                .await
+            let ctx = crate::alerts::Ctx {
+                pool,
+                sender,
+                issuer,
+                key,
+            };
+            match crate::alerts::send_managed(
+                &ctx,
+                crate::alerts::ManagedMail {
+                    to: email,
+                    user_id: Some(account_id),
+                    scope: crate::alerts::SCOPE_BILLING,
+                    subject: "Outer Pro payment failed — 7 days to update".to_string(),
+                    body: text,
+                    why: "You get this because billing notices are on for your account.",
+                    manage: None,
+                    debounce: None,
+                    now: now_secs * 1000,
+                },
+            )
+            .await
             {
-                tracing::warn!(account = %account_id, "past-due day-0 email failed: {err:#}");
+                crate::alerts::SendOutcome::Sent | crate::alerts::SendOutcome::Suppressed => {}
+                crate::alerts::SendOutcome::Failed => {
+                    tracing::warn!(account = %account_id, "past-due day-0 email failed");
+                }
             }
         }
     }
@@ -1614,7 +1654,14 @@ pub async fn downgrade_account(
     .await?;
     tx.commit().await?;
     pending
-        .run_after_commit(ctx.sender, ctx.billing, now_secs)
+        .run_after_commit(
+            ctx.pool,
+            ctx.sender,
+            ctx.billing,
+            ctx.issuer,
+            ctx.key,
+            now_secs,
+        )
         .await;
     Ok(stopped)
 }
@@ -1742,13 +1789,64 @@ async fn plan_downgrade(
     Ok(stopped)
 }
 
+/// One billing mail through the managed path (opt-out, footer, headers).
+/// Returns whether the mail went out: `false` when the account opted out
+/// of billing mail or the send failed. Logs the warn itself, carrying the
+/// caller's `what` ("past-due day-5 email", ...).
+async fn billing_mail(
+    pool: &SqlitePool,
+    sender: &EmailSender,
+    issuer: &str,
+    key: &[u8],
+    account_id: &str,
+    email: &str,
+    subject: &str,
+    text: &str,
+    now_secs: i64,
+    what: &str,
+) -> bool {
+    let ctx = crate::alerts::Ctx {
+        pool,
+        sender,
+        issuer,
+        key,
+    };
+    match crate::alerts::send_managed(
+        &ctx,
+        crate::alerts::ManagedMail {
+            to: email,
+            user_id: Some(account_id),
+            scope: crate::alerts::SCOPE_BILLING,
+            subject: subject.to_string(),
+            body: text.to_string(),
+            why: "You get this because billing notices are on for your account.",
+            manage: None,
+            debounce: None,
+            now: now_secs * 1000,
+        },
+    )
+    .await
+    {
+        crate::alerts::SendOutcome::Sent => true,
+        crate::alerts::SendOutcome::Suppressed => false,
+        crate::alerts::SendOutcome::Failed => {
+            tracing::warn!(account = %account_id, "{what} failed");
+            false
+        }
+    }
+}
+
 /// One grace-sweep pass (called hourly): day-5 reminders inside the
 /// one-hour window, downgrades at expiry. Returns `(reminded, downgraded)`.
+/// An opted-out account is skipped (`reminded` counts mail actually sent),
+/// never queued: the downgrade itself still lands on schedule.
 pub async fn run_grace_sweep(
     billing: &BillingState,
     pool: &SqlitePool,
     sender: &EmailSender,
     delete_cfg: &crate::apps::delete::DeleteConfig,
+    issuer: &str,
+    key: &[u8],
     now_secs: i64,
 ) -> anyhow::Result<(usize, usize)> {
     if !billing.enabled() {
@@ -1780,30 +1878,45 @@ pub async fn run_grace_sweep(
                 sender,
                 billing,
                 apps_domain: delete_cfg.apps_domain.clone(),
+                issuer,
+                key,
             };
             downgrade_account(&ctx, &user.id, None, now_secs).await?;
             downgraded += 1;
-            let upgrade = billing.upgrade_url(&user.id, now_secs);
-            let text = format!(
-                "Your Outer Pro grace period ended and your account is back on Free: every app but your two oldest stopped, and Pro features paused. An app access gate stays on until you turn it off. Your code and data are kept. Resubscribe anytime: {upgrade}"
-            );
-            if let Err(err) = sender
-                .send_text(&user.email, "Outer Pro ended — you're on Free", &text)
-                .await
-            {
-                tracing::warn!(account = %user.id, "downgrade email failed: {err:#}");
-            }
+            billing_mail(
+                pool,
+                sender,
+                issuer,
+                key,
+                &user.id,
+                &user.email,
+                "Outer Pro ended — you're on Free",
+                &format!(
+                    "Your Outer Pro grace period ended and your account is back on Free: every app but your two oldest stopped, and Pro features paused. An app access gate stays on until you turn it off. Your code and data are kept. Resubscribe anytime: {upgrade}",
+                    upgrade = billing.upgrade_url(&user.id, now_secs),
+                ),
+                now_secs,
+                "downgrade email",
+            )
+            .await;
         } else if remaining > REMINDER_LOW_SECS && remaining <= REMINDER_HIGH_SECS {
-            let portal = billing.portal_link_url(&user.id, now_secs);
-            let text = format!(
-                "Your Outer Pro payment is still failing — 2 days left before your account returns to Free. Update payment details: {portal}"
-            );
-            if let Err(err) = sender
-                .send_text(&user.email, "Outer Pro ends in 2 days", &text)
-                .await
+            if billing_mail(
+                pool,
+                sender,
+                issuer,
+                key,
+                &user.id,
+                &user.email,
+                "Outer Pro ends in 2 days",
+                &format!(
+                    "Your Outer Pro payment is still failing — 2 days left before your account returns to Free. Update payment details: {portal}",
+                    portal = billing.portal_link_url(&user.id, now_secs),
+                ),
+                now_secs,
+                "past-due day-5 email",
+            )
+            .await
             {
-                tracing::warn!(account = %user.id, "past-due day-5 email failed: {err:#}");
-            } else {
                 reminded += 1;
             }
         }
@@ -1819,6 +1932,8 @@ pub fn spawn_grace_sweep(
     pool: SqlitePool,
     sender: EmailSender,
     retention: RetentionDeps,
+    issuer: String,
+    key: Vec<u8>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -1827,7 +1942,17 @@ pub fn spawn_grace_sweep(
         loop {
             timer.tick().await;
             let now_secs = chrono::Utc::now().timestamp();
-            match run_grace_sweep(&billing, &pool, &sender, &retention.delete_cfg, now_secs).await {
+            match run_grace_sweep(
+                &billing,
+                &pool,
+                &sender,
+                &retention.delete_cfg,
+                &issuer,
+                &key,
+                now_secs,
+            )
+            .await
+            {
                 Ok((0, 0)) => {}
                 Ok((reminded, downgraded)) => {
                     tracing::info!(
@@ -1863,6 +1988,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const NOW: i64 = 1_700_000_000;
+    const ISSUER: &str = "https://outer.now";
+    const KEY: &[u8] = b"test-unsub-key";
 
     async fn pool() -> SqlitePool {
         crate::db::open_ephemeral().await.unwrap()
@@ -1932,6 +2059,8 @@ mod tests {
             sender,
             billing,
             apps_domain: "outer.now".to_string(),
+            issuer: "https://outer.now",
+            key: b"test-unsub-key",
         }
     }
 
@@ -2982,9 +3111,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let (reminded, downgraded) = run_grace_sweep(&billing, &pool, &sender, &delete_cfg, NOW)
-            .await
-            .unwrap();
+        let (reminded, downgraded) =
+            run_grace_sweep(&billing, &pool, &sender, &delete_cfg, ISSUER, KEY, NOW)
+                .await
+                .unwrap();
         assert_eq!((reminded, downgraded), (1, 0));
         assert_eq!(plan_of(&pool, "a1").await.0, "pro");
         let mail = captured
@@ -3003,9 +3133,10 @@ mod tests {
             .await
             .unwrap();
         seed_app(&pool, "app1", "solo", "a1", 1).await;
-        let (reminded, downgraded) = run_grace_sweep(&billing, &pool, &sender, &delete_cfg, NOW)
-            .await
-            .unwrap();
+        let (reminded, downgraded) =
+            run_grace_sweep(&billing, &pool, &sender, &delete_cfg, ISSUER, KEY, NOW)
+                .await
+                .unwrap();
         assert_eq!((reminded, downgraded), (0, 1));
         assert_eq!(plan_of(&pool, "a1").await.0, "free");
     }
@@ -3024,9 +3155,10 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let (reminded, downgraded) = run_grace_sweep(&billing, &pool, &sender, &delete_cfg, NOW)
-            .await
-            .unwrap();
+        let (reminded, downgraded) =
+            run_grace_sweep(&billing, &pool, &sender, &delete_cfg, ISSUER, KEY, NOW)
+                .await
+                .unwrap();
         assert_eq!((reminded, downgraded), (0, 0));
     }
 
@@ -3308,6 +3440,8 @@ mod tests {
             rollback_locks: crate::mcp::RollbackLocks::default(),
             delete_cfg: test_delete_cfg(data_dir),
             noite: None,
+            issuer: "https://outer.now".to_string(),
+            unsub_key: b"test-unsub-key".to_vec(),
         };
         (deps, sender, mailed)
     }

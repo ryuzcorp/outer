@@ -195,16 +195,14 @@ async fn api_invite(
         return refuse_admin_access_change(mcp, &account, &app, "set_collaborators", &body.email)
             .await;
     }
-    match collaborators::add(
-        &mcp.pool,
-        &mcp.auth.config.email,
-        &mcp.mcp_url(),
-        &app,
-        &account.email,
-        &body.email,
-    )
-    .await
-    {
+    let mcp_url = mcp.mcp_url();
+    let invite_mail = collaborators::InviteMail {
+        sender: &mcp.auth.config.email,
+        issuer: &mcp.auth.config.issuer,
+        key: &mcp.unsub_key,
+        mcp_url: &mcp_url,
+    };
+    match collaborators::add(&mcp.pool, &invite_mail, &app, &account.email, &body.email).await {
         Ok(collaborator) => {
             crate::mcp::actions::record_console(
                 &mcp.pool,

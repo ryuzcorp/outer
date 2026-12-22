@@ -79,16 +79,14 @@ fn quota_error(ctx: &Ctx<'_>, app: &crate::apps::App, limit: u64, used: u64) -> 
 
 async fn add_one(ctx: &Ctx<'_>, app: &crate::apps::App, email: &str) -> Result<Value, ToolError> {
     let caller = super::authed(ctx)?;
-    match collaborators::add(
-        &ctx.state.pool,
-        &ctx.state.auth.config.email,
-        &ctx.state.mcp_url(),
-        app,
-        &caller.email,
-        email,
-    )
-    .await
-    {
+    let mcp_url = ctx.state.mcp_url();
+    let invite_mail = collaborators::InviteMail {
+        sender: &ctx.state.auth.config.email,
+        issuer: &ctx.state.auth.config.issuer,
+        key: &ctx.state.unsub_key,
+        mcp_url: &mcp_url,
+    };
+    match collaborators::add(&ctx.state.pool, &invite_mail, app, &caller.email, email).await {
         Ok(collaborator) => Ok(json!({
             "app": app.slug,
             "collaborator": collaborator_json(&collaborator),

@@ -1,10 +1,11 @@
 //! Operator alerts (L-24): mail to `OUTER_ADMIN_EMAILS` when the platform
-//! itself needs attention. Owner-facing mail lives in [`crate::alerts`]
-//! (per-account prefs, one-click unsubscribe); this module is the other
-//! side: no prefs, no unsubscribe link, one shared cooldown per alert kind
-//! (at most one mail per kind per hour by default), and bodies that never
+//! itself needs attention. Owner-facing mail lives in [`crate::alerts`];
+//! this module is the same managed path per admin: one shared bound of at
+//! most one mail per alert key per 24 h for EVERY kind (a flapping
+//! condition pages once, it never mails on every flap), bodies that never
 //! carry secrets — counts, slugs and truncated error summaries only, never
-//! tokens, keys or recipient addresses.
+//! tokens, keys or recipient addresses — and the same opt-out footer plus
+//! `List-Unsubscribe` headers, gated by the `ops` scope (admins only).
 //!
 //! The eight triggers:
 //!
@@ -61,12 +62,8 @@ pub struct OpsAlertConfig {
     pub jev_outage: Duration,
     /// Alert when the hosted usage feed has not applied for this long.
     pub usage_stale: Duration,
-    /// While the usage feed stays stale, remind at most once per this
-    /// window. First detection still mails immediately; a
-    /// cleared-then-regressed feed mails immediately too (recovery wipes
-    /// the dedupe row).
-    pub usage_stale_remind: Duration,
-    /// At most one mail per alert kind per this window.
+    /// At most one mail per alert key per this window, for every kind: a
+    /// flapping condition pages once, it never mails on every flap.
     pub cooldown: Duration,
 }
 
@@ -77,8 +74,7 @@ impl Default for OpsAlertConfig {
             disk_free_min_bytes: 5 * 1024 * 1024 * 1024,
             jev_outage: Duration::from_secs(900),
             usage_stale: Duration::from_secs(6 * 3600),
-            usage_stale_remind: Duration::from_secs(24 * 3600),
-            cooldown: Duration::from_secs(3600),
+            cooldown: Duration::from_secs(24 * 3600),
         }
     }
 }
@@ -91,6 +87,8 @@ pub struct OpsCtx<'a> {
     pub admins: &'a [String],
     pub cfg: &'a OpsAlertConfig,
     pub data_dir: &'a Path,
+    pub issuer: &'a str,
+    pub key: &'a [u8],
 }
 
 /// The email sender's failure hook: [`EmailSender::post`] records every
@@ -292,61 +290,60 @@ fn minutes_ago(now: i64, since: i64) -> i64 {
     now.saturating_sub(since) / 60_000
 }
 
-/// Send one operator mail to every admin, recording the dedupe row only
-/// when at least one send landed (a dead mailer retries on the next tick
-/// instead of going silent). No unsubscribe headers: admins cannot opt out
-/// of platform pages. Never raises.
+/// Send one operator mail to every non-opted-out admin, recording the
+/// dedupe row only when at least one send landed (a dead mailer retries on
+/// the next tick instead of going silent). At most one mail per alert key
+/// per [`OpsAlertConfig::cooldown`] (24 h by default) for EVERY kind. Never
+/// raises. An opted-out admin is skipped, never queued.
 async fn notify_ops(ctx: &OpsCtx<'_>, kind: &str, key: &str, subject: &str, body: &str, now: i64) {
-    notify_ops_with_window(
-        ctx,
-        kind,
-        key,
-        subject,
-        body,
-        now,
-        ctx.cfg.cooldown.as_millis() as i64,
-    )
-    .await;
-}
-
-/// [`notify_ops`] with an explicit dedupe window instead of the shared
-/// cooldown. Only the usage-stale check uses this (its 24 h remind);
-/// every other kind goes through [`notify_ops`] unchanged.
-async fn notify_ops_with_window(
-    ctx: &OpsCtx<'_>,
-    kind: &str,
-    key: &str,
-    subject: &str,
-    body: &str,
-    now: i64,
-    window_ms: i64,
-) {
     if ctx.admins.is_empty() {
-        return;
-    }
-    let debounced = match crate::alerts::should_send(ctx.pool, key, kind, now, window_ms).await {
-        Ok(debounced) => debounced,
-        Err(err) => {
-            tracing::warn!(kind, error = %format!("{err:#}"), "ops alert debounce lookup failed");
-            return;
-        }
-    };
-    if !debounced {
         return;
     }
     let mut sent = 0;
     for admin in ctx.admins {
-        match ctx.sender.send_text(admin, subject, body).await {
-            Ok(()) => sent += 1,
-            Err(err) => {
-                tracing::warn!(kind, admin, error = %err.to_string(), "operator alert failed");
+        let user_id: Option<String> = sqlx::query_scalar("SELECT id FROM user WHERE email = ?1")
+            .bind(admin)
+            .fetch_optional(ctx.pool)
+            .await
+            .unwrap_or(None);
+        let alert_ctx = crate::alerts::Ctx {
+            pool: ctx.pool,
+            sender: ctx.sender,
+            issuer: ctx.issuer,
+            key: ctx.key,
+        };
+        match crate::alerts::send_managed(
+            &alert_ctx,
+            crate::alerts::ManagedMail {
+                to: admin,
+                user_id: user_id.as_deref(),
+                scope: crate::alerts::SCOPE_OPS,
+                subject: subject.to_string(),
+                body: body.to_string(),
+                why: "You get this because you are an Outer operator admin.",
+                manage: None,
+                debounce: Some((key.to_string(), kind, ctx.cfg.cooldown.as_millis() as i64)),
+                now,
+            },
+        )
+        .await
+        {
+            // The debounce row is shared per key, so the first delivered
+            // copy stamps it and the rest reuse it; every copy still runs
+            // its own opt-out check.
+            crate::alerts::SendOutcome::Sent => sent += 1,
+            crate::alerts::SendOutcome::Suppressed => {}
+            crate::alerts::SendOutcome::Failed => {
+                tracing::warn!(kind, admin, "operator alert failed");
             }
         }
     }
-    if sent > 0 {
-        if let Err(err) = crate::alerts::record_send(ctx.pool, key, kind, now).await {
-            tracing::warn!(kind, error = %format!("{err:#}"), "ops alert ledger insert failed");
-        }
+    if sent == 0 {
+        tracing::info!(
+            kind,
+            key,
+            "operator alert sent to nobody (opt-out, debounce or failure)"
+        );
     }
 }
 
@@ -364,7 +361,7 @@ async fn check_snapshot(ctx: &OpsCtx<'_>, now: i64) {
         &format!(
             "The platform state snapshot is failing, so SQLite writes are not reaching the bucket: {detail}\n\n\
              Writes keep serving locally, but a host loss now loses them. Fix the bucket or the owner fence; \
-             this repeats hourly until the snapshot lands again."
+             this pages at most once every 24 hours until the snapshot lands again."
         ),
         now,
     )
@@ -412,7 +409,8 @@ async fn check_email(ctx: &OpsCtx<'_>, now: i64) {
         &format!(
             "{n} consecutive email sends failed ({m} since the last success): {detail}\n\n\
              Sign-in codes, billing mail and alerts all go through hosted Noite instance mail; \
-             a 429 here usually means the instance quota is spent.",
+             a 429 here usually means the instance quota is spent. \
+             This pages at most once every 24 hours while the outage lasts.",
             n = hb.consecutive_failures,
             m = hb
                 .last_ok_ms
@@ -441,7 +439,8 @@ async fn check_jev(ctx: &OpsCtx<'_>, now: i64) {
         &format!(
             "Jev classification has failed {n} times in a row for {m} minutes: {detail}\n\n\
              Deploys fail closed at the gate while Jev is down; after-live crawls fail open. \
-             Check the Cloudflare AI Gateway account and balance.",
+             Check the Cloudflare AI Gateway account and balance. \
+             This pages at most once every 24 hours while the outage lasts.",
             n = hb.consecutive_failures,
             m = hb
                 .first_err_ms
@@ -469,7 +468,7 @@ async fn check_suspended(ctx: &OpsCtx<'_>, now: i64) {
             &format!("Outer app suspended: {slug}"),
             &format!(
                 "{slug} is suspended and visitors see the suspended page. \
-                 Review it in the admin moderation queue; this repeats hourly while it stays suspended."
+                 Review it in the admin moderation queue; this pages at most once every 24 hours per app while it stays suspended."
             ),
             now,
         )
@@ -489,22 +488,10 @@ async fn check_usage(ctx: &OpsCtx<'_>, now: i64) {
     }
     let last = crate::platform::usage::last_applied_ms(ctx.pool).await;
     if !usage_stale(last, now, ctx.cfg) {
-        // Recovery wipes this key's dedupe row (scoped to this subject and
-        // kind only), so a later regression mails immediately instead of
-        // waiting out the remind window.
-        if let Err(err) = sqlx::query("DELETE FROM alert_send WHERE subject = ?1 AND kind = ?2")
-            .bind("ops:usage-stale")
-            .bind(KIND_USAGE_STALE)
-            .execute(ctx.pool)
-            .await
-        {
-            tracing::warn!(error = %format!("{err:#}"), "ops usage recovery cleanup failed");
-        }
         return;
     }
     let hours = last.map(|t| minutes_ago(now, t) / 60).unwrap_or(-1);
-    let remind = ctx.cfg.usage_stale_remind.as_secs() / 3600;
-    notify_ops_with_window(
+    notify_ops(
         ctx,
         KIND_USAGE_STALE,
         "ops:usage-stale",
@@ -514,12 +501,11 @@ async fn check_usage(ctx: &OpsCtx<'_>, now: i64) {
              Build-minutes admission, the storage freeze and the usage ledger read the \
              hosted feed's rows, so they are under-reading while it lags. Check the \
              limits sweep logs for `usage feed` refusals and whether Noite's \
-             `/api/v1/usage` is inside its deadline; first detection mails at once, \
-             then this reminds at most once every {remind} h while the feed stays stale.",
+             `/api/v1/usage` is inside its deadline; this pages at most once every 24 hours \
+             while the feed stays stale.",
             t = ctx.cfg.usage_stale.as_secs() / 3600,
         ),
         now,
-        ctx.cfg.usage_stale_remind.as_millis() as i64,
     )
     .await;
 }
@@ -544,7 +530,7 @@ async fn check_email_budget(ctx: &OpsCtx<'_>, now: i64) {
                 "{sent}/{cap} emails sent in {month} (Cloudflare plan cap). \
                  Sign-in codes keep flowing until the {cap} hard cap; at the cap every send \
                  refuses with a retry-next-month message. Raise the Cloudflare plan or wait \
-                 for the month to turn; this repeats hourly while over 95 %."
+                 for the month to turn; this pages at most once every 24 hours while over 95 %."
             ),
             now,
         )
@@ -561,7 +547,7 @@ async fn check_email_budget(ctx: &OpsCtx<'_>, now: i64) {
                 "{sent}/{cap} emails sent in {month} (Cloudflare plan cap). \
                  Sign-in codes keep flowing until the {cap} hard cap; at the cap every send \
                  refuses with a retry-next-month message. Watch usage or raise the Cloudflare \
-                 plan; this repeats hourly while over 80 %."
+                 plan; this pages at most once every 24 hours while over 80 %."
             ),
             now,
         )
@@ -589,6 +575,8 @@ pub fn spawn_ops_sweep(
     admins: Vec<String>,
     cfg: OpsAlertConfig,
     data_dir: PathBuf,
+    issuer: String,
+    key: Vec<u8>,
     every: Duration,
 ) {
     tokio::spawn(async move {
@@ -602,6 +590,8 @@ pub fn spawn_ops_sweep(
                 admins: &admins,
                 cfg: &cfg,
                 data_dir: &data_dir,
+                issuer: &issuer,
+                key: &key,
             };
             check_all(&ctx, crate::auth::now_ms()).await;
         }
@@ -619,6 +609,9 @@ mod tests {
         OpsAlertConfig::default()
     }
 
+    const ISSUER: &str = "https://outer.now";
+    const KEY: &[u8] = b"outer-test-unsub-key";
+
     fn ctx<'a>(
         pool: &'a SqlitePool,
         sync: &'a StateSync,
@@ -634,6 +627,8 @@ mod tests {
             admins,
             cfg,
             data_dir,
+            issuer: ISSUER,
+            key: KEY,
         }
     }
 
@@ -805,7 +800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn suspended_app_mails_once_per_hour_per_slug() {
+    async fn suspended_app_mails_once_per_day_per_slug() {
         let pool = test_pool().await;
         let (config, _) = test_config();
         let sync = StateSync::new("test");
@@ -826,7 +821,7 @@ mod tests {
         check_suspended(&ctx, NOW + 1_000).await;
         assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
 
-        // Lifting the suspension stops the hourly repeat.
+        // Lifting the suspension stops the daily repeat.
         sqlx::query("UPDATE app SET moderation_state = 'ok' WHERE id = 'app1'")
             .execute(&pool)
             .await
@@ -926,7 +921,7 @@ mod tests {
         .with_ops_hook(pool.clone());
         // The fake 429s this address and delivers everything else.
         let err = sender
-            .send_text("ops-ratelimit@example.com", "subject", "body")
+            .send_text_no_optout("ops-ratelimit@example.com", "subject", "body")
             .await
             .expect_err("fake 429s the ratelimit address");
         assert!(matches!(err, crate::auth::email::EmailError::Retryable(_)));
@@ -937,7 +932,7 @@ mod tests {
         assert!(email_outage(&streak, crate::auth::now_ms(), &cfg()));
 
         sender
-            .send_text("ops-ok@example.com", "subject", "body")
+            .send_text_no_optout("ops-ok@example.com", "subject", "body")
             .await
             .unwrap();
         let cleared = heartbeat(&pool, KIND_EMAIL).await.unwrap();
@@ -1029,7 +1024,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_feed_mails_then_reminds_daily() {
+    async fn stale_feed_mails_once_per_day_while_stale() {
         let pool = test_pool().await;
         let (config, codes) = test_config();
         let sync = StateSync::new("test-usage");
@@ -1040,38 +1035,56 @@ mod tests {
         seed_user(&pool, "u1", "owner@example.com").await;
         seed_hosted_app(&pool).await;
         let stale = NOW - cfg.usage_stale.as_millis() as i64 - 60_000;
-        let hour = cfg.cooldown.as_millis() as i64;
-        let remind = cfg.usage_stale_remind.as_millis() as i64;
+        let day = cfg.cooldown.as_millis() as i64;
         seed_cursor(&pool, stale).await;
 
         // First detection: mails immediately.
         check_usage(&ctx, NOW).await;
         assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
-        assert!(codes.lock().unwrap().contains_key("ops@example.com"));
+        let first = codes
+            .lock()
+            .unwrap()
+            .get("ops@example.com")
+            .cloned()
+            .unwrap();
+        assert!(first.contains("List-Unsubscribe"), "{first}");
 
-        // Still stale an hour later: silent (no more hourly repeats).
+        // Still stale an hour later: silent (no hourly repeats).
         codes.lock().unwrap().clear();
-        check_usage(&ctx, NOW + hour).await;
+        check_usage(&ctx, NOW + 3_600_000).await;
         assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
         assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
 
-        // Still stale a full remind later: mails again.
-        check_usage(&ctx, NOW + remind).await;
+        // Still stale a full cooldown later: mails again.
+        check_usage(&ctx, NOW + day).await;
         assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 2);
 
-        // A fresh apply clears the alert without any mail and wipes the
-        // dedupe row, so a regression mails immediately again.
-        seed_cursor(&pool, NOW + remind).await;
-        check_usage(&ctx, NOW + remind).await;
-        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 0);
+        // A fresh apply clears the alert without any mail. There is no
+        // recovery shortcut: a regression inside the window stays silent
+        // until the flat bound lapses.
+        seed_cursor(&pool, NOW + day).await;
+        check_usage(&ctx, NOW + day).await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 2);
         seed_cursor(&pool, stale).await;
-        check_usage(&ctx, NOW + remind + 1_000).await;
-        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 1);
+        check_usage(&ctx, NOW + day + 1_000).await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 2);
+        check_usage(&ctx, NOW + 2 * day).await;
+        assert_eq!(ledger_count(&pool, KIND_USAGE_STALE).await, 3);
 
-        // Other kinds still use the shared hourly cooldown.
+        // Other kinds share the same flat bound.
         notify_ops(&ctx, KIND_JEV, "ops:jev", "subject", "body", NOW).await;
         assert_eq!(ledger_count(&pool, KIND_JEV).await, 1);
-        notify_ops(&ctx, KIND_JEV, "ops:jev", "subject", "body", NOW + hour).await;
+        notify_ops(
+            &ctx,
+            KIND_JEV,
+            "ops:jev",
+            "subject",
+            "body",
+            NOW + 3_600_000,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_JEV).await, 1);
+        notify_ops(&ctx, KIND_JEV, "ops:jev", "subject", "body", NOW + day).await;
         assert_eq!(ledger_count(&pool, KIND_JEV).await, 2);
     }
 

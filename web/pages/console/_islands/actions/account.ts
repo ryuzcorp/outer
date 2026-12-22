@@ -197,11 +197,14 @@ export const signOutOthers: ConsoleAction<void, SignedOutOthers> = {
   },
 };
 
-export const updateAlertPrefs: ConsoleAction<Partial<AlertPrefs>, AlertPrefs> = {
+export const updateAlertPrefs: ConsoleAction<
+  Partial<AlertPrefs> & { all_off?: boolean },
+  AlertPrefs
+> = {
   name: "update_alert_prefs",
-  title: "Update email alert prefs",
+  title: "Update email notification prefs",
   description:
-    "Flip this account's email alert toggles (deploy failures, error spikes, quota thresholds, inactivity reminders). Pass only the toggles to change; the rest stay as they are. Returns the effective toggles.",
+    "Flip this account's email notification toggles (deploy failures, error spikes, quota thresholds, inactivity reminders, billing, collaboration, operator). Pass only the toggles to change; the rest stay as they are. Pass all_off to turn everything off at once. Returns the effective toggles.",
   inputSchema: {
     type: "object",
     properties: {
@@ -221,12 +224,30 @@ export const updateAlertPrefs: ConsoleAction<Partial<AlertPrefs>, AlertPrefs> = 
         type: "boolean",
         description: "Email the account 30, 7, and 1 day before a Free app is deleted for inactivity.",
       },
+      billing: {
+        type: "boolean",
+        description:
+          "Email the account when Pro payment fails, when Pro ends, or before a stopped app is deleted. Turning this off stops payment and deletion warnings.",
+      },
+      collaboration: {
+        type: "boolean",
+        description:
+          "Email the account when someone adds them to an app or app ownership passes to them.",
+      },
+      ops: {
+        type: "boolean",
+        description: "Email Outer platform alerts. Admins only.",
+      },
+      all_off: {
+        type: "boolean",
+        description: "Turn every email toggle off at once.",
+      },
     },
   },
   readOnly: false,
   consequential: true,
   untrusted: false,
-  run(input: Partial<AlertPrefs>): Promise<AlertPrefs> {
+  run(input: Partial<AlertPrefs> & { all_off?: boolean }): Promise<AlertPrefs> {
     return apiPost<AlertPrefs>("/api/console/alerts/prefs", input);
   },
 };

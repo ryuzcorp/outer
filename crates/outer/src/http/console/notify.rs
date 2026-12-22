@@ -53,32 +53,40 @@ struct NotifyBody {
 /// normalized email, so a linked row is found either way.
 async fn own_notify(
     pool: &sqlx::SqlitePool,
+    key: &[u8],
     app: &crate::apps::App,
     role: Role,
     account_id: &str,
     email: &str,
     admin: bool,
 ) -> Result<bool, Box<Response>> {
-    if admin || role == Role::Owner {
-        return Ok(app.notify_owner);
-    }
-    let notify: Option<i64> = sqlx::query_scalar(
-        "SELECT notify FROM app_collaborator \
-         WHERE app_id = ?1 AND (userId = ?2 OR email = ?3)",
-    )
-    .bind(&app.id)
-    .bind(account_id)
-    .bind(crate::auth::normalize_email(email))
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| {
-        Box::new(nostore_json(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unavailable",
-            "could not load the preference right now",
-        ))
-    })?;
-    Ok(notify.is_some_and(|flag| flag != 0))
+    let bit = if admin || role == Role::Owner {
+        app.notify_owner
+    } else {
+        let notify: Option<i64> = sqlx::query_scalar(
+            "SELECT notify FROM app_collaborator \
+             WHERE app_id = ?1 AND (userId = ?2 OR email = ?3)",
+        )
+        .bind(&app.id)
+        .bind(account_id)
+        .bind(crate::auth::normalize_email(email))
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| {
+            Box::new(nostore_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                "could not load the preference right now",
+            ))
+        })?;
+        notify.is_some_and(|flag| flag != 0)
+    };
+    // The one-click opt-out reads off too, so the toggle shows the true
+    // state including opt-outs made through a mail link.
+    let opted_out = crate::notify::notify_opted_out(pool, key, &app.id, email)
+        .await
+        .unwrap_or(false);
+    Ok(bit && !opted_out)
 }
 
 /// `GET /api/console/apps/:slug/notify`.
@@ -105,6 +113,7 @@ async fn api_notify(
     };
     let notify = match own_notify(
         &mcp.pool,
+        &mcp.unsub_key,
         &authz.app,
         authz.role,
         &authz.account.id,
@@ -214,6 +223,20 @@ async fn set_own_notify(
             "not_found",
             "app not found",
         )));
+    }
+    if on {
+        // Switching back on lifts the one-click opt-out too, so the toggle
+        // shows the true state and mail flows again.
+        if let Err(err) =
+            crate::notify::clear_notify_optout(&mcp.pool, &mcp.unsub_key, &app.id, email).await
+        {
+            tracing::warn!(error = %format!("{err:#}"), "notify opt-out clear failed");
+            return Err(Box::new(nostore_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+                "could not save the preference right now",
+            )));
+        }
     }
     Ok(())
 }

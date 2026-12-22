@@ -119,13 +119,23 @@ pub async fn list(pool: &sqlx::SqlitePool, app_id: &str) -> anyhow::Result<Vec<C
         .collect())
 }
 
+/// Everything [`add`] needs to mail the invite: the sender plus the issuer
+/// and unsubscribe key behind the invite's opt-out footer and headers.
+pub struct InviteMail<'a> {
+    pub sender: &'a EmailSender,
+    pub issuer: &'a str,
+    pub key: &'a [u8],
+    pub mcp_url: &'a str,
+}
+
 /// Invite `raw_email` to `app`: the owner's plan cap (Free 0, Pro 10), the
 /// insert (linking `userId` when the address already has an account), the
 /// closed-beta allowlist, and the spec-worded email. Returns the stored row.
+/// The invite takes effect even when its mail is suppressed (opt-out or
+/// rate bound): only the mail is skipped, and the inviter is never told.
 pub async fn add(
     pool: &sqlx::SqlitePool,
-    sender: &EmailSender,
-    mcp_url: &str,
+    mail: &InviteMail<'_>,
     app: &App,
     owner_email: &str,
     raw_email: &str,
@@ -159,17 +169,7 @@ pub async fn add(
             if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
                 return Err(AddError::Internal(err.into()));
             }
-            finish_invite(
-                pool,
-                sender,
-                mcp_url,
-                app,
-                owner_email,
-                &email,
-                user_id,
-                now,
-            )
-            .await
+            finish_invite(pool, mail, app, owner_email, &email, user_id, now).await
         }
         Err(err) => {
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -223,12 +223,12 @@ async fn add_inner(
 
 /// The post-commit half of [`add`]: the closed-beta allowlist and the
 /// spec-worded invite email. Runs after `COMMIT` so a rolled-back invite
-/// never allowlists or mails.
-#[allow(clippy::too_many_arguments)]
+/// never allowlists or mails. The row stands whatever the mail does: an
+/// opt-out, a rate bound or a dead mailer only skips the mail, and the
+/// inviter is never told.
 async fn finish_invite(
     pool: &sqlx::SqlitePool,
-    sender: &EmailSender,
-    mcp_url: &str,
+    mail: &InviteMail<'_>,
     app: &App,
     owner_email: &str,
     email: &str,
@@ -249,17 +249,85 @@ async fn finish_invite(
         .unwrap_or(owner_email);
     let subject = format!("You've been added to {} on Outer", app.slug);
     let text = format!(
-        "{owner_name} added you to {} on Outer. Ask your agent to connect to {mcp_url}.",
-        app.slug
+        "{owner_name} added you to {} on Outer. Ask your agent to connect to {}.",
+        app.slug, mail.mcp_url,
     );
-    if let Err(err) = sender.send_text(email, &subject, &text).await {
-        tracing::warn!(app = %app.slug, email = %email, "collaborator invite email failed: {err}");
+    // Adding then removing someone repeatedly must not mail them again and
+    // again: at most one invite mail per (app, address) per day, and a
+    // small daily cap per recipient address across all apps and inviters.
+    let id = crate::alerts::email_id(mail.key, email);
+    let pair_subject = format!("invite:{}:{id}", app.id);
+    let capped = match invite_cap_reached(pool, &id, now).await {
+        Ok(capped) => capped,
+        Err(err) => {
+            tracing::warn!(app = %app.slug, email = %email, error = %format!("{err:#}"), "invite cap lookup failed");
+            false
+        }
+    };
+    if capped {
+        tracing::info!(app = %app.slug, email = %email, "collaborator invite mail suppressed by daily cap");
+    } else {
+        let ctx = crate::alerts::Ctx {
+            pool,
+            sender: mail.sender,
+            issuer: mail.issuer,
+            key: mail.key,
+        };
+        match crate::alerts::send_managed(
+            &ctx,
+            crate::alerts::ManagedMail {
+                to: email,
+                user_id: user_id.as_deref(),
+                scope: crate::alerts::SCOPE_COLLABORATION,
+                subject,
+                body: text,
+                why: "You get this because someone added you to an app on Outer.",
+                manage: None,
+                debounce: Some((
+                    pair_subject,
+                    crate::alerts::KIND_COLLAB_INVITE,
+                    crate::alerts::INVITE_DEBOUNCE_MS,
+                )),
+                now,
+            },
+        )
+        .await
+        {
+            crate::alerts::SendOutcome::Sent => {
+                // The per-recipient side of the daily cap: exact-match rows,
+                // one per delivered invite mail.
+                if let Err(err) =
+                    crate::alerts::record_send(pool, &id, crate::alerts::KIND_COLLAB_INVITE, now)
+                        .await
+                {
+                    tracing::warn!(app = %app.slug, error = %format!("{err:#}"), "invite cap ledger insert failed");
+                }
+            }
+            crate::alerts::SendOutcome::Suppressed => {}
+            crate::alerts::SendOutcome::Failed => {
+                tracing::warn!(app = %app.slug, email = %email, "collaborator invite email failed");
+            }
+        }
     }
     Ok(Collaborator {
         email: email.to_string(),
         joined: user_id.is_some(),
         added_at: now,
     })
+}
+
+/// True when the address already got [`crate::alerts::INVITE_DAILY_CAP_PER_RECIPIENT`]
+/// invite mails in the last 24 h, across all apps and inviters.
+async fn invite_cap_reached(pool: &sqlx::SqlitePool, id: &str, now: i64) -> anyhow::Result<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alert_send WHERE kind = 'collab_invite' AND subject = ?1 AND sent_at > ?2",
+    )
+    .bind(id)
+    .bind(now - crate::alerts::INVITE_DEBOUNCE_MS)
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(0);
+    Ok(count >= crate::alerts::INVITE_DAILY_CAP_PER_RECIPIENT)
 }
 
 /// Remove `raw_email` from `app`. True when a row was there: removal revokes
@@ -371,10 +439,15 @@ mod tests {
         for i in 0..8 {
             let (pool, app, sender) = (pool.clone(), app.clone(), sender.clone());
             tasks.push(tokio::spawn(async move {
+                let mail = InviteMail {
+                    sender: &sender,
+                    issuer: "https://outer.now",
+                    key: b"test-unsub-key",
+                    mcp_url: "https://outer.now",
+                };
                 add(
                     &pool,
-                    &sender,
-                    "https://outer.now",
+                    &mail,
                     &app,
                     "owner@example.com",
                     &format!("racer{i}@example.com"),

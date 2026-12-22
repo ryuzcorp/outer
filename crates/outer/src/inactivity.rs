@@ -537,6 +537,8 @@ mod tests {
                     apps_domain: "outer.now".to_string(),
                 },
                 noite: None,
+                issuer: "https://outer.now".to_string(),
+                unsub_key: b"test-unsub-key".to_vec(),
             },
             windows: Windows::new(90, 7),
         }

@@ -998,7 +998,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     // deps (mailbox and app domain). The sweep itself starts in the waiter
     // below; the hooks serve requests from boot.
     let crawl_effects = outer::moderation::crawl::EffectDeps {
+        pool: pool.clone(),
         sender: mcp.auth.config.email.clone(),
+        issuer: mcp.auth.config.issuer.clone(),
+        key: mcp.unsub_key.clone(),
         apps_domain: rt.apps_domain.clone(),
     };
     let crawl_hooks = http::proxy::CrawlHooks {
@@ -1057,12 +1060,16 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 rollback_locks: sweep_rollback_locks.clone(),
                 delete_cfg: sweep_delete.clone(),
                 noite: sweep_noite.clone(),
+                issuer: sweep_issuer.clone(),
+                unsub_key: sweep_unsub.clone(),
             };
             outer::billing::spawn_grace_sweep(
                 sweep_billing.clone(),
                 sweep_pool.clone(),
                 sweep_email.clone(),
                 retention.clone(),
+                sweep_issuer.clone(),
+                sweep_unsub.clone(),
             );
             // Inactivity sweep (spec §7.8): reminders, expiry, restores and
             // purges, at most once a day. Idempotent, so a missed day only
@@ -1141,7 +1148,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             // Operator alerts (L-24): snapshot failures, low disk, email
             // outages (429 included), Jev outages, suspensions and deep
             // deploy queues, mailed to OUTER_ADMIN_EMAILS at most once per
-            // kind per cooldown. Five minutes, like the owner alert sweep.
+            // alert key per 24 hours. Five minutes, like the owner sweep.
             outer::ops_alerts::spawn_ops_sweep(
                 sweep_pool.clone(),
                 sweep_ops_sync,
@@ -1149,6 +1156,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
                 sweep_ops_admins,
                 sweep_ops_cfg,
                 sweep_data_dir.clone(),
+                sweep_issuer.clone(),
+                sweep_unsub.clone(),
                 std::time::Duration::from_secs(300),
             );
         });

@@ -1314,6 +1314,8 @@ async fn deploy_followup(
     let app = app.clone();
     let pool_owned = pool.clone();
     let sender_owned = sender.clone();
+    let issuer_owned = issuer.to_string();
+    let key_owned = unsub_key.to_vec();
     tokio::spawn(async move {
         let pool = &pool_owned;
         let sender = &sender_owned;
@@ -1343,7 +1345,10 @@ async fn deploy_followup(
         {
             Ok((_result, effects)) => {
                 let deps = crate::moderation::crawl::EffectDeps {
+                    pool: pool.clone(),
                     sender: sender.clone(),
+                    issuer: issuer_owned.clone(),
+                    key: key_owned.clone(),
                     apps_domain,
                 };
                 crate::moderation::crawl::apply_effects(&deps, &app, &effects).await;

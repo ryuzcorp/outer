@@ -626,6 +626,8 @@ async fn api_delete(
         billing: &mcp.billing,
         sender: &mcp.auth.config.email,
         mcp_url: &mcp_url,
+        issuer: &mcp.auth.config.issuer,
+        unsub_key: &mcp.unsub_key,
         noite: mcp.noite.as_ref(),
     };
     let out = match crate::accounts::delete_account(&deps, &target_id, &target_email).await {

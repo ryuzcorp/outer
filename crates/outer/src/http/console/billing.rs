@@ -234,6 +234,8 @@ async fn api_webhook(
         sender: &mcp.auth.config.email,
         billing: &mcp.billing,
         apps_domain: mcp.delete_cfg.apps_domain.clone(),
+        issuer: &mcp.auth.config.issuer,
+        key: &mcp.unsub_key,
     };
     match crate::billing::apply_event(
         &ctx,
@@ -1620,6 +1622,8 @@ mod tests {
             sender: &sender,
             billing,
             apps_domain: "outer.now".to_string(),
+            issuer: "https://outer.now",
+            key: b"test-unsub-key",
         };
         let outcome = crate::billing::apply_event(
             &ctx,

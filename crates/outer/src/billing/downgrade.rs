@@ -65,6 +65,9 @@ pub struct RetentionDeps {
     /// Hosted backend for `platform = 'noite'` rows (see
     /// [`crate::apps::delete::DeleteDeps`]); cloned, so the sweep owns it.
     pub noite: Option<crate::platform::NoitePlatform>,
+    /// Issuer plus unsubscribe key for the warning mail's opt-out footer.
+    pub issuer: String,
+    pub unsub_key: Vec<u8>,
 }
 
 /// One retention pass over downgrade-stopped apps: warn once at day 23,
@@ -121,7 +124,9 @@ pub async fn run_downgrade_retention(
         let age = now_secs.saturating_sub(stopped_at);
         // The warning comes first, even late: a missing warning is mailed
         // now (the purge below waits out its week), so a failed send never
-        // settles into purge-without-warning.
+        // settles into purge-without-warning. An opted-out owner is stamped
+        // as warned instead: the opt-out must not postpone the purge
+        // forever, and the billing confirm page says these warnings stop.
         let mut warned_at = row.warned_at;
         if age >= DOWNGRADE_WARN_AFTER_SECS && warned_at.is_none() {
             let upgrade = billing.upgrade_url(&row.owner_id, now_secs);
@@ -131,15 +136,29 @@ pub async fn run_downgrade_retention(
                  {upgrade}",
                 slug = row.slug,
             );
-            match sender
-                .send_text(
-                    &row.email,
-                    &format!("{} will be deleted in 7 days", row.slug),
-                    &text,
-                )
-                .await
+            let alert_ctx = crate::alerts::Ctx {
+                pool,
+                sender,
+                issuer: &deps.issuer,
+                key: &deps.unsub_key,
+            };
+            match crate::alerts::send_managed(
+                &alert_ctx,
+                crate::alerts::ManagedMail {
+                    to: &row.email,
+                    user_id: Some(&row.owner_id),
+                    scope: crate::alerts::SCOPE_BILLING,
+                    subject: format!("{} will be deleted in 7 days", row.slug),
+                    body: text,
+                    why: "You get this because billing notices are on for your account.",
+                    manage: None,
+                    debounce: None,
+                    now: now_secs * 1000,
+                },
+            )
+            .await
             {
-                Ok(()) => {
+                crate::alerts::SendOutcome::Sent => {
                     sqlx::query("UPDATE app SET downgrade_purge_warned_at = ?1 WHERE id = ?2")
                         .bind(now_secs)
                         .bind(&row.id)
@@ -148,9 +167,18 @@ pub async fn run_downgrade_retention(
                     warned_at = Some(now_secs);
                     warned += 1;
                 }
-                Err(err) => tracing::warn!(
+                crate::alerts::SendOutcome::Suppressed => {
+                    sqlx::query("UPDATE app SET downgrade_purge_warned_at = ?1 WHERE id = ?2")
+                        .bind(now_secs)
+                        .bind(&row.id)
+                        .execute(pool)
+                        .await?;
+                    warned_at = Some(now_secs);
+                    tracing::info!(slug = %row.slug, "downgrade retention warning suppressed by opt-out; purge clock runs");
+                }
+                crate::alerts::SendOutcome::Failed => tracing::warn!(
                     slug = %row.slug,
-                    error = %format!("{err:#}"),
+                    error = "send failed",
                     "downgrade retention warning failed; the next tick retries"
                 ),
             }

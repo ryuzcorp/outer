@@ -931,24 +931,26 @@ export function UsageView({
 
 function EmailAlertsCard({
   prefs,
+  isAdmin,
   onSaved,
   onError,
 }: {
   prefs: AlertPrefs;
+  isAdmin: boolean;
   onSaved: (prefs: AlertPrefs) => void;
   onError: (message: string) => void;
 }) {
   const busy = atom(false);
-  const rows: { key: keyof AlertPrefs; label: string; hint: string }[] = [
+  const rows: { key: keyof AlertPrefs; label: string; hint: string; adminOnly?: boolean }[] = [
     {
       key: "deploy_failed",
       label: "Deploy failures",
-      hint: "The app owner gets one email per app per hour when a deploy fails.",
+      hint: "One email per app per hour when a deploy fails, at most 5 a day across your apps.",
     },
     {
       key: "error_spike",
       label: "Error spikes",
-      hint: "The app owner gets at most one email per app every 6 hours when errors spike.",
+      hint: "At most one email per app every 6 hours when errors spike, at most 5 a day across your apps.",
     },
     {
       key: "quota",
@@ -959,6 +961,22 @@ function EmailAlertsCard({
       key: "inactivity",
       label: "Inactivity reminders",
       hint: "One email each at 30, 7, and 1 day before a Free app is deleted for inactivity.",
+    },
+    {
+      key: "billing",
+      label: "Billing and deletion warnings",
+      hint: "Pro payment failures, Pro ending, and warnings before a stopped app is deleted. Turning this off stops payment and deletion warnings.",
+    },
+    {
+      key: "collaboration",
+      label: "Invites and ownership",
+      hint: "When someone adds you to an app, or ownership of an app passes to you.",
+    },
+    {
+      key: "ops",
+      label: "Operator alerts",
+      hint: "Platform pages for Outer admins, at most one per alert per day.",
+      adminOnly: true,
     },
   ];
 
@@ -973,14 +991,35 @@ function EmailAlertsCard({
     }
   }
 
+  async function turnAllOff(): Promise<void> {
+    busy.set(true);
+    try {
+      onSaved(await updateAlertPrefs.run({ all_off: true }));
+      notice_off.set(true);
+    } catch (err: unknown) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  const notice_off = atom(false);
+  const visible = rows.filter((row) => !row.adminOnly || isAdmin);
+
   return (
-    <section class={`${card()} ${x(ui.minW0)}`} aria-label="Email alerts">
+    <section
+      id="email-notifications"
+      class={`${card()} ${x(ui.minW0)}`}
+      aria-label="Email notifications"
+    >
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
-        <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Email alerts</h2>
+        <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Email notifications</h2>
         <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
-          Plain-text emails to your account address, one click to unsubscribe in every email.
+          Plain-text emails to your account address. Every email carries a one-click
+          unsubscribe link, and the switches below show the true current state —
+          including opt-outs made through a mail link — and switch back on.
         </p>
-        {rows.map((row) => (
+        {visible.map((row) => (
           <label class={x(ui.minW0, ui.flex, ui.cursorPointer, ui.itemsStart, ui.justifyBetween, ui.gap3)} key={row.key}>
             <span class={x(ui.minW0)}>
               <span class={x(ui.block, ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title={row.label}>
@@ -1001,6 +1040,26 @@ function EmailAlertsCard({
             </Switch>
           </label>
         ))}
+        <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+          Sign-in codes are only ever sent when you ask for one, and carry no
+          unsubscribe link. App safety notices (holds, suspensions) stop only with
+          everything off.
+        </p>
+        <div class={x(ui.minW0)}>
+          <button
+            type="button"
+            class={`${button({ size: "sm", variant: "outline" })} ${x(ui.shrink0)}`}
+            disabled={busy()}
+            onclick={() => void turnAllOff()}
+          >
+            Turn off all email
+          </button>
+          {notice_off() && (
+            <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+              Every email switch is now off.
+            </p>
+          )}
+        </div>
       </div>
     </section>
   );
@@ -1108,9 +1167,10 @@ export function AccountView({
       </section>
       <EmailAlertsCard
         prefs={summary.alerts}
+        isAdmin={summary.is_admin}
         onSaved={(prefs) => {
           summary.alerts = prefs;
-          notice.set("Email alert settings saved.");
+          notice.set("Email notification settings saved.");
         }}
         onError={(message) => error.set(message)}
       />

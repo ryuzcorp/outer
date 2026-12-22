@@ -377,6 +377,9 @@ export interface AlertPrefs {
   error_spike: boolean;
   quota: boolean;
   inactivity: boolean;
+  billing: boolean;
+  collaboration: boolean;
+  ops: boolean;
 }
 
 export interface AccountSummary {
@@ -393,6 +396,7 @@ export interface AccountSummary {
   member_since: number;
   usage: AccountUsage;
   alerts: AlertPrefs;
+  is_admin: boolean;
   resets_at: string;
 }
 
