@@ -1,9 +1,16 @@
 ---
-title: Honest check runs your verify script
+title: `check` now runs types, lint and tests
 type: changelog
 date: 2026-12-22
 changelog:
   category: Features
 ---
 
-`check` now sends `script: "verify"` with the draft build: Noite installs, builds, then runs the app's `verify` package.json script in the same sandbox, and the receipt reports both halves. `pass` needs the build AND `verify` passed; a passing build with no `verify` run answers `build_only` (the tree has no `verify` script, or the platform ran none), with the `steps` array showing what each half did. `commit` still deploys without running types, lint or tests, so `stage` → `check` → `ship` stays the safe path. Check failures now parse Vitest and Rolldown/Vite 8 output plus oxlint's non-unicode and agent formats, lint codes name the rule, and runner summary lines no longer appear as diagnostics. Older apps add one `verify` line to `package.json` (see the deploy pipeline guide) to get full checks.
+`check` used to pass a draft as soon as it built, even with type errors or failing tests. It now builds the draft and then runs the app's `verify` script: types, lint and tests, all reported in one run.
+
+- A draft passes only when the build and `verify` both pass.
+- New apps come with `verify`. Older apps get the answer `build_only`, which means that only the build was checked. [Add one line to `package.json`](/agents/deploy/pipeline) to turn the full check on.
+- Problems found by lint, tests and the bundler now name the file and line.
+- Formatting is never checked.
+
+`commit` still deploys without running types, lint or tests. To check first, stage the change, run `check`, then ship it.

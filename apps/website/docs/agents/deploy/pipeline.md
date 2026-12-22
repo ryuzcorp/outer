@@ -28,13 +28,13 @@ Edit only `package.json` (add the package, bump or drop the version) and run the
 
 ## Verify without deploying
 
-`check {app}` sends `script: "verify"` with the draft build: Noite installs, runs `bun run build`, then runs the app's `verify` package.json script (types, lint and tests) in the same sandbox, and the receipt reports both halves. It never deploys, never spends a code change, and charges build minutes. Formatting is never checked. It returns `pass` (build and `verify` both passed), `build_only` (the build passed but types, lint and tests were NOT checked — the tree has no `verify` script, or the platform ran none), `fail` or `stale`, with a `steps` array (`build` and `verify`, each with its truthful status) plus the same structured `diagnostics` a failed deploy carries.
+`check {app}` installs, runs `bun run build`, then runs the app's `verify` script from `package.json` (types, lint and tests) in the build sandbox. It never deploys, never spends a code change, and charges build minutes. Formatting is never checked. It returns `pass` (build and `verify` both passed), `build_only` (the build passed but types, lint and tests were NOT checked — the tree has no `verify` script, or the platform ran none), `fail` or `stale`, with a `steps` array (`build` and `verify`, each with its truthful status) plus the same structured `diagnostics` a failed deploy carries.
 
 `commit` deploys without running types, lint or tests, so `stage` → `check` → `ship` is the safe path: a green `check` is the only proof the draft builds and its tests pass before it ships as one commit.
 
 An older app without a `verify` script gets `build_only` on every check. Add one line to `package.json` — no extra file needed — then stage it and re-check:
 
 - app template: `"verify": "void prepare && tsc --noEmit && vp lint && vp test run"` (`void prepare` regenerates the routes types quickly, so `tsc --noEmit` works without a full build)
-- website template: `"verify": "vp lint && vp test run && astro build && tsc --noEmit"` (mirrors its `typecheck` script, plus lint and tests)
+- website template: `"verify": "astro sync && tsc --noEmit && vp lint && vp test run"` (`astro sync` regenerates the types the same way)
 
 For the person-side walkthrough, see [How deploys work](/deploy/how-deploys-work).
