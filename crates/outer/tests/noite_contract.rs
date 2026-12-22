@@ -1970,7 +1970,12 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
     // real blob with one hex digit flipped: a pin of zeros is not an
     // "expect absent" sentinel, an absent file conflicts too.
     let real_blob = client
-        .read_file(&project, Some(&advanced), "index.html", "contract:read")
+        .read_file(
+            &project,
+            Some(&advanced),
+            "dist/index.html",
+            "contract:read",
+        )
         .await
         .expect("read of the advanced tip failed")
         .blob;
@@ -1993,7 +1998,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
             "message": "stale pin",
             "author": {"name": "contract", "email": "contract@outer.now"},
             "parent": advanced,
-            "puts": [{"path": "index.html", "content": "<h1>x</h1>\n",
+            "puts": [{"path": "dist/index.html", "content": "<h1>x</h1>\n",
                       "expectBlob": stale_pin}],
             "idempotencyKey": format!("outer-ci-pin-{slug}"),
         }))
@@ -2020,7 +2025,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
     assert_eq!(
         body.pointer("/details/path")
             .and_then(serde_json::Value::as_str),
-        Some("index.html"),
+        Some("dist/index.html"),
         "blob details must name the path: {body}"
     );
     assert_eq!(
@@ -2244,6 +2249,39 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
         other => panic!("a stale promote must refuse with a typed conflict, got: {other}"),
     }
 
+    // Noite promotes fast-forward only, so the draft must descend from the
+    // tip it names: commit a second draft on top of `bumped` and promote
+    // that one (the first draft is a sibling of main since the bump and
+    // can never promote).
+    let draft2 = format!("d2-{slug}");
+    let draft2 = draft2
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect::<String>();
+    client
+        .commit_draft(
+            &project,
+            &draft2,
+            &commit_req(
+                "draft page on the new tip",
+                Some(bumped.clone()),
+                "<h1>draft on the new tip</h1>\n",
+                &format!("outer-ci-draft2-{slug}"),
+            ),
+            Some(&bumped),
+            Some(&bumped),
+            "contract:draft2",
+        )
+        .await
+        .expect("second draft commit failed");
+
     // Promote moves main, and Noite's normal deploy path deploys the moved
     // tip by itself: wait for that automatic attempt and let it settle.
     // The ship path must then join that finished attempt — that is the
@@ -2252,7 +2290,7 @@ async fn writes_commit_preview_promote_ship_rollback_round_trip() {
     let promoted = client
         .promote(
             &project,
-            &draft,
+            &draft2,
             Some(&bumped),
             &format!("outer-ci-promote-{slug}"),
             "contract:ship",
