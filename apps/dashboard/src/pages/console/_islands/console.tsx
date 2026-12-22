@@ -147,10 +147,12 @@ function monogram(slug: string): string {
 
 // Status tones: coatx `badge` carries the pill shape; the tone is a shared
 // `ui` text atom over the status tokens (coatx ships no per-status badge
-// variants). Rail dots are file-local circles below.
-function statusTone(status: string): string {
+// variants). Rail dots are file-local circles below. Both return raw styles
+// (never resolved strings): call sites merge them with the base style in
+// one `x()` call, so the tone deterministically wins over the base.
+function statusTone(status: string): stylex.StyleXStyles {
   if (status === "success" || status === "running" || status === "ok") {
-    return x(ui.successText);
+    return ui.successText;
   }
   if (
     status === "building" ||
@@ -158,21 +160,21 @@ function statusTone(status: string): string {
     status === "reviewing" ||
     status === "queued"
   ) {
-    return x(ui.infoText);
+    return ui.infoText;
   }
   if (status === "failed" || status === "error" || status === "blocked") {
-    return x(ui.dangerText);
+    return ui.dangerText;
   }
   if (status === "expired" || status === "stopped") {
-    return x(ui.warningText);
+    return ui.warningText;
   }
-  return x(ui.mutedText);
+  return ui.mutedText;
 }
 
 // Rail status dot tone (background twin of `statusTone` above).
-function dotTone(status: string): string {
+function dotTone(status: string): stylex.StyleXStyles {
   if (status === "success" || status === "running" || status === "ok") {
-    return x(shell.dotOk);
+    return shell.dotOk;
   }
   if (
     status === "building" ||
@@ -182,12 +184,12 @@ function dotTone(status: string): string {
     status === "expired" ||
     status === "stopped"
   ) {
-    return x(shell.dotBusy);
+    return shell.dotBusy;
   }
   if (status === "failed" || status === "error" || status === "blocked") {
-    return x(shell.dotBad);
+    return shell.dotBad;
   }
-  return x(shell.dotIdle);
+  return shell.dotIdle;
 }
 
 // Shell chrome layout. Component styling is coatx recipes at the call
@@ -1723,7 +1725,7 @@ export function Console() {
               key={a.slug}
               role="listitem"
               href={hrefFor(r, { app: a.slug, view: "overview" })}
-              class={`${x(shell.tile)}${a.slug === r.app ? ` ${x(shell.tileActive)}` : ""}`}
+              class={x(shell.tile, a.slug === r.app && shell.tileActive)}
               data-tip={appTip(a, " · ")}
               title={appTip(a, " · ")}
               aria-label={
@@ -1740,7 +1742,7 @@ export function Console() {
                 }
               }}
             >
-              <span class={`${x(shell.dot)} ${dotTone(a.status)}`} aria-hidden="true" />
+              <span class={x(shell.dot, dotTone(a.status))} aria-hidden="true" />
               <span class={avatar()} aria-hidden="true">
                 <span class={avatarFallback()}>{monogram(a.slug)}</span>
               </span>
@@ -1751,7 +1753,7 @@ export function Console() {
               key={`admin-${active.slug}`}
               href={hrefFor(r, { app: active.slug, view: "overview" })}
               role="listitem"
-              class={`${x(shell.tile)} ${x(shell.tileActive)}`}
+              class={x(shell.tile, shell.tileActive)}
               data-tip={`${active.slug} · ${active.status} · Admin view`}
               title={`${active.slug} · ${active.status} · Admin view`}
               aria-label={`${active.slug}, ${active.status}, viewing as admin`}
@@ -1760,7 +1762,7 @@ export function Console() {
                 linkTo(e, () => navigate({ app: active.slug, view: "overview" }))
               }
             >
-              <span class={`${x(shell.dot)} ${dotTone(active.status)}`} aria-hidden="true" />
+              <span class={x(shell.dot, dotTone(active.status))} aria-hidden="true" />
               <span class={avatar()} aria-hidden="true">
                 <span class={avatarFallback()}>{monogram(active.slug)}</span>
               </span>
@@ -1988,7 +1990,11 @@ export function Console() {
             />
           )}
           <aside
-            class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`}
+            class={x(
+              shell.side,
+              shellUi().collapsed && shell.sideDesktopHidden,
+              shellUi().drawer && shell.sideMobileOpen,
+            )}
             aria-label="App navigation"
           >
             <div class={x(shell.sideHead)}>
@@ -2001,7 +2007,7 @@ export function Console() {
                 </p>
                 <div class={x(ui.flex, ui.flexWrap, ui.itemsCenter, ui.gap15, ui.minW0, ui.mt2)}>
                   <span
-                    class={`${badge({ variant: "outline" })} ${statusTone(active.status)} ${x(ui.textXs)}`}
+                    class={`${badge({ variant: "outline" })} ${x(statusTone(active.status), ui.textXs)}`}
                     title={active.status}
                   >
                     {active.status}
@@ -2439,7 +2445,11 @@ export function Console() {
             />
           )}
           <aside
-            class={`${x(shell.side)}${shellUi().collapsed ? ` ${x(shell.sideDesktopHidden)}` : ""}${shellUi().drawer ? ` ${x(shell.sideMobileOpen)}` : ""}`}
+            class={x(
+              shell.side,
+              shellUi().collapsed && shell.sideDesktopHidden,
+              shellUi().drawer && shell.sideMobileOpen,
+            )}
             aria-label="Account navigation"
           >
             <div class={x(shell.sideHead)}>

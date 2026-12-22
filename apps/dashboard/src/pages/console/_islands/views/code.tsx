@@ -285,7 +285,7 @@ function TreeNodes({
         node.size === null ? (
           <li key={node.path} class={x(ui.minW0)}>
             <details open={depth < 2} class={x(ui.minW0)}>
-              <summary class={`${x(s.treeSummary)} ${x(ui.truncate)}`} title={node.path}>
+              <summary class={x(s.treeSummary, ui.truncate)} title={node.path}>
                 {node.name}/
               </summary>
               <TreeNodes
