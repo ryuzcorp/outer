@@ -409,7 +409,7 @@ async fn noite_check_inner(
         "add a `verify` script to package.json (see docs {topic: \"deploy\"}), stage it, and re-run check"
             .to_string()
     } else if status == "build_only" {
-        "the build itself passed; review types and tests by hand, then ship {app, message} to deploy"
+        "the build itself passed; types, lint and tests are unverified, so re-read the changed files before ship {app, message}"
             .to_string()
     } else if status == "stale" || !terminal {
         "re-run check {app} to verify".to_string()

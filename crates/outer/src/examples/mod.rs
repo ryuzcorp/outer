@@ -294,7 +294,7 @@ async fn retire_old_format(
 fn lock_is_stale(lock: &Path) -> bool {
     match std::fs::metadata(lock).and_then(|meta| meta.modified()) {
         Ok(modified) => modified.elapsed().unwrap_or(Duration::ZERO) > Duration::from_secs(60),
-        Err(_) => true,
+        Err(_) => false,
     }
 }
 

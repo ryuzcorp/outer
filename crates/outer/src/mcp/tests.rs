@@ -9080,8 +9080,8 @@ async fn draft_check_build_only_when_platform_runs_no_verify() {
         "no receipt means the platform skipped verify: adding a script would loop, got: {next}"
     );
     assert!(
-        next.contains("by hand"),
-        "the agent must review types/tests by hand before ship, got: {next}"
+        next.contains("unverified"),
+        "the agent must know types and tests are unverified, got: {next}"
     );
     assert_eq!(code_changes(&state, "ana@example.com").await, 0);
 }
