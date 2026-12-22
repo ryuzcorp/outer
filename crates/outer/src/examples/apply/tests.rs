@@ -30,7 +30,7 @@ fn example(name: &str, template: &str, files: &[(&str, &str)]) -> ExampleInput {
 
 const NAV_TS: &str = "import { House, Settings } from \"lucide\"; // vice:nav-icons\nimport type { LucideIcon } from \"lucide\";\n\nexport const NAV: readonly NavItem[] = [\n  { href: \"/\", label: \"Home\", icon: House },\n  // vice:nav-items — add_example inserts pages above this line\n  { href: \"/settings\", label: \"Settings\", icon: Settings },\n];\n";
 const VOID_CONFIG: &str = "export default {\n  cloudflare: {\n    // vice:bindings — add_example inserts bindings above this line\n  },\n};\n";
-const PACKAGE_JSON: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
+const PACKAGE_JSON: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"ilha\": \"^0.17.4\",\n    \"@ilha/ui-sdk\": \"0.1.0-beta.3\",\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
 
 fn app_tree() -> BTreeMap<String, String> {
     tree(&[
@@ -413,11 +413,32 @@ fn legacy_gate_covers_website_trees_and_missing_package_json() {
 }
 
 #[test]
-fn dev_dependency_coatx_passes_the_gate() {
+fn partial_stack_still_refuses() {
+    let file_only = || example("hello", "website", &[("src/pages/hello.astro", "x\n")]);
+    // Only ilha: still refuses.
     let mut tree = app_tree();
     tree.insert(
         "package.json".to_string(),
-        "{\n  \"name\": \"seed\",\n  \"devDependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n".to_string(),
+        "{\n  \"name\": \"t\",\n  \"dependencies\": {\n    \"ilha\": \"^0.17.2\"\n  }\n}\n"
+            .to_string(),
+    );
+    let err = plan_apply(&tree, "website", &[file_only()], &["hello"]).unwrap_err();
+    assert_eq!(err.0, super::LEGACY_APP_REFUSAL);
+    // Two of three still refuses.
+    tree.insert(
+        "package.json".to_string(),
+        "{\n  \"name\": \"t\",\n  \"dependencies\": {\n    \"ilha\": \"^0.17.4\",\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n".to_string(),
+    );
+    let err = plan_apply(&tree, "website", &[file_only()], &["hello"]).unwrap_err();
+    assert_eq!(err.0, super::LEGACY_APP_REFUSAL);
+}
+
+#[test]
+fn dev_dependencies_pass_the_gate() {
+    let mut tree = app_tree();
+    tree.insert(
+        "package.json".to_string(),
+        "{\n  \"name\": \"seed\",\n  \"devDependencies\": {\n    \"ilha\": \"^0.17.4\",\n    \"@ilha/ui-sdk\": \"0.1.0-beta.3\",\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n".to_string(),
     );
     let example = example(
         "list-form",
@@ -538,9 +559,9 @@ fn pinned_lock(pinned: &str) -> String {
 }
 
 const PKG_JSON_BETA2: &str =
-    "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.2\"}}\n";
+    "{\"name\": \"t\", \"dependencies\": {\"ilha\": \"^0.17.4\", \"@ilha/ui-sdk\": \"0.1.0-beta.3\", \"coatx\": \"^0.1.0-beta.2\"}}\n";
 const PKG_JSON_BETA3: &str =
-    "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.3\"}}\n";
+    "{\"name\": \"t\", \"dependencies\": {\"ilha\": \"^0.17.4\", \"@ilha/ui-sdk\": \"0.1.0-beta.3\", \"coatx\": \"^0.1.0-beta.3\"}}\n";
 
 #[test]
 fn packages_prerelease_ordering_is_numeric() {

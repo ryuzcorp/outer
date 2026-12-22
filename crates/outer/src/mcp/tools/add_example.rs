@@ -385,8 +385,9 @@ async fn head_tree(
             need.insert(path.as_str());
         }
     }
-    // The VICE gate in `plan_apply` reads it: a tree without a `coatx`
-    // dependency refuses as a pre-VICE app. `bun.lock` feeds the minimum
+    // The VICE gate in `plan_apply` reads it: a tree without the `ilha`,
+    // `@ilha/ui-sdk`, and `coatx` dependencies refuses as a pre-VICE app.
+    // `bun.lock` feeds the minimum
     // version check, so it is only read when some input declares
     // `packages` — and uncapped (`cat-file blob` directly): the package
     // manager decides its size, and past the read cap a capped read would
@@ -476,7 +477,7 @@ mod tests {
         assert!(lock.len() > crate::platform::git::local::MAX_READ_BYTES);
         std::fs::write(
             work.join("package.json"),
-            "{\"name\": \"t\", \"dependencies\": {\"coatx\": \"^0.1.0-beta.2\"}}\n",
+            "{\"name\": \"t\", \"dependencies\": {\"ilha\": \"^0.17.4\", \"@ilha/ui-sdk\": \"0.1.0-beta.3\", \"coatx\": \"^0.1.0-beta.2\"}}\n",
         )
         .unwrap();
         std::fs::write(work.join("bun.lock"), lock).unwrap();

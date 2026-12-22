@@ -1,1 +1,1 @@
-this app predates the VICE stack: package.json has no "coatx" dependency, so examples can't be applied. Copy the example's files by hand instead.
+this app predates the VICE stack: package.json does not list the mandatory ilha + @ilha/ui-sdk + coatx dependencies, so examples can't be applied. Copy the example's files by hand instead.

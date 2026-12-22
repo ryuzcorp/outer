@@ -29,8 +29,8 @@
 //!   rejected by the loader, and neither engine touches `package.json`
 //!   (merging it needs order-preserving edits neither engine does, and
 //!   re-serialising would reorder the user's file). `package.json` is still
-//!   read: the tree must carry a `coatx` dependency (see
-//!   [`LEGACY_APP_REFUSAL`]), or the apply refuses up front.
+//!   read: the tree must carry the `ilha`, `@ilha/ui-sdk`, and `coatx`
+//!   dependencies (see [`LEGACY_APP_REFUSAL`]), or the apply refuses up front.
 //! - `packages` declares minimum template-package versions
 //!   (`{ coatx: ">=0.1.0-beta.3" }`): before writing anything, each
 //!   resolved example's minimums are checked against the app's installed
@@ -104,26 +104,34 @@ fn refuse(message: impl Into<String>) -> Refusal {
 }
 
 /// A tree that predates the VICE stack refuses every example, byte for byte
-/// like the TypeScript engine: pre-VICE apps have no `coatx` dependency in
-/// `package.json` and carry the old `outer:` markers, so even a file-only
-/// example would break their Tailwind/daisyUI build.
-pub const LEGACY_APP_REFUSAL: &str = "this app predates the VICE stack: package.json has no \"coatx\" dependency, so examples can't be applied. Copy the example's files by hand instead.";
+/// like the TypeScript engine: a tree without the mandatory stack
+/// dependencies (`ilha`, `@ilha/ui-sdk`, `coatx`) in `package.json`
+/// (missing or unparsable counts as without) predates the VICE stack and
+/// refuses up front, before any other check — even file-only examples would
+/// break its pre-stack build.
+pub const LEGACY_APP_REFUSAL: &str = "this app predates the VICE stack: package.json does not list the mandatory ilha + @ilha/ui-sdk + coatx dependencies, so examples can't be applied. Copy the example's files by hand instead.";
 
-/// Whether `tree` proves it is a VICE app: its `package.json` names `coatx`
-/// in `dependencies` or `devDependencies`. A missing or unparsable
-/// `package.json` proves nothing, so it refuses too.
-fn has_coatx_dependency(tree: &BTreeMap<String, String>) -> bool {
+/// The mandatory VICE stack: every scaffolded app carries all three.
+const STACK_DEPENDENCIES: [&str; 3] = ["ilha", "@ilha/ui-sdk", "coatx"];
+
+/// Whether `tree` proves it is a VICE app: its `package.json` names every
+/// stack dependency (`ilha`, `@ilha/ui-sdk`, `coatx`) in `dependencies` or
+/// `devDependencies`. A missing or unparsable `package.json` proves nothing,
+/// so it refuses too.
+fn has_stack_dependencies(tree: &BTreeMap<String, String>) -> bool {
     let Some(package) = tree.get("package.json") else {
         return false;
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(package) else {
         return false;
     };
-    ["dependencies", "devDependencies"].iter().any(|section| {
-        parsed
-            .get(section)
-            .and_then(|deps| deps.get("coatx"))
-            .is_some()
+    STACK_DEPENDENCIES.iter().all(|name| {
+        ["dependencies", "devDependencies"].iter().any(|section| {
+            parsed
+                .get(section)
+                .and_then(|deps| deps.get(name))
+                .is_some()
+        })
     })
 }
 
@@ -610,7 +618,7 @@ pub fn plan_apply(
 ) -> Result<ApplyPlan, Refusal> {
     // The VICE gate first: a legacy tree refuses before any other check,
     // so even file-only examples name the hand-copy path.
-    if !has_coatx_dependency(tree) {
+    if !has_stack_dependencies(tree) {
         return Err(refuse(LEGACY_APP_REFUSAL));
     }
     let known: HashMap<&str, &ExampleInput> = examples

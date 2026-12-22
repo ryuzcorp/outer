@@ -719,6 +719,31 @@ async fn docs_without_topic_returns_the_overview() {
     }
 }
 
+/// An unknown `docs` topic refuses with the full topic list, including the
+/// two `reference/` scopes.
+#[tokio::test]
+async fn docs_unknown_topic_lists_reference_scopes() {
+    let (state, _) = setup().await;
+    let (_, body) = call(&state, None, "docs", json!({"topic": "nope"})).await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    let message = err["message"].as_str().unwrap_or("");
+    assert!(message.contains("coatx"), "missing coatx: {message}");
+    assert!(message.contains("ui-sdk"), "missing ui-sdk: {message}");
+}
+
+/// A `reference/` topic with nothing vendored refuses cleanly (and the
+/// static guides keep working): the `docs` tool stays public.
+#[tokio::test]
+async fn docs_reference_without_pin_refuses_cleanly() {
+    let (state, _) = setup().await;
+    let (_, body) = call(&state, None, "docs", json!({"topic": "coatx"})).await;
+    let err = is_error(&body);
+    assert_eq!(err["error"], "invalid_argument");
+    let message = err["message"].as_str().unwrap_or("");
+    assert!(message.contains("reference/"), "unclear refusal: {message}");
+}
+
 /// `open_app` refuses an unknown include section without failing the call.
 #[tokio::test]
 async fn open_app_unknown_include_section_is_invalid_argument() {
@@ -9610,7 +9635,7 @@ async fn draft_stale_expect_blob_conflicts_at_stage() {
 /// carries markers plus `passkeys`/`photos` (app) and `newsletter` (website).
 const APPLY_NAV: &str = "import { House, Settings } from \"lucide\"; // vice:nav-icons\nimport type { LucideIcon } from \"lucide\";\n\nexport const NAV: readonly NavItem[] = [\n  { href: \"/\", label: \"Home\", icon: House },\n  // vice:nav-items\n  { href: \"/settings\", label: \"Settings\", icon: Settings },\n];\n";
 const APPLY_VOID: &str = "export default {\n  cloudflare: {\n    // vice:bindings\n  },\n};\n";
-const APPLY_PACKAGE: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
+const APPLY_PACKAGE: &str = "{\n  \"name\": \"seed\",\n  \"private\": true,\n  \"dependencies\": {\n    \"ilha\": \"^0.17.4\",\n    \"@ilha/ui-sdk\": \"0.1.0-beta.3\",\n    \"coatx\": \"^0.1.0-beta.2\"\n  }\n}\n";
 
 async fn setup_apply() -> (McpState, Codes) {
     let pool = crate::db::open_ephemeral().await.unwrap();
