@@ -544,9 +544,7 @@ fn month_start_ms(now_ms: i64) -> i64 {
 /// consumer lets a spent budget keep admitting builds for up to an hour
 /// after the terminal record exists upstream (prod: ledger max build
 /// window 17:28Z while a deploy ran successfully at ~19:03Z). Five
-/// minutes bounds that staleness without unbounded polling: every tick
-/// makes Noite re-measure the live `r2_bytes` prefix per project, so the
-/// cadence is a cost bound, not just a freshness choice.
+/// minutes bounds that staleness without unbounded polling.
 const FEED_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Consume the hosted feed once under the shared guard (see

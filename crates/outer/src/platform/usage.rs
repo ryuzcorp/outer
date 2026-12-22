@@ -82,14 +82,10 @@ const TAIL_HOURS: i64 = 6;
 /// cheap; the page cap above still bounds a tick and the cursor-less replay
 /// is idempotent, so a flood simply drains over several ticks.
 const TAIL_LIMIT: usize = 200;
-/// Kinds the cursor-less tail re-reads for late rows. The two live-measured
-/// storage gauges (`r2_bytes`, `durable_bytes`) are deliberately absent:
-/// Noite re-measures every project's S3 prefix on each unfiltered call, so a
-/// tail that re-fetched the whole window unfiltered every five minutes blew
-/// the per-call deadline (the prod 504s) and hammered the API (the 429s).
-/// Gauges refresh through the cursor walk as new hourly windows arrive;
-/// nothing reads them sub-hourly (the storage freeze decides hourly), so a
-/// gauge that moves mid-hour surfaces on the next sweep, not the next tick.
+/// Kinds the cursor-less tail re-reads for late rows. The gauges belong here
+/// as much as the counters: Noite samples them in the background, project by
+/// project, so a sample often lands behind a cursor that already passed its
+/// hour, and only this tail can still pick it up.
 const TAIL_KINDS: &[&str] = &[
     "requests",
     "build_ms",
@@ -97,6 +93,8 @@ const TAIL_KINDS: &[&str] = &[
     "memory_bytes",
     "log_bytes",
     "d1_bytes",
+    "r2_bytes",
+    "durable_bytes",
 ];
 /// Jittered exponential backoff for a failing feed (504s, 429s, transport
 /// errors): consecutive failures push the next attempt out, so an outage
@@ -312,10 +310,8 @@ pub async fn consume(
     }
 
     // Late events behind the keyset cursor. This never moves the checkpoint;
-    // the record id makes every re-apply idempotent. One cheap kind-filtered
-    // walk per stored kind (see `TAIL_KINDS`): the old unfiltered tail
-    // re-measured every project's live storage prefix on every call, which
-    // is what blew the per-call deadline.
+    // the record id makes every re-apply idempotent. One kind-filtered walk
+    // per stored kind (see `TAIL_KINDS`).
     let since = iso(now_ms.saturating_sub(TAIL_HOURS * 3_600_000));
     for kind in TAIL_KINDS {
         let mut tail_cursor: Option<String> = None;
@@ -2644,6 +2640,7 @@ mod tests {
                                 let p = row["project"].as_str().unwrap_or_default();
                                 let k = row["kind"].as_str().unwrap_or_default();
                                 w >= at.as_str()
+                                    && query.get("kind").is_none_or(|kind| kind == k)
                                     && (w.to_string(), p.to_string(), k.to_string(), String::new())
                                         > triple
                             })
@@ -2692,11 +2689,49 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
+    /// Noite samples storage in the background, so a project's gauge for the
+    /// current hour can appear after the cursor passed that key. The tail
+    /// must still apply it: the storage freeze reads only the current hour.
+    #[tokio::test]
+    async fn storage_gauge_landing_behind_the_cursor_is_applied() {
+        let (_dir, pool) = pool().await;
+        seed_hosted(&pool).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let hour = hour_iso(now);
+        sqlx::query(
+            "INSERT INTO noite_usage_cursor (id, cursor, updated_at, feed_version) \
+             VALUES ('noite', ?1, 1, 3)",
+        )
+        .bind(format!("{hour}|zz-later-project|requests"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let late = ["r2_bytes", "durable_bytes"]
+            .map(|kind| {
+                serde_json::json!({"project": "hosted-a1", "kind": kind, "window": hour, "value": 77, "recordId": format!("{kind}:{hour}")})
+            })
+            .to_vec();
+        let (base, _) = spawn_scripted_usage_stub(vec![], late).await;
+
+        consume(&pool, Some(&NoitePlatform::for_tests(&base)), now)
+            .await
+            .unwrap();
+        for kind in ["r2_bytes", "durable_bytes"] {
+            let value: Option<i64> = sqlx::query_scalar(
+                "SELECT value FROM app_usage_record WHERE app_id = 'a1' AND kind = ?1",
+            )
+            .bind(kind)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            assert_eq!(value, Some(77), "{kind} behind the cursor");
+        }
+    }
+
     /// A 504 fails the tick and commits nothing; the recovery replays from
     /// the cursor window (not Noite's 24 h default lookback), so the missed
     /// window backfills with no holes and the checkpoint advances. Every
-    /// tail re-read is kind-filtered: no unfiltered sweep re-measures every
-    /// project's storage on each call.
+    /// tail re-read is kind-filtered.
     #[tokio::test]
     async fn feed_refusal_then_success_backfills_the_gap() {
         let (_dir, pool) = pool().await;
