@@ -371,7 +371,7 @@ async fn noite_check_inner(
                 app.slug
             ),
             _ => format!(
-                "Check for {} is incomplete: the build passed, but the platform ran no `verify` script, so types, lint and tests were NOT checked.",
+                "Check for {} is incomplete: the build passed, but the platform did not run a `verify` script, so types, lint and tests were NOT checked.",
                 app.slug
             ),
         },
@@ -405,8 +405,11 @@ async fn noite_check_inner(
     }
     let next = if status == "pass" {
         "ship {app, message} deploys the draft as one commit".to_string()
-    } else if status == "build_only" {
+    } else if status == "build_only" && verify_outcome == Some("missing") {
         "add a `verify` script to package.json (see docs {topic: \"deploy\"}), stage it, and re-run check"
+            .to_string()
+    } else if status == "build_only" {
+        "the build itself passed; review types and tests by hand, then ship {app, message} to deploy"
             .to_string()
     } else if status == "stale" || !terminal {
         "re-run check {app} to verify".to_string()
@@ -431,11 +434,14 @@ fn check_status_for(build: &crate::platform::noite::NoiteBuild) -> (String, Opti
         return ("stale".to_string(), None);
     }
     if build.status != "success" {
+        // A `pending` script on a failed build never ran: it was skipped,
+        // not failed.
         return (
             "fail".to_string(),
             build.script.as_ref().map(|s| match s.status.as_str() {
                 "passed" => "passed",
                 "missing" => "missing",
+                "pending" => "skipped",
                 _ => "failed",
             }),
         );
@@ -1330,6 +1336,13 @@ mod check_tests {
         assert_eq!(status, "fail");
         let (status, _) = check_status_for(&build("failed", None));
         assert_eq!(status, "fail");
+    }
+
+    #[test]
+    fn check_pending_verify_on_failed_build_is_skipped() {
+        let (status, verify) = check_status_for(&build("failed", Some(("verify", "pending"))));
+        assert_eq!(status, "fail");
+        assert_eq!(verify, Some("skipped"));
     }
 
     #[test]

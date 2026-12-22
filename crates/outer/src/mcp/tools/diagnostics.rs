@@ -42,12 +42,12 @@ impl Diagnostic {
         message: String,
     ) -> Self {
         Self {
-            file: file.into(),
+            file: cap_len(&file.into(), MAX_FILE_LEN).to_string(),
             line,
             col,
             code,
             severity,
-            message: message.trim().to_string(),
+            message: cap_len(message.trim(), MAX_MESSAGE_LEN).to_string(),
             snippet: None,
         }
     }
@@ -91,6 +91,30 @@ impl Diagnostic {
 
 /// Most diagnostics one outcome carries; the rest stay in the log tail.
 pub const MAX_DIAGNOSTICS: usize = 50;
+/// Longest file path one diagnostic carries: hostile logs name absurd
+/// files, and agents only need the tail.
+const MAX_FILE_LEN: usize = 1024;
+/// Longest message one diagnostic carries: a 256 KiB test name stays a
+/// bounded row, and the full text stays in the log tail.
+const MAX_MESSAGE_LEN: usize = 4096;
+
+/// Cut `s` to `max` bytes at a UTF-8 boundary.
+fn cap_len(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// True once a parser has filled its share: every parser stops here so a
+/// hostile log cannot grow the row list (or its own per-line work).
+fn full(out: &[Diagnostic]) -> bool {
+    out.len() >= MAX_DIAGNOSTICS
+}
 
 /// Parse every supported tool's failures out of `log`.
 pub fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
@@ -120,6 +144,9 @@ pub fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
 /// `src/app.ts:12:34 - error TS2322: message` pretty form.
 fn parse_tsc(out: &mut Vec<Diagnostic>, log: &str) {
     for line in log.lines() {
+        if full(out) {
+            break;
+        }
         let line = line.trim();
         // Pretty form first: `path:line:col - error TS1234: msg`.
         if let Some(d) = parse_tsc_pretty(line).or_else(|| parse_tsc_paren(line)) {
@@ -225,6 +252,9 @@ fn parse_oxlint_text(out: &mut Vec<Diagnostic>, log: &str) {
         }
     };
     for line in log.lines() {
+        if full(out) {
+            break;
+        }
         let trimmed = line.trim();
         let row = trimmed
             .strip_prefix('×')
@@ -275,6 +305,9 @@ fn parse_oxlint_text(out: &mut Vec<Diagnostic>, log: &str) {
 /// ```
 fn parse_oxlint_agent(out: &mut Vec<Diagnostic>, log: &str) {
     for line in log.lines() {
+        if full(out) {
+            break;
+        }
         let line = line.trim();
         let (loc, severity, rest) = match line.split_once(": warning ") {
             Some((loc, rest)) => (loc, "warning", rest),
@@ -352,6 +385,9 @@ fn parse_oxlint_json(out: &mut Vec<Diagnostic>, log: &str) {
         .cloned()
         .unwrap_or_default();
     for d in diagnostics {
+        if full(out) {
+            break;
+        }
         let message = d
             .get("message")
             .and_then(Value::as_str)
@@ -413,6 +449,9 @@ fn parse_oxlint_json(out: &mut Vec<Diagnostic>, log: &str) {
 fn parse_esbuild(out: &mut Vec<Diagnostic>, log: &str) {
     let mut pending: Option<String> = None;
     for line in log.lines() {
+        if full(out) {
+            break;
+        }
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("✘ [ERROR]") {
             if let Some(message) = pending.take() {
@@ -462,6 +501,9 @@ fn parse_rolldown(out: &mut Vec<Diagnostic>, log: &str) {
         }
     };
     for line in log.lines() {
+        if full(out) {
+            break;
+        }
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix('[') {
             if let Some((code, message)) = rest.split_once("] ") {
@@ -558,6 +600,9 @@ fn parse_bun_test(out: &mut Vec<Diagnostic>, log: &str) {
     let mut in_test = false;
     let mut lines = log.lines().peekable();
     while let Some(line) = lines.next() {
+        if full(out) {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.ends_with(".test.ts:")
             || trimmed.ends_with(".test.tsx:")
@@ -604,6 +649,9 @@ fn parse_vitest(out: &mut Vec<Diagnostic>, log: &str) {
     let mut pending: Option<(String, String)> = None;
     let mut unlocated: Vec<usize> = Vec::new();
     for line in log.lines() {
+        if full(out) {
+            break;
+        }
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("FAIL") {
             let rest = rest.trim();
@@ -621,7 +669,7 @@ fn parse_vitest(out: &mut Vec<Diagnostic>, log: &str) {
             pending = None;
             continue;
         }
-        let Some((file, test)) = pending.clone() else {
+        let Some((file, test)) = pending.as_ref() else {
             continue;
         };
         if let Some(message) = trimmed.strip_prefix("AssertionError:").or_else(|| {
@@ -630,8 +678,8 @@ fn parse_vitest(out: &mut Vec<Diagnostic>, log: &str) {
                     && !trimmed.starts_with("Error: [vite+]")
             })
         }) {
-            let message = message.trim().to_string();
-            if message.is_empty() || is_summary_error(&message) {
+            let message = message.trim();
+            if message.is_empty() || is_summary_error(message) {
                 continue;
             }
             out.push(Diagnostic::error(
@@ -647,7 +695,7 @@ fn parse_vitest(out: &mut Vec<Diagnostic>, log: &str) {
         if let Some(rest) = trimmed.strip_prefix('❯') {
             let loc = rest.split_whitespace().next().unwrap_or("");
             if let Some((loc_file, line_no, col)) = split_file_line_col(loc) {
-                if loc_file == file {
+                if loc_file == *file {
                     for i in unlocated.drain(..) {
                         out[i].line = Some(line_no);
                         out[i].col = Some(col);
@@ -806,6 +854,36 @@ mod tests {
         assert_eq!(ds[1].file, "pages/planted-syn.ts");
         assert_eq!(ds[1].line, Some(1));
         assert_eq!(ds[1].col, Some(24));
+    }
+
+    #[test]
+    fn cap_len_cuts_at_a_utf8_boundary() {
+        assert_eq!(cap_len("abcdef", 4), "abcd");
+        assert_eq!(cap_len("abc", 10), "abc");
+        // 'é' is two bytes: cutting mid-char steps back, never panics.
+        assert_eq!(cap_len("aébc", 2), "a");
+        assert_eq!(cap_len("aébc", 3), "aé");
+    }
+
+    #[test]
+    fn hostile_vitest_log_stays_fast_and_bounded() {
+        let big_name = "t".repeat(256 * 1024);
+        let mut log = format!(" FAIL  pages/big.test.ts > {big_name}\nAssertionError: boom\n");
+        log.push_str(&"\n".repeat(256 * 1024));
+        let start = std::time::Instant::now();
+        let ds = parse_diagnostics(&log);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "hostile log took {elapsed:?}"
+        );
+        assert!(!ds.is_empty(), "the failure itself still parses");
+        assert!(ds.len() <= MAX_DIAGNOSTICS);
+        for d in &ds {
+            assert!(d.file.len() <= MAX_FILE_LEN, "file capped");
+            assert!(d.message.len() <= MAX_MESSAGE_LEN, "message capped");
+            assert!(d.file == "pages/big.test.ts");
+        }
     }
 
     #[test]

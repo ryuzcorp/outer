@@ -1823,10 +1823,38 @@ async fn build_script_field_tolerated() {
         .sha;
 
     let probe = std::panic::AssertUnwindSafe(async {
+        // Builds only accept a draft ref: stage the seed tree onto one
+        // first, exactly like `stage` does.
+        let draft = "ci-script";
+        client
+            .commit_draft(
+                &project,
+                draft,
+                &PendingCommit {
+                    message: "stage script probe".to_string(),
+                    base: None,
+                    author_name: "contract".to_string(),
+                    author_email: "contract@outer.now".to_string(),
+                    changes: CommitChanges {
+                        writes: vec![FileWrite {
+                            path: "dist/probe.html".to_string(),
+                            body: WriteBody::Text("<h1>probe</h1>\n".to_string()),
+                            expect_blob: None,
+                        }],
+                        ..Default::default()
+                    },
+                    idempotency_key: format!("outer-ci-script-stage-{slug}"),
+                },
+                Some(&seeded),
+                None,
+                "contract:stage",
+            )
+            .await
+            .expect("draft stage failed");
         let receipt = client
             .build_create(
                 &project,
-                &seeded,
+                &format!("refs/drafts/{draft}"),
                 &format!("outer-ci-script-{slug}"),
                 "contract:script",
                 Some("verify"),

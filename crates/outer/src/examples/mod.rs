@@ -243,39 +243,124 @@ async fn ensure_extracted(store: &Store, data_dir: &Path) -> anyhow::Result<Opti
     let root = cache_root(data_dir);
     std::fs::create_dir_all(&root)?;
     let target = root.join(&reference.sha);
-    if is_ready(&target) {
-        if target.join(REFERENCE_READY).is_file() {
-            return Ok(Some(target));
+    // Retire a finished pre-reference cache once: the rename is atomic,
+    // so racing readers either see the complete old dir or wait for the
+    // fresh extraction below — never a half-removed tree. The retired
+    // dir is deleted once this call resolves a complete cache.
+    let mut retired = None;
+    if is_ready(&target) && !target.join(REFERENCE_READY).is_file() {
+        retired = retire_old_format(&root, &reference.sha, &target).await?;
+    }
+    let out = extract_or_wait(store, &reference, &target).await;
+    if let Some(old) = retired {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    out
+}
+
+/// Move a finished pre-reference cache aside so a fresh extraction takes
+/// its place. The `retire-lock` dir serializes the re-check+rename: a
+/// caller descheduled across another caller's full upgrade re-checks
+/// under the lock and sees the complete dir instead of moving a fresh
+/// extraction aside. The fresh target's ownership still follows the same
+/// `create_dir` rule the extraction uses.
+async fn retire_old_format(
+    root: &Path,
+    sha: &str,
+    target: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let lock = root.join(format!("{sha}.retire-lock"));
+    while std::fs::create_dir(&lock).is_err() {
+        if is_ready(target) && target.join(REFERENCE_READY).is_file() {
+            return Ok(None);
         }
-        // A pre-reference cache for the same sha: rebuild once so the
-        // sha's `reference/` is not hidden behind the old `READY`.
-        let _ = std::fs::remove_dir_all(&target);
+        if lock_is_stale(&lock) {
+            let _ = std::fs::remove_dir(&lock);
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    if std::fs::create_dir(&target).is_ok() {
-        return extract(store, &reference, &target)
-            .await
-            .map(|()| Some(target));
+    let out = if is_ready(target) && !target.join(REFERENCE_READY).is_file() {
+        do_retire(root, sha, target)
+    } else {
+        Ok(None)
+    };
+    let _ = std::fs::remove_dir(&lock);
+    out
+}
+
+/// A lock dir older than this is a crashed upgrade: take over. The lock
+/// only spans a re-check plus one rename, so any older lock is abandoned.
+fn lock_is_stale(lock: &Path) -> bool {
+    match std::fs::metadata(lock).and_then(|meta| meta.modified()) {
+        Ok(modified) => modified.elapsed().unwrap_or(Duration::ZERO) > Duration::from_secs(60),
+        Err(_) => true,
     }
-    // Someone else is extracting (or crashed doing so).
-    if wait_ready(&target, EXTRACT_WAIT).await {
-        return Ok(Some(target));
+}
+
+/// Move a finished cache dir aside under a unique sibling name. Returns
+/// the retired path, or `None` when the target is already gone. Any
+/// other failure is an error: the old-format dir must never be served
+/// silently, and spinning on it would hang.
+fn do_retire(root: &Path, sha: &str, target: &Path) -> anyhow::Result<Option<PathBuf>> {
+    static RETIRED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = RETIRED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let retired = root.join(format!("{sha}.retired-{}-{id}", std::process::id()));
+    match std::fs::rename(target, &retired) {
+        Ok(()) => Ok(Some(retired)),
+        Err(_) if !target.exists() => Ok(None),
+        Err(err) => Err(anyhow::anyhow!(
+            "retiring the examples cache at {}: {err:#}",
+            target.display()
+        )),
     }
-    // A crashed extraction leaves a stale dir with no `READY`: take over.
-    if is_stale(&target) {
-        let _ = std::fs::remove_dir_all(&target);
-        if std::fs::create_dir(&target).is_ok() {
-            return extract(store, &reference, &target)
+}
+
+/// Resolve the cache to a complete dir: the `create_dir` winner extracts,
+/// the losers wait for its `READY`.
+async fn extract_or_wait(
+    store: &Store,
+    reference: &crate::templates::TemplateRef,
+    target: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    loop {
+        if is_ready(target) && target.join(REFERENCE_READY).is_file() {
+            return Ok(Some(target.to_path_buf()));
+        }
+        if is_ready(target) {
+            // The old-format dir came back after the retire (or the
+            // retire was skipped): never serve it, never spin on it.
+            anyhow::bail!(
+                "examples cache at {} predates reference support",
+                target.display()
+            );
+        }
+        if std::fs::create_dir(target).is_ok() {
+            return extract(store, reference, target)
                 .await
-                .map(|()| Some(target));
+                .map(|()| Some(target.to_path_buf()));
         }
-        if wait_ready(&target, EXTRACT_WAIT).await {
-            return Ok(Some(target));
+        // Someone else is extracting (or crashed doing so).
+        if wait_ready(target, EXTRACT_WAIT).await {
+            continue;
         }
+        // A crashed extraction leaves a stale dir with no `READY`: take over.
+        if is_stale(target) {
+            let _ = std::fs::remove_dir_all(target);
+            if std::fs::create_dir(target).is_ok() {
+                return extract(store, reference, target)
+                    .await
+                    .map(|()| Some(target.to_path_buf()));
+            }
+            if wait_ready(target, EXTRACT_WAIT).await {
+                continue;
+            }
+        }
+        anyhow::bail!(
+            "timed out waiting for the examples cache at {}",
+            target.display()
+        )
     }
-    anyhow::bail!(
-        "timed out waiting for the examples cache at {}",
-        target.display()
-    )
 }
 
 /// Clone the vendored bundle, check out the pin, and copy only `examples/`
@@ -346,8 +431,9 @@ async fn extract_inner(
     if docs.is_dir() {
         copy_examples(&docs, &target.join("reference"))?;
     }
-    std::fs::write(target.join(READY), reference.sha.as_bytes())?;
+    // The reference marker first: a dir with `READY` is always complete.
     std::fs::write(target.join(REFERENCE_READY), reference.sha.as_bytes())?;
+    std::fs::write(target.join(READY), reference.sha.as_bytes())?;
     Ok(())
 }
 
@@ -1388,5 +1474,60 @@ mod tests {
             Reference::Found("# dialog\n\nA dialog.\n".to_string())
         );
         assert!(sha_dirs[0].path().join(REFERENCE_READY).is_file());
+    }
+
+    #[tokio::test]
+    async fn reference_cache_concurrent_upgraders_and_readers_all_succeed() {
+        let state = reference_state().await;
+        let dir = state.delete_cfg.data_dir.clone();
+        // Prime the cache, then strip the new sentinel: every task below
+        // races the same upgrade.
+        let _ = reference(&state.store, &dir, "coatx", None).await.unwrap();
+        let sha_dirs: Vec<_> = std::fs::read_dir(dir.join("examples"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().join(REFERENCE_READY).is_file())
+            .collect();
+        assert_eq!(sha_dirs.len(), 1);
+        let sha = sha_dirs[0].file_name();
+        std::fs::remove_file(sha_dirs[0].path().join(REFERENCE_READY)).unwrap();
+
+        let (coatx, dialog, listed, button, listed_again, widgets) = tokio::join!(
+            reference(&state.store, &dir, "coatx", None),
+            reference(&state.store, &dir, "ui-sdk", Some("dialog")),
+            list(&state.store, &dir, None),
+            reference(&state.store, &dir, "coatx", Some("button")),
+            list(&state.store, &dir, None),
+            reference(&state.store, &dir, "ui-sdk", None),
+        );
+        assert_eq!(
+            coatx.unwrap(),
+            Reference::Found("# coatx\n\nRecipes.\n".to_string())
+        );
+        assert_eq!(
+            dialog.unwrap(),
+            Reference::Found("# dialog\n\nA dialog.\n".to_string())
+        );
+        assert_eq!(
+            button.unwrap(),
+            Reference::Found("# button\n\nA button.\n".to_string())
+        );
+        assert_eq!(
+            widgets.unwrap(),
+            Reference::Found("# ui-sdk\n\nWidgets.\n".to_string())
+        );
+        let listed = listed.unwrap();
+        assert_eq!(listed, listed_again.unwrap());
+
+        // The final cache is complete: exactly the sha dir, both markers,
+        // and no retired leftover.
+        let entries: Vec<_> = std::fs::read_dir(dir.join("examples"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1, "retired dirs must be deleted");
+        assert_eq!(entries[0].file_name(), sha);
+        assert!(entries[0].path().join(READY).is_file());
+        assert!(entries[0].path().join(REFERENCE_READY).is_file());
     }
 }

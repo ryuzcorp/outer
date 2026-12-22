@@ -9074,12 +9074,14 @@ async fn draft_check_build_only_when_platform_runs_no_verify() {
             {"name": "verify", "status": "not_run"},
         ])
     );
+    let next = out["structuredContent"]["next"].as_str().unwrap();
     assert!(
-        out["structuredContent"]["next"]
-            .as_str()
-            .unwrap()
-            .contains("verify"),
-        "the next step must say how to add verify"
+        !next.contains("package.json"),
+        "no receipt means the platform skipped verify: adding a script would loop, got: {next}"
+    );
+    assert!(
+        next.contains("by hand"),
+        "the agent must review types/tests by hand before ship, got: {next}"
     );
     assert_eq!(code_changes(&state, "ana@example.com").await, 0);
 }
@@ -9108,11 +9110,19 @@ async fn draft_check_build_only_when_verify_missing() {
         .await;
 
     let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
-    let check = &result(&checked)["structuredContent"]["check"];
+    let out = result(&checked);
+    let check = &out["structuredContent"]["check"];
     assert_eq!(check["status"], "build_only");
     assert_eq!(
         check["steps"][1],
         json!({"name": "verify", "status": "missing"})
+    );
+    assert!(
+        out["structuredContent"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("package.json"),
+        "a missing script keeps the add-a-script hint"
     );
     assert_eq!(code_changes(&state, "ana@example.com").await, 0);
 }
