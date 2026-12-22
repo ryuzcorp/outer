@@ -51,12 +51,7 @@ import {
   signOutOthers,
   updateAlertPrefs,
 } from "../actions/account.ts";
-import {
-  timeAgo,
-  CopyButton,
-  promoCodeFromSearch,
-  type Panel,
-} from "../common.tsx";
+import { timeAgo, CopyButton, promoCodeFromSearch, type Panel } from "../common.tsx";
 import {
   when,
   type AccountSummary,
@@ -135,7 +130,12 @@ function ShellModal({
   children?: unknown;
 }) {
   return (
-    <Dialog open={true} onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Dialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
       <DialogBackdrop class={dialogBackdrop()} />
       <DialogContent class={dialogContent({ size: "sm" })} aria-label={label}>
         <div class={x(ui.minW0, ui.flex, ui.itemsStart, ui.justifyBetween, ui.gap2)}>
@@ -172,7 +172,10 @@ function ConnectionRow({
           {label}
         </span>
         {entry.client_name && (
-          <span class={x(ui.block, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)} title={entry.client_id}>
+          <span
+            class={x(ui.block, ui.minW0, ui.truncate, ui.textXs, ui.opacity60)}
+            title={entry.client_id}
+          >
             {entry.client_id}
           </span>
         )}
@@ -211,15 +214,24 @@ function ApiKeyRow({
 }) {
   return (
     <tr class={tableRow()}>
-      <td class={`${tableCell()} ${x(ui.truncate, ui.fontMedium)}`} title={entry.name ?? "Unnamed key"}>
+      <td
+        class={`${tableCell()} ${x(ui.truncate, ui.fontMedium)}`}
+        title={entry.name ?? "Unnamed key"}
+      >
         {entry.name ?? "Unnamed key"}
       </td>
       <td class={tableCell()}>
-        <span class={x(ui.fontMono, ui.textXs)} title={`Prefix ${entry.prefix} — the full key is never shown again`}>
+        <span
+          class={x(ui.fontMono, ui.textXs)}
+          title={`Prefix ${entry.prefix} — the full key is never shown again`}
+        >
           {entry.prefix}…
         </span>
       </td>
-      <td class={`${tableCell()} ${x(ui.whitespaceNowrap, s.hideSm)}`} title={when(entry.created_at)}>
+      <td
+        class={`${tableCell()} ${x(ui.whitespaceNowrap, s.hideSm)}`}
+        title={when(entry.created_at)}
+      >
         {timeAgo(entry.created_at)}
       </td>
       <td class={`${tableCell()} ${x(s.hideSm)}`} title={when(entry.last_used_at)}>
@@ -327,8 +339,8 @@ export function ConnectionsView({
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
       <div class={`${alert()} ${x(ui.minW0)}`} role="note">
         <span class={x(ui.minW0, ui.breakWords)}>
-          This browser is signed in with a web session — revoking a
-          connection or key below never signs you out here.
+          This browser is signed in with a web session — revoking a connection or key below never
+          signs you out here.
         </span>
       </div>
       {notice() && (
@@ -345,11 +357,14 @@ export function ConnectionsView({
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
           <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Connections</h2>
           <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
-            Apps and agents signed in with OAuth on your account. Revoking
-            signs that client out everywhere.
+            Apps and agents signed in with OAuth on your account. Revoking signs that client out
+            everywhere.
           </p>
           {conns.length === 0 ? (
-            <p class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`} role="status">
+            <p
+              class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`}
+              role="status"
+            >
               No connections — sign in with Claude, Codex or ChatGPT to add one.
             </p>
           ) : (
@@ -357,12 +372,24 @@ export function ConnectionsView({
               <table class={table()}>
                 <thead class={tableHeader()}>
                   <tr class={tableRow()}>
-                    <th class={tableHead()} scope="col">Client</th>
-                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Host</th>
-                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Scope</th>
-                    <th class={tableHead()} scope="col">Added</th>
-                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Last used</th>
-                    <th class={tableHead()} scope="col"><span class={x(ui.srOnly)}>Actions</span></th>
+                    <th class={tableHead()} scope="col">
+                      Client
+                    </th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">
+                      Host
+                    </th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">
+                      Scope
+                    </th>
+                    <th class={tableHead()} scope="col">
+                      Added
+                    </th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">
+                      Last used
+                    </th>
+                    <th class={tableHead()} scope="col">
+                      <span class={x(ui.srOnly)}>Actions</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
@@ -400,11 +427,14 @@ export function ConnectionsView({
             </button>
           </div>
           <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
-            For clients without OAuth: scripts and older agent harnesses.
-            Keys are shown once, at creation.
+            For clients without OAuth: scripts and older agent harnesses. Keys are shown once, at
+            creation.
           </p>
           {list.length === 0 ? (
-            <p class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`} role="status">
+            <p
+              class={`${x(ui.m0, ui.minW0, ui.textSm, ui.textCenter, ui.opacity60, s.py4)}`}
+              role="status"
+            >
               No API keys yet.
             </p>
           ) : (
@@ -412,11 +442,21 @@ export function ConnectionsView({
               <table class={table()}>
                 <thead class={tableHeader()}>
                   <tr class={tableRow()}>
-                    <th class={tableHead()} scope="col">Name</th>
-                    <th class={tableHead()} scope="col">Prefix</th>
-                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Created</th>
-                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">Last used</th>
-                    <th class={tableHead()} scope="col"><span class={x(ui.srOnly)}>Actions</span></th>
+                    <th class={tableHead()} scope="col">
+                      Name
+                    </th>
+                    <th class={tableHead()} scope="col">
+                      Prefix
+                    </th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">
+                      Created
+                    </th>
+                    <th class={`${tableHead()} ${x(s.hideSm)}`} scope="col">
+                      Last used
+                    </th>
+                    <th class={tableHead()} scope="col">
+                      <span class={x(ui.srOnly)}>Actions</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody class={tableBody()}>
@@ -441,9 +481,8 @@ export function ConnectionsView({
         <ShellModal label="Revoke connection" onClose={() => revokeConn.set(null)}>
           <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
             Revoke access for{" "}
-            <strong>{revokeConn()?.client_name ?? revokeConn()?.client_id}</strong>?
-            That client signs in again from scratch. This browser stays
-            signed in.
+            <strong>{revokeConn()?.client_name ?? revokeConn()?.client_id}</strong>? That client
+            signs in again from scratch. This browser stays signed in.
           </DialogDescription>
           <div class={dialogFooter()}>
             <button
@@ -468,9 +507,9 @@ export function ConnectionsView({
       {revokeKey() && (
         <ShellModal label="Revoke API key" onClose={() => revokeKey.set(null)}>
           <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
-            Revoke the key “{revokeKey()?.name ?? revokeKey()?.prefix}”
-            (<span class={x(ui.fontMono)}>{revokeKey()?.prefix}…</span>)? Clients
-            using it stop working at once. This browser stays signed in.
+            Revoke the key “{revokeKey()?.name ?? revokeKey()?.prefix}” (
+            <span class={x(ui.fontMono)}>{revokeKey()?.prefix}…</span>)? Clients using it stop
+            working at once. This browser stays signed in.
           </DialogDescription>
           <div class={dialogFooter()}>
             <button
@@ -536,7 +575,9 @@ export function ConnectionsView({
             notice.set("Key created.");
           }}
         >
-          <DialogDescription class={`${x(ui.textSm, ui.breakWords, ui.minW0, ui.m0, ui.fontMedium)}`}>
+          <DialogDescription
+            class={`${x(ui.textSm, ui.breakWords, ui.minW0, ui.m0, ui.fontMedium)}`}
+          >
             <span class={x(ui.dangerText)}>You won&apos;t see this key again.</span>
           </DialogDescription>
           <p class={`${x(ui.minW0, ui.flex, ui.itemsCenter, ui.gap2, s.my2)}`}>
@@ -611,12 +652,19 @@ function QuotaBar({
   return (
     <div class={x(ui.minW0)}>
       <div class={x(ui.minW0, ui.flex, ui.itemsBaseline, ui.justifyBetween, ui.gap2)}>
-        <span class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title={label}>{label}</span>
+        <span class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title={label}>
+          {label}
+        </span>
         <span class={x(ui.shrink0, ui.fontMono, ui.textSm)} title={hint}>
           {used} / {limit}
         </span>
       </div>
-      <progress class={x(s.progress)} value={used} max={Math.max(limit, 1)} aria-label={`${label}: ${used} of ${limit}`}>
+      <progress
+        class={x(s.progress)}
+        value={used}
+        max={Math.max(limit, 1)}
+        aria-label={`${label}: ${used} of ${limit}`}
+      >
         {pct}%
       </progress>
     </div>
@@ -718,7 +766,10 @@ export function UsageView({
               {summary.plan === "pro" ? "Pro" : "Free"}
             </span>
             {summary.plan_status && (
-              <span class={`${badge({ variant: "outline" })} ${x(ui.shrink0)}`} title={`Plan status: ${summary.plan_status}`}>
+              <span
+                class={`${badge({ variant: "outline" })} ${x(ui.shrink0)}`}
+                title={`Plan status: ${summary.plan_status}`}
+              >
                 {summary.plan_status}
               </span>
             )}
@@ -745,23 +796,33 @@ export function UsageView({
               </button>
             )}
           </div>
-          <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title={`Member since ${when(summary.member_since)}`}>
+          <p
+            class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
+            title={`Member since ${when(summary.member_since)}`}
+          >
             Member since {when(summary.member_since)}
           </p>
           {pastDue && summary.grace_until && (
             <div class={`${alert()} ${x(ui.minW0)}`} role="alert">
               <span class={x(ui.minW0, ui.breakWords, ui.textSm)}>
-                Payment failed — update payment details by {when(summary.grace_until)} to keep Pro, or the account returns to Free.
+                Payment failed — update payment details by {when(summary.grace_until)} to keep Pro,
+                or the account returns to Free.
               </span>
             </div>
           )}
           {canceled && isPro && (
-            <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title="Subscription canceled at period end">
+            <p
+              class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
+              title="Subscription canceled at period end"
+            >
               Subscription canceled — Pro until the period ends.
             </p>
           )}
           {canceled && !isPro && (
-            <p class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)} title="Downgraded to Free">
+            <p
+              class={x(ui.m0, ui.minW0, ui.truncate, ui.textSm, ui.opacity60)}
+              title="Downgraded to Free"
+            >
               Downgraded to Free — upgrade to restore Pro.
             </p>
           )}
@@ -788,7 +849,9 @@ export function UsageView({
             hint="App slots on your plan"
           />
           {usage.rollbacks.length === 0 ? (
-            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>No apps yet — nothing to roll back.</p>
+            <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
+              No apps yet — nothing to roll back.
+            </p>
           ) : (
             usage.rollbacks.map((row) => (
               <QuotaBar
@@ -802,12 +865,19 @@ export function UsageView({
           )}
           <div class={x(ui.minW0)}>
             <div class={x(ui.minW0, ui.flex, ui.itemsBaseline, ui.justifyBetween, ui.gap2)}>
-              <span class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title="Build minutes charged today">
+              <span
+                class={x(ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)}
+                title="Build minutes charged today"
+              >
                 Build minutes today
               </span>
-              <span class={x(ui.shrink0, ui.fontMono, ui.textSm)}>{formatMinutes(usage.build_ms_today)}</span>
+              <span class={x(ui.shrink0, ui.fontMono, ui.textSm)}>
+                {formatMinutes(usage.build_ms_today)}
+              </span>
             </div>
-            <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>{usage.build_minutes_limit} min per day on your plan · Resets at {summary.resets_at}</p>
+            <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
+              {usage.build_minutes_limit} min per day on your plan · Resets at {summary.resets_at}
+            </p>
           </div>
         </div>
       </section>
@@ -816,26 +886,52 @@ export function UsageView({
           <h2 class={`${cardTitle()} ${x(ui.m0)}`}>This month</h2>
           <dl class={`${x(ui.m0, ui.minW0, s.statsGrid3)}`}>
             <div class={x(ui.minW0)}>
-              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)} title={`App requests served this month (soft cap ${usage.requests_limit.toLocaleString()})`}>Requests</dt>
-              <dd class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)} title={`${usage.requests_month} of ${usage.requests_limit} soft cap`}>
+              <dt
+                class={x(ui.truncate, ui.textXs, ui.opacity60)}
+                title={`App requests served this month (soft cap ${usage.requests_limit.toLocaleString()})`}
+              >
+                Requests
+              </dt>
+              <dd
+                class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)}
+                title={`${usage.requests_month} of ${usage.requests_limit} soft cap`}
+              >
                 {usage.requests_month.toLocaleString()}
               </dd>
             </div>
             <div class={x(ui.minW0)}>
-              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)} title="Largest app storage footprint seen this month">Storage peak</dt>
-              <dd class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)} title={`${usage.storage_peak_bytes} bytes`}>
+              <dt
+                class={x(ui.truncate, ui.textXs, ui.opacity60)}
+                title="Largest app storage footprint seen this month"
+              >
+                Storage peak
+              </dt>
+              <dd
+                class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)}
+                title={`${usage.storage_peak_bytes} bytes`}
+              >
                 {formatBytes(usage.storage_peak_bytes)}
               </dd>
             </div>
             <div class={x(ui.minW0)}>
-              <dt class={x(ui.truncate, ui.textXs, ui.opacity60)} title="Outbound traffic from your apps this month">Egress</dt>
-              <dd class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)} title={`${usage.egress_bytes_month} bytes`}>
+              <dt
+                class={x(ui.truncate, ui.textXs, ui.opacity60)}
+                title="Outbound traffic from your apps this month"
+              >
+                Egress
+              </dt>
+              <dd
+                class={x(ui.m0, ui.truncate, ui.fontMono, ui.textLg)}
+                title={`${usage.egress_bytes_month} bytes`}
+              >
                 {formatBytes(usage.egress_bytes_month)}
               </dd>
             </div>
           </dl>
           <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
-            Metered from your apps' traffic. Over the soft cap ({usage.requests_limit.toLocaleString()}/month) the apps keep serving; the owner gets one upgrade email a month.
+            Metered from your apps' traffic. Over the soft cap (
+            {usage.requests_limit.toLocaleString()}/month) the apps keep serving; the owner gets one
+            upgrade email a month.
           </p>
         </div>
       </section>
@@ -853,8 +949,11 @@ export function UsageView({
             <div class={x(ui.minW0, ui.flexCol, ui.gap2)}>
               <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
                 Pro is $8/month
-                {summary.plan === "free" && summary.launch_discount_active && " ($4 launch price while the coupon lasts)"}
-                , tax calculated at checkout. The plan lifts on your agent's next call after payment.
+                {summary.plan === "free" &&
+                  summary.launch_discount_active &&
+                  " ($4 launch price while the coupon lasts)"}
+                , tax calculated at checkout. The plan lifts on your agent's next call after
+                payment.
               </p>
               {summary.billing_test_mode && (
                 <div class={`${alert()} ${x(ui.minW0)}`} role="note">
@@ -871,7 +970,10 @@ export function UsageView({
               )}
               <label class={`${field()} ${x(ui.minW0)}`} for="promo-code">
                 <span class={`${label()} ${x(ui.minW0)}`}>
-                  <span class={x(ui.truncate)} title="A promotion code from a share link replaces the launch price when it is valid">
+                  <span
+                    class={x(ui.truncate)}
+                    title="A promotion code from a share link replaces the launch price when it is valid"
+                  >
                     Have a code? (optional)
                   </span>
                 </span>
@@ -909,15 +1011,11 @@ export function UsageView({
           ) : (
             <div class={x(ui.minW0, ui.flexCol, ui.gap2)}>
               <p class={x(ui.m0, ui.minW0, ui.breakWords, ui.textSm, ui.opacity60)}>
-                Pro is $8/month. Billing isn't wired up yet — there is nothing
-                to pay today, and this button goes nowhere on purpose.
+                Pro is $8/month. Billing isn't wired up yet — there is nothing to pay today, and
+                this button goes nowhere on purpose.
               </p>
               <div class={dialogFooter()}>
-                <button
-                  type="button"
-                  class={button()}
-                  onclick={closeUpgrade}
-                >
+                <button type="button" class={button()} onclick={closeUpgrade}>
                   Got it
                 </button>
               </div>
@@ -978,6 +1076,11 @@ function EmailAlertsCard({
       hint: "Platform pages for Outer admins, at most one per alert per day.",
       adminOnly: true,
     },
+    {
+      key: "moderation",
+      label: "Moderation decisions",
+      hint: "When Outer's review holds, suspends, or lifts the hold on one of your apps.",
+    },
   ];
 
   async function flip(key: keyof AlertPrefs, value: boolean): Promise<void> {
@@ -1015,17 +1118,33 @@ function EmailAlertsCard({
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
         <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Email notifications</h2>
         <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
-          Plain-text emails to your account address. Every email carries a one-click
-          unsubscribe link, and the switches below show the true current state —
-          including opt-outs made through a mail link — and switch back on.
+          Plain-text emails to your account address. Every email carries a one-click unsubscribe
+          link, and the switches below show the true current state — including opt-outs made through
+          a mail link — and switch back on.
         </p>
         {visible.map((row) => (
-          <label class={x(ui.minW0, ui.flex, ui.cursorPointer, ui.itemsStart, ui.justifyBetween, ui.gap3)} key={row.key}>
+          <label
+            class={x(
+              ui.minW0,
+              ui.flex,
+              ui.cursorPointer,
+              ui.itemsStart,
+              ui.justifyBetween,
+              ui.gap3,
+            )}
+            key={row.key}
+          >
             <span class={x(ui.minW0)}>
-              <span class={x(ui.block, ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)} title={row.label}>
+              <span
+                class={x(ui.block, ui.minW0, ui.truncate, ui.textSm, ui.fontMedium)}
+                title={row.label}
+              >
                 {row.label}
               </span>
-              <span class={x(ui.block, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)} title={row.hint}>
+              <span
+                class={x(ui.block, ui.minW0, ui.breakWords, ui.textXs, ui.opacity60)}
+                title={row.hint}
+              >
                 {row.hint}
               </span>
             </span>
@@ -1041,9 +1160,7 @@ function EmailAlertsCard({
           </label>
         ))}
         <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
-          Sign-in codes are only ever sent when you ask for one, and carry no
-          unsubscribe link. App safety notices (holds, suspensions) stop only with
-          everything off.
+          Sign-in codes are only ever sent when you ask for one, and carry no unsubscribe link.
         </p>
         <div class={x(ui.minW0)}>
           <button
@@ -1120,8 +1237,32 @@ export function AccountView({
     }
   }
 
-  const typedMatches =
-    typed().trim().toLowerCase() === summary.email.toLowerCase();
+  const jumped = atom(false);
+  // Mail footers link here with `#email-notifications`: the section
+  // renders after the async account load, long after the browser's own
+  // fragment scroll fired, so scroll after mount when the hash names it.
+  // The element may not be committed yet on this pass, so retry on
+  // animation frames (bounded) rather than once.
+  if (
+    !jumped() &&
+    typeof globalThis.location !== "undefined" &&
+    globalThis.location.hash === "#email-notifications" &&
+    typeof globalThis.requestAnimationFrame !== "undefined"
+  ) {
+    jumped.set(true);
+    let tries = 0;
+    const tick = () => {
+      const el = globalThis.document.getElementById("email-notifications");
+      if (el) {
+        el.scrollIntoView({ block: "start" });
+      } else if (tries++ < 30) {
+        globalThis.requestAnimationFrame(tick);
+      }
+    };
+    globalThis.requestAnimationFrame(tick);
+  }
+
+  const typedMatches = typed().trim().toLowerCase() === summary.email.toLowerCase();
 
   return (
     <div class={x(ui.minW0, ui.flexCol, ui.gap3)}>
@@ -1141,7 +1282,9 @@ export function AccountView({
           <dl class={`${x(ui.m0, ui.minW0, s.statsGrid2)}`}>
             <div class={x(ui.minW0)}>
               <dt class={x(ui.truncate, ui.textXs, ui.opacity60)}>Email</dt>
-              <dd class={x(ui.m0, ui.minW0, ui.truncate)} title={summary.email}>{summary.email}</dd>
+              <dd class={x(ui.m0, ui.minW0, ui.truncate)} title={summary.email}>
+                {summary.email}
+              </dd>
             </div>
             <div class={x(ui.minW0)}>
               <dt class={x(ui.truncate, ui.textXs, ui.opacity60)}>Member since</dt>
@@ -1174,18 +1317,14 @@ export function AccountView({
         }}
         onError={(message) => error.set(message)}
       />
-      <section
-        class={`${card()} ${x(ui.minW0)}`}
-        aria-label="Danger zone"
-      >
+      <section class={`${card()} ${x(ui.minW0)}`} aria-label="Danger zone">
         <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap2)}`}>
           <h2 class={`${cardTitle()} ${x(ui.m0, ui.dangerText)}`}>Danger zone</h2>
-           <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity70)}>
-            Deleting your account removes your apps and signs every session
-            out. Apps shared with you stay with their owners, and an app you
-            own passes to its oldest collaborator with an active account instead of deleting. This
-            cannot be undone.
-           </p>
+          <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity70)}>
+            Deleting your account removes your apps and signs every session out. Apps shared with
+            you stay with their owners, and an app you own passes to its oldest collaborator with an
+            active account instead of deleting. This cannot be undone.
+          </p>
           <div class={x(ui.minW0)}>
             <button
               type="button"
@@ -1205,8 +1344,7 @@ export function AccountView({
       {signOutOpen() && (
         <ShellModal label="Sign out other sessions" onClose={() => signOutOpen.set(false)}>
           <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
-            Sign out every other browser and device on this account? This
-            browser stays signed in.
+            Sign out every other browser and device on this account? This browser stays signed in.
           </DialogDescription>
           <div class={dialogFooter()}>
             <button
@@ -1230,15 +1368,17 @@ export function AccountView({
       )}
       {deleteOpen() && (
         <ShellModal label="Delete account" onClose={() => deleteOpen.set(false)}>
-           <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
-            This deletes your apps with no collaborator, passes an app with a
-            collaborator to its oldest collaborator with an active account, and deletes API keys and
-            connections, signing every session out. A live Pro subscription is
-            canceled at once (no automatic refund). Type your email to confirm.
-           </DialogDescription>
+          <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
+            This deletes your apps with no collaborator, passes an app with a collaborator to its
+            oldest collaborator with an active account, and deletes API keys and connections,
+            signing every session out. A live Pro subscription is canceled at once (no automatic
+            refund). Type your email to confirm.
+          </DialogDescription>
           <label class={`${field()} ${x(ui.minW0)}`} for="delete-confirm-email">
             <span class={`${label()} ${x(ui.minW0)}`}>
-              <span class={x(ui.truncate)} title="Type your email exactly">Email</span>
+              <span class={x(ui.truncate)} title="Type your email exactly">
+                Email
+              </span>
             </span>
             <input
               type="email"

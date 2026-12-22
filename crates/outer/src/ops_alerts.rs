@@ -322,6 +322,8 @@ async fn notify_ops(ctx: &OpsCtx<'_>, kind: &str, key: &str, subject: &str, body
                 body: body.to_string(),
                 why: "You get this because you are an Outer operator admin.",
                 manage: None,
+                extra_headers: Vec::new(),
+                from: None,
                 debounce: Some((key.to_string(), kind, ctx.cfg.cooldown.as_millis() as i64)),
                 now,
             },
@@ -567,31 +569,34 @@ pub async fn check_all(ctx: &OpsCtx<'_>, now: i64) {
     check_usage(ctx, now).await;
 }
 
+/// Everything one operator sweep needs, owned for the spawned task.
+pub struct OpsSweep {
+    pub pool: SqlitePool,
+    pub sync: StateSync,
+    pub sender: EmailSender,
+    pub admins: Vec<String>,
+    pub cfg: OpsAlertConfig,
+    pub data_dir: PathBuf,
+    pub issuer: String,
+    pub key: Vec<u8>,
+    pub every: Duration,
+}
+
 /// Run [`check_all`] every `every`; each tick logs and continues.
-pub fn spawn_ops_sweep(
-    pool: SqlitePool,
-    sync: StateSync,
-    sender: EmailSender,
-    admins: Vec<String>,
-    cfg: OpsAlertConfig,
-    data_dir: PathBuf,
-    issuer: String,
-    key: Vec<u8>,
-    every: Duration,
-) {
+pub fn spawn_ops_sweep(sweep: OpsSweep) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(every);
+        let mut interval = tokio::time::interval(sweep.every);
         loop {
             interval.tick().await;
             let ctx = OpsCtx {
-                pool: &pool,
-                sync: &sync,
-                sender: &sender,
-                admins: &admins,
-                cfg: &cfg,
-                data_dir: &data_dir,
-                issuer: &issuer,
-                key: &key,
+                pool: &sweep.pool,
+                sync: &sweep.sync,
+                sender: &sweep.sender,
+                admins: &sweep.admins,
+                cfg: &sweep.cfg,
+                data_dir: &sweep.data_dir,
+                issuer: &sweep.issuer,
+                key: &sweep.key,
             };
             check_all(&ctx, crate::auth::now_ms()).await;
         }
@@ -830,6 +835,100 @@ mod tests {
         assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
     }
 
+    /// A flapping condition pages once per day: suspend, lift, suspend
+    /// again inside the window stays at one mail; only a new day mails
+    /// again.
+    #[tokio::test]
+    async fn flapping_suspension_mails_once_per_day() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        let sync = StateSync::new("test-flap");
+        let admins = vec!["ops@example.com".to_string()];
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        seed_app(&pool, "app1", "shop", "u1").await;
+        let ctx = ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path());
+        let day = cfg.cooldown.as_millis() as i64;
+        let suspend = |suspended: bool| {
+            sqlx::query("UPDATE app SET moderation_state = ?1 WHERE id = 'app1'")
+                .bind(if suspended { "suspended" } else { "ok" })
+                .execute(&pool)
+        };
+
+        suspend(true).await.unwrap();
+        check_suspended(&ctx, NOW).await;
+        assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
+        codes.lock().unwrap().clear();
+        // Flap off and back on inside the window: still one mail.
+        suspend(false).await.unwrap();
+        check_suspended(&ctx, NOW + 1_000).await;
+        suspend(true).await.unwrap();
+        check_suspended(&ctx, NOW + 2_000).await;
+        assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
+        assert!(!codes.lock().unwrap().contains_key("ops@example.com"));
+        // A day later the still-suspended app pages again.
+        check_suspended(&ctx, NOW + day).await;
+        assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 2);
+    }
+
+    /// An admin who opted out of the ops scope gets no operator mail;
+    /// every other admin still does, with footer and one-click headers.
+    #[tokio::test]
+    async fn opted_out_admin_gets_no_ops_mail() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        let sync = StateSync::new("test-ops-optout");
+        seed_user(&pool, "a1", "quiet-admin@example.com").await;
+        seed_user(&pool, "a2", "loud-admin@example.com").await;
+        let admins = vec![
+            "quiet-admin@example.com".to_string(),
+            "loud-admin@example.com".to_string(),
+        ];
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path());
+        crate::alerts::apply_unsubscribe(&pool, KEY, "a1", crate::alerts::SCOPE_OPS, NOW)
+            .await
+            .unwrap();
+
+        notify_ops(&ctx, KIND_DISK, "ops:disk", "subject", "body", NOW).await;
+        assert_eq!(ledger_count(&pool, KIND_DISK).await, 1);
+        assert!(
+            !codes
+                .lock()
+                .unwrap()
+                .contains_key("quiet-admin@example.com"),
+            "opted-out admin stays silent"
+        );
+        let mail = codes
+            .lock()
+            .unwrap()
+            .get("loud-admin@example.com")
+            .cloned()
+            .expect("other admin still paged");
+        assert!(mail.contains("Turn off operator emails"), "{mail}");
+        assert!(mail.contains("List-Unsubscribe:"), "{mail}");
+        assert!(mail.contains("List-Unsubscribe-Post:"), "{mail}");
+        // The one-click link verifies for that admin and scope.
+        let line = mail
+            .lines()
+            .find(|line| line.starts_with("Turn off operator emails:"))
+            .and_then(|_| {
+                mail.lines()
+                    .skip_while(|line| !line.starts_with("Turn off operator emails:"))
+                    .nth(1)
+            })
+            .expect("unsubscribe link follows the label");
+        let token = line
+            .rsplit("/console/alerts/unsubscribe?token=")
+            .next()
+            .unwrap();
+        let (user_id, scope) = crate::alerts::verify_unsubscribe(KEY, token).unwrap();
+        assert_eq!(user_id, "a2");
+        assert_eq!(scope, crate::alerts::SCOPE_OPS);
+    }
+
     #[tokio::test]
     async fn email_outage_ignores_stale_streaks() {
         let pool = test_pool().await;
@@ -919,9 +1018,11 @@ mod tests {
             crate::auth::EmailFrom::parse("Outer <hello@outer.now>"),
         )
         .with_ops_hook(pool.clone());
-        // The fake 429s this address and delivers everything else.
+        // The fake 429s this address and delivers everything else. The
+        // sign-in code rides the same transport (and hook) as every other
+        // mail, so it exercises the provider-outage streak identically.
         let err = sender
-            .send_text_no_optout("ops-ratelimit@example.com", "subject", "body")
+            .send_code("ops-ratelimit@example.com", "123456")
             .await
             .expect_err("fake 429s the ratelimit address");
         assert!(matches!(err, crate::auth::email::EmailError::Retryable(_)));
@@ -932,7 +1033,7 @@ mod tests {
         assert!(email_outage(&streak, crate::auth::now_ms(), &cfg()));
 
         sender
-            .send_text_no_optout("ops-ok@example.com", "subject", "body")
+            .send_code("ops-ok@example.com", "123456")
             .await
             .unwrap();
         let cleared = heartbeat(&pool, KIND_EMAIL).await.unwrap();

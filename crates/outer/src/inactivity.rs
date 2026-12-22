@@ -429,7 +429,12 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
             if row.inactivity_notices & bit != 0 {
                 continue;
             }
-            if crate::alerts::notify_inactivity(
+            // The bit stamps on a sent mail AND on an opt-out suppression:
+            // a suppressed reminder counts as delivered for the purge
+            // clock (which skips apps with no reminder at all), so opting
+            // out never postpones the purge. Only a failed send leaves the
+            // bit unset, and the next tick retries.
+            match crate::alerts::notify_inactivity(
                 &alert_ctx,
                 &crate::alerts::InactiveNotice {
                     app_id: &row.id,
@@ -444,23 +449,48 @@ pub async fn run_sweep(pool: &SqlitePool, deps: &SweepDeps, now_ms: i64) -> anyh
             )
             .await
             {
-                if let Err(err) = sqlx::query(
-                    "UPDATE app SET inactivity_notices = inactivity_notices | ?1 WHERE id = ?2",
-                )
-                .bind(bit)
-                .bind(&row.id)
-                .execute(pool)
-                .await
-                {
-                    tracing::warn!(slug = %row.slug, error = %format!("{err:#}"), "inactivity notice stamp failed");
-                } else {
-                    counts.reminded += 1;
+                crate::alerts::NoticeOutcome::Sent => {
+                    if let Err(err) = sqlx::query(
+                        "UPDATE app SET inactivity_notices = inactivity_notices | ?1 WHERE id = ?2",
+                    )
+                    .bind(bit)
+                    .bind(&row.id)
+                    .execute(pool)
+                    .await
+                    {
+                        tracing::warn!(slug = %row.slug, error = %format!("{err:#}"), "inactivity notice stamp failed");
+                    } else {
+                        counts.reminded += 1;
+                    }
                 }
+                crate::alerts::NoticeOutcome::Suppressed => {
+                    if let Err(err) = sqlx::query(
+                        "UPDATE app SET inactivity_notices = inactivity_notices | ?1 WHERE id = ?2",
+                    )
+                    .bind(bit)
+                    .bind(&row.id)
+                    .execute(pool)
+                    .await
+                    {
+                        tracing::warn!(slug = %row.slug, error = %format!("{err:#}"), "inactivity notice stamp failed");
+                    } else {
+                        tracing::info!(slug = %row.slug, "inactivity reminder suppressed by opt-out; purge clock runs");
+                    }
+                }
+                crate::alerts::NoticeOutcome::Failed => {}
             }
             // Only one reminder per app per pass: the next tick (or the
             // next threshold) sends the rest.
             break;
         }
+    }
+    // The mail ledger only backs debounce and cap windows: drop rows older
+    // than the longest window daily, so the invite caps and the 5/day
+    // owner cap never COUNT a growing-forever table.
+    match crate::alerts::prune_alert_ledger(pool, now_ms).await {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "mail ledger pruned"),
+        Err(err) => tracing::warn!(error = %format!("{err:#}"), "mail ledger prune failed"),
     }
     Ok(counts)
 }
@@ -559,6 +589,61 @@ mod tests {
             .await
             .unwrap()
             .flatten()
+    }
+
+    /// An opted-out owner never postpones the purge: the suppressed
+    /// reminder stamps the bit like a delivered one (no mail), and the
+    /// app expires and purges on schedule.
+    #[tokio::test]
+    async fn opted_out_owner_keeps_purge_on_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = pool().await;
+        seed_user(&pool, "a1", "ana@example.com", "free").await;
+        seed_app(&pool, "app1", "groceries", "a1", T0).await;
+        crate::alerts::apply_unsubscribe(
+            &pool,
+            b"test-unsub-key",
+            "a1",
+            crate::alerts::SCOPE_INACTIVITY,
+            T0,
+        )
+        .await
+        .unwrap();
+        let (sender, mailed) = capture();
+        let deps = sweep_deps(dir.path(), sender);
+
+        // Day 60: no mail, but the 30-day bit stamps anyway.
+        assert_eq!(
+            run_sweep(&pool, &deps, T0 + 60 * DAY_MS).await.unwrap(),
+            Counts::default()
+        );
+        assert_eq!(notices_of(&pool, "app1").await, NOTICE_30D);
+        assert_eq!(mail_to(&mailed, "ana@example.com"), None);
+
+        // The 7-day and 1-day marks stamp the same way.
+        run_sweep(&pool, &deps, T0 + 83 * DAY_MS).await.unwrap();
+        run_sweep(&pool, &deps, T0 + 89 * DAY_MS).await.unwrap();
+        assert_eq!(
+            notices_of(&pool, "app1").await,
+            NOTICE_30D | NOTICE_7D | NOTICE_1D
+        );
+        assert_eq!(mail_to(&mailed, "ana@example.com"), None);
+
+        // Expiry and purge run on schedule: no postponement.
+        assert_eq!(
+            run_sweep(&pool, &deps, T0 + 90 * DAY_MS).await.unwrap(),
+            Counts {
+                expired: 1,
+                ..Counts::default()
+            }
+        );
+        let counts = run_sweep(&pool, &deps, T0 + 97 * DAY_MS).await.unwrap();
+        assert_eq!(counts.purged, 1);
+        let gone: Option<String> = sqlx::query_scalar("SELECT id FROM app WHERE id = 'app1'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, None);
     }
 
     fn mail_to(mailed: &Arc<Mutex<HashMap<String, String>>>, email: &str) -> Option<String> {

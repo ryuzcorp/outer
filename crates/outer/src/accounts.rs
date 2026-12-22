@@ -694,6 +694,8 @@ async fn transfer_app_to_heir(
             body: text,
             why: "You get this because collaboration notices are on for your account.",
             manage: None,
+            extra_headers: Vec::new(),
+            from: None,
             debounce: None,
             now: now_ms,
         },

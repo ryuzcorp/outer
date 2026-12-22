@@ -65,6 +65,10 @@ pub const SCOPE_COLLABORATION: &str = "collaboration";
 /// `OUTER_ADMIN_EMAILS`. Admins only; toggled in the console like the
 /// rest.
 pub const SCOPE_OPS: &str = "ops";
+/// Unsubscribe scope for moderation decisions about the account's apps:
+/// holds, suspensions and hold lifts. The confirm page says plainly that
+/// hold/suspend notices stop.
+pub const SCOPE_MODERATION: &str = "moderation";
 /// Per-app notify scope prefix: the full scope is `notify:<app_id>`. The
 /// one-click link flips the app's own notify opt-out; the console app page
 /// flips it back.
@@ -98,6 +102,7 @@ pub struct AlertPrefs {
     pub billing: bool,
     pub collaboration: bool,
     pub ops: bool,
+    pub moderation: bool,
 }
 
 impl Default for AlertPrefs {
@@ -110,6 +115,7 @@ impl Default for AlertPrefs {
             billing: true,
             collaboration: true,
             ops: true,
+            moderation: true,
         }
     }
 }
@@ -121,15 +127,6 @@ impl AlertPrefs {
     /// table, so they read on here.
     pub fn on(&self, scope: &str) -> bool {
         match scope {
-            SCOPE_ALL => {
-                self.deploy_failed
-                    || self.error_spike
-                    || self.quota
-                    || self.inactivity
-                    || self.billing
-                    || self.collaboration
-                    || self.ops
-            }
             KIND_DEPLOY_FAILED => self.deploy_failed,
             KIND_ERROR_SPIKE => self.error_spike,
             SCOPE_QUOTA => self.quota,
@@ -137,6 +134,10 @@ impl AlertPrefs {
             SCOPE_BILLING => self.billing,
             SCOPE_COLLABORATION => self.collaboration,
             SCOPE_OPS => self.ops,
+            SCOPE_MODERATION => self.moderation,
+            // Per-app notify scopes live in the `email_optout` table, so
+            // they read on here. `all` is never a live mail scope: it only
+            // verifies old, already-delivered v1 links and drives all_off.
             _ => true,
         }
     }
@@ -152,6 +153,7 @@ pub struct PrefsPatch {
     pub billing: Option<bool>,
     pub collaboration: Option<bool>,
     pub ops: Option<bool>,
+    pub moderation: Option<bool>,
 }
 
 /// Everything one alert send needs: explicit dependencies, no globals.
@@ -165,10 +167,14 @@ pub struct Ctx<'a> {
     pub key: &'a [u8],
 }
 
+/// One `alert_prefs` row: the eight toggles in column order.
+type PrefsRow = (i64, i64, i64, i64, i64, i64, i64, i64);
+
 /// The toggles for `user_id`, defaulting to all-on when no row exists.
 pub async fn get_prefs(pool: &SqlitePool, user_id: &str) -> anyhow::Result<AlertPrefs> {
-    let row: Option<(i64, i64, i64, i64, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops \
+    let row: Option<PrefsRow> = sqlx::query_as(
+        "SELECT deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, \
+         moderation \
          FROM alert_prefs WHERE user_id = ?1",
     )
     .bind(user_id)
@@ -176,19 +182,25 @@ pub async fn get_prefs(pool: &SqlitePool, user_id: &str) -> anyhow::Result<Alert
     .await?;
     Ok(match row {
         None => AlertPrefs::default(),
-        Some((deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops)) => {
-            AlertPrefs {
-                deploy_failed: deploy_failed != 0,
-                error_spike: error_spike != 0,
-                quota: quota != 0,
-                inactivity: inactivity != 0,
-                // Pre-migration rows predate the columns; a missing value
-                // reads on, matching the all-on default.
-                billing: billing.unwrap_or(1) != 0,
-                collaboration: collaboration.unwrap_or(1) != 0,
-                ops: ops.unwrap_or(1) != 0,
-            }
-        }
+        Some((
+            deploy_failed,
+            error_spike,
+            quota,
+            inactivity,
+            billing,
+            collaboration,
+            ops,
+            moderation,
+        )) => AlertPrefs {
+            deploy_failed: deploy_failed != 0,
+            error_spike: error_spike != 0,
+            quota: quota != 0,
+            inactivity: inactivity != 0,
+            billing: billing != 0,
+            collaboration: collaboration != 0,
+            ops: ops != 0,
+            moderation: moderation != 0,
+        },
     })
 }
 
@@ -209,13 +221,15 @@ pub async fn set_prefs(
         billing: patch.billing.unwrap_or(current.billing),
         collaboration: patch.collaboration.unwrap_or(current.collaboration),
         ops: patch.ops.unwrap_or(current.ops),
+        moderation: patch.moderation.unwrap_or(current.moderation),
     };
     sqlx::query(
         "INSERT INTO alert_prefs (user_id, deploy_failed, error_spike, quota, inactivity, \
-           billing, collaboration, ops, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+           billing, collaboration, ops, moderation, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
          ON CONFLICT(user_id) DO UPDATE SET deploy_failed = ?2, error_spike = ?3, quota = ?4, \
-           inactivity = ?5, billing = ?6, collaboration = ?7, ops = ?8, updated_at = ?9",
+           inactivity = ?5, billing = ?6, collaboration = ?7, ops = ?8, moderation = ?9, \
+           updated_at = ?10",
     )
     .bind(user_id)
     .bind(next.deploy_failed as i64)
@@ -225,6 +239,7 @@ pub async fn set_prefs(
     .bind(next.billing as i64)
     .bind(next.collaboration as i64)
     .bind(next.ops as i64)
+    .bind(next.moderation as i64)
     .bind(now)
     .execute(pool)
     .await?;
@@ -243,17 +258,9 @@ pub async fn effective_prefs(
 ) -> anyhow::Result<AlertPrefs> {
     let mut prefs = get_prefs(pool, user_id).await?;
     let id = email_id(key, email);
-    if has_email_optout(pool, &id, SCOPE_ALL).await? {
-        return Ok(AlertPrefs {
-            deploy_failed: false,
-            error_spike: false,
-            quota: false,
-            inactivity: false,
-            billing: false,
-            collaboration: false,
-            ops: false,
-        });
-    }
+    // No `all` branch: v2 tokens never carry the `all` scope (see
+    // `verify_unsubscribe_any`), so an address-hash `all` row cannot be
+    // created and would be unliftable through the UI.
     for (scope, flag) in [
         (KIND_DEPLOY_FAILED, &mut prefs.deploy_failed),
         (KIND_ERROR_SPIKE, &mut prefs.error_spike),
@@ -262,6 +269,7 @@ pub async fn effective_prefs(
         (SCOPE_BILLING, &mut prefs.billing),
         (SCOPE_COLLABORATION, &mut prefs.collaboration),
         (SCOPE_OPS, &mut prefs.ops),
+        (SCOPE_MODERATION, &mut prefs.moderation),
     ] {
         if has_email_optout(pool, &id, scope).await? {
             *flag = false;
@@ -301,6 +309,9 @@ pub async fn clear_email_optouts(
     }
     if patch.ops == Some(true) {
         scopes.push(SCOPE_OPS);
+    }
+    if patch.moderation == Some(true) {
+        scopes.push(SCOPE_MODERATION);
     }
     for scope in scopes {
         sqlx::query("DELETE FROM email_optout WHERE email_hash = ?1 AND scope = ?2")
@@ -408,6 +419,7 @@ fn token_scope_ok(scope: &str) -> bool {
             | SCOPE_BILLING
             | SCOPE_COLLABORATION
             | SCOPE_OPS
+            | SCOPE_MODERATION
     ) || is_notify_scope(scope)
 }
 
@@ -465,6 +477,7 @@ pub fn sign_unsubscribe_email(key: &[u8], email: &str, scope: &str) -> String {
 
 /// Whoever a token unsubscribes: an account (`v1`) or an address hash
 /// (`v2`). The scope rides along in both.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnsubTarget {
     Account(String, String),
     Email(String, String),
@@ -481,7 +494,10 @@ pub fn verify_unsubscribe_any(key: &[u8], token: &str) -> Option<UnsubTarget> {
     let ["v2", id, scope, tag_b64] = parts.as_slice() else {
         return None;
     };
-    if !token_scope_ok(scope) {
+    // `all` never rides a v2 token: nothing mints one, and an
+    // address-hash `all` row would be unliftable (the console only clears
+    // per-scope rows). Old v1 `all` links keep verifying above.
+    if *scope == SCOPE_ALL || !token_scope_ok(scope) {
         return None;
     }
     if id.is_empty() || id.len() > 64 {
@@ -522,6 +538,7 @@ pub async fn apply_unsubscribe(
             billing: Some(false),
             collaboration: Some(false),
             ops: Some(false),
+            moderation: Some(false),
         },
         KIND_DEPLOY_FAILED => PrefsPatch {
             deploy_failed: Some(false),
@@ -549,6 +566,10 @@ pub async fn apply_unsubscribe(
         },
         SCOPE_OPS => PrefsPatch {
             ops: Some(false),
+            ..PrefsPatch::default()
+        },
+        SCOPE_MODERATION => PrefsPatch {
+            moderation: Some(false),
             ..PrefsPatch::default()
         },
         _ => PrefsPatch {
@@ -579,23 +600,13 @@ pub async fn apply_unsubscribe_email(
     Ok(())
 }
 
-/// True when `email_hash` opted out of `scope` — or of everything.
+/// True when `email_hash` opted out of `scope`. There is no `all` branch:
+/// v2 tokens never carry `all`, so no such row can be created.
 async fn has_email_optout(
     pool: &SqlitePool,
     email_hash: &str,
     scope: &str,
 ) -> anyhow::Result<bool> {
-    if scope != SCOPE_ALL {
-        let all: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM email_optout WHERE email_hash = ?1 AND scope = 'all'",
-        )
-        .bind(email_hash)
-        .fetch_optional(pool)
-        .await?;
-        if all.is_some() {
-            return Ok(true);
-        }
-    }
     let one: Option<i64> =
         sqlx::query_scalar("SELECT 1 FROM email_optout WHERE email_hash = ?1 AND scope = ?2")
             .bind(email_hash)
@@ -632,14 +643,15 @@ pub async fn mail_opted_out(
 /// footers ("Turn off {label} emails").
 pub fn scope_label(scope: &str) -> &'static str {
     match scope {
-        KIND_DEPLOY_FAILED => "deploy",
-        KIND_ERROR_SPIKE => "error",
+        KIND_DEPLOY_FAILED => "deploy failure",
+        KIND_ERROR_SPIKE => "error spike",
         SCOPE_ALL => "alert",
         SCOPE_INACTIVITY => "inactivity reminder",
         SCOPE_BILLING => "billing",
         SCOPE_COLLABORATION => "collaboration",
         SCOPE_OPS => "operator",
         SCOPE_QUOTA => "quota",
+        SCOPE_MODERATION => "moderation",
         _ => {
             if is_notify_scope(scope) {
                 "app notification"
@@ -672,6 +684,22 @@ pub const OWNER_ALERT_CAP_KINDS: [&str; 2] = [KIND_DEPLOY_FAILED, KIND_ERROR_SPI
 /// owner mails in the window: the trigger drops this one too. Counts
 /// successful sends from the `alert_send` ledger across all of the
 /// account's apps.
+/// Drop old `alert_send` rows: the ledger only backs debounce and cap
+/// windows (the longest is the monthly requests-cap window), so anything
+/// older is dead weight. Called from the daily inactivity sweep.
+/// Returns rows removed.
+pub async fn prune_alert_ledger(pool: &SqlitePool, now: i64) -> anyhow::Result<u64> {
+    // 45 days: past the longest window (a ~31-day calendar month) with
+    // headroom, so pruning never eats a live debounce.
+    const RETENTION_MS: i64 = 45 * 24 * 3_600_000;
+    let removed = sqlx::query("DELETE FROM alert_send WHERE sent_at < ?1")
+        .bind(now - RETENTION_MS)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(removed)
+}
+
 pub async fn owner_alert_cap_reached(
     pool: &SqlitePool,
     owner_id: &str,
@@ -709,11 +737,12 @@ pub enum SendOutcome {
 
 /// Everything one managed mail needs: the recipient, the scope the
 /// opt-out, footer and headers derive from, and the copy around them.
-/// This is the only path non-auth mail takes to the sender: it checks the
-/// opt-out first, appends the footer with the one-click link, and sets
-/// the `List-Unsubscribe` (+ RFC 8058 one-click `List-Unsubscribe-Post`)
-/// headers, which the Noite instance-mail route allowlists as a `headers`
-/// object.
+/// This is the only path non-auth mail takes to the sender (see
+/// [`EmailSender::send_managed`](crate::auth::EmailSender::send_managed)):
+/// it checks the opt-out first, appends the footer with the one-click
+/// link, and sets the `List-Unsubscribe` (+ RFC 8058 one-click
+/// `List-Unsubscribe-Post`) headers, which the Noite instance-mail route
+/// allowlists as a `headers` object.
 pub struct ManagedMail<'a> {
     /// The recipient address.
     pub to: &'a str,
@@ -742,88 +771,24 @@ pub struct ManagedMail<'a> {
     /// The trigger's clock (tests run it on a fake clock): the debounce
     /// ledger stamps and reads against this.
     pub now: i64,
+    /// Extra `headers`-object entries for the instance-mail route, after
+    /// the unsubscribe pair (used for `X-Outer-App` on app notify mail).
+    pub extra_headers: Vec<(String, String)>,
+    /// Explicit sender identity: app notify mail signs as
+    /// `<brand> via Outer`. `None` sends as Outer itself.
+    pub from: Option<crate::auth::email::EmailFrom>,
 }
 
-/// Send one managed mail, recording the debounce row only on success so a
+/// Send one managed mail: the enforcing entry point lives on
+/// [`EmailSender`](crate::auth::EmailSender) (the raw transport is
+/// private to `crate::auth::email`, so this is the only way non-auth mail
+/// reaches the sender). Recording the debounce row only on success so a
 /// failed send retries on the next trigger instead of going silent.
 /// Never raises.
 pub async fn send_managed(ctx: &Ctx<'_>, mail: ManagedMail<'_>) -> SendOutcome {
-    let suppressed = match mail_opted_out(ctx.pool, ctx.key, mail.user_id, mail.to, mail.scope)
+    ctx.sender
+        .send_managed(ctx.pool, ctx.key, ctx.issuer, mail)
         .await
-    {
-        Ok(suppressed) => suppressed,
-        Err(err) => {
-            tracing::warn!(scope = mail.scope, error = %format!("{err:#}"), "mail opt-out lookup failed");
-            return SendOutcome::Failed;
-        }
-    };
-    if suppressed {
-        tracing::info!(
-            scope = mail.scope,
-            to = mail.to,
-            "mail suppressed by opt-out"
-        );
-        return SendOutcome::Suppressed;
-    }
-    if let Some((debounce_subject, kind, window_ms)) = &mail.debounce {
-        match should_send(ctx.pool, debounce_subject, kind, mail.now, *window_ms).await {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(
-                    scope = mail.scope,
-                    kind,
-                    to = mail.to,
-                    "mail suppressed by debounce"
-                );
-                return SendOutcome::Suppressed;
-            }
-            Err(err) => {
-                tracing::warn!(kind, error = %format!("{err:#}"), "mail debounce lookup failed");
-                return SendOutcome::Failed;
-            }
-        }
-    }
-    let token = match mail.user_id {
-        Some(user_id) => sign_unsubscribe(ctx.key, user_id, mail.scope),
-        None => sign_unsubscribe_email(ctx.key, mail.to, mail.scope),
-    };
-    let unsub = unsubscribe_url(ctx.issuer, &token);
-    let manage = mail.manage.unwrap_or_else(|| manage_url(ctx.issuer));
-    let body = format!(
-        "{body}\n\n---\n{why}\nTurn off {label} emails:\n{unsub}\n\
-         Manage all email alerts:\n{manage}\n",
-        body = mail.body,
-        why = mail.why,
-        label = scope_label(mail.scope),
-        unsub = unsub,
-        manage = manage,
-    );
-    let headers = [
-        ("List-Unsubscribe", format!("<{unsub}>")),
-        (
-            "List-Unsubscribe-Post",
-            "List-Unsubscribe=One-Click".to_string(),
-        ),
-    ];
-    let header_refs: Vec<(&str, String)> = headers.iter().map(|(k, v)| (*k, v.clone())).collect();
-    match ctx
-        .sender
-        .send_text_with_headers_no_optout(mail.to, &mail.subject, &body, &header_refs)
-        .await
-    {
-        Ok(()) => {
-            if let Some((debounce_subject, kind, _)) = &mail.debounce {
-                if let Err(err) = record_send(ctx.pool, debounce_subject, kind, mail.now).await {
-                    tracing::warn!(kind, error = %format!("{err:#}"), "mail send ledger insert failed");
-                }
-            }
-            SendOutcome::Sent
-        }
-        Err(err) => {
-            tracing::warn!(scope = mail.scope, to = mail.to, error = %err.to_string(), "mail send failed");
-            SendOutcome::Failed
-        }
-    }
 }
 
 /// The console account page's Email notifications section: where "Manage
@@ -894,6 +859,8 @@ pub async fn notify_deploy_failed(
             body,
             why: "You get this because deploy alerts are on for your account.",
             manage: None,
+            extra_headers: Vec::new(),
+            from: None,
             debounce: Some((app.id.clone(), KIND_DEPLOY_FAILED, DEPLOY_DEBOUNCE_MS)),
             now,
         },
@@ -957,6 +924,8 @@ pub async fn notify_quota(ctx: &Ctx<'_>, user_id: &str, used: u64, limit: u64, n
             body,
             why: "You get this because quota alerts are on for your account.",
             manage: None,
+            extra_headers: Vec::new(),
+            from: None,
             debounce: Some((user_id.to_string(), kind, since_midnight + 1)),
             now,
         },
@@ -1018,6 +987,8 @@ pub async fn notify_requests_cap(
             body,
             why: "You get this because quota alerts are on for your account.",
             manage: None,
+            extra_headers: Vec::new(),
+            from: None,
             debounce: Some((user_id.to_string(), KIND_REQUESTS_100, window)),
             now,
         },
@@ -1064,6 +1035,8 @@ pub async fn notify_storage_frozen(
             body,
             why: "You get this because quota alerts are on for your account.",
             manage: None,
+            extra_headers: Vec::new(),
+            from: None,
             debounce: Some((user_id.to_string(), KIND_STORAGE_FROZEN, QUOTA_DEBOUNCE_MS)),
             now,
         },
@@ -1099,17 +1072,23 @@ pub struct InactiveNotice<'a> {
     pub now: i64,
 }
 
+/// What one inactivity reminder did: the sweep stamps the bit on `Sent`
+/// and on `Suppressed` alike, so an opted-out owner never postpones the
+/// purge (which requires a delivered-or-suppressed reminder); only a
+/// `Failed` send leaves the bit unset for the next tick's retry.
+pub enum NoticeOutcome {
+    Sent,
+    Suppressed,
+    Failed,
+}
+
 /// Email the owner that `slug` will be deleted for inactivity in
 /// `notice.days_left` ("30 days", "7 days", "1 day"). The inactivity sweep
 /// calls this when a reminder mark is crossed; the sweep's
 /// `app.inactivity_notices` bit (not the `alert_send` ledger) records the
 /// send, so a crash between the send and the stamp only risks one duplicate.
-///
-/// Returns whether the mail went out: `false` when the account opted out of
-/// inactivity mails or the send failed (the sweep leaves the bit unset, so
-/// an opt-in or a working mailer retries on the next tick). Never raises: a
-/// dead mailer must not fail the sweep.
-pub async fn notify_inactivity(ctx: &Ctx<'_>, notice: &InactiveNotice<'_>) -> bool {
+/// Never raises: a dead mailer must not fail the sweep.
+pub async fn notify_inactivity(ctx: &Ctx<'_>, notice: &InactiveNotice<'_>) -> NoticeOutcome {
     let day = notice.now.div_euclid(86_400_000);
     let since_day = (notice.now - REMINDER_VISIT_WINDOW_MS).div_euclid(86_400_000);
     let visits: i64 = sqlx::query_scalar(
@@ -1138,24 +1117,28 @@ pub async fn notify_inactivity(ctx: &Ctx<'_>, notice: &InactiveNotice<'_>) -> bo
         deadline = mail_date(notice.deadline_ms),
         console = console_app_url(ctx.issuer, notice.slug, "overview"),
     );
-    matches!(
-        send_managed(
-            ctx,
-            ManagedMail {
-                to: notice.to,
-                user_id: Some(notice.owner_id),
-                scope: SCOPE_INACTIVITY,
-                subject,
-                body,
-                why: "You get this because inactivity reminders are on for your account.",
-                manage: None,
-                debounce: None,
-                now: notice.now,
-            },
-        )
-        .await,
-        SendOutcome::Sent
+    match send_managed(
+        ctx,
+        ManagedMail {
+            to: notice.to,
+            user_id: Some(notice.owner_id),
+            scope: SCOPE_INACTIVITY,
+            subject,
+            body,
+            why: "You get this because inactivity reminders are on for your account.",
+            manage: None,
+            extra_headers: Vec::new(),
+            from: None,
+            debounce: None,
+            now: notice.now,
+        },
     )
+    .await
+    {
+        SendOutcome::Sent => NoticeOutcome::Sent,
+        SendOutcome::Suppressed => NoticeOutcome::Suppressed,
+        SendOutcome::Failed => NoticeOutcome::Failed,
+    }
 }
 
 /// One app's spike verdict from its hosted error issues: which rule
@@ -1372,6 +1355,8 @@ pub async fn check_error_spikes(
                 body,
                 why: "You get this because error alerts are on for your account.",
                 manage: None,
+                extra_headers: Vec::new(),
+                from: None,
                 debounce: Some((app.id.clone(), KIND_ERROR_SPIKE, SPIKE_DEBOUNCE_MS)),
                 now,
             },
@@ -1737,6 +1722,7 @@ mod tests {
                 billing: true,
                 collaboration: true,
                 ops: true,
+                moderation: true,
             }
         );
 
@@ -1755,6 +1741,7 @@ mod tests {
                 billing: false,
                 collaboration: false,
                 ops: false,
+                moderation: false,
             }
         );
     }
@@ -2259,7 +2246,7 @@ mod tests {
             "links to errors: {mail}"
         );
         assert!(
-            mail.contains("Turn off error emails:"),
+            mail.contains("Turn off error spike emails:"),
             "error-spike unsubscribe travels in the mail: {mail}"
         );
         assert_eq!(spike_sends(&pool, "app1").await, 1);
@@ -2490,5 +2477,383 @@ mod tests {
         let mail = sent_to(&codes, "owner@example.com").expect("retry tick emails");
         assert!(mail.contains("Error spike on shop"), "{mail}");
         assert_eq!(spike_sends(&pool, "app1").await, 1);
+    }
+
+    // --- mail opt-out contract ---
+
+    const ISSUER: &str = "http://outer.localhost:8080";
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn all_scopes() -> Vec<&'static str> {
+        vec![
+            KIND_DEPLOY_FAILED,
+            KIND_ERROR_SPIKE,
+            SCOPE_QUOTA,
+            SCOPE_INACTIVITY,
+            SCOPE_BILLING,
+            SCOPE_COLLABORATION,
+            SCOPE_OPS,
+            SCOPE_MODERATION,
+        ]
+    }
+
+    async fn opt_out(pool: &SqlitePool, user_id: &str, scope: &str) {
+        apply_unsubscribe(pool, KEY, user_id, scope, 1_000)
+            .await
+            .unwrap();
+    }
+
+    /// Each scope suppresses exactly its own mail: opting out of one
+    /// scope leaves every other scope deliverable, for account and
+    /// address-hash opt-outs alike.
+    #[tokio::test]
+    async fn each_scope_suppresses_only_its_own_mail() {
+        for scope in all_scopes() {
+            let pool = test_pool().await;
+            seed_user(&pool, "u1", "owner@example.com").await;
+            opt_out(&pool, "u1", scope).await;
+            for other in all_scopes() {
+                let suppressed = mail_opted_out(&pool, KEY, Some("u1"), "owner@example.com", other)
+                    .await
+                    .unwrap();
+                assert_eq!(suppressed, other == scope, "opt-out {scope}: {other}");
+            }
+            // Same matrix through the address hash (pre-account opt-out).
+            let pool = test_pool().await;
+            let id = email_id(KEY, "ghost@example.com");
+            apply_unsubscribe_email(&pool, &id, scope, 1_000)
+                .await
+                .unwrap();
+            for other in all_scopes() {
+                let suppressed = mail_opted_out(&pool, KEY, None, "ghost@example.com", other)
+                    .await
+                    .unwrap();
+                assert_eq!(suppressed, other == scope, "hash opt-out {scope}: {other}");
+            }
+        }
+    }
+
+    /// End to end: an opted-out scope's mail is suppressed (footer, headers
+    /// and all) while a sibling scope still delivers with its footer.
+    #[tokio::test]
+    async fn opted_out_scope_suppresses_its_mail_only_end_to_end() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        let app = test_app("app1", "shop", "u1");
+        let ctx = ctx(&pool, &config.email, ISSUER);
+
+        notify_deploy_failed(&ctx, &app, Some("build"), Some("boom"), None, NOW).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("deploy mail delivers");
+        assert!(mail.contains("Turn off deploy failure emails"), "{mail}");
+        assert!(mail.contains("List-Unsubscribe:"), "{mail}");
+        assert!(
+            mail.contains("/console?t=account#email-notifications"),
+            "{mail}"
+        );
+
+        opt_out(&pool, "u1", KIND_DEPLOY_FAILED).await;
+        codes.lock().unwrap().clear();
+        notify_deploy_failed(&ctx, &app, Some("build"), Some("boom"), None, NOW).await;
+        assert_eq!(
+            sent_to(&codes, "owner@example.com"),
+            None,
+            "opted-out deploy mail is suppressed"
+        );
+
+        notify_quota(&ctx, "u1", 80, 100, NOW).await;
+        let mail = sent_to(&codes, "owner@example.com").expect("quota still delivers");
+        assert!(mail.contains("Turn off quota emails"), "{mail}");
+    }
+
+    /// Tokens already delivered keep working: the v1 shape (user id,
+    /// fixed scopes, `all`, `quota`) verifies and applies exactly as
+    /// before the new scopes existed.
+    #[tokio::test]
+    async fn v1_links_delivered_before_still_work() {
+        let pool = test_pool().await;
+        seed_user(&pool, "u1", "owner@example.com").await;
+        let (user_id, scope) =
+            verify_unsubscribe(KEY, &sign_unsubscribe(KEY, "u1", SCOPE_QUOTA)).unwrap();
+        assert_eq!((user_id.as_str(), scope.as_str()), ("u1", SCOPE_QUOTA));
+        opt_out(&pool, &user_id, &scope).await;
+        let prefs = get_prefs(&pool, "u1").await.unwrap();
+        assert!(!prefs.quota && prefs.deploy_failed && prefs.moderation);
+
+        let (user_id, scope) =
+            verify_unsubscribe(KEY, &sign_unsubscribe(KEY, "u1", SCOPE_ALL)).unwrap();
+        opt_out(&pool, &user_id, &scope).await;
+        assert_eq!(
+            get_prefs(&pool, "u1").await.unwrap(),
+            AlertPrefs {
+                deploy_failed: false,
+                error_spike: false,
+                quota: false,
+                inactivity: false,
+                billing: false,
+                collaboration: false,
+                ops: false,
+                moderation: false,
+            }
+        );
+    }
+
+    /// The address-hash flow for recipients without an account: sign,
+    /// verify, apply without login, idempotent, and still holding after
+    /// the address creates an account — until switched back on.
+    #[tokio::test]
+    async fn v2_flow_for_accountless_recipient() {
+        let pool = test_pool().await;
+        let token = sign_unsubscribe_email(KEY, "Ghost@Example.com", SCOPE_COLLABORATION);
+        assert!(!token.contains("ghost"), "no plaintext email in the token");
+        let target = verify_unsubscribe_any(KEY, &token).unwrap();
+        let hash = match target {
+            UnsubTarget::Email(hash, scope) => {
+                assert_eq!(scope, SCOPE_COLLABORATION);
+                hash
+            }
+            UnsubTarget::Account(_, _) => panic!("email token reads as an account token"),
+        };
+        assert_eq!(hash, email_id(KEY, "ghost@example.com"), "normalised");
+        for _ in 0..2 {
+            apply_unsubscribe_email(&pool, &hash, SCOPE_COLLABORATION, 1_000)
+                .await
+                .unwrap();
+        }
+        assert!(
+            mail_opted_out(&pool, KEY, None, "ghost@example.com", SCOPE_COLLABORATION)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !mail_opted_out(&pool, KEY, None, "ghost@example.com", SCOPE_BILLING)
+                .await
+                .unwrap()
+        );
+
+        // The address creates an account: the opt-out still holds.
+        seed_user(&pool, "u9", "ghost@example.com").await;
+        assert!(
+            mail_opted_out(
+                &pool,
+                KEY,
+                Some("u9"),
+                "ghost@example.com",
+                SCOPE_COLLABORATION
+            )
+            .await
+            .unwrap(),
+            "pre-account opt-out holds after signup"
+        );
+        // ... and the console shows it off until switched back on.
+        let prefs = effective_prefs(&pool, KEY, "u9", "ghost@example.com")
+            .await
+            .unwrap();
+        assert!(!prefs.collaboration && prefs.billing);
+        set_prefs(
+            &pool,
+            "u9",
+            &PrefsPatch {
+                collaboration: Some(true),
+                ..PrefsPatch::default()
+            },
+            2_000,
+        )
+        .await
+        .unwrap();
+        clear_email_optouts(
+            &pool,
+            KEY,
+            "ghost@example.com",
+            &PrefsPatch {
+                collaboration: Some(true),
+                ..PrefsPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !mail_opted_out(
+                &pool,
+                KEY,
+                Some("u9"),
+                "ghost@example.com",
+                SCOPE_COLLABORATION
+            )
+            .await
+            .unwrap(),
+            "switching back on lifts the hash opt-out"
+        );
+    }
+
+    /// Forged, wrong-key, unknown-scope and cross-scope tokens verify to
+    /// nothing, and `all` never rides a v2 token.
+    #[tokio::test]
+    async fn forged_and_cross_scope_tokens_refused() {
+        let good = sign_unsubscribe(KEY, "u1", SCOPE_BILLING);
+        let mut bad = good.clone();
+        bad.pop();
+        bad.push(if bad.ends_with('A') { 'B' } else { 'A' });
+        assert_eq!(verify_unsubscribe_any(KEY, &bad), None, "tampered tag");
+        assert_eq!(
+            verify_unsubscribe_any(b"wrong-key", &good),
+            None,
+            "wrong key"
+        );
+        assert_eq!(
+            verify_unsubscribe_any(KEY, "v1.eA.bogus.eA"),
+            None,
+            "unknown scope"
+        );
+        // Cross-scope: the scope string no longer matches the tag.
+        let parts: Vec<&str> = good.split('.').collect();
+        let crossed = format!("{}.{}.{}.{}", parts[0], parts[1], SCOPE_QUOTA, parts[3]);
+        assert_eq!(verify_unsubscribe_any(KEY, &crossed), None, "swapped scope");
+        // `all` on a v2 token refuses even with a valid tag shape.
+        let all_v2 = sign_unsubscribe_email(KEY, "ghost@example.com", SCOPE_ALL);
+        assert_eq!(
+            verify_unsubscribe_any(KEY, &all_v2),
+            None,
+            "v2 never carries all"
+        );
+        // Unknown garbage never verifies either side.
+        for token in ["", "v2", "v1...", "v2.a.b", "v2.a.b.c.d.e"] {
+            assert_eq!(verify_unsubscribe_any(KEY, token), None, "{token}");
+        }
+    }
+
+    /// The owner daily cap: five noisy mails across apps, then silence —
+    /// quota-style mail is exempt.
+    #[tokio::test]
+    async fn owner_daily_cap_suppresses_sixth_noisy_mail() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        for (i, (id, slug)) in [("app1", "shop"), ("app2", "blog")].into_iter().enumerate() {
+            let i = i as i64;
+            sqlx::query(
+                "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, last_activity_at, created_at) \
+                 VALUES (?1, ?2, 'u1', ?3, ?4, ?5, 0, 0)",
+            )
+            .bind(id)
+            .bind(slug)
+            .bind(10001 + i)
+            .bind(18101 + 10 * i)
+            .bind(18102 + 10 * i)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let ctx = ctx(&pool, &config.email, ISSUER);
+        let app1 = test_app("app1", "shop", "u1");
+        for i in 0..3 {
+            record_send(&pool, "app1", KIND_DEPLOY_FAILED, NOW + i)
+                .await
+                .unwrap();
+        }
+        for i in 0..2 {
+            record_send(&pool, "app2", KIND_ERROR_SPIKE, NOW + i)
+                .await
+                .unwrap();
+        }
+        assert!(owner_alert_cap_reached(&pool, "u1", NOW).await.unwrap());
+        codes.lock().unwrap().clear();
+        notify_deploy_failed(&ctx, &app1, Some("build"), Some("boom"), None, NOW).await;
+        assert_eq!(
+            sent_to(&codes, "owner@example.com"),
+            None,
+            "sixth noisy mail suppressed"
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM alert_send WHERE kind = 'deploy_failed'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 3, "suppressed mail records nothing");
+
+        // One send on the other app: the cap has room and this app's
+        // debounce is open, so the mail goes out.
+        sqlx::query("DELETE FROM alert_send")
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_send(&pool, "app2", KIND_DEPLOY_FAILED, NOW)
+            .await
+            .unwrap();
+        assert!(!owner_alert_cap_reached(&pool, "u1", NOW).await.unwrap());
+        notify_deploy_failed(&ctx, &app1, Some("build"), Some("boom"), None, NOW).await;
+        assert!(
+            sent_to(&codes, "owner@example.com").is_some(),
+            "under the cap delivers"
+        );
+    }
+
+    /// Ledger pruning drops only rows older than the longest window, so a
+    /// live debounce survives the sweep.
+    #[tokio::test]
+    async fn prune_keeps_live_windows_drops_old_rows() {
+        let pool = test_pool().await;
+        let old = NOW - 46 * 24 * 3_600_000;
+        record_send(&pool, "app1", KIND_DEPLOY_FAILED, old)
+            .await
+            .unwrap();
+        record_send(&pool, "app1", KIND_DEPLOY_FAILED, NOW - 3_000_000)
+            .await
+            .unwrap();
+        assert_eq!(prune_alert_ledger(&pool, NOW).await.unwrap(), 1);
+        assert!(
+            !should_send(&pool, "app1", KIND_DEPLOY_FAILED, NOW, DEPLOY_DEBOUNCE_MS)
+                .await
+                .unwrap(),
+            "the live debounce row survives pruning"
+        );
+        assert!(
+            should_send(
+                &pool,
+                "app1",
+                KIND_DEPLOY_FAILED,
+                NOW + DEPLOY_DEBOUNCE_MS,
+                1
+            )
+            .await
+            .unwrap(),
+            "the old row is gone"
+        );
+    }
+
+    /// Moderation mail carries its own scope: opting out stops it and
+    /// nothing else.
+    #[tokio::test]
+    async fn moderation_opt_out_suppresses_only_moderation_mail() {
+        let pool = test_pool().await;
+        let (config, _) = test_config();
+        seed_user(&pool, "u1", "owner@example.com").await;
+        let ctx = ctx(&pool, &config.email, ISSUER);
+        let managed = |scope: &'static str| ManagedMail {
+            to: "owner@example.com",
+            user_id: Some("u1"),
+            scope,
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            why: "w",
+            manage: None,
+            extra_headers: Vec::new(),
+            from: None,
+            debounce: None,
+            now: NOW,
+        };
+        assert!(matches!(
+            send_managed(&ctx, managed(SCOPE_MODERATION)).await,
+            SendOutcome::Sent
+        ));
+        opt_out(&pool, "u1", SCOPE_MODERATION).await;
+        assert!(matches!(
+            send_managed(&ctx, managed(SCOPE_MODERATION)).await,
+            SendOutcome::Suppressed
+        ));
+        assert!(matches!(
+            send_managed(&ctx, managed(KIND_DEPLOY_FAILED)).await,
+            SendOutcome::Sent
+        ));
     }
 }

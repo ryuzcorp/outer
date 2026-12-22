@@ -152,6 +152,8 @@ pub async fn run_downgrade_retention(
                     body: text,
                     why: "You get this because billing notices are on for your account.",
                     manage: None,
+                    extra_headers: Vec::new(),
+                    from: None,
                     debounce: None,
                     now: now_secs * 1000,
                 },

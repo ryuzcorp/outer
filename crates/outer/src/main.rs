@@ -1149,17 +1149,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             // outages (429 included), Jev outages, suspensions and deep
             // deploy queues, mailed to OUTER_ADMIN_EMAILS at most once per
             // alert key per 24 hours. Five minutes, like the owner sweep.
-            outer::ops_alerts::spawn_ops_sweep(
-                sweep_pool.clone(),
-                sweep_ops_sync,
-                sweep_email.clone(),
-                sweep_ops_admins,
-                sweep_ops_cfg,
-                sweep_data_dir.clone(),
-                sweep_issuer.clone(),
-                sweep_unsub.clone(),
-                std::time::Duration::from_secs(300),
-            );
+            outer::ops_alerts::spawn_ops_sweep(outer::ops_alerts::OpsSweep {
+                pool: sweep_pool.clone(),
+                sync: sweep_ops_sync,
+                sender: sweep_email.clone(),
+                admins: sweep_ops_admins,
+                cfg: sweep_ops_cfg,
+                data_dir: sweep_data_dir.clone(),
+                issuer: sweep_issuer.clone(),
+                key: sweep_unsub.clone(),
+                every: std::time::Duration::from_secs(300),
+            });
         });
     }
     // The drain flag refuses new deploys from here on: the shutdown path

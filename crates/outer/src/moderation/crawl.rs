@@ -1913,8 +1913,8 @@ pub async fn apply_effects(deps: &EffectDeps, app: &App, effects: &CrawlEffects)
     ) else {
         return;
     };
-    // Safety notices carry no narrower scope: the footer and one-click link
-    // stop all mail, and the why-line says so plainly.
+    // Safety notices carry the moderation scope: their own toggle, footer
+    // and one-click link.
     let ctx = crate::alerts::Ctx {
         pool: &deps.pool,
         sender: &deps.sender,
@@ -1926,16 +1926,14 @@ pub async fn apply_effects(deps: &EffectDeps, app: &App, effects: &CrawlEffects)
         crate::alerts::ManagedMail {
             to,
             user_id: Some(&app.owner_id),
-            scope: crate::alerts::SCOPE_ALL,
+            scope: crate::alerts::SCOPE_MODERATION,
             subject: subject.clone(),
             body: body.clone(),
-            why: "You get this because Outer's review flagged your app; this link stops all Outer mail, including safety notices.",
+            why: "You get this because moderation notices are on for your account.",
             manage: None,
-            debounce: Some((
-                app.id.clone(),
-                kind.ledger_kind(),
-                24 * 3_600_000,
-            )),
+            extra_headers: Vec::new(),
+            from: None,
+            debounce: Some((app.id.clone(), kind.ledger_kind(), 24 * 3_600_000)),
             now: crate::apps::now_ms(),
         },
     )

@@ -247,9 +247,8 @@ impl EmailSender {
 
     /// Send one sign-in code. The code itself goes in the body; failures
     /// name the reason, never the token. The test sender captures the bare
-    /// code (existing sign-in tests verify with it), while
-    /// [`send_text_no_optout`](Self::send_text_no_optout) captures subject
-    /// plus body.
+    /// code (existing sign-in tests verify with it), while the managed
+    /// path captures subject plus body.
     pub async fn send_code(&self, to: &str, code: &str) -> Result<(), EmailError> {
         let subject = format!("Your Outer sign-in code is {code}");
         let text = format!(
@@ -272,90 +271,124 @@ impl EmailSender {
         }
     }
 
-    /// Raw send without opt-out handling: only for the auth exception
-    /// (sign-in codes, which the recipient just asked for) and for tests.
-    /// Every other mail MUST go through
-    /// [`crate::alerts::send_managed`], which checks the opt-out, appends
-    /// the footer and sets the `List-Unsubscribe` headers. Same transport,
-    /// same failure contract as [`send_code`].
-    pub async fn send_text_no_optout(
+    /// The only non-auth send path: one managed mail. The opt-out is
+    /// checked first, then the footer with the one-click link is appended
+    /// and the `List-Unsubscribe` (+ RFC 8058 one-click
+    /// `List-Unsubscribe-Post`) headers are set. There is deliberately no
+    /// lower-level send on this type: a new mail cannot forget the
+    /// opt-out, because the transport (`post`/`post_from`, private) is
+    /// unreachable except through here and [`send_code`].
+    pub(crate) async fn send_managed(
         &self,
-        to: &str,
-        subject: &str,
-        text: &str,
-    ) -> Result<(), EmailError> {
-        self.send_text_with_headers_no_optout(to, subject, text, &[])
-            .await
-    }
-
-    /// [`send_text_with_headers_no_optout`](Self::send_text_with_headers_no_optout)
-    /// with an explicit sender identity (app notify emails). Same transport
-    /// and failure contract; the caller owns the `From` display name. The
-    /// test capture keys the stored message by recipient, like the
-    /// default-identity path. Only for managed sends that already handled
-    /// opt-out, footer and headers themselves (see
-    /// [`crate::notify::send_all`]).
-    pub async fn send_text_from_no_optout(
-        &self,
-        from: &EmailFrom,
-        to: &str,
-        subject: &str,
-        text: &str,
-        headers: &[(&str, String)],
-    ) -> Result<(), EmailError> {
-        match self {
-            Self::Noite { .. } => self.post_from(from, to, subject, text, headers).await,
-            Self::Log => {
-                tracing::info!(from = %from.address, email = %to, subject = %subject, "outbound email (localhost log sender)");
-                Ok(())
+        pool: &sqlx::SqlitePool,
+        key: &[u8],
+        issuer: &str,
+        mail: crate::alerts::ManagedMail<'_>,
+    ) -> crate::alerts::SendOutcome {
+        use crate::alerts::{
+            mail_opted_out, manage_url, record_send, scope_label, should_send, sign_unsubscribe,
+            sign_unsubscribe_email, unsubscribe_url, SendOutcome,
+        };
+        let suppressed = match mail_opted_out(pool, key, mail.user_id, mail.to, mail.scope).await {
+            Ok(suppressed) => suppressed,
+            Err(err) => {
+                tracing::warn!(scope = mail.scope, error = %format!("{err:#}"), "mail opt-out lookup failed");
+                return SendOutcome::Failed;
             }
-            #[cfg(test)]
-            Self::Capture { codes } => {
-                let mut stored = format!("{subject}\n\n{text}");
-                for (name, value) in headers {
-                    stored.push_str(&format!("\n{name}: {value}"));
+        };
+        if suppressed {
+            tracing::info!(
+                scope = mail.scope,
+                to = mail.to,
+                "mail suppressed by opt-out"
+            );
+            return SendOutcome::Suppressed;
+        }
+        if let Some((debounce_subject, kind, window_ms)) = &mail.debounce {
+            match should_send(pool, debounce_subject, kind, mail.now, *window_ms).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::info!(
+                        scope = mail.scope,
+                        kind,
+                        to = mail.to,
+                        "mail suppressed by debounce"
+                    );
+                    return SendOutcome::Suppressed;
                 }
-                codes.lock().unwrap().insert(to.to_string(), stored);
-                Ok(())
+                Err(err) => {
+                    tracing::warn!(kind, error = %format!("{err:#}"), "mail debounce lookup failed");
+                    return SendOutcome::Failed;
+                }
             }
         }
-    }
-
-    /// [`send_text_no_optout`](Self::send_text_no_optout) plus extra RFC
-    /// headers. The instance route allowlists the names (used for
-    /// `List-Unsubscribe` / `List-Unsubscribe-Post` on alert emails); the
-    /// test capture and localhost log senders record them in the stored
-    /// text. Only for managed sends (see [`crate::alerts::send_managed`]).
-    pub async fn send_text_with_headers_no_optout(
-        &self,
-        to: &str,
-        subject: &str,
-        text: &str,
-        headers: &[(&str, String)],
-    ) -> Result<(), EmailError> {
-        match self {
-            Self::Noite { from, .. } => {
-                self.post_from(&from.clone(), to, subject, text, headers)
-                    .await
-            }
+        let token = match mail.user_id {
+            Some(user_id) => sign_unsubscribe(key, user_id, mail.scope),
+            None => sign_unsubscribe_email(key, mail.to, mail.scope),
+        };
+        let unsub = unsubscribe_url(issuer, &token);
+        let manage = mail.manage.unwrap_or_else(|| manage_url(issuer));
+        let body = format!(
+            "{body}\n\n---\n{why}\nTurn off {label} emails:\n{unsub}\n\
+             Manage all email alerts:\n{manage}\n",
+            body = mail.body,
+            why = mail.why,
+            label = scope_label(mail.scope),
+            unsub = unsub,
+            manage = manage,
+        );
+        let mut headers: Vec<(String, String)> = vec![
+            ("List-Unsubscribe".to_string(), format!("<{unsub}>")),
+            (
+                "List-Unsubscribe-Post".to_string(),
+                "List-Unsubscribe=One-Click".to_string(),
+            ),
+        ];
+        headers.extend(mail.extra_headers);
+        let header_refs: Vec<(&str, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect();
+        let sent = match self {
+            Self::Noite { .. } => match &mail.from {
+                Some(from) => {
+                    self.post_from(from, mail.to, &mail.subject, &body, &header_refs)
+                        .await
+                }
+                None => self.post(mail.to, &mail.subject, &body, &header_refs).await,
+            },
             Self::Log => {
-                tracing::info!(email = %to, subject = %subject, "outbound email (localhost log sender)");
+                tracing::info!(email = %mail.to, subject = %mail.subject.as_str(), "outbound email (localhost log sender)");
                 Ok(())
             }
             #[cfg(test)]
             Self::Capture { codes } => {
-                let mut stored = format!("{subject}\n\n{text}");
-                for (name, value) in headers {
+                let mut stored = format!("{}\n\n{body}", mail.subject);
+                for (name, value) in &header_refs {
                     stored.push_str(&format!("\n{name}: {value}"));
                 }
-                codes.lock().unwrap().insert(to.to_string(), stored);
+                codes.lock().unwrap().insert(mail.to.to_string(), stored);
                 Ok(())
+            }
+        };
+        match sent {
+            Ok(()) => {
+                if let Some((debounce_subject, kind, _)) = &mail.debounce {
+                    if let Err(err) = record_send(pool, debounce_subject, kind, mail.now).await {
+                        tracing::warn!(kind, error = %format!("{err:#}"), "mail send ledger insert failed");
+                    }
+                }
+                SendOutcome::Sent
+            }
+            Err(err) => {
+                tracing::warn!(scope = mail.scope, to = mail.to, error = %err.to_string(), "mail send failed");
+                SendOutcome::Failed
             }
         }
     }
 
     /// The Noite instance-mail POST behind [`send_code`](Self::send_code)
-    /// and the raw sends. Extra headers travel as the `headers` object the
+    /// and [`send_managed`](Self::send_managed). Extra headers travel as the `headers` object the
     /// route allowlists for list management (`List-Unsubscribe`,
     /// `List-Unsubscribe-Post`) and the per-app tag (`X-Outer-App`).
     async fn post(
@@ -745,10 +778,7 @@ mod tests {
         let fake = fake_noite().await;
         let pool = crate::auth::test_support::test_pool().await;
         let sender = noite_sender(&fake.base).with_budget(pool.clone());
-        sender
-            .send_text_no_optout("ana@example.com", "s", "b")
-            .await
-            .unwrap();
+        sender.send_code("ana@example.com", "123456").await.unwrap();
         let month = month_key(crate::auth::now_ms());
         assert_eq!(sent_in_month(&pool, &month).await, 1);
         assert_eq!(fake.seen.lock().unwrap().len(), 1);
@@ -761,7 +791,7 @@ mod tests {
             .await
             .unwrap();
         let err = sender
-            .send_text_no_optout("bob@example.com", "s", "b")
+            .send_code("bob@example.com", "123456")
             .await
             .expect_err("the capped month refuses");
         let msg = err.to_string();
@@ -778,7 +808,7 @@ mod tests {
         assert_eq!(sent_in_month(&pool, &month).await, EMAIL_MONTHLY_CAP);
         // The localhost log sender is unwired and stays unlimited.
         EmailSender::Log
-            .send_text_no_optout("x@example.com", "s", "b")
+            .send_code("x@example.com", "123456")
             .await
             .unwrap();
     }

@@ -380,6 +380,7 @@ export interface AlertPrefs {
   billing: boolean;
   collaboration: boolean;
   ops: boolean;
+  moderation: boolean;
 }
 
 export interface AccountSummary {

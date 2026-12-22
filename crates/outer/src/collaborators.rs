@@ -257,11 +257,13 @@ async fn finish_invite(
     // small daily cap per recipient address across all apps and inviters.
     let id = crate::alerts::email_id(mail.key, email);
     let pair_subject = format!("invite:{}:{id}", app.id);
+    // Fail closed: when the cap cannot be read, the mail is skipped (the
+    // invite still stands). An anti-spam bound must not fail open.
     let capped = match invite_cap_reached(pool, &id, now).await {
         Ok(capped) => capped,
         Err(err) => {
-            tracing::warn!(app = %app.slug, email = %email, error = %format!("{err:#}"), "invite cap lookup failed");
-            false
+            tracing::warn!(app = %app.slug, email = %email, error = %format!("{err:#}"), "invite cap lookup failed; mail skipped");
+            true
         }
     };
     if capped {
@@ -283,6 +285,8 @@ async fn finish_invite(
                 body: text,
                 why: "You get this because someone added you to an app on Outer.",
                 manage: None,
+                extra_headers: Vec::new(),
+                from: None,
                 debounce: Some((
                     pair_subject,
                     crate::alerts::KIND_COLLAB_INVITE,
@@ -588,6 +592,180 @@ mod tests {
             .unwrap(),
             Some(Role::Collaborator),
             "an expired ban restores access"
+        );
+    }
+
+    fn invite_mail<'a>(sender: &'a EmailSender) -> InviteMail<'a> {
+        InviteMail {
+            sender,
+            issuer: "https://outer.now",
+            key: b"test-unsub-key",
+            mcp_url: "https://outer.now",
+        }
+    }
+
+    fn capture_sender() -> (
+        EmailSender,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    ) {
+        let codes = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        (
+            EmailSender::Capture {
+                codes: codes.clone(),
+            },
+            codes,
+        )
+    }
+
+    async fn invite_ledger_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM alert_send WHERE kind = 'collab_invite'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Adding then removing someone repeatedly mails once per day: the
+    /// row still stands on every re-invite, and the inviter is never told
+    /// the mail was skipped.
+    #[tokio::test]
+    async fn repeated_invites_mail_once_per_day_but_row_stands() {
+        let (_dir, pool, app, _) = setup().await;
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'owner'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (sender, codes) = capture_sender();
+        let mail = invite_mail(&sender);
+
+        let c1 = add(
+            &pool,
+            &mail,
+            &app,
+            "owner@example.com",
+            "friend@example.com",
+        )
+        .await
+        .unwrap();
+        assert!(!c1.joined, "unknown address links nothing yet");
+        let first = codes
+            .lock()
+            .unwrap()
+            .get("friend@example.com")
+            .cloned()
+            .expect("first invite mails");
+        assert!(first.contains("You've been added to shop"), "{first}");
+        assert!(first.contains("List-Unsubscribe:"), "{first}");
+        assert!(first.contains("List-Unsubscribe-Post:"), "{first}");
+        assert!(
+            first.contains("/console/alerts/unsubscribe?token="),
+            "{first}"
+        );
+        assert_eq!(invite_ledger_count(&pool).await, 2);
+
+        // Remove and re-invite inside the day: Ok (the invite stands), no
+        // second mail, no new ledger rows.
+        assert!(remove(&pool, "app1", "friend@example.com").await.unwrap());
+        let c2 = add(
+            &pool,
+            &mail,
+            &app,
+            "owner@example.com",
+            "friend@example.com",
+        )
+        .await
+        .unwrap();
+        assert!(!c2.joined);
+        assert!(
+            list(&pool, "app1")
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.email == "friend@example.com"),
+            "the re-invite row stands"
+        );
+        assert_eq!(invite_ledger_count(&pool).await, 2, "no second mail");
+    }
+
+    /// The per-address daily cap spans apps and inviters: with five
+    /// delivered invite mails in the last day, the next invite still
+    /// lands but stays silent.
+    #[tokio::test]
+    async fn invite_daily_cap_suppresses_but_keeps_the_row() {
+        let (_dir, pool, app, _) = setup().await;
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'owner'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (sender, codes) = capture_sender();
+        let mail = invite_mail(&sender);
+        let now = crate::auth::now_ms();
+        let id = crate::alerts::email_id(b"test-unsub-key", "capped@example.com");
+        for i in 0..5 {
+            crate::alerts::record_send(
+                &pool,
+                &id,
+                crate::alerts::KIND_COLLAB_INVITE,
+                now - i * 3_600_000,
+            )
+            .await
+            .unwrap();
+        }
+        let c = add(
+            &pool,
+            &mail,
+            &app,
+            "owner@example.com",
+            "capped@example.com",
+        )
+        .await
+        .expect("the invite stands past the cap");
+        assert!(!c.joined);
+        assert!(list(&pool, "app1")
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.email == "capped@example.com"));
+        assert_eq!(
+            codes.lock().unwrap().get("capped@example.com"),
+            None,
+            "capped invite stays silent"
+        );
+        assert_eq!(invite_ledger_count(&pool).await, 5);
+    }
+
+    /// Fail closed: when the cap ledger cannot be read, the mail is
+    /// skipped and the invite still lands.
+    #[tokio::test]
+    async fn invite_cap_lookup_failure_skips_mail_keeps_row() {
+        let (_dir, pool, app, _) = setup().await;
+        sqlx::query("UPDATE user SET plan = 'pro' WHERE id = 'owner'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE alert_send")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (sender, codes) = capture_sender();
+        let mail = invite_mail(&sender);
+        add(
+            &pool,
+            &mail,
+            &app,
+            "owner@example.com",
+            "unlucky@example.com",
+        )
+        .await
+        .expect("the invite stands when the ledger is down");
+        assert!(list(&pool, "app1")
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.email == "unlucky@example.com"));
+        assert_eq!(
+            codes.lock().unwrap().get("unlucky@example.com"),
+            None,
+            "no mail without a readable cap"
         );
     }
 }

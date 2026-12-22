@@ -119,6 +119,7 @@ async fn api_account(State(state): State<crate::http::AppState>, headers: Header
                     "billing": prefs.billing,
                     "collaboration": prefs.collaboration,
                     "ops": prefs.ops,
+                    "moderation": prefs.moderation,
                 },
                 "is_admin": crate::auth::is_admin(&mcp.auth.config, &summary.email),
                 "resets_at": summary.resets_at,
@@ -517,6 +518,7 @@ struct PrefsBody {
     billing: Option<bool>,
     collaboration: Option<bool>,
     ops: Option<bool>,
+    moderation: Option<bool>,
     /// When true, turn every toggle off at once (other fields ignored).
     all_off: Option<bool>,
 }
@@ -545,11 +547,12 @@ async fn api_update_prefs(
         && body.billing.is_none()
         && body.collaboration.is_none()
         && body.ops.is_none()
+        && body.moderation.is_none()
         && body.all_off != Some(true)
     {
         return err_json(AccountError::invalid_argument(
             "no toggles provided".to_string(),
-            "Pass at least one of deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, or all_off.".to_string(),
+            "Pass at least one of deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, moderation, or all_off.".to_string(),
         ));
     }
     // Non-admins cannot flip the operator toggle through this endpoint; the
@@ -569,6 +572,7 @@ async fn api_update_prefs(
             billing: Some(false),
             collaboration: Some(false),
             ops: Some(false),
+            moderation: Some(false),
         }
     } else {
         crate::alerts::PrefsPatch {
@@ -579,6 +583,7 @@ async fn api_update_prefs(
             billing: body.billing,
             collaboration: body.collaboration,
             ops: body.ops,
+            moderation: body.moderation,
         }
     };
     let result: Result<serde_json::Value, AccountError> = async {
@@ -600,6 +605,7 @@ async fn api_update_prefs(
             "billing": prefs.billing,
             "collaboration": prefs.collaboration,
             "ops": prefs.ops,
+            "moderation": prefs.moderation,
         }))
     }
     .await;
@@ -609,8 +615,8 @@ async fn api_update_prefs(
         &account.id,
         "update_alert_prefs",
         &format!(
-            "update_alert_prefs deploy_failed={:?} error_spike={:?} quota={:?} inactivity={:?} billing={:?} collaboration={:?} ops={:?} all_off={:?}",
-            body.deploy_failed, body.error_spike, body.quota, body.inactivity, body.billing, body.collaboration, body.ops, body.all_off
+            "update_alert_prefs deploy_failed={:?} error_spike={:?} quota={:?} inactivity={:?} billing={:?} collaboration={:?} ops={:?} moderation={:?} all_off={:?}",
+            body.deploy_failed, body.error_spike, body.quota, body.inactivity, body.billing, body.collaboration, body.ops, body.moderation, body.all_off
         ),
         outcome,
         error_code,
@@ -642,12 +648,17 @@ async fn manage_for_scope(pool: &sqlx::SqlitePool, issuer: &str, scope: &str) ->
     crate::alerts::manage_url(issuer)
 }
 
-/// The confirm-page sentence for `scope`. The billing scope says plainly
-/// that payment and deletion warnings stop.
+/// The confirm-page sentence for `scope`. Billing and moderation say
+/// plainly what stops.
 fn confirm_sentence(scope: &str) -> String {
     if scope == crate::alerts::SCOPE_BILLING {
         "Click below to stop getting billing emails from Outer. \
          Payment failure, Pro ending and app deletion warnings will stop. \
+         Change your mind anytime in the console under Account."
+            .to_string()
+    } else if scope == crate::alerts::SCOPE_MODERATION {
+        "Click below to stop getting moderation emails from Outer. \
+         Hold and suspension notices about your apps will stop. \
          Change your mind anytime in the console under Account."
             .to_string()
     } else {
@@ -1858,9 +1869,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body["alerts"],
-            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": true, "inactivity": true}),
+            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": true, "inactivity": true, "billing": true, "collaboration": true, "ops": true, "moderation": true}),
             "no row means all on"
         );
+        assert_eq!(body["is_admin"], false);
 
         // An empty patch is a no-op refusal, not a silent success.
         let (status, body, _) = send(
@@ -1890,7 +1902,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": false, "inactivity": true})
+            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": false, "inactivity": true, "billing": true, "collaboration": true, "ops": true, "moderation": true})
         );
         let (status, body, _) = send(&app, get("/api/console/account", Some(&cookie), true)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2009,5 +2021,181 @@ mod tests {
         );
         let prefs = crate::alerts::get_prefs(&pool, &id).await.unwrap();
         assert!(!prefs.deploy_failed && prefs.error_spike && prefs.quota);
+    }
+
+    /// A v2 (accountless) token: GET confirms without changing state, POST
+    /// applies without login, and the console shows the opt-out until the
+    /// switch goes back on.
+    #[tokio::test]
+    async fn email_unsubscribe_v2_applies_without_an_account() {
+        let (app, pool) = setup().await;
+        let key = b"outer-test-unsub-key".to_vec();
+        let token = crate::alerts::sign_unsubscribe_email(
+            &key,
+            "ghost@example.com",
+            crate::alerts::SCOPE_COLLABORATION,
+        );
+
+        // Link scanners prefetch: GET renders the form and inserts nothing.
+        let (status, html) = unsubscribe_body(&app, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Confirm unsubscribe"), "{html}");
+        assert!(html.contains("collaboration emails"), "{html}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM email_optout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "GET changes nothing");
+
+        // One click applies, twice is fine.
+        for form in [
+            format!("token={token}"),
+            "List-Unsubscribe=One-Click".to_string(),
+        ] {
+            let (status, html) = unsubscribe_post(&app, &token, &form).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                html.contains("You will no longer get collaboration emails"),
+                "{html}"
+            );
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM email_optout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "one idempotent row");
+    }
+
+    /// The address signs up later: the console shows the mail-link
+    /// opt-out as off, and flipping the switch back on lifts it.
+    #[tokio::test]
+    async fn pre_account_opt_out_shows_in_console_and_lifts() {
+        let (app, pool) = setup().await;
+        let key = b"outer-test-unsub-key".to_vec();
+        let id = account(&pool, "cara@example.com").await;
+        let cookie = session_cookie(&pool, &id).await;
+        let hash = crate::alerts::email_id(&key, "cara@example.com");
+        crate::alerts::apply_unsubscribe_email(&pool, &hash, crate::alerts::SCOPE_BILLING, 1_000)
+            .await
+            .unwrap();
+
+        let (status, body, _) = send(&app, get("/api/console/account", Some(&cookie), true)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["alerts"]["billing"], false, "hash opt-out shows off");
+        assert_eq!(body["alerts"]["quota"], true);
+
+        // Switching back on lifts the hash row too.
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/alerts/prefs",
+                Some(&cookie),
+                true,
+                serde_json::json!({"billing": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["billing"], true);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM email_optout")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "re-enable clears the hash row");
+    }
+
+    /// Billing and moderation confirm pages say plainly what stops.
+    #[tokio::test]
+    async fn unsubscribe_confirm_names_what_stops() {
+        let (app, pool) = setup().await;
+        let id = account(&pool, "dan@example.com").await;
+        let key = b"outer-test-unsub-key".to_vec();
+
+        let token = crate::alerts::sign_unsubscribe(&key, &id, crate::alerts::SCOPE_BILLING);
+        let (status, html) = unsubscribe_body(&app, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Payment failure"), "{html}");
+        assert!(html.contains("deletion warnings will stop"), "{html}");
+
+        let token = crate::alerts::sign_unsubscribe(&key, &id, crate::alerts::SCOPE_MODERATION);
+        let (status, html) = unsubscribe_body(&app, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Hold and suspension notices"), "{html}");
+
+        let (status, html) = unsubscribe_post(&app, &token, &format!("token={token}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("You will no longer get moderation emails"),
+            "{html}"
+        );
+        let prefs = crate::alerts::get_prefs(&pool, &id).await.unwrap();
+        assert!(!prefs.moderation && prefs.billing);
+    }
+
+    /// `all_off` clears every toggle including moderation, and the
+    /// operator toggle stays admin-gated.
+    #[tokio::test]
+    async fn prefs_all_off_and_ops_admin_gate() {
+        let (app, pool) = setup().await;
+        let id = account(&pool, "erin@example.com").await;
+        let cookie = session_cookie(&pool, &id).await;
+
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/alerts/prefs",
+                Some(&cookie),
+                true,
+                serde_json::json!({"all_off": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for toggle in [
+            "deploy_failed",
+            "error_spike",
+            "quota",
+            "inactivity",
+            "billing",
+            "collaboration",
+            "ops",
+            "moderation",
+        ] {
+            assert_eq!(body[toggle], false, "{toggle}");
+        }
+
+        // Non-admins cannot flip the operator toggle.
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/alerts/prefs",
+                Some(&cookie),
+                true,
+                serde_json::json!({"ops": true}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["user_message"].is_string());
+
+        // The test-config admin can.
+        let admin_id = account(&pool, "owner@example.com").await;
+        let admin_cookie = session_cookie(&pool, &admin_id).await;
+        let (status, body, _) = send(
+            &app,
+            post(
+                "/api/console/alerts/prefs",
+                Some(&admin_cookie),
+                true,
+                serde_json::json!({"ops": false}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ops"], false);
+        let (status, body, _) =
+            send(&app, get("/api/console/account", Some(&admin_cookie), true)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["is_admin"], true);
     }
 }

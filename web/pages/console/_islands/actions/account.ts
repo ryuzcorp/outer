@@ -33,13 +33,13 @@ export interface SignedOutOthers {
   kept: 1;
 }
 
- export interface DeletedAccount {
-   deleted: true;
-   email: string;
-   deleted_apps: string[];
+export interface DeletedAccount {
+  deleted: true;
+  email: string;
+  deleted_apps: string[];
   transferred_apps: { slug: string; heir_email: string }[];
-   signed_out_sessions: number;
- }
+  signed_out_sessions: number;
+}
 
 function idSchema(description: string): object {
   return {
@@ -73,10 +73,7 @@ export const revokeConnection: ConsoleAction<{ id: string }, Revoked> = {
   consequential: true,
   untrusted: false,
   run(input: { id: string }): Promise<Revoked> {
-    return apiPost<Revoked>(
-      `/api/console/connections/${encodeURIComponent(input.id)}/revoke`,
-      {},
-    );
+    return apiPost<Revoked>(`/api/console/connections/${encodeURIComponent(input.id)}/revoke`, {});
   },
 };
 
@@ -119,8 +116,7 @@ export const createApiKey: ConsoleAction<{ name?: string }, CreatedKey> = {
 export const revokeApiKey: ConsoleAction<{ prefix: string }, Revoked> = {
   name: "revoke_api_key",
   title: "Revoke API key",
-  description:
-    "Revoke an API key by its prefix. The console's own web session is unaffected.",
+  description: "Revoke an API key by its prefix. The console's own web session is unaffected.",
   inputSchema: {
     type: "object",
     properties: {
@@ -165,17 +161,14 @@ export const signOutOthers: ConsoleAction<void, SignedOutOthers> = {
   consequential: true,
   untrusted: false,
   run(_input: void): Promise<SignedOutOthers> {
-    return apiPost<SignedOutOthers>(
-      "/api/console/sessions/sign-out-others",
-      {},
-    );
+    return apiPost<SignedOutOthers>("/api/console/sessions/sign-out-others", {});
   },
 };
 
- export const deleteAccount: ConsoleAction<{ confirm: string }, DeletedAccount> = {
-   name: "delete_account",
-   title: "Delete account",
-   description:
+export const deleteAccount: ConsoleAction<{ confirm: string }, DeletedAccount> = {
+  name: "delete_account",
+  title: "Delete account",
+  description:
     "Delete this account: pass confirm equal to the account email. Apps with no collaborator are deleted; an app with a collaborator passes to its oldest collaborator with an active account instead. Apps the account only collaborates on stay with their owners. Signs every session out. Irreversible.",
   inputSchema: {
     type: "object",
@@ -204,7 +197,7 @@ export const updateAlertPrefs: ConsoleAction<
   name: "update_alert_prefs",
   title: "Update email notification prefs",
   description:
-    "Flip this account's email notification toggles (deploy failures, error spikes, quota thresholds, inactivity reminders, billing, collaboration, operator). Pass only the toggles to change; the rest stay as they are. Pass all_off to turn everything off at once. Returns the effective toggles.",
+    "Flip this account's email notification toggles (deploy failures, error spikes, quota thresholds, inactivity reminders, billing, collaboration, operator, moderation). Pass only the toggles to change; the rest stay as they are. Pass all_off to turn everything off at once. Returns the effective toggles.",
   inputSchema: {
     type: "object",
     properties: {
@@ -222,7 +215,8 @@ export const updateAlertPrefs: ConsoleAction<
       },
       inactivity: {
         type: "boolean",
-        description: "Email the account 30, 7, and 1 day before a Free app is deleted for inactivity.",
+        description:
+          "Email the account 30, 7, and 1 day before a Free app is deleted for inactivity.",
       },
       billing: {
         type: "boolean",
@@ -237,6 +231,11 @@ export const updateAlertPrefs: ConsoleAction<
       ops: {
         type: "boolean",
         description: "Email Outer platform alerts. Admins only.",
+      },
+      moderation: {
+        type: "boolean",
+        description:
+          "Email the account when Outer's review holds, suspends, or lifts the hold on one of their apps.",
       },
       all_off: {
         type: "boolean",

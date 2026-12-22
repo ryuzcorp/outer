@@ -247,17 +247,17 @@ async fn post_notify(
         &mcp.apps_domain,
         &notify::console_url(&mcp.auth.config.issuer, &app.slug),
     );
-    let sent = notify::send_all(
-        &mcp.pool,
-        &mcp.unsub_key,
-        &mcp.auth.config.issuer,
-        &mcp.auth.config.email,
-        &from,
-        &app,
-        &recipients,
-        &parsed.subject,
-        &text,
-    )
+    let sent = notify::send_all(&notify::SendAll {
+        pool: &mcp.pool,
+        key: &mcp.unsub_key,
+        issuer: &mcp.auth.config.issuer,
+        sender: &mcp.auth.config.email,
+        from: &from,
+        app: &app,
+        recipients: &recipients,
+        subject: &parsed.subject,
+        text: &text,
+    })
     .await;
     (
         StatusCode::OK,

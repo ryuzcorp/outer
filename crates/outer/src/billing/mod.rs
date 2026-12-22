@@ -900,6 +900,8 @@ impl PendingEffects {
                     body: text,
                     why: "You get this because billing notices are on for your account.",
                     manage: None,
+                    extra_headers: Vec::new(),
+                    from: None,
                     debounce: None,
                     now: now_secs * 1000,
                 },
@@ -1789,22 +1791,31 @@ async fn plan_downgrade(
     Ok(stopped)
 }
 
+/// Everything one billing mail needs: the managed-mail context plus the
+/// recipient, copy and the log name (`what`: "past-due day-5 email", ...).
+struct BillingMail<'a> {
+    pool: &'a SqlitePool,
+    sender: &'a EmailSender,
+    issuer: &'a str,
+    key: &'a [u8],
+    account_id: &'a str,
+    email: &'a str,
+    now_secs: i64,
+    what: &'a str,
+}
+
 /// One billing mail through the managed path (opt-out, footer, headers).
 /// Returns whether the mail went out: `false` when the account opted out
-/// of billing mail or the send failed. Logs the warn itself, carrying the
-/// caller's `what` ("past-due day-5 email", ...).
-async fn billing_mail(
-    pool: &SqlitePool,
-    sender: &EmailSender,
-    issuer: &str,
-    key: &[u8],
-    account_id: &str,
-    email: &str,
-    subject: &str,
-    text: &str,
-    now_secs: i64,
-    what: &str,
-) -> bool {
+/// of billing mail or the send failed. Logs the warn itself.
+async fn billing_mail(mail: &BillingMail<'_>, subject: &str, text: &str) -> bool {
+    let pool = mail.pool;
+    let sender = mail.sender;
+    let issuer = mail.issuer;
+    let key = mail.key;
+    let account_id = mail.account_id;
+    let email = mail.email;
+    let now_secs = mail.now_secs;
+    let what = mail.what;
     let ctx = crate::alerts::Ctx {
         pool,
         sender,
@@ -1821,6 +1832,8 @@ async fn billing_mail(
             body: text.to_string(),
             why: "You get this because billing notices are on for your account.",
             manage: None,
+            extra_headers: Vec::new(),
+            from: None,
             debounce: None,
             now: now_secs * 1000,
         },
@@ -1883,42 +1896,47 @@ pub async fn run_grace_sweep(
             };
             downgrade_account(&ctx, &user.id, None, now_secs).await?;
             downgraded += 1;
-            billing_mail(
+            let ended = BillingMail {
                 pool,
                 sender,
                 issuer,
                 key,
-                &user.id,
-                &user.email,
+                account_id: &user.id,
+                email: &user.email,
+                now_secs,
+                what: "downgrade email",
+            };
+            billing_mail(
+                &ended,
                 "Outer Pro ended — you're on Free",
                 &format!(
                     "Your Outer Pro grace period ended and your account is back on Free: every app but your two oldest stopped, and Pro features paused. An app access gate stays on until you turn it off. Your code and data are kept. Resubscribe anytime: {upgrade}",
                     upgrade = billing.upgrade_url(&user.id, now_secs),
                 ),
-                now_secs,
-                "downgrade email",
             )
             .await;
-        } else if remaining > REMINDER_LOW_SECS && remaining <= REMINDER_HIGH_SECS {
-            if billing_mail(
-                pool,
-                sender,
-                issuer,
-                key,
-                &user.id,
-                &user.email,
+        } else if remaining > REMINDER_LOW_SECS
+            && remaining <= REMINDER_HIGH_SECS
+            && billing_mail(
+                &BillingMail {
+                    pool,
+                    sender,
+                    issuer,
+                    key,
+                    account_id: &user.id,
+                    email: &user.email,
+                    now_secs,
+                    what: "past-due day-5 email",
+                },
                 "Outer Pro ends in 2 days",
                 &format!(
                     "Your Outer Pro payment is still failing — 2 days left before your account returns to Free. Update payment details: {portal}",
                     portal = billing.portal_link_url(&user.id, now_secs),
                 ),
-                now_secs,
-                "past-due day-5 email",
             )
             .await
-            {
-                reminded += 1;
-            }
+        {
+            reminded += 1;
         }
     }
     Ok((reminded, downgraded))
@@ -3512,6 +3530,66 @@ mod tests {
             redirect, None,
             "the purge leaves no redirect behind for the freed slug"
         );
+    }
+
+    /// A billing opt-out never postpones the purge: the suppressed warning
+    /// stamps `warned_at` like a delivered one (no mail), and the purge
+    /// still runs a week later.
+    #[tokio::test]
+    async fn retention_purge_runs_after_billing_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::db::open(&dir.path().join("retention-optout.sqlite"))
+            .await
+            .unwrap();
+        let billing = enabled_billing();
+        let (deps, sender, mailed) = retention_deps(dir.path());
+        seed_pro_with_apps(&pool).await;
+        sqlx::query("UPDATE user SET plan = 'free' WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::alerts::apply_unsubscribe(&pool, KEY, "a1", crate::alerts::SCOPE_BILLING, NOW)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE app SET desired_state = 'stopped', downgraded_stopped_at = ?1 WHERE id = 'app2'",
+        )
+        .bind(NOW - 23 * 24 * 3600)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (warned, purged) =
+            downgrade::run_downgrade_retention(&pool, &sender, &billing, &deps, NOW)
+                .await
+                .unwrap();
+        assert_eq!((warned, purged), (0, 0), "suppression is not a warning");
+        let warned_at: Option<i64> =
+            sqlx::query_scalar("SELECT downgrade_purge_warned_at FROM app WHERE id = 'app2'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert_eq!(warned_at, Some(NOW), "suppression stamps the warning clock");
+        assert!(
+            mailed.lock().unwrap().is_empty(),
+            "opted-out owner gets no mail"
+        );
+        // A week after the suppressed warning the purge goes ahead.
+        let (warned, purged) = downgrade::run_downgrade_retention(
+            &pool,
+            &sender,
+            &billing,
+            &deps,
+            NOW + 7 * 24 * 3600,
+        )
+        .await
+        .unwrap();
+        assert_eq!((warned, purged), (0, 1));
+        let gone: Option<String> = sqlx::query_scalar("SELECT id FROM app WHERE id = 'app2'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, None);
     }
 
     #[tokio::test]
