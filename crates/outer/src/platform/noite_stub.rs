@@ -196,6 +196,8 @@ struct BuildRec {
     sha: String,
     status: String,
     log: String,
+    script_name: Option<String>,
+    script_status: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2152,7 +2154,12 @@ async fn preview_delete(
 }
 
 fn build_json(b: &BuildRec) -> Value {
-    json!({"id": b.id, "sha": b.sha, "status": b.status, "error": null, "logTruncated": false})
+    let mut out =
+        json!({"id": b.id, "sha": b.sha, "status": b.status, "error": null, "logTruncated": false});
+    if let (Some(name), Some(status)) = (b.script_name.as_ref(), b.script_status.as_ref()) {
+        out["script"] = json!({"name": name, "status": status});
+    }
+    out
 }
 
 async fn build_create(
@@ -2173,12 +2180,21 @@ async fn build_create(
     let bid = format!("build-{}", project.builds.len() + 1);
     // Scripted failures (hosted `check` diagnostics) override the
     // default success; the scripted status/log ride the stored record so
-    // polls and log pages read back consistently.
+    // polls and log pages read back consistently. A requested `script`
+    // defaults to passed (the thin double runs nothing); the scripted
+    // body overrides it with its own `script` object, or drops it with
+    // an explicit `"script": null` (an older Noite ignoring the field).
+    let requested = body
+        .get("script")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let mut rec = BuildRec {
         id: bid.clone(),
         sha,
         status: "success".to_string(),
         log: "stub build ok\n".to_string(),
+        script_name: requested.clone(),
+        script_status: requested.map(|_| "passed".to_string()),
     };
     if let Some((_, body)) = state.pop_script("POST", "builds").await {
         if let Some(status) = body.get("status").and_then(Value::as_str) {
@@ -2186,6 +2202,17 @@ async fn build_create(
         }
         if let Some(log) = body.get("log").and_then(Value::as_str) {
             rec.log = log.to_string();
+        }
+        match body.get("script") {
+            None => {}
+            Some(Value::Null) => {
+                rec.script_name = None;
+                rec.script_status = None;
+            }
+            Some(s) => {
+                rec.script_name = s.get("name").and_then(Value::as_str).map(str::to_string);
+                rec.script_status = s.get("status").and_then(Value::as_str).map(str::to_string);
+            }
         }
     }
     project.builds.insert(bid.clone(), rec.clone());

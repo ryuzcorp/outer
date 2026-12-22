@@ -589,6 +589,8 @@ struct NoitePreviewTarget {
 
 /// One non-serving build (stack spec §4.6 build-only contract): status is
 /// `queued | running | success | failed | stale`, and the log is paged.
+/// `script` rides the receipt only when the create requested one: absent
+/// on older pins that ignore the unknown field, never an error.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoiteBuild {
@@ -600,6 +602,19 @@ pub struct NoiteBuild {
     /// True when the server capped the build log overall.
     #[serde(default)]
     pub log_truncated: bool,
+    #[serde(default)]
+    pub script: Option<NoiteBuildScript>,
+}
+
+/// The `script` half of a build receipt: the requested package.json
+/// script's name and its `pending | passed | failed | missing` outcome.
+/// `missing` means the tree has no such script; the build can still be
+/// `success` (the script never ran).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoiteBuildScript {
+    pub name: String,
+    pub status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3118,10 +3133,14 @@ impl NoitePlatform {
         source_ref: &str,
         key: &str,
         label: &str,
+        script: Option<&str>,
     ) -> Result<NoiteBuild, PlatformError> {
         let id = Self::hosted_id(project)?.to_string();
         let grant = self.deploy_grant(project, label).await?;
-        let body = serde_json::json!({ "ref": source_ref, "idempotencyKey": key });
+        let mut body = serde_json::json!({ "ref": source_ref, "idempotencyKey": key });
+        if let Some(script) = script {
+            body["script"] = serde_json::json!(script);
+        }
         self.post_json(
             &format!("/api/v1/projects/{id}/builds"),
             &grant.bearer,
@@ -4127,13 +4146,23 @@ mod tests {
     #[test]
     fn build_dtos_match_the_approved_contract() {
         let build: NoiteBuild = serde_json::from_str(
-            r#"{"id":"b1","projectId":"p1","ref":"refs/drafts/d-1","sha":"aa","status":"failed","error":"boom","logTruncated":true,"createdAt":"t0","updatedAt":"t1"}"#,
+            r#"{"id":"b1","projectId":"p1","ref":"refs/drafts/d-1","sha":"aa","status":"failed","error":"boom","logTruncated":true,"script":{"name":"verify","status":"passed"},"createdAt":"t0","updatedAt":"t1"}"#,
         )
         .expect("build shape");
         assert_eq!(build.id, "b1");
         assert_eq!(build.status, "failed");
         assert_eq!(build.error.as_deref(), Some("boom"));
         assert!(build.log_truncated);
+        assert_eq!(
+            build
+                .script
+                .as_ref()
+                .map(|s| (s.name.as_str(), s.status.as_str())),
+            Some(("verify", "passed"))
+        );
+        let bare: NoiteBuild = serde_json::from_str(r#"{"id":"b2","sha":"bb","status":"success"}"#)
+            .expect("older receipt without script");
+        assert!(bare.script.is_none(), "older pins omit the script object");
         let page: NoiteBuildLog = serde_json::from_str(
             r#"{"buildId":"b1","status":"running","log":"one\n","truncated":false,"offset":0,"nextOffset":4,"eof":false}"#,
         )

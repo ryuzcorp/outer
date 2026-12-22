@@ -30,14 +30,39 @@ impl Diagnostic {
         code: Option<String>,
         message: String,
     ) -> Self {
+        Self::with_severity(file, line, col, code, "error".to_string(), message)
+    }
+
+    fn with_severity(
+        file: impl Into<String>,
+        line: Option<u64>,
+        col: Option<u64>,
+        code: Option<String>,
+        severity: String,
+        message: String,
+    ) -> Self {
         Self {
             file: file.into(),
             line,
             col,
             code,
-            severity: "error".to_string(),
+            severity,
             message: message.trim().to_string(),
             snippet: None,
+        }
+    }
+
+    /// The lint rule inside a `plugin(rule)` code group: the group is the
+    /// rule agents look up, not the plugin that reported it. Callers split
+    /// the row on `"): "`, so the code may or may not keep its closing
+    /// paren; the rule is whatever follows the last `(`.
+    fn lint_rule(code: &str) -> String {
+        let rule = code.rsplit('(').next().unwrap_or(code);
+        let rule = rule.strip_suffix(')').unwrap_or(rule);
+        if rule.is_empty() {
+            code.to_string()
+        } else {
+            rule.to_string()
         }
     }
 
@@ -72,9 +97,12 @@ pub fn parse_diagnostics(log: &str) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     parse_tsc(&mut out, log);
     parse_oxlint_text(&mut out, log);
+    parse_oxlint_agent(&mut out, log);
     parse_oxlint_json(&mut out, log);
     parse_esbuild(&mut out, log);
+    parse_rolldown(&mut out, log);
     parse_bun_test(&mut out, log);
+    parse_vitest(&mut out, log);
     // First-seen order is build order (install, build, typecheck, lint,
     // tests); keep it, dedup identical rows.
     let mut seen = std::collections::HashSet::new();
@@ -156,66 +184,124 @@ fn split_file_line_col(loc: &str) -> Option<(String, u64, u64)> {
     Some((file, line_no, col))
 }
 
-/// oxlint default output, one diagnostic per `×` row with its location on
-/// the following `╭─[path:line:col]` line:
+/// A `╭─[path:line:col]` / `,─[path:line:col]` frame line (oxlint's
+/// non-unicode form uses `,`; Rolldown frames pad spaces inside the
+/// brackets). Returns the location, if it parses.
+fn parse_bracket_loc(line: &str) -> Option<(String, u64, u64)> {
+    let trimmed = line.trim();
+    let bracket = trimmed
+        .strip_prefix("╭─[")
+        .or_else(|| trimmed.strip_prefix(",-["))?;
+    let loc = bracket.strip_suffix(']')?;
+    split_file_line_col(loc)
+}
+
+/// oxlint default output, one diagnostic per `×` (error) or `!`
+/// (warning) row with its location on the following frame line:
 ///
 /// ```text
 ///   × eslint(no-unused-vars): 'token' is defined but never used
 ///    ╭─[src/auth.ts:3:7]
+///   ! eslint(no-unused-vars): Variable 'unused' is declared but never used.
+///    ,-[pages/planted.ts:2:9]
 /// ```
+///
+/// Rows without a `plugin(rule): message` shape (Vitest's `× test name`
+/// summary lines, code frames) are not lint rows and are ignored.
 fn parse_oxlint_text(out: &mut Vec<Diagnostic>, log: &str) {
-    let mut pending: Option<(String, String)> = None;
+    // (code, severity, message) awaiting its frame line.
+    let mut pending: Option<(String, String, String)> = None;
     // Flush a location-less row: it still counts, file unknown.
-    let flush = |out: &mut Vec<Diagnostic>, pending: &mut Option<(String, String)>| {
-        if let Some((code, message)) = pending.take() {
-            out.push(Diagnostic::error(
+    let flush = |out: &mut Vec<Diagnostic>, pending: &mut Option<(String, String, String)>| {
+        if let Some((code, severity, message)) = pending.take() {
+            out.push(Diagnostic::with_severity(
                 "(unknown)",
                 None,
                 None,
                 Some(code),
+                severity,
                 message,
             ));
         }
     };
     for line in log.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed
+        let row = trimmed
             .strip_prefix('×')
             .or_else(|| trimmed.strip_prefix('x'))
-        {
-            flush(out, &mut pending);
+            .map(|rest| (rest, "error"))
+            .or_else(|| trimmed.strip_prefix('!').map(|rest| (rest, "warning")));
+        if let Some((rest, severity)) = row {
             let rest = rest.trim();
-            let (code, message) = match rest.split_once("): ") {
-                Some((rule, msg)) => (Some(rule.trim_start_matches('(').to_string()), msg),
-                None => (None, rest),
+            let Some((code, message)) = rest.split_once("): ") else {
+                continue;
             };
+            let code = code.trim_start_matches('(');
+            if code.is_empty() || code.contains(' ') || code.contains(':') {
+                continue;
+            }
+            flush(out, &mut pending);
             pending = Some((
-                code.unwrap_or_else(|| "oxlint".to_string()),
+                Diagnostic::lint_rule(code),
+                severity.to_string(),
                 message.to_string(),
             ));
             continue;
         }
         if pending.is_some() {
-            if let Some(bracket) = trimmed.strip_prefix("╭─[") {
-                if let Some(loc) = bracket.strip_suffix(']') {
-                    if let Some((file, line_no, col)) = split_file_line_col(loc) {
-                        if let Some((code, message)) = pending.take() {
-                            out.push(Diagnostic::error(
-                                file,
-                                Some(line_no),
-                                Some(col),
-                                Some(code),
-                                message,
-                            ));
-                            continue;
-                        }
-                    }
+            if let Some((file, line_no, col)) = parse_bracket_loc(line) {
+                if let Some((code, severity, message)) = pending.take() {
+                    out.push(Diagnostic::with_severity(
+                        file,
+                        Some(line_no),
+                        Some(col),
+                        Some(code),
+                        severity,
+                        message,
+                    ));
+                    continue;
                 }
             }
             flush(out, &mut pending);
         }
     }
     flush(out, &mut pending);
+}
+
+/// oxlint agent output (`-f agent`), one diagnostic per line:
+///
+/// ```text
+/// pages/planted.ts:2:9: warning eslint(no-unused-vars): Variable 'unused' is declared but never used.
+/// ```
+fn parse_oxlint_agent(out: &mut Vec<Diagnostic>, log: &str) {
+    for line in log.lines() {
+        let line = line.trim();
+        let (loc, severity, rest) = match line.split_once(": warning ") {
+            Some((loc, rest)) => (loc, "warning", rest),
+            None => match line.split_once(": error ") {
+                Some((loc, rest)) => (loc, "error", rest),
+                None => continue,
+            },
+        };
+        let Some((file, line_no, col)) = split_file_line_col(loc) else {
+            continue;
+        };
+        let Some((code, message)) = rest.split_once("): ") else {
+            continue;
+        };
+        let code = code.trim_start_matches('(');
+        if code.is_empty() || code.contains(' ') || code.contains(':') {
+            continue;
+        }
+        out.push(Diagnostic::with_severity(
+            file,
+            Some(line_no),
+            Some(col),
+            Some(Diagnostic::lint_rule(code)),
+            severity.to_string(),
+            message.to_string(),
+        ));
+    }
 }
 
 /// oxlint `--format=json`: `{"diagnostics": [{"message",
@@ -354,6 +440,108 @@ fn parse_esbuild(out: &mut Vec<Diagnostic>, log: &str) {
     }
 }
 
+/// Rolldown / Vite 8 build errors (Vite+ `vp build`), captured non-TTY:
+///
+/// ```text
+/// [UNRESOLVED_IMPORT] Could not resolve './planted-bad.ts' in pages/index.tsx
+///    ╭─[ pages/index.tsx:55:8 ]
+/// [builtin:vite-transform] Unexpected token
+///    ╭─[ pages/planted-syn.ts:1:24 ]
+/// Error: [vite+]: Rolldown failed to resolve import "@missing/dep-xyz" from "/tmp/app/pages/planted-bad.ts".
+/// ```
+///
+/// `[plugin …]` wrapper lines just re-emit an inner error below them, so
+/// they are ignored; so are bundler stack frames (`at … (file://…)`),
+/// which point into Vite itself, never the app.
+fn parse_rolldown(out: &mut Vec<Diagnostic>, log: &str) {
+    let mut pending: Option<(String, Option<String>)> = None;
+    // Flush a location-less row: it still counts, file unknown.
+    let flush = |out: &mut Vec<Diagnostic>, pending: &mut Option<(String, Option<String>)>| {
+        if let Some((message, code)) = pending.take() {
+            out.push(Diagnostic::error("(unknown)", None, None, code, message));
+        }
+    };
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((code, message)) = rest.split_once("] ") {
+                let message = message.trim().to_string();
+                if code == "UNRESOLVED_IMPORT" || code.starts_with("builtin:") {
+                    flush(out, &mut pending);
+                    pending = Some((message, Some(code.to_string())));
+                    continue;
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Error: [vite+]:") {
+            let rest = rest.trim();
+            let mut file: Option<String> = None;
+            if let Some((_, from)) = rest.split_once(" from \"") {
+                file = Some(
+                    from.strip_suffix("\".")
+                        .or_else(|| from.strip_suffix('"'))
+                        .unwrap_or(from)
+                        .to_string(),
+                );
+            }
+            let code = if rest.contains("resolve import") || rest.contains("Could not resolve") {
+                Some("UNRESOLVED_IMPORT".to_string())
+            } else {
+                None
+            };
+            match file {
+                Some(f) => out.push(Diagnostic::error(f, None, None, code, rest.to_string())),
+                None => out.push(Diagnostic::error(
+                    "(unknown)",
+                    None,
+                    None,
+                    code,
+                    rest.to_string(),
+                )),
+            }
+            continue;
+        }
+        if pending.is_some() {
+            if let Some((file, line_no, col)) = parse_bracket_loc(line) {
+                if let Some((message, code)) = pending.take() {
+                    out.push(Diagnostic::error(
+                        file,
+                        Some(line_no),
+                        Some(col),
+                        code,
+                        message,
+                    ));
+                    continue;
+                }
+            }
+            // Code frames (`1 │ …`, `│ …`) and help lines belong to the
+            // pending error; anything else ends it.
+            let frame = trimmed.starts_with('│')
+                || trimmed.starts_with("──")
+                || trimmed.starts_with("Help:")
+                || trimmed.starts_with('|')
+                || trimmed
+                    .split_once('│')
+                    .is_some_and(|(n, _)| n.trim().chars().all(|c| c.is_ascii_digit()));
+            if trimmed.is_empty() || frame {
+                continue;
+            }
+            flush(out, &mut pending);
+        }
+    }
+    flush(out, &mut pending);
+}
+
+/// A runner summary line, not a diagnostic: `error: Formatting issues
+/// found`, `error: script "lint" exited with code 1`, `error: build
+/// failed`. The real failures above them already parsed.
+fn is_summary_error(message: &str) -> bool {
+    message == "build failed"
+        || message.starts_with("Formatting issues found")
+        || (message.starts_with("script \"") && message.contains("exited with code"))
+}
+
 /// `bun test` failures: `error: <message>` rows with the failing file on a
 /// preceding `(fail)` line:
 ///
@@ -363,8 +551,11 @@ fn parse_esbuild(out: &mut Vec<Diagnostic>, log: &str) {
 /// ```
 ///
 /// The file comes from the most recent `path.test.*:` header line.
+/// `error:` rows outside test output (runner summaries after the run)
+/// are ignored.
 fn parse_bun_test(out: &mut Vec<Diagnostic>, log: &str) {
     let mut file = "(unknown)".to_string();
+    let mut in_test = false;
     let mut lines = log.lines().peekable();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
@@ -373,15 +564,18 @@ fn parse_bun_test(out: &mut Vec<Diagnostic>, log: &str) {
             || trimmed.ends_with(".test.js:")
         {
             file = trimmed.trim_end_matches(':').to_string();
+            in_test = true;
+            continue;
+        }
+        if trimmed.starts_with("(fail)") {
+            in_test = true;
             continue;
         }
         if let Some(message) = trimmed.strip_prefix("error:") {
             let message = message.trim().to_string();
-            if message.is_empty() {
+            if message.is_empty() || !in_test || is_summary_error(&message) {
                 continue;
             }
-            // Skip the summary countdown (`0 pass, 1 fail`) which is not a
-            // diagnostic: it has no test context.
             let mut snippet = None;
             if let Some(next) = lines.peek() {
                 let next = next.trim();
@@ -392,6 +586,90 @@ fn parse_bun_test(out: &mut Vec<Diagnostic>, log: &str) {
             let mut d = Diagnostic::error(file.clone(), None, None, None, message);
             d.snippet = snippet;
             out.push(d);
+        }
+    }
+}
+
+/// Vitest failures, captured non-TTY:
+///
+/// ```text
+///  FAIL  pages/planted.test.ts > planted fails
+/// AssertionError: expected 2 to be 3 // Object.is equality
+///  ❯ pages/planted.test.ts:2:45
+/// ```
+///
+/// The `FAIL` line names the file and test; the `❯` line locates the
+/// failure. `× test name` recap lines carry no location and are ignored.
+fn parse_vitest(out: &mut Vec<Diagnostic>, log: &str) {
+    let mut pending: Option<(String, String)> = None;
+    let mut unlocated: Vec<usize> = Vec::new();
+    for line in log.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("FAIL") {
+            let rest = rest.trim();
+            if let Some((file, test)) = rest.split_once(" > ") {
+                let file = file.trim().to_string();
+                if file.ends_with(".test.ts")
+                    || file.ends_with(".test.tsx")
+                    || file.ends_with(".test.js")
+                    || file.ends_with(".test.jsx")
+                {
+                    pending = Some((file, test.trim().to_string()));
+                    continue;
+                }
+            }
+            pending = None;
+            continue;
+        }
+        let Some((file, test)) = pending.clone() else {
+            continue;
+        };
+        if let Some(message) = trimmed.strip_prefix("AssertionError:").or_else(|| {
+            trimmed.strip_prefix("Error:").filter(|_| {
+                !trimmed.starts_with("Error: Build failed")
+                    && !trimmed.starts_with("Error: [vite+]")
+            })
+        }) {
+            let message = message.trim().to_string();
+            if message.is_empty() || is_summary_error(&message) {
+                continue;
+            }
+            out.push(Diagnostic::error(
+                file.clone(),
+                None,
+                None,
+                None,
+                format!("{test}: {message}"),
+            ));
+            unlocated.push(out.len() - 1);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('❯') {
+            let loc = rest.split_whitespace().next().unwrap_or("");
+            if let Some((loc_file, line_no, col)) = split_file_line_col(loc) {
+                if loc_file == file {
+                    for i in unlocated.drain(..) {
+                        out[i].line = Some(line_no);
+                        out[i].col = Some(col);
+                    }
+                }
+            }
+            continue;
+        }
+        // A new section (another failure header, the file recap, the
+        // summary) ends this test's context; blank lines and code frames
+        // (`1| …`, `2| …`) do not.
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('│')
+            && !trimmed
+                .split_once('|')
+                .is_some_and(|(n, _)| n.trim().chars().all(|c| c.is_ascii_digit()))
+            && !trimmed.starts_with('-')
+            && !trimmed.starts_with('+')
+            && !trimmed.starts_with("at ")
+        {
+            pending = None;
+            unlocated.clear();
         }
     }
 }
@@ -463,6 +741,78 @@ mod tests {
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].file, "src/lib/sum.test.ts");
         assert!(ds[0].message.contains("toBe"));
+    }
+
+    #[test]
+    fn oxlint_non_unicode_warning_parses() {
+        // Captured non-TTY (`env -i`, piped): `!` marks the warning and
+        // the frame line uses `,-[`.
+        let log = "  ! eslint(no-unused-vars): Variable 'unused' is declared but never used. Unused variables should start with a '_'.\n   ,-[pages/planted.ts:2:9]\n 1 | export function f() {\n 2 |   const unused = 1;\n   :         ^^^|^^ \n   :            `-- 'unused' is declared here\n 3 |   return 2;\n   `----\n  help: Consider removing this declaration.\n\nFound 1 warning and 0 errors.\nFinished in 4ms on 1 file with 96 rules using 32 threads.\n";
+        let ds = parse_diagnostics(log);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].file, "pages/planted.ts");
+        assert_eq!(ds[0].line, Some(2));
+        assert_eq!(ds[0].col, Some(9));
+        assert_eq!(ds[0].code.as_deref(), Some("no-unused-vars"));
+        assert_eq!(ds[0].severity, "warning");
+    }
+
+    #[test]
+    fn oxlint_agent_format_parses() {
+        // Captured with `oxlint -f agent`.
+        let log = "pages/planted.ts:2:9: warning eslint(no-unused-vars): Variable 'unused' is declared but never used. Unused variables should start with a '_'. help: Consider removing this declaration.\n";
+        let ds = parse_diagnostics(log);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].file, "pages/planted.ts");
+        assert_eq!(ds[0].line, Some(2));
+        assert_eq!(ds[0].col, Some(9));
+        assert_eq!(ds[0].code.as_deref(), Some("no-unused-vars"));
+        assert_eq!(ds[0].severity, "warning");
+    }
+
+    #[test]
+    fn vitest_failure_parses() {
+        // Captured non-TTY (`vitest run`, piped).
+        let log = " RUN  v5.1.2 /tmp/app\n\n ❯ pages/planted.test.ts (1 test | 1 failed) 4ms\n   × planted fails 4ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  pages/planted.test.ts > planted fails\nAssertionError: expected 2 to be 3 // Object.is equality\n\n- Expected\n+ Received\n\n- 3\n+ 2\n\n ❯ pages/planted.test.ts:2:45\n      1| import { expect, test } from \"vitest\";\n      2| test(\"planted fails\", () => { expect(1 + 1).toBe(3); });\n       |                                             ^\n      3|\n\n\n Test Files  1 failed (1)\n      Tests  1 failed (1)\n";
+        let ds = parse_diagnostics(log);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].file, "pages/planted.test.ts");
+        assert_eq!(ds[0].line, Some(2));
+        assert_eq!(ds[0].col, Some(45));
+        assert!(ds[0].message.contains("planted fails"), "{ds:?}");
+        assert!(ds[0].message.contains("expected 2 to be 3"), "{ds:?}");
+    }
+
+    #[test]
+    fn rolldown_unresolved_import_parses() {
+        // Captured non-TTY (`vp build`, piped).
+        let log = "✗ Build failed in 407ms\nerror during build:\n  Plugin: vite-plugin-cloudflare:build-output\n  Build failed with 1 error:\n  \n  Error: [vite+]: Rolldown failed to resolve import \"@missing/dep-xyz\" from \"/tmp/app/pages/planted-bad.ts\".\n";
+        let ds = parse_diagnostics(log);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].file, "/tmp/app/pages/planted-bad.ts");
+        assert_eq!(ds[0].code.as_deref(), Some("UNRESOLVED_IMPORT"));
+    }
+
+    #[test]
+    fn rolldown_syntax_error_parses() {
+        // Captured non-TTY (`vp build`, piped): the `[plugin …]`
+        // wrapper re-emits the inner error and must not double it.
+        let log = "✗ Build failed in 324ms\nerror during build:\n  Plugin: vite-plugin-cloudflare:build-output\n  Build failed with 2 errors:\n  \n  [UNRESOLVED_IMPORT] Could not resolve './planted-bad.ts' in pages/index.tsx\n      ╭─[ pages/index.tsx:55:8 ]\n       │\n   55 │ import \"./planted-bad.ts\";\n      │        ─────────┬────────  \n      │                 ╰────────── Module not found.\n  ────╯\n  \n  [plugin vite-plugin-pwa:build]\n  Error: Build failed with 1 error:\n  \n  [builtin:vite-transform] Unexpected token\n     ╭─[ pages/planted-syn.ts:1:24 ]\n     │\n   1 │ export const broken = (;\n     │                        ┬  \n  ───╯\n";
+        let ds = parse_diagnostics(log);
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        assert_eq!(ds[0].file, "pages/index.tsx");
+        assert_eq!(ds[0].line, Some(55));
+        assert_eq!(ds[0].code.as_deref(), Some("UNRESOLVED_IMPORT"));
+        assert_eq!(ds[1].file, "pages/planted-syn.ts");
+        assert_eq!(ds[1].line, Some(1));
+        assert_eq!(ds[1].col, Some(24));
+    }
+
+    #[test]
+    fn runner_summaries_parse_to_nothing() {
+        assert!(parse_diagnostics("error: Formatting issues found\n").is_empty());
+        assert!(parse_diagnostics("error: script \"lint\" exited with code 1\n").is_empty());
+        assert!(parse_diagnostics("src/lib/sum.test.ts:\n(fail) x > y [1ms]\nerror: nope\nerror: script \"test\" exited with code 1\n").len() == 1);
     }
 
     #[test]

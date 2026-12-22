@@ -275,9 +275,11 @@ async fn noite_check_inner(
                 app.slug
             ))
         })?;
-    let key = super::write_key_for("check", &[&app.id, account_id, &draft_id, &tip]);
+    // The key names the verify run: an older receipt stored under the
+    // script-less key can never replay as this check's answer.
+    let key = super::write_key_for("check", &[&app.id, account_id, &draft_id, &tip, "verify"]);
     let mut build = match noite
-        .build_create(project, &source_ref, &key, MCP_CHECK_LABEL)
+        .build_create(project, &source_ref, &key, MCP_CHECK_LABEL, Some("verify"))
         .await
     {
         Ok(build) => build,
@@ -355,18 +357,24 @@ async fn noite_check_inner(
     }
     let terminal = build_status_is_terminal(&build.status);
     let diagnostics = super::diagnostics::parse_diagnostics(&log);
-    let status = match build.status.as_str() {
-        "success" => "pass",
-        "stale" => "stale",
-        _ if terminal => "fail",
-        other => other,
-    };
-    let summary = match status {
+    let (status, verify_outcome) = check_status_for(&build);
+    let steps = check_steps_for(&build, verify_outcome);
+    let summary = match status.as_str() {
         "pass" => format!(
-            "Check passed for {} ({} diagnostic(s)).",
+            "Check passed for {} ({} diagnostic(s)): build and verify both passed.",
             app.slug,
             diagnostics.len()
         ),
+        "build_only" => match verify_outcome {
+            Some("missing") => format!(
+                "Check for {} is incomplete: the build passed, but package.json has no `verify` script, so types, lint and tests were NOT checked.",
+                app.slug
+            ),
+            _ => format!(
+                "Check for {} is incomplete: the build passed, but the platform ran no `verify` script, so types, lint and tests were NOT checked.",
+                app.slug
+            ),
+        },
         "stale" => format!(
             "Check for {} was superseded before it finished; re-run check.",
             app.slug
@@ -384,7 +392,7 @@ async fn noite_check_inner(
     let mut check_json = json!({
         "app": app.slug,
         "status": status,
-        "steps": [],
+        "steps": steps,
         "diagnostics": diagnostics.iter().map(|d| d.json()).collect::<Vec<_>>(),
         "log_tail": super::tail_8k(&log),
         "build_ms_charged": 0,
@@ -397,6 +405,9 @@ async fn noite_check_inner(
     }
     let next = if status == "pass" {
         "ship {app, message} deploys the draft as one commit".to_string()
+    } else if status == "build_only" {
+        "add a `verify` script to package.json (see docs {topic: \"deploy\"}), stage it, and re-run check"
+            .to_string()
     } else if status == "stale" || !terminal {
         "re-run check {app} to verify".to_string()
     } else {
@@ -404,6 +415,61 @@ async fn noite_check_inner(
             .to_string()
     };
     Ok((summary, check_json, next))
+}
+
+/// Map a terminal build plus its optional `verify` receipt onto the
+/// check `status` and the verify step's outcome (`None` while the poll
+/// is still in flight). `pass` needs the build AND `verify` passed: a
+/// successful build whose receipt carries no script run (older Noite
+/// ignoring the field) or a `missing` script answers `build_only` — the
+/// build passed but types, lint and tests were NOT checked.
+fn check_status_for(build: &crate::platform::noite::NoiteBuild) -> (String, Option<&'static str>) {
+    if !build_status_is_terminal(&build.status) {
+        return (build.status.clone(), None);
+    }
+    if build.status == "stale" {
+        return ("stale".to_string(), None);
+    }
+    if build.status != "success" {
+        return (
+            "fail".to_string(),
+            build.script.as_ref().map(|s| match s.status.as_str() {
+                "passed" => "passed",
+                "missing" => "missing",
+                _ => "failed",
+            }),
+        );
+    }
+    match build.script.as_ref().map(|s| s.status.as_str()) {
+        Some("passed") => ("pass".to_string(), Some("passed")),
+        Some("missing") => ("build_only".to_string(), Some("missing")),
+        Some(_) => ("fail".to_string(), Some("failed")),
+        None => ("build_only".to_string(), None),
+    }
+}
+
+/// The two check steps, truthfully: what the build did and what the
+/// `verify` script did (`not_run` when an older receipt carries no
+/// script object, `skipped` when a failed build never reached it).
+fn check_steps_for(
+    build: &crate::platform::noite::NoiteBuild,
+    verify_outcome: Option<&'static str>,
+) -> Value {
+    let build_step = match build.status.as_str() {
+        "success" => "passed",
+        "failed" => "failed",
+        other => other,
+    };
+    let verify_step = match verify_outcome {
+        Some(s) => s,
+        None if build.status == "success" => "not_run",
+        None if build_status_is_terminal(&build.status) => "skipped",
+        None => "pending",
+    };
+    json!([
+        {"name": "build", "status": build_step},
+        {"name": "verify", "status": verify_step},
+    ])
 }
 
 /// The build contract's terminal states. `stale` means a newer build or
@@ -1195,7 +1261,22 @@ async fn noite_stage(
 
 #[cfg(test)]
 mod check_tests {
-    use super::build_status_is_terminal;
+    use super::{build_status_is_terminal, check_status_for};
+    use crate::platform::noite::{NoiteBuild, NoiteBuildScript};
+
+    fn build(status: &str, script: Option<(&str, &str)>) -> NoiteBuild {
+        NoiteBuild {
+            id: "b1".to_string(),
+            sha: "aa".to_string(),
+            status: status.to_string(),
+            error: None,
+            log_truncated: false,
+            script: script.map(|(name, status)| NoiteBuildScript {
+                name: name.to_string(),
+                status: status.to_string(),
+            }),
+        }
+    }
 
     #[test]
     fn only_success_failed_and_stale_are_terminal_builds() {
@@ -1211,5 +1292,49 @@ mod check_tests {
                 "{status} must keep polling"
             );
         }
+    }
+
+    #[test]
+    fn check_pass_needs_build_and_verify_passed() {
+        let (status, verify) = check_status_for(&build("success", Some(("verify", "passed"))));
+        assert_eq!(status, "pass");
+        assert_eq!(verify, Some("passed"));
+    }
+
+    #[test]
+    fn check_build_only_without_a_script_receipt() {
+        // An older Noite ignores the unknown field: the receipt carries no
+        // script object, so types, lint and tests were NOT checked.
+        let (status, verify) = check_status_for(&build("success", None));
+        assert_eq!(status, "build_only");
+        assert_eq!(verify, None);
+    }
+
+    #[test]
+    fn check_build_only_when_verify_is_missing() {
+        let (status, verify) = check_status_for(&build("success", Some(("verify", "missing"))));
+        assert_eq!(status, "build_only");
+        assert_eq!(verify, Some("missing"));
+    }
+
+    #[test]
+    fn check_fail_when_verify_failed() {
+        let (status, verify) = check_status_for(&build("success", Some(("verify", "failed"))));
+        assert_eq!(status, "fail");
+        assert_eq!(verify, Some("failed"));
+    }
+
+    #[test]
+    fn check_fail_when_build_failed() {
+        let (status, _) = check_status_for(&build("failed", Some(("verify", "passed"))));
+        assert_eq!(status, "fail");
+        let (status, _) = check_status_for(&build("failed", None));
+        assert_eq!(status, "fail");
+    }
+
+    #[test]
+    fn check_stale_stays_stale() {
+        let (status, _) = check_status_for(&build("stale", Some(("verify", "passed"))));
+        assert_eq!(status, "stale");
     }
 }

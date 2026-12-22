@@ -1773,6 +1773,105 @@ async fn config_surface_limits_env_state_and_domains_round_trip() {
     cleanup.expect("delete_project failed");
 }
 
+/// The `script` build field (`POST …/builds` with `{"script": "verify"}`):
+/// the create must be accepted and the receipt must decode, whether or not
+/// the pin runs a script stage yet.
+///
+/// At the current pin (`0.3.0-beta.30`) Noite has no script stage: unknown
+/// fields are ignored, so the create answers 200 and the receipt carries no
+/// `script` object — Outer then maps the build to `build_only`. Once the
+/// pin runs the script, the receipt carries
+/// `script: {name: "verify", status}` with
+/// `pending | passed | failed | missing`, and the assertions below pin that
+/// shape. Either way the probe passes; it fails only when the field is
+/// refused or the receipt stops decoding.
+#[tokio::test]
+#[ignore]
+async fn build_script_field_tolerated() {
+    use futures::FutureExt;
+    use outer::platform::commit::{CommitChanges, FileWrite, WriteBody};
+    use outer::platform::PendingCommit;
+
+    let Some(client) = contract_client() else {
+        return;
+    };
+    let owner = "outer-ci-owner-script";
+    let slug = unique_slug("script");
+    let project = create(&client, owner, &slug).await;
+    let seeded = client
+        .commit_direct(
+            &project,
+            PendingCommit {
+                message: "seed static site".to_string(),
+                base: None,
+                author_name: "contract".to_string(),
+                author_email: "contract@outer.now".to_string(),
+                changes: CommitChanges {
+                    writes: vec![FileWrite {
+                        path: "dist/index.html".to_string(),
+                        body: WriteBody::Text("<h1>hi</h1>\n".to_string()),
+                        expect_blob: None,
+                    }],
+                    ..Default::default()
+                },
+                idempotency_key: format!("outer-ci-script-seed-{slug}"),
+            },
+            "contract:seed",
+        )
+        .await
+        .expect("seed commit failed")
+        .sha;
+
+    let probe = std::panic::AssertUnwindSafe(async {
+        let receipt = client
+            .build_create(
+                &project,
+                &seeded,
+                &format!("outer-ci-script-{slug}"),
+                "contract:script",
+                Some("verify"),
+            )
+            .await
+            .expect("build_create with script failed");
+        match &receipt.script {
+            None => eprintln!("pin without build script support: no script object"),
+            Some(script) => {
+                assert_eq!(script.name, "verify", "the receipt echoes the request");
+                assert!(
+                    ["pending", "passed", "failed", "missing"].contains(&script.status.as_str()),
+                    "unknown script status: {}",
+                    script.status
+                );
+            }
+        }
+        let deadline = tokio::time::Instant::now() + BUILD_TIMEOUT;
+        let terminal = loop {
+            let build = client
+                .build(&project, &receipt.id, "contract:script")
+                .await
+                .expect("build poll failed");
+            if ["success", "failed", "stale"].contains(&build.status.as_str())
+                || tokio::time::Instant::now() >= deadline
+            {
+                break build;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        };
+        assert!(
+            ["success", "failed", "stale"].contains(&terminal.status.as_str()),
+            "scripted build never settled: {}",
+            terminal.status
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = client.delete_project(&project).await;
+    if let Err(panic) = probe {
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.expect("delete_project failed");
+}
+
 /// How long one build poll may run: hosted builds (install, bundle, stage)
 /// take minutes, and the probe drives four of them.
 const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);

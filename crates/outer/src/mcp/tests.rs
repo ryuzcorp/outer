@@ -8986,6 +8986,153 @@ async fn draft_check_fail_returns_structured_diagnostics() {
 }
 
 #[tokio::test]
+async fn draft_check_pass_reports_build_and_verify_steps() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, _) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": "groceries", "writes": [{"path": "notes.txt", "content": "hi\n"}]}),
+    )
+    .await;
+
+    // The unscripted stub defaults a requested `script` to passed, like a
+    // Noite with the field: build and verify both ran.
+    let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
+    let out = result(&checked);
+    let check = &out["structuredContent"]["check"];
+    assert_eq!(check["status"], "pass");
+    assert_eq!(
+        check["steps"],
+        json!([
+            {"name": "build", "status": "passed"},
+            {"name": "verify", "status": "passed"},
+        ])
+    );
+    assert_eq!(code_changes(&state, "ana@example.com").await, 0);
+}
+
+#[tokio::test]
+async fn draft_check_build_only_when_platform_runs_no_verify() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, _) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": "groceries", "writes": [{"path": "notes.txt", "content": "hi\n"}]}),
+    )
+    .await;
+    // An older Noite ignores the unknown field: the receipt carries no
+    // script object, so types, lint and tests were NOT checked.
+    test_stub(&state)
+        .await
+        .script(
+            "POST",
+            "builds",
+            200,
+            json!({"status": "success", "log": "stub build ok\n", "script": null}),
+        )
+        .await;
+
+    let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
+    let out = result(&checked);
+    let check = &out["structuredContent"]["check"];
+    assert_eq!(check["status"], "build_only");
+    assert_eq!(
+        check["steps"],
+        json!([
+            {"name": "build", "status": "passed"},
+            {"name": "verify", "status": "not_run"},
+        ])
+    );
+    assert!(
+        out["structuredContent"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("verify"),
+        "the next step must say how to add verify"
+    );
+    assert_eq!(code_changes(&state, "ana@example.com").await, 0);
+}
+
+#[tokio::test]
+async fn draft_check_build_only_when_verify_missing() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, _) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": "groceries", "writes": [{"path": "notes.txt", "content": "hi\n"}]}),
+    )
+    .await;
+    test_stub(&state)
+        .await
+        .script(
+            "POST",
+            "builds",
+            200,
+            json!({"status": "success", "log": "stub build ok\n",
+                "script": {"name": "verify", "status": "missing"}}),
+        )
+        .await;
+
+    let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
+    let check = &result(&checked)["structuredContent"]["check"];
+    assert_eq!(check["status"], "build_only");
+    assert_eq!(
+        check["steps"][1],
+        json!({"name": "verify", "status": "missing"})
+    );
+    assert_eq!(code_changes(&state, "ana@example.com").await, 0);
+}
+
+#[tokio::test]
+async fn draft_check_fail_when_verify_failed() {
+    let (state, _) = setup().await;
+    let token = api_key_for(&state, "ana@example.com").await;
+    create_app(&state, &token, "groceries").await;
+    let (_, _) = call(
+        &state,
+        Some(&token),
+        "stage",
+        json!({"app": "groceries", "writes": [{"path": "notes.txt", "content": "hi\n"}]}),
+    )
+    .await;
+    test_stub(&state)
+        .await
+        .script(
+            "POST",
+            "builds",
+            200,
+            json!({"status": "success", "log": "error: script \"verify\" exited with code 1\n",
+                "script": {"name": "verify", "status": "failed"}}),
+        )
+        .await;
+
+    let (_, checked) = call(&state, Some(&token), "check", json!({"app": "groceries"})).await;
+    let check = &result(&checked)["structuredContent"]["check"];
+    assert_eq!(check["status"], "fail");
+    assert_eq!(
+        check["steps"],
+        json!([
+            {"name": "build", "status": "passed"},
+            {"name": "verify", "status": "failed"},
+        ])
+    );
+    assert!(
+        check["diagnostics"].as_array().unwrap().is_empty(),
+        "the runner summary line is not a diagnostic"
+    );
+    assert_eq!(code_changes(&state, "ana@example.com").await, 0);
+}
+
+#[tokio::test]
 async fn draft_ship_is_one_commit_and_clears() {
     let (state, _) = setup().await;
     let token = api_key_for(&state, "ana@example.com").await;
