@@ -205,7 +205,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.29@sha256:a10dffb698eb79d2643cf1621ae488e16b22b29ea355da02353161092e5faa7d
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.30@sha256:ab2c64c673eb5a5763db4234432ac55540aff4abf2a6c5671fede859e5043312
       # mold over the default bfd link: the contract probe harnesses are big links.
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
@@ -281,7 +281,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.29@sha256:a10dffb698eb79d2643cf1621ae488e16b22b29ea355da02353161092e5faa7d
+      OUTER_NOITE_EDGE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.30@sha256:ab2c64c673eb5a5763db4234432ac55540aff4abf2a6c5671fede859e5043312
       # mold over the default bfd link: the contract probe harnesses are big links.
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
@@ -341,7 +341,7 @@ jobs:
       contents: read
       packages: read
     env:
-      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.29@sha256:a10dffb698eb79d2643cf1621ae488e16b22b29ea355da02353161092e5faa7d
+      OUTER_NOITE_PUBLISH_GATE_IMAGE: ghcr.io/ryuzcorp/noite:0.3.0-beta.30@sha256:ab2c64c673eb5a5763db4234432ac55540aff4abf2a6c5671fede859e5043312
       # mold over the default bfd link: the contract probe harnesses are big links.
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
