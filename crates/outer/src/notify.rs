@@ -315,10 +315,13 @@ pub async fn claim_quota(
     })
 }
 
-/// Whether `email` opted out of this app's notify mail: the per-app
-/// one-click opt-out. The in-app toggles (`app.notify_owner`,
-/// `app_collaborator.notify`) are checked by [`recipients`]; this covers
-/// the link-based opt-out, which has no account-gated toggle.
+/// Whether `email` opted out of this app's notify mail, in any of the
+/// three layers: the per-app one-click opt-out, the in-app toggles
+/// (`app.notify_owner`, `app_collaborator.notify`, checked by
+/// [`recipients`]), or the account-level `app_messages` switch — which
+/// covers every app, including ones created later. The link-based layers
+/// have no account-gated toggle; this is the one lookup path for all of
+/// them.
 pub async fn notify_opted_out(
     pool: &SqlitePool,
     key: &[u8],
@@ -332,7 +335,17 @@ pub async fn notify_opted_out(
             .bind(crate::alerts::notify_scope(app_id))
             .fetch_optional(pool)
             .await?;
-    Ok(hit.is_some())
+    if hit.is_some() {
+        return Ok(true);
+    }
+    let user_id: Option<String> = sqlx::query_scalar("SELECT id FROM user WHERE email = ?1")
+        .bind(email)
+        .fetch_optional(pool)
+        .await?;
+    let Some(user_id) = user_id else {
+        return Ok(false);
+    };
+    Ok(!crate::alerts::get_prefs(pool, &user_id).await?.app_messages)
 }
 
 /// Lift the per-app one-click opt-out, e.g. when the recipient switches
@@ -571,6 +584,39 @@ mod tests {
             .expect("seeded app")
     }
 
+    fn capture_sender() -> (
+        EmailSender,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    ) {
+        let codes = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        (
+            EmailSender::Capture {
+                codes: codes.clone(),
+            },
+            codes,
+        )
+    }
+
+    fn send_args<'a>(
+        pool: &'a SqlitePool,
+        sender: &'a EmailSender,
+        from: &'a crate::auth::email::EmailFrom,
+        app: &'a crate::apps::App,
+        recipients: &'a [String],
+    ) -> SendAll<'a> {
+        SendAll {
+            pool,
+            key: b"outer-test-unsub-key",
+            issuer: "https://outer.now",
+            sender,
+            from,
+            app,
+            recipients,
+            subject: "New signup",
+            text: "someone signed up",
+        }
+    }
+
     #[tokio::test]
     async fn recipients_select_owner_and_opted_in_linked() {
         let pool = pool().await;
@@ -636,6 +682,112 @@ mod tests {
                 "{brand}"
             );
         }
+    }
+
+    fn from() -> crate::auth::email::EmailFrom {
+        crate::auth::email::EmailFrom {
+            name: "Shop via Outer".to_string(),
+            address: "hello@outer.now".to_string(),
+        }
+    }
+
+    /// Per-app one-click opt-outs skip only that app's mail: other
+    /// recipients still get their copy with footer and headers.
+    #[tokio::test]
+    async fn send_all_skips_per_app_opt_outs() {
+        let pool = pool().await;
+        seed(&pool).await;
+        let app = app(&pool).await;
+        let (sender, codes) = capture_sender();
+        let from = from();
+        crate::alerts::apply_unsubscribe_email(
+            &pool,
+            &crate::alerts::email_id(b"outer-test-unsub-key", "c1@example.com"),
+            &crate::alerts::notify_scope("app1"),
+            1_000,
+        )
+        .await
+        .unwrap();
+        let recipients = vec![
+            "owner@example.com".to_string(),
+            "c1@example.com".to_string(),
+        ];
+        let sent = send_all(&send_args(&pool, &sender, &from, &app, &recipients)).await;
+        assert_eq!(sent, 1);
+        let owner_mail = codes
+            .lock()
+            .unwrap()
+            .get("owner@example.com")
+            .cloned()
+            .expect("owner still mailed");
+        assert!(owner_mail.contains("List-Unsubscribe:"), "{owner_mail}");
+        assert!(owner_mail.contains("X-Outer-App: shop"), "{owner_mail}");
+        assert_eq!(
+            codes.lock().unwrap().get("c1@example.com"),
+            None,
+            "opted-out collaborator stays silent"
+        );
+    }
+
+    /// The account-level switch suppresses every app's mail for that
+    /// person — owner and collaborator alike, including apps created
+    /// later — while everyone else still gets theirs.
+    #[tokio::test]
+    async fn account_switch_suppresses_every_app_including_later_ones() {
+        let pool = pool().await;
+        seed(&pool).await;
+        let app = app(&pool).await;
+        let (sender, codes) = capture_sender();
+        let from = from();
+        for (user, scope) in [
+            ("owner1", crate::alerts::SCOPE_APP_MESSAGES),
+            ("c1", crate::alerts::SCOPE_APP_MESSAGES),
+        ] {
+            crate::alerts::apply_unsubscribe(&pool, b"outer-test-unsub-key", user, scope, 1_000)
+                .await
+                .unwrap();
+        }
+        let recipients = vec![
+            "owner@example.com".to_string(),
+            "c1@example.com".to_string(),
+        ];
+        let sent = send_all(&send_args(&pool, &sender, &from, &app, &recipients)).await;
+        assert_eq!(sent, 0, "both opted out at the account level");
+        assert!(codes.lock().unwrap().is_empty());
+
+        // A later-created app is covered too: no per-app row needed.
+        sqlx::query(
+            "INSERT INTO app (id, slug, owner_id, uid, port, internal_port, \
+             last_activity_at, created_at) \
+             VALUES ('app2', 'newshop', 'owner1', 300002, 20003, 20004, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app2 = crate::apps::get_by_slug(&pool, "newshop")
+            .await
+            .unwrap()
+            .expect("seeded app");
+        let recipients = vec!["owner@example.com".to_string()];
+        let sent = send_all(&send_args(&pool, &sender, &from, &app2, &recipients)).await;
+        assert_eq!(sent, 0, "later apps are covered by the account switch");
+
+        // Switching back on restores mail without any per-app change.
+        crate::alerts::set_prefs(
+            &pool,
+            "owner1",
+            &crate::alerts::PrefsPatch {
+                app_messages: Some(true),
+                ..crate::alerts::PrefsPatch::default()
+            },
+            2_000,
+        )
+        .await
+        .unwrap();
+        let recipients = vec!["owner@example.com".to_string()];
+        let sent = send_all(&send_args(&pool, &sender, &from, &app2, &recipients)).await;
+        assert_eq!(sent, 1, "re-enable restores mail");
+        assert!(codes.lock().unwrap().contains_key("owner@example.com"));
     }
 
     #[test]

@@ -292,11 +292,31 @@ fn minutes_ago(now: i64, since: i64) -> i64 {
 
 /// Send one operator mail to every non-opted-out admin, recording the
 /// dedupe row only when at least one send landed (a dead mailer retries on
-/// the next tick instead of going silent). At most one mail per alert key
-/// per [`OpsAlertConfig::cooldown`] (24 h by default) for EVERY kind. Never
+/// the next tick instead of going silent). The `(key, kind)` bound is
+/// checked once up front — never inside the per-admin loop — so every
+/// admin is paged, not just the first. At most one mail per alert key per
+/// [`OpsAlertConfig::cooldown`] (24 h by default) for EVERY kind. Never
 /// raises. An opted-out admin is skipped, never queued.
 async fn notify_ops(ctx: &OpsCtx<'_>, kind: &str, key: &str, subject: &str, body: &str, now: i64) {
     if ctx.admins.is_empty() {
+        return;
+    }
+    let debounced = match crate::alerts::should_send(
+        ctx.pool,
+        key,
+        kind,
+        now,
+        ctx.cfg.cooldown.as_millis() as i64,
+    )
+    .await
+    {
+        Ok(debounced) => debounced,
+        Err(err) => {
+            tracing::warn!(kind, error = %format!("{err:#}"), "ops alert debounce lookup failed");
+            return;
+        }
+    };
+    if !debounced {
         return;
     }
     let mut sent = 0;
@@ -324,15 +344,14 @@ async fn notify_ops(ctx: &OpsCtx<'_>, kind: &str, key: &str, subject: &str, body
                 manage: None,
                 extra_headers: Vec::new(),
                 from: None,
-                debounce: Some((key.to_string(), kind, ctx.cfg.cooldown.as_millis() as i64)),
+                // No per-copy debounce: the shared bound above gates the
+                // tick, and every copy still runs its own opt-out check.
+                debounce: None,
                 now,
             },
         )
         .await
         {
-            // The debounce row is shared per key, so the first delivered
-            // copy stamps it and the rest reuse it; every copy still runs
-            // its own opt-out check.
             crate::alerts::SendOutcome::Sent => sent += 1,
             crate::alerts::SendOutcome::Suppressed => {}
             crate::alerts::SendOutcome::Failed => {
@@ -340,11 +359,15 @@ async fn notify_ops(ctx: &OpsCtx<'_>, kind: &str, key: &str, subject: &str, body
             }
         }
     }
-    if sent == 0 {
+    if sent > 0 {
+        if let Err(err) = crate::alerts::record_send(ctx.pool, key, kind, now).await {
+            tracing::warn!(kind, error = %format!("{err:#}"), "ops alert ledger insert failed");
+        }
+    } else {
         tracing::info!(
             kind,
             key,
-            "operator alert sent to nobody (opt-out, debounce or failure)"
+            "operator alert sent to nobody (opt-out or failure)"
         );
     }
 }
@@ -833,6 +856,134 @@ mod tests {
             .unwrap();
         check_suspended(&ctx, NOW + cfg.cooldown.as_millis() as i64).await;
         assert_eq!(ledger_count(&pool, KIND_SUSPENDED).await, 1);
+    }
+
+    /// The shared bound gates the tick, not the loop: every healthy admin
+    /// is paged (not just the first), an opt-out skips only its own admin,
+    /// and a new day pages again — while inside the window nobody is.
+    #[tokio::test]
+    async fn notify_ops_pages_every_admin_not_just_the_first() {
+        let pool = test_pool().await;
+        let (config, codes) = test_config();
+        let sync = StateSync::new("test-fanout");
+        seed_user(&pool, "a1", "first-admin@example.com").await;
+        let admins = vec![
+            "first-admin@example.com".to_string(),
+            "second-admin@example.com".to_string(),
+        ];
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(&pool, &sync, &config.email, &admins, &cfg, dir.path());
+        let day = cfg.cooldown.as_millis() as i64;
+
+        notify_ops(&ctx, KIND_DISK, "ops:disk", "subject", "body", NOW).await;
+        assert_eq!(ledger_count(&pool, KIND_DISK).await, 1);
+        assert!(codes
+            .lock()
+            .unwrap()
+            .contains_key("first-admin@example.com"));
+        assert!(codes
+            .lock()
+            .unwrap()
+            .contains_key("second-admin@example.com"));
+
+        // One admin opts out: the other is still paged, on its own copy.
+        crate::alerts::apply_unsubscribe(&pool, KEY, "a1", crate::alerts::SCOPE_OPS, NOW)
+            .await
+            .unwrap();
+        codes.lock().unwrap().clear();
+        notify_ops(&ctx, KIND_DISK, "ops:disk", "subject", "body", NOW + day).await;
+        assert_eq!(ledger_count(&pool, KIND_DISK).await, 2);
+        assert!(!codes
+            .lock()
+            .unwrap()
+            .contains_key("first-admin@example.com"));
+        assert!(codes
+            .lock()
+            .unwrap()
+            .contains_key("second-admin@example.com"));
+
+        // Inside the window: nobody, not even the healthy admin.
+        codes.lock().unwrap().clear();
+        notify_ops(
+            &ctx,
+            KIND_DISK,
+            "ops:disk",
+            "subject",
+            "body",
+            NOW + day + 3_600_000,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_DISK).await, 2);
+        assert!(codes.lock().unwrap().is_empty());
+    }
+
+    /// A failed copy does not cancel the rest: the second admin is still
+    /// paged and the bound still records, while an all-failed tick records
+    /// nothing and retries.
+    #[tokio::test]
+    async fn notify_ops_first_failure_still_pages_the_second() {
+        let pool = test_pool().await;
+        let (base, inbox, server) = fake_email_server().await;
+        let sender = EmailSender::noite(
+            crate::platform::NoitePlatform::for_tests(&base),
+            crate::auth::EmailFrom::parse("Outer <hello@outer.now>"),
+        );
+        let sync = StateSync::new("test-fanout-fail");
+        let cfg = cfg();
+        let dir = tempfile::tempdir().unwrap();
+        let failing = "ops-ratelimit@example.com".to_string();
+        let healthy = "ops-ok@example.com".to_string();
+
+        // A failing first copy does not cancel the rest: the healthy
+        // admin is still paged and the bound still records.
+        let admins = vec![failing.clone(), healthy.clone()];
+        let octx = ctx(&pool, &sync, &sender, &admins, &cfg, dir.path());
+        notify_ops(&octx, KIND_DISK, "ops:disk", "subject", "body", NOW).await;
+        assert_eq!(
+            inbox.delivered.lock().unwrap().clone(),
+            vec![healthy.clone()]
+        );
+        assert_eq!(ledger_count(&pool, KIND_DISK).await, 1);
+        inbox.delivered.lock().unwrap().clear();
+
+        // Only the failing admin: nothing lands, nothing records, and the
+        // next tick retries instead of going silent for a day.
+        let admins = vec![failing.clone()];
+        let octx = ctx(&pool, &sync, &sender, &admins, &cfg, dir.path());
+        notify_ops(&octx, KIND_EMAIL, "ops:email", "subject", "body", NOW).await;
+        assert_eq!(ledger_count(&pool, KIND_EMAIL).await, 0);
+        assert!(inbox.delivered.lock().unwrap().is_empty());
+        notify_ops(
+            &octx,
+            KIND_EMAIL,
+            "ops:email",
+            "subject",
+            "body",
+            NOW + 3_600_000,
+        )
+        .await;
+        assert_eq!(ledger_count(&pool, KIND_EMAIL).await, 0);
+        assert!(inbox.delivered.lock().unwrap().is_empty());
+
+        // The healthy admin joins: its copy lands and the bound records.
+        let admins = vec![failing.clone(), healthy.clone()];
+        let octx = ctx(&pool, &sync, &sender, &admins, &cfg, dir.path());
+        notify_ops(
+            &octx,
+            KIND_EMAIL,
+            "ops:email",
+            "subject",
+            "body",
+            NOW + 7_200_000,
+        )
+        .await;
+        assert_eq!(
+            inbox.delivered.lock().unwrap().clone(),
+            vec![healthy.clone()]
+        );
+        assert_eq!(ledger_count(&pool, KIND_EMAIL).await, 1);
+        server.abort();
     }
 
     /// A flapping condition pages once per day: suspend, lift, suspend

@@ -13,13 +13,15 @@ export interface SetNotifyPreferenceInput {
 
 export interface SetNotifyPreferenceOutput {
   notify: boolean;
+  /** True when the account-level "Messages from your apps" switch holds this toggle off. */
+  account_muted: boolean;
 }
 
 const setNotifyPreference: ConsoleAction<SetNotifyPreferenceInput, SetNotifyPreferenceOutput> = {
   name: "set_notify_preference",
   title: "Set notification emails",
   description:
-    "Turn your own notification emails for an app on or off. Owners flip the owner subscription, collaborators flip their own. Returns {notify}.",
+    "Turn your own notification emails for an app on or off. Owners flip the owner subscription, collaborators flip their own. Returns the effective {notify} plus {account_muted}, which is true while the Account-level app-messages switch holds it off.",
   inputSchema: {
     type: "object",
     properties: {

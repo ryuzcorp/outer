@@ -197,7 +197,7 @@ export const updateAlertPrefs: ConsoleAction<
   name: "update_alert_prefs",
   title: "Update email notification prefs",
   description:
-    "Flip this account's email notification toggles (deploy failures, error spikes, quota thresholds, inactivity reminders, billing, collaboration, operator, moderation). Pass only the toggles to change; the rest stay as they are. Pass all_off to turn everything off at once. Returns the effective toggles.",
+    "Flip this account's email notification toggles (deploy failures, error spikes, quota thresholds, inactivity reminders, billing, collaboration, operator, moderation, app messages). Pass only the toggles to change; the rest stay as they are. Pass all_off to turn everything off at once. Returns the effective toggles.",
   inputSchema: {
     type: "object",
     properties: {
@@ -236,6 +236,11 @@ export const updateAlertPrefs: ConsoleAction<
         type: "boolean",
         description:
           "Email the account when Outer's review holds, suspends, or lifts the hold on one of their apps.",
+      },
+      app_messages: {
+        type: "boolean",
+        description:
+          "Master switch for app notification emails across every app, including ones joined later. Turning it off stops all per-app notification mail; per-app switches stay for finer control.",
       },
       all_off: {
         type: "boolean",

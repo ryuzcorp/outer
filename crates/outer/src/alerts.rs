@@ -69,6 +69,10 @@ pub const SCOPE_OPS: &str = "ops";
 /// holds, suspensions and hold lifts. The confirm page says plainly that
 /// hold/suspend notices stop.
 pub const SCOPE_MODERATION: &str = "moderation";
+/// Account-level switch for app notify mail: off suppresses every
+/// `notify:<app>` mail to that person, including apps created later. The
+/// per-app link and switch stay for finer control.
+pub const SCOPE_APP_MESSAGES: &str = "app_messages";
 /// Per-app notify scope prefix: the full scope is `notify:<app_id>`. The
 /// one-click link flips the app's own notify opt-out; the console app page
 /// flips it back.
@@ -103,6 +107,7 @@ pub struct AlertPrefs {
     pub collaboration: bool,
     pub ops: bool,
     pub moderation: bool,
+    pub app_messages: bool,
 }
 
 impl Default for AlertPrefs {
@@ -116,6 +121,7 @@ impl Default for AlertPrefs {
             collaboration: true,
             ops: true,
             moderation: true,
+            app_messages: true,
         }
     }
 }
@@ -135,6 +141,7 @@ impl AlertPrefs {
             SCOPE_COLLABORATION => self.collaboration,
             SCOPE_OPS => self.ops,
             SCOPE_MODERATION => self.moderation,
+            SCOPE_APP_MESSAGES => self.app_messages,
             // Per-app notify scopes live in the `email_optout` table, so
             // they read on here. `all` is never a live mail scope: it only
             // verifies old, already-delivered v1 links and drives all_off.
@@ -154,6 +161,7 @@ pub struct PrefsPatch {
     pub collaboration: Option<bool>,
     pub ops: Option<bool>,
     pub moderation: Option<bool>,
+    pub app_messages: Option<bool>,
 }
 
 /// Everything one alert send needs: explicit dependencies, no globals.
@@ -167,14 +175,14 @@ pub struct Ctx<'a> {
     pub key: &'a [u8],
 }
 
-/// One `alert_prefs` row: the eight toggles in column order.
-type PrefsRow = (i64, i64, i64, i64, i64, i64, i64, i64);
+/// One `alert_prefs` row: the nine toggles in column order.
+type PrefsRow = (i64, i64, i64, i64, i64, i64, i64, i64, i64);
 
 /// The toggles for `user_id`, defaulting to all-on when no row exists.
 pub async fn get_prefs(pool: &SqlitePool, user_id: &str) -> anyhow::Result<AlertPrefs> {
     let row: Option<PrefsRow> = sqlx::query_as(
         "SELECT deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, \
-         moderation \
+         moderation, app_messages \
          FROM alert_prefs WHERE user_id = ?1",
     )
     .bind(user_id)
@@ -191,6 +199,7 @@ pub async fn get_prefs(pool: &SqlitePool, user_id: &str) -> anyhow::Result<Alert
             collaboration,
             ops,
             moderation,
+            app_messages,
         )) => AlertPrefs {
             deploy_failed: deploy_failed != 0,
             error_spike: error_spike != 0,
@@ -200,6 +209,7 @@ pub async fn get_prefs(pool: &SqlitePool, user_id: &str) -> anyhow::Result<Alert
             collaboration: collaboration != 0,
             ops: ops != 0,
             moderation: moderation != 0,
+            app_messages: app_messages != 0,
         },
     })
 }
@@ -222,14 +232,15 @@ pub async fn set_prefs(
         collaboration: patch.collaboration.unwrap_or(current.collaboration),
         ops: patch.ops.unwrap_or(current.ops),
         moderation: patch.moderation.unwrap_or(current.moderation),
+        app_messages: patch.app_messages.unwrap_or(current.app_messages),
     };
     sqlx::query(
         "INSERT INTO alert_prefs (user_id, deploy_failed, error_spike, quota, inactivity, \
-           billing, collaboration, ops, moderation, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+           billing, collaboration, ops, moderation, app_messages, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
          ON CONFLICT(user_id) DO UPDATE SET deploy_failed = ?2, error_spike = ?3, quota = ?4, \
            inactivity = ?5, billing = ?6, collaboration = ?7, ops = ?8, moderation = ?9, \
-           updated_at = ?10",
+           app_messages = ?10, updated_at = ?11",
     )
     .bind(user_id)
     .bind(next.deploy_failed as i64)
@@ -240,6 +251,7 @@ pub async fn set_prefs(
     .bind(next.collaboration as i64)
     .bind(next.ops as i64)
     .bind(next.moderation as i64)
+    .bind(next.app_messages as i64)
     .bind(now)
     .execute(pool)
     .await?;
@@ -270,6 +282,7 @@ pub async fn effective_prefs(
         (SCOPE_COLLABORATION, &mut prefs.collaboration),
         (SCOPE_OPS, &mut prefs.ops),
         (SCOPE_MODERATION, &mut prefs.moderation),
+        (SCOPE_APP_MESSAGES, &mut prefs.app_messages),
     ] {
         if has_email_optout(pool, &id, scope).await? {
             *flag = false;
@@ -312,6 +325,9 @@ pub async fn clear_email_optouts(
     }
     if patch.moderation == Some(true) {
         scopes.push(SCOPE_MODERATION);
+    }
+    if patch.app_messages == Some(true) {
+        scopes.push(SCOPE_APP_MESSAGES);
     }
     for scope in scopes {
         sqlx::query("DELETE FROM email_optout WHERE email_hash = ?1 AND scope = ?2")
@@ -420,6 +436,7 @@ fn token_scope_ok(scope: &str) -> bool {
             | SCOPE_COLLABORATION
             | SCOPE_OPS
             | SCOPE_MODERATION
+            | SCOPE_APP_MESSAGES
     ) || is_notify_scope(scope)
 }
 
@@ -539,6 +556,7 @@ pub async fn apply_unsubscribe(
             collaboration: Some(false),
             ops: Some(false),
             moderation: Some(false),
+            app_messages: Some(false),
         },
         KIND_DEPLOY_FAILED => PrefsPatch {
             deploy_failed: Some(false),
@@ -570,6 +588,10 @@ pub async fn apply_unsubscribe(
         },
         SCOPE_MODERATION => PrefsPatch {
             moderation: Some(false),
+            ..PrefsPatch::default()
+        },
+        SCOPE_APP_MESSAGES => PrefsPatch {
+            app_messages: Some(false),
             ..PrefsPatch::default()
         },
         _ => PrefsPatch {
@@ -652,6 +674,7 @@ pub fn scope_label(scope: &str) -> &'static str {
         SCOPE_OPS => "operator",
         SCOPE_QUOTA => "quota",
         SCOPE_MODERATION => "moderation",
+        SCOPE_APP_MESSAGES => "app messages",
         _ => {
             if is_notify_scope(scope) {
                 "app notification"
@@ -1723,6 +1746,7 @@ mod tests {
                 collaboration: true,
                 ops: true,
                 moderation: true,
+                app_messages: true,
             }
         );
 
@@ -1742,6 +1766,7 @@ mod tests {
                 collaboration: false,
                 ops: false,
                 moderation: false,
+                app_messages: false,
             }
         );
     }
@@ -2494,6 +2519,7 @@ mod tests {
             SCOPE_COLLABORATION,
             SCOPE_OPS,
             SCOPE_MODERATION,
+            SCOPE_APP_MESSAGES,
         ]
     }
 
@@ -2594,6 +2620,7 @@ mod tests {
                 collaboration: false,
                 ops: false,
                 moderation: false,
+                app_messages: false,
             }
         );
     }

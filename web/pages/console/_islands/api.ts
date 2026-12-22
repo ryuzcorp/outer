@@ -87,6 +87,12 @@ export interface ConsoleApp {
   always_on: boolean;
   /** Your own notification-email subscription for this app. */
   notify: boolean;
+  /**
+   * True when the account-level "Messages from your apps" switch holds this
+   * app's toggle off: the switch shows off and disabled, with a hint linking
+   * to Account.
+   */
+  notify_account_muted?: boolean;
   status: string;
   last_request_at: number | null;
   /** Inactivity deadline (spec §7.8), absent on Pro. */
@@ -381,6 +387,7 @@ export interface AlertPrefs {
   collaboration: boolean;
   ops: boolean;
   moderation: boolean;
+  app_messages: boolean;
 }
 
 export interface AccountSummary {

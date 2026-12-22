@@ -862,26 +862,33 @@ async fn api_app(
         "deploys": deploys,
         "preview": preview,
     });
-    // The caller's own notify-email subscription (feature F3): the owner's
-    // bit, or the collaborator's own row. A missing row reads as off; the
-    // admin view carries the owner's bit. Best effort like the rest of this
-    // object: a ledger failure hides the card rather than failing the page.
-    v["notify"] = match role {
-        crate::collaborators::Role::Owner => json!(app.notify_owner),
-        crate::collaborators::Role::Collaborator => {
-            let own: Option<i64> = sqlx::query_scalar(
-                "SELECT notify FROM app_collaborator \
-                 WHERE app_id = ?1 AND (userId = ?2 OR email = ?3)",
-            )
-            .bind(&app.id)
-            .bind(&account.id)
-            .bind(crate::auth::normalize_email(&account.email))
-            .fetch_optional(&mcp.pool)
-            .await
-            .unwrap_or(None);
-            json!(own.is_some_and(|flag| flag != 0))
-        }
+    // The caller's own notify-email subscription (feature F3): the per-app
+    // bit ANDed with the link opt-outs and the account-level `app_messages`
+    // switch, so the card shows the true state. Best effort like the rest
+    // of this object: a lookup failure falls back to the raw per-app bit
+    // rather than failing the page.
+    let (notify, account_muted) = match notify::own_notify(
+        &mcp.pool,
+        &mcp.unsub_key,
+        &app,
+        role,
+        &account.id,
+        &account.email,
+        authz.admin,
+    )
+    .await
+    {
+        Ok(own) => (own.notify, own.account_muted),
+        Err(_) => (
+            match role {
+                crate::collaborators::Role::Owner => app.notify_owner,
+                crate::collaborators::Role::Collaborator => false,
+            },
+            false,
+        ),
     };
+    v["notify"] = json!(notify);
+    v["notify_account_muted"] = json!(account_muted);
     // Inactivity deadline (spec §7.8) when it applies; Pro-owned apps
     // carry no key.
     let (owner_plan, owner_last) = crate::inactivity::owner_clock(&mcp.pool, &app.owner_id).await;
@@ -4756,6 +4763,39 @@ mod tests {
         let got: serde_json::Value = body.parse().unwrap();
         assert_eq!(got["role"], "owner");
         assert_eq!(got["notify"], true);
+    }
+
+    /// The account-level app-messages switch holds the app page toggle off
+    /// and disabled: the app detail and the per-app endpoint both report
+    /// the effective state plus the muted flag.
+    #[tokio::test]
+    async fn console_notify_account_switch_holds_app_off() {
+        let (app, pool, _, _) = test_app().await;
+        let now = crate::auth::now_ms();
+        seed_app(&pool, "ana@example.com", "groceries", now).await;
+        let ana = login(&pool, "ana@example.com").await;
+        // Per-app bit on (the seed default), account switch off.
+        crate::alerts::apply_unsubscribe(
+            &pool,
+            b"outer-test-unsub-key",
+            "acct-ana@example.com",
+            crate::alerts::SCOPE_APP_MESSAGES,
+            now,
+        )
+        .await
+        .unwrap();
+        let (status, _, body) =
+            send(&app, authed("/api/console/apps/groceries/notify", &ana)).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = body.parse().unwrap();
+        assert_eq!(got["notify"], false, "effective state is off");
+        assert_eq!(got["account_muted"], true, "UI renders off and disabled");
+        // The app detail card agrees.
+        let (status, _, body) = send(&app, authed("/api/console/apps/groceries", &ana)).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = body.parse().unwrap();
+        assert_eq!(got["notify"], false);
+        assert_eq!(got["notify_account_muted"], true);
     }
 
     #[tokio::test]

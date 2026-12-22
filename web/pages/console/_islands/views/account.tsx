@@ -8,13 +8,7 @@ import { alert } from "coatx/alert";
 import { badge } from "coatx/badge";
 import { button } from "coatx/button";
 import { card, cardContent, cardTitle } from "coatx/card";
-import {
-  dialogBackdrop,
-  dialogContent,
-  dialogDescription,
-  dialogFooter,
-  dialogTitle,
-} from "coatx/dialog";
+import { dialogBackdrop, dialogContent, dialogFooter, dialogTitle } from "coatx/dialog";
 import { colors } from "coatx/tokens.stylex";
 import { field } from "coatx/field";
 import { input } from "coatx/input";
@@ -1058,17 +1052,22 @@ function EmailAlertsCard({
     {
       key: "inactivity",
       label: "Inactivity reminders",
-      hint: "One email each at 30, 7, and 1 day before a Free app is deleted for inactivity.",
+      hint: "One email each at 30, 7, and 1 day before a Free app is deleted for inactivity. Deletion still happens on schedule — this only stops the warnings.",
     },
     {
       key: "billing",
       label: "Billing and deletion warnings",
-      hint: "Pro payment failures, Pro ending, and warnings before a stopped app is deleted. Turning this off stops payment and deletion warnings.",
+      hint: "Pro payment failures, Pro ending, and warnings before a stopped app is deleted. Turning this off stops payment and deletion warnings; plan changes still happen on schedule.",
     },
     {
       key: "collaboration",
       label: "Invites and ownership",
       hint: "When someone adds you to an app, or ownership of an app passes to you.",
+    },
+    {
+      key: "app_messages",
+      label: "Messages from your apps",
+      hint: "One switch for notification emails from every app, including ones you join later. Per-app switches stay for finer control.",
     },
     {
       key: "ops",
@@ -1087,6 +1086,7 @@ function EmailAlertsCard({
     busy.set(true);
     try {
       onSaved(await updateAlertPrefs.run({ [key]: value }));
+      turnedAllOff.set(false);
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1098,7 +1098,7 @@ function EmailAlertsCard({
     busy.set(true);
     try {
       onSaved(await updateAlertPrefs.run({ all_off: true }));
-      notice_off.set(true);
+      turnedAllOff.set(true);
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1106,7 +1106,8 @@ function EmailAlertsCard({
     }
   }
 
-  const notice_off = atom(false);
+  const turnedAllOff = atom(false);
+  const confirmOffOpen = atom(false);
   const visible = rows.filter((row) => !row.adminOnly || isAdmin);
 
   return (
@@ -1118,9 +1119,7 @@ function EmailAlertsCard({
       <div class={`${cardContent()} ${x(ui.minW0, ui.flexCol, ui.gap3)}`}>
         <h2 class={`${cardTitle()} ${x(ui.m0)}`}>Email notifications</h2>
         <p class={x(ui.m0, ui.minW0, ui.textSm, ui.opacity60)}>
-          Plain-text emails to your account address. Every email carries a one-click unsubscribe
-          link, and the switches below show the true current state — including opt-outs made through
-          a mail link — and switch back on.
+          Choose which emails you get. You can also unsubscribe from the link in any email.
         </p>
         {visible.map((row) => (
           <label
@@ -1167,16 +1166,46 @@ function EmailAlertsCard({
             type="button"
             class={`${button({ size: "sm", variant: "outline" })} ${x(ui.shrink0)}`}
             disabled={busy()}
-            onclick={() => void turnAllOff()}
+            onclick={() => confirmOffOpen.set(true)}
           >
             Turn off all email
           </button>
-          {notice_off() && (
+          {turnedAllOff() && (
             <p class={x(ui.m0, ui.minW0, ui.textXs, ui.opacity60)}>
-              Every email switch is now off.
+              Every email switch is now off. Flip any switch back on to hear from us again.
             </p>
           )}
         </div>
+        {confirmOffOpen() && (
+          <ShellModal label="Turn off all email?" onClose={() => confirmOffOpen.set(false)}>
+            <DialogDescription class={x(ui.textSm, ui.breakWords, ui.minW0, ui.m0)}>
+              You will stop getting warnings before an app is deleted, payment problems, and
+              moderation decisions. Sign-in codes still arrive — they are only ever sent when you
+              ask for one.
+            </DialogDescription>
+            <div class={dialogFooter()}>
+              <button
+                type="button"
+                class={button({ variant: "ghost" })}
+                disabled={busy()}
+                onclick={() => confirmOffOpen.set(false)}
+              >
+                Keep my emails
+              </button>
+              <button
+                type="button"
+                class={button()}
+                disabled={busy()}
+                onclick={() => {
+                  confirmOffOpen.set(false);
+                  void turnAllOff();
+                }}
+              >
+                {busy() ? "Turning off…" : "Turn everything off"}
+              </button>
+            </div>
+          </ShellModal>
+        )}
       </div>
     </section>
   );

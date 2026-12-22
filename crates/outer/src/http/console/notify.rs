@@ -46,12 +46,21 @@ struct NotifyBody {
     on: bool,
 }
 
-/// The caller's own subscription bit: the owner's `app.notify_owner`, a
-/// collaborator's own `app_collaborator.notify` row, the owner's bit for
-/// the admin view (it owns no subscription of its own). The collaborator
-/// match mirrors [`crate::collaborators::role`]: the account id or the
-/// normalized email, so a linked row is found either way.
-async fn own_notify(
+/// The caller's own effective subscription: the owner's
+/// `app.notify_owner`, a collaborator's own `app_collaborator.notify` row,
+/// the owner's bit for the admin view (it owns no subscription of its
+/// own). The collaborator match mirrors [`crate::collaborators::role`]:
+/// the account id or the normalized email, so a linked row is found
+/// either way. The result ANDs the per-app bit with the link opt-outs and
+/// the account-level `app_messages` switch, so the toggle shows the true
+/// state; `account_muted` tells the UI to render it off and disabled.
+pub(crate) struct OwnNotify {
+    pub notify: bool,
+    pub account_muted: bool,
+}
+
+/// The caller's own subscription bits (see [`OwnNotify`]).
+pub(crate) async fn own_notify(
     pool: &sqlx::SqlitePool,
     key: &[u8],
     app: &crate::apps::App,
@@ -59,7 +68,7 @@ async fn own_notify(
     account_id: &str,
     email: &str,
     admin: bool,
-) -> Result<bool, Box<Response>> {
+) -> Result<OwnNotify, Box<Response>> {
     let bit = if admin || role == Role::Owner {
         app.notify_owner
     } else {
@@ -81,12 +90,31 @@ async fn own_notify(
         })?;
         notify.is_some_and(|flag| flag != 0)
     };
-    // The one-click opt-out reads off too, so the toggle shows the true
-    // state including opt-outs made through a mail link.
+    // The one-click opt-out and the account-level switch read off too, so
+    // the toggle shows the true state including opt-outs made through a
+    // mail link or on the Account page. The admin view owns no subscription
+    // of its own, so the admin's personal switch never mutes it.
+    let account_muted = if admin {
+        false
+    } else {
+        match crate::alerts::get_prefs(pool, account_id).await {
+            Ok(prefs) => !prefs.app_messages,
+            Err(_) => {
+                return Err(Box::new(nostore_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "unavailable",
+                    "could not load the preference right now",
+                )));
+            }
+        }
+    };
     let opted_out = crate::notify::notify_opted_out(pool, key, &app.id, email)
         .await
         .unwrap_or(false);
-    Ok(bit && !opted_out)
+    Ok(OwnNotify {
+        notify: bit && !opted_out && !account_muted,
+        account_muted,
+    })
 }
 
 /// `GET /api/console/apps/:slug/notify`.
@@ -111,7 +139,7 @@ async fn api_notify(
         Ok(authz) => authz,
         Err(res) => return *res,
     };
-    let notify = match own_notify(
+    let own = match own_notify(
         &mcp.pool,
         &mcp.unsub_key,
         &authz.app,
@@ -122,7 +150,7 @@ async fn api_notify(
     )
     .await
     {
-        Ok(notify) => notify,
+        Ok(own) => own,
         Err(res) => return *res,
     };
     ok_json(json!({
@@ -132,7 +160,8 @@ async fn api_notify(
             Role::Collaborator => "collaborator",
         },
         "admin": authz.admin,
-        "notify": notify,
+        "notify": own.notify,
+        "account_muted": own.account_muted,
     }))
 }
 
@@ -178,7 +207,31 @@ async fn api_notify_set(
     {
         return *res;
     }
-    ok_json(json!({"notify": body.on}))
+    // The effective value, not the bare bit: the account switch or a
+    // link opt-out can hold it off. Re-read the app: `authz.app` predates
+    // the flip above.
+    let fresh = crate::apps::get_by_slug(&mcp.pool, &authz.app.slug)
+        .await
+        .ok()
+        .flatten();
+    let effective = match fresh {
+        Some(app) => match own_notify(
+            &mcp.pool,
+            &mcp.unsub_key,
+            &app,
+            authz.role,
+            &authz.account.id,
+            &authz.account.email,
+            authz.admin,
+        )
+        .await
+        {
+            Ok(own) => json!({"notify": own.notify, "account_muted": own.account_muted}),
+            Err(_) => json!({"notify": body.on, "account_muted": false}),
+        },
+        None => json!({"notify": body.on, "account_muted": false}),
+    };
+    ok_json(effective)
 }
 
 async fn set_own_notify(

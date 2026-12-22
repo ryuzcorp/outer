@@ -120,6 +120,7 @@ async fn api_account(State(state): State<crate::http::AppState>, headers: Header
                     "collaboration": prefs.collaboration,
                     "ops": prefs.ops,
                     "moderation": prefs.moderation,
+                    "app_messages": prefs.app_messages,
                 },
                 "is_admin": crate::auth::is_admin(&mcp.auth.config, &summary.email),
                 "resets_at": summary.resets_at,
@@ -519,6 +520,7 @@ struct PrefsBody {
     collaboration: Option<bool>,
     ops: Option<bool>,
     moderation: Option<bool>,
+    app_messages: Option<bool>,
     /// When true, turn every toggle off at once (other fields ignored).
     all_off: Option<bool>,
 }
@@ -548,11 +550,12 @@ async fn api_update_prefs(
         && body.collaboration.is_none()
         && body.ops.is_none()
         && body.moderation.is_none()
+        && body.app_messages.is_none()
         && body.all_off != Some(true)
     {
         return err_json(AccountError::invalid_argument(
             "no toggles provided".to_string(),
-            "Pass at least one of deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, moderation, or all_off.".to_string(),
+            "Pass at least one of deploy_failed, error_spike, quota, inactivity, billing, collaboration, ops, moderation, app_messages, or all_off.".to_string(),
         ));
     }
     // Non-admins cannot flip the operator toggle through this endpoint; the
@@ -573,6 +576,7 @@ async fn api_update_prefs(
             collaboration: Some(false),
             ops: Some(false),
             moderation: Some(false),
+            app_messages: Some(false),
         }
     } else {
         crate::alerts::PrefsPatch {
@@ -584,6 +588,7 @@ async fn api_update_prefs(
             collaboration: body.collaboration,
             ops: body.ops,
             moderation: body.moderation,
+            app_messages: body.app_messages,
         }
     };
     let result: Result<serde_json::Value, AccountError> = async {
@@ -606,6 +611,7 @@ async fn api_update_prefs(
             "collaboration": prefs.collaboration,
             "ops": prefs.ops,
             "moderation": prefs.moderation,
+            "app_messages": prefs.app_messages,
         }))
     }
     .await;
@@ -615,8 +621,8 @@ async fn api_update_prefs(
         &account.id,
         "update_alert_prefs",
         &format!(
-            "update_alert_prefs deploy_failed={:?} error_spike={:?} quota={:?} inactivity={:?} billing={:?} collaboration={:?} ops={:?} moderation={:?} all_off={:?}",
-            body.deploy_failed, body.error_spike, body.quota, body.inactivity, body.billing, body.collaboration, body.ops, body.moderation, body.all_off
+            "update_alert_prefs deploy_failed={:?} error_spike={:?} quota={:?} inactivity={:?} billing={:?} collaboration={:?} ops={:?} moderation={:?} app_messages={:?} all_off={:?}",
+            body.deploy_failed, body.error_spike, body.quota, body.inactivity, body.billing, body.collaboration, body.ops, body.moderation, body.app_messages, body.all_off
         ),
         outcome,
         error_code,
@@ -648,12 +654,18 @@ async fn manage_for_scope(pool: &sqlx::SqlitePool, issuer: &str, scope: &str) ->
     crate::alerts::manage_url(issuer)
 }
 
-/// The confirm-page sentence for `scope`. Billing and moderation say
-/// plainly what stops.
+/// The confirm-page sentence for `scope`. Billing, inactivity and
+/// moderation say plainly what stops — and what still happens anyway.
 fn confirm_sentence(scope: &str) -> String {
     if scope == crate::alerts::SCOPE_BILLING {
         "Click below to stop getting billing emails from Outer. \
          Payment failure, Pro ending and app deletion warnings will stop. \
+         Your plan still changes on schedule — you just won't be warned. \
+         Change your mind anytime in the console under Account."
+            .to_string()
+    } else if scope == crate::alerts::SCOPE_INACTIVITY {
+        "Click below to stop getting inactivity reminder emails from Outer. \
+         Apps nobody uses are still deleted on schedule. You just won't be warned. \
          Change your mind anytime in the console under Account."
             .to_string()
     } else if scope == crate::alerts::SCOPE_MODERATION {
@@ -1869,7 +1881,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body["alerts"],
-            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": true, "inactivity": true, "billing": true, "collaboration": true, "ops": true, "moderation": true}),
+            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": true, "inactivity": true, "billing": true, "collaboration": true, "ops": true, "moderation": true, "app_messages": true}),
             "no row means all on"
         );
         assert_eq!(body["is_admin"], false);
@@ -1902,7 +1914,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             body,
-            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": false, "inactivity": true, "billing": true, "collaboration": true, "ops": true, "moderation": true})
+            serde_json::json!({"deploy_failed": true, "error_spike": true, "quota": false, "inactivity": true, "billing": true, "collaboration": true, "ops": true, "moderation": true, "app_messages": true})
         );
         let (status, body, _) = send(&app, get("/api/console/account", Some(&cookie), true)).await;
         assert_eq!(status, StatusCode::OK);
@@ -2117,6 +2129,15 @@ mod tests {
         assert!(html.contains("Payment failure"), "{html}");
         assert!(html.contains("deletion warnings will stop"), "{html}");
 
+        let token = crate::alerts::sign_unsubscribe(&key, &id, crate::alerts::SCOPE_INACTIVITY);
+        let (status, html) = unsubscribe_body(&app, &token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Apps nobody uses are still deleted on schedule"),
+            "{html}"
+        );
+        assert!(html.contains("You just won't be warned"), "{html}");
+
         let token = crate::alerts::sign_unsubscribe(&key, &id, crate::alerts::SCOPE_MODERATION);
         let (status, html) = unsubscribe_body(&app, &token).await;
         assert_eq!(status, StatusCode::OK);
@@ -2160,6 +2181,7 @@ mod tests {
             "collaboration",
             "ops",
             "moderation",
+            "app_messages",
         ] {
             assert_eq!(body[toggle], false, "{toggle}");
         }

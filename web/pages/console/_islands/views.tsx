@@ -3690,7 +3690,7 @@ function NotifyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => void 
             <Switch
               checked={app.notify}
               onCheckedChange={(next) => void change(next)}
-              disabled={pending() !== null}
+              disabled={pending() !== null || app.notify_account_muted === true}
               aria-label="Receive notification emails for this app"
               class={(s) => `${switchRoot({ checked: s.checked })} ${x(ui.shrink0)}`}
             >
@@ -3699,6 +3699,12 @@ function NotifyCard({ app, onRefresh }: { app: AppDetail; onRefresh: () => void 
             <span class={x(ui.textSm, ui.minW0, ui.breakWords)}>
               {app.notify ? "On — you'll get these emails" : "Off — you won't get these emails"}
             </span>
+            {app.notify_account_muted === true && (
+              <span class={x(ui.textSm, ui.minW0, ui.breakWords, ui.opacity60)}>
+                Turned off by the “Messages from your apps” switch in{" "}
+                <a href="/console?t=account#email-notifications">Account → Email notifications</a>.
+              </span>
+            )}
           </label>
         </div>
         {app.role === "owner" && (
