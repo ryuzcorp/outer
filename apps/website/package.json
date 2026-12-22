@@ -6,7 +6,6 @@
   "type": "module",
   "scripts": {
     "dev": "bun ./node_modules/blume/bin/blume.mjs dev",
-    "build": "bun ./node_modules/blume/bin/blume.mjs build && bun ./scripts/strip-private-sitemap.mjs",
     "preview": "bun ./node_modules/blume/bin/blume.mjs preview",
     "doctor": "bun ./node_modules/blume/bin/blume.mjs doctor",
     "validate": "bun ./node_modules/blume/bin/blume.mjs validate",
@@ -18,24 +17,24 @@
     "typecheck:landing": "bun ./node_modules/typescript/bin/tsc -p tsconfig.landing.json"
   },
   "dependencies": {
-    "@babel/core": "^7.29.17",
-    "@babel/plugin-syntax-typescript": "^7.27.1",
-    "@fontsource-variable/geist": "^5.3.0",
-    "@fontsource-variable/geist-mono": "^5.3.0",
-    "@ilha/astro": "^0.4.6",
-    "@ilha/ui-sdk": "0.1.0-beta.3",
-    "@stylexjs/babel-plugin": "^0.19.2",
-    "@stylexjs/stylex": "^0.19.2",
-    "@ui-sdk/core": "0.1.0-beta.25",
-    "blume": "^2.3.1",
-    "coatx": "^0.1.0-beta.4",
-    "ilha": "^0.17.4",
-    "lucide": "^1.94.0",
+    "@babel/core": "catalog:",
+    "@babel/plugin-syntax-typescript": "catalog:",
+    "@fontsource-variable/geist": "catalog:",
+    "@fontsource-variable/geist-mono": "catalog:",
+    "@ilha/astro": "catalog:",
+    "@ilha/ui-sdk": "catalog:",
+    "@stylexjs/babel-plugin": "catalog:",
+    "@stylexjs/stylex": "catalog:",
+    "@ui-sdk/core": "catalog:",
+    "blume": "catalog:",
+    "coatx": "catalog:",
+    "ilha": "catalog:",
+    "lucide": "catalog:",
     "outer-stylex": "workspace:*",
-    "simple-icons": "^16.37.0"
+    "simple-icons": "catalog:"
   },
   "devDependencies": {
-    "typescript": "6.0.3",
-    "vite-plus": "^1.11.0"
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
   }
 }

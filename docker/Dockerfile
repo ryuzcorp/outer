@@ -23,22 +23,21 @@ ARG OUTER_GIT_SHA=unknown
 # with bun: npm's resolver stalls on Astro's dependency tree (250k+
 # placements, no lockfile after hours), while `bun install` finishes in
 # seconds. One workspace install up front (a docs change must not reinstall
-# packages), then one layer per app (a console change must not rebuild the
-# docs): the root script merges both builds into `dist/site`.
-FROM docker.io/oven/bun:1.4-slim AS site
+# packages); sources copy in one layer after that. `vp run build` builds
+# both apps in parallel and assembles `dist/site`. The release image always
+# builds fresh in a new container, never from a task cache.
+FROM docker.io/oven/bun:1.5-slim AS site
 WORKDIR /site
-COPY package.json bun.lock ./
+COPY package.json bun.lock vite.config.ts ./
 COPY apps/website/package.json ./apps/website/
 COPY apps/dashboard/package.json ./apps/dashboard/
 COPY packages/outer-stylex/package.json ./packages/outer-stylex/
 RUN bun install --frozen-lockfile
 COPY packages/outer-stylex ./packages/outer-stylex
 COPY apps/website ./apps/website
-RUN (cd apps/website && bun run build)
 COPY apps/dashboard ./apps/dashboard
 COPY scripts/assemble-site.mjs ./scripts/
-RUN (cd apps/dashboard && bun run build) \
- && bun ./scripts/assemble-site.mjs
+RUN ./node_modules/.bin/vp run build
 
 # --- outer binary -------------------------------------------------------------
 # Same Rust as rust-toolchain.toml (scripts/check-pins.sh refuses drift).

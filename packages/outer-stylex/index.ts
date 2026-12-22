@@ -87,11 +87,7 @@ const transformStylexFile = async (
   };
 };
 
-export const outerStylex = ({
-  name,
-  roots,
-  rootDir,
-}: OuterStylexOptions): AstroIntegration => ({
+export const outerStylex = ({ name, roots, rootDir }: OuterStylexOptions): AstroIntegration => ({
   name,
   hooks: {
     "astro:config:setup": ({ updateConfig }) => {
@@ -121,18 +117,12 @@ export const outerStylex = ({
                     if (!source.includes("@stylexjs/stylex")) {
                       continue;
                     }
-                    const { rules } = await transformStylexFile(
-                      source,
-                      file,
-                      rootDir,
-                    );
+                    const { rules } = await transformStylexFile(source, file, rootDir);
                     rulesByFile.set(file, rules);
                   }
                 }
 
-                const allRules = stylexFiles(roots).flatMap(
-                  (file) => rulesByFile.get(file) ?? [],
-                );
+                const allRules = stylexFiles(roots).flatMap((file) => rulesByFile.get(file) ?? []);
 
                 return allRules.length > 0
                   ? stylexBabelPlugin.processStylexRules(allRules, {
@@ -151,11 +141,7 @@ export const outerStylex = ({
                   return undefined;
                 }
 
-                const { code: nextCode, rules } = await transformStylexFile(
-                  code,
-                  cleanId,
-                  rootDir,
-                );
+                const { code: nextCode, rules } = await transformStylexFile(code, cleanId, rootDir);
 
                 rulesByFile.set(cleanId, rules);
 

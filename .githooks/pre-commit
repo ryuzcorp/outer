@@ -79,19 +79,15 @@ if grep -qE '^(\.github/workflows/.*\.yml|rust-toolchain\.toml|docker/Dockerfile
   fi
 fi
 
-if grep -qE '^(apps/|packages/|package\.json|bun\.lock|scripts/assemble-site\.mjs)' <<<"$paths"; then
+if grep -qE '^(apps/|packages/|package\.json|bun\.lock|vite\.config\.ts|scripts/assemble-site\.mjs)' <<<"$paths"; then
   if [ -x node_modules/.bin/vp ]; then
-    for app in apps/website apps/dashboard; do
-      if grep -q "^$app/" <<<"$paths"; then
-        if (cd "$app" && ../../node_modules/.bin/vp staged); then
-          report "$app vp staged" 0
-        else
-          report "$app vp staged" 1
-        fi
-      fi
-    done
+    if ./node_modules/.bin/vp staged; then
+      report "vp staged" 0
+    else
+      report "vp staged" 1
+    fi
   else
-    echo "pre-commit: WARN: node_modules/.bin/vp not installed, skipping web staged checks"
+    echo "pre-commit: WARN: node_modules/.bin/vp not installed, skipping staged checks"
   fi
 fi
 

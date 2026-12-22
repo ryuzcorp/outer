@@ -27,8 +27,7 @@ const walk = (dir) =>
     return statSync(full).isDirectory() ? walk(full) : [full];
   });
 
-const relative = (base, full) =>
-  full.slice(base.length + 1);
+const relative = (base, full) => full.slice(base.length + 1);
 
 if (!existsSync(WEBSITE)) {
   console.error(`assemble-site: no website build at ${WEBSITE}`);
@@ -63,6 +62,4 @@ for (const full of walk(DASHBOARD)) {
   console.error(`assemble-site: collision with different bytes: ${rel}`);
   process.exit(1);
 }
-console.log(
-  `assemble-site: ${OUT} (website + ${copied} dashboard files, ${identical} identical)`,
-);
+console.log(`assemble-site: ${OUT} (website + ${copied} dashboard files, ${identical} identical)`);

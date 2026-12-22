@@ -3,24 +3,39 @@
   "version": "0.0.0",
   "private": true,
   "description": "Outer's web surface: website (Blume) and dashboard (Astro), assembled into one site.",
-  "type": "module",
   "workspaces": [
     "apps/*",
     "packages/*"
   ],
+  "type": "module",
   "scripts": {
-    "build": "bun run build:website && bun run build:dashboard && bun ./scripts/assemble-site.mjs",
-    "build:website": "(cd apps/website && bun run build)",
-    "build:dashboard": "(cd apps/dashboard && bun run build)",
-    "assemble": "bun ./scripts/assemble-site.mjs",
-    "dev:website": "(cd apps/website && bun run dev)",
-    "dev:dashboard": "(cd apps/dashboard && bun run dev)",
-    "lint": "(cd apps/website && bun run lint) && (cd apps/dashboard && bun run lint)",
-    "test": "(cd apps/website && bun run test) && (cd apps/dashboard && bun run test)",
-    "check": "(cd apps/website && bun run check) && (cd apps/dashboard && bun run check)",
-    "check:links": "bun ./apps/website/scripts/check-landing-links.mjs ./dist/site"
+    "check": "vp check",
+    "lint": "vp lint",
+    "test": "vp run -r --if-present test",
+    "dev:website": "vp -C apps/website run dev",
+    "dev:dashboard": "vp -C apps/dashboard run dev"
   },
   "devDependencies": {
+    "vite-plus": "catalog:"
+  },
+  "packageManager": "bun@1.5.0",
+  "catalog": {
+    "@babel/core": "^7.29.17",
+    "@babel/plugin-syntax-typescript": "^7.27.1",
+    "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "@ilha/astro": "^0.4.6",
+    "@ilha/ui-sdk": "0.1.0-beta.3",
+    "@stylexjs/babel-plugin": "^0.19.2",
+    "@stylexjs/stylex": "^0.19.2",
+    "@ui-sdk/core": "0.1.0-beta.25",
+    "astro": "7.4.12",
+    "blume": "^2.3.1",
+    "coatx": "^0.1.0-beta.4",
+    "ilha": "^0.17.4",
+    "lucide": "^1.94.0",
+    "simple-icons": "^16.37.0",
+    "typescript": "6.0.3",
     "vite-plus": "^1.11.0"
   }
 }

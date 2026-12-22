@@ -50,6 +50,7 @@ jobs:
               - 'scripts/assemble-site.mjs'
               - 'package.json'
               - 'bun.lock'
+              - 'vite.config.ts'
               - '.github/workflows/ci.yml'
 
   rust:
@@ -78,15 +79,15 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
       - run: bun install --frozen-lockfile
-      - run: bun run lint
-      - run: bun run test
-      - run: (cd apps/website && bun run doctor)
-      - run: (cd apps/website && bun run validate)
-      - run: (cd apps/website && bun run typecheck:landing)
-      - run: bun run build
-      - run: bun ./apps/website/scripts/check-landing-links.mjs ./dist/site
+      - run: echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: vp check
+      - run: vp run -r --if-present test
+      - run: vp -C apps/website run doctor
+      - run: vp -C apps/website run validate
+      - run: vp -C apps/website run typecheck:landing
+      - run: vp run check:links # builds dist/site first
 
   shell:
     runs-on: ubuntu-latest
