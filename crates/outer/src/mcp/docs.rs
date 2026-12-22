@@ -133,9 +133,30 @@ pub fn get(topic: &str) -> Option<&'static str> {
         .map(|(_, md)| strip_frontmatter(md))
 }
 
-/// Every topic name, for the `docs` description and error messages.
+/// Every topic name, for the `docs` description and error messages: the
+/// embedded agent guides plus the two `reference/` scopes the `docs` tool
+/// serves from the vendored VICE bundle.
 pub fn topic_list() -> Vec<&'static str> {
-    TOPICS.iter().map(|(name, _)| *name).collect()
+    TOPICS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(crate::examples::REFERENCE_SCOPES.iter().copied())
+        .collect()
+}
+
+/// Split a `docs` topic into a `reference/` scope and optional entry: bare
+/// `coatx`/`ui-sdk` is the scope index, `coatx/<name>` one component page.
+/// Anything else is not a reference topic.
+pub fn reference_parts(topic: &str) -> Option<(&str, Option<&str>)> {
+    match topic.split_once('/') {
+        None if crate::examples::REFERENCE_SCOPES.contains(&topic) => Some((topic, None)),
+        Some((scope, name))
+            if crate::examples::REFERENCE_SCOPES.contains(&scope) && !name.is_empty() =>
+        {
+            Some((scope, Some(name)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +174,49 @@ mod tests {
                 "{name} still carries frontmatter"
             );
         }
+    }
+
+    /// The app-creation guides name the stack in the served text itself:
+    /// the templates topic (the `create_app` companion) must name ilha,
+    /// @ilha/ui-sdk and coatx as mandatory, so the mandate survives
+    /// frontmatter stripping and reaches the agent verbatim.
+    #[test]
+    fn creation_topics_mandate_the_stack() {
+        for topic in ["templates", "quickstart"] {
+            let md = get(topic).unwrap_or_else(|| panic!("missing docs topic {topic}"));
+            let stripped = strip_frontmatter(md);
+            for required in ["ilha", "@ilha/ui-sdk", "coatx", "mandatory"] {
+                assert!(
+                    stripped.contains(required),
+                    "docs topic {topic} lacks {required:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn topic_list_names_the_reference_scopes() {
+        let topics = topic_list();
+        assert_eq!(topics.len(), TOPICS.len() + 2);
+        assert!(topics.contains(&"coatx"));
+        assert!(topics.contains(&"ui-sdk"));
+    }
+
+    #[test]
+    fn reference_parts_splits_scope_and_entry() {
+        assert_eq!(reference_parts("coatx"), Some(("coatx", None)));
+        assert_eq!(reference_parts("ui-sdk"), Some(("ui-sdk", None)));
+        assert_eq!(
+            reference_parts("coatx/button"),
+            Some(("coatx", Some("button")))
+        );
+        assert_eq!(
+            reference_parts("ui-sdk/dialog"),
+            Some(("ui-sdk", Some("dialog")))
+        );
+        assert_eq!(reference_parts("ilha"), None);
+        assert_eq!(reference_parts("coatx/"), None);
+        assert_eq!(reference_parts("coatx/a/b"), Some(("coatx", Some("a/b"))));
     }
 
     #[test]

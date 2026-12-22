@@ -134,6 +134,14 @@ const MAX_EXAMPLE_FILES: usize = 30;
 
 /// Marker written after a sha's cache dir is fully extracted.
 const READY: &str = "READY";
+/// Marker written after a sha's cache dir gains its `reference/` copy.
+/// Caches extracted before reference support have `READY` without this, so
+/// the extractor rebuilds them once instead of serving a sha that hides
+/// its reference docs.
+const REFERENCE_READY: &str = "REFERENCE_READY";
+/// The `reference/<scope>/` dirs the `docs` tool serves: component API docs
+/// for the two stack libraries.
+pub const REFERENCE_SCOPES: [&str; 2] = ["coatx", "ui-sdk"];
 /// How long a racing caller waits for the winner's `READY`.
 const EXTRACT_WAIT: Duration = Duration::from_secs(30);
 /// A non-ready cache dir older than this is a crashed extraction: take over.
@@ -236,7 +244,12 @@ async fn ensure_extracted(store: &Store, data_dir: &Path) -> anyhow::Result<Opti
     std::fs::create_dir_all(&root)?;
     let target = root.join(&reference.sha);
     if is_ready(&target) {
-        return Ok(Some(target));
+        if target.join(REFERENCE_READY).is_file() {
+            return Ok(Some(target));
+        }
+        // A pre-reference cache for the same sha: rebuild once so the
+        // sha's `reference/` is not hidden behind the old `READY`.
+        let _ = std::fs::remove_dir_all(&target);
     }
     if std::fs::create_dir(&target).is_ok() {
         return extract(store, &reference, &target)
@@ -329,8 +342,155 @@ async fn extract_inner(
     if examples.is_dir() {
         copy_examples(&examples, target)?;
     }
+    let docs = src.join("reference");
+    if docs.is_dir() {
+        copy_examples(&docs, &target.join("reference"))?;
+    }
     std::fs::write(target.join(READY), reference.sha.as_bytes())?;
+    std::fs::write(target.join(REFERENCE_READY), reference.sha.as_bytes())?;
     Ok(())
+}
+
+/// What a `reference/` lookup found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reference {
+    /// The full Markdown of `reference/<scope>/index.md` (no name) or
+    /// `reference/<scope>/<name>.md`.
+    Found(String),
+    /// The pin carries no `reference/` dir (or no pin is vendored): the
+    /// caller reports a clear refusal, and everything else keeps working.
+    NoReference,
+    /// The scope has no entry `name`: the caller lists `valid`.
+    UnknownName { scope: String, valid: Vec<String> },
+}
+
+/// Component API docs from the vendored bundle's `reference/`: `scope` is
+/// `coatx` or `ui-sdk`, `name` is `None` for the scope index or `Some` for
+/// one `reference/<scope>/<name>.md` file. Names pass [`is_valid_name`]
+/// before touching the filesystem (no traversal); symlinks never resolve.
+/// Every file caps at 64 KiB like example files.
+pub async fn reference(
+    store: &Store,
+    data_dir: &Path,
+    scope: &str,
+    name: Option<&str>,
+) -> anyhow::Result<Reference> {
+    if !REFERENCE_SCOPES.contains(&scope) {
+        return Ok(Reference::UnknownName {
+            scope: scope.to_string(),
+            valid: REFERENCE_SCOPES.iter().map(|s| s.to_string()).collect(),
+        });
+    }
+    if let Some(name) = name {
+        if !is_valid_name(name) {
+            return Ok(Reference::UnknownName {
+                scope: scope.to_string(),
+                valid: valid_reference_names(store, data_dir, scope).await?,
+            });
+        }
+    }
+    let dir = match ensure_extracted(store, data_dir).await? {
+        None => return Ok(Reference::NoReference),
+        Some(dir) => dir,
+    };
+    let scope_dir = dir.join("reference").join(scope);
+    let valid = list_reference_names(&scope_dir);
+    let file = match name {
+        None => scope_dir.join("index.md"),
+        Some(name) => scope_dir.join(format!("{name}.md")),
+    };
+    // Symlinks never resolve: a linked entry reads as missing.
+    if file
+        .symlink_metadata()
+        .is_ok_and(|kind| kind.file_type().is_symlink())
+    {
+        return Ok(Reference::UnknownName {
+            scope: scope.to_string(),
+            valid,
+        });
+    }
+    let text = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // No scope dir at all (or no index): the pin predates
+            // `reference/`; a missing component lists what the scope has.
+            if !scope_dir.is_dir() || name.is_none() {
+                return Ok(Reference::NoReference);
+            }
+            return Ok(Reference::UnknownName {
+                scope: scope.to_string(),
+                valid,
+            });
+        }
+    };
+    if text.len() as u64 > MAX_EXAMPLE_FILE_BYTES {
+        tracing::warn!(
+            scope,
+            name = name.unwrap_or("index"),
+            "skipping oversized reference file"
+        );
+        return Ok(Reference::UnknownName {
+            scope: scope.to_string(),
+            valid,
+        });
+    }
+    match String::from_utf8(text) {
+        Ok(markdown) => Ok(Reference::Found(markdown)),
+        Err(_) => {
+            tracing::warn!(
+                scope,
+                name = name.unwrap_or("index"),
+                "skipping non-UTF-8 reference file"
+            );
+            Ok(Reference::UnknownName {
+                scope: scope.to_string(),
+                valid,
+            })
+        }
+    }
+}
+
+/// The sorted component names under `reference/<scope>/` in the vendored
+/// bundle: every `<valid>.md` file minus the `index.md` overview.
+pub async fn valid_reference_names(
+    store: &Store,
+    data_dir: &Path,
+    scope: &str,
+) -> anyhow::Result<Vec<String>> {
+    let dir = match ensure_extracted(store, data_dir).await? {
+        None => return Ok(Vec::new()),
+        Some(dir) => dir,
+    };
+    Ok(list_reference_names(&dir.join("reference").join(scope)))
+}
+
+/// Every `<valid>.md` entry (minus `index.md`) in an extracted scope dir.
+fn list_reference_names(scope_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(scope_dir) {
+        Ok(entries) => entries,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if stem != "index" && is_valid_name(stem) {
+            out.push(stem.to_string());
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Copy the extracted `examples/` tree, skipping symlinks (forbidden by the
@@ -596,6 +756,18 @@ mod tests {
         examples: &[(&str, &[(&str, &str)])],
         symlinks: &[(&str, &str, &str)],
     ) -> String {
+        fixture_with_reference(store, examples, symlinks, &[], &[]).await
+    }
+
+    /// Like [`fixture`], plus a `reference/` tree: each entry is
+    /// `(scope-relative path, body)`, each symlink is `(path, target)`.
+    async fn fixture_with_reference(
+        store: &Store,
+        examples: &[(&str, &[(&str, &str)])],
+        symlinks: &[(&str, &str, &str)],
+        reference: &[(&str, &str)],
+        reference_symlinks: &[(&str, &str)],
+    ) -> String {
         let src = tempfile::tempdir().unwrap();
         for template in Template::ALL {
             let dir = src.path().join(template.dir());
@@ -613,6 +785,16 @@ mod tests {
         }
         for (name, link, target) in symlinks {
             let path = src.path().join("examples").join(name).join(link);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        }
+        for (rel, body) in reference {
+            let path = src.path().join("reference").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        for (link, target) in reference_symlinks {
+            let path = src.path().join("reference").join(link);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(target, &path).unwrap();
         }
         let author = [
@@ -1060,5 +1242,151 @@ mod tests {
         );
         // Absent means no minimums.
         assert_eq!(value(serde_json::Value::Null), Ok(BTreeMap::new()));
+    }
+
+    /// A synthetic bundle with `reference/`: index, component, unknown and
+    /// traversal lookups.
+    async fn reference_state() -> McpState {
+        let store = Store::memory();
+        fixture_with_reference(
+            &store,
+            &[],
+            &[],
+            &[
+                ("coatx/index.md", "# coatx\n\nRecipes.\n"),
+                ("coatx/button.md", "# button\n\nA button.\n"),
+                ("ui-sdk/index.md", "# ui-sdk\n\nWidgets.\n"),
+                ("ui-sdk/dialog.md", "# dialog\n\nA dialog.\n"),
+            ],
+            &[("coatx/link.md", "button.md")],
+        )
+        .await;
+        tool_state(store).await
+    }
+
+    #[tokio::test]
+    async fn reference_serves_index_and_component() {
+        let state = reference_state().await;
+        let dir = &state.delete_cfg.data_dir;
+        let index = reference(&state.store, dir, "coatx", None).await.unwrap();
+        assert_eq!(index, Reference::Found("# coatx\n\nRecipes.\n".to_string()));
+        let page = reference(&state.store, dir, "coatx", Some("button"))
+            .await
+            .unwrap();
+        assert_eq!(
+            page,
+            Reference::Found("# button\n\nA button.\n".to_string())
+        );
+        let ui = reference(&state.store, dir, "ui-sdk", Some("dialog"))
+            .await
+            .unwrap();
+        assert_eq!(ui, Reference::Found("# dialog\n\nA dialog.\n".to_string()));
+        assert_eq!(
+            valid_reference_names(&state.store, dir, "coatx")
+                .await
+                .unwrap(),
+            vec!["button".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_unknown_name_lists_valid() {
+        let state = reference_state().await;
+        let dir = &state.delete_cfg.data_dir;
+        let unknown = reference(&state.store, dir, "coatx", Some("nope"))
+            .await
+            .unwrap();
+        assert_eq!(
+            unknown,
+            Reference::UnknownName {
+                scope: "coatx".to_string(),
+                valid: vec!["button".to_string()],
+            }
+        );
+        // Traversal never touches the filesystem: it reads as unknown.
+        for bad in ["../x", "a/b", "-lead"] {
+            let refused = reference(&state.store, dir, "coatx", Some(bad))
+                .await
+                .unwrap();
+            assert!(
+                matches!(refused, Reference::UnknownName { .. }),
+                "{bad:?} escaped validation"
+            );
+        }
+        // A symlinked entry never resolves.
+        let linked = reference(&state.store, dir, "coatx", Some("link"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(linked, Reference::UnknownName { .. }),
+            "symlinked entry resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_oversized_file_reads_as_unknown() {
+        let store = Store::memory();
+        let big = "x".repeat((MAX_EXAMPLE_FILE_BYTES + 1) as usize);
+        fixture_with_reference(
+            &store,
+            &[],
+            &[],
+            &[
+                ("coatx/index.md", "# coatx\n"),
+                ("coatx/big.md", big.as_str()),
+            ],
+            &[],
+        )
+        .await;
+        let state = tool_state(store).await;
+        let dir = &state.delete_cfg.data_dir;
+        let big = reference(&state.store, dir, "coatx", Some("big"))
+            .await
+            .unwrap();
+        assert!(matches!(big, Reference::UnknownName { .. }));
+    }
+
+    #[tokio::test]
+    async fn reference_missing_dir_refuses_cleanly() {
+        let store = Store::memory();
+        fixture(&store, &[], &[]).await;
+        let state = tool_state(store).await;
+        let dir = &state.delete_cfg.data_dir;
+        // The pin carries no `reference/`: examples still serve (empty).
+        assert_eq!(list(&state.store, dir, None).await.unwrap(), Vec::new());
+        assert_eq!(
+            reference(&state.store, dir, "coatx", None).await.unwrap(),
+            Reference::NoReference
+        );
+        assert_eq!(
+            reference(&state.store, dir, "coatx", Some("button"))
+                .await
+                .unwrap(),
+            Reference::NoReference
+        );
+    }
+
+    #[tokio::test]
+    async fn reference_cache_upgrade_rebuilds_old_ready_dirs() {
+        let state = reference_state().await;
+        let dir = state.delete_cfg.data_dir.clone();
+        // Extract once so the sha's cache dir exists, then strip the new
+        // sentinel: the next lookup must rebuild, not hide `reference/`.
+        let _ = reference(&state.store, &dir, "coatx", None).await.unwrap();
+        let sha_dirs: Vec<_> = std::fs::read_dir(dir.join("examples"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().join(REFERENCE_READY).is_file())
+            .collect();
+        assert_eq!(sha_dirs.len(), 1);
+        std::fs::remove_file(sha_dirs[0].path().join(REFERENCE_READY)).unwrap();
+        let page = reference(&state.store, &dir, "ui-sdk", Some("dialog"))
+            .await
+            .unwrap();
+        assert_eq!(
+            page,
+            Reference::Found("# dialog\n\nA dialog.\n".to_string())
+        );
+        assert!(sha_dirs[0].path().join(REFERENCE_READY).is_file());
     }
 }

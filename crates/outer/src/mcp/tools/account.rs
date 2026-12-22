@@ -19,8 +19,11 @@ pub struct DocsInput {
     /// topic list, or pick quickstart, templates, ilha, void, website,
     /// cello, d1, storage, backups, kv, auth, cron, queues, websockets,
     /// sse, email, sandboxes, limits, moderation, deploy, custom-domains,
-    /// export, previews or look. The ilha guide covers writing code; deploy
-    /// covers the build pipeline and adding dependencies.
+    /// export, previews, look, coatx or ui-sdk. `coatx` and `ui-sdk` are
+    /// the component API references from the vendored VICE bundle
+    /// (`coatx/<name>` reads one component page). The ilha guide covers
+    /// writing code; deploy covers the build pipeline and adding
+    /// dependencies.
     #[serde(default)]
     pub topic: Option<String>,
 }
@@ -49,6 +52,7 @@ fn about_structured(ctx: &Ctx<'_>) -> Value {
             "The ilha guide covers writing code for these apps.",
             "create_app seeds an app and deploys it; add_example adds a ready feature; commit changes files and deploys.",
             "New apps are empty shells until built.",
+            "Every app builds on ilha components and state, @ilha/ui-sdk widgets, and coatx recipes for surfaces and controls, with StyleX for layout: component APIs at docs {topic: \"coatx\"} and {topic: \"ui-sdk\"}.",
         ],
         "plans": "Free: 2 apps, 40 code changes and 30 build minutes/day. Pro: 20 apps, 1,000 changes and 300 build minutes/day. See docs {topic: \"limits\"}.",
     })
@@ -66,15 +70,56 @@ pub async fn docs(input: DocsInput, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
             structured,
         ));
     };
-    match docs::get(&topic) {
-        Some(markdown) => Ok(ok(
+    if let Some(markdown) = docs::get(&topic) {
+        return Ok(ok(
             format!("Outer guide: {topic}"),
             json!({"topic": topic, "markdown": markdown}),
+        ));
+    }
+    if let Some((scope, name)) = docs::reference_parts(&topic) {
+        return reference_doc(scope, name, ctx).await;
+    }
+    Err(ToolError::invalid_argument(format!(
+        "unknown docs topic {topic:?}; omit topic for the overview, or pick one of: {}",
+        docs::topic_list().join(", ")
+    )))
+}
+
+/// A `coatx`/`ui-sdk` reference topic, served from the vendored VICE
+/// bundle's `reference/` dir (cached per pin, like the examples). Stays
+/// cheap and side-effect free per request: one cache-dir read, no network.
+async fn reference_doc(scope: &str, name: Option<&str>, ctx: &Ctx<'_>) -> Result<Value, ToolError> {
+    let data_dir = &ctx.state.delete_cfg.data_dir;
+    match crate::examples::reference(&ctx.state.store, data_dir, scope, name)
+        .await
+        .map_err(internal)?
+    {
+        crate::examples::Reference::Found(markdown) => Ok(ok(
+            format!("Outer guide: {topic}", topic = display_topic(scope, name)),
+            json!({"topic": display_topic(scope, name), "markdown": markdown}),
         )),
-        None => Err(ToolError::invalid_argument(format!(
-            "unknown docs topic {topic:?}; omit topic for the overview, or pick one of: {}",
-            docs::topic_list().join(", ")
-        ))),
+        crate::examples::Reference::NoReference => Err(ToolError::invalid_argument(
+            "the vendored VICE templates carry no reference/ docs at this pin; run `outer templates sync` after repinning to a VICE commit that carries reference/, then read the guides instead".to_string(),
+        )),
+        crate::examples::Reference::UnknownName { scope, valid } => {
+            let list = if valid.is_empty() {
+                "no entries".to_string()
+            } else {
+                valid.join(", ")
+            };
+            let topic = display_topic(&scope, name);
+            Err(ToolError::invalid_argument(format!(
+                "unknown docs topic {topic:?} in {scope}; pick one of: {list}"
+            )))
+        }
+    }
+}
+
+/// The `docs` topic spelling for a scope plus optional entry.
+fn display_topic(scope: &str, name: Option<&str>) -> String {
+    match name {
+        None => scope.to_string(),
+        Some(name) => format!("{scope}/{name}"),
     }
 }
 
