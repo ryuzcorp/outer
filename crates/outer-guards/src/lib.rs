@@ -249,6 +249,7 @@ pub const RESERVED_SLUGS: &[&str] = &[
     "keys",
     "account",
     "dashboard",
+    "studio",
     "support",
     "security",
     "privacy",

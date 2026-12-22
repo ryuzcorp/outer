@@ -280,6 +280,7 @@ mod tests {
             "keys",
             "account",
             "dashboard",
+            "studio",
             "support",
             "security",
             "privacy",
