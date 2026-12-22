@@ -1,3 +1,3 @@
 # Single source of truth for the pinned Noite Managed Cloud image across
 # deploy/, e2e/, and CI (.github/workflows/ci.yml). Verified by scripts/check-pins.sh.
-NOITE_IMAGE=ghcr.io/ryuzcorp/noite:0.3.0-beta.30@sha256:ab2c64c673eb5a5763db4234432ac55540aff4abf2a6c5671fede859e5043312
+NOITE_IMAGE=ghcr.io/ryuzcorp/noite:0.3.0-beta.31@sha256:5cdb667ec925f5021eb7eb05d1a7d679ef410998b774ff9dd5836b98e3193acc
