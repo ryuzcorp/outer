@@ -1,0 +1,48 @@
+/* Layer order, declared before everything: the `reset` layer first
+ * (lowest), then ui-sdk base, then all of coatx nested under one `coatx`
+ * layer, then the app's own top-level StyleX `priority*` layers (emitted
+ * after coatx, so they sit above it). Every app rule therefore beats
+ * every coatx rule on the same element, while coatx's internal
+ * `priority1…7` ordering is preserved inside its layer. This
+ * first-imported stylesheet carries the declaration instead of
+ * `void.config.ts` (no `style` slot in the head descriptor): `@layer` may
+ * legally precede `@import`, and Vite keeps the final bundle in import
+ * order. */
+@layer reset, ui-sdk, coatx;
+
+/* Minimal reset: the document defaults coatx recipes assume but never
+ * set (coatx ships components, not a preflight). Lowest layer, so any
+ * recipe or app rule still wins. Covers only what the console renders
+ * bare: buttons outside a button recipe (palette rows, deploy rows),
+ * lists behind group recipes, and heading/paragraph margins. Content
+ * links intentionally keep their UA underline — nav rows opt out with
+ * the `plainLink` atom next to the markup instead. */
+@layer reset {
+  button {
+    background: none;
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    text-align: start;
+  }
+  ul,
+  ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  h1,
+  h2,
+  h3,
+  h4,
+  p,
+  pre {
+    margin: 0;
+  }
+}
+
+/* `@ui-sdk/core/layer.css` already wraps itself in `@layer ui-sdk`
+ * (and re-declares the layer first), so import it plainly: `layer()`
+ * here would nest it as `ui-sdk.ui-sdk`. */
+@import "@ui-sdk/core/layer.css";

@@ -2,33 +2,35 @@
   "name": "outer-dashboard",
   "version": "0.0.0",
   "private": true,
-  "description": "Outer's console (plain Astro + Ilha islands).",
+  "description": "Outer's console (Void + Ilha, static output served by Outer itself).",
   "type": "module",
   "scripts": {
-    "dev": "astro dev",
-    "preview": "astro preview",
+    "dev": "vp dev",
+    "preview": "vp preview",
+    "typecheck": "void prepare && tsc --noEmit",
+    "lint": "vp lint",
     "fmt": "vp fmt",
     "fmt:check": "vp fmt --check",
-    "lint": "vp lint",
     "test": "vp test run",
     "check": "vp lint && vp test run"
   },
   "dependencies": {
     "@fontsource-variable/geist": "catalog:",
     "@fontsource-variable/geist-mono": "catalog:",
-    "@ilha/astro": "catalog:",
     "@ilha/ui-sdk": "catalog:",
     "@stylexjs/stylex": "catalog:",
     "@ui-sdk/core": "catalog:",
-    "astro": "catalog:",
     "coatx": "catalog:",
-    "effect": "4.1.4",
     "ilha": "catalog:",
-    "lucide": "catalog:",
-    "outer-stylex": "workspace:*"
+    "lucide": "catalog:"
   },
   "devDependencies": {
+    "@hono/node-server": "^2.0.0",
+    "@ilha/void": "catalog:",
+    "@stylexjs/unplugin": "catalog:",
     "typescript": "catalog:",
-    "vite-plus": "catalog:"
+    "vite": "catalog:",
+    "vite-plus": "catalog:",
+    "void": "catalog:"
   }
 }

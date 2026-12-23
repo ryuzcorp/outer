@@ -253,10 +253,11 @@ fn content_type(relative: &str) -> &'static str {
     }
 }
 
-/// `Cache-Control` for one served path: hashed `/_astro/*` assets are
-/// immutable for a year, HTML is short-lived, everything else in between.
+/// `Cache-Control` for one served path: hashed assets are immutable for a
+/// year (the website's `/_astro/*`, the console's `/_console/*`), HTML is
+/// short-lived, everything else in between.
 fn cache_control(relative: &str) -> &'static str {
-    if relative.starts_with("_astro/") {
+    if relative.starts_with("_astro/") || relative.starts_with("_console/") {
         return "public, max-age=31536000, immutable";
     }
     if relative.ends_with(".html") {
@@ -322,18 +323,19 @@ fn file_response(
     res
 }
 
-/// The console shells: `console` itself and everything beneath it.
+/// The console shells: `console` itself (Void emits it flat as
+/// `console.html`) and everything beneath it.
 fn is_console(relative: &str) -> bool {
-    relative == "console" || relative.starts_with("console/")
+    relative == "console" || relative == "console.html" || relative.starts_with("console/")
 }
 
 /// The `/console/*` content security policy (spec §13.1): strict
-/// same-origin, no framing. Astro inlines its island runtime (and a small
-/// style rule) into these shells, so `script-src`/`style-src` carry sha256
-/// hashes of every inline block, computed over the exact bytes being served:
-/// rebuilds change the hashes, never the checking. Anything else stays
-/// `'self`-only; the no-sniff and referrer headers join it in
-/// [`file_response`].
+/// same-origin, no framing. Void inlines the no-flash theme script (and
+/// the page-data JSON) into these shells, so `script-src`/`style-src`
+/// carry sha256 hashes of every inline block, computed over the exact
+/// bytes being served: rebuilds change the hashes, never the checking.
+/// Anything else stays `'self`-only; the no-sniff and referrer headers
+/// join it in [`file_response`].
 fn console_csp(html: &[u8]) -> String {
     use base64::Engine as _;
     use sha2::{Digest, Sha256};
@@ -449,17 +451,20 @@ mod tests {
     }
 
     /// A temp site dir: `/index.html`, `/connect/index.html`,
-    /// `/connect.md`, `/llms.txt`, a hashed `/_astro/` asset and `404.html`.
+    /// `/connect.md`, `/llms.txt`, a hashed website (`/_astro/`) and
+    /// console (`/_console/`) asset, and `404.html`.
     fn fixture() -> (tempfile::TempDir, SiteDir) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("connect")).unwrap();
         std::fs::create_dir_all(root.join("_astro")).unwrap();
+        std::fs::create_dir_all(root.join("_console")).unwrap();
         std::fs::write(root.join("index.html"), "<h1>Outer</h1>").unwrap();
         std::fs::write(root.join("connect/index.html"), "<h1>Connect</h1>").unwrap();
         std::fs::write(root.join("connect.md"), "# Connect\n").unwrap();
         std::fs::write(root.join("llms.txt"), "# Outer\n").unwrap();
         std::fs::write(root.join("_astro/app.js"), "console.log(1)").unwrap();
+        std::fs::write(root.join("_console/app.js"), "console.log(1)").unwrap();
         std::fs::write(root.join("404.html"), "<h1>Missing</h1>").unwrap();
         let site = SiteDir::new(root);
         assert!(site.root.is_some(), "fixture dir must canonicalize");
@@ -541,6 +546,17 @@ mod tests {
         assert_eq!(
             hdrs[axum::http::header::CONTENT_TYPE],
             "text/javascript; charset=utf-8"
+        );
+        // The console's hashed folder caches the same way.
+        let (_, hdrs, _) = body_text(
+            site.serve_request("GET", "/_console/app.js", None, &headers(None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            hdrs[axum::http::header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
         );
         assert_eq!(content_type("review/walkthrough.mp4"), "video/mp4");
     }
@@ -657,6 +673,51 @@ mod tests {
             .serve_request("POST", "/", None, &headers(None))
             .await
             .is_none());
+    }
+
+    /// Void's static output for the console: `/console` is the flat
+    /// `console.html`, `/console/app` the nested `console/app.html`, and an
+    /// unknown `/console/x` falls through to the site 404 — all with the
+    /// console headers on the shells.
+    #[tokio::test]
+    async fn console_void_output_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("console")).unwrap();
+        std::fs::write(
+            dir.path().join("console.html"),
+            "<h1>Console</h1><script>shell()</script>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("console/app.html"),
+            "<h1>App</h1><script>shell()</script>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("404.html"), "<h1>Missing</h1>").unwrap();
+        let site = SiteDir::new(dir.path());
+        for path in ["/console", "/console/app"] {
+            let (status, hdrs, _) = body_text(
+                site.serve_request("GET", path, None, &headers(None))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "path {path}");
+            assert!(hdrs.contains_key("content-security-policy"), "path {path}");
+            assert_eq!(
+                hdrs[axum::http::header::CACHE_CONTROL],
+                "public, max-age=60",
+                "path {path}"
+            );
+        }
+        let (status, _, body) = body_text(
+            site.serve_request("GET", "/console/nope", None, &headers(None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "<h1>Missing</h1>");
     }
 
     /// `/console/*` pages carry the strict console headers; docs pages do

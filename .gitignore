@@ -13,4 +13,8 @@
 /apps/studio/.void-wrangler.jsonc
 /apps/studio/.cloudflare/
 /apps/studio/.wrangler/
+/apps/dashboard/.void/
+/apps/dashboard/.void-wrangler.jsonc
+/apps/dashboard/.cloudflare/
+/apps/dashboard/.wrangler/
 /dist/

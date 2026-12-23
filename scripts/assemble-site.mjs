@@ -1,10 +1,14 @@
 // Assemble the one output dir the Rust server serves (`OUTER_SITE_DIR`,
 // default `./dist/site`): the website build plus the dashboard build,
-// merged without file collisions. The dashboard emits only `console/**`
-// plus hashed `_astro/*` assets; every other route (docs, landing,
-// sitemap, `.well-known`, 404, favicons) ships from the website. Run after
-// both builds (see root `build`); refuses to silently overwrite when the
-// same relative path carries different bytes.
+// merged without file collisions. The dashboard contributes only what the
+// console needs — `console.html`, `console/app.html` and hashed
+// `_console/*` assets — everything else in its `dist/client/` (the
+// `.vite` manifest, `_void` page data, the Cloudflare `_headers` file,
+// its own `404.html`) stays out: the site 404, favicons and every other
+// route ship from the website, and the console fetches no `_void` page
+// data (it navigates by URL query, never through the Void router). Run
+// after both builds (see root `build`); refuses to silently overwrite
+// when the same relative path carries different bytes.
 import {
   cpSync,
   existsSync,
@@ -18,8 +22,13 @@ import { join } from "node:path";
 
 const ROOT = join(import.meta.dirname, "..");
 const WEBSITE = join(ROOT, "apps/website/dist");
-const DASHBOARD = join(ROOT, "apps/dashboard/dist");
+const DASHBOARD = join(ROOT, "apps/dashboard/dist/client");
 const OUT = process.argv[2] ?? join(ROOT, "dist/site");
+
+// The dashboard files the console serves. `console.html` answers
+// `/console`, `console/app.html` answers `/console/app`; `_console/`
+// holds every hashed asset both shells reference.
+const DASHBOARD_FILES = ["console.html", join("console", "app.html")];
 
 const walk = (dir) =>
   readdirSync(dir).flatMap((entry) => {
@@ -42,11 +51,20 @@ rmSync(OUT, { recursive: true, force: true });
 mkdirSync(OUT, { recursive: true });
 cpSync(WEBSITE, OUT, { recursive: true });
 
+const dashboardFiles = [
+  ...DASHBOARD_FILES,
+  ...walk(join(DASHBOARD, "_console")).map((full) => relative(DASHBOARD, full)),
+];
+
 let copied = 0;
 let identical = 0;
-for (const full of walk(DASHBOARD)) {
-  const rel = relative(DASHBOARD, full);
+for (const rel of dashboardFiles) {
+  const full = join(DASHBOARD, rel);
   const dest = join(OUT, rel);
+  if (!existsSync(full)) {
+    console.error(`assemble-site: dashboard file missing: ${rel}`);
+    process.exit(1);
+  }
   if (!existsSync(dest)) {
     mkdirSync(join(dest, ".."), { recursive: true });
     cpSync(full, dest);

@@ -1,0 +1,106 @@
+/* Outer console document defaults (plain CSS, no layers): fonts, the
+ * layer-adjacent defaults coatx recipes assume but never set, and what
+ * islands cannot own. Component styling is coatx recipes in the islands;
+ * layout is StyleX in the islands. Loads AFTER `coatx-layer.css`, so these
+ * plain unlayered rules win ties against layered coatx atoms where they
+ * overlap. No `style=` attributes anywhere: the console CSP blocks inline
+ * styles, so all sizing rides on classes or SVG attrs. */
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  /* Overscroll canvas only: the page itself paints from coatx tokens
+     (which follow the OS mode), so the page never shows this. */
+  background-color: #f3f1ec;
+  background-color: light-dark(#f3f1ec, #121110);
+  /* The no-flash script + `applyMode` sync `data-mode` (never a `style=`
+     attribute: the CSP blocks those), and this carries color-scheme so
+     scrollbars and form controls follow the app mode, not just the OS. */
+  color-scheme: light;
+}
+
+html[data-mode="dark"] {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  font-family: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Ilha paints every component inside a `<span data-ilha-slot>` hole host
+ * that is `display: contents` in ilha's runtime — via an inline style the
+ * console CSP blocks. This rule carries the same declaration from our own
+ * stylesheet (covered by `style-src 'self'`), so dev (no CSP) and prod
+ * render identically and no violation is logged. */
+span[data-ilha-slot] {
+  display: contents;
+}
+
+/* Console type scale (Geist everywhere, self-hosted variable fonts).
+   Sizes: text-xs (metadata, timestamps, captions, badges) · text-sm
+   (default UI text; body is 14px) · text-base (emphasized body, important
+   values) · text-lg (card/section headings at most) · text-xl and above
+   reserved for the main title and empty states only.
+   Weights: normal for body, medium for secondary emphasis (nav labels,
+   table headers, counts), semibold for headings and primary labels.
+   font-mono (Geist Mono) is for code/logs/timestamps/hashes and machine
+   identifiers (slugs, SHAs, paths, URLs, key names) only — never prose. */
+
+/* Skip link: off-screen until focused. */
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  padding: 8px 14px;
+  border-radius: 0 0 10px 10px;
+  font-weight: 600;
+}
+
+.skip-link:focus {
+  left: 12px;
+}
+
+/* Shell tooltips: every rail trigger and icon button carries its hint in
+   `data-tip` (the triggers are anchors, and ui-sdk `TooltipTrigger`
+   renders a `button`, so the `Tooltip` parts cannot wrap them). One
+   plain-CSS rule covers all twelve usages, including the peer-owned
+   `CopyButton`, with no dependency and no positioning JS. All shell tips
+   open on the inline-end (right) side; the account menu's upward flip
+   the old CSS did is gone — the `Popover` parts flip and shift the
+   menus themselves when the viewport is short. */
+[data-tip] {
+  position: relative;
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  content: attr(data-tip);
+  position: absolute;
+  inset-inline-start: calc(100% + 8px);
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 60;
+  max-width: 16rem;
+  background-color: light-dark(#121110, #f3f1ec);
+  color: light-dark(#f3f1ec, #121110);
+  padding: 0.375rem 0.625rem;
+  border-radius: 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  white-space: normal;
+  overflow-wrap: break-word;
+  pointer-events: none;
+}

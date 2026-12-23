@@ -62,8 +62,29 @@ export default defineConfig({
   },
   lint: {
     ignorePatterns,
-    jsPlugins: [...(antiSlop.jsPlugins ?? []), "ilha/oxlint"],
+    jsPlugins: [...(antiSlop.jsPlugins ?? []), "ilha/oxlint", "coatx/oxlint"],
     overrides: [
+      {
+        // The console (VICE app): the template's ilha rules plus the
+        // coatx rules, so islands stay atoms-clean and styling stays
+        // recipes + layout. `coatx/oxlint` loads globally (oxlint cannot
+        // scope `jsPlugins` per path) but its rules switch on only inside
+        // this override; with no rule enabled elsewhere it changes nothing
+        // outside it.
+        files: ["apps/dashboard/**"],
+        rules: {
+          "oxlint-plugin-ilha/function-in-atom": "error",
+          "oxlint-plugin-ilha/no-conditional-primitive": "error",
+          "oxlint-plugin-ilha/no-instruction-outside-generator": "error",
+          "oxlint-plugin-ilha/no-primitive-outside-component": "error",
+          "oxlint-plugin-ilha/no-react-props": "error",
+          "oxlint-plugin-ilha/require-key-in-map": "error",
+          "oxlint-plugin-coatx/no-utility-classes": "error",
+          "oxlint-plugin-coatx/no-hardcoded-color": "error",
+          "oxlint-plugin-coatx/no-unstyled-control": "error",
+          "oxlint-plugin-coatx/no-other-ui-kit": "error",
+        },
+      },
       {
         files: ["apps/studio/**", "packages/areia/**", "apps/runner/**"],
         rules: {
