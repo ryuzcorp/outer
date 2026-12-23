@@ -6,8 +6,9 @@
 // `span[data-ilha-slot]` rule in `pages/app.css` (covered by `style-src
 // 'self'`), and hydration matches holes on the `data-ilha-slot` attribute
 // alone — so dropping the attribute changes nothing but the CSP errors.
-// Fails the build when a shell still carries a hole style (the serializer
-// changed — look before relaxing); warns when nothing was stripped.
+// Exit behavior (mirrored below): exit non-zero when a shell still carries
+// a hole style after stripping (the serializer changed — look before
+// relaxing); warn, but still succeed, when nothing was stripped.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
