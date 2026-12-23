@@ -284,6 +284,19 @@ export class StudioClient {
   }
 
   /**
+   * Fill a fresh document with the initial project: loading is not an
+   * edit, so the fill runs under the local origin (no remote arrival, no
+   * promotion, no reload) and both undo stacks are cleared afterwards.
+   */
+  seed(fill: (doc: Y.Doc) => void): void {
+    this.doc.transact(() => {
+      fill(this.doc);
+    }, this.origin);
+    this.localUndo.clear();
+    this.agentUndo.clear();
+  }
+
+  /**
    * Apply an outside (agent) text edit, as a received room update arrives:
    * one transaction under the agent origin, no flush back to the room.
    * The agent UndoManager tracks it and remote listeners hear it, exactly

@@ -76,12 +76,12 @@ const seedSample = (client: StudioClient, copies: number): void => {
 
   const manifest = { ...parsed, artboards };
 
-  client.doc.transact(() => {
+  client.seed((doc) => {
     for (const [path, content] of files) {
-      textOf(client.doc, path).insert(0, content);
+      textOf(doc, path).insert(0, content);
     }
 
-    importManifest(client.doc, manifest);
+    importManifest(doc, manifest);
   });
 };
 
@@ -266,6 +266,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
   let client: StudioClient | null = null;
   let starting = false;
   let seeded = false;
+  /** The initial fill has landed: later arrivals are edits, the first is loading. */
+  let filled = false;
   /** A frame failure the document cannot see: survives refresh until cleared. */
   let frameNote = "";
 
@@ -341,6 +343,22 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     }
   };
 
+  /**
+   * Hear genuinely remote files: the initial fill only sets the state,
+   * loading is not an edit, so it promotes nothing and reloads nothing.
+   */
+  const hear = (files: readonly string[]): void => {
+    refresh();
+
+    if (!filled) {
+      filled = true;
+
+      return;
+    }
+
+    arrived?.(files);
+  };
+
   /** Seed a fresh live project with the sample, exactly once. */
   const seedIfEmpty = (): void => {
     const doc = current();
@@ -359,6 +377,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
     seeded = true;
     seedSample(doc, 0);
+    filled = true;
   };
 
   const start = (project: string | null): void => {
@@ -369,14 +388,14 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     if (project === null) {
       const local = new StudioClient("", "", "", "editor-1", {
         onRemote: (files) => {
-          refresh();
-          arrived?.(files);
+          hear(files);
         },
       });
 
       client = local;
       local.setChecker(checkFile);
       seedSample(local, Number(new URLSearchParams(window.location.search).get("copies") ?? 0));
+      filled = true;
       refresh();
 
       return;
@@ -429,8 +448,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
             present.set(entries);
           },
           onRemote: (files) => {
-            refresh();
-            arrived?.(files);
+            hear(files);
           },
           onStatus: (status) => {
             if (status === "open") {

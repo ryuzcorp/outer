@@ -45,6 +45,39 @@ afterAll(async () => {
   app?.stop();
 });
 
+test("loading the sample is not an edit: nothing promotes, reloads or undoes", async () => {
+  // The initial import is loading, not an edit: the first full state sets
+  // the state once. Regression cover: the seed used to arrive as a remote
+  // update, promoting the first boards into the live budget (landing,
+  // pricing and blog all mounted) and bumping the revision.
+  await page.goto(`${app.url}/?copies=0`, { waitUntil: "load" });
+  await page.waitForSelector("[data-studio]");
+  await page.waitForFunction(
+    () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
+    null,
+    {
+      timeout: 120_000,
+    },
+  );
+
+  // Settle past any late mount: a promoted board would be live by now.
+  await page.waitForTimeout(3000);
+
+  const boot = await page.evaluate(() => ({
+    pricingLive: document.querySelector('[data-artboard="pricing"] iframe[title]') !== null,
+    revision: window.__studio.revision(),
+    selected: window.__studio.selected().id,
+    undoable: window.__studio.state().undoable,
+    agentUndoable: window.__studio.state().agentUndoable,
+  }));
+
+  expect(boot.pricingLive).toBe(false);
+  expect(boot.revision).toBe(0);
+  expect(boot.selected).toBe("landing");
+  expect(boot.undoable).toBe(false);
+  expect(boot.agentUndoable).toBe(false);
+}, 120_000);
+
 test("thirty artboards share one canvas, with only the used ones live", async () => {
   await page.waitForFunction(
     () => document.querySelectorAll("[data-artboard] canvas[data-picture]").length >= 25,

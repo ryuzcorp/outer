@@ -123,6 +123,10 @@ export interface StudioProbe {
         y: number;
       }[];
     };
+    /** The person has something to undo; false on a fresh load. */
+    undoable: boolean;
+    /** The agent has done something undoable since this tab opened. */
+    agentUndoable: boolean;
   };
 }
 
