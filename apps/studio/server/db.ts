@@ -1,18 +1,31 @@
 /**
  * The `StudioStore` on D1, through Void's own database support. Only the
  * routes and the room import this; everything else programs to the
- * interface in accounts.ts, which the unit tests fake.
+ * interface in accounts.ts, which the unit tests fake — so no unit test
+ * imports worker-only modules.
  */
-import { and, db, eq, sql } from "void/db";
+import { and, db, eq, lt, sql } from "void/db";
 import type { DrizzleD1Database } from "void/db";
 import { createDb } from "void/db";
 
-import { projects, sessions } from "../db/schema.ts";
+import { agentKeys, projects } from "../db/schema.ts";
 import type * as schema from "../db/schema.ts";
 import { MAX_PROJECTS } from "./accounts.ts";
-import type { ProjectRecord, SessionRecord, StudioStore } from "./accounts.ts";
+import type { ProjectRecord, StudioStore } from "./accounts.ts";
+
+/** Agent keys older than this are pruned on the next remembered answer. */
+const AGENT_KEY_TTL_MS = 86_400_000;
 
 const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
+  agentAnswerByKey: async (accountId, key) => {
+    const rows = await database
+      .select()
+      .from(agentKeys)
+      .where(and(eq(agentKeys.key, key), eq(agentKeys.accountId, accountId)))
+      .limit(1);
+
+    return rows[0]?.answer ?? null;
+  },
   deleteProject: async (id, accountId) => {
     const deleted = await database
       .delete(projects)
@@ -20,9 +33,6 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
       .returning({ id: projects.id });
 
     return deleted.length > 0;
-  },
-  deleteSession: async (idHash) => {
-    await database.delete(sessions).where(eq(sessions.idHash, idHash));
   },
   insertProjectCapped: async (project: ProjectRecord) => {
     // One statement, so concurrent creates cannot pass the cap together:
@@ -32,9 +42,6 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
     );
 
     return (result.meta?.changes ?? 0) > 0;
-  },
-  insertSession: async (session: SessionRecord) => {
-    await database.insert(sessions).values(session);
   },
   projectById: async (id) => {
     const rows = await database.select().from(projects).where(eq(projects.id, id)).limit(1);
@@ -47,6 +54,12 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
       .from(projects)
       .where(eq(projects.accountId, accountId))
       .orderBy(projects.updatedAt),
+  rememberAgentAnswer: async (answer) => {
+    // First write wins: a concurrent retry keeps the first call's answer.
+    await database.insert(agentKeys).values(answer).onConflictDoNothing();
+
+    await database.delete(agentKeys).where(lt(agentKeys.createdAt, Date.now() - AGENT_KEY_TTL_MS));
+  },
   renameProject: async (id, accountId, name, updatedAt) => {
     const renamed = await database
       .update(projects)
@@ -55,11 +68,6 @@ const storeFor = (database: DrizzleD1Database<typeof schema>): StudioStore => ({
       .returning();
 
     return renamed[0] ?? null;
-  },
-  sessionByHash: async (idHash) => {
-    const rows = await database.select().from(sessions).where(eq(sessions.idHash, idHash)).limit(1);
-
-    return rows[0] ?? null;
   },
 });
 

@@ -18,26 +18,29 @@ export interface AudiencePeer {
 
 /**
  * What a connection proved at the upgrade, rechecked while it is used:
- * whose session it rides, the name to stamp on its caret, when it last
- * proved alive, and — while D1 is unreachable — when the failures began.
+ * whose token it rides, the name to stamp on its caret, when it last
+ * proved alive, and — while Outer or D1 is unreachable — when the
+ * failures began.
  *
  * The mark lives in the connection's own persisted state (the hibernation
  * attachment Void serializes per socket), never in module memory: an
  * evicted object loses its module state while hibernated sockets stay
- * open, so a security decision cannot live there. `alive: false` stops
- * hearing and telling even when closing the socket itself fails.
+ * open, so a security decision cannot live there. The token lives only
+ * here — never in logs, errors, presence or messages to anyone — and a
+ * 401 at Outer cuts the connection within about a minute. `alive: false`
+ * stops hearing and telling even when closing the socket itself fails.
  */
 export interface SessionMark {
   readonly accountId: string;
   readonly alive: boolean;
   /** Failures began here; the connection dies five minutes later. */
   readonly downSince: number | null;
-  /** The session's SHA-256, to recheck without trusting the cookie. */
-  readonly idHash: string;
   /** Last successful recheck, milliseconds. */
   readonly lastCheck: number;
   /** The display name the server stamps on this connection's presence. */
   readonly name: string;
+  /** Outer's token, to recheck without trusting the cookie. */
+  readonly token: string;
 }
 
 /** Whether this persisted state carries a session mark, live or dead. */
@@ -54,9 +57,9 @@ export const isSessionMark = (state: unknown): state is SessionMark => {
     typeof mark.accountId === "string" &&
     typeof mark.alive === "boolean" &&
     (typeof mark.downSince === "number" || mark.downSince === null) &&
-    typeof mark.idHash === "string" &&
     typeof mark.lastCheck === "number" &&
-    typeof mark.name === "string"
+    typeof mark.name === "string" &&
+    typeof mark.token === "string"
   );
 };
 

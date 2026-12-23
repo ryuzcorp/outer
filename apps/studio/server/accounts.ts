@@ -1,20 +1,10 @@
 /**
- * Studio's own accounts: sessions and projects in D1. The `StudioStore`
+ * Studio's projects and agent idempotency keys in D1. The `StudioStore`
  * interface is the only seam — the routes and the room use it, the
  * drizzle implementation lives in db.ts, and the tests fake it — so no
- * unit test imports worker-only modules.
+ * unit test imports worker-only modules. Studio keeps no sessions: the
+ * browser cookie holds Outer's token itself, proved again on every use.
  */
-import { accountAllowed, hashId, randomId, SESSION_TTL_MS } from "./auth.ts";
-import type { StudioEnv } from "./auth.ts";
-
-/** One row of the `sessions` table. */
-export interface SessionRecord {
-  readonly accountId: string;
-  readonly createdAt: number;
-  readonly displayName: string | null;
-  readonly expiresAt: number;
-  readonly idHash: string;
-}
 
 /** One row of the `projects` table. */
 export interface ProjectRecord {
@@ -34,24 +24,40 @@ export interface Authorized {
 
 /** What the routes and the room need from D1. */
 export interface StudioStore {
+  /**
+   * The first answer stored under this account's key, for an agent write
+   * retried with the same key. Null when the key is new to the account.
+   */
+  readonly agentAnswerByKey: (accountId: string, key: string) => Promise<string | null>;
   readonly deleteProject: (id: string, accountId: string) => Promise<boolean>;
-  readonly deleteSession: (idHash: string) => Promise<void>;
   /**
    * Insert the project only when the account holds fewer than
    * MAX_PROJECTS, in one statement so concurrent creates cannot pass the
    * cap together. True when the row landed.
    */
   readonly insertProjectCapped: (project: ProjectRecord) => Promise<boolean>;
-  readonly insertSession: (session: SessionRecord) => Promise<void>;
   readonly projectById: (id: string) => Promise<ProjectRecord | null>;
   readonly projectsByAccount: (accountId: string) => Promise<ProjectRecord[]>;
+  /**
+   * Remember an agent write's answer under the call's key, answered again
+   * when the call is retried instead of applying twice. Keys are per
+   * account and expire after a day; a retry of a pruned key runs again.
+   */
+  readonly rememberAgentAnswer: (answer: AgentAnswerRecord) => Promise<void>;
   readonly renameProject: (
     id: string,
     accountId: string,
     name: string,
     updatedAt: number,
   ) => Promise<ProjectRecord | null>;
-  readonly sessionByHash: (idHash: string) => Promise<SessionRecord | null>;
+}
+
+/** One stored agent answer: the call's key, its account, and its JSON. */
+export interface AgentAnswerRecord {
+  readonly accountId: string;
+  readonly answer: string;
+  readonly createdAt: number;
+  readonly key: string;
 }
 
 /** At most this many projects per account. */
@@ -82,68 +88,9 @@ export const isProjectId = (id: string): boolean => PROJECT_ID_PATTERN.test(id);
 export const validProjectName = (name: string): boolean => name.length >= 1 && name.length <= 80;
 
 /**
- * Prove the session id: look up its hash, drop it when expired, and
- * refuse accounts the instance no longer allows. Removing an id from
- * `STUDIO_ACCOUNTS` cuts access on the next request, not at sign-out.
+ * The name presence stamps on a connection: Outer only sets a display
+ * name when the person chooses one, so anything blank falls back to a
+ * stable suffix with no address in it.
  */
-export const authorizeSession = async (
-  store: StudioStore,
-  env: StudioEnv,
-  id: string,
-  now: number = Date.now(),
-): Promise<Authorized | null> => authorizeSessionHash(store, env, await hashId(id), now);
-
-/** Prove a session from its stored hash, for rechecks that kept no cookie. */
-export const authorizeSessionHash = async (
-  store: StudioStore,
-  env: StudioEnv,
-  idHash: string,
-  now: number = Date.now(),
-): Promise<Authorized | null> => {
-  const session = await store.sessionByHash(idHash);
-
-  if (session === null) {
-    return null;
-  }
-
-  if (session.expiresAt <= now) {
-    await store.deleteSession(idHash);
-
-    return null;
-  }
-
-  if (!accountAllowed(env, session.accountId)) {
-    return null;
-  }
-
-  return {
-    accountId: session.accountId,
-    // Presence needs a name with no address in it: Outer only sets one
-    // when the person chooses it, and it falls back to a stable suffix.
-    displayName:
-      session.displayName === null || session.displayName === ""
-        ? `studio-${session.accountId.slice(-4)}`
-        : session.displayName,
-    idHash,
-  };
-};
-
-/** Mint a session row for an account Outer just proved. */
-export const mintSession = async (
-  store: StudioStore,
-  accountId: string,
-  displayName: string | null,
-  now: number = Date.now(),
-): Promise<string> => {
-  const id = randomId();
-
-  await store.insertSession({
-    accountId,
-    createdAt: now,
-    displayName,
-    expiresAt: now + SESSION_TTL_MS,
-    idHash: await hashId(id),
-  });
-
-  return id;
-};
+export const presenceName = (accountId: string, displayName: string | null): string =>
+  displayName === null || displayName === "" ? `studio-${accountId.slice(-4)}` : displayName;

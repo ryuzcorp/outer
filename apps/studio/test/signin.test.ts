@@ -1,21 +1,20 @@
 /**
  * The browser sign-in against the fake Outer: authorize, approve, trade
- * with the PKCE check, prove the account, and land with our own session.
- * Every failure — wrong state or iss, open redirect, refused code,
- * disallowed account, unreachable Outer — signs nobody in.
+ * with the PKCE check, prove the account, and land with Outer's token in
+ * the cookie. Every failure — wrong state or iss, open redirect, refused
+ * code, Outer trouble — signs nobody in and answers a page with a retry
+ * link, never another automatic redirect.
  */
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 
-import { authorizeSession } from "../server/accounts.ts";
 import type { StudioEnv } from "../server/auth.ts";
 import { readLogin } from "../server/auth.ts";
 import type { ClientDocument } from "../server/oauth-client.ts";
 import { clientDocument } from "../server/oauth-client.ts";
 import { currentAccount, finishSignIn, signOut, startSignIn } from "../server/signin.ts";
+import { clearTokenCache } from "../server/studio-token.ts";
 import { startFakeOuter } from "./fake-outer.ts";
 import type { FakeOuter } from "./fake-outer.ts";
-import { fakeStore } from "./fake-store.ts";
-import type { FakeStore } from "./fake-store.ts";
 
 const STUDIO = "https://studio.test";
 
@@ -23,8 +22,9 @@ let outer: FakeOuter;
 let env: StudioEnv;
 
 beforeEach(async () => {
+  clearTokenCache();
   outer = await startFakeOuter();
-  env = { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "acct-test-1", STUDIO_ORIGIN: STUDIO };
+  env = { OUTER_URL: outer.url, STUDIO_ORIGIN: STUDIO };
 });
 
 afterEach(() => outer.close());
@@ -43,9 +43,7 @@ const loginCookieValue = (setCookie: string): string => {
 };
 
 /** Run the whole trip: sign-in, approval, callback. Returns the callback's answer. */
-const signIn = async (next = "/p/abc"): Promise<{ answer: Response; store: FakeStore }> => {
-  const store = fakeStore();
-
+const signIn = async (next = "/p/abc"): Promise<{ answer: Response }> => {
   const start = await startSignIn(
     new Request(`${STUDIO}/auth/sign-in?next=${encodeURIComponent(next)}`),
     env,
@@ -57,31 +55,31 @@ const signIn = async (next = "/p/abc"): Promise<{ answer: Response; store: FakeS
     headers: { cookie: cookiesOf(start) },
   });
 
-  return { answer: await finishSignIn(callback, env, store), store };
+  return { answer: await finishSignIn(callback, env) };
 };
 
-test("signing in lands on next with our own session, forgetting Outer's token", async () => {
-  const { answer, store } = await signIn("/p/abc");
+test("signing in lands on next with Outer's token, verified again on use", async () => {
+  const { answer } = await signIn("/p/abc");
 
   expect(answer.status).toBe(302);
   expect(answer.headers.get("location")).toBe("/p/abc");
 
+  // The token cookie lands, the login cookie is cleared, and Studio
+  // keeps nothing of its own: the account proves again on every use.
   const set = answer.headers.getSetCookie().join("\n");
   expect(set).toMatch(/studio_session=/u);
   expect(set).toMatch(/studio_login=;/u);
-  expect(store.sessions.size).toBe(1);
 
-  // Outer saw one studio grant, and never hears from the session again:
-  // the callback traded the code and asked who it belongs to, once each.
+  // Outer saw one studio grant for this origin's resource: the callback
+  // traded the code and asked who it belongs to, once each.
   expect(outer.tokenRequests.length).toBe(1);
   expect(outer.accountRequests.length).toBe(1);
   expect(outer.lastGrant()?.scope).toBe("studio");
-  expect(outer.lastGrant()?.resource).toBe(`${STUDIO}/mcp`);
+  expect(outer.lastGrant()?.resource).toBe(STUDIO);
 
   const account = await currentAccount(
     new Request(`${STUDIO}/`, { headers: { cookie: cookiesOf(answer) } }),
     env,
-    store,
     STUDIO,
   );
 
@@ -89,10 +87,45 @@ test("signing in lands on next with our own session, forgetting Outer's token", 
   expect(account?.displayName).toBe("Test Person");
 });
 
+test("a signed-in visit to sign-in skips the trip and lands on next", async () => {
+  const { answer } = await signIn("/p/abc");
+  const cookie = cookiesOf(answer);
+
+  const again = await startSignIn(
+    new Request(`${STUDIO}/auth/sign-in?next=/p/abc`, { headers: { cookie } }),
+    env,
+  );
+
+  expect(again.status).toBe(302);
+  expect(again.headers.get("location")).toBe("/p/abc");
+  expect(outer.tokenRequests.length).toBe(1);
+});
+
+test("a revoked token falls through to Outer instead of landing", async () => {
+  const { answer } = await signIn("/p/abc");
+  const cookie = cookiesOf(answer);
+
+  // SAFETY: the cookie below was just set by the callback, so it holds the
+  // JSON token the callback stored.
+  const token = JSON.parse(
+    decodeURIComponent(/studio_session=(?<value>[^;]*)/u.exec(cookie)?.groups?.["value"] ?? "null"),
+  ) as string;
+
+  outer.switches.revoked.add(token);
+  clearTokenCache();
+
+  const again = await startSignIn(
+    new Request(`${STUDIO}/auth/sign-in?next=/p/abc`, { headers: { cookie } }),
+    env,
+  );
+
+  expect(again.status).toBe(302);
+  expect(again.headers.get("location")).toContain("/oauth/authorize");
+});
+
 test.each(["state", "iss"] as const)(
   "a callback with the wrong %s signs nobody in",
   async (tampered) => {
-    const store = fakeStore();
     const start = await startSignIn(new Request(`${STUDIO}/auth/sign-in`), env);
     const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
     const back = new URL(approval.headers.get("location") ?? "");
@@ -102,12 +135,10 @@ test.each(["state", "iss"] as const)(
     const answer = await finishSignIn(
       new Request(back.href, { headers: { cookie: cookiesOf(start) } }),
       env,
-      store,
     );
 
     expect(answer.status).toBe(200);
     expect(await answer.text()).toContain("did not work");
-    expect(store.sessions.size).toBe(0);
   },
 );
 
@@ -119,7 +150,6 @@ test("an open redirect in next lands on /", async () => {
 });
 
 test("a tampered verifier fails the PKCE check and signs nobody in", async () => {
-  const store = fakeStore();
   const start = await startSignIn(new Request(`${STUDIO}/auth/sign-in`), env);
   const raw = loginCookieValue(cookiesOf(start));
   // SAFETY: the login cookie was just written by startSignIn above, so it
@@ -133,105 +163,102 @@ test("a tampered verifier fails the PKCE check and signs nobody in", async () =>
       headers: { cookie: `__Host-studio_login=${encodeURIComponent(forged)}` },
     }),
     env,
-    store,
   );
 
   expect(await answer.text()).toContain("did not work");
-  expect(store.sessions.size).toBe(0);
 });
 
-test("a fixed session cookie never becomes the session", async () => {
-  const store = fakeStore();
+test("a forged token cookie never becomes a session", async () => {
+  const forged = `__Host-studio_session=${encodeURIComponent(JSON.stringify("forged"))}`;
+
+  expect(
+    await currentAccount(new Request(`${STUDIO}/`, { headers: { cookie: forged } }), env, STUDIO),
+  ).toBe(null);
+});
+
+test("an account Outer disallows never reaches the callback", async () => {
+  outer.switches.accountAllowed = false;
+
   const start = await startSignIn(new Request(`${STUDIO}/auth/sign-in`), env);
   const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
 
-  const answer = await finishSignIn(
-    new Request(approval.headers.get("location") ?? "", {
-      headers: {
-        cookie: `${cookiesOf(start)}; __Host-studio_session=${encodeURIComponent(JSON.stringify("fixed"))}`,
-      },
-    }),
-    env,
-    store,
-  );
-
-  const session = answer.headers
-    .getSetCookie()
-    .find((cookie) => cookie.startsWith("__Host-studio_session="))
-    ?.split(";")[0]
-    ?.slice("__Host-studio_session=".length);
-
-  expect(answer.status).toBe(302);
-  expect(session).toBeDefined();
-  expect(decodeURIComponent(session ?? "")).not.toContain("fixed");
+  // Outer refuses the client itself with the contract's page: Studio's
+  // callback never runs, so nothing lands, nothing is stored.
+  expect(approval.status).toBe(403);
+  expect(await approval.text()).toContain("not open yet");
 });
 
-test("an account the instance disallows sees Studio is not open yet", async () => {
-  const store = fakeStore();
+test("a disallowed token proves nothing and is signed out", async () => {
+  const { answer } = await signIn();
+  const cookie = cookiesOf(answer);
+
+  outer.switches.accountAllowed = false;
+  clearTokenCache();
+
+  expect(
+    await currentAccount(new Request(`${STUDIO}/`, { headers: { cookie } }), env, STUDIO),
+  ).toBe(null);
+});
+
+test("Outer trouble answers a retry page, never a sign-in", async () => {
   const start = await startSignIn(new Request(`${STUDIO}/auth/sign-in`), env);
   const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
+
+  outer.switches.accountError = true;
 
   const answer = await finishSignIn(
     new Request(approval.headers.get("location") ?? "", { headers: { cookie: cookiesOf(start) } }),
-    { ...env, STUDIO_ACCOUNTS: "someone-else" },
-    store,
+    env,
   );
 
-  expect(answer.status).toBe(403);
-  expect(await answer.text()).toContain("not open yet");
-  expect(store.sessions.size).toBe(0);
+  expect(answer.status).toBe(200);
+  expect(await answer.text()).toContain("did not work");
 });
 
-test("an expired session authorizes nothing and is dropped", async () => {
-  const { answer, store: signed } = await signIn();
-  const [session] = [...signed.sessions.values()];
-
-  expect(session).toBeDefined();
-
-  const now = session === undefined ? 0 : session.createdAt + 31 * 86_400_000;
-
-  // SAFETY: the session cookie was just written by finishSignIn above, so
-  // it holds the JSON session id the expiry check below presents.
-  const presented = JSON.parse(
-    decodeURIComponent(
-      /(?:^|; )(?:__Host-)?studio_session=(?<value>[^;]*)/u.exec(cookiesOf(answer))?.groups?.[
-        "value"
-      ] ?? "null",
-    ),
-  ) as string;
-
-  expect(await authorizeSession(signed, env, presented, now)).toBe(null);
-  expect(signed.sessions.size).toBe(0);
-});
-
-test("signing out deletes the session and clears the cookie", async () => {
-  const { answer, store } = await signIn();
+test("Outer trouble proving the token throws, so callers answer 503", async () => {
+  const { answer } = await signIn();
   const cookie = cookiesOf(answer);
+
+  outer.switches.accountError = true;
+  clearTokenCache();
+
+  await expect(
+    currentAccount(new Request(`${STUDIO}/`, { headers: { cookie } }), env, STUDIO),
+  ).rejects.toThrow("not reachable");
+});
+
+test("signing out revokes at Outer, clears the cookie and leads to Outer", async () => {
+  const { answer } = await signIn();
+  const cookie = cookiesOf(answer);
+  const before = outer.accountRequests.length;
 
   const left = await signOut(
     new Request(`${STUDIO}/auth/sign-out`, { headers: { cookie, origin: STUDIO }, method: "POST" }),
     env,
-    store,
   );
 
-  expect(left.status).toBe(204);
-  expect(store.sessions.size).toBe(0);
+  expect(left.status).toBe(302);
+  expect(left.headers.get("location")).toBe(outer.url);
+
+  const cleared = left.headers.getSetCookie().join("\n");
+  expect(cleared).toMatch(/studio_session=;/u);
+
+  // The token died with the session: Outer answers 401 from here on.
+  clearTokenCache();
 
   expect(
-    await currentAccount(new Request(`${STUDIO}/`, { headers: { cookie } }), env, store, STUDIO),
+    await currentAccount(new Request(`${STUDIO}/`, { headers: { cookie } }), env, STUDIO),
   ).toBe(null);
+  expect(outer.accountRequests.length).toBeGreaterThan(before);
 });
 
 test("sign-out from another website is refused", async () => {
-  const store = fakeStore();
-
   const answer = await signOut(
     new Request(`${STUDIO}/auth/sign-out`, {
       headers: { origin: "https://evil.test" },
       method: "POST",
     }),
     env,
-    store,
   );
 
   expect(answer.status).toBe(403);
@@ -252,7 +279,6 @@ test("a login cookie that does not parse completes nothing", async () => {
       headers: { cookie: "__Host-studio_login=%%%" },
     }),
     env,
-    fakeStore(),
   );
 
   expect(await answer.text()).toContain("did not work");

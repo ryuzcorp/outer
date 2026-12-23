@@ -6,14 +6,13 @@
  */
 import { Schema } from "effect";
 
-export const SESSION_TTL_MS = 30 * 86_400_000;
 const LOGIN_TTL_S = 600;
 
 /** The worker vars Studio reads. Routes cast `context.env` to this once. */
 export interface StudioEnv {
   readonly OUTER_URL?: string;
-  readonly STUDIO_ACCOUNTS?: string;
   readonly STUDIO_ORIGIN?: string;
+  readonly STUDIO_SECRET?: string;
 }
 
 /** What a sign-in attempt carries across the trip to Outer and back. */
@@ -26,9 +25,12 @@ const LoginStateSchema = Schema.Struct({
 export type LoginState = typeof LoginStateSchema.Type;
 
 const decodeLogin = Schema.decodeUnknownSync(LoginStateSchema);
-const decodeSessionId = Schema.decodeUnknownSync(Schema.String.check(Schema.isMinLength(1)));
+const decodeToken = Schema.decodeUnknownSync(Schema.String.check(Schema.isMinLength(1)));
 
-/** 256 bits of randomness, cookie- and URL-safe. */
+/**
+ * 256 bits of randomness, cookie- and URL-safe: the login state's id and
+ * the PKCE verifier. The session itself is Outer's token, minted there.
+ */
 export const randomId = (): string => {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
 
@@ -39,13 +41,6 @@ export const randomId = (): string => {
   }
 
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-};
-
-/** The SHA-256 of a session id, hex: what the database stores. */
-export const hashId = async (id: string): Promise<string> => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
-
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 };
 
 /** PKCE S256: the challenge the authorize page carries for a verifier. */
@@ -104,8 +99,12 @@ export const readLogin = (origin: string, req: Request): LoginState | null => {
   }
 };
 
-/** Read the session id the browser presents, if any. */
-export const readSessionId = (origin: string, req: Request): string | null => {
+/**
+ * Read the Outer token the browser presents, if any. The cookie holds the
+ * token itself (a JSON string, like the login cookie), so Studio keeps no
+ * session of its own; every use proves it again at Outer.
+ */
+export const readToken = (origin: string, req: Request): string | null => {
   const raw = cookieValue(req.headers, origin, "studio_session");
 
   if (raw === null) {
@@ -113,7 +112,7 @@ export const readSessionId = (origin: string, req: Request): string | null => {
   }
 
   try {
-    return decodeSessionId(JSON.parse(raw));
+    return decodeToken(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -123,14 +122,13 @@ export const readSessionId = (origin: string, req: Request): string | null => {
 export const loginCookie = (origin: string, login: LoginState | null): string =>
   bakeCookie(origin, "studio_login", login === null ? null : JSON.stringify(login), LOGIN_TTL_S);
 
-/** A `Set-Cookie` value for the session; null clears it. */
-export const sessionCookie = (origin: string, id: string | null): string =>
-  bakeCookie(
-    origin,
-    "studio_session",
-    id === null ? null : JSON.stringify(id),
-    SESSION_TTL_MS / 1000,
-  );
+/**
+ * A `Set-Cookie` value for the Outer token; null clears it. The lifetime
+ * rides along because only the callback knows the token's expiry: it is
+ * Outer's `expires_in` in seconds, capped at 30 days.
+ */
+export const tokenCookie = (origin: string, token: string | null, maxAgeSecs: number): string =>
+  bakeCookie(origin, "studio_session", token === null ? null : JSON.stringify(token), maxAgeSecs);
 
 const bakeCookie = (origin: string, base: string, value: string | null, maxAge: number): string => {
   const secure = origin.startsWith("https:");
@@ -149,7 +147,9 @@ const bakeCookie = (origin: string, base: string, value: string | null, maxAge: 
  * Where sign-in may return: a path on this origin only, normalized the
  * way the browser would request it. Anything else — absolute URLs,
  * protocol-relative `//evil`, backslashes — falls back to `/`, so a
- * crafted `next` can never carry the session elsewhere.
+ * crafted `next` can never carry the session elsewhere. The sign-in and
+ * callback pages are never a destination: sending the callback back into
+ * the sign-in trip would bounce between Studio and Outer forever.
  */
 export const safeNext = (raw: string | null): string => {
   if (raw === null || !raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
@@ -159,32 +159,14 @@ export const safeNext = (raw: string | null): string => {
   try {
     const parsed = new URL(raw, "https://studio.invalid");
 
+    if (parsed.pathname === "/auth/sign-in" || parsed.pathname === "/auth/callback") {
+      return "/";
+    }
+
     return parsed.pathname + parsed.search + parsed.hash;
   } catch {
     return "/";
   }
-};
-
-/** The configured Outer account ids, or `*` for everyone. Unset: nobody. */
-export const accountAllowed = (env: StudioEnv, accountId: string): boolean => {
-  const raw = env.STUDIO_ACCOUNTS;
-
-  if (raw === undefined) {
-    return false;
-  }
-
-  const ids = new Set(
-    raw
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry !== ""),
-  );
-
-  if (ids.has("*")) {
-    return true;
-  }
-
-  return ids.has(accountId);
 };
 
 /** This request comes from our own origin (browsers always send it). */

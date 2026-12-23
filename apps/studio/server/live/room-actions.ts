@@ -4,7 +4,7 @@ import type { CanvasOp } from "areia/live";
 import { ProjectGates } from "./budgets.ts";
 import { buryProject, keyStoreOf } from "./durable.ts";
 import type { DurableStorage } from "./durable.ts";
-import { MAX_MCP_BAD_PER_MINUTE, MAX_MCP_CALLS_PER_MINUTE, SHOT_TOKENS } from "./limits.ts";
+import { MAX_AGENT_CALLS_PER_MINUTE, SHOT_TOKENS } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
 import type { Presence, ShotAnswer } from "./project.ts";
 import { announce, hears } from "./room.ts";
@@ -163,9 +163,9 @@ export const destroy = async (ctx: RoomActionContext): Promise<{ destroyed: bool
 };
 
 /**
- * Calls and bad tokens of the current minute, in the memory of the one
- * limits room: written to storage, every agent call would wait for the
- * bucket. An idle room forgets them, which an idle minute does anyway.
+ * Agent calls of the current minute, in the memory of the one limits
+ * room: written to storage, every agent call would wait for the bucket.
+ * An idle room forgets them, which an idle minute does anyway.
  */
 const minute = { counts: new Map<string, number>(), window: 0 };
 
@@ -180,33 +180,18 @@ const countOf = (key: string): number => {
   return minute.counts.get(key) ?? 0;
 };
 
-/** Count one MCP call of an account, unless its minute is spent. */
-export const mcpTake = (_ctx: RoomActionContext, account: string): Promise<{ ok: boolean }> => {
+/** Count one agent call of an account, unless its minute is spent. */
+export const agentTake = (_ctx: RoomActionContext, account: string): Promise<{ ok: boolean }> => {
   const key = `call:${account}`;
   const count = countOf(key);
 
-  if (count >= MAX_MCP_CALLS_PER_MINUTE) {
+  if (count >= MAX_AGENT_CALLS_PER_MINUTE) {
     return Promise.resolve({ ok: false });
   }
 
   minute.counts.set(key, count + 1);
 
   return Promise.resolve({ ok: true });
-};
-
-/** Whether an address already spent its bad-token minute. */
-export const mcpBadCheck = (
-  _ctx: RoomActionContext,
-  addressHash: string,
-): Promise<{ refused: boolean }> =>
-  Promise.resolve({ refused: countOf(`bad:${addressHash}`) >= MAX_MCP_BAD_PER_MINUTE });
-
-/** Count one token Outer refused against its address. */
-export const mcpBadAdd = (_ctx: RoomActionContext, addressHash: string): Promise<void> => {
-  const key = `bad:${addressHash}`;
-  minute.counts.set(key, countOf(key) + 1);
-
-  return Promise.resolve();
 };
 
 /**

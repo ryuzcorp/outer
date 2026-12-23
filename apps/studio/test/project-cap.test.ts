@@ -24,7 +24,7 @@ beforeAll(async () => {
   await buildApp(root);
   app = await createTestApp({
     root,
-    vars: { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "acct-test-1" },
+    vars: { OUTER_URL: outer.url },
   });
   base = app.url.href.replace(/\/+$/u, "");
   cookie = await signIn();

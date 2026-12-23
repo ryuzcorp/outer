@@ -1,37 +1,83 @@
 /**
- * Projects through the session path: create seeds the room once, rename
+ * Projects through the token path: create seeds the room once, rename
  * and delete honor ownership, and deleting again finishes an interrupted
- * deletion. The room itself is faked; the preview suites prove the wiring.
+ * deletion. The live room itself is faked; the preview suites prove the
+ * wiring. Outer is a per-test stub: two tokens prove, everything else
+ * does not.
  */
 import type { JsonValue } from "areia/live";
 import { Schema } from "effect";
-import { expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 
-import { isProjectId, mintSession } from "../server/accounts.ts";
-import { sessionCookie } from "../server/auth.ts";
+import { isProjectId } from "../server/accounts.ts";
 import type { StudioEnv } from "../server/auth.ts";
+import { tokenCookie } from "../server/auth.ts";
 import { authorizeRoom } from "../server/room-auth.ts";
 import {
   createProject,
   deleteProject,
   homeProps,
-  projectPageAllowed,
+  projectPageResponse,
   renameProject,
 } from "../server/projects.ts";
+import type { HomeProps } from "../server/projects.ts";
+import { clearTokenCache } from "../server/studio-token.ts";
 import { buryProject, isBuried } from "../server/live/durable.ts";
 import type { KeyStore } from "../server/live/durable.ts";
 import { fakeStore } from "./fake-store.ts";
 import type { FakeStore } from "./fake-store.ts";
 
 const ORIGIN = "https://studio.test";
-const env: StudioEnv = { STUDIO_ACCOUNTS: "*", STUDIO_ORIGIN: ORIGIN };
+const env: StudioEnv = { OUTER_URL: "https://outer.test", STUDIO_ORIGIN: ORIGIN };
 
-const signed = async (store: FakeStore, account = "acct-1"): Promise<string> => {
-  const id = await mintSession(store, account, "Ada");
+const tokenAccounts = {
+  "token-acct-1": { accountId: "acct-1", displayName: "Ada" },
+  "token-acct-9": { accountId: "acct-9", displayName: "Bo" },
+} satisfies Record<string, { accountId: string; displayName: string }>;
 
+let outerDown = false;
+const realFetch = globalThis.fetch;
+
+beforeEach(() => {
+  clearTokenCache();
+  outerDown = false;
+  // SAFETY: the stub only answers the account endpoint; every other
+  // request rides the real fetch untouched.
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/oauth/account")) {
+      if (outerDown) {
+        return Response.json({ error: "down" }, { status: 500 });
+      }
+
+      const authorization = new Headers(init?.headers).get("authorization") ?? "";
+      const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+      const account = tokenAccounts[token];
+
+      if (account === undefined) {
+        return Response.json({ error: "invalid_token" }, { status: 401 });
+      }
+
+      return Response.json({
+        account_id: account.accountId,
+        display_name: account.displayName,
+        expires_at: Date.now() + 3_600_000,
+        plan: "test",
+      });
+    }
+
+    const passthrough = await realFetch(input, init);
+
+    return passthrough;
+  }) as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+const signed = (account = "acct-1"): string =>
   // Like a browser: the pair the real `Set-Cookie` bakes for this origin.
-  return sessionCookie(ORIGIN, id).split(";")[0] ?? "";
-};
+  tokenCookie(ORIGIN, `token-${account}`, 3600).split(";")[0] ?? "";
 
 const CreatedBody = Schema.Struct({
   id: Schema.String,
@@ -59,7 +105,7 @@ const post = (store: FakeStore, cookie: string, name: JsonValue): Promise<Respon
 test("creating a project stores the row and seeds the room once", async () => {
   const store = fakeStore();
   const seeded: string[] = [];
-  const cookie = await signed(store);
+  const cookie = signed();
 
   const answer = await createProject(
     new Request("http://studio.test/studio/projects", {
@@ -89,7 +135,7 @@ test("creating a project stores the row and seeds the room once", async () => {
 
 test("creating refuses strangers, bad names, and the 101st project", async () => {
   const store = fakeStore();
-  const cookie = await signed(store);
+  const cookie = signed();
 
   const stranger = await post(store, "", "x");
   expect(stranger.status).toBe(401);
@@ -117,9 +163,25 @@ test("creating refuses strangers, bad names, and the 101st project", async () =>
   expect(refusal).toEqual({ error: "at most 100 projects per account" });
 });
 
+test("Outer trouble creating answers 503 and keeps the browser signed in", async () => {
+  const store = fakeStore();
+  const cookie = signed();
+
+  outerDown = true;
+
+  const answer = await post(store, cookie, "unreachable");
+
+  expect(answer.status).toBe(503);
+
+  // SAFETY: the route above answers `{ error }` JSON on every refusal, and
+  // this test only reads that one field.
+  const refusal = (await answer.json()) as { error?: unknown };
+  expect(refusal).toEqual({ error: "Outer is not reachable right now." });
+});
+
 test("renaming answers like unknown for another account's project", async () => {
   const store = fakeStore();
-  const mine = await signed(store, "acct-1");
+  const mine = signed("acct-1");
   const made = await post(store, mine, "before");
   const created = await createdOf(made);
 
@@ -141,7 +203,7 @@ test("renaming answers like unknown for another account's project", async () => 
   const nameless = await rename(mine, "");
   expect(nameless.status).toBe(400);
 
-  const foreign = await rename(await signed(store, "acct-9"), "after");
+  const foreign = await rename(signed("acct-9"), "after");
   expect(foreign.status).toBe(404);
 
   const missing = await rename(mine, "after", "missing-missing-00");
@@ -149,7 +211,7 @@ test("renaming answers like unknown for another account's project", async () => 
 
   // Malformed ids 404 before the store is read: the limits room is not an
   // address, and neither is a well-formed id nobody owns.
-  const limits = await rename(mine, "after", "-mcp-limits-");
+  const limits = await rename(mine, "after", "-agent-limits-");
   expect(limits.status).toBe(404);
 
   const unowned = await rename(mine, "after", "0123456789abcdef");
@@ -164,7 +226,7 @@ test("renaming answers like unknown for another account's project", async () => 
 
 test("deleting removes the row then the room, and again finishes the job", async () => {
   const store = fakeStore();
-  const mine = await signed(store, "acct-1");
+  const mine = signed("acct-1");
   const wiped: string[] = [];
   const liveRooms = new Set<string>(["ghostroom0000000"]);
 
@@ -209,7 +271,7 @@ test("deleting removes the row then the room, and again finishes the job", async
   const stranger = await remove("", created.id);
   expect(stranger.status).toBe(401);
 
-  const foreign = await remove(await signed(store, "acct-9"), created.id);
+  const foreign = await remove(signed("acct-9"), created.id);
   expect(foreign.status).toBe(404);
   expect(wiped).toEqual([]);
 
@@ -219,7 +281,7 @@ test("deleting removes the row then the room, and again finishes the job", async
   expect(wiped).toEqual([created.id]);
 
   // Malformed ids 404 before the room is touched: no destroy runs.
-  const malformed = await remove(mine, "-mcp-limits-");
+  const malformed = await remove(mine, "-agent-limits-");
   expect(malformed.status).toBe(404);
   expect(wiped).toEqual([created.id]);
 
@@ -239,17 +301,21 @@ test("deleting removes the row then the room, and again finishes the job", async
   expect(wiped).toEqual([created.id, "ghostroom0000000", "0123456789abcdef"]);
 });
 
-test("the home props sign out to nobody and list to members", async () => {
+test("the home props send signed-out browsers to sign-in and list to members", async () => {
   const store = fakeStore();
   const bare = new Request("http://studio.test/");
 
-  expect(await homeProps(bare, env, store, ORIGIN)).toEqual({ account: null, projects: [] });
-  expect(await homeProps(bare, { STUDIO_ACCOUNTS: "other" }, store, ORIGIN)).toEqual({
-    account: null,
-    projects: [],
-  });
+  // No valid token: straight to the sign-in trip, keeping where to land.
+  const redirect = await homeProps(bare, env, store, ORIGIN);
 
-  const cookie = await signed(store);
+  expect(redirect).toBeInstanceOf(Response);
+
+  if (redirect instanceof Response) {
+    expect(redirect.status).toBe(302);
+    expect(redirect.headers.get("location")).toBe("/auth/sign-in?next=%2F");
+  }
+
+  const cookie = signed();
   await post(store, cookie, "listed");
 
   const home = await homeProps(
@@ -259,18 +325,22 @@ test("the home props sign out to nobody and list to members", async () => {
     ORIGIN,
   );
 
-  expect(home.account?.displayName).toBe("Ada");
-  expect(home.projects.map((project) => project.name)).toEqual(["listed"]);
+  expect(home).not.toBeInstanceOf(Response);
+
+  // SAFETY: narrowed above: a non-Response homeProps answer is the props.
+  const props = home as HomeProps;
+  expect(props.account.displayName).toBe("Ada");
+  expect(props.projects.map((project) => project.name)).toEqual(["listed"]);
 });
 
 test("a project page opens only for its owner", async () => {
   const store = fakeStore();
-  const mine = await signed(store, "acct-1");
+  const mine = signed("acct-1");
   const made = await post(store, mine, "mine");
   const created = await createdOf(made);
 
-  const page = (cookie: string, id: string): Promise<boolean> =>
-    projectPageAllowed(
+  const page = (cookie: string, id: string): Promise<Response | null> =>
+    projectPageResponse(
       new Request(`http://studio.test/p/${id}`, { headers: { cookie } }),
       env,
       store,
@@ -278,17 +348,22 @@ test("a project page opens only for its owner", async () => {
       ORIGIN,
     );
 
-  expect(await page("", created.id)).toBe(false);
-  expect(await page(mine, "missing-missing-00")).toBe(false);
-  expect(await page(mine, "-mcp-limits-")).toBe(false);
-  expect(await page(mine, "0123456789abcdef")).toBe(false);
-  expect(await page(await signed(store, "acct-9"), created.id)).toBe(false);
-  expect(await page(mine, created.id)).toBe(true);
+  const signedOut = await page("", created.id);
+  expect(signedOut?.status).toBe(302);
+  expect(signedOut?.headers.get("location")).toContain("/auth/sign-in?next=");
+
+  expect(await page(mine, "missing-missing-00")).not.toBe(null);
+  expect(await page(mine, "-agent-limits-")).not.toBe(null);
+  expect(await page(mine, "0123456789abcdef")).not.toBe(null);
+  expect(await page(signed("acct-9"), created.id)).not.toBe(null);
+
+  // Only the owner's own page opens: a null answer.
+  expect(await page(mine, created.id)).toBe(null);
 });
 
 test("the upgrade answers 404 for a malformed id, 401 for an unknown one", async () => {
   const store = fakeStore();
-  const mine = await signed(store, "acct-1");
+  const mine = signed("acct-1");
 
   const upgrade = (id: string): Promise<{ grant?: object; refusal?: { status: number } }> =>
     authorizeRoom(
@@ -300,8 +375,8 @@ test("the upgrade answers 404 for a malformed id, 401 for an unknown one", async
       id,
     );
 
-  expect(isProjectId("-mcp-limits-")).toBe(false);
-  expect(await upgrade("-mcp-limits-")).toEqual({ refusal: { status: 404 } });
+  expect(isProjectId("-agent-limits-")).toBe(false);
+  expect(await upgrade("-agent-limits-")).toEqual({ refusal: { status: 404 } });
   expect(await upgrade("0123456789abcdef")).toEqual({ refusal: { status: 401 } });
 });
 

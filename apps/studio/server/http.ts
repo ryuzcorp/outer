@@ -1,10 +1,9 @@
 import { Data, Effect, Schema } from "effect";
 
-import { authorizeSession } from "./accounts.ts";
-import type { StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
-import { readSessionId } from "./auth.ts";
-import { store as ambientStore } from "./db.ts";
+import { readToken } from "./auth.ts";
+import { outerUrl as outerOrigin } from "./oauth-client.ts";
+import { verifyStudioToken } from "./studio-token.ts";
 import { studioOrigin } from "./origin.ts";
 
 /** A failure the user can read, and the status its route answers with. */
@@ -85,37 +84,35 @@ export const requireSameOrigin = (context: RouteContext): Effect.Effect<void, Ou
   );
 
 /**
- * The Studio session behind the request, proved again and allowlisted:
- * every publish route runs this first, so Outer tokens alone open
- * nothing. The ambient store serves the routes; tests pass their own.
+ * The Studio token behind the request, proved again at Outer: every
+ * publish route runs this first, so Outer tokens alone open nothing.
  */
-export const requireStudioAccount = (
-  context: RouteContext,
-  store: StudioStore = ambientStore,
-): Effect.Effect<string, OuterError> =>
+export const requireStudioAccount = (context: RouteContext): Effect.Effect<string, OuterError> =>
   Effect.gen(function* steps() {
     const origin = yield* routeOrigin(context);
     // SAFETY: Void types the env as its own bindings object; the vars below
     // are plain strings, documented in the README and checked with `in`.
     const env = context.env as StudioEnv;
-    const id = readSessionId(origin, context.req.raw);
+    const token = readToken(origin, context.req.raw);
 
-    if (id === null) {
+    if (token === null) {
       return yield* Effect.fail(
         new OuterError({ message: "Sign in with Outer first.", status: 401 }),
       );
     }
 
-    const authed = yield* Effect.tryPromise({
-      catch: () => new OuterError({ message: "Studio is not reachable right now.", status: 502 }),
-      try: () => authorizeSession(store, env, id),
+    const caller = yield* Effect.tryPromise({
+      // The verifier only throws for Outer trouble; anything it throws
+      // keeps the browser signed in and answers 502, never a sign-out.
+      catch: () => new OuterError({ message: "Outer is not reachable right now.", status: 502 }),
+      try: () => verifyStudioToken(outerOrigin(env), token),
     });
 
-    if (authed === null) {
+    if (caller === null) {
       return yield* Effect.fail(
         new OuterError({ message: "Sign in with Outer first.", status: 401 }),
       );
     }
 
-    return authed.accountId;
+    return caller.accountId;
   });

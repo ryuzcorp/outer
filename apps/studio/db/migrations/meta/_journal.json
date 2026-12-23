@@ -1,13 +1,21 @@
 {
-  "version": "7",
+  "breakpoints": true,
   "dialect": "sqlite",
   "entries": [
     {
+      "breakpoints": true,
       "idx": 0,
-      "version": "6",
-      "when": 1798030938766,
       "tag": "20261223130218_nice_warbird",
-      "breakpoints": true
+      "version": "6",
+      "when": 1798030938766
+    },
+    {
+      "breakpoints": true,
+      "idx": 1,
+      "tag": "20261223195552_agent_keys",
+      "version": "6",
+      "when": 1798039552000
     }
-  ]
+  ],
+  "version": "7"
 }

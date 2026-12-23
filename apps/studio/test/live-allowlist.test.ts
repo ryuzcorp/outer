@@ -1,4 +1,5 @@
 import { decodeUpdate, encodeUpdate, parseManifest } from "areia/live";
+import type { JsonValue } from "areia/live";
 import { createWebsite } from "areia/website";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
@@ -8,8 +9,8 @@ import type { RoomActionContext } from "../server/live/room-actions.ts";
 import { updateCost } from "../server/live/budgets.ts";
 import { DurableStore } from "../server/live/durable.ts";
 import type { DurableStorage, KeyStore, StoredValue } from "../server/live/durable.ts";
-import { handleMcp } from "../server/live/mcp.ts";
-import type { McpNet } from "../server/live/mcp.ts";
+import { handleAgent } from "../server/agent.ts";
+import type { AgentAnswer, AgentNet } from "../server/agent.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
 import type { ProjectStore } from "../server/live/store.ts";
@@ -411,10 +412,10 @@ test("MCP calls draw from the same project budget by cost", async () => {
   ).rejects.toThrow(/retry shortly/u);
 });
 
-test("unknown tools answer as errors and run nothing", async () => {
+test("unknown calls are malformed and run nothing", async () => {
   let states = 0;
 
-  const net: McpNet = {
+  const net: AgentNet = {
     createFile: () => {
       throw new Error("unreachable");
     },
@@ -439,21 +440,14 @@ test("unknown tools answer as errors and run nothing", async () => {
     createProject: () => Promise.resolve({ id: "p", name: "P", updatedAt: 0 }),
   };
 
-  // Unknown methods and unknown tools both refuse, and neither loads the
-  // document: the state below would count it.
-  const unknownMethod = await handleMcp(net, { id: 1, jsonrpc: "2.0", method: "nope" });
+  // Unknown names and missing arguments refuse before any room is
+  // touched: the route answers 400, and the state below would count a
+  // read. Unknown names throw synchronously, so both ride a promise.
+  const refused = (name: string, args: JsonValue): Promise<AgentAnswer> =>
+    Promise.resolve().then(() => handleAgent(net, name, args, "key-1"));
 
-  expect(unknownMethod.status).toBe(200);
-
-  const unknownTool = await handleMcp(net, {
-    id: 1,
-    jsonrpc: "2.0",
-    method: "tools/call",
-    params: { arguments: { project: "ghost" }, name: "nope" },
-  });
-
-  expect(unknownTool.status).toBe(200);
-  expect(JSON.stringify(unknownTool.json)).toContain("unknown tool");
+  await expect(refused("nope", ["ghost"])).rejects.toThrow("malformed");
+  await expect(refused("canvas", [])).rejects.toThrow("malformed");
   expect(states).toBe(0);
 });
 

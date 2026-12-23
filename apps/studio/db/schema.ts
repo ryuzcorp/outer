@@ -1,9 +1,11 @@
 import { index, integer, sqliteTable, text } from "void/schema-d1";
 
 /**
- * Studio accounts and projects. Sessions hold only the session id's
- * SHA-256 (never the id itself); projects are addressed by random ids and
- * carry their owner's account id, so every authorization is one lookup.
+ * Studio projects, the browser cookie's idempotency keys, and the
+ * sessions table the token cookie replaced. Sessions is unused: the
+ * cookie holds Outer's token itself now, proved again on every use.
+ * Migrations are additive, so the table stays until a later release
+ * drops it; nothing reads or writes it anymore.
  */
 export const sessions = sqliteTable(
   "sessions",
@@ -22,9 +24,25 @@ export const projects = sqliteTable(
   {
     accountId: text("account_id").notNull(),
     createdAt: integer("created_at").notNull(),
-    id: text("id").primaryKey(),
+    id: text("id").primaryKey().notNull(),
     name: text("name").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
   (table) => [index("projects_account_id_idx").on(table.accountId)],
+);
+
+/**
+ * Agent idempotency keys: one stored answer per account and key, so a
+ * retried write answers the first result instead of applying twice.
+ * Keys expire after a day; a retry of a pruned key runs again.
+ */
+export const agentKeys = sqliteTable(
+  "agent_keys",
+  {
+    accountId: text("account_id").notNull(),
+    answer: text("answer").notNull(),
+    createdAt: integer("created_at").notNull(),
+    key: text("key").primaryKey().notNull(),
+  },
+  (table) => [index("agent_keys_account_id_idx").on(table.accountId)],
 );
