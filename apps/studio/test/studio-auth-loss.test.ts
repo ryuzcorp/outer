@@ -13,9 +13,9 @@ import "./studio-probe.ts";
 
 /**
  * The session dies under a working connection: the room cuts the socket
- * with 4001, the page stashes anything unconfirmed and reloads once, the
- * loader walks the sign-in trip, and the project comes back with the text
- * intact. A second test proves a synced page reloads with no stash.
+ * with 4001, the page stashes anything unconfirmed and takes the sign-in
+ * trip, and the project comes back with the text intact. A second test
+ * proves a synced page takes the trip with no stash.
  *
  * The worker runs in a Void test app with OUTER_URL and STUDIO_SECRET
  * as vars; the tab signs in through the fake Outer like a person would.
@@ -203,9 +203,7 @@ test("revoking the session ends at sign-in, signing back in returns with unsent 
     await page.waitForFunction(
       (text) =>
         window.__studio &&
-        [...window.__studio.state().files.values()].some(
-          (file) => !(file instanceof Uint8Array) && file.includes(text),
-        ),
+        String(window.__studio.state().files.get("pages/landing.tsx")).includes(text),
       synced,
       { timeout: 60_000 },
     );
@@ -239,9 +237,9 @@ test("revoking the session ends at sign-in, signing back in returns with unsent 
     expect(await agentReadText(id, "pages/landing.tsx", "sever-check")).not.toContain(marker);
 
     // The token dies: the room cuts the socket within about a minute.
-    // The reload's own request disarms before any response: the trip
-    // back boots on a clean socket.
-    const reloaded = page.waitForRequest(
+    // The project page's own request disarms before any response: the
+    // trip back boots on a clean socket.
+    const returned = page.waitForRequest(
       (request) =>
         request.url().startsWith(`${base}/p/${id}`) &&
         request.method() === "GET" &&
@@ -252,7 +250,7 @@ test("revoking the session ends at sign-in, signing back in returns with unsent 
     const trip = page.waitForResponse(/\/auth\/callback\?code=/u, { timeout: 180_000 });
 
     outer.switches.revoked.add(await tokenOf(page));
-    await reloaded;
+    await returned;
     echo.disarm();
     await trip;
 
@@ -265,9 +263,7 @@ test("revoking the session ends at sign-in, signing back in returns with unsent 
     await page.waitForFunction(
       (text) =>
         window.__studio &&
-        [...window.__studio.state().files.values()].some(
-          (file) => !(file instanceof Uint8Array) && file.includes(text),
-        ),
+        String(window.__studio.state().files.get("pages/landing.tsx")).includes(text),
       synced,
       { timeout: 60_000 },
     );
@@ -276,9 +272,7 @@ test("revoking the session ends at sign-in, signing back in returns with unsent 
     await page.waitForFunction(
       (text) =>
         window.__studio &&
-        [...window.__studio.state().files.values()].some(
-          (file) => !(file instanceof Uint8Array) && file.includes(text),
-        ),
+        String(window.__studio.state().files.get("pages/landing.tsx")).includes(text),
       marker,
       { timeout: 60_000 },
     );
@@ -303,7 +297,7 @@ test("revoking the session ends at sign-in, signing back in returns with unsent 
   }
 }, 300_000);
 
-test("a synced page reloads through sign-in with no stash", async () => {
+test("a synced page signs in again with no stash", async () => {
   const context = await browser.newContext({ viewport: { height: 900, width: 1440 } });
   const page = await context.newPage();
 

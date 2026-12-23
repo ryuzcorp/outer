@@ -77,9 +77,9 @@ export interface ClientEvents {
    * The room cut this socket with 4001 after it had opened: the session
    * ended (signed out, revoked, deleted) under a working connection.
    * Reconnecting would only knock again, so the page stashes anything
-   * unsent and reloads once; the loader re-proves the session and lands
-   * back on the same project. Never fires for a 4001 before the first
-   * open — that only sets the status to closed, never a reload loop.
+   * unsent and signs in again, landing back on the same project. Never
+   * fires for a 4001 before the first open: that only sets the status to
+   * closed, so a refused page never loops.
    */
   readonly onAuthLost?: () => void;
 }
@@ -296,7 +296,7 @@ export class StudioClient {
    * The coded update the server has not confirmed, or null when fully
    * synced. `sentVector` advances when an edit is sent, so the unacked
    * part is the last send (cleared by its echo) plus anything newer.
-   * After a 4001 the page stashes this and reloads; the fresh page
+   * After a 4001 the page stashes this and signs in again; the fresh page
    * applies it back, so no typed text dies with the session. Merging is
    * idempotent, so an echo lost in flight applies twice harmlessly.
    */
@@ -321,7 +321,7 @@ export class StudioClient {
   }
 
   /**
-   * Apply a stashed unsent update after a reload; false when it is not
+   * Apply a stashed unsent update on the fresh page; false when it is not
    * one. Exactly-once delivery is the caller's job: read the stash,
    * drop it, then apply.
    */
@@ -587,9 +587,9 @@ export class StudioClient {
 
       // The room is gone for this session (signed out, revoked, deleted):
       // reconnecting would only knock again, so this close is final.
-      // Past a working connection the page stashes and reloads through
-      // onAuthLost; before the first open that would loop, so only the
-      // status moves.
+      // Past a working connection the page stashes and signs in again
+      // through onAuthLost; before the first open that would loop, so
+      // only the status moves.
       if (event instanceof CloseEvent && event.code === 4001) {
         this.wanted = false;
 

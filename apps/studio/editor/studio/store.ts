@@ -289,9 +289,11 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       {
         onAuthLost: () => {
           // The session died under a working connection: stash anything
-          // the server never confirmed, then reload once so the loader
-          // re-proves the session and lands back on this project. The
-          // stash is per tab and per project, read once at boot below.
+          // the server never confirmed, then take the sign-in trip back to
+          // this project. Not a reload: the page check remembers a good
+          // session for a minute, so a reload could pass, be cut again and
+          // loop, while the trip always asks Outer. The stash is per tab
+          // and per project, read once at boot below.
           const unsent = live.unsentUpdate();
 
           if (unsent !== null) {
@@ -307,7 +309,8 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
             }
           }
 
-          window.location.reload();
+          const next = encodeURIComponent(window.location.pathname + window.location.search);
+          window.location.assign(`/auth/sign-in?next=${next}`);
         },
         onError: (reason) => {
           state.set({ ...state(), note: reason });
@@ -354,7 +357,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     live.setChecker(checkFile);
 
     // A 4001 under a working connection stashes the unconfirmed update;
-    // the reload lands back here. Apply it after the first sync, when
+    // the sign-in trip lands back here. Apply it after the first sync, when
     // its structs exist, as a local edit, so the normal send path
     // carries it. The key stays until the server confirms everything,
     // so dying earlier retries instead of losing text. Ids are never

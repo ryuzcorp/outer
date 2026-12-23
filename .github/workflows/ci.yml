@@ -104,9 +104,9 @@ jobs:
       - run: vp -C apps/website run typecheck:landing
       - run: vp run check:links # builds dist/site first
 
-  # Outer Studio (apps/studio, packages/areia): not deployed, so not in
-  # deploy/release.sh's required list; a red studio job never blocks a
-  # release, it just says the Studio tree is broken.
+  # Outer Studio (apps/studio, packages/areia): released on its own by
+  # deploy/release-studio.sh, so not in deploy/release.sh's required list;
+  # a red studio job never blocks an Outer release.
   #
   # The runners have no GPU: Chromium draws in software there. Functional
   # tests do not care; studio-pictures doubles its time limits when the
@@ -143,6 +143,7 @@ jobs:
           --exclude test/website.test.ts
           --exclude test/hostile.test.ts
           --exclude test/exfil.test.ts
+          --exclude test/studio-auth-loss.test.ts
 
   # Browser suites, one file at a time: each builds the Studio app through
   # the serialized builder in test/serve.ts, so files must not run in
@@ -184,6 +185,7 @@ jobs:
       - run: vp -C apps/studio test run test/website.test.ts
       - run: vp -C apps/studio test run test/hostile.test.ts
       - run: vp -C apps/studio test run test/exfil.test.ts
+      - run: vp -C apps/studio test run test/studio-auth-loss.test.ts
 
   shell:
     runs-on: ubuntu-latest
