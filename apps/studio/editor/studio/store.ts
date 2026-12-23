@@ -23,7 +23,7 @@ import { readElements, readTracks } from "areia/source";
 import type { SourceElement, Track } from "areia/source";
 import { parseManifest } from "areia/stage";
 import type { Manifest } from "areia/stage";
-import { Either, Schema } from "effect";
+import { Schema } from "effect";
 import { atom } from "ilha";
 
 export interface StudioFile {
@@ -130,9 +130,9 @@ const provision = async (name: string): Promise<string | null> => {
       return null;
     }
 
-    const decoded = Schema.decodeUnknownEither(TokenBody)(await response.json());
-
-    return Either.isRight(decoded) ? decoded.right.token : null;
+    // decodeUnknownSync throws on any other shape, and the catch below
+    // answers null for all of them.
+    return Schema.decodeUnknownSync(TokenBody)(await response.json()).token;
   } catch {
     return null;
   }
