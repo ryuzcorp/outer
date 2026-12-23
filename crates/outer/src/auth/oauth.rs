@@ -38,9 +38,9 @@ const RATE_WINDOW_MS: i64 = 3_600_000;
 /// `/oauth/authorize` GET budget per IP: one fetch per sign-in plus retries,
 /// generous for CGNAT. The browser calls this from the user's own address.
 const AUTHORIZE_LIMIT: u32 = 120;
-/// `/oauth/account` GET budget per IP: Studio calls it once per agent
-/// session setup, same window as the authorize page.
-const ACCOUNT_LIMIT: u32 = 120;
+/// `/oauth/account` budget: per account for valid tokens, per IP for bad
+/// ones. Studio asks again about once a minute per open session.
+const ACCOUNT_LIMIT: u32 = 600;
 /// A public client that retries a refresh with the token it just rotated
 /// away gets the same pair back inside this window instead of a revocation.
 const REFRESH_REUSE_GRACE_MS: i64 = 30_000;
@@ -1942,34 +1942,39 @@ fn ttl_ms(ttl: std::time::Duration, fallback_ms: i64) -> i64 {
 /// configured. Anything else — a missing, unknown, expired or revoked
 /// token, an Outer MCP (`apps`) token, a suspended or deleted account —
 /// gets 401 with a `WWW-Authenticate` challenge, like any invalid token.
-/// Never an email address: Studio has no product need for one. Answers
-/// `Cache-Control: no-store` and is rate limited per IP like the
-/// neighbouring routes.
+/// Never an email address or part of one: `display_name` is null until the
+/// person sets a name. Answers `Cache-Control: no-store`.
 async fn account(
     State(state): State<AuthState>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> Response {
     let now = now_ms();
-    let ip = request_ip(&headers, state.config.behind_tunnel, Some(peer))
-        .unwrap_or_else(|| "unknown".to_string());
-    if let Some(retry_after_s) = limits::check_and_record(
-        &state.pool,
-        &format!("ip:{ip}"),
-        "oauth_account",
-        ACCOUNT_LIMIT,
-        RATE_WINDOW_MS,
-        now,
-    )
-    .await
-    .unwrap_or(None)
-    {
-        return rate_limited_json_with(retry_after_s, "too many requests");
-    }
     let Some(studio) = state.config.studio_resource.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let unauthorized = || {
+    // Every Studio user reaches this through Studio's one address, so a
+    // valid token counts against its account and only a bad one against
+    // the address: garbage must never lock the others out.
+    let limited = async |key: String| {
+        limits::check_and_record(
+            &state.pool,
+            &key,
+            "oauth_account",
+            ACCOUNT_LIMIT,
+            RATE_WINDOW_MS,
+            now,
+        )
+        .await
+        .unwrap_or(None)
+        .map(|retry_after_s| rate_limited_json_with(retry_after_s, "too many requests"))
+    };
+    let unauthorized = async || {
+        let ip = request_ip(&headers, state.config.behind_tunnel, Some(peer))
+            .unwrap_or_else(|| "unknown".to_string());
+        if let Some(response) = limited(format!("ip:{ip}")).await {
+            return response;
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::WWW_AUTHENTICATE,
@@ -1997,13 +2002,13 @@ async fn account(
         .map(str::trim)
         .filter(|token| !token.is_empty())
     else {
-        return unauthorized();
+        return unauthorized().await;
     };
     // The Studio resource only: pre-Studio rows store NULL and mean Outer's
     // MCP, so they never match. The `user` join rejects deleted accounts;
     // a live ban rejects below, an expired temporary one no longer counts.
-    let row: Option<StudioAccountRow> = sqlx::query_as(
-        "SELECT t.expiresAt, t.referenceId, u.id, u.name, u.email, u.plan, c.lastUsedAt, u.banned, u.banExpires \
+    let row: Result<Option<StudioAccountRow>, sqlx::Error> = sqlx::query_as(
+        "SELECT t.expiresAt, t.referenceId, u.id, u.name, t.scopes, u.plan, c.lastUsedAt, u.banned, u.banExpires \
          FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
          JOIN user u ON u.id = c.userId \
          WHERE t.token = ? AND t.expiresAt > ? \
@@ -2014,32 +2019,40 @@ async fn account(
     .bind(now)
     .bind(&studio)
     .fetch_optional(&state.pool)
-    .await
-    .unwrap_or(None);
+    .await;
+    // A busy database is no reason to sign anyone out.
+    let Ok(row) = row else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let Some((
         expires_at,
         grant_id,
         account_id,
         name,
-        email,
+        scopes,
         plan,
         last_used_at,
         banned,
         ban_expires,
     )) = row
     else {
-        return unauthorized();
+        return unauthorized().await;
     };
     if banned != 0 && ban_expires.is_none_or(|until| now < until) {
-        return unauthorized();
+        return unauthorized().await;
+    }
+    if !scopes.split(' ').any(|scope| scope == "studio") {
+        return unauthorized().await;
+    }
+    if let Some(response) = limited(format!("account:{account_id}")).await {
+        return response;
     }
     super::touch_grant(&state.pool, &grant_id, last_used_at, now)
         .await
         .ok();
-    let display_name = match name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => name.to_string(),
-        _ => email.split('@').next().unwrap_or(&email).to_string(),
-    };
+    let display_name = name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
     json_nostore(json!({
         "account_id": account_id,
         "display_name": display_name,

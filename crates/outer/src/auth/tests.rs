@@ -4221,14 +4221,14 @@ async fn studio_full_flow_mints_a_token_for_account_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers.get("cache-control").unwrap(), "no-store");
     let doc: serde_json::Value = body.parse().unwrap();
-    assert_eq!(doc["display_name"], "ana");
+    assert!(doc["display_name"].is_null(), "no name set yet: {body}");
     assert_eq!(doc["plan"], "free");
     assert!(doc["expires_at"].as_i64().unwrap() > auth::now_ms());
     let account_id = doc["account_id"].as_str().unwrap().to_string();
     assert!(!account_id.is_empty());
     assert!(
-        !body.contains("ana@example.com"),
-        "no email address: {body}"
+        !body.contains("ana"),
+        "nothing of the email address: {body}"
     );
 
     sqlx::query("UPDATE user SET name = 'Ana' WHERE email = 'ana@example.com'")
@@ -4934,24 +4934,78 @@ async fn studio_metadata_consent_and_connections() {
     assert_eq!(products, ["outer", "studio"]);
 }
 
-/// `/oauth/account` has its own per-IP budget like the neighbouring routes.
+/// All Studio users arrive from Studio's one address: bad tokens use up the
+/// address's budget, but a valid token still gets its answer, counted
+/// against its own account.
 #[tokio::test]
-async fn studio_account_is_rate_limited() {
+async fn studio_account_budget_is_per_account_for_valid_tokens() {
     let flow = studio_flow().await;
-    sqlx::query("DELETE FROM rate_limit_events")
-        .execute(&flow.state.pool)
-        .await
-        .unwrap();
-    fill_rate_events(
-        &flow.state.pool,
-        "ip:127.0.0.1",
-        "oauth_account",
-        120,
-        auth::now_ms(),
+    let redirect_uri = "https://app.example/cb";
+    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    let url = param_authorize_url(
+        &client_id,
+        redirect_uri,
+        STUDIO_SCOPE,
+        Some(STUDIO_RESOURCE),
+    );
+    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
+    let params = allow(&flow, &request_id, &csrf, &session).await;
+    let (status, tokens) = exchange_at(
+        &flow,
+        &client_id,
+        &params,
+        redirect_uri,
+        Some(STUDIO_RESOURCE),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let fill = async |key: &str| {
+        fill_rate_events(&flow.state.pool, key, "oauth_account", 600, auth::now_ms()).await;
+    };
+
+    fill("ip:127.0.0.1").await;
     let (status, headers, body) = get_account(&flow, Some("outer_at_deadbeef")).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert!(headers.contains_key("retry-after"));
     assert!(body.contains("rate_limited"), "{body}");
+
+    let (status, _, body) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let doc: serde_json::Value = body.parse().unwrap();
+
+    fill(&format!("account:{}", doc["account_id"].as_str().unwrap())).await;
+    let (status, _, body) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+/// The endpoint asks for the `studio` scope, not just the Studio resource.
+#[tokio::test]
+async fn studio_account_needs_the_studio_scope() {
+    let flow = studio_flow().await;
+    let redirect_uri = "https://app.example/cb";
+    let client_id = dcr_client(&flow.app, redirect_uri).await;
+    let url = param_authorize_url(
+        &client_id,
+        redirect_uri,
+        STUDIO_SCOPE,
+        Some(STUDIO_RESOURCE),
+    );
+    let (request_id, csrf, session) = grant_sign_in(&flow, &url, "ana@example.com", true).await;
+    let params = allow(&flow, &request_id, &csrf, &session).await;
+    let (_, tokens) = exchange_at(
+        &flow,
+        &client_id,
+        &params,
+        redirect_uri,
+        Some(STUDIO_RESOURCE),
+    )
+    .await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE oauthAccessToken SET scopes = 'offline_access'")
+        .execute(&flow.state.pool)
+        .await
+        .unwrap();
+    let (status, _, body) = get_account(&flow, Some(&access)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
