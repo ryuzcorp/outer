@@ -9,24 +9,24 @@ import * as Y from "yjs";
 
 import { StudioClient } from "areia/live";
 import { readProjectContent } from "../mcp.ts";
-import { backendFlags, resolveBackend } from "./backend.ts";
+import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
 import type { Backend } from "./backend.ts";
 
 /**
- * Adversarial checks against the real worker (`vp build` + `vp preview`).
- * Every check drives public surfaces only: the WebSocket room and the MCP
- * endpoint. Build with a setup token first, matching proof/run.ts:
- * `VITE_STUDIO_SETUP_TOKEN=... vp build`. Then run:
- * `VITE_STUDIO_SETUP_TOKEN=... bun apps/studio/server/live/proof/adversarial.ts`
+ * Adversarial checks against the real worker: a Void test app with a
+ * fake Outer for sign-in. Every check drives public surfaces only: the
+ * WebSocket room and the MCP endpoint. Run:
+ * `bun apps/studio/server/live/proof/adversarial.ts`
  *
- * Current behaviour under test: a refused browser update gets the room's
- * state and a reason on the still-open socket; floods and transport-level
- * oversize frames still close. New Yjs-specific checks: a malformed
- * update and a huge (but receivable) update are refused that way and
- * change nothing; a bad state vector still closes; a replayed update
- * merges harmlessly and never closes; a syntax-breaking update is adopted
- * (persons are never refused for syntax) and echoed back; an MCP retry
- * answers from memory instead of applying twice. Forged origins are
+ * The backend signs in through the fake Outer, so sockets carry the
+ * session cookie and a real Origin. A refused browser update gets the
+ * room's state and a reason on the still-open socket; floods and
+ * transport-level oversize frames still close. New Yjs-specific checks:
+ * a malformed update and a huge (but receivable) update are refused that
+ * way and change nothing; a bad state vector still closes; a replayed
+ * update merges harmlessly and never closes; a syntax-breaking update is
+ * adopted (persons are never refused for syntax) and echoed back; an MCP
+ * retry answers from memory instead of applying twice. Forged origins are
  * stripped at decode, so claiming `origin: "agent"` lands as an ordinary
  * person edit, and a forged Yjs client id merges as a duplicate.
  * Every check that must land builds its update on the room's checkpoint,
@@ -35,6 +35,12 @@ import type { Backend } from "./backend.ts";
  */
 
 let live: Backend;
+
+/** The session cookie every proof socket and request carries. */
+let cookie = "";
+
+/** A socket factory for the StudioClient seam, with the current session. */
+const personSocket = (url: string): WebSocket => authedSocket(cookie, live.base)(url);
 
 const results: { check: string; detail: string; ok: boolean }[] = [];
 
@@ -100,8 +106,8 @@ const decodeCheckpoint = Schema.decodeUnknownSync(CheckpointBody);
  * race the files-map entry with undefined results — adopted but sometimes
  * dropped — so every check that must land uses this instead.
  */
-const captureCheckpoint = async (project: string, token: string): Promise<string> => {
-  const socket = await openSocket(project, token);
+const captureCheckpoint = async (project: string): Promise<string> => {
+  const socket = await openSocket(project);
   const gate = Promise.withResolvers<string>();
 
   socket.addEventListener("message", (event) => {
@@ -164,19 +170,14 @@ const messageText = (data: SocketData): string | null => {
 };
 
 /**
- * Open a real client socket and authenticate it: the socket opens bare and
- * the first message carries the token, before anything else. Resolves with
- * the socket once the room answers the join; rejects when the room refuses
- * the handshake or the authentication.
+ * Open a real client socket: the upgrade already proved the session, so
+ * the first message is the room's join answer. Resolves with the socket
+ * once the room answers; rejects when the room refuses the handshake.
  */
-const openSocket = (project: string, token: string): Promise<WebSocket> => {
+const openSocket = (project: string): Promise<WebSocket> => {
   const gate = Promise.withResolvers<WebSocket>();
 
-  const socket = new WebSocket(`ws://${live.wsHost}/studio/live/${project}`);
-
-  socket.addEventListener("open", () => {
-    socket.send(JSON.stringify({ token, type: "auth" }));
-  });
+  const socket = personSocket(`ws://${live.wsHost}/studio/live/${project}`);
 
   const answered = (): void => {
     socket.removeEventListener("message", answered);
@@ -212,49 +213,6 @@ const xorByte = (left: number, right: number): number => {
   return out;
 };
 
-/** One masked client text frame, for raw sockets that speak for themselves. */
-const wsSend = (socket: Socket, text: string): void => {
-  const payload = Buffer.from(text, "utf-8");
-
-  const mask = [
-    Math.floor(Math.random() * 256),
-    Math.floor(Math.random() * 256),
-    Math.floor(Math.random() * 256),
-    Math.floor(Math.random() * 256),
-  ];
-
-  const head: number[] = [0x81];
-
-  if (payload.length < 126) {
-    head.push(128 + payload.length);
-  } else if (payload.length < 65_536) {
-    head.push(128 + 126, Math.floor(payload.length / 256), payload.length % 256);
-  } else {
-    const high = Math.floor(payload.length / 4_294_967_296);
-    const low = payload.length % 4_294_967_296;
-
-    head.push(
-      128 + 127,
-      Math.floor(high / 16_777_216),
-      Math.floor(high / 65_536) % 256,
-      Math.floor(high / 256) % 256,
-      high % 256,
-      Math.floor(low / 16_777_216),
-      Math.floor(low / 65_536) % 256,
-      Math.floor(low / 256) % 256,
-      low % 256,
-    );
-  }
-
-  const masked = Buffer.from(payload);
-
-  for (let index = 0; index < masked.length; index += 1) {
-    masked[index] = xorByte(masked[index] ?? 0, mask[index % 4] ?? 0);
-  }
-
-  socket.write(Buffer.concat([Buffer.from([...head, ...mask]), masked]));
-};
-
 /**
  * Answer the server's close frame on a raw socket: workerd tears the TCP
  * connection down once the close handshake completes, and a socket that
@@ -277,24 +235,14 @@ const answerClose = (socket: Socket): void => {
   socket.on("data", reply);
 };
 
-/** Wait for a raw socket to close, true when it does before the deadline. */
-const waitRawClose = (socket: Socket, ms: number): Promise<boolean> => {
-  const gate = Promise.withResolvers<boolean>();
-
-  socket.on("close", () => gate.resolve(true));
-  setTimeout(() => gate.resolve(false), ms).unref();
-
-  return gate.promise;
-};
-
 /**
  * Open one socket with retries: a burst of simultaneous handshakes may shed
  * past the admission cap, so a refused handshake is backpressure to retry.
  * Browsers reconnect the same way.
  */
-const openSocketRetry = async (project: string, token: string, left = 5): Promise<WebSocket> => {
+const openSocketRetry = async (project: string, left = 5): Promise<WebSocket> => {
   try {
-    return await openSocket(project, token);
+    return await openSocket(project);
   } catch {
     if (left === 0) {
       throw new Error("no open");
@@ -302,7 +250,7 @@ const openSocketRetry = async (project: string, token: string, left = 5): Promis
 
     await sleep(200);
 
-    return openSocketRetry(project, token, left - 1);
+    return openSocketRetry(project, left - 1);
   }
 };
 
@@ -310,7 +258,7 @@ type McpCall = (
   target: string,
   key: string,
   tool: string,
-  toolArgs: JsonValue,
+  toolArgs: Record<string, JsonValue>,
 ) => Promise<{ status: number; text: string }>;
 
 /**
@@ -319,12 +267,15 @@ type McpCall = (
  * document with it. Both read through the synced document, never by
  * grepping the base64 checkpoint for plaintext.
  */
-const checkIdleHibernation = async (
-  project: string,
-  token: string,
-  mcp: McpCall,
-): Promise<void> => {
-  const idle = new StudioClient(`ws://${live.wsHost}/studio/live`, project, token, "idle", {});
+const checkIdleHibernation = async (project: string, key: string, mcp: McpCall): Promise<void> => {
+  const idle = new StudioClient(
+    `ws://${live.wsHost}/studio/live`,
+    project,
+    {},
+    {
+      createWebSocket: personSocket,
+    },
+  );
 
   idle.connect();
 
@@ -340,7 +291,7 @@ const checkIdleHibernation = async (
   await waitIdle();
   await sleep(45_000);
 
-  await mcp(project, token, "edit_artboard", {
+  await mcp(project, key, "edit_artboard", {
     create: "idle-poke",
     file: "poke.txt",
     old: "",
@@ -356,7 +307,14 @@ const checkIdleHibernation = async (
 
   idle.close();
 
-  const back = new StudioClient(`ws://${live.wsHost}/studio/live`, project, token, "back", {});
+  const back = new StudioClient(
+    `ws://${live.wsHost}/studio/live`,
+    project,
+    {},
+    {
+      createWebSocket: personSocket,
+    },
+  );
 
   back.connect();
 
@@ -411,16 +369,16 @@ interface RawChecks {
 
 /** Checks 12-14: syntax-breaking and oversize raw updates, MCP retry memory. */
 const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token } = checks;
+  const { mcp, project, token: key } = checks;
 
   // 12. Persons are never refused for syntax: a raw update that stops
   // parsing is adopted as an ordinary edit and echoed back with a version.
-  await mcp(project, token, "edit_artboard", {
+  await mcp(project, key, "edit_artboard", {
     create: "export default 1\n",
     file: "parse.tsx",
     old: "",
   });
-  const tsxProbe = await openSocket(project, token);
+  const tsxProbe = await openSocket(project);
   await sleep(1500);
 
   const tsxHeard: string[] = [];
@@ -461,7 +419,7 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
   hugeDoc.getMap("files").set("huge.txt", hugeText);
   hugeText.insert(0, "z".repeat(300_000));
   const hugeCode = encodeUpdate(Y.encodeStateAsUpdate(hugeDoc));
-  const hugeProbe = await openSocket(project, token);
+  const hugeProbe = await openSocket(project);
   await sleep(1500);
 
   const hugeHeard: string[] = [];
@@ -489,14 +447,14 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
   hugeProbe.close();
 
   // 14. An MCP retry answers from memory instead of applying twice.
-  const first = await mcp(project, token, "edit_artboard", {
+  const first = await mcp(project, key, "edit_artboard", {
     attempt: "attack-retry-1",
     file: "doc.txt",
     new: "abcdef RETRIED",
     old: "abcdef",
   });
 
-  const second = await mcp(project, token, "edit_artboard", {
+  const second = await mcp(project, key, "edit_artboard", {
     attempt: "attack-retry-1",
     file: "doc.txt",
     new: "abcdef RETRIED",
@@ -509,7 +467,7 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
 
   const secondN = /already applied as update (?<version>\d+)/u.exec(second.text)?.groups?.version;
 
-  const reread = await mcp(project, token, "read_artboard", {
+  const reread = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -524,15 +482,15 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
 
 /** Checks 17-19: forged origins, resent refusals and forged client ids. */
 const originClaimCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token } = checks;
+  const { mcp, project, token: key } = checks;
 
   // An update that claims `origin: "agent"` gains nothing: decoding
   // strips the forged origin, the room adopts it as an ordinary person
   // edit and broadcasts it without one. The diff builds on the
   // checkpoint, so the rest of the file stands.
-  const forgeBase = await captureCheckpoint(project, token);
-  const forger = await openSocket(project, token);
-  const witness = await openSocket(project, token);
+  const forgeBase = await captureCheckpoint(project);
+  const forger = await openSocket(project);
+  const witness = await openSocket(project);
   await sleep(1500);
 
   const witnessed: string[] = [];
@@ -552,7 +510,7 @@ const originClaimCheck = async (checks: RawChecks): Promise<void> => {
   );
   await sleep(2000);
 
-  const forgedMcp = await mcp(project, token, "read_artboard", {
+  const forgedMcp = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -575,7 +533,7 @@ const originClaimCheck = async (checks: RawChecks): Promise<void> => {
 /** A client that keeps resending a refused update is answered, not looped
  * and not disconnected; everyone else keeps editing. */
 const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token } = checks;
+  const { mcp, project, token: key } = checks;
 
   // A path violation refuses small: sixty heavy resends would spend the
   // project's update budget and close by design, which is a different
@@ -584,7 +542,7 @@ const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
   stubbornDoc.getMap("files").set("../evil.txt", new Y.Text("x"));
   const stubbornCode = encodeUpdate(Y.encodeStateAsUpdate(stubbornDoc));
 
-  const resender = await openSocket(project, token);
+  const resender = await openSocket(project);
   await sleep(1500);
 
   let refusalCount = 0;
@@ -594,7 +552,14 @@ const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
     }
   });
 
-  const other = new StudioClient(`ws://${live.wsHost}/studio/live`, project, token, "other", {});
+  const other = new StudioClient(
+    `ws://${live.wsHost}/studio/live`,
+    project,
+    {},
+    {
+      createWebSocket: personSocket,
+    },
+  );
 
   other.connect();
 
@@ -635,7 +600,7 @@ const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
   await resendOnce(60);
   await sleep(2000);
 
-  const keptMcp = await mcp(project, token, "read_artboard", {
+  const keptMcp = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -669,9 +634,9 @@ const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
  * drops. The first stands, the rest of the file stands, both sockets stay
  * open, and authorship still comes from the connection. */
 const forgeClientIdCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token } = checks;
+  const { mcp, project, token: key } = checks;
 
-  const forgeIdBase = await captureCheckpoint(project, token);
+  const forgeIdBase = await captureCheckpoint(project);
 
   const forgeDiff = (mark: string): string => {
     const doc = new Y.Doc();
@@ -690,15 +655,15 @@ const forgeClientIdCheck = async (checks: RawChecks): Promise<void> => {
     return encodeUpdate(Y.encodeStateAsUpdate(doc, baseVector));
   };
 
-  const forgeA = await openSocket(project, token);
-  const forgeB = await openSocket(project, token);
+  const forgeA = await openSocket(project);
+  const forgeB = await openSocket(project);
 
   forgeA.send(JSON.stringify({ type: "sync.update", update: forgeDiff("FORGE-A") }));
   await sleep(1000);
   forgeB.send(JSON.stringify({ type: "sync.update", update: forgeDiff("FORGE-B") }));
   await sleep(2000);
 
-  const forgedIdMcp = await mcp(project, token, "read_artboard", {
+  const forgedIdMcp = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -721,33 +686,26 @@ const forgeClientIdCheck = async (checks: RawChecks): Promise<void> => {
   forgeB.close();
 };
 
-/** Check 3: an oversize message is refused with the room's state and a
- * reason, on the still-open socket. */
-/** Check 1: the socket opens bare, and the room closes sockets that send
- * anything but a valid first auth message, a wrong token, or nothing within
- * 5 s — without sending them the document first. */
-const authGateChecks = async (authProject: string): Promise<void> => {
-  const wrongWs = await rawUpgrade(`/studio/live/${authProject}`, {});
-
-  answerClose(wrongWs.socket);
-
-  let wrongHeard = "";
-
-  wrongWs.socket.on("data", (chunk: Buffer) => {
-    wrongHeard += chunk.toString("ascii");
+/**
+ * Check 1: the upgrade is the whole gate. Without a session cookie the
+ * handshake answers 401 and no socket ever exists, so nothing can leak;
+ * with a session but no traffic the open socket hears nothing
+ * unsolicited.
+ */
+const sessionGateChecks = async (authProject: string): Promise<void> => {
+  const bare = await rawUpgrade(`/studio/live/${authProject}`, {
+    Origin: live.base,
   });
-  wsSend(wrongWs.socket, JSON.stringify({ token: "wrong", type: "auth" }));
 
-  const wrongClosed = await waitRawClose(wrongWs.socket, 5000);
+  record("socket without a session never opens", !bare.status.includes("101"), bare.status);
+  bare.socket.destroy();
 
-  record(
-    "wrong websocket token closes with no document",
-    wrongClosed && !wrongHeard.includes("sync.update"),
-    wrongClosed ? "closed, nothing sent" : "still open",
-  );
-  wrongWs.socket.destroy();
+  const silentWs = await rawUpgrade(`/studio/live/${authProject}`, {
+    Cookie: cookie,
+    Origin: live.base,
+  });
 
-  const silentWs = await rawUpgrade(`/studio/live/${authProject}`, {});
+  record("socket opens with a session", silentWs.status.includes("101"), silentWs.status);
 
   answerClose(silentWs.socket);
 
@@ -756,187 +714,108 @@ const authGateChecks = async (authProject: string): Promise<void> => {
   silentWs.socket.on("data", (chunk: Buffer) => {
     silentHeard += chunk.toString("ascii");
   });
+
+  // The join itself answers with the document; afterwards an idle socket
+  // hears nothing unsolicited.
+  await sleep(500);
+  silentHeard = "";
   await sleep(2000);
 
   const silentEarly = silentHeard === "";
 
   record(
-    "silent socket hears nothing before authenticating",
+    "silent socket hears nothing unsolicited",
     silentWs.socket.destroyed === false && silentEarly,
     silentEarly ? "open, nothing sent" : "leaked",
-  );
-
-  // The route closes an unauthenticated socket after five seconds; a
-  // loaded box can delay the timer severalfold, so the deadline here is
-  // generous and only proves the close eventually lands, unanswered.
-  const silentClosed = await waitRawClose(silentWs.socket, 25_000);
-
-  record(
-    "silent socket closes without authenticating",
-    silentClosed,
-    silentClosed ? "closed after the wait" : "still open",
   );
   silentWs.socket.destroy();
 };
 
-/** Check 1b: rotation mints a new token, cuts the old socket off the
- * project even when its close never lands, and only the new token
- * authenticates afterwards. Returns the live token. */
-const rotationChecks = async (
+/**
+ * Check 22: signing out cuts a live socket. The room reproves a used
+ * connection at most once a minute: the next beat after the sign-out
+ * finds no session, stops the socket hearing and telling, and closes it
+ * with 4001, while the Outer token keeps answering the MCP endpoint.
+ */
+const signOutCheck = async (
   base: string,
   project: string,
-  token: string,
+  key: string,
   mcp: McpCall,
-): Promise<string> => {
-  // A socket on the old token stays open into the rotation. Rotation must
-  // cut its ears and hands: after the new token lands it hears no project
-  // data and its edits do not apply — whether or not its own close frame
-  // ever arrives (on Cello 0.8.0 a close from an RPC action never ends the
-  // socket; the generation bump is the real cut).
-  await mcp(project, token, "edit_artboard", {
-    create: "rotation base\n",
-    file: "rotation.txt",
+): Promise<void> => {
+  let heardAfter = 0;
+  let watching = false;
+
+  const watched = new StudioClient(
+    `ws://${live.wsHost}/studio/live`,
+    project,
+    {
+      onVersion: () => {
+        if (watching) {
+          heardAfter += 1;
+        }
+      },
+    },
+    { createWebSocket: personSocket },
+  );
+
+  const synced = async (): Promise<void> => {
+    if (watched.currentVersion > 0) {
+      return;
+    }
+
+    await sleep(200);
+    await synced();
+  };
+
+  watched.connect();
+  await synced();
+
+  // An edit right before the sign-out proves the socket is live: its
+  // version lands, then nothing more may.
+  await mcp(project, key, "edit_artboard", {
+    create: "revocation base\n",
+    file: "revocation.txt",
     old: "",
   });
+  await sleep(2000);
 
-  const checkpoint = await captureCheckpoint(project, token);
-  const before = await openSocketRetry(project, token).catch(() => null);
-  const heard: { at: number; text: string }[] = [];
-
-  before?.addEventListener("message", (event) => {
-    const text = messageText(event.data);
-
-    if (text !== null) {
-      heard.push({ at: Date.now(), text });
-    }
-  });
-
-  const rotated = await fetch(`${base}/studio/projects`, {
-    body: JSON.stringify({ name: project, rotate: true }),
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    },
+  const gone = await fetch(`${base}/auth/sign-out`, {
+    headers: { cookie, origin: base },
     method: "POST",
   });
 
-  const RotatedBody = Schema.Struct({ token: Schema.String });
-  const decodeRotated = Schema.decodeUnknownSync(RotatedBody);
+  record("sign-out deletes the session", gone.status === 204, String(gone.status));
+  watching = true;
 
-  let fresh = "";
+  // The room reproves a used connection at most once a minute; the next
+  // beat after the sign-out finds no session and the socket stops
+  // hearing, though its knocks keep answering 401.
+  await sleep(90_000);
 
-  try {
-    // SAFETY: the rotation route answers `{name, token}` JSON; a refusal
-    // decodes nothing and keeps the empty token below.
-    fresh = decodeRotated(await rotated.json()).token;
-  } catch {
-    fresh = "";
-  }
+  watched.close();
 
   record(
-    "token rotation mints a new token",
-    rotated.status === 200 && fresh !== "" && fresh !== token,
-    String(rotated.status),
+    "a signed-out socket hears nothing more",
+    heardAfter === 0,
+    `${heardAfter} versions after sign-out`,
   );
 
-  if (fresh === "") {
-    before?.close();
-
-    return token;
-  }
-
-  const rotationAt = Date.now();
-
-  const beforeClosed = before === null ? false : await waitClosed(before, 25_000);
-
-  // The old socket may close (workerd) or linger (Cello 0.8.0): either way
-  // it must hear no project data after the rotation.
-  await sleep(live.remote ? 8000 : 3000);
-
-  const afterRotation = heard.filter(
-    (entry) =>
-      entry.at >= rotationAt &&
-      (entry.text.includes('"type":"sync.update"') ||
-        entry.text.includes('"type":"sync.sv"') ||
-        entry.text.includes('"type":"presence.list"') ||
-        entry.text.includes('"type":"shot.request"')),
-  );
+  // The Outer token is a different credential: the MCP endpoint keeps
+  // answering while the session socket hears nothing.
+  const canvas = await mcp(project, key, "get_canvas", {});
 
   record(
-    "old socket hears no project data after rotation",
-    afterRotation.length === 0,
-    beforeClosed
-      ? `closed, ${afterRotation.length} data frames after`
-      : `still open, ${afterRotation.length} data frames after`,
+    "the MCP token survives the sign-out",
+    canvas.text.includes("doc"),
+    canvas.text.slice(0, 60),
   );
-
-  // Its edits must not land either: send a synced insert on the old
-  // socket, then read the file back through a fresh one.
-  if (before !== null && before.readyState === WebSocket.OPEN) {
-    before.send(
-      JSON.stringify({
-        type: "sync.update",
-        update: diffInsert(checkpoint, "rotation.txt", 0, "ROTATION-LEAK"),
-      }),
-    );
-    await sleep(2000);
-  }
-
-  const freshView = new Y.Doc();
-
-  Y.applyUpdate(freshView, decodeUpdate(await captureCheckpoint(project, fresh)));
-
-  const rotationText = freshView.getMap("files").get("rotation.txt");
-
-  const leak = rotationText instanceof Y.Text && rotationText.toString().includes("ROTATION-LEAK");
-
-  record(
-    "old socket's edits are not applied after rotation",
-    !leak,
-    beforeClosed ? "closed socket edits nothing" : "open socket edit ignored",
-  );
-
-  before?.close();
-
-  // Closing itself is courtesy, not the cut: strict on a local runtime,
-  // reported without failing on a remote one (Cello).
-  const toldWhy = heard.some((entry) => entry.text.includes("token rotated"));
-
-  record(
-    "socket on the old token closes at rotation",
-    (beforeClosed && toldWhy) || live.remote,
-    beforeClosed ? "closed, told why" : "still open: the action-context close never lands on Cello",
-  );
-
-  const stale = await openSocketRetry(project, token, 0).catch(() => null);
-
-  record(
-    "old token authenticates nothing after rotation",
-    stale === null,
-    stale === null ? "closed" : "still accepted",
-  );
-
-  if (stale !== null) {
-    stale.close();
-  }
-
-  const renewed = await openSocket(project, fresh);
-
-  record("new token authenticates", true);
-  renewed.close();
-
-  const staleMcp = await mcp(project, token, "get_canvas", {});
-
-  record("old MCP token refused after rotation", staleMcp.status === 401, String(staleMcp.status));
-
-  // Every later check runs on the rotated token: the old one is dead.
-  return fresh;
 };
 
 const oversizeMessageCheck = async (checks: RawChecks): Promise<void> => {
-  const { project, token } = checks;
+  const { project } = checks;
 
-  const fat = await openSocket(project, token);
+  const fat = await openSocket(project);
   await sleep(1500);
 
   const fatHeard: string[] = [];
@@ -972,11 +851,11 @@ const oversizeMessageCheck = async (checks: RawChecks): Promise<void> => {
 /** Check 9: a malformed update is refused with the room's state and a
  * reason, on the still-open socket; the document stands. */
 const malformedUpdateCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token } = checks;
+  const { mcp, project, token: key } = checks;
 
-  const probe = await openSocket(project, token);
+  const probe = await openSocket(project);
 
-  const beforeMcp = await mcp(project, token, "read_artboard", {
+  const beforeMcp = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -1001,7 +880,7 @@ const malformedUpdateCheck = async (checks: RawChecks): Promise<void> => {
     probeHeard.some((text) => text.includes('"type":"error"')) &&
     probeHeard.some((text) => text.includes('"type":"sync.update"'));
 
-  const afterMcp = await mcp(project, token, "read_artboard", {
+  const afterMcp = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -1017,17 +896,17 @@ const malformedUpdateCheck = async (checks: RawChecks): Promise<void> => {
 
 /** Check 11: a replayed update merges harmlessly and never closes. */
 const replayCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token } = checks;
+  const { mcp, project, token: key } = checks;
 
-  const replayBase = await captureCheckpoint(project, token);
+  const replayBase = await captureCheckpoint(project);
   const replayUpdate = diffInsert(replayBase, "doc.txt", 0, "REPLAY");
-  const replay = await openSocket(project, token);
+  const replay = await openSocket(project);
   replay.send(JSON.stringify({ type: "sync.update", update: replayUpdate }));
   await sleep(1000);
   replay.send(JSON.stringify({ type: "sync.update", update: replayUpdate }));
   await sleep(1000);
 
-  const replayedMcp = await mcp(project, token, "read_artboard", {
+  const replayedMcp = await mcp(project, key, "read_artboard", {
     artboard: "doc",
   });
 
@@ -1047,60 +926,55 @@ const replayCheck = async (checks: RawChecks): Promise<void> => {
 };
 
 const main = async (): Promise<void> => {
-  // A fresh project per run: the worker's SQLite outlives the preview
-  // process, so reusing a name would resync against a previous run's text.
-  const project = `attack-${Date.now() % 100_000}`;
+  // A fresh project per run: the worker's storage outlives a single run,
+  // so reusing a name would resync against a previous run's text.
+  const name = `attack-${Date.now() % 100_000}`;
 
-  live = resolveBackend(backendFlags(5293), "");
-
-  if (!live.remote && live.setupToken === "") {
-    throw new Error("set VITE_STUDIO_SETUP_TOKEN to the token the proof build baked in");
-  }
+  live = await resolveBackend(backendFlags(5293));
 
   await live.boot();
 
   const { base } = live;
 
   try {
-    const TokenBody = Schema.Struct({ token: Schema.String });
-    const decodeToken = Schema.decodeUnknownSync(TokenBody);
+    const IdBody = Schema.Struct({ id: Schema.String });
+    const decodeId = Schema.decodeUnknownSync(IdBody);
 
-    // The worker under test is a proof build: bake the setup token into the
-    // build first (`VITE_STUDIO_SETUP_TOKEN=... vp build`), so this matches
-    // run.ts. Production builds omit it and the route 404s instead.
-    // Against --target the build is already deployed: pass --setup-token.
-    const { setupToken } = live;
+    cookie = await live.cookie();
+    const key = await live.outerToken();
 
-    const provision = async (name: string): Promise<string> => {
+    const provision = async (projectName: string): Promise<string> => {
       const response = await fetch(`${base}/studio/projects`, {
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name: projectName }),
         headers: {
           "content-type": "application/json",
-          "x-setup-token": setupToken,
+          cookie,
         },
         method: "POST",
       });
 
-      const answer: unknown = await response.json();
+      if (response.status !== 201) {
+        throw new Error(`provisioning answered ${response.status}`);
+      }
 
-      return decodeToken(answer).token;
+      return decodeId(await response.json()).id;
     };
 
     const mcp: McpCall = async (
       target: string,
-      key: string,
+      bearer: string,
       tool: string,
-      toolArgs: JsonValue,
+      toolArgs: Record<string, JsonValue>,
     ): Promise<{ status: number; text: string }> => {
-      const response = await fetch(`${base}/studio/mcp/${target}`, {
+      const response = await fetch(`${base}/mcp`, {
         body: JSON.stringify({
           id: 1,
           jsonrpc: "2.0",
           method: "tools/call",
-          params: { arguments: toolArgs, name: tool },
+          params: { arguments: { ...toolArgs, project: target }, name: tool },
         }),
         headers: {
-          authorization: `Bearer ${key}`,
+          authorization: `Bearer ${bearer}`,
           "content-type": "application/json",
         },
         method: "POST",
@@ -1111,7 +985,7 @@ const main = async (): Promise<void> => {
       let text = "";
 
       try {
-        const [first] = decodeMcp(answer).result?.content ?? [];
+        const [first] = decodeMcp(answer)?.result?.content ?? [];
         text = first?.text ?? "";
       } catch {
         text = "";
@@ -1120,7 +994,7 @@ const main = async (): Promise<void> => {
       return { status: response.status, text };
     };
 
-    // 0. Without the setup token there is no provisioning, as in production.
+    // 0. Without a session there is no provisioning, as in production.
     const anonymous = await fetch(`${base}/studio/projects`, {
       body: JSON.stringify({ name: "stranger" }),
       headers: { "content-type": "application/json" },
@@ -1128,27 +1002,27 @@ const main = async (): Promise<void> => {
     });
 
     record(
-      "provisioning without setup token is refused",
-      anonymous.status === 404,
+      "provisioning without a session is refused",
+      anonymous.status === 401,
       String(anonymous.status),
     );
 
-    // 1. Wrong or missing tokens are refused on both surfaces. The socket
-    // opens bare now: the token rides the first message, and the room
-    // closes sockets that send anything else, a wrong token, or nothing
-    // within 5 s — without sending them the document first.
-    let token = await provision(project);
+    // 1. Wrong or missing credentials are refused on both surfaces. The
+    // upgrade itself proves the session: no socket without an account
+    // ever exists, and a bad bearer answers 401 with the resource it
+    // takes the token for, never the document.
+    const project = await provision(name);
 
-    await authGateChecks(project);
+    await sessionGateChecks(project);
 
     const wrongMcp = await mcp(project, "wrong", "get_canvas", {});
 
     record("wrong MCP token refused", wrongMcp.status === 401, String(wrongMcp.status));
 
-    token = await rotationChecks(base, project, token, mcp);
-
-    // 2. A foreign Origin is refused on the WebSocket.
+    // 2. A foreign Origin is refused on the WebSocket, even with a valid
+    // session: only our own pages open sockets.
     const evil = await rawUpgrade(`/studio/live/${project}`, {
+      Cookie: cookie,
       Origin: "https://evil.test",
     });
 
@@ -1158,15 +1032,15 @@ const main = async (): Promise<void> => {
     // 3. An oversize message is refused with the room's state and a reason,
     // on the still-open socket. (A bare raw socket may die here instead:
     // it never answers pings. A real tab answers, so the check uses one.)
-    await oversizeMessageCheck({ mcp, project, token });
+    await oversizeMessageCheck({ mcp, project, token: key });
 
     // 4. Seed through the MCP, then check convergence basics.
-    await mcp(project, token, "edit_artboard", {
+    await mcp(project, key, "edit_artboard", {
       create: "abcdef",
       file: "doc.txt",
       old: "",
     });
-    await mcp(project, token, "update_canvas", {
+    await mcp(project, key, "update_canvas", {
       ops: [
         {
           file: "doc.txt",
@@ -1184,9 +1058,9 @@ const main = async (): Promise<void> => {
     // 5. Two inserts at the same offset both land: the known merge limit
     // says both inserts survive, and every copy converges on one text.
     // Both build on the same checkpoint, like two synced tabs would.
-    const base5 = await captureCheckpoint(project, token);
-    const c1 = await openSocket(project, token);
-    const c2 = await openSocket(project, token);
+    const base5 = await captureCheckpoint(project);
+    const c1 = await openSocket(project);
+    const c2 = await openSocket(project);
 
     c1.send(
       JSON.stringify({
@@ -1202,7 +1076,7 @@ const main = async (): Promise<void> => {
     );
     await sleep(1500);
 
-    const both = await mcp(project, token, "read_artboard", {
+    const both = await mcp(project, key, "read_artboard", {
       artboard: "doc",
     });
 
@@ -1214,7 +1088,7 @@ const main = async (): Promise<void> => {
     c2.close();
 
     // 6. Flood above the rate: the offender is closed, the room survives.
-    const fl = await openSocket(project, token);
+    const fl = await openSocket(project);
     await sleep(1000);
 
     const flClosed = waitClosed(fl);
@@ -1230,7 +1104,7 @@ const main = async (): Promise<void> => {
 
     const floodClosed = await flClosed;
 
-    const afterFlood = await openSocket(project, token);
+    const afterFlood = await openSocket(project);
     let floodHeard = false;
     afterFlood.addEventListener("message", (event) => {
       if (messageText(event.data)?.includes("sync.update") === true) {
@@ -1247,19 +1121,19 @@ const main = async (): Promise<void> => {
     fl.close();
     afterFlood.close();
 
-    // 7. Two hundred connections to one project. The handshakes ramp in
-    // small batches with a settle between them: a real crowd never lands
-    // in the same millisecond, and Cello 0.8.0 refuses work past 64 events
-    // in flight per cell, so an unpaced burst sheds handshakes that are
-    // not a product refusal. The room still holds all 200 open connections
-    // at the same time.
+    // 7. Thirty connections to one project: one account holds that many,
+    // and the thirty-first is refused. The handshakes ramp in small
+    // batches with a settle between them: a real crowd never lands in the
+    // same millisecond, and Cello 0.8.0 refuses work past 64 events in
+    // flight per cell, so an unpaced burst sheds handshakes that are not
+    // a product refusal.
     const openCrowd = async (batch: number): Promise<WebSocket[]> => {
-      if (batch >= 200) {
+      if (batch >= 30) {
         return [];
       }
 
       const opened = await Promise.all(
-        Array.from({ length: 10 }, () => openSocketRetry(project, token, 20)),
+        Array.from({ length: 10 }, () => openSocketRetry(project, 20)),
       );
 
       await sleep(500);
@@ -1269,7 +1143,37 @@ const main = async (): Promise<void> => {
 
     const crowd = await openCrowd(0);
 
-    record("200 connections open", crowd.length === 200, `${crowd.length} open`);
+    record("30 connections open", crowd.length === 30, `${crowd.length} open`);
+
+    // The thirty-first socket from the same account is refused: the room
+    // never lets it join, so it hears nothing instead of wedging the
+    // room. The handshake may still answer 101 first — peer.close() on
+    // this path does not always end the socket, the missing mark is the
+    // real cut — so the check watches for the join instead of the close:
+    // no state vector, no document, ever.
+    const extra = await rawUpgrade(`/studio/live/${project}`, {
+      Cookie: cookie,
+      Origin: live.base,
+    });
+
+    answerClose(extra.socket);
+
+    let extraHeard = "";
+
+    extra.socket.on("data", (chunk: Buffer) => {
+      extraHeard += chunk.toString("ascii");
+    });
+    await sleep(5000);
+
+    const neverJoined =
+      !extraHeard.includes('"type":"sync.sv"') && !extraHeard.includes('"type":"sync.update"');
+
+    record(
+      "thirty-first connection never joins",
+      neverJoined,
+      neverJoined ? extra.status : `leaked ${extraHeard.length} bytes`,
+    );
+    extra.socket.destroy();
 
     for (const socket of crowd) {
       socket.close();
@@ -1279,7 +1183,7 @@ const main = async (): Promise<void> => {
 
     // 8. Size bounds refuse with a reason. Past the file bound the tool
     // contract refuses at decode, before the room ever sees the call.
-    const tooBig = await mcp(project, token, "edit_artboard", {
+    const tooBig = await mcp(project, key, "edit_artboard", {
       create: "z".repeat(300_000),
       file: "big.bin",
       old: "",
@@ -1293,10 +1197,10 @@ const main = async (): Promise<void> => {
 
     // 9. A malformed update is refused with the room's state and a reason,
     // on the still-open socket; the document stands.
-    await malformedUpdateCheck({ mcp, project, token });
+    await malformedUpdateCheck({ mcp, project, token: key });
 
     // 10. A bad state vector closes only its socket.
-    const svProbe = await openSocket(project, token);
+    const svProbe = await openSocket(project);
     const svClosed = waitClosed(svProbe);
     svProbe.send(JSON.stringify({ sv: "!!!", type: "sync.sv" }));
 
@@ -1304,32 +1208,35 @@ const main = async (): Promise<void> => {
     svProbe.close();
 
     // 11. A replayed update merges harmlessly and never closes.
-    await replayCheck({ mcp, project, token });
+    await replayCheck({ mcp, project, token: key });
 
-    await rawUpdateChecks({ mcp, project, token });
+    await rawUpdateChecks({ mcp, project, token: key });
 
     // 15. An idle connection may not survive hibernation: the room drops
     // sockets it cannot hold, and the client resyncs on reconnect. After
     // 45 s idle, either the socket still hears the poke, or a fresh socket
     // gets the full document with it.
-    await checkIdleHibernation(project, token, mcp);
+    await checkIdleHibernation(project, key, mcp);
 
     // 16. A client that never reads must not wedge the room for the rest.
     // The deaf socket authenticates, then stays connected and unread for
     // 60 s while the agent writes and another client edits; the server's
     // memory must stay flat and the hearing client's appends must all
     // land in order.
-    const deaf = await rawUpgrade(`/studio/live/${project}`, {});
+    const deaf = await rawUpgrade(`/studio/live/${project}`, {
+      Cookie: cookie,
+      Origin: live.base,
+    });
 
-    wsSend(deaf.socket, JSON.stringify({ token, type: "auth" }));
     await sleep(500);
 
     const hearing = new StudioClient(
       `ws://${live.wsHost}/studio/live`,
       project,
-      token,
-      "probe",
       {},
+      {
+        createWebSocket: personSocket,
+      },
     );
 
     hearing.connect();
@@ -1352,7 +1259,7 @@ const main = async (): Promise<void> => {
         return;
       }
 
-      await mcp(project, token, "edit_artboard", {
+      await mcp(project, key, "edit_artboard", {
         create: "x",
         file: `deaf-${left}.txt`,
         old: "",
@@ -1393,7 +1300,7 @@ const main = async (): Promise<void> => {
 
     await Promise.all([floodOnce(120), probeOnce(60)]);
 
-    const heard = await mcp(project, token, "read_artboard", {
+    const heard = await mcp(project, key, "read_artboard", {
       artboard: "doc",
     });
 
@@ -1424,14 +1331,14 @@ const main = async (): Promise<void> => {
     deaf.socket.destroy();
 
     // 17. An update that claims `origin: "agent"` gains nothing.
-    await originClaimCheck({ mcp, project, token });
+    await originClaimCheck({ mcp, project, token: key });
 
     // 18. A client that keeps resending a refused update is answered, not
     // looped and not disconnected; everyone else keeps editing.
-    await resendRefusalCheck({ mcp, project, token });
+    await resendRefusalCheck({ mcp, project, token: key });
 
     // 19. Forging another Yjs client id gains nothing.
-    await forgeClientIdCheck({ mcp, project, token });
+    await forgeClientIdCheck({ mcp, project, token: key });
 
     // 20. A project at the size limit refuses with a reason, not a crash.
     // A creation answers "created ...", a replacement "applied as update":
@@ -1443,7 +1350,7 @@ const main = async (): Promise<void> => {
         return "";
       }
 
-      const answer = await mcp(project, token, "edit_artboard", {
+      const answer = await mcp(project, key, "edit_artboard", {
         create: "z".repeat(250_000),
         file: `bulk-${i}.txt`,
         old: "",
@@ -1470,46 +1377,58 @@ const main = async (): Promise<void> => {
 
     // 21. The process dies; the document does not. A client that reconnects
     // after the eviction gets the whole document, not a gap: the synced
-    // files include a bulk file from before the kill.
-    await live.kill();
-    await sleep(1500);
-    await live.boot();
+    // files include a bulk file from before the kill. Only a real server
+    // keeps its storage across a kill: the local test app recreates it,
+    // so this check runs only --target.
+    if (live.remote) {
+      await live.kill();
+      await sleep(1500);
+      await live.boot();
 
-    const revived = new StudioClient(
-      `ws://${live.wsHost}/studio/live`,
-      project,
-      token,
-      "revived",
-      {},
-    );
+      const revived = new StudioClient(
+        `ws://${live.wsHost}/studio/live`,
+        project,
+        {},
+        {
+          createWebSocket: personSocket,
+        },
+      );
 
-    revived.connect();
+      revived.connect();
 
-    // A large project restores from the bucket on first touch; under load
-    // that can take severalfold longer than the join, so the deadline is
-    // generous and only proves the full state lands, not how fast.
-    const waitRevived = async (left = 150): Promise<boolean> => {
-      if (revived.view.has("bulk-0.txt")) {
-        return true;
-      }
+      // A large project restores from the bucket on first touch; under load
+      // that can take severalfold longer than the join, so the deadline is
+      // generous and only proves the full state lands, not how fast.
+      const waitRevived = async (left = 150): Promise<boolean> => {
+        if (revived.view.has("bulk-0.txt")) {
+          return true;
+        }
 
-      if (left === 0) {
-        return false;
-      }
+        if (left === 0) {
+          return false;
+        }
 
-      await sleep(200);
+        await sleep(200);
 
-      return waitRevived(left - 1);
-    };
+        return waitRevived(left - 1);
+      };
 
-    const resynced = await waitRevived();
+      const resynced = await waitRevived();
 
-    record(
-      "client resyncs after the process died",
-      resynced,
-      resynced ? "full state with pre-kill content" : "no full state after restart",
-    );
-    revived.close();
+      record(
+        "client resyncs after the process died",
+        resynced,
+        resynced ? "full state with pre-kill content" : "no full state after restart",
+      );
+      revived.close();
+    } else {
+      console.log("SKIP client resyncs after the process died (local storage is recreated)");
+    }
+
+    // 22. Signing out cuts a live socket: the next recheck finds no
+    // session and the socket hears nothing more, while the Outer token
+    // keeps answering the MCP endpoint.
+    await signOutCheck(base, project, key, mcp);
 
     const failed = results.filter((entry) => !entry.ok);
     console.log(`\n${results.length - failed.length}/${results.length} adversarial checks passed`);

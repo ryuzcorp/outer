@@ -4,6 +4,7 @@
     "types": ["void/env", "vite/client", "node"]
   },
   "include": [
+    "db",
     "routes",
     "server",
     "pages/*.server.ts",

@@ -208,7 +208,7 @@ beforeAll(async () => {
     viewport: { height: 1080, width: 1920 },
   });
   page.on("pageerror", (error) => problems.push(error.message));
-  await page.goto(app.url, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
@@ -227,7 +227,7 @@ afterAll(async () => {
 });
 
 const fresh = async (): Promise<void> => {
-  await page.goto(app.url, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
@@ -507,7 +507,7 @@ test("no top or self navigation leaves the frame either", async () => {
     ).toEqual([]);
     expect(stage, `navigation ${name} replaced the frame`).toBe(true);
     expect(alive, `navigation ${name} killed the frame`).toBe(true);
-    expect(page.url()).toBe(`${app.url}/`);
+    expect(page.url()).toBe(`${app.url}/sample`);
   }
   /* oxlint-enable eslint/no-await-in-loop */
 }, 240_000);

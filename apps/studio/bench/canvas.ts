@@ -144,7 +144,7 @@ const edit = (round: number, from: string) =>
 const started = performance.now();
 const loadBefore = loadavg();
 
-await page.goto(`${url}/?copies=${copies}${flat === "1" ? "&flat=1" : ""}`);
+await page.goto(`${url}/sample?copies=${copies}${flat === "1" ? "&flat=1" : ""}`);
 
 await page.waitForSelector("[data-artboard]");
 

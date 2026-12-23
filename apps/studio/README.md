@@ -1,12 +1,13 @@
 # Outer Studio
 
-Design with real components. One [Ilha](https://ilha.build) component, styled with [StyleX](https://stylexjs.com), becomes a website, an image or a video. Imported from `areia` `aeb7762` (`apps/editor` → `apps/studio`, package `editor` → `outer-studio`); the `areia` package lives at `packages/areia`. Not deployed: there is no production yet, and proofs run against local builds.
+Design with real components. One [Ilha](https://ilha.build) component, styled with [StyleX](https://stylexjs.com), becomes a website, an image or a video. Imported from `areia` `aeb7762` (`apps/editor` → `apps/studio`, package `editor` → `outer-studio`); the `areia` package lives at `packages/areia`. Not deployed yet: it will run at `https://studio.outer.now` as a Void app on Cello next to Outer, which owns the accounts.
 
 ## Layout
 
 - `editor/` — the browser editor (canvas, cards, frames, inspector, the `outer/` Outer-channel client). `editor/studio/` holds the artboard pool and live store.
-- `server/` — the worker: `http.ts`, `artboard.ts`, `oauth.ts`, `outer.ts`, `session.ts`, and `server/live/` (one Y.Doc per project: `room.ts`, `pool.ts`, `durable.ts`, `memory-store.ts`, `mcp.ts`, `budgets.ts`, `limits.ts`, plus `proof/`).
-- `routes/` — `frame.html.ts` (the sandboxed frame page), `outer/*` (Outer channel), `studio/live/[project].ws.ts` and `studio/mcp/[project].ts` (the live socket and agent tools), `studio/projects.ts` (provisioning).
+- `server/` — the worker: `auth.ts` (session cookie), `accounts.ts` (sessions + projects allowlist), `db.ts` (D1 store), `projects.ts` (project CRUD), `room-auth.ts` (upgrade authorization), `mcp-auth.ts` (MCP bearer verification), `oauth-client.ts`, `signin.ts`, `session.ts`, `artboard.ts`, `oauth.ts` + `outer.ts` (the publish connection), and `server/live/` (one Y.Doc per project: `room.ts`, `room-actions.ts`, `pool.ts`, `durable.ts`, `memory-store.ts`, `mcp.ts`, `budgets.ts`, `limits.ts`, plus `proof/`).
+- `routes/` — `auth/*` (Outer sign-in/sign-out, client document), `outer/*` (the publish connection), `studio/live/[project].ws.ts` (the live socket), `studio/projects.ts` + `studio/projects/[id].ts` (provisioning, rename, delete), `mcp.ts` (agent tools over all of the caller's projects), `.well-known/` (MCP protected-resource documents), `frame.html.ts` (the sandboxed frame page).
+- `pages/` — `/` (sign-in button, or the project list), `/p/[id]` (the editor), `/sample` (local-only canvas without an account).
 - `packages/areia` — the component model: `src/source` (parse `.tsx` to values), `src/stage` (the frame runtime, scheduler, artboard-host pool), `src/live` (Yjs doc, manifest, validation), `src/compiler`, `src/website`, `src/runtime`.
 - `test/`, `bench/canvas.ts` — suites and the canvas benchmark. `public/areia-frame.min.js` is generated: rebuild with `bun ./build-frame.ts` in `packages/areia` after touching `src/stage`, and check it with `bun ./check-frame-bundle.ts` (CI runs the check).
 
@@ -18,9 +19,13 @@ vp -C packages/areia run typecheck
 vp -C packages/areia run test     # 119 unit tests
 vp -C apps/studio test run test/<file>.test.ts  # one suite at a time
 node bench/canvas.ts http://localhost:5259 [copies] [flat]  # benchmark
+bun server/live/proof/agent-job.ts [--seed N]               # agent proof
+bun server/live/proof/adversarial.ts [--seed N]             # hostile proof
+bun server/live/proof/run.ts --target URL --session-cookie C --outer-token T --kill-cmd S --start-cmd S  # load proof, real server only
+bun server/live/proof/keystroke.ts --target URL --session-cookie C --outer-token T --kill-cmd S  # typing proof, real server only
 ```
 
-Ports are the 5250s: 5251 proof, 5252 canvas, 5253 pictures, 5254 hostile, 5255 website, 5256 live-prod, 5257 exfil, 5259 bench/artboard origins.
+Preview suites use fixed ports in the 5250s: 5252 canvas, 5253 pictures, 5254 hostile, 5255 website, 5256 live-prod, 5257 exfil, 5259 bench/artboard origins (`vp preview --port 53xx`, kill what you start). The sign-in suites (`studio-live`, the proofs) run the worker in a Void test app with `OUTER_URL` and `STUDIO_ACCOUNTS` pointed at the fake Outer in `test/fake-outer.ts`, then drive real HTTP, sockets and MCP against it (the real `OUTER_URL` and an allowlisted account in `vp preview` for the browser suites).
 
 TypeScript stays on 7.1.2 (the site catalog holds 6.0.3) because this tree was built and typechecked under 7; unify only after verifying the studio tree under 6.
 
@@ -31,26 +36,27 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 ## Security model
 
 - Artboard frames run on `sNN--artboard.<apex>` pool hostnames on an opaque origin; the editor never answers there, and only the frame page plus its static script are served on pool hosts. Outer refuses tenant names in the `--artboard` class (see `crates/outer-guards`).
-- The live socket opens bare and carries the token in its FIRST MESSAGE (never the URL), with 5 s to authenticate; rotation bumps a generation that evicts old sockets by mark, not by close frame.
+- Sign-in is OAuth 2.1 + PKCE at Outer (`GET /auth/sign-in`, `GET /auth/callback`): the worker keeps only its own 256-bit session (SHA-256 in D1, `__Host-` cookie, 30 days) and forgets Outer's token. `STUDIO_ACCOUNTS` names the allowed Outer account ids (`*` for everyone, unset for nobody), checked on every request — removing an id cuts live tabs and sockets within the minute. `next` only ever points back at our own origin.
+- The live socket is authorized at the upgrade (same origin, live session, allowed account, owned project) and rechecked at most once a minute while it is used; a dead session, a removed account or a deleted project makes the room stop hearing and telling it. Presence carries the server's display name, never a client claim. Closing the socket is best-effort on some runtimes — the mark, not the close frame, is the real cut.
+- `POST /mcp` takes an `Authorization: Bearer` token Outer issued for `<studio origin>/mcp`, verifies it with `GET {outer}/oauth/account`, and remembers a good answer at most 60 s (bad answers never, Outer down or 5xx is 503, never a sign-out). One endpoint serves all of the caller's projects; someone else's project answers like an unknown one.
 - The room never trusts a client update: it applies to the live document, checks an allowlist (root keys, canvas keys, manifest-shaped entries, plain `Y.Text` files), and undoes + refuses anything else.
-- Budgets: per connection 30 updates/s sustained (burst 100), per project 64 tokens/s shared; over budget closes only the offender. MCP calls draw from the same budget.
-- Provisioning is gated by a baked setup token for the proofs and 404s without it; real sign-in plugs in there (see REQUIRED).
+- Budgets: per connection 30 updates/s sustained (burst 100), per project 64 tokens/s shared; over budget closes only the offender. MCP calls draw from the same budget and are capped per account at 120/min.
 
 ## Accepted limits
 
-2,000 files / 16 MB total / 256 KB per file; one message or update 512 KB (wire frames 1 MB); 200 canvas ops per agent call; 30 updates/s sustained per connection (burst 100); 500 unsent events per slow connection; 300 connections and 64 authenticating sockets (16/IP) per project; 5 s to authenticate. Past 16 MB the room refuses instead of growing. Character merges are the known CRDT limit (concurrent replacements of one value keep both inserts).
+2,000 files / 16 MB total / 256 KB per file; one message or update 512 KB (wire frames 1 MB); 200 canvas ops per agent call; 30 updates/s sustained per connection (burst 100); 500 unsent events per slow connection; 300 connections per project and 30 per account; 100 projects per account; 120 MCP calls/min per account. Past 16 MB the room refuses instead of growing. Character merges are the known CRDT limit (concurrent replacements of one value keep both inserts).
 
 ## REQUIRED before real users
 
-- Replace the setup-token gate with account auth (only an authenticated account creates/opens a project; tokens go to its own tabs and agents), and re-run the whole proof matrix against the signed-in build.
-- M1 (waiting sockets): authenticate at the upgrade so pending strangers can never fill the 64-slot cap and lock out token holders; keep no unauthenticated waiting room once the session decides.
-- M3 (screenshot provider): screenshots come from the caller's own tab — the room must ask the MCP caller's connection, never the first claimant.
+- Done: only the owning account creates/opens a project (its own tabs and agents share the room), and the whole proof matrix runs against the signed-in build.
+- Done: the upgrade is the whole gate — no socket without an account exists, so there is no waiting room, no pending cap and no AUTH_TIMEOUT left.
+- Screenshots come from an open tab of the same project, which always belongs to the same account now; nothing else may be asked.
 - Limits per address on the MCP and project routes.
 - The edge sends the pool hosts (`s01` to `s32--artboard`) to Studio only, with the Host header intact.
 
 ## Proofs and how to run them
 
-`server/live/proof/`: `audience.ts` (10 checks), `adversarial.ts` (31), `keystroke.ts` (2,000 chars + kills, expects exact bytes), `run.ts` (60 s converged load), `agent-job.ts` (7 MCP calls, 2 applied). Each header names its invocation: build with `VITE_STUDIO_SETUP_TOKEN=... vp build`, serve with `vp preview`, run the proof against it. The last full matrix (Areia `023d3c1`, Cello 0.8.0, each twice): audience 10/10, adversarial 31/31, keystroke exact through 2 kills and 2 redeploys, load converged, agent-job OK. Browser suites need Playwright's Chromium (1.65.1 bundles Chrome 159, past the 157 the HTML-in-canvas suites need); CI has no GPU, so `studio-pictures` doubles its time limits there.
+`server/live/proof/`: `adversarial.ts` (27 hostile checks, signed in through the fake Outer), `agent-job.ts` (7 MCP calls, 2 applied), `keystroke.ts` (2,000 chars + kills, expects exact bytes), `run.ts` (60 s converged load). Each header names its invocation: `adversarial` and `agent-job` build their own signed-in backend; `keystroke` and `run` take `--target` plus `--session-cookie`/`--outer-token` and `--kill-cmd`/`--start-cmd` against a real server. Browser suites need Playwright's Chromium (1.65.1 bundles Chrome 159, past the 157 the HTML-in-canvas suites need); CI has no GPU, so `studio-pictures` doubles its time limits there.
 
 ## Benchmark
 
@@ -64,3 +70,9 @@ Canvas: each artboard frame photographs itself as a transferred `ImageBitmap` (n
 | 1,000 | 83 ms | 33 s | 46 ms | 821 MB |
 
 Do not re-add the dropped workarounds (two-phase pictures, stale-scale drops, boot/warm-up graces, backoff ladders, adaptive deadlines, shot trace fields, `?frames=` tuning) without a failing test.
+
+## Cello deploy
+
+`vite.config.ts` builds the wrangler config `cello deploy` reads (`celloConfig` plugin): worker plus the `live` Durable Object binding and the database binding with its migrations directory. `db/schema.ts` is the source of truth; `migrations/` holds one numbered `.sql` file per change, applied in order. Cello runs them with `cello d1 migrations apply <database_name>`, which keeps a ledger table and refuses a dirty database (see Cello `website/docs/guides/storage.md` and `services/d1.md`).
+
+Runtime config is wrangler `vars` (`OUTER_URL`, default `https://outer.now`; `STUDIO_ACCOUNTS`, comma-separated Outer account ids or `*`, unset means nobody) plus secrets passed at deploy time, never committed. `client_id` is the metadata document this app serves at `/oauth/client.json`: no registration call per sign-in, and the publish connection (`routes/outer/*`) shares the same document. See Cello `guides/deploy.md` and `reference/configuration.md` for the deploy and variable rules.

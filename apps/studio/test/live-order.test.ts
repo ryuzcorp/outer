@@ -111,23 +111,9 @@ test("undo reverts the person's typing and nothing else", async () => {
       text: "agent line\n",
     });
 
-    const first = new StudioClient(
-      "ws://sim",
-      "c0",
-      "token",
-      "a",
-      {},
-      { heartbeatMs: 0, retryDelay: () => 0 },
-    );
+    const first = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
-    const second = new StudioClient(
-      "ws://sim",
-      "c1",
-      "token",
-      "b",
-      {},
-      { heartbeatMs: 0, retryDelay: () => 0 },
-    );
+    const second = new StudioClient("ws://sim", "c1", {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
     first.connect();
     second.connect();

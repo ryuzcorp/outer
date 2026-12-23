@@ -1,4 +1,4 @@
-import { DurableStore, keyStoreOf, peekAuth, peekStudioToken, studioToken } from "./durable.ts";
+import { DurableStore, keyStoreOf } from "./durable.ts";
 import type { DurableStorage, KeyStore } from "./durable.ts";
 import { LivePool } from "./pool.ts";
 
@@ -27,24 +27,3 @@ export const poolFor = (
 
   return fresh;
 };
-
-/** The project's bearer token, from beside its document. */
-export const tokenFor = (storage: DurableStorage): Promise<string> =>
-  studioToken(keyStoreOf(storage));
-
-/**
- * The project's bearer token without minting: null when the project was
- * never provisioned. Authenticating paths use this, so a stranger naming
- * an unknown project creates no token and no room state.
- */
-export const peekFor = (storage: DurableStorage): Promise<string | null> =>
-  peekStudioToken(keyStoreOf(storage));
-
-/**
- * The project's token and its generation in one read: the socket auth
- * path marks the connection from this single pair, so a rotation between
- * two reads cannot strand it on a mixed generation.
- */
-export const peekAuthFor = (
-  storage: DurableStorage,
-): Promise<{ gen: number; token: string } | null> => peekAuth(keyStoreOf(storage));

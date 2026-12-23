@@ -88,7 +88,7 @@ const ready = async (target: Page): Promise<void> => {
   /* oxlint-disable eslint/no-await-in-loop -- readiness retries run serially: each navigation must settle before the next one starts. */
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      await target.goto(app.url, { waitUntil: "load" });
+      await target.goto(`${app.url}/sample`, { waitUntil: "load" });
       await target.waitForSelector("[data-studio]");
       await target.waitForFunction(
         () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
@@ -1180,7 +1180,7 @@ test("navigation, popups, downloads, alerts and lock-ins stay inside the frame",
   // The editor never left the studio, opened nothing, and downloaded
   // nothing: this waits out a download event rather than awaiting one,
   // because no download is the assert.
-  expect(page.url()).toBe(`${app.url}/`);
+  expect(page.url()).toBe(`${app.url}/sample`);
   expect(browser?.contexts()[0]?.pages().length ?? 1).toBe(1);
 
   const download = await page
@@ -1215,7 +1215,7 @@ test("a self-navigating frame cannot take the editor with it", async () => {
   // real-time wait: the hang under test is another process's silence.
   await page.waitForTimeout(2000);
 
-  expect(page.url()).toBe(`${app.url}/`);
+  expect(page.url()).toBe(`${app.url}/sample`);
 
   const gaps = await sampleGaps(page, 1500);
 
@@ -1595,7 +1595,7 @@ test("retired hostnames are reused and renderer processes stay bounded", async (
   // Forty artboards: the fixture's thirty plus ten clones. Selecting each
   // one mounts its frame; retired hostnames must recycle instead of
   // accumulating a process per board ever visited.
-  await page.goto(`${app.url}?copies=10`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=10`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () => window.__studio && [...window.__studio.hosts.keys()].length > 0,

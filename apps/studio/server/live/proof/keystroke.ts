@@ -37,7 +37,6 @@ const deployArg = args.indexOf("--deploy-cmd");
 const deployCmd = deployArg === -1 ? undefined : args[deployArg + 1];
 
 const projectName = `keystroke-${seed}`;
-const editorDir = path.join(import.meta.dirname, "..", "..", "..");
 const proofDir = path.join(import.meta.dirname);
 
 const CHARS = 2000;
@@ -56,20 +55,18 @@ const snapshotOf = (page: Page): Promise<{ pending: number; version: number }> =
   }));
 
 const main = async (): Promise<void> => {
-  const backend = resolveBackend(backendFlags(5294), `proof-setup-${seed}`);
-  const childProcess = await import("node:child_process");
-
-  if (!backend.remote) {
-    const run = childProcess.spawnSync("node_modules/.bin/vp", ["build"], {
-      cwd: editorDir,
-      encoding: "utf-8",
-      env: { ...process.env, VITE_STUDIO_SETUP_TOKEN: backend.setupToken },
-    });
-
-    if (run.status !== 0) {
-      throw new Error(`vp build failed: ${run.stderr.slice(0, 500)}`);
-    }
+  // Two SIGKILLs mid-run wipe a local test app's storage, so this proof
+  // runs only against a real server that keeps its SQLite: pass --target
+  // with --kill-cmd/--start-cmd.
+  if (backendFlags(5294).target === undefined) {
+    console.error(
+      "keystroke.ts runs only --target: the local test app recreates storage on restart",
+    );
+    process.exit(2);
   }
+
+  const backend = await resolveBackend(backendFlags(5294));
+  const childProcess = await import("node:child_process");
 
   const scratch = await mkdtemp(path.join(tmpdir(), "studio-keystroke-"));
 
@@ -99,27 +96,32 @@ const main = async (): Promise<void> => {
       body: JSON.stringify({ name: projectName }),
       headers: {
         "content-type": "application/json",
-        "x-setup-token": backend.setupToken,
+        cookie: await backend.cookie(),
       },
       method: "POST",
     });
 
-    // SAFETY: the provision route answers {name, token} on success.
+    if (provisionResponse.status !== 201) {
+      throw new Error(`provisioning answered ${provisionResponse.status}`);
+    }
+
+    // SAFETY: the provision route answers the project row on success.
     const provisioned = (await provisionResponse.json()) as {
-      token: string;
+      id: string;
     };
 
-    const { token } = provisioned;
+    const { id } = provisioned;
+    const token = await backend.outerToken();
 
     let rpcId = 0;
 
-    const tool = async (name: string, toolArgs: JsonValue): Promise<string> => {
-      const response = await fetch(`${base}/studio/mcp/${projectName}`, {
+    const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> => {
+      const response = await fetch(`${base}/mcp`, {
         body: JSON.stringify({
           id: (rpcId += 1),
           jsonrpc: "2.0",
           method: "tools/call",
-          params: { arguments: toolArgs, name },
+          params: { arguments: { ...toolArgs, project: id }, name },
         }),
         headers: {
           authorization: `Bearer ${token}`,
@@ -136,13 +138,14 @@ const main = async (): Promise<void> => {
       return json.result.content[0]?.text ?? "";
     };
 
-    // A reused name would resync against a previous run's SQLite state and
-    // the verdict would blame the server for our stale marks: fail fast
-    // instead, like proof/run.ts.
+    // A reused name would resync against a previous run's storage and the
+    // verdict would blame the server for our stale marks: fail fast
+    // instead, like proof/run.ts. The project itself arrives seeded; the
+    // proof's own artboard must be new.
     const before = await tool("get_canvas", {});
 
-    if (before.includes('"artboards"')) {
-      throw new Error("the project already holds artboards: pick a fresh seed");
+    if (before.includes('"keystroke"')) {
+      throw new Error("the project already holds a keystroke artboard: pick a fresh seed");
     }
 
     await tool("edit_artboard", {
@@ -168,8 +171,13 @@ const main = async (): Promise<void> => {
     const consoleErrors: string[] = [];
     page.on("pageerror", (error) => consoleErrors.push(String(error)));
 
+    // The driver page signs in first, so its socket carries the session
+    // cookie; then the bundle runs same-origin.
+    await page.goto(`${base}/auth/sign-in?next=/`);
+    await page.waitForURL(`${base}/`, { timeout: 60_000 });
+
     const wsUrl = `ws://${backend.wsHost}/studio/live`;
-    const query = `mode=keystroke&url=${encodeURIComponent(wsUrl)}&project=${projectName}&token=${encodeURIComponent(token)}`;
+    const query = `mode=keystroke&url=${encodeURIComponent(wsUrl)}&project=${id}`;
     await page.goto(`${base}/?${query}`, { waitUntil: "domcontentloaded" });
     await page.addScriptTag({ content: driverBundle });
     await page.waitForFunction(() => window.__live?.ready === true, null, {
@@ -324,7 +332,7 @@ const main = async (): Promise<void> => {
     await writeFile(`${scratch}/report.json`, `${JSON.stringify(report, null, 2)}\n`);
 
     await browser.close();
-    backend.done();
+    await backend.done();
 
     console.log(JSON.stringify(report, null, 2));
 
@@ -336,7 +344,7 @@ const main = async (): Promise<void> => {
       process.exitCode = 1;
     }
   } finally {
-    backend.done();
+    await backend.done();
   }
 };
 

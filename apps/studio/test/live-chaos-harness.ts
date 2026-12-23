@@ -19,7 +19,7 @@
 import { docFingerprint, parseClient } from "areia/live";
 
 import type { ClientOptions, ServerMessage, StudioClient } from "areia/live";
-import { AUTH_TIMEOUT_MS, MAX_STORE_VALUE_CHARS } from "../server/live/limits.ts";
+import { MAX_STORE_VALUE_CHARS } from "../server/live/limits.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
 import { ConnectionRates, joined, onMessage } from "../server/live/room.ts";
@@ -28,9 +28,7 @@ import type { RoomSender } from "../server/live/room.ts";
 export type ClientClass = new (
   url: string,
   project: string,
-  token: string,
-  author: string,
-  events?: ConstructorParameters<typeof StudioClient>[4],
+  events?: ConstructorParameters<typeof StudioClient>[2],
   options?: ClientOptions,
 ) => StudioClient;
 
@@ -95,14 +93,8 @@ export class Sim {
   readonly inbox: { conn: string; message: ServerMessage }[] = [];
   readonly parkedIn: { conn: string; message: ServerMessage }[] = [];
   readonly closedByServer = new Set<string>();
-  /** Sockets whose auth message the room accepted: only they joined. */
+  /** Sockets the upgrade accepted: only they joined. */
   readonly joinedConns = new Set<string>();
-  /**
-   * Sockets still owing their first auth message, with the virtual moment
-   * the room closes them: like the real route, silence does not hold a
-   * socket open, it reconnects the client into a fresh auth attempt.
-   */
-  readonly pendingAuth = new Map<string, number>();
   sent = 0;
   bytes = 0;
   readonly options: SimOptions;
@@ -138,19 +130,12 @@ export class Sim {
   claim(conn: string, wire: Wire): void {
     this.wires.set(conn, wire);
     this.reconnects += 1;
-
-    // The connect-time auth deadline, like the real route: the first
-    // message must authenticate before it passes.
-    if (!this.joinedConns.has(conn) && !this.pendingAuth.has(conn)) {
-      this.pendingAuth.set(conn, this.now + AUTH_TIMEOUT_MS);
-    }
   }
 
   reconnects = 0;
 
   /** Close a socket the way the room does: tracked, and the wire goes dead. */
   shut(conn: string): void {
-    this.pendingAuth.delete(conn);
     this.closedByServer.add(conn);
     this.wires.get(conn)?.closeFromServer();
   }
@@ -202,30 +187,19 @@ export class Sim {
       for (let i = 0; i < copies; i += 1) {
         const message = parseClient(JSON.parse(item.data));
 
-        // The first message authenticates and joins; anything else on a
-        // socket that never authenticated is dropped, and silence past
-        // the timeout closes the socket so the client reconnects and
-        // re-authenticates, like the real route.
-        if (message.type === "auth") {
-          if (message.token !== "token") {
-            this.shut(item.conn);
-          } else if (!this.joinedConns.has(item.conn)) {
-            this.joinedConns.add(item.conn);
-            this.pendingAuth.delete(item.conn);
-            await joined(this.pool, this.project, item.conn, this.senderFor(item.conn));
-          }
-
-          continue;
-        }
-
+        // The upgrade already proved the socket, so the first message
+        // joins it: the join answers with the document, and the same
+        // message is then handled like any other.
         if (!this.joinedConns.has(item.conn)) {
-          continue;
+          this.joinedConns.add(item.conn);
+          await joined(this.pool, this.project, item.conn, this.senderFor(item.conn));
         }
 
         await onMessage(
           this.pool,
           this.rates,
           this.project,
+          item.conn,
           item.conn,
           message,
           this.senderFor(item.conn),
@@ -263,16 +237,6 @@ export class Sim {
       this.now += 100;
       await this.flushOut();
       this.flushIn();
-
-      // Sockets silent past the auth timeout close, like the real route:
-      // the client reconnects and its first message authenticates again.
-      // Deleting while iterating a Map is safe: entries already yielded
-      // stay yielded, and a deleted entry never yields twice.
-      for (const [conn, deadline] of this.pendingAuth) {
-        if (this.now >= deadline) {
-          this.shut(conn);
-        }
-      }
 
       // Fake timers: reconnects, retries and beats fire here.
       for (const fn of this.timers.splice(0)) {
@@ -466,8 +430,7 @@ export function installFakes(sim: Sim): () => void {
         listener({});
       }
 
-      // Nothing arrives before the first message authenticates, like the
-      // real route: the auth message below triggers the join.
+      // The upgrade already proved the socket: the first message joins it.
     });
 
     return face;
@@ -537,14 +500,7 @@ const wordOf = (draw: () => number): string => {
 };
 
 async function openClient(ClientClass: ClientClass, conn: string, index: number): Promise<Person> {
-  const client = new ClientClass(
-    "ws://sim",
-    conn,
-    "token",
-    `person-${index}`,
-    {},
-    { heartbeatMs: 0, retryDelay: () => 0 },
-  );
+  const client = new ClientClass("ws://sim", conn, {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
   client.connect();
 
@@ -836,6 +792,7 @@ async function corruptStep(sim: Sim, draw: () => number): Promise<void> {
     sim.rates,
     sim.project,
     probe,
+    "Mallory",
     parseClient({ type: "sync.update", update: code }),
     sim.senderFor(probe),
   );

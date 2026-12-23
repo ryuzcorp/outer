@@ -15,7 +15,6 @@ import type { ProofWindowLive } from "./live-window.ts";
 const params = new URLSearchParams(location.search);
 const wsUrl = params.get("url") ?? "";
 const project = params.get("project") ?? "proof";
-const token = params.get("token") ?? "";
 const mode = params.get("mode") ?? "load";
 
 /** Bytes and messages in both directions, counted at the socket. */
@@ -102,7 +101,9 @@ window.WebSocket = CountingSocket;
 
 const arrivals: { at: number; bytes: number; version: number }[] = [];
 
-const client = new StudioClient(wsUrl, project, token, "person", {
+// The session cookie rides the upgrade on its own: the page signed in
+// before this bundle loaded, so there is nothing to pass.
+const client = new StudioClient(wsUrl, project, {
   onRemote: () => {
     arrivals.push({
       at: Date.now(),

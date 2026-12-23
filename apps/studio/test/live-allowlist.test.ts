@@ -3,23 +3,15 @@ import { createWebsite } from "areia/website";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
-import liveRoom from "../routes/studio/live/[project].ws.ts";
+import { requestShot } from "../server/live/room-actions.ts";
+import type { RoomActionContext } from "../server/live/room-actions.ts";
 import { updateCost } from "../server/live/budgets.ts";
-import {
-  DurableStore,
-  peekAuth,
-  peekStudioToken,
-  rotateStudioToken,
-  studioToken,
-  tokenGeneration,
-} from "../server/live/durable.ts";
+import { DurableStore } from "../server/live/durable.ts";
 import type { DurableStorage, KeyStore, StoredValue } from "../server/live/durable.ts";
 import { handleMcp } from "../server/live/mcp.ts";
 import type { McpNet } from "../server/live/mcp.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
-import { authedPeers } from "../server/live/room.ts";
-import type { AudiencePeer, ConnectionMark } from "../server/live/room.ts";
 import type { ProjectStore } from "../server/live/store.ts";
 
 /**
@@ -419,9 +411,8 @@ test("MCP calls draw from the same project budget by cost", async () => {
   ).rejects.toThrow(/retry shortly/u);
 });
 
-test("unprovisioned names answer like a wrong token and create nothing", async () => {
+test("unknown tools answer as errors and run nothing", async () => {
   let states = 0;
-  const sent: string[] = [];
 
   const net: McpNet = {
     createFile: () => {
@@ -432,9 +423,6 @@ test("unprovisioned names answer like a wrong token and create nothing", async (
     },
     editText: () => {
       throw new Error("unreachable");
-    },
-    sendTo: (_name, connection) => {
-      sent.push(connection);
     },
     shot: () => Promise.resolve({ png: null, provider: "" }),
     state: () => {
@@ -447,35 +435,27 @@ test("unprovisioned names answer like a wrong token and create nothing", async (
         version: 0,
       });
     },
-    token: () => Promise.resolve(null),
+    listProjects: () => Promise.resolve([]),
+    createProject: () => Promise.resolve({ id: "p", name: "P", updatedAt: 0 }),
   };
 
-  const body = { id: 1, jsonrpc: "2.0", method: "tools/list" } as const;
-  const unknown = await handleMcp(net, "ghost", null, body);
+  // Unknown methods and unknown tools both refuse, and neither loads the
+  // document: the state below would count it.
+  const unknownMethod = await handleMcp(net, { id: 1, jsonrpc: "2.0", method: "nope" });
 
-  const wrong = await handleMcp(
-    { ...net, token: () => Promise.resolve("real-token") },
-    "ghost",
-    "Bearer wrong-token",
-    body,
-  );
+  expect(unknownMethod.status).toBe(400);
 
-  expect(unknown).toEqual(wrong);
-  expect(unknown.status).toBe(401);
+  const unknownTool = await handleMcp(net, {
+    id: 1,
+    jsonrpc: "2.0",
+    method: "tools/call",
+    params: { arguments: { project: "ghost" }, name: "nope" },
+  });
+
+  expect(unknownTool.status).toBe(200);
+  expect(JSON.stringify(unknownTool.json)).toContain("unknown tool");
   expect(states).toBe(0);
-  expect(sent).toEqual([]);
 });
-
-/** The room definition's own actions: the type leaves them optional. */
-const roomActions = (): NonNullable<typeof liveRoom.actions> => {
-  const { actions } = liveRoom;
-
-  if (actions === undefined) {
-    throw new Error("the live room exposes no actions");
-  }
-
-  return actions;
-};
 
 const memKeys = (): KeyStore & { puts: string[] } => {
   const data = new Map<string, StoredValue>();
@@ -499,50 +479,6 @@ const memKeys = (): KeyStore & { puts: string[] } => {
     puts,
   };
 };
-
-test("peeking the token never mints, and auth reads as one value", async () => {
-  const keys = memKeys();
-
-  expect(await peekStudioToken(keys)).toBe(null);
-  expect(keys.puts).toEqual([]);
-
-  const first = await studioToken(keys);
-  expect(await peekStudioToken(keys)).toBe(first);
-  expect(keys.puts).toEqual(["live:studio-auth"]);
-
-  const rotated = await rotateStudioToken(keys);
-  expect(rotated).not.toBe(first);
-  expect(await peekStudioToken(keys)).toBe(rotated);
-  const generation = await tokenGeneration(keys);
-  expect(generation).toBe(1);
-  expect(keys.puts).toEqual(["live:studio-auth", "live:studio-auth"]);
-});
-
-test("a broken token value never restarts the generation", async () => {
-  const keys = memKeys();
-  await studioToken(keys);
-  await rotateStudioToken(keys);
-  await keys.put("live:studio-auth", "not json");
-  keys.puts.length = 0;
-
-  await expect(tokenGeneration(keys)).rejects.toThrow();
-  await expect(rotateStudioToken(keys)).rejects.toThrow();
-  await expect(studioToken(keys)).rejects.toThrow();
-  expect(keys.puts).toEqual([]);
-});
-
-const peerOf = (id: string, state: ConnectionMark): AudiencePeer => ({
-  close: () => Promise.resolve(),
-  id,
-  send: () => Promise.resolve(),
-  state,
-});
-
-test("revocation scope covers only ever-authed sockets", () => {
-  const peers = [peerOf("pending", { at: 1, ip: "1.1.1.1" }), peerOf("authed", { authGen: 2 })];
-
-  expect(authedPeers(peers).map((entry) => entry.id)).toEqual(["authed"]);
-});
 
 test("the durable store round-trips the compact answers", async () => {
   const keys = memKeys();
@@ -1079,53 +1015,6 @@ test("hostile updates never move the model", async () => {
   }
 }, 120_000);
 
-test("stranger token reads and rotations write nothing (production wiring)", async () => {
-  // The room's own actions, not a mock net: the token action is what the
-  // MCP route and the rotation pre-check call, and mint is what only the
-  // setup-gated provisioning route calls. Storage counts its own writes.
-  const data = new Map<string, StoredValue>();
-  const writes: string[] = [];
-
-  const storage: DurableStorage = {
-    delete: (key) => {
-      data.delete(key);
-
-      return Promise.resolve(true);
-    },
-    get: (key) => Promise.resolve(data.get(key)),
-    list: ({ prefix }) =>
-      Promise.resolve(new Map([...data].filter(([key]) => key.startsWith(prefix)))),
-    put: (key, value) => {
-      writes.push(key);
-      data.set(key, value);
-
-      return Promise.resolve();
-    },
-  };
-
-  const actions = roomActions();
-
-  // SAFETY: the token and mint actions only read `ctx.storage`; the fake
-  // storage above implements that slice exactly.
-  const ctx = { storage } as NonNullable<Parameters<(typeof actions)["token"]>[0]>;
-
-  // A never-provisioned name answers null (the MCP route turns that into
-  // the same 401 as a wrong token; rotation turns it into a 404) and the
-  // storage lists nothing afterwards: no token, no room state.
-  expect(await actions.token(ctx)).toBe(null);
-  expect(writes).toEqual([]);
-  const listed = await storage.list({ prefix: "live:" });
-  expect(listed.size).toBe(0);
-
-  // Minting is the separate provisioning action: exactly one key, and the
-  // peek reads it back without further writes.
-  const minted = await actions.mint(ctx);
-  expect(minted.length).toBeGreaterThan(0);
-  expect(writes).toEqual(["live:studio-auth"]);
-  expect(await actions.token(ctx)).toBe(minted);
-  expect(writes).toEqual(["live:studio-auth"]);
-});
-
 test("screenshot bursts draw from the project budget (production wiring)", async () => {
   // The room's own requestShot action, not a mock: 16 tokens a call, so a
   // full 512-token burst is spent after 32 unanswered shots and the next
@@ -1148,18 +1037,25 @@ test("screenshot bursts draw from the project budget (production wiring)", async
     },
   };
 
-  const actions = roomActions();
-
-  // SAFETY: the shot action without a provider only reads `ctx.storage`;
-  // the fake storage above implements that slice exactly.
-  const ctx = { storage } as NonNullable<Parameters<(typeof actions)["requestShot"]>[0]>;
+  // Without a provider the shot action only reads `ctx.storage`; the
+  // room below answers nothing, like an empty project.
+  const ctx: RoomActionContext = {
+    params: {},
+    room: {
+      getConnection: (_id: string) => {
+        // The shot budget below never looks a connection up.
+      },
+      getConnections: () => [],
+    },
+    storage,
+  };
 
   for (let index = 0; index < 32; index += 1) {
     // oxlint-disable-next-line no-await-in-loop -- the budget drains in order.
-    await actions.requestShot(ctx, "shot-budget", 10);
+    await requestShot(ctx, "shot-budget", 10);
   }
 
-  await expect(actions.requestShot(ctx, "shot-budget", 10)).rejects.toThrow(/slow down/u);
+  await expect(requestShot(ctx, "shot-budget", 10)).rejects.toThrow(/slow down/u);
 });
 
 test("refused roots leave no stubs: 200 hostile roots change nothing", async () => {
@@ -1197,40 +1093,4 @@ test("refused roots leave no stubs: 200 hostile roots change nothing", async () 
   await pool.apply("stubs", pending);
   const settled = await pool.project("stubs");
   expect(settled.file("note.txt")).toBe("still here");
-});
-
-test("socket auth reads token and generation in one read", async () => {
-  // The pair the socket marks itself with comes from a single storage
-  // read, so a rotation landing mid-auth cannot strand it on a mixed
-  // token and generation.
-  const data = new Map<string, StoredValue>();
-  let gets = 0;
-
-  const keys: KeyStore = {
-    delete: (key) => {
-      data.delete(key);
-
-      return Promise.resolve();
-    },
-    get: (key) => {
-      gets += 1;
-
-      return Promise.resolve(data.get(key) ?? null);
-    },
-    list: (prefix) => Promise.resolve([...data.keys()].filter((key) => key.startsWith(prefix))),
-    put: (key, value) => {
-      data.set(key, value);
-
-      return Promise.resolve();
-    },
-  };
-
-  expect(await peekAuth(keys)).toBe(null);
-  await studioToken(keys);
-  const rotated = await rotateStudioToken(keys);
-
-  gets = 0;
-  const auth = await peekAuth(keys);
-  expect(auth).toEqual({ gen: 1, token: rotated });
-  expect(gets).toBe(1);
 });

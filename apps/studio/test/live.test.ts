@@ -6,18 +6,17 @@ import { Schema } from "effect";
 import { expect, test } from "vite-plus/test";
 import * as Y from "yjs";
 
-import { originAllowed, tokensEqual } from "../server/live/auth.ts";
 import { readJsonBody } from "../server/live/body.ts";
 import { updateCost, ProjectGates } from "../server/live/budgets.ts";
 import { StudioClient } from "areia/live";
-import {
-  DurableStore,
-  rotateStudioToken,
-  studioToken,
-  tokenGeneration,
-} from "../server/live/durable.ts";
+import { authorizeRoom, proveRoomSession } from "../server/room-auth.ts";
+import type { StudioEnv } from "../server/auth.ts";
+import { hashId } from "../server/auth.ts";
+import { fakeStore } from "./fake-store.ts";
+import type { FakeStore } from "./fake-store.ts";
+import { DurableStore } from "../server/live/durable.ts";
 import type { KeyStore, StoredValue } from "../server/live/durable.ts";
-import { AUTH_TIMEOUT_MS, RateLimiter } from "../server/live/limits.ts";
+import { RateLimiter } from "../server/live/limits.ts";
 import { handleMcp, readProjectContent } from "../server/live/mcp.ts";
 import type { McpNet } from "../server/live/mcp.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
@@ -25,18 +24,13 @@ import { LivePool } from "../server/live/pool.ts";
 import {
   ConnectionRates,
   announce,
-  checkConnect,
-  confirmAuth,
-  countPending,
-  everAuthed,
   hears,
-  isPendingMark,
+  isSessionMark,
   joined,
   left,
   onMessage,
-  sweepPending,
 } from "../server/live/room.ts";
-import type { AudiencePeer, ConnectionMark, RoomSender } from "../server/live/room.ts";
+import type { AudiencePeer, RoomSender, SessionMark } from "../server/live/room.ts";
 import type { StoredDocument } from "../server/live/store.ts";
 import { Sim, installFakes } from "./live-chaos-harness.ts";
 
@@ -47,24 +41,167 @@ import { Sim, installFakes } from "./live-chaos-harness.ts";
  * the room's own contracts.
  */
 
-test("proof auth compares tokens in constant time and checks origins", () => {
-  expect(tokensEqual("abc", "abc")).toBe(true);
-  expect(tokensEqual("abc", "abd")).toBe(false);
-  expect(tokensEqual("short", "a much longer token")).toBe(false);
-  expect(originAllowed("http://localhost:5250/x", "http://localhost:5250")).toBe(true);
-  // Non-browser clients send no Origin and pass on the token alone.
-  expect(originAllowed("http://localhost:5250/x", null)).toBe(true);
-  expect(originAllowed("http://localhost:5250/x", "https://evil.test")).toBe(false);
+const mark = (over?: Partial<SessionMark>): SessionMark => ({
+  accountId: "a1",
+  alive: true,
+  downSince: null,
+  idHash: "h1",
+  lastCheck: 1,
+  name: "Ada",
+  ...over,
+});
 
-  // The socket opens on Origin alone; the token arrives as the first
-  // message and is compared without leaking which prefix is wrong.
-  expect(checkConnect({ origin: null, url: "http://localhost/" }).ok).toBe(true);
-  expect(checkConnect({ origin: "https://evil.test", url: "http://localhost/" }).ok).toBe(false);
-  expect(confirmAuth("t", "t")).toBe(true);
-  expect(confirmAuth("x", "t")).toBe(false);
-  expect(confirmAuth(null, "t")).toBe(false);
-  expect(confirmAuth(undefined, "t")).toBe(false);
-  expect(confirmAuth("", "t")).toBe(false);
+test("only live session sockets hear, and marks carry the session", () => {
+  // A live mark hears; a cut-off one, a half-shaped object and the
+  // mark-less do not.
+  expect(hears(mark())).toBe(true);
+  expect(hears(mark({ alive: false }))).toBe(false);
+  expect(hears({ at: 1 })).toBe(false);
+  expect(hears(undefined)).toBe(false);
+  expect(isSessionMark(mark())).toBe(true);
+  expect(isSessionMark(mark({ alive: false }))).toBe(true);
+  expect(isSessionMark({ at: 1 })).toBe(false);
+  expect(isSessionMark(undefined)).toBe(false);
+});
+
+/** One upgrade request: the session rides a cookie, the Origin must match. */
+const roomReq = (session: string | null, origin: string | null): Request => {
+  const headers = new Headers();
+
+  if (session !== null) {
+    headers.set("cookie", `studio_session=${JSON.stringify(session)}`);
+  }
+
+  if (origin !== null) {
+    headers.set("origin", origin);
+  }
+
+  return new Request("http://localhost:5250/studio/live", { headers });
+};
+
+const studioOrigin = "http://localhost:5250";
+
+/** Two accounts, two projects, one allowlist: Ada's room and Bo's. */
+const seedRoom = async (accounts: string): Promise<{ env: StudioEnv; store: FakeStore }> => {
+  const store = fakeStore();
+  const now = Date.now();
+
+  await store.insertSession({
+    accountId: "a1",
+    createdAt: now,
+    displayName: "Ada",
+    expiresAt: now + 3_600_000,
+    idHash: await hashId("s1"),
+  });
+  await store.insertSession({
+    accountId: "b9",
+    createdAt: now,
+    displayName: "Bo",
+    expiresAt: now + 3_600_000,
+    idHash: await hashId("s2"),
+  });
+  await store.insertProject({
+    accountId: "a1",
+    createdAt: now,
+    id: "p1",
+    name: "P1",
+    updatedAt: now,
+  });
+  await store.insertProject({
+    accountId: "b9",
+    createdAt: now,
+    id: "p2",
+    name: "P2",
+    updatedAt: now,
+  });
+
+  return { env: { STUDIO_ACCOUNTS: accounts }, store };
+};
+
+test("the upgrade admits only the project's own signed-in owner", async () => {
+  const { env, store } = await seedRoom("a1");
+
+  // Browsers always send an Origin; its absence on a socket open refuses.
+  const noOrigin = await authorizeRoom(store, env, roomReq("s1", null), "p1");
+
+  expect("refusal" in noOrigin).toBe(true);
+
+  const foreignOrigin = await authorizeRoom(store, env, roomReq("s1", "https://evil.test"), "p1");
+
+  expect("refusal" in foreignOrigin).toBe(true);
+
+  const noSession = await authorizeRoom(store, env, roomReq(null, studioOrigin), "p1");
+
+  expect("refusal" in noSession).toBe(true);
+
+  const allowed = await authorizeRoom(store, env, roomReq("s1", studioOrigin), "p1");
+
+  expect("grant" in allowed).toBe(true);
+
+  if ("grant" in allowed) {
+    expect(allowed.grant.accountId).toBe("a1");
+    expect(allowed.grant.displayName).toBe("Ada");
+
+    // The room trusts only the upgrade's stamp: the proof re-reads the
+    // session while the socket is used, and another account's project
+    // answers exactly like an unknown one.
+    const reproved = await proveRoomSession(store, env, allowed.grant.idHash, "p1");
+
+    expect(reproved?.accountId).toBe("a1");
+    expect(await proveRoomSession(store, env, allowed.grant.idHash, "p2")).toBe(null);
+    expect(await proveRoomSession(store, env, allowed.grant.idHash, "nope")).toBe(null);
+  }
+
+  // Bo's session is valid but not allowed: his own room refuses too.
+  const stranger = await authorizeRoom(store, env, roomReq("s2", studioOrigin), "p2");
+
+  expect("refusal" in stranger).toBe(true);
+
+  // An expired session is gone: the proof answers null.
+  const idHash = await hashId("s1");
+  const session = store.sessions.get(idHash);
+
+  if (session !== undefined) {
+    store.sessions.set(idHash, { ...session, expiresAt: Date.now() - 1 });
+  }
+
+  expect(await proveRoomSession(store, env, idHash, "p1")).toBe(null);
+});
+
+test("a removed account loses the room with its next heartbeat", async () => {
+  const seeded = await seedRoom("a1");
+
+  const first = await authorizeRoom(seeded.store, seeded.env, roomReq("s1", studioOrigin), "p1");
+
+  expect("grant" in first).toBe(true);
+
+  // STUDIO_ACCOUNTS changes without a new sign-in: the check runs on
+  // every authorization, so removing the id locks the room at once.
+  const locked: StudioEnv = { STUDIO_ACCOUNTS: "" };
+  const second = await authorizeRoom(seeded.store, locked, roomReq("s1", studioOrigin), "p1");
+
+  expect("refusal" in second).toBe(true);
+
+  if ("refusal" in second) {
+    expect(second.refusal.status).toBe(401);
+  }
+});
+
+test("a dead database is a 503, never a sign-out", async () => {
+  const { env, store } = await seedRoom("a1");
+
+  const down: FakeStore = {
+    ...store,
+    projectById: () => Promise.reject(new Error("d1 down")),
+  };
+
+  const answered = await authorizeRoom(down, env, roomReq("s1", studioOrigin), "p1");
+
+  expect("refusal" in answered).toBe(true);
+
+  if ("refusal" in answered) {
+    expect(answered.refusal.status).toBe(503);
+  }
 });
 
 test("the rate limiter bursts, then throttles, then refills", () => {
@@ -153,6 +290,7 @@ test("a resend that holds nothing new makes no version and tells nobody else", a
       new ConnectionRates(),
       "p",
       "tab",
+      "Ada",
       { type: "sync.update", update: beat },
       sender,
     );
@@ -303,31 +441,6 @@ test("an agent edit that stops parsing is refused", async () => {
   expect(codeProject.file("a.tsx")).toBe("export default 1\n");
 });
 
-test("project tokens are random and stable", async () => {
-  const backing = new Map<string, StoredValue>();
-
-  const keys: KeyStore = {
-    delete: (key) => {
-      backing.delete(key);
-
-      return Promise.resolve();
-    },
-    get: (key) => Promise.resolve(backing.get(key) ?? null),
-    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
-    put: (key, value) => {
-      backing.set(key, value);
-
-      return Promise.resolve();
-    },
-  };
-
-  const first = await studioToken(keys);
-  const second = await studioToken(keys);
-
-  expect(first).toBe(second);
-  expect(first.length).toBeGreaterThan(16);
-});
-
 /** One JSON request body for the cap probes below. */
 const jsonRequest = (text: string, headers?: Record<string, string>): Request =>
   new Request("http://localhost/studio/mcp/p", {
@@ -407,10 +520,19 @@ test("the project budget throttles many sockets as one room", () => {
   expect(idle.size).toBe(1);
 });
 
-test("only the current generation hears the audience", async () => {
+const liveMark = (name: string): SessionMark => ({
+  accountId: "a1",
+  alive: true,
+  downSince: null,
+  idHash: "h1",
+  lastCheck: 1,
+  name,
+});
+
+test("only live session sockets hear the audience", async () => {
   const heard: string[] = [];
 
-  const peer = (id: string, state: ConnectionMark | undefined, dead = false): AudiencePeer => ({
+  const peer = (id: string, state: SessionMark | undefined, dead = false): AudiencePeer => ({
     close: () => {
       // Nothing closes mid-announce in these unit tests.
     },
@@ -435,92 +557,25 @@ test("only the current generation hears the audience", async () => {
     version: 1,
   };
 
-  // Generation 7: the current socket and a dead one hear; the old
-  // generation, the never-authed and the stateless do not, and the dead
-  // socket's failure never reaches anyone else.
+  // Live sockets hear, even a dead send that the harness drops; a cut-off
+  // mark and the mark-less do not, and the dead socket's failure never
+  // reaches anyone else.
   await announce(
     [
-      peer("current", { authGen: 7 }),
-      peer("dead", { authGen: 7 }, true),
-      peer("old", { authGen: 6 }),
-      peer("pending", { at: Date.now(), ip: "" }),
-      peer("stateless", undefined),
+      peer("current", liveMark("Ada")),
+      peer("dead", liveMark("Bo"), true),
+      peer("cut", { ...liveMark("Cy"), alive: false }),
+      peer("pending", undefined),
     ],
     update,
-    7,
   );
 
   expect(heard).toEqual(["current"]);
 
   // Excluding one connection spares exactly it.
-  await announce([peer("a", { authGen: 7 }), peer("b", { authGen: 7 })], update, 7, "a");
+  await announce([peer("a", liveMark("Ada")), peer("b", liveMark("Bo"))], update, "a");
 
   expect(heard).toEqual(["current", "b"]);
-
-  // Marks: current hears, older does not, pending never does.
-  expect(hears({ authGen: 7 }, 7)).toBe(true);
-  expect(hears({ authGen: 6 }, 7)).toBe(false);
-  expect(hears({ at: 1, ip: "" }, 7)).toBe(false);
-  expect(hears(undefined, 7)).toBe(false);
-  expect(everAuthed({ authGen: 6 })).toBe(true);
-  expect(everAuthed({ at: 1, ip: "" })).toBe(false);
-  expect(isPendingMark({ at: 1, ip: "x" })).toBe(true);
-  expect(isPendingMark({ at: 1, ip: "x", authGen: 7 })).toBe(false);
-  expect(isPendingMark(undefined)).toBe(false);
-});
-
-test("stale pending sockets sweep past the deadline", () => {
-  const closed: string[] = [];
-
-  const peer = (id: string, state: ConnectionMark | undefined): AudiencePeer => ({
-    close: () => {
-      closed.push(id);
-    },
-    id,
-    send: () => Promise.resolve(),
-    state,
-  });
-
-  sweepPending(
-    [
-      peer("overdue", { at: 1000, ip: "" }),
-      peer("fresh", { at: 9999, ip: "" }),
-      peer("authed", { authGen: 3 }),
-    ],
-    9999 + AUTH_TIMEOUT_MS - 1,
-  );
-
-  expect(closed).toEqual(["overdue"]);
-
-  // Nothing overdue: nobody closes.
-  closed.length = 0;
-  sweepPending([peer("fresh", { at: 9999, ip: "" })], 9999);
-
-  expect(closed).toEqual([]);
-});
-
-/** A socket that never sends or closes: counting needs only its mark. */
-const quietPeer = (id: string, state: ConnectionMark | undefined): AudiencePeer => ({
-  close: () => {
-    // Counting never closes: the socket list is only read.
-  },
-  id,
-  send: () => Promise.resolve(),
-  state,
-});
-
-test("pending counts come from the live sockets", () => {
-  const counted = countPending([
-    quietPeer("a", { at: 1, ip: "x" }),
-    quietPeer("b", { at: 2, ip: "x" }),
-    quietPeer("c", { at: 3, ip: "y" }),
-    quietPeer("authed", { authGen: 9 }),
-    quietPeer("stateless", undefined),
-  ]);
-
-  expect(counted.total).toBe(3);
-  expect(counted.byIp.get("x")).toBe(2);
-  expect(counted.byIp.get("y")).toBe(1);
 });
 
 test("project data never leaves through a raw room broadcast", async () => {
@@ -533,47 +588,6 @@ test("project data never leaves through a raw room broadcast", async () => {
 
   expect(source).not.toMatch(/\.room\.broadcast/u);
   expect(source).toMatch(/announce\(/u);
-});
-
-test("rotating the token replaces it at once", async () => {
-  const backing = new Map<string, StoredValue>();
-
-  const keys: KeyStore = {
-    delete: (key) => {
-      backing.delete(key);
-
-      return Promise.resolve();
-    },
-    get: (key) => Promise.resolve(backing.get(key) ?? null),
-    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
-    put: (key, value) => {
-      backing.set(key, value);
-
-      return Promise.resolve();
-    },
-  };
-
-  const first = await studioToken(keys);
-
-  // No rotation yet: generation zero, and old rooms need no migration.
-  expect(await tokenGeneration(keys)).toBe(0);
-  expect(hears({ authGen: 0 }, 0)).toBe(true);
-  expect(await studioToken(keys)).toBe(first);
-
-  const rotated = await rotateStudioToken(keys);
-  expect(rotated).not.toBe(first);
-  expect(await studioToken(keys)).toBe(rotated);
-  expect(confirmAuth(first, await studioToken(keys))).toBe(false);
-  expect(confirmAuth(rotated, await studioToken(keys))).toBe(true);
-
-  // The generation bumps once per rotation: marks from before stop
-  // hearing, whatever the sockets themselves do.
-  expect(await tokenGeneration(keys)).toBe(1);
-  expect(hears({ authGen: 0 }, 1)).toBe(false);
-  expect(hears({ authGen: 1 }, 1)).toBe(true);
-  await rotateStudioToken(keys);
-  expect(await tokenGeneration(keys)).toBe(2);
-  expect(hears({ authGen: 1 }, 2)).toBe(false);
 });
 
 test("two projects sharing one storage never meet", async () => {
@@ -704,6 +718,7 @@ test("the room admits the token, applies updates and tracks presence", async () 
     rates,
     "room",
     "c1",
+    "Ada",
     // A tab that claims to be the agent: the claim must not reach anyone.
     parseClient(forged),
     room.sender,
@@ -722,6 +737,7 @@ test("the room admits the token, applies updates and tracks presence", async () 
     rates,
     "room",
     "c1",
+    "Ada",
     parseClient({
       selection: { artboard: "a" },
       type: "presence.set",
@@ -736,10 +752,10 @@ test("the room admits the token, applies updates and tracks presence", async () 
   const project = await pool.project("room");
   expect(project.listPresence().length).toBe(1);
 
-  // Authorship is stamped by the room, in arrival order: a claimed name
-  // never reaches the document.
-  expect(project.listPresence()[0]?.presence.author).toBe("editor-1");
-  expect(project.listPresence()[0]?.presence.author).not.toBe("a");
+  // Authorship is stamped by the room from the session, never claimed:
+  // the claim "agent" never reaches the document.
+  expect(project.listPresence()[0]?.presence.author).toBe("Ada");
+  expect(project.listPresence()[0]?.presence.author).not.toBe("agent");
 
   // A forged author on the wire is dropped by the schema, not the room.
   // SAFETY: the probe forges a field the schema never declares; the cast only names the hostile input.
@@ -769,8 +785,8 @@ test("screenshots come only from the asked tab, once, as real PNGs", async () =>
   const project = await pool.project("shots");
   const sent: { connection: string; id: string }[] = [];
 
-  project.setPresence("c1", { at: Date.now(), selection: null, shots: true });
-  project.setPresence("c2", { at: Date.now(), selection: null, shots: true });
+  project.setPresence("c1", "Ada", { at: Date.now(), selection: null, shots: true });
+  project.setPresence("c2", "Bo", { at: Date.now(), selection: null, shots: true });
 
   const asked = project.requestShot((connection, message) => {
     sent.push({ connection, id: message.id });
@@ -834,6 +850,7 @@ test("a refused update answers state and spares the document", async () => {
         rates,
         "safe",
         "evil",
+        "Mallory",
         parseClient({ type: "sync.update", update }),
         room.sender,
       ),
@@ -847,6 +864,7 @@ test("a refused update answers state and spares the document", async () => {
     rates,
     "safe",
     "evil",
+    "Mallory",
     { type: "sync.update", update: `x${"y".repeat(600_000)}` },
     room.sender,
   );
@@ -874,6 +892,7 @@ test("a refused update answers state and spares the document", async () => {
     rates,
     "safe",
     "evil",
+    "Mallory",
     parseClient({
       type: "sync.update",
       update: encodeUpdate(Y.encodeStateAsUpdate(continuedCopy, continuedBefore)),
@@ -969,15 +988,13 @@ test("the protocol rejects garbage with a reason", () => {
   expect(() => decodeUpdate("!!!")).toThrow();
 });
 
-const mcpNet = (pool: LivePool, token: string): McpNet => ({
-  createFile: (_name, call) => pool.agentCreate("mcp", call).then(stripUpdate),
-  editCanvas: (_name, call) => pool.agentCanvas("mcp", call).then(stripUpdate),
-  editText: (_name, call) => pool.agentText("mcp", call).then(stripUpdate),
-  // oxlint-disable-next-line no-empty-function -- the harness has no sockets to send to.
-  sendTo: () => {},
+const mcpNet = (pool: LivePool): McpNet => ({
+  createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
+  editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
+  editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
   shot: () => Promise.resolve({ png: null, provider: "" }),
-  state: async () => {
-    const project = await pool.project("mcp");
+  state: async (name) => {
+    const project = await pool.project(name);
     const { canvas, files, version } = project.snapshot();
 
     return {
@@ -987,7 +1004,8 @@ const mcpNet = (pool: LivePool, token: string): McpNet => ({
       version,
     };
   },
-  token: () => Promise.resolve(token),
+  listProjects: () => Promise.resolve([{ id: "mcp", name: "MCP", updatedAt: 0 }]),
+  createProject: (name) => Promise.resolve({ id: "mcp", name, updatedAt: 0 }),
 });
 
 const stripUpdate = <T extends { update: string | null }>(result: T): Omit<T, "update"> => {
@@ -1019,11 +1037,10 @@ const decodeMcp = Schema.decodeUnknownSync(McpText);
 
 const callTool = async (
   net: McpNet,
-  token: string,
   name: string,
   toolArgs: JsonValue,
 ): Promise<{ status: number; text: string; error: boolean }> => {
-  const { json, status } = await handleMcp(net, "mcp", `Bearer ${token}`, rpc(name, toolArgs));
+  const { json, status } = await handleMcp(net, rpc(name, toolArgs));
 
   const decoded = decodeMcp(json);
   const [first] = decoded.result.content;
@@ -1037,41 +1054,43 @@ const callTool = async (
 
 test("the MCP endpoint edits exactly, refuses safely, and retries idempotently", async () => {
   const pool = poolOn(new MemoryStore());
-  // Bearer tokens are alphanumeric: no dashes, or the route 401s.
-  const token = "mcptoken123";
-  const net = mcpNet(pool, token);
+  const net = mcpNet(pool);
 
-  const created = await callTool(net, token, "edit_artboard", {
+  const created = await callTool(net, "edit_artboard", {
     create: "export default function A() { return <main><h1>Hi</h1></main>; }",
     file: "a.tsx",
+    project: "mcp",
   });
 
   expect(created.error).toBe(false);
   expect(created.text).toContain("created a.tsx");
 
-  const added = await callTool(net, token, "update_canvas", {
+  const added = await callTool(net, "update_canvas", {
     ops: [{ file: "a.tsx", height: 400, id: "a", name: "A", op: "add", width: 600 }],
+    project: "mcp",
   });
 
   expect(added.error).toBe(false);
 
-  const canvas = await callTool(net, token, "get_canvas", {});
+  const canvas = await callTool(net, "get_canvas", { project: "mcp" });
   expect(canvas.text).toContain('"a"');
 
   // Display names hold any printable characters: the room shares the
   // client's validator, so colons pass here and are sanitized only where
   // a name becomes a file name.
-  const renamed = await callTool(net, token, "update_canvas", {
+  const renamed = await callTool(net, "update_canvas", {
     ops: [{ id: "a", name: "Poster: launch/day one", op: "rename" }],
+    project: "mcp",
   });
 
   expect(renamed.error).toBe(false);
 
-  const renamedCanvas = await callTool(net, token, "get_canvas", {});
+  const renamedCanvas = await callTool(net, "get_canvas", { project: "mcp" });
   expect(renamedCanvas.text).toContain("Poster: launch/day one");
 
-  const pricingRead = await callTool(net, token, "read_artboard", {
+  const pricingRead = await callTool(net, "read_artboard", {
     artboard: "a",
+    project: "mcp",
   });
 
   // SAFETY: read_artboard answers {source, version} by its tool contract.
@@ -1083,20 +1102,22 @@ test("the MCP endpoint edits exactly, refuses safely, and retries idempotently",
   expect(read.source).toContain("<h1>Hi</h1>");
 
   // A mismatch refuses with the closest current text.
-  const miss = await callTool(net, token, "edit_artboard", {
+  const miss = await callTool(net, "edit_artboard", {
     artboard: "a",
     new: "Bye",
     old: "no such headline anywhere",
+    project: "mcp",
   });
 
   expect(miss.error).toBe(true);
   expect(miss.text).toContain("closest");
 
   // An edit that stops parsing refuses and the project stays as it was.
-  const broken = await callTool(net, token, "edit_artboard", {
+  const broken = await callTool(net, "edit_artboard", {
     artboard: "a",
     new: "export default ((",
     old: "export default function A() { return <main><h1>Hi</h1></main>; }",
+    project: "mcp",
   });
 
   expect(broken.error).toBe(true);
@@ -1106,18 +1127,20 @@ test("the MCP endpoint edits exactly, refuses safely, and retries idempotently",
   // The same attempt answers from memory instead of applying twice.
   const attempt = "retry-1";
 
-  const first = await callTool(net, token, "edit_artboard", {
+  const first = await callTool(net, "edit_artboard", {
     artboard: "a",
     attempt,
     new: "<h1>Hey</h1>",
     old: "<h1>Hi</h1>",
+    project: "mcp",
   });
 
-  const second = await callTool(net, token, "edit_artboard", {
+  const second = await callTool(net, "edit_artboard", {
     artboard: "a",
     attempt,
     new: "<h1>Hey</h1>",
     old: "<h1>Hi</h1>",
+    project: "mcp",
   });
 
   // The retry replays instead of applying twice: same version, empty update
@@ -1127,60 +1150,65 @@ test("the MCP endpoint edits exactly, refuses safely, and retries idempotently",
 
   // The same attempt with different arguments is a different call: both
   // apply instead of the second wearing the first call's answer.
-  const other = await callTool(net, token, "edit_artboard", {
+  const other = await callTool(net, "edit_artboard", {
     artboard: "a",
     attempt,
     new: "<h1>Hey again</h1>",
     old: "<h1>Hey</h1>",
+    project: "mcp",
   });
 
   expect(other.error).toBe(false);
   expect(other.text).not.toBe(first.text);
 
   // Canvas ops are atomic: the bad op refuses the whole batch.
-  const badBatch = await callTool(net, token, "update_canvas", {
+  const badBatch = await callTool(net, "update_canvas", {
     ops: [
       { id: "a", op: "move", x: 5, y: 5 },
       { id: "ghost", op: "move", x: 1, y: 1 },
     ],
+    project: "mcp",
   });
 
   expect(badBatch.error).toBe(true);
 
-  const moved = await callTool(net, token, "update_canvas", {
+  const moved = await callTool(net, "update_canvas", {
     ops: [{ id: "a", op: "move", x: 50, y: 60 }],
+    project: "mcp",
   });
 
   expect(moved.error).toBe(false);
   expect(moved.text).toContain("update");
 
   // No tab open: the screenshot says so instead of failing.
-  const shot = await callTool(net, token, "screenshot", {});
+  const shot = await callTool(net, "screenshot", { project: "mcp" });
   expect(shot.text).toContain("No editor tab");
 
-  // A wrong token is refused.
-  const denied = await handleMcp(net, "mcp", "Bearer wrong", rpc("get_canvas", {}));
+  // A call without its project is refused: the name is required.
+  const denied = await callTool(net, "get_canvas", {});
 
-  expect(denied.status).toBe(401);
+  expect(denied.error).toBe(true);
+  expect(denied.text).toContain("project");
 });
 
 test("the MCP endpoint caps its string arguments at decode", async () => {
   const pool = poolOn(new MemoryStore());
-  const token = "captest123";
-  const net = mcpNet(pool, token);
+  const net = mcpNet(pool);
 
   // A replacement past the file bound refuses at the schema, before the
   // room ever sees it: the answer names the tool contract, not the room.
-  const huge = await callTool(net, token, "edit_artboard", {
+  const huge = await callTool(net, "edit_artboard", {
     create: "x".repeat(300_000),
     file: "big.tsx",
+    project: "mcp",
   });
 
   expect(huge.error).toBe(true);
   expect(huge.text).toContain("edit_artboard needs");
 
-  const longId = await callTool(net, token, "read_artboard", {
+  const longId = await callTool(net, "read_artboard", {
     artboard: "a".repeat(200),
+    project: "mcp",
   });
 
   expect(longId.error).toBe(true);
@@ -1190,17 +1218,15 @@ test("the MCP endpoint caps its string arguments at decode", async () => {
 test("the screenshot names whose tab it looked through", async () => {
   const pool = poolOn(new MemoryStore());
   const seen = await pool.project("shot-attr");
-  seen.setPresence("c1", { at: Date.now(), selection: null, shots: true });
+  seen.setPresence("c1", "Ada", { at: Date.now(), selection: null, shots: true });
 
   const png1x1 =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
 
   const named: McpNet = {
-    createFile: (_name, call) => pool.agentCreate("shot-attr", call).then(stripUpdate),
-    editCanvas: (_name, call) => pool.agentCanvas("shot-attr", call).then(stripUpdate),
-    editText: (_name, call) => pool.agentText("shot-attr", call).then(stripUpdate),
-    // oxlint-disable-next-line no-empty-function -- the attribution probe never sends to a socket.
-    sendTo: () => {},
+    createFile: (name, call) => pool.agentCreate(name, call).then(stripUpdate),
+    editCanvas: (name, call) => pool.agentCanvas(name, call).then(stripUpdate),
+    editText: (name, call) => pool.agentText(name, call).then(stripUpdate),
     shot: () => Promise.resolve({ png: png1x1, provider: "c1" }),
     state: () => {
       const { canvas, files, version } = seen.snapshot();
@@ -1212,21 +1238,17 @@ test("the screenshot names whose tab it looked through", async () => {
         version,
       });
     },
-    token: () => Promise.resolve("shotattr1"),
+    listProjects: () => Promise.resolve([]),
+    createProject: (name) => Promise.resolve({ id: "shot-attr", name, updatedAt: 0 }),
   };
 
-  const { json, status } = await handleMcp(
-    named,
-    "shot-attr",
-    "Bearer shotattr1",
-    rpc("screenshot", {}),
-  );
+  const { json, status } = await handleMcp(named, rpc("screenshot", { project: "shot-attr" }));
 
   expect(status).toBe(200);
 
   const decoded = decodeMcp(json);
   const [first] = decoded.result.content;
-  expect(first?.text).toContain("editor-1");
+  expect(first?.text).toContain("Ada");
 });
 
 test("snapshots keep the document and survive an interrupted rewrite", async () => {
@@ -1347,8 +1369,6 @@ test("a delete made while offline reaches the server on reconnect", async () => 
     const client = new StudioClient(
       "ws://sim",
       "c0",
-      "token",
-      "a",
       {},
       { heartbeatMs: 60_000, retryDelay: () => 0 },
     );
@@ -1409,8 +1429,6 @@ test("a delete lost on a dying socket reaches the server after reconnect", async
     const client = new StudioClient(
       "ws://sim",
       "c0",
-      "token",
-      "a",
       {},
       { heartbeatMs: 60_000, retryDelay: () => 0 },
     );
@@ -1471,14 +1489,7 @@ test("a delete refused by the update budget reaches the server without retyping"
       text: "keep this\nremove me\n",
     });
 
-    const client = new StudioClient(
-      "ws://sim",
-      "c0",
-      "token",
-      "a",
-      {},
-      { heartbeatMs: 0, retryDelay: () => 0 },
-    );
+    const client = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
     client.connect();
     await sim.pump(6);
@@ -1591,14 +1602,7 @@ test("an offline client syncs what the socket swallowed", async () => {
       text: "start\n",
     });
 
-    const client = new StudioClient(
-      "ws://sim",
-      "c0",
-      "token",
-      "a",
-      {},
-      { heartbeatMs: 0, retryDelay: () => 0 },
-    );
+    const client = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
     client.connect();
     await sim.pump(6);
@@ -1625,7 +1629,7 @@ test("100 parallel screenshots share one provider round trip", async () => {
   const project = await pool.project("burst");
   const sent: { connection: string; id: string }[] = [];
 
-  project.setPresence("c1", { at: Date.now(), selection: null, shots: true });
+  project.setPresence("c1", "Ada", { at: Date.now(), selection: null, shots: true });
 
   // A real 1x1 transparent PNG, as in the shot test above.
   const png1x1 =
@@ -1671,23 +1675,9 @@ test("200 quick text edits never show the author older text and converge on a se
       text: "start\n",
     });
 
-    const author = new StudioClient(
-      "ws://sim",
-      "c0",
-      "token",
-      "a",
-      {},
-      { heartbeatMs: 0, retryDelay: () => 0 },
-    );
+    const author = new StudioClient("ws://sim", "c0", {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
-    const other = new StudioClient(
-      "ws://sim",
-      "c1",
-      "token",
-      "b",
-      {},
-      { heartbeatMs: 0, retryDelay: () => 0 },
-    );
+    const other = new StudioClient("ws://sim", "c1", {}, { heartbeatMs: 0, retryDelay: () => 0 });
 
     author.connect();
     other.connect();

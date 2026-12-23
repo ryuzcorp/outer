@@ -77,10 +77,6 @@ const answer = async (request: IncomingMessage) => {
   const form = new URLSearchParams(body);
 
   switch (request.url) {
-    case "/oauth/register": {
-      return { client_id: "client-1" };
-    }
-
     case "/oauth/token": {
       recorded.grants.push(form.get("grant_type") ?? "");
       const renewed = form.get("grant_type") === "refresh_token";
@@ -163,7 +159,6 @@ const cookiesOf = (response: Response): string =>
 const signedIn = (accessToken = "access", expiresIn = 3_600_000): string =>
   writeCookie(contextFor("/"), "session", {
     accessToken,
-    clientId: "client-1",
     expiresAt: Date.now() + expiresIn,
     refreshToken: "refresh-1",
   });
@@ -175,7 +170,7 @@ test("signing in, using, renewing and leaving an account", async () => {
 
   expect(page.origin + page.pathname).toBe(`${outerAddress}/oauth/authorize`);
   expect(query).toMatchObject({
-    client_id: "client-1",
+    client_id: `${EDITOR}/oauth/client.json`,
     code_challenge_method: "S256",
     redirect_uri: `${EDITOR}/outer/callback`,
     resource: `${outerAddress}/mcp`,
@@ -239,7 +234,6 @@ test.each(["state=other", "state=STATE&iss=https://evil.test", "code="])(
 test("without a session, or with one Outer no longer accepts, it asks to connect", async () => {
   const expired = writeCookie(contextFor("/"), "session", {
     accessToken: "access",
-    clientId: "client-1",
     expiresAt: 0,
     refreshToken: "revoked",
   });

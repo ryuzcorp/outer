@@ -28,7 +28,6 @@ import { artboardsForFiles, readManifest } from "areia/live";
 import type { FileContent, ProjectFiles } from "areia/project";
 import { readElements, readTracks } from "areia/source";
 import type { SourceElement, Track } from "areia/source";
-import { Schema } from "effect";
 import { atom } from "ilha";
 
 export interface StudioFile {
@@ -55,69 +54,6 @@ const outlineOf = (files: ProjectFiles): StudioFile[] =>
       return [{ elements: [], file: path, tracks: [] }];
     }
   });
-
-/** The provisioning answer, carrying the project's bearer token. */
-const TokenBody = Schema.Struct({ token: Schema.String });
-
-/** Provision (or open) a live project: the dev entry mints its token. */
-const provision = async (name: string): Promise<string | null> => {
-  // SAFETY: import.meta.env is untyped in the worker; the value is either a
-  // baked-in string or undefined, and both are handled below.
-  const setup = import.meta.env.VITE_STUDIO_SETUP_TOKEN as string | undefined;
-
-  const headers = new Headers({ "content-type": "application/json" });
-
-  if (setup !== undefined && setup !== "") {
-    headers.set("x-setup-token", setup);
-  }
-
-  try {
-    const response = await fetch("/studio/projects", {
-      body: JSON.stringify({ name }),
-      headers,
-      method: "POST",
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    // decodeUnknownSync throws on any other shape, and the catch below
-    // answers null for all of them.
-    return Schema.decodeUnknownSync(TokenBody)(await response.json()).token;
-  } catch {
-    return null;
-  }
-};
-
-/** The token rides the fragment, never a server log: move it aside at once. */
-const takeFragmentKey = (name: string): string | null => {
-  const { hash } = window.location;
-
-  if (!hash.startsWith("#key=")) {
-    return null;
-  }
-
-  const key = hash.slice("#key=".length);
-
-  try {
-    window.sessionStorage.setItem(`studio.key.${name}`, key);
-  } catch {
-    return null;
-  }
-
-  window.history.replaceState(null, "", window.location.pathname + window.location.search);
-
-  return key;
-};
-
-const storedKey = (name: string): string | null => {
-  try {
-    return window.sessionStorage.getItem(`studio.key.${name}`);
-  } catch {
-    return null;
-  }
-};
 
 const dataUrl = (path: string, content: FileContent): string => {
   if (!(content instanceof Uint8Array)) {
@@ -320,7 +256,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     }
 
     if (project === null) {
-      const local = new StudioClient("", "", "", "editor-1", {
+      const local = new StudioClient("", "", {
         onRemote: (files) => {
           hear(files);
         },
@@ -340,102 +276,55 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     const name = project;
     starting = true;
 
-    void (async () => {
-      // A build without a baked-in setup token is production: /p/<name>
-      // 404s at the route, so the live path is unreachable. Say so, and
-      // keep the key handling below out of the bundle entirely: the
-      // import.meta.env comparison folds at build time, and with no other
-      // caller the fragment reader shakes out.
-      if (
-        import.meta.env.VITE_STUDIO_SETUP_TOKEN === undefined ||
-        import.meta.env.VITE_STUDIO_SETUP_TOKEN === ""
-      ) {
-        starting = false;
+    // The session cookie rides along on its own; the upgrade either proves
+    // it or refuses it, so there is nothing to mint, store or fragment.
+    // A close before the first open means the session is gone: after a
+    // few, say so instead of reconnecting forever.
+    let misses = 0;
 
-        state.set({
-          ...state(),
-          note: "This live project needs its key: open it from a development build.",
-        });
-
-        return;
-      }
-
-      const seen = takeFragmentKey(name) ?? storedKey(name);
-      let token = seen;
-
-      if (token === null) {
-        token = await provision(name);
-
-        if (token === null) {
-          starting = false;
-
-          state.set({
-            ...state(),
-            note: "This live project needs its key: open it from a development build.",
-          });
-
-          return;
-        }
-
-        try {
-          window.sessionStorage.setItem(`studio.key.${name}`, token);
-        } catch {
-          // A private window forgets the key on reload; the socket below
-          // still connects, and a reload asks again.
-        }
-      }
-
-      // Closes before the first open: the key is missing, stale or the
-      // project never provisioned. After a few, say so instead of
-      // reconnecting forever.
-      let misses = 0;
-
-      const live = new StudioClient(
-        `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/studio/live`,
-        name,
-        token,
-        "editor-1",
-        {
-          onError: (reason) => {
-            state.set({ ...state(), note: reason });
-          },
-          onPresence: (entries) => {
-            present.set(entries);
-          },
-          onRemote: (files) => {
-            hear(files);
-          },
-          onStatus: (status) => {
-            if (status === "open") {
-              opened.set(true);
-              refresh();
-            } else if (status !== "closed") {
-              if (!opened()) {
-                misses += 1;
-              }
-
-              let note = "Connecting to the live project";
-
-              if (opened()) {
-                note = "Reconnecting, your changes are kept";
-              } else if (misses > 2) {
-                note = "The live key was refused. Reopen it with a fresh key in the address.";
-              }
-
-              state.set({ ...state(), note });
-            }
-          },
-          onVersion: () => {
-            refresh();
-          },
+    const live = new StudioClient(
+      `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/studio/live`,
+      name,
+      {
+        onError: (reason) => {
+          state.set({ ...state(), note: reason });
         },
-      );
+        onPresence: (entries) => {
+          present.set(entries);
+        },
+        onRemote: (files) => {
+          hear(files);
+        },
+        onStatus: (status) => {
+          if (status === "open") {
+            opened.set(true);
+            refresh();
+          } else if (status !== "closed") {
+            if (!opened()) {
+              misses += 1;
+            }
 
-      client = live;
-      live.setChecker(checkFile);
-      refresh();
-      live.connect();
-    })();
+            let note = "Connecting to the live project";
+
+            if (opened()) {
+              note = "Reconnecting, your changes are kept";
+            } else if (misses > 2) {
+              note = "The session was refused. Sign in again and reopen the project.";
+            }
+
+            state.set({ ...state(), note });
+          }
+        },
+        onVersion: () => {
+          refresh();
+        },
+      },
+    );
+
+    client = live;
+    live.setChecker(checkFile);
+    refresh();
+    live.connect();
   };
 
   return {

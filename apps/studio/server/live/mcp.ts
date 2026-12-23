@@ -4,7 +4,6 @@ import { resolveImport } from "areia/project";
 import { Schema } from "effect";
 import type * as JsonSchema from "effect/JsonSchema";
 
-import { bearerToken, tokensEqual } from "./auth.ts";
 import { MAX_FILE_SIZE } from "./limits.ts";
 import { cappedText } from "areia/live";
 
@@ -42,14 +41,19 @@ export interface McpState {
 }
 
 /**
- * What the tools need from the server. The proof harness answers from its
- * pool; the production route answers through the room's actions.
+ * What the tools need from the server. The caller is already proved; every
+ * project named here belongs to them, and anything else answers unknown.
+ * The proof harness answers from its pool; the production route answers
+ * through the room's actions.
  */
 export interface McpNet {
-  /**
-   * The document, canvas and presence of the project. When the project was
-   * never provisioned the token below is null and no call reaches this.
-   */
+  /** The caller's projects, newest change last. */
+  readonly listProjects: () => Promise<readonly { id: string; name: string; updatedAt: number }[]>;
+  /** Create a project and seed its room once. */
+  readonly createProject: (
+    name: string,
+  ) => Promise<{ id: string; name: string; updatedAt: number }>;
+  /** The document, canvas and presence of one of the caller's projects. */
   readonly state: (name: string) => Promise<McpState>;
   /** An exact agent replacement against the current text. */
   readonly editText: (
@@ -66,20 +70,8 @@ export interface McpNet {
     name: string,
     call: { key: string; ops: readonly CanvasOp[] },
   ) => Promise<{ version: number; text: string }>;
-  /** Send a screenshot request to a single live connection. */
-  readonly sendTo: (
-    name: string,
-    connection: string,
-    message: { type: "shot.request"; id: string },
-  ) => void;
   /** One screenshot round trip: whose tab answered, and its PNG if real. */
   readonly shot: (name: string) => Promise<{ png: string | null; provider: string }>;
-  /**
-   * The token the project expects, or null when the project was never
-   * provisioned. Null answers exactly like a wrong token and creates
-   * nothing: the endpoint never mints on read.
-   */
-  readonly token: (name: string) => Promise<string | null>;
 }
 
 interface ToolDef {
@@ -110,10 +102,15 @@ const schemaJson = (schema: Schema.Top): JsonSchema.JsonSchema =>
     target: "draft-2020-12",
   });
 
+const ProjectArg = cappedText(128).annotate({
+  description: "The project id from list_projects.",
+});
+
 const ReadArtboardArgs = Schema.Struct({
   artboard: cappedText(128).annotate({
     description: "The artboard id from get_canvas.",
   }),
+  project: ProjectArg,
 });
 
 const AttemptSchema = cappedText(128).annotate({
@@ -134,6 +131,7 @@ const EditCreateArgs = Schema.Struct({
   file: cappedText(256).annotate({
     description: "Project-relative file path for the new file.",
   }),
+  project: ProjectArg,
 });
 
 const EditReplaceArgs = Schema.Struct({
@@ -155,6 +153,7 @@ const EditReplaceArgs = Schema.Struct({
     description:
       "The exact current text to replace. Must occur exactly once; empty old appends at the end.",
   }),
+  project: ProjectArg,
 });
 
 const EditArgs = Schema.Union([EditCreateArgs, EditReplaceArgs]);
@@ -222,15 +221,45 @@ const CanvasOpSchema = Schema.Union([AddOp, MoveOp, ResizeOp, RenameOp, RemoveOp
 
 const UpdateCanvasArgs = Schema.Struct({
   ops: Schema.Array(CanvasOpSchema),
+  project: ProjectArg,
+});
+
+const ProjectArgs = Schema.Struct({
+  project: ProjectArg,
 });
 
 const NoArgs = Schema.Struct({});
 
+const CreateProjectArgs = Schema.Struct({
+  name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80)).annotate({
+    description: "The new project's name, 1 to 80 characters.",
+  }),
+});
+
 export const MCP_TOOLS: ToolDef[] = [
   {
     annotations: { openWorldHint: false, readOnlyHint: true },
-    description: `${ARTBOARD_LEAD}Show the whole canvas: every artboard with its position, size, page address or video length, the links between artboards, and what the person has selected right now. Start here before any other call. ${DATA_NOTE}`,
+    description:
+      "List your Studio projects: every id with its name and last change. Start here before any other call, then pass the id as `project` to the canvas tools.",
     inputSchema: schemaJson(NoArgs),
+    name: "list_projects",
+  },
+  {
+    annotations: {
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+      readOnlyHint: false,
+    },
+    description:
+      "Create a Studio project and seed its canvas, answering its id for the canvas tools. At most 100 projects per account.",
+    inputSchema: schemaJson(CreateProjectArgs),
+    name: "create_project",
+  },
+  {
+    annotations: { openWorldHint: false, readOnlyHint: true },
+    description: `${ARTBOARD_LEAD}Show the whole canvas: every artboard with its position, size, page address or video length, the links between artboards, and what the person has selected right now. Start here before any other call. ${DATA_NOTE}`,
+    inputSchema: schemaJson(ProjectArgs),
     name: "get_canvas",
   },
   {
@@ -264,7 +293,7 @@ export const MCP_TOOLS: ToolDef[] = [
   {
     annotations: { openWorldHint: false, readOnlyHint: true },
     description: `${ARTBOARD_LEAD}See the canvas through the person's open editor tab, as a PNG. Needs an editor tab open on this project; when none is open the call says so instead of failing. Screenshots are for checking your work after edits, not for reading source: read_artboard is exact, pixels are not.`,
-    inputSchema: schemaJson(NoArgs),
+    inputSchema: schemaJson(ProjectArgs),
     name: "screenshot",
   },
 ];
@@ -287,6 +316,52 @@ const ToolsCallParams = Schema.Struct({
 
 const decodeEnvelope = Schema.decodeUnknownSync(RpcEnvelope);
 const decodeToolsCall = Schema.decodeUnknownSync(ToolsCallParams);
+const decodeCreateProject = Schema.decodeUnknownSync(CreateProjectArgs);
+
+const ProjectRef = Schema.Struct({ project: cappedText(128) });
+const decodeProjectRef = Schema.decodeUnknownSync(ProjectRef);
+
+/** Whose project a canvas call names; anything else answers unknown. */
+const projectOf = (args: JsonValue | undefined): string => {
+  try {
+    return decodeProjectRef(args).project;
+  } catch {
+    throw new Error("a project id is required");
+  }
+};
+
+const listProjects = async (net: McpNet): Promise<McpResult> => {
+  const projects = await net.listProjects();
+
+  return textResult(
+    projectContent(
+      JSON.stringify(
+        projects.map((project) => ({
+          id: project.id,
+          name: project.name,
+          updatedAt: project.updatedAt,
+        })),
+        null,
+        2,
+      ),
+    ),
+  );
+};
+
+const createProjectTool = async (net: McpNet, args: JsonValue | undefined): Promise<McpResult> => {
+  let name: string;
+
+  try {
+    ({ name } = decodeCreateProject(args));
+  } catch {
+    throw new Error("a name of 1 to 80 characters is required");
+  }
+
+  const project = await net.createProject(name);
+
+  return textResult(`created project ${project.id} (${project.name})`);
+};
+
 const decodeReadArtboard = Schema.decodeUnknownSync(ReadArtboardArgs);
 const decodeEdit = Schema.decodeUnknownSync(EditArgs);
 const decodeUpdateCanvas = Schema.decodeUnknownSync(UpdateCanvasArgs);
@@ -364,29 +439,12 @@ export const closestText = (current: string, old: string): string => {
   return lines.slice(Math.max(0, at - 12), at + 13).join("\n");
 };
 
-/** Handle one MCP-over-HTTP call for `name`, already routed by project. */
-export const handleMcp = async (
-  net: McpNet,
-  name: string,
-  auth: string | null,
-  body: JsonValue,
-): Promise<RpcOk> => {
-  // A never-provisioned name answers exactly like a wrong token, and
-  // creates nothing: the token read never mints, and no call runs past it.
-  let expected: string | null;
-
-  try {
-    expected = await net.token(name);
-  } catch {
-    expected = null;
-  }
-
-  const have = bearerToken(auth);
-
-  if (expected === null || have === null || !tokensEqual(have, expected)) {
-    return fail(401, "a per-project bearer token is required", null);
-  }
-
+/**
+ * Handle one MCP-over-HTTP call for an already proved caller. The route
+ * verified the bearer token and the per-account rate limit; every canvas
+ * tool below names its project, and anything else answers unknown.
+ */
+export const handleMcp = (net: McpNet, body: JsonValue): Promise<RpcOk> | RpcOk => {
   let envelope: Schema.Schema.Type<typeof RpcEnvelope>;
 
   try {
@@ -425,7 +483,7 @@ export const handleMcp = async (
     }
 
     case "tools/call": {
-      return toolsCall(net, name, envelope.id ?? null, envelope.params ?? {});
+      return toolsCall(net, envelope.id ?? null, envelope.params ?? {});
     }
 
     default: {
@@ -436,7 +494,6 @@ export const handleMcp = async (
 
 const toolsCall = async (
   net: McpNet,
-  name: string,
   id: JsonRpcId,
   params: JsonValue | undefined,
 ): Promise<RpcOk> => {
@@ -454,24 +511,32 @@ const toolsCall = async (
 
   const answer = (): Promise<McpResult> => {
     switch (call.name) {
+      case "list_projects": {
+        return listProjects(net);
+      }
+
+      case "create_project": {
+        return createProjectTool(net, call.arguments);
+      }
+
       case "get_canvas": {
-        return getCanvas(net, name);
+        return getCanvas(net, projectOf(call.arguments));
       }
 
       case "read_artboard": {
-        return readArtboard(net, name, call.arguments);
+        return readArtboard(net, projectOf(call.arguments), call.arguments);
       }
 
       case "edit_artboard": {
-        return editArtboard(net, name, call.arguments);
+        return editArtboard(net, projectOf(call.arguments), call.arguments);
       }
 
       case "update_canvas": {
-        return updateCanvas(net, name, call.arguments);
+        return updateCanvas(net, projectOf(call.arguments), call.arguments);
       }
 
       case "screenshot": {
-        return screenshot(net, name);
+        return screenshot(net, projectOf(call.arguments));
       }
 
       default: {

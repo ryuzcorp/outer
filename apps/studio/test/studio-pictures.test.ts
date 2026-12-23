@@ -67,7 +67,7 @@ test("a hundred artboards picture their visible set within six seconds, twenty l
   // A warmup: the first load of a fresh profile also parses the editor
   // bundle, which the pool cannot picture through. The twenty measured
   // loads below each start from navigation all the same.
-  await page.goto(`${app.url}/?copies=70`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=70`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () =>
@@ -88,7 +88,7 @@ test("a hundred artboards picture their visible set within six seconds, twenty l
 
     await page.setViewportSize(size);
     const started = Date.now();
-    await page.goto(`${app.url}/?copies=70`, { waitUntil: "load" });
+    await page.goto(`${app.url}/sample?copies=70`, { waitUntil: "load" });
     await page.waitForSelector("[data-studio]");
 
     // Theme switch and zoom mid-loading: the pool keeps photographing
@@ -133,7 +133,7 @@ test("a hundred artboards picture their visible set within six seconds, twenty l
 
 test("a looping artboard and a throwing one show their error while the rest picture", async () => {
   await page.setViewportSize({ height: 1080, width: 1920 });
-  await page.goto(`${app.url}/?copies=70`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=70`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
 
   const poison = (file: string, attack: string): Promise<boolean> =>
@@ -210,7 +210,7 @@ test("a looping artboard and a throwing one show their error while the rest pict
 test("a tab hidden during loading finishes when shown again", async () => {
   problems.length = 0;
   await page.setViewportSize({ height: 1080, width: 1920 });
-  await page.goto(`${app.url}/?copies=70`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=70`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
 
   await page.evaluate(() => {
@@ -248,7 +248,7 @@ test("a tab hidden during loading finishes when shown again", async () => {
 
 test("the pool falls silent once every artboard has its picture", async () => {
   await page.setViewportSize({ height: 1080, width: 1920 });
-  await page.goto(`${app.url}/?copies=0`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=0`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
 
   // Zoomed in, far artboards are kept at a lower scale than near ones.

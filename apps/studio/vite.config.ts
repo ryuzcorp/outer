@@ -1,4 +1,4 @@
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { cp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { voidIlha } from "@ilha/void/plugin";
@@ -25,24 +25,39 @@ const celloConfig = (): Plugin => ({
         assets,
         compatibility_date,
         compatibility_flags,
+        d1_databases,
         durable_objects,
         main,
         migrations,
         name,
+        vars,
       } = JSON.parse(await readFile(path.join(dist, "ssr/wrangler.json"), "utf-8"));
 
       const config = {
         assets: { ...assets, directory: "client", run_worker_first: true },
         compatibility_date,
         compatibility_flags,
+        // Cello binds D1 by `database_name` (falling back from a missing
+        // `database_id`) and reads `*.sql` from each entry's
+        // `migrations_dir`; `cello d1 migrations apply` runs them.
+        ...(d1_databases === undefined ? null : { d1_databases }),
         durable_objects,
         main: `ssr/${main}`,
         migrations,
         name,
-        vars: {},
+        // Worker vars (OUTER_URL, STUDIO_ACCOUNTS) reach the worker and
+        // the live room through `context.env`; the operator sets them.
+        ...(vars === undefined ? null : { vars }),
       };
 
       await writeFile(path.join(dist, "wrangler.json"), `${JSON.stringify(config, null, 2)}\n`);
+
+      // Cello resolves `migrations_dir` against the deployed wrangler, so
+      // the deploy root carries the migrations: `cello d1 migrations
+      // apply` runs them from beside this file.
+      await cp(path.join(root, "db/migrations"), path.join(dist, "db/migrations"), {
+        recursive: true,
+      });
     },
     order: "post",
   },

@@ -1,66 +1,62 @@
-/** Signing in to Outer: OAuth 2.1 with PKCE and a self-registered client. */
-import { Effect, Option, Schema } from "effect";
+/** The publish connection to Outer: OAuth 2.1 with PKCE and our client document. */
+import { Effect, Option } from "effect";
 
 import { OUTER_CHANNEL } from "../editor/outer/channel.ts";
-import { fetchJson, outerUrl, signedOut } from "./http.ts";
-import type { OuterError, RouteContext } from "./http.ts";
+import { OuterError, signedOut } from "./http.ts";
+import type { RouteContext } from "./http.ts";
+import { authorizeUrl, clientIdFor, outerUrl as outerOrigin, tradeTokens } from "./oauth-client.ts";
 import { readCookie, writeCookie } from "./session.ts";
 import type { Session } from "./session.ts";
 
-const base64Url = (bytes: Uint8Array<ArrayBuffer>): string =>
-  btoa(String.fromCodePoint(...bytes))
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "");
+const base64Url = (bytes: Uint8Array): string => {
+  let binary = "";
+
+  for (const byte of bytes) {
+    binary += String.fromCodePoint(byte);
+  }
+
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+};
 
 const randomText = (): string => base64Url(crypto.getRandomValues(new Uint8Array(32)));
 
 const callbackUrl = ({ req }: RouteContext): string => new URL("/outer/callback", req.raw.url).href;
 
-const TokenAnswer = Schema.Struct({
-  access_token: Schema.String,
-  expires_in: Schema.Number,
-  refresh_token: Schema.String,
-});
-
 const requestTokens = (
   context: RouteContext,
-  clientId: string,
   grant: Record<string, string>,
 ): Effect.Effect<Session, OuterError> =>
-  fetchJson(
-    `${outerUrl(context)}/oauth/token`,
-    {
-      body: new URLSearchParams({ client_id: clientId, ...grant }),
-      method: "POST",
+  Effect.tryPromise({
+    catch: () => new OuterError({ message: "Outer is not reachable right now.", status: 502 }),
+    try: async () => {
+      const tokens = await tradeTokens(outerOrigin(context.env), {
+        client_id: clientIdFor(context.req.raw),
+        ...grant,
+      });
+
+      if (tokens === null || tokens.refreshToken === null) {
+        throw new Error("Outer refused the grant.");
+      }
+
+      return {
+        accessToken: tokens.accessToken,
+        expiresAt: Date.now() + tokens.expiresInMs,
+        refreshToken: tokens.refreshToken,
+      };
     },
-    TokenAnswer,
-  ).pipe(
-    Effect.map((answer) => ({
-      accessToken: answer.access_token,
-      clientId,
-      expiresAt: Date.now() + answer.expires_in * 1000,
-      refreshToken: answer.refresh_token,
-    })),
+  }).pipe(
+    Effect.mapError((error) =>
+      error instanceof OuterError
+        ? error
+        : new OuterError({ message: "Outer refused the grant.", status: 401 }),
+    ),
   );
 
 /** Send the popup to Outer's sign-in page. */
 export const startSignIn = (context: RouteContext): Effect.Effect<Response, OuterError> =>
   Effect.gen(function* steps() {
-    const { client_id: clientId } = yield* fetchJson(
-      `${outerUrl(context)}/oauth/register`,
-      {
-        body: JSON.stringify({
-          client_name: "Areia",
-          redirect_uris: [callbackUrl(context)],
-          token_endpoint_auth_method: "none",
-        }),
-        headers: { "Content-Type": "application/json" },
-        method: "POST",
-      },
-      Schema.Struct({ client_id: Schema.String }),
-    );
-
+    const outer = outerOrigin(context.env);
+    const clientId = clientIdFor(context.req.raw);
     const state = randomText();
     const verifier = randomText();
 
@@ -68,25 +64,21 @@ export const startSignIn = (context: RouteContext): Effect.Effect<Response, Oute
       crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)),
     );
 
-    const query = new URLSearchParams({
-      client_id: clientId,
-      code_challenge: base64Url(new Uint8Array(digest)),
-      code_challenge_method: "S256",
-      redirect_uri: callbackUrl(context),
-      resource: `${outerUrl(context)}/mcp`,
-      response_type: "code",
+    const challenge = base64Url(new Uint8Array(digest));
+
+    const location = authorizeUrl(outer, {
+      challenge,
+      clientId,
+      redirectUri: callbackUrl(context),
+      resource: `${outer}/mcp`,
       scope: "apps offline_access",
       state,
     });
 
     return new Response(null, {
       headers: {
-        Location: `${outerUrl(context)}/oauth/authorize?${query}`,
-        "Set-Cookie": writeCookie(context, "login", {
-          clientId,
-          state,
-          verifier,
-        }),
+        Location: location,
+        "Set-Cookie": writeCookie(context, "login", { state, verifier }),
       },
       status: 302,
     });
@@ -97,7 +89,7 @@ export const popupPage = (message: string, cookies: string[]): Response => {
   const nonce = randomText();
 
   const response = new Response(
-    `<!doctype html><title>Areia</title><p>${message}</p>
+    `<!doctype html><title>Outer Studio</title><p>${message}</p>
 <script nonce="${nonce}">
   new BroadcastChannel("${OUTER_CHANNEL}").postMessage("");
   close();
@@ -129,12 +121,12 @@ export const finishSignIn = (context: RouteContext): Effect.Effect<Response> =>
       !login ||
       !code ||
       query.get("state") !== login.state ||
-      query.get("iss") !== outerUrl(context)
+      query.get("iss") !== outerOrigin(context.env)
     ) {
       return yield* signedOut();
     }
 
-    const session = yield* requestTokens(context, login.clientId, {
+    const session = yield* requestTokens(context, {
       code,
       code_verifier: login.verifier,
       grant_type: "authorization_code",
@@ -173,7 +165,7 @@ export const currentSession = (
       return { session };
     }
 
-    const renewed = yield* requestTokens(context, session.clientId, {
+    const renewed = yield* requestTokens(context, {
       grant_type: "refresh_token",
       refresh_token: session.refreshToken,
     }).pipe(Effect.mapError(signedOut));
@@ -191,7 +183,7 @@ export const signOut = (context: RouteContext): Effect.Effect<Response> =>
 
     for (const token of session ? [session.refreshToken, session.accessToken] : []) {
       yield* Effect.tryPromise(() =>
-        fetch(`${outerUrl(context)}/oauth/revoke`, {
+        fetch(`${outerOrigin(context.env)}/oauth/revoke`, {
           body: new URLSearchParams({ token }),
           method: "POST",
         }),

@@ -27,7 +27,7 @@ afterAll(async () => {
 });
 
 const load = async (copies: number): Promise<void> => {
-  await page.goto(`${app.url}/?copies=${copies}`, { waitUntil: "networkidle" });
+  await page.goto(`${app.url}/sample?copies=${copies}`, { waitUntil: "networkidle" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
@@ -42,7 +42,7 @@ test("thirty artboards show every picture in under five seconds", async () => {
   // whole visible set lands in about a second. Five seconds is the generous
   // ceiling: a regression to per-picture compositor waits fails it loudly.
   const started = Date.now();
-  await page.goto(`${app.url}/?copies=0`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=0`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () =>
@@ -568,7 +568,7 @@ test("a burst of edits lands under CPU throttling", async () => {
 test("the hidden snapshot frame never shows through the UI", async () => {
   /* oxlint-disable eslint/no-await-in-loop -- one settle per theme; the compares are the point. */
   for (const theme of ["light", "dark"]) {
-    await page.goto(`${app.url}/?copies=0${theme === "dark" ? "&theme=dark" : ""}`, {
+    await page.goto(`${app.url}/sample?copies=0${theme === "dark" ? "&theme=dark" : ""}`, {
       waitUntil: "networkidle",
     });
     await page.waitForSelector("[data-studio]");

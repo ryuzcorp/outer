@@ -334,8 +334,6 @@ export class LiveProject {
    * share it instead of sending another `shot.request` to the provider.
    */
   private shotFlight: Promise<ShotAnswer> | null = null;
-  private readonly authors = new Map<string, string>();
-  private authorSeq = 0;
   /** Byte length per file, so limits need no full walk per update. */
   private readonly sizes = new Map<string, number>();
   private totalBytes = 0;
@@ -645,25 +643,6 @@ export class LiveProject {
     return answer;
   }
 
-  /**
-   * The room's neutral name for a connection, assigned in arrival order.
-   * Presence authorship is never a client claim: whoever asks wears the
-   * name the room hands out, until sign-in replaces it with an account.
-   */
-  authorFor(connection: string): string {
-    const known = this.authors.get(connection);
-
-    if (known !== undefined) {
-      return known;
-    }
-
-    this.authorSeq += 1;
-    const author = `editor-${this.authorSeq}`;
-    this.authors.set(connection, author);
-
-    return author;
-  }
-
   listPresence(): { connection: string; presence: Presence }[] {
     this.sweepPresence();
     const now = Date.now();
@@ -690,18 +669,18 @@ export class LiveProject {
     return live;
   }
 
-  setPresence(connection: string, presence: Omit<Presence, "author">): void {
+  /**
+   * Presence authorship is never a client claim: the caller passes the
+   * display name the room proved for this session, and the room stamps it.
+   */
+  setPresence(connection: string, author: string, presence: Omit<Presence, "author">): void {
     this.sweepPresence();
-    this.presence.set(connection, {
-      ...presence,
-      author: this.authorFor(connection),
-    });
+    this.presence.set(connection, { ...presence, author });
   }
 
   dropPresence(connection: string): Presence | null {
     const had = this.presence.get(connection) ?? null;
     this.presence.delete(connection);
-    this.authors.delete(connection);
 
     return had;
   }
@@ -723,7 +702,6 @@ export class LiveProject {
     for (const [connection, presence] of this.presence) {
       if (now - presence.at >= PRESENCE_TTL_MS) {
         this.presence.delete(connection);
-        this.authors.delete(connection);
       }
     }
   }

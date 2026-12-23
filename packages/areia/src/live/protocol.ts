@@ -33,16 +33,6 @@ const SyncVector = Schema.Struct({
   type: Schema.Literal("sync.sv"),
 });
 
-/**
- * The first message of every socket: the project's bearer token. The
- * socket opens without a token in its address, and nothing is sent or
- * applied before this message is accepted.
- */
-const ClientAuth = Schema.Struct({
-  token: cappedText(128),
-  type: Schema.Literal("auth"),
-});
-
 /** An edit from a tab. It cannot name an origin: only the room can. */
 const ClientUpdate = Schema.Struct({
   type: Schema.Literal("sync.update"),
@@ -75,13 +65,7 @@ const ClientShot = Schema.Struct({
   type: Schema.Literal("shot.result"),
 });
 
-const ClientMessageSchema = Schema.Union([
-  ClientAuth,
-  SyncVector,
-  ClientUpdate,
-  ClientPresence,
-  ClientShot,
-]);
+const ClientMessageSchema = Schema.Union([SyncVector, ClientUpdate, ClientPresence, ClientShot]);
 
 const Presence = Schema.Struct({
   at: Schema.Number,

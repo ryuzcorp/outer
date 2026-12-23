@@ -4,5 +4,5 @@
     "types": ["vite/client", "node"]
   },
   "include": ["editor", "pages", "test", "../../packages/areia/src/**/*.d.ts"],
-  "exclude": ["pages/*.server.ts", "test/outer.test.ts"]
+  "exclude": ["pages/**/*.server.ts", "test/outer.test.ts"]
 }

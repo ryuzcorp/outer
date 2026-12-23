@@ -1,6 +1,5 @@
 import { Schema } from "effect";
 
-import { createToken } from "./auth.ts";
 import { MAX_IDEMPOTENT_ANSWERS, MAX_STORE_VALUE_CHARS, SNAPSHOT_EVERY } from "./limits.ts";
 import type { ProjectStore, StoredAnswer, StoredDocument } from "./store.ts";
 
@@ -307,96 +306,15 @@ export class DurableStore implements ProjectStore {
 }
 
 /**
- * One stored value carries the token beside its generation: a single read
- * sees both together, a single write replaces both together, so a rotation
- * landing between two reads can never strand a socket on a mixed pair.
+ * Wipe one project's storage: every key its store touches. True when keys
+ * existed, so deleting again after an interrupted deletion still finishes
+ * the cleanup but a stranger naming an unknown project learns nothing
+ * beyond the 404 the route already answers.
  */
-const AuthSchema = Schema.Struct({
-  gen: Schema.Number,
-  token: Schema.String,
-});
+export const destroyProjectStorage = async (keys: KeyStore, name: string): Promise<boolean> => {
+  const found = await keys.list(`live:${name}:`);
 
-const decodeAuth = Schema.decodeUnknownSync(AuthSchema);
+  await Promise.all(found.map((key) => keys.delete(key)));
 
-const AUTH_KEY = "live:studio-auth";
-
-/**
- * Null only when the project was never provisioned. A failed read or a
- * broken value throws: taking either for "no token yet" would restart the
- * generation and let revoked sockets hear again.
- */
-const readAuth = async (keys: KeyStore): Promise<{ gen: number; token: string } | null> => {
-  const raw = await keys.get(AUTH_KEY);
-
-  return raw === null ? null : decodeAuth(JSON.parse(decodeStoredText(raw)));
+  return found.length > 0;
 };
-
-/**
- * The token generation beside the token: bumped on every rotation, read on
- * every send. A socket's auth mark carries the generation it authenticated
- * with, so rotation cuts every old socket off at once even when closing it
- * fails, and messages from an old generation are ignored. Zero until the
- * first rotation.
- */
-export const tokenGeneration = async (keys: KeyStore): Promise<number> => {
-  const auth = await readAuth(keys);
-
-  return auth?.gen ?? 0;
-};
-
-/**
- * Replace the project's bearer token at once: the next authentication with
- * the old token fails, the generation bumps so old auth marks stop
- * hearing even when their sockets do not close, and the route closes every
- * open connection so idle sockets cannot linger on it. Returns the new
- * token for its new holders.
- */
-export const rotateStudioToken = async (keys: KeyStore): Promise<string> => {
-  const auth = await readAuth(keys);
-  const token = createToken();
-  await keys.put(AUTH_KEY, JSON.stringify({ gen: (auth?.gen ?? 0) + 1, token }));
-
-  return token;
-};
-
-/**
- * The project's bearer token, created once and kept beside its document.
- * Minting is provisioning: callers that only authenticate must use
- * `peekStudioToken`, which creates nothing for a never-provisioned name.
- */
-export const studioToken = async (keys: KeyStore): Promise<string> => {
-  const auth = await readAuth(keys);
-
-  if (auth !== null) {
-    return auth.token;
-  }
-
-  const token = createToken();
-  await keys.put(AUTH_KEY, JSON.stringify({ gen: 0, token }));
-
-  return token;
-};
-
-/**
- * The project's bearer token without minting: null when the project was
- * never provisioned. Reads only, so an MCP call or socket for an unknown
- * name creates no room state and no token.
- */
-export const peekStudioToken = async (keys: KeyStore): Promise<string | null> => {
-  const auth = await readAuth(keys);
-
-  return auth?.token ?? null;
-};
-
-/**
- * The token and its generation in one read: authenticating paths use this
- * so a rotation landing between two reads can never mark a socket with a
- * mixed pair. Null when never provisioned; a broken value throws like
- * every other auth read, instead of restarting the generation.
- */
-export const peekAuth = (
-  keys: KeyStore,
-): Promise<{
-  gen: number;
-  token: string;
-} | null> => readAuth(keys);

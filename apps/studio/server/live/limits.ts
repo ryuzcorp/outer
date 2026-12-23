@@ -49,23 +49,8 @@ export const MAX_MCP_BODY_BYTES = 1_048_576;
 /** One project setup or rotation body holds at most this many bytes. */
 export const MAX_PROJECT_BODY_BYTES = 4096;
 
-/**
- * Sockets waiting on their first auth message, per project. The count is
- * derived from the live sockets' own persisted state, never from module
- * memory, so an eviction cannot wipe it.
- */
-export const MAX_PENDING_AUTH = 64;
-
-/**
- * Sockets waiting on their first auth message, per address. One machine
- * reconnecting in a loop still authenticates fine (each attempt answers in
- * milliseconds), but a hundred silent sockets from one address never pile
- * up past this. The address rides the connection's own persisted state.
- */
-export const MAX_PENDING_AUTH_PER_IP = 16;
-
-/** An unauthenticated socket closes this many milliseconds after connecting. */
-export const AUTH_TIMEOUT_MS = 5000;
+/** Bad bearer tokens per minute per client address, before the address is refused without asking Outer. */
+export const MAX_MCP_BAD_PER_MINUTE = 30;
 
 /**
  * One WebSocket frame holds at most this many characters: base64 inflates a
@@ -122,6 +107,20 @@ export const PROJECT_TOKEN_BYTES = 4096;
 
 /** Most authenticated connections on one project at once. */
 export const MAX_PROJECT_CONNECTIONS = 300;
+
+/** Most connections one account holds on one project at once. */
+export const MAX_ACCOUNT_CONNECTIONS = 30;
+
+/** A live connection reproves its session this often while it is used. */
+export const SESSION_RECHECK_MS = 60_000;
+
+/**
+ * D1 may be briefly unreachable: while it is, a live connection keeps
+ * hearing and telling, and every message retries the check. Past this
+ * long without a successful recheck, the connection stops hearing and
+ * telling instead of riding a stale session forever.
+ */
+export const SESSION_DOWN_GRACE_MS = 5 * 60_000;
 
 /**
  * A token bucket: bursts pass, a steady flood does not. One per connection,

@@ -1,33 +1,38 @@
-import { execFileSync, execSync, spawn } from "node:child_process";
-import type { ChildProcess } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { stripVTControlCharacters } from "node:util";
+import { createTestApp } from "void/testing";
+import Ws from "ws";
+
+import { startFakeOuter } from "../../../test/fake-outer.ts";
 
 /**
- * Where the proof runs: either a `vp preview` child on a local port, or an
+ * Where the proof runs: a Void test app with a fake Outer, or an
  * external server (Cello, Noite, workerd) named by `--target <url>`.
- * Killing and restarting the external server is a shell hook, for example
- * `docker kill -s KILL <container>` then `docker start <container>`.
+ * Restarting the test app recreates its storage, like a fleet reschedule
+ * onto an empty disk: the worker is back at once, but sessions, projects
+ * and documents are gone, so the proofs sign in again and reseed.
  *
- * Run flags, shared by run.ts, adversarial.ts and agent-job.ts:
- * `--target <url> [--setup-token <tok>] [--kill-cmd <sh>] [--start-cmd <sh>]
- * [--rss-cmd <sh>]`. Without `--target` the harness spawns `vp preview`
- * exactly as before. With `--target`, `--setup-token` must name the token
- * the server's proof build baked in, and the kill checks need `--kill-cmd`
- * (and `--start-cmd` when the harness must bring the server back).
+ * Run flags, shared by run.ts, adversarial.ts, keystroke.ts and
+ * agent-job.ts: `--target <url>` with the session cookie and Outer token
+ * to run as (`--session-cookie`, `--outer-token`), or nothing for the
+ * local fake-Outer run. `--kill-cmd`, `--start-cmd` and `--rss-cmd` shape
+ * the external restarts; `--deploy-cmd` redeploys mid-run.
  */
 
 export interface BackendFlags {
+  readonly deployCmd?: string;
   readonly killCmd?: string;
+  readonly outerToken?: string;
   readonly port: number;
   readonly rssCmd?: string;
-  readonly setupToken?: string;
+  readonly sessionCookie?: string;
   readonly startCmd?: string;
   readonly target?: string;
 }
 
-/** Read the shared flags out of `process.argv`. Local preview port stays. */
+/** Read the shared flags out of `process.argv`. */
 export const backendFlags = (port: number): BackendFlags => {
   const args = process.argv.slice(2);
 
@@ -38,24 +43,29 @@ export const backendFlags = (port: number): BackendFlags => {
   };
 
   return {
+    deployCmd: valueOf("--deploy-cmd"),
     killCmd: valueOf("--kill-cmd"),
+    outerToken: valueOf("--outer-token"),
     port,
     rssCmd: valueOf("--rss-cmd"),
-    setupToken: valueOf("--setup-token") ?? process.env.VITE_STUDIO_SETUP_TOKEN,
+    sessionCookie: valueOf("--session-cookie"),
     startCmd: valueOf("--start-cmd"),
     target: valueOf("--target"),
   };
 };
 
 export interface Backend {
-  /** HTTP origin, no trailing slash. */
+  /** HTTP origin, no trailing slash: re-read after a restart, it moves. */
   readonly base: string;
   /** `host:port` for `ws://` URLs and raw TCP. */
   readonly wsHost: string;
   readonly tcpHost: string;
   readonly tcpPort: number;
   readonly remote: boolean;
-  readonly setupToken: string;
+  /** A session cookie header value for HTTP and socket upgrades. */
+  cookie: () => Promise<string>;
+  /** An Outer bearer token for the MCP endpoint. */
+  outerToken: () => Promise<string>;
   /** SIGKILL-equivalent: the process is dead when this resolves. */
   kill: () => Promise<void>;
   /** Start (again) and wait until the server answers. */
@@ -64,8 +74,8 @@ export interface Backend {
   restart: () => Promise<number>;
   /** Whole-server RSS in KiB, or null when it cannot be measured. */
   rssKb: () => number | null;
-  /** Final cleanup: kills the spawned preview, nothing for a target. */
-  done: () => void;
+  /** Final cleanup. */
+  done: () => Promise<void>;
 }
 
 /** Wait until `GET base/` answers, so a restarted server is really back. */
@@ -92,55 +102,6 @@ const waitReady = async (base: string, deadline: number = Date.now() + 60_000): 
 
 const sh = (cmd: string): void => {
   execSync(cmd, { shell: "/bin/sh", stdio: "ignore", timeout: 120_000 });
-};
-
-/** RSS of a process and every descendant: the `vp` CLI alone is not the server. */
-const treeRssKb = (pid: number | undefined): number | null => {
-  if (pid === undefined) {
-    return null;
-  }
-
-  try {
-    const out = execFileSync("ps", ["-o", "pid=,ppid=,rss=", "-e"], {
-      encoding: "utf-8",
-    });
-
-    const rows = out
-      .split("\n")
-      .map((line) => line.trim().split(/\s+/u).map(Number))
-      .filter(
-        (row): row is [number, number, number] => row.length === 3 && row.every(Number.isFinite),
-      );
-
-    const children = new Map<number, number[]>();
-
-    for (const [child, parent] of rows) {
-      children.set(parent, [...(children.get(parent) ?? []), child]);
-    }
-
-    let total = 0;
-    const queue = [pid];
-    const seen = new Set(queue);
-
-    for (const current of queue) {
-      const row = rows.find(([id]) => id === current);
-
-      if (row !== undefined) {
-        total += row[2];
-      }
-
-      for (const child of children.get(current) ?? []) {
-        if (!seen.has(child)) {
-          seen.add(child);
-          queue.push(child);
-        }
-      }
-    }
-
-    return total;
-  } catch {
-    return null;
-  }
 };
 
 const parseRssKb = (text: string): number | null => {
@@ -186,100 +147,274 @@ const parseRssKb = (text: string): number | null => {
   }
 };
 
-class LocalBackend implements Backend {
-  readonly base: string;
-  readonly remote = false;
-  readonly setupToken: string;
-  readonly tcpHost = "localhost";
-  readonly wsHost: string;
+/**
+ * A browser-tab socket for Node: the `ws` client with the session cookie
+ * and Origin a browser would send, for the StudioClient seam. Events are
+ * real DOM events carrying what the server sent, so the client cannot
+ * tell the facade from a tab.
+ */
+export const authedSocket =
+  (cookie: string, origin: string): ((url: string) => WebSocket) =>
+  (url): WebSocket => {
+    const raw = new Ws(url, { headers: { cookie, origin } });
+    const wrapped = new Map<EventListenerOrEventListenerObject, (...args: unknown[]) => void>();
 
-  private child: ChildProcess | null = null;
-  private readonly port: number;
+    const socket: WebSocket = {
+      // Server-side hibernation hooks from the workers runtime: a proof
+      // client never serves a socket, so these stay inert.
+      accept: (): void => undefined,
+      serializeAttachment: (): void => undefined,
+      deserializeAttachment: (): null => null,
+      addEventListener: (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions,
+      ): void => {
+        const forward = (...args: unknown[]): void => {
+          let event: Event;
 
-  constructor(port: number, setupToken: string | undefined, fallbackToken: string) {
-    this.port = port;
-    this.base = `http://localhost:${port}`;
-    this.wsHost = `localhost:${port}`;
-    this.setupToken = setupToken ?? fallbackToken;
-  }
+          if (type === "message") {
+            const [data] = args;
 
-  get tcpPort(): number {
-    return this.port;
-  }
+            event = new MessageEvent(type, { data: String(data) });
+          } else if (type === "close") {
+            const [code, reason] = args;
 
-  async kill(): Promise<void> {
-    const { child } = this;
+            event = new CloseEvent(type, {
+              // eslint-disable-next-line anti-slop/no-runtime-typeof -- this IS the boundary parse: the ws emitter hands untyped args, and the CloseEvent below is the validated domain value.
+              code: typeof code === "number" ? code : 1005,
+              // eslint-disable-next-line anti-slop/no-runtime-typeof -- this IS the boundary parse: the ws emitter hands untyped args, and the CloseEvent below is the validated domain value.
+              reason: typeof reason === "string" ? reason : "",
+            });
+          } else {
+            event = new Event(type);
+          }
 
-    if (child?.pid === undefined) {
-      return;
-    }
+          if ("handleEvent" in listener) {
+            listener.handleEvent(event);
+          } else {
+            listener.call(socket, event);
+          }
+        };
 
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      // Already gone.
-    }
+        wrapped.set(listener, forward);
+        void options;
 
-    const exited = Promise.withResolvers<undefined>();
-    child.on("exit", () => exited.resolve(undefined));
-    setTimeout(() => exited.resolve(undefined), 5000).unref();
-    await exited.promise;
-    this.child = null;
-  }
-
-  async boot(): Promise<void> {
-    const editorDir = path.join(import.meta.dirname, "..", "..", "..");
-    const gate = Promise.withResolvers<{ child: ChildProcess; url: string }>();
-
-    const child = spawn("node_modules/.bin/vp", ["preview", "--port", String(this.port)], {
-      cwd: editorDir,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      for (const part of stripVTControlCharacters(chunk.toString()).split("\n")) {
-        const url = /http:\/\/localhost:\d+\//u.exec(part)?.[0];
-
-        if (url !== undefined) {
-          gate.resolve({ child, url });
-
-          return;
+        if (type === "open" || type === "message" || type === "close" || type === "error") {
+          raw.on(type, forward);
         }
-      }
-    });
-    child.stderr?.resume();
-    child.on("error", (error) => gate.reject(error));
-    setTimeout(() => gate.reject(new Error("preview never came up")), 60_000).unref();
+      },
+      binaryType: "arraybuffer",
+      bufferedAmount: 0,
+      close: (code?: number, reason?: string): void => {
+        raw.close(code, reason);
+      },
+      CLOSED: 3,
+      CLOSING: 2,
+      CONNECTING: 0,
+      dispatchEvent: (): boolean => true,
+      extensions: "",
+      OPEN: 1,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      onopen: null,
+      protocol: "",
+      get readyState(): 0 | 1 | 2 | 3 {
+        if (raw.readyState === Ws.OPEN) {
+          return 1;
+        }
 
-    const started = await gate.promise;
-    this.child = started.child;
+        if (raw.readyState === Ws.CLOSING) {
+          return 2;
+        }
+
+        if (raw.readyState === Ws.CLOSED) {
+          return 3;
+        }
+
+        return 0;
+      },
+      removeEventListener: (
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | EventListenerOptions,
+      ): void => {
+        const forward = wrapped.get(listener);
+
+        if (forward !== undefined) {
+          wrapped.delete(listener);
+          void options;
+          raw.off(type, forward);
+        }
+      },
+      send: (data: string): void => {
+        raw.send(data);
+      },
+      url,
+    };
+
+    return socket;
+  };
+
+/** Merge the cookies a response sets into the jar, browser-style. */
+const jarOf = (response: Response, jar: string[]): string[] => {
+  const names = new Map(jar.map((cookie) => [cookie.split("=")[0], cookie] as const));
+
+  for (const set of response.headers.getSetCookie()) {
+    names.set(set.split(";")[0]?.split("=")[0] ?? "", set.split(";")[0] ?? "");
   }
 
-  async restart(): Promise<number> {
-    const down = Date.now();
-    await this.kill();
-    await this.boot();
+  return [...names.values()].filter((cookie) => cookie !== "");
+};
 
-    return Date.now() - down;
+const b64url = (bytes: Buffer): string =>
+  bytes.toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+
+/** The signed-in session a backend reuses until the worker restarts. */
+interface SessionJar {
+  cookie: string;
+  url: string;
+}
+
+/** The local backend: a Void test app with OUTER_URL and STUDIO_ACCOUNTS. */
+const testingBackend = async (): Promise<Backend> => {
+  const outer = await startFakeOuter();
+  const editorDir = path.join(import.meta.dirname, "..", "..", "..");
+
+  // A plain production build: the proofs sign in like everyone else.
+  const built = spawnSync("node_modules/.bin/vp", ["build"], {
+    cwd: editorDir,
+    encoding: "utf-8",
+  });
+
+  if (built.status !== 0) {
+    await outer.close();
+    throw new Error(`vp build failed: ${built.stderr.slice(0, 500)}`);
   }
 
-  rssKb(): number | null {
-    return treeRssKb(this.child?.pid);
-  }
+  const app = await createTestApp({
+    root: editorDir,
+    vars: { OUTER_URL: outer.url, STUDIO_ACCOUNTS: "*" },
+  });
 
-  done(): void {
-    if (this.child?.pid !== undefined) {
-      try {
-        process.kill(-this.child.pid, "SIGKILL");
-      } catch {
-        // Already gone.
-      }
+  let jar: SessionJar = { cookie: "", url: "" };
+
+  /** Sign the fake account in through the worker: the session cookie. */
+  const cookie = async (): Promise<string> => {
+    if (jar.url === app.url.href && jar.cookie !== "") {
+      return jar.cookie;
     }
 
-    this.child = null;
-  }
-}
+    let cookies: string[] = [];
+    const start = await app.fetch("/auth/sign-in?next=/", { redirect: "manual" });
+    cookies = jarOf(start, cookies);
+
+    const approval = await fetch(start.headers.get("location") ?? "", { redirect: "manual" });
+
+    const callback = await app.fetch(approval.headers.get("location") ?? "", {
+      headers: { cookie: cookies.join("; ") },
+      redirect: "manual",
+    });
+
+    if (callback.status !== 302) {
+      throw new Error(`sign-in through the fake Outer answered ${callback.status}`);
+    }
+
+    const session = jarOf(callback, cookies).join("; ");
+    jar = { cookie: session, url: app.url.href };
+
+    return session;
+  };
+
+  /** Dance an Outer token for the MCP resource, straight from the fake. */
+  const outerToken = async (): Promise<string> => {
+    const verifier = b64url(randomBytes(32));
+    const challenge = b64url(createHash("sha256").update(verifier).digest());
+    const base = app.url.href.replace(/\/+$/u, "");
+    const redirectUri = "http://127.0.0.1:9/unused";
+
+    const approval = await fetch(
+      `${outer.url}/oauth/authorize?${new URLSearchParams({
+        client_id: `${base}/oauth/client.json`,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        redirect_uri: redirectUri,
+        resource: `${base}/mcp`,
+        response_type: "code",
+        scope: "studio",
+        state: "proof",
+      })}`,
+      { redirect: "manual" },
+    );
+
+    const code = new URL(approval.headers.get("location") ?? "").searchParams.get("code");
+
+    if (code === null) {
+      throw new Error("the fake Outer approved nothing");
+    }
+
+    const traded = await fetch(`${outer.url}/oauth/token`, {
+      body: new URLSearchParams({
+        code,
+        code_verifier: verifier,
+        grant_type: "authorization_code",
+        redirect_uri: redirectUri,
+      }),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      method: "POST",
+    });
+
+    if (!traded.ok) {
+      throw new Error(`the token trade answered ${traded.status}`);
+    }
+
+    // SAFETY: non-2xx trades throw above, and both token endpoints answer `{ access_token }` on success.
+    return ((await traded.json()) as { access_token: string }).access_token;
+  };
+
+  const urlOf = (): URL => new URL(app.url.href);
+
+  return {
+    get base(): string {
+      return app.url.href.replace(/\/+$/u, "");
+    },
+    boot: () => waitReady(app.url.href),
+    cookie,
+    done: async (): Promise<void> => {
+      await app[Symbol.asyncDispose]();
+      await outer.close();
+    },
+    kill: async (): Promise<void> => {
+      // A restart recreates storage, like a fleet reschedule onto an
+      // empty disk: sessions and projects die with the old worker.
+      jar = { cookie: "", url: "" };
+      await app.reset();
+    },
+    get tcpHost(): string {
+      return urlOf().hostname;
+    },
+    get tcpPort(): number {
+      return Number(urlOf().port);
+    },
+    outerToken,
+    remote: false,
+    restart: async (): Promise<number> => {
+      const down = Date.now();
+      await app.reset();
+      jar = { cookie: "", url: "" };
+      await waitReady(app.url.href);
+
+      return Date.now() - down;
+    },
+    rssKb: () => null,
+    get wsHost(): string {
+      const url = urlOf();
+
+      return `${url.hostname}:${url.port}`;
+    },
+  };
+};
 
 /** Default port for a target URL without one. */
 const defaultPortOf = (parsed: URL): number => {
@@ -297,7 +432,8 @@ const defaultPortOf = (parsed: URL): number => {
 /** The --target backend: kill/boot/rss are shell commands or absent. */
 const remoteBackend = (
   target: string,
-  setupToken: string,
+  sessionCookie: string,
+  token: string,
   killCmd: string | undefined,
   startCmd: string | undefined,
   rssCmd: string | undefined,
@@ -361,27 +497,39 @@ const remoteBackend = (
   return {
     base,
     boot,
-    done: (): void => undefined,
+    cookie: () => Promise.resolve(sessionCookie),
+    done: (): Promise<void> => Promise.resolve(),
     kill,
+    outerToken: () => Promise.resolve(token),
     remote: true,
     restart,
     rssKb,
-    setupToken,
     tcpHost: parsed.hostname,
     tcpPort,
     wsHost: `${parsed.hostname}:${tcpPort}`,
   };
 };
 
-/** Build the backend from the shared flags. Local spawns `vp preview`. */
-export const resolveBackend = (flags: BackendFlags, fallbackToken: string): Backend => {
+/**
+ * Build the backend from the shared flags. Local runs the Void test app
+ * with a fake Outer (no flags needed); --target drives a deployed worker
+ * with the session cookie and Outer token to run as.
+ */
+export const resolveBackend = async (flags: BackendFlags): Promise<Backend> => {
   if (flags.target === undefined) {
-    return new LocalBackend(flags.port, flags.setupToken, fallbackToken);
+    return await testingBackend();
   }
 
-  if (flags.setupToken === undefined || flags.setupToken === "") {
-    throw new Error("--target needs --setup-token (or VITE_STUDIO_SETUP_TOKEN)");
+  if (flags.sessionCookie === undefined || flags.outerToken === undefined) {
+    throw new Error("--target needs --session-cookie and --outer-token to run as");
   }
 
-  return remoteBackend(flags.target, flags.setupToken, flags.killCmd, flags.startCmd, flags.rssCmd);
+  return remoteBackend(
+    flags.target,
+    flags.sessionCookie,
+    flags.outerToken,
+    flags.killCmd,
+    flags.startCmd,
+    flags.rssCmd,
+  );
 };

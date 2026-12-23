@@ -29,7 +29,7 @@ beforeAll(async () => {
   browser = await chromium.launch();
   page = await browser.newPage({ viewport: { height: 1080, width: 1920 } });
   page.on("pageerror", (error) => problems.push(error.message));
-  await page.goto(app.url, { waitUntil: "networkidle" });
+  await page.goto(`${app.url}/sample`, { waitUntil: "networkidle" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
@@ -50,7 +50,7 @@ test("loading the sample is not an edit: nothing promotes, reloads or undoes", a
   // the state once. Regression cover: the seed used to arrive as a remote
   // update, promoting the first boards into the live budget (landing,
   // pricing and blog all mounted) and bumping the revision.
-  await page.goto(`${app.url}/?copies=0`, { waitUntil: "load" });
+  await page.goto(`${app.url}/sample?copies=0`, { waitUntil: "load" });
   await page.waitForSelector("[data-studio]");
   await page.waitForFunction(
     () => window.__studio && [...window.__studio.hosts.keys()].length > 0,

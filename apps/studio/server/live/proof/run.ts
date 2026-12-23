@@ -54,7 +54,6 @@ const deployCmd = deployArg === -1 ? undefined : args[deployArg + 1];
 // process, so reusing a name would resync against a previous run's text.
 
 const projectName = `proof-${seed}`;
-const editorDir = path.join(import.meta.dirname, "..", "..", "..");
 const proofDir = path.join(import.meta.dirname);
 
 const round1 = (value: number): number => Math.round(value * 10) / 10;
@@ -71,7 +70,7 @@ const McpText = Schema.Struct({
   }),
 });
 
-const McpToken = Schema.Struct({ name: Schema.String, token: Schema.String });
+const McpId = Schema.Struct({ id: Schema.String });
 
 const McpSource = Schema.Struct({
   source: Schema.String,
@@ -94,7 +93,7 @@ const McpShot = Schema.Struct({
 });
 
 const decodeText = Schema.decodeUnknownSync(McpText);
-const decodeToken = Schema.decodeUnknownSync(McpToken);
+const decodeId = Schema.decodeUnknownSync(McpId);
 const decodeSource = Schema.decodeUnknownSync(McpSource);
 const decodeCanvas = Schema.decodeUnknownSync(McpCanvas);
 const decodeShot = Schema.decodeUnknownSync(McpShot);
@@ -128,29 +127,14 @@ const versionOf = (text: string): number => {
 interface ProofBuild {
   readonly driverBundle: string;
   readonly scratch: string;
-  readonly setupToken: string;
 }
 
-/** Build the worker and the browser driver bundle once per run. */
-const buildProof = async (backend: Backend): Promise<ProofBuild> => {
-  // The build under test is a proof build: bake in a setup token so the
-  // provisioning route answers. Production builds omit it and the route
-  // 404s instead. Against --target the build is already deployed: only the
-  // driver bundles.
-  const { setupToken } = backend;
-
-  if (!backend.remote) {
-    const run = spawnSync("node_modules/.bin/vp", ["build"], {
-      cwd: editorDir,
-      encoding: "utf-8",
-      env: { ...process.env, VITE_STUDIO_SETUP_TOKEN: setupToken },
-    });
-
-    if (run.status !== 0) {
-      throw new Error(`vp build failed: ${run.stderr.slice(0, 500)}`);
-    }
-  }
-
+/**
+ * Bundle the browser driver once per run. The worker build belongs to the
+ * backend: the local test app builds it plain, --target is already
+ * deployed.
+ */
+const buildProof = async (): Promise<ProofBuild> => {
   const scratch = await mkdtemp(path.join(tmpdir(), "studio-proof-"));
 
   // Bundle the page driver for the browser.
@@ -173,23 +157,23 @@ const buildProof = async (backend: Backend): Promise<ProofBuild> => {
 
   const driverBundle = await readFile(path.join(scratch, "driver.js"), "utf-8");
 
-  return { driverBundle, scratch, setupToken };
+  return { driverBundle, scratch };
 };
 
 interface RpcTools {
   readonly rpc: (method: string, params: JsonValue) => Promise<{ status: number; json: unknown }>;
-  readonly tool: (name: string, toolArgs: JsonValue) => Promise<string>;
+  readonly tool: (name: string, toolArgs: Record<string, JsonValue>) => Promise<string>;
 }
 
 /** The MCP client the proof drives: JSON-RPC over HTTP, like an agent. */
-const makeRpc = (base: string, token: string): RpcTools => {
+const makeRpc = (base: string, token: string, project: string): RpcTools => {
   let rpcId = 0;
 
   const rpc = async (
     method: string,
     params: JsonValue,
   ): Promise<{ status: number; json: unknown }> => {
-    const response = await fetch(`${base}/studio/mcp/${projectName}`, {
+    const response = await fetch(`${base}/mcp`, {
       body: JSON.stringify({
         id: (rpcId += 1),
         jsonrpc: "2.0",
@@ -212,38 +196,40 @@ const makeRpc = (base: string, token: string): RpcTools => {
     return { json, status: response.status };
   };
 
-  const tool = async (name: string, toolArgs: JsonValue): Promise<string> =>
-    resultText(await rpc("tools/call", { arguments: toolArgs, name }));
+  const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> =>
+    resultText(await rpc("tools/call", { arguments: { ...toolArgs, project }, name }));
 
   return { rpc, tool };
 };
 
-/** Seed the project through the MCP, like an agent would start it. */
+/** Seed the proof's own files through the MCP, like an agent would start it. */
 const seedProject = async (tool: RpcTools["tool"]): Promise<void> => {
-  // A reused name would resync against a previous run's SQLite state and the
-  // verdict would blame the server for our stale markers: fail fast instead.
+  // A reused name would resync against a previous run's storage and the
+  // verdict would blame the server for our stale markers: fail fast
+  // instead. The project itself arrives seeded; the proof's files must be
+  // new.
   const before = await tool("get_canvas", {});
 
-  if (!before.includes("empty")) {
-    throw new Error("the project already holds artboards: pick a fresh --seed");
+  if (before.includes("proof-pricing")) {
+    throw new Error("the project already holds proof artboards: pick a fresh --seed");
   }
 
   await tool("edit_artboard", {
     create: PRICING,
-    file: "pricing.tsx",
+    file: "proof-pricing.tsx",
     old: "",
   });
   await tool("edit_artboard", {
     create: POSTER,
-    file: "poster.tsx",
+    file: "proof-poster.tsx",
     old: "",
   });
   await tool("update_canvas", {
     ops: [
       {
-        file: "pricing.tsx",
+        file: "proof-pricing.tsx",
         height: 400,
-        id: "pricing",
+        id: "proof-pricing",
         name: "Pricing",
         op: "add",
         path: "/pricing",
@@ -253,9 +239,9 @@ const seedProject = async (tool: RpcTools["tool"]): Promise<void> => {
       },
       {
         duration: 4000,
-        file: "poster.tsx",
+        file: "proof-poster.tsx",
         height: 300,
-        id: "poster",
+        id: "proof-poster",
         name: "Poster",
         op: "add",
         width: 400,
@@ -388,7 +374,7 @@ const mcpTick = async (tool: RpcTools["tool"], state: LoadContext): Promise<void
     ? `Big poster v${(state.posterVersion += 1)}`
     : `Three plans, mark ${(state.plansMark += 1)}.`;
 
-  const file = poster ? "poster.tsx" : "pricing.tsx";
+  const file = poster ? "proof-poster.tsx" : "proof-pricing.tsx";
   const old = poster ? state.posterOld : state.plansOld;
   const sentAt = Date.now();
 
@@ -420,7 +406,10 @@ const mcpTick = async (tool: RpcTools["tool"], state: LoadContext): Promise<void
       try {
         const read = decodeSource(
           projectJson(
-            await tool("read_artboard", poster ? { artboard: "poster" } : { artboard: "pricing" }),
+            await tool(
+              "read_artboard",
+              poster ? { artboard: "proof-poster" } : { artboard: "proof-pricing" },
+            ),
           ),
         );
 
@@ -650,8 +639,16 @@ const quiesce = async (page: Page, tool: RpcTools["tool"], left: number): Promis
 };
 
 const main = async (): Promise<void> => {
-  const backend = resolveBackend(backendFlags(5291), `proof-setup-${seed}`);
-  const { driverBundle, scratch, setupToken } = await buildProof(backend);
+  // The kill mid-run wipes a local test app's storage, so this proof runs
+  // only against a real server that keeps its SQLite: pass --target with
+  // --kill-cmd/--start-cmd, or run the browser suites instead.
+  if (backendFlags(5291).target === undefined) {
+    console.error("run.ts runs only --target: the local test app recreates storage on restart");
+    process.exit(2);
+  }
+
+  const backend = await resolveBackend(backendFlags(5291));
+  const { driverBundle, scratch } = await buildProof();
   await backend.boot();
 
   const { base } = backend;
@@ -661,16 +658,19 @@ const main = async (): Promise<void> => {
       body: JSON.stringify({ name: projectName }),
       headers: {
         "content-type": "application/json",
-        "x-setup-token": setupToken,
+        cookie: await backend.cookie(),
       },
       method: "POST",
     });
 
-    const provisioned: unknown = await provisionResponse.json();
+    if (provisionResponse.status !== 201) {
+      throw new Error(`provisioning answered ${provisionResponse.status}`);
+    }
 
-    const { token } = decodeToken(provisioned);
+    const { id } = decodeId(await provisionResponse.json());
+    const token = await backend.outerToken();
 
-    const { rpc, tool } = makeRpc(base, token);
+    const { rpc, tool } = makeRpc(base, token, id);
 
     await rpc("initialize", {});
     await seedProject(tool);
@@ -685,10 +685,14 @@ const main = async (): Promise<void> => {
     });
     page.on("pageerror", (error) => consoleErrors.push(String(error)));
 
-    // The driver runs inside the worker-served app shell: true same-origin,
-    // exactly like the real editor tab the room's Origin check expects.
+    // The driver page signs in first, so its socket carries the session
+    // cookie; then the bundle runs same-origin, exactly like the real
+    // editor tab the room's Origin check expects.
+    await page.goto(`${base}/auth/sign-in?next=/`);
+    await page.waitForURL(`${base}/`, { timeout: 60_000 });
+
     const wsUrl = `ws://${backend.wsHost}/studio/live`;
-    const query = `mode=load&url=${encodeURIComponent(wsUrl)}&project=${projectName}&token=${encodeURIComponent(token)}`;
+    const query = `mode=load&url=${encodeURIComponent(wsUrl)}&project=${id}`;
 
     await reloadPage(page, base, driverBundle, query, rpc);
 
@@ -709,16 +713,16 @@ const main = async (): Promise<void> => {
 
     const pageState = await quiesce(page, tool, 16);
 
-    const mcpPricing = await tool("read_artboard", { artboard: "pricing" });
-    const mcpPoster = await tool("read_artboard", { artboard: "poster" });
+    const mcpPricing = await tool("read_artboard", { artboard: "proof-pricing" });
+    const mcpPoster = await tool("read_artboard", { artboard: "proof-poster" });
 
     const serverVersion = decodeCanvas(projectJson(await tool("get_canvas", {}))).version;
 
     const sourceOf = (text: string): string => decodeSource(projectJson(text)).source;
 
     const serverFiles = {
-      "poster.tsx": sourceOf(mcpPoster),
-      "pricing.tsx": sourceOf(mcpPricing),
+      "proof-poster.tsx": sourceOf(mcpPoster),
+      "proof-pricing.tsx": sourceOf(mcpPricing),
     };
 
     const pageView = Object.fromEntries(pageState.view);
@@ -728,14 +732,14 @@ const main = async (): Promise<void> => {
     const missingPerson = pageState.acked.filter((entry) => {
       const insert = entry.slice(entry.indexOf(":") + 1);
 
-      return !(serverFiles["pricing.tsx"] ?? "").includes(insert.trim());
+      return !(serverFiles["proof-pricing.tsx"] ?? "").includes(insert.trim());
     });
 
     // Every person marker lands exactly once, in order: each marker's number
     // grows along the file, so no edit was lost, duplicated or misplaced.
-    const markerOrder = [...serverFiles["pricing.tsx"].matchAll(/\/\/ person (?<n>\d+)/gu)].map(
-      (match) => Number(match.groups?.n ?? -1),
-    );
+    const markerOrder = [
+      ...serverFiles["proof-pricing.tsx"].matchAll(/\/\/ person (?<n>\d+)/gu),
+    ].map((match) => Number(match.groups?.n ?? -1));
 
     const orderedMarkers =
       markerOrder.length > 0 &&
@@ -743,7 +747,8 @@ const main = async (): Promise<void> => {
 
     const duplicateMarkers = new Set(markerOrder).size !== markerOrder.length;
 
-    const projectBytes = serverFiles["pricing.tsx"].length + serverFiles["poster.tsx"].length;
+    const projectBytes =
+      serverFiles["proof-pricing.tsx"].length + serverFiles["proof-poster.tsx"].length;
 
     // Chained replacements overwrite each other: only each chain's tip counts.
     const tips = new Map<string, { file: string; insert: string }>();
@@ -754,7 +759,9 @@ const main = async (): Promise<void> => {
 
     const missingMcp = [...tips.values()].filter((entry) => {
       const current =
-        entry.file === "poster.tsx" ? serverFiles["poster.tsx"] : serverFiles["pricing.tsx"];
+        entry.file === "proof-poster.tsx"
+          ? serverFiles["proof-poster.tsx"]
+          : serverFiles["proof-pricing.tsx"];
 
       return !current.includes(entry.insert);
     });
@@ -829,7 +836,7 @@ const main = async (): Promise<void> => {
     await writeFile(`${scratch}/report.json`, `${JSON.stringify(report, null, 2)}\n`);
 
     await browser.close();
-    backend.done();
+    await backend.done();
 
     console.log(JSON.stringify(report, null, 2));
 
@@ -844,7 +851,7 @@ const main = async (): Promise<void> => {
       process.exitCode = 1;
     }
   } finally {
-    backend.done();
+    await backend.done();
   }
 };
 

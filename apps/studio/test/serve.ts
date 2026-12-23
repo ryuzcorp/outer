@@ -130,6 +130,35 @@ export const serve = async (
   throw new Error(`the preview of ${cwd} stopped before it was ready`);
 };
 
+/** The environment a test build runs in, minus dropped keys. */
+const buildEnv = (extraEnv: Record<string, string | undefined>): NodeJS.ProcessEnv => {
+  const dropped = new Set(
+    Object.entries(extraEnv)
+      .filter(([, value]) => value === undefined)
+      .map(([key]) => key),
+  );
+
+  const env: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries({ ...baseEnv, ...extraEnv })) {
+    if (value !== undefined && !dropped.has(key)) {
+      env[key] = value;
+    }
+  }
+
+  return env;
+};
+
+/** Build the app's production worker under the cross-process build lock. */
+export const buildApp = async (
+  cwd: string,
+  extraEnv: Record<string, string | undefined> = {},
+): Promise<void> => {
+  await withBuildLock(cwd, () =>
+    run(path.join(cwd, "node_modules/.bin/vp"), ["build"], cwd, buildEnv(extraEnv)),
+  );
+};
+
 /**
  * Build the Vite+ app in `cwd` and serve the result, like production.
  * `extraEnv` tweaks the build environment: a key set to undefined drops
@@ -140,19 +169,9 @@ export const buildAndServe = async (
   port: number,
   extraEnv: Record<string, string | undefined> = {},
 ): Promise<Served> => {
-  const dropped = new Set(
-    Object.entries(extraEnv)
-      .filter(([, value]) => value === undefined)
-      .map(([key]) => key),
-  );
+  const env = buildEnv(extraEnv);
 
-  const env: NodeJS.ProcessEnv = Object.fromEntries(
-    Object.entries({ ...baseEnv, ...extraEnv }).filter(
-      ([key, value]) => value !== undefined && !dropped.has(key),
-    ),
-  );
-
-  await withBuildLock(cwd, () => run(path.join(cwd, "node_modules/.bin/vp"), ["build"], cwd, env));
+  await buildApp(cwd, extraEnv);
 
   return await serve(cwd, port, env);
 };

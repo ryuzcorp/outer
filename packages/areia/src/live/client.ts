@@ -78,6 +78,12 @@ export interface ClientOptions {
    * set this to 0; production uses fifteen seconds.
    */
   readonly heartbeatMs?: number;
+  /**
+   * Open the socket: the default builds a plain WebSocket, which is all a
+   * browser tab needs (cookies and Origin ride along). Node harnesses pass
+   * a factory that attaches the session cookie and Origin headers.
+   */
+  readonly createWebSocket?: (url: string) => WebSocket;
 }
 
 /** A user callback threw while hearing about an update: log the message. */
@@ -153,27 +159,23 @@ export class StudioClient {
   private readonly events: ClientEvents;
   private readonly url: string;
   private readonly project: string;
-  private readonly token: string;
   private readonly retryDelay: (attempt: number) => number;
   private readonly heartbeatMs: number;
+  private readonly createSocket: (url: string) => WebSocket;
   private heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     url: string,
     project: string,
-    token: string,
-    // The room stamps authorship from the connection: the caller's name is
-    // accepted for API stability and ignored, until sign-in replaces it.
-    _author: string,
     events: ClientEvents = {},
     options: ClientOptions = {},
   ) {
     this.url = url;
     this.project = project;
-    this.token = token;
     this.events = events;
     this.retryDelay = options.retryDelay ?? backoff;
     this.heartbeatMs = options.heartbeatMs ?? 15_000;
+    this.createSocket = options.createWebSocket ?? ((socketUrl) => new WebSocket(socketUrl));
     this.localUndo = new Y.UndoManager(this.doc, {
       trackedOrigins: new Set([this.origin]),
     });
@@ -477,16 +479,15 @@ export class StudioClient {
       return;
     }
 
-    // The token never rides the address: the socket opens bare and the
-    // first message carries it, before vectors, presence or queued edits.
-    const socket = new WebSocket(`${this.url}/${this.project}`);
+    // The session rides the upgrade's cookie, checked before the socket is
+    // accepted: the first message is already sync, never an auth exchange.
+    const socket = this.createSocket(`${this.url}/${this.project}`);
 
     this.socket = socket;
     this.setStatus(this.attempt === 0 ? "connecting" : "retrying");
 
     socket.addEventListener("open", () => {
       this.attempt = 0;
-      this.send({ token: this.token, type: "auth" });
       this.send({ sv: this.codedVector(), type: "sync.sv" });
       this.sendPresence();
       this.flush();
@@ -512,7 +513,7 @@ export class StudioClient {
       }
     });
 
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (event) => {
       if (this.socket !== socket) {
         return;
       }
@@ -520,6 +521,15 @@ export class StudioClient {
       this.socket = null;
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
+
+      // The room is gone for this session (signed out, revoked, deleted):
+      // reconnecting would only knock again, so this close is final.
+      if (event instanceof CloseEvent && event.code === 4001) {
+        this.wanted = false;
+        this.setStatus("closed");
+
+        return;
+      }
 
       if (this.wanted) {
         const delay = this.retryDelay(this.attempt);

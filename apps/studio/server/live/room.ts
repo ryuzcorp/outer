@@ -1,7 +1,6 @@
 import { decodeVector } from "areia/live";
 
-import { originAllowed, tokensEqual } from "./auth.ts";
-import { AUTH_TIMEOUT_MS, MAX_MESSAGE_BYTES, RateLimiter } from "./limits.ts";
+import { MAX_MESSAGE_BYTES, RateLimiter } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
 import type { ClientMessage, ServerMessage } from "areia/live";
 
@@ -18,100 +17,66 @@ export interface AudiencePeer {
 }
 
 /**
- * The mark a connection carries once it authenticates: the token
- * generation it authenticated with. Rotation bumps the generation in
- * storage, so every mark from before the rotation stops hearing at once,
- * even when closing the socket itself fails.
+ * What a connection proved at the upgrade, rechecked while it is used:
+ * whose session it rides, the name to stamp on its caret, when it last
+ * proved alive, and — while D1 is unreachable — when the failures began.
  *
  * The mark lives in the connection's own persisted state (the hibernation
  * attachment Void serializes per socket), never in module memory: an
  * evicted object loses its module state while hibernated sockets stay
- * open, so a security decision cannot live there.
+ * open, so a security decision cannot live there. `alive: false` stops
+ * hearing and telling even when closing the socket itself fails.
  */
-export interface AuthMark {
-  readonly authGen: number;
+export interface SessionMark {
+  readonly accountId: string;
+  readonly alive: boolean;
+  /** Failures began here; the connection dies five minutes later. */
+  readonly downSince: number | null;
+  /** The session's SHA-256, to recheck without trusting the cookie. */
+  readonly idHash: string;
+  /** Last successful recheck, milliseconds. */
+  readonly lastCheck: number;
+  /** The display name the server stamps on this connection's presence. */
+  readonly name: string;
 }
 
-/**
- * A socket that connected but has not authenticated yet: when it arrived
- * and which address it came from, for the unauthenticated caps and the
- * 5 s drop. This also lives in the connection's own persisted state, so
- * the caps and the deadline are derived from the live sockets, never
- * from module maps an eviction would wipe.
- */
-export interface PendingMark {
-  readonly at: number;
-  readonly ip: string;
-}
-
-/**
- * Everything a connection's persisted state may hold: the pending mark it
- * connected with, replaced by the auth mark once it authenticates.
- */
-export type ConnectionMark = AuthMark | PendingMark;
-
-/**
- * Whether this persisted state carries an auth mark: unknown by nature
- * (the runtime hands the state through unparsed), so the check itself is
- * the parsing boundary, as a type guard.
- */
-export const isAuthMark = (state: unknown): state is AuthMark => {
+/** Whether this persisted state carries a session mark, live or dead. */
+export const isSessionMark = (state: unknown): state is SessionMark => {
   if (typeof state !== "object" || state === null) {
     return false;
   }
 
-  // SAFETY: narrowed to a non-null object above; reading one field to test
+  // SAFETY: narrowed to a non-null object above; reading fields to test
   // the mark never reaches past the boundary.
-  return typeof (state as Partial<AuthMark>).authGen === "number";
+  const mark = state as Partial<SessionMark>;
+
+  return (
+    typeof mark.accountId === "string" &&
+    typeof mark.alive === "boolean" &&
+    (typeof mark.downSince === "number" || mark.downSince === null) &&
+    typeof mark.idHash === "string" &&
+    typeof mark.lastCheck === "number" &&
+    typeof mark.name === "string"
+  );
 };
 
-/** Whether this persisted state proves authentication under `generation`. */
-export const hears = (state: unknown, generation: number): state is AuthMark =>
-  isAuthMark(state) && state.authGen === generation;
-
-/** Whether this state ever authenticated, under any generation. */
-export const everAuthed = (state: unknown): state is AuthMark => isAuthMark(state);
-
-/**
- * The sockets that ever authenticated: revocation explains itself and
- * closes only these, so a pending stranger learns nothing — not even that
- * a rotation happened — from the reason it is (or is not) closed with.
- */
-export const authedPeers = <Peer extends AudiencePeer>(peers: Iterable<Peer>): Peer[] =>
-  [...peers].filter((peer) => everAuthed(peer.state));
-
-/** Whether this state still waits on its first auth message. */
-export const isPendingMark = (state: unknown): state is PendingMark => {
-  if (typeof state !== "object" || state === null) {
-    return false;
-  }
-
-  // SAFETY: narrowed to a non-null object above; the fields are read only
-  // to test the pending shape, never trusted past this guard.
-  const mark = state as Partial<PendingMark & AuthMark>;
-
-  if (typeof mark.at !== "number" || typeof mark.ip !== "string") {
-    return false;
-  }
-
-  return typeof mark.authGen !== "number";
-};
+/** Whether this state still hears the room: marked, and not cut off. */
+export const hears = (state: unknown): state is SessionMark => isSessionMark(state) && state.alive;
 
 /**
  * The room's only path for project data to sockets: every sender uses
  * this (browser updates, the agent actions, presence, screenshots, and
  * errors that quote content). A socket hears a message only when its own
- * persisted state proves it authenticated with the current token
- * generation. Raw `ctx.room.broadcast` is never used directly.
+ * persisted state still proves its session. Raw `ctx.room.broadcast` is
+ * never used directly.
  */
 export const announce = async (
   peers: Iterable<AudiencePeer>,
   message: ServerMessage,
-  generation: number,
   exclude?: string,
 ): Promise<void> => {
   const audience = [...peers].filter(
-    (peer) => (exclude === undefined || peer.id !== exclude) && hears(peer.state, generation),
+    (peer) => (exclude === undefined || peer.id !== exclude) && hears(peer.state),
   );
 
   // One slow socket must not stall the audience behind it: every send runs
@@ -125,47 +90,11 @@ export const announce = async (
   );
 };
 
-/**
- * Close sockets that never authenticated past the 5 s deadline. Timers
- * die with an evicted object while hibernated sockets stay open, so every
- * entry point calls this: whatever wakes the object next drops whoever
- * overstayed, even when the object was evicted in between.
- */
-export const sweepPending = (peers: Iterable<AudiencePeer>, now = Date.now()): void => {
-  for (const peer of peers) {
-    if (isPendingMark(peer.state) && now - peer.state.at > AUTH_TIMEOUT_MS) {
-      peer.close(1008, "authenticate first");
-    }
-  }
-};
-
-/** Unauthenticated sockets per project and per address, from live state. */
-export interface PendingCounts {
-  readonly byIp: Map<string, number>;
-  readonly total: number;
-}
-
-export const countPending = (peers: Iterable<AudiencePeer>): PendingCounts => {
-  const byIp = new Map<string, number>();
-  let total = 0;
-
-  for (const peer of peers) {
-    if (!isPendingMark(peer.state)) {
-      continue;
-    }
-
-    total += 1;
-    byIp.set(peer.state.ip, (byIp.get(peer.state.ip) ?? 0) + 1);
-  }
-
-  return { byIp, total };
-};
-
 /** What a room host does with one validated server message. */
 export interface RoomSender {
-  /** Answer this connection, when it still hears the current generation. */
+  /** Answer this connection, when it still hears the room. */
   readonly send: (message: ServerMessage) => void;
-  /** Reach the authenticated audience of the project, with one exception. */
+  /** Reach the session-bound audience of the project, with one exception. */
   readonly broadcast: (message: ServerMessage, exclude?: string) => void;
   /** Refuse or drop this connection. */
   readonly close: (code: number, reason: string) => void;
@@ -221,49 +150,6 @@ export class ConnectionRates {
   }
 }
 
-export interface ConnectQuery {
-  readonly url: string;
-  readonly origin: string | null;
-}
-
-interface Denial {
-  readonly ok: false;
-  readonly reason: string;
-}
-
-const denied = (reason: string): Denial => ({
-  ok: false,
-  reason,
-});
-
-/**
- * Admit one WebSocket's Origin: a browser tab must come from the page that
- * serves it. The token rides the first message, never the address, so the
- * socket opens here and authenticates below.
- */
-export type ConnectVerdict = { readonly ok: true } | Denial;
-
-export const checkConnect = (query: ConnectQuery): ConnectVerdict => {
-  if (!originAllowed(query.url, query.origin)) {
-    return denied("not allowed from here");
-  }
-
-  return { ok: true };
-};
-
-/**
- * Accept the first message's token in constant time: null, missing and
- * wrong all refuse without saying which. The socket closes on refusal, so
- * nothing is ever sent or applied before this accepts.
- */
-export const confirmAuth = (have: string | null | undefined, want: string): boolean => {
-  if (have === null || have === undefined || have === "") {
-    return false;
-  }
-
-  return tokensEqual(have, want);
-};
-
 /**
  * Send the whole document to a connection that just joined, plus our
  * vector so the joiner answers with what we miss. Either side may be
@@ -290,14 +176,15 @@ export const joined = async (
 
 /**
  * Answer one validated client message from `connection`. Presence authors
- * are stamped by the room, never claimed: pass no author, the connection
- * wears the neutral name the project hands out.
+ * are stamped by the room, never claimed: the caller passes the display
+ * name the upgrade proved for this session.
  */
 export const onMessage = async (
   pool: LivePool,
   rates: ConnectionRates,
   name: string,
   connection: string,
+  author: string,
   message: ClientMessage,
   sender: RoomSender,
 ): Promise<void> => {
@@ -398,7 +285,7 @@ export const onMessage = async (
     }
 
     case "presence.set": {
-      project.setPresence(connection, {
+      project.setPresence(connection, author, {
         at: Date.now(),
         selection: message.selection,
         shots: message.shots ?? false,
@@ -414,13 +301,6 @@ export const onMessage = async (
     case "shot.result": {
       project.resolveShot(message.id, message.png ?? null, connection);
 
-      return;
-    }
-
-    case "auth": {
-      // The token rides the first message, not the socket address (item 6
-      // wires the wait and the limit); until then the room only answers
-      // here, refusing a bad token by closing the socket.
       return;
     }
 

@@ -1639,10 +1639,11 @@ export const Studio = () => {
   watch.once(({ signal }) => {
     const path = window.location.pathname;
 
-    const project =
-      path === "/" || !path.startsWith("/p/")
-        ? null
-        : (/^\/p\/(?<name>[a-z0-9][a-z0-9-]{0,63})\/?$/u.exec(path)?.groups?.["name"] ?? null);
+    // `/sample` is the local canvas; `/p/<id>` its live room. `/` is the
+    // project list and never mounts the editor.
+    const project = path.startsWith("/p/")
+      ? (/^\/p\/(?<id>[a-z0-9]{16})\/?$/u.exec(path)?.groups?.["id"] ?? null)
+      : null;
 
     studio.start(project);
     studio.provideShots(shotCanvas);

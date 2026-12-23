@@ -3,10 +3,12 @@ import { Effect, Schema } from "effect";
 
 import type { RouteContext } from "./http.ts";
 
-/** The signed-in user's tokens. Page scripts never see them. */
+/**
+ * The publish connection's tokens. Page scripts never see them. The client
+ * id is the static document at `/oauth/client.json`, so it is not stored.
+ */
 const SessionSchema = Schema.Struct({
   accessToken: Schema.String,
-  clientId: Schema.String,
   expiresAt: Schema.Number,
   refreshToken: Schema.String,
 });
@@ -15,7 +17,6 @@ export type Session = typeof SessionSchema.Type;
 
 /** What has to survive the trip to Outer's sign-in page and back. */
 const LoginSchema = Schema.Struct({
-  clientId: Schema.String,
   state: Schema.String,
   verifier: Schema.String,
 });
