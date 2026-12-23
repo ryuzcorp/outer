@@ -72,6 +72,9 @@ export const ui = stylex.create({
   overflowXAuto: { overflowX: "auto" },
   overflowYAuto: { overflowY: "auto" },
   // --- text ----------------------------------------------------------------
+  // Nav rows are never underlined: the coatx `menuItem`/`tabsTab` recipes
+  // draw the row but leave the UA link underline alone.
+  plainLink: { textDecoration: "none" },
   truncate: {
     overflow: "hidden",
     textOverflow: "ellipsis",

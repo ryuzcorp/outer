@@ -157,9 +157,10 @@ export function resolveMode(): ConsoleMode {
  * Swap both theme class pairs on the root. The class lists ride on the
  * root's own data attributes (coatx/StyleX hash them at build time), so
  * this swaps without knowing their values — mirroring the pre-paint
- * script in the shells. `colorScheme` goes through CSSOM (allowed by the
- * CSP: no `style=` attribute is written) so scrollbars and form controls
- * follow the app mode, not just the OS.
+ * script in `void.config.ts`. `color-scheme` rides on the `data-mode`
+ * stylesheet rule (`pages/app.css`), never a `style=` attribute: the
+ * console CSP blocks inline styles, so scrollbars and form controls would
+ * otherwise keep the OS mode.
  */
 export function applyMode(mode: ConsoleMode): void {
   if (typeof document === "undefined") {
@@ -180,6 +181,5 @@ export function applyMode(mode: ConsoleMode): void {
   };
   swap("coatx", coatxMode(mode));
   swap("outer", outerTheme(mode));
-  root.style.colorScheme = mode;
   root.dataset.mode = mode;
 }

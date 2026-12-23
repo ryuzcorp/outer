@@ -287,8 +287,11 @@ const shell = stylex.create({
     color: colors.accentForeground,
   },
   // Status dot pinned inside the tile bounds so the rail never overflows.
+  // Above the avatar circle: the avatar paints later in the tile, so
+  // without a z-index the dot hides behind it and reads as clipped.
   dot: {
     position: "absolute",
+    zIndex: 1,
     top: "0.375rem",
     insetInlineEnd: "0.375rem",
     width: "0.625rem",
@@ -2048,7 +2051,7 @@ export function Console() {
                 <li key={v.id} class={x(ui.minW0)}>
                   <a
                     href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
-                    class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0)}`}
+                    class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0, ui.plainLink)}`}
                     aria-current={r.view === v.id ? "page" : undefined}
                     onclick={(e: Event) =>
                       linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))
@@ -2081,7 +2084,7 @@ export function Console() {
                     <li key={v.id} class={x(ui.minW0)}>
                       <a
                         href={hrefFor(r, { view: v.id })}
-                        class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0)}`}
+                        class={`${menuItem({ highlighted: r.view === v.id })} ${x(ui.minW0, ui.plainLink)}`}
                         aria-current={r.view === v.id ? "page" : undefined}
                         onclick={(e: Event) => linkTo(e, () => navigate({ view: v.id }))}
                       >
@@ -2189,7 +2192,7 @@ export function Console() {
                       key={v.id}
                       href={hrefFor(r, { view: v.id as ViewId, codeTab: null })}
                       aria-current={r.view === v.id ? "page" : undefined}
-                      class={tabsTab({ selected: r.view === v.id })}
+                      class={`${tabsTab({ selected: r.view === v.id })} ${x(ui.plainLink)}`}
                       onclick={(e: Event) =>
                         linkTo(e, () => navigate({ view: v.id as ViewId, codeTab: null }))
                       }

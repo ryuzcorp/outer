@@ -305,7 +305,7 @@ export function D1Nav({
     <li class={x(ui.minW0)}>
       <a
         href={href}
-        class={`${menuItem({ highlighted: active })} ${x(ui.minW0)}`}
+        class={`${menuItem({ highlighted: active })} ${x(ui.minW0, ui.plainLink)}`}
         aria-current={active ? "page" : undefined}
         onclick={(e: Event) => linkTo(e, () => setRoute({ view: "d1" }))}
       >
