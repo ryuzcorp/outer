@@ -17,7 +17,7 @@ use url::Url;
 
 use super::cimd;
 use super::{limits, pages, tokens};
-use super::{now_ms, AuthState};
+use super::{now_ms, AuthConfig, AuthState};
 use crate::http::client_ip::client_ip;
 
 /// Pending authorization TTL: 10 minutes to finish the flow.
@@ -221,9 +221,15 @@ async fn protected_resource(State(state): State<AuthState>) -> Response {
     }))
 }
 
-/// `GET /.well-known/oauth-authorization-server` (spec §6.1).
+/// `GET /.well-known/oauth-authorization-server` (spec §6.1). The `studio`
+/// scope is listed only when the Studio resource is configured: unset, the
+/// document is byte for byte what it was before.
 async fn authorization_server(State(state): State<AuthState>) -> Response {
     let issuer = &state.config.issuer;
+    let mut scopes = vec!["apps", "offline_access"];
+    if state.config.studio_resource.is_some() {
+        scopes.push("studio");
+    }
     json_nostore(json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}/oauth/authorize"),
@@ -236,7 +242,7 @@ async fn authorization_server(State(state): State<AuthState>) -> Response {
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "client_id_metadata_document_supported": true,
         "authorization_response_iss_parameter_supported": true,
-        "scopes_supported": ["apps", "offline_access"],
+        "scopes_supported": scopes,
     }))
 }
 
@@ -246,6 +252,10 @@ struct PendingRequest {
     redirect_uri: String,
     state: Option<String>,
     scope: String,
+    /// The authorize request's `resource`, if any. `None` means Outer's
+    /// MCP (and every pre-Studio row stores NULL): only the consent page
+    /// reads it back, to name what the grant may do.
+    resource: Option<String>,
     account_id: Option<String>,
     csrf: String,
     /// First-touch signup attribution from the authorize URL. Read at
@@ -344,7 +354,7 @@ async fn load_request(
             state,
             _,
             scope,
-            _,
+            resource,
             account_id,
             csrf,
             _,
@@ -359,6 +369,7 @@ async fn load_request(
             redirect_uri,
             state,
             scope: scope.unwrap_or_else(|| "apps".to_string()),
+            resource,
             account_id,
             csrf,
             attribution: super::attribution::SignupAttribution {
@@ -374,23 +385,44 @@ async fn load_request(
 }
 
 /// Every scope must come from the fixed set; the stored scope is normalized
-/// to the requested subset (default `apps`).
-fn normalize_scope(raw: Option<&str>) -> Option<String> {
+/// to the requested subset (default `apps`). `studio` is only known when
+/// the Studio resource is configured: unset, it is refused like any other
+/// unknown scope, byte for byte as before.
+fn normalize_scope(raw: Option<&str>, studio_allowed: bool) -> Option<String> {
     let raw = raw.unwrap_or("apps");
     let mut scopes = raw
         .split(' ')
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
     if scopes.is_empty()
-        || scopes
-            .iter()
-            .any(|part| *part != "apps" && *part != "offline_access")
+        || scopes.iter().any(|part| {
+            *part != "apps" && *part != "offline_access" && (*part != "studio" || !studio_allowed)
+        })
     {
         return None;
     }
     scopes.sort_unstable();
     scopes.dedup();
     Some(scopes.join(" "))
+}
+
+/// A grant belongs to exactly one resource: `apps` only with Outer's MCP
+/// resource, `studio` only with the configured Studio resource, and
+/// `offline_access` with either. `None` (an authorize request without
+/// `resource`) means Outer's MCP, as today. `apps` and `studio` together
+/// never fit anywhere.
+fn scope_fits_resource(scope: &str, resource: Option<&str>, config: &AuthConfig) -> bool {
+    if config.is_studio_resource(resource) {
+        return scope
+            .split(' ')
+            .all(|part| part == "studio" || part == "offline_access");
+    }
+    if resource.is_none_or(|resource| resource == config.resource) {
+        return scope
+            .split(' ')
+            .all(|part| part == "apps" || part == "offline_access");
+    }
+    false
 }
 
 /// `GET /oauth/authorize`: validate, stash the pending request, and show the
@@ -451,14 +483,32 @@ async fn authorize_get(
     if query.get("code_challenge_method").map(String::as_str) != Some("S256") {
         return error("code_challenge_method must be S256");
     }
-    let Some(scope) = normalize_scope(query.get("scope").map(String::as_str)) else {
-        return error("scope must be a subset of \"apps offline_access\"");
+    let studio = state.config.studio_resource.is_some();
+    let Some(scope) = normalize_scope(query.get("scope").map(String::as_str), studio) else {
+        return error(if studio {
+            "scope must be a subset of \"apps offline_access studio\""
+        } else {
+            "scope must be a subset of \"apps offline_access\""
+        });
     };
     let resource = query.get("resource").cloned();
     if let Some(resource) = &resource {
-        if *resource != state.config.resource {
-            return error("resource must be the Outer MCP URL");
+        let known =
+            *resource == state.config.resource || state.config.is_studio_resource(Some(resource));
+        if !known {
+            return error(if studio {
+                "resource must be the Outer MCP URL or the Studio URL"
+            } else {
+                "resource must be the Outer MCP URL"
+            });
         }
+    }
+    if !scope_fits_resource(&scope, resource.as_deref(), &state.config) {
+        return error(if state.config.is_studio_resource(resource.as_deref()) {
+            "scope \"apps\" needs the Outer MCP resource; Studio grants use scope \"studio\""
+        } else {
+            "scope \"studio\" needs the Studio resource"
+        });
     }
     let client =
         match cimd::resolve_client(&state.pool, &state.config, client_id, redirect_uri).await {
@@ -526,8 +576,9 @@ async fn authorize_get(
                     None,
                 );
             }
+            let studio = state.config.is_studio_resource(resource.as_deref());
             return consent(
-                pages::consent_page(&client, &scope, &id, &csrf),
+                pages::consent_page(&client, &scope, studio, &id, &csrf),
                 redirect_uri,
                 None,
             );
@@ -686,7 +737,13 @@ async fn authorize_post(
                         );
                     }
                     consent(
-                        pages::consent_page(&client, &pending.scope, &pending.id, &pending.csrf),
+                        pages::consent_page(
+                            &client,
+                            &pending.scope,
+                            state.config.is_studio_resource(pending.resource.as_deref()),
+                            &pending.id,
+                            &pending.csrf,
+                        ),
                         &pending.redirect_uri,
                         session,
                     )
@@ -758,7 +815,13 @@ async fn authorize_post(
                         );
                     }
                     consent(
-                        pages::consent_page(&client, &pending.scope, &pending.id, &pending.csrf),
+                        pages::consent_page(
+                            &client,
+                            &pending.scope,
+                            state.config.is_studio_resource(pending.resource.as_deref()),
+                            &pending.id,
+                            &pending.csrf,
+                        ),
                         &pending.redirect_uri,
                         session,
                     )
@@ -805,8 +868,9 @@ async fn authorize_post(
             {
                 return error("sign-in is unavailable right now");
             }
+            let studio = state.config.is_studio_resource(pending.resource.as_deref());
             consent(
-                pages::consent_page(&client, &pending.scope, &pending.id, &pending.csrf),
+                pages::consent_page(&client, &pending.scope, studio, &pending.id, &pending.csrf),
                 &pending.redirect_uri,
                 None,
             )
@@ -1978,6 +2042,7 @@ mod tests {
                 redirect_uri: "https://client.example/cb".to_string(),
                 state: None,
                 scope: "apps".to_string(),
+                resource: None,
                 account_id: None,
                 csrf: "csrf-live-token".to_string(),
                 attribution: super::super::attribution::SignupAttribution::default(),

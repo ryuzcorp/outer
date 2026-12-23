@@ -2972,9 +2972,13 @@ async fn connections_list_record_and_revoke() {
     auth::record_client_info(&flow.state.pool, &principal.credential, "Flow App", "1.0")
         .await
         .unwrap();
-    let connections = auth::list_connections(&flow.state.pool, &principal.account_id)
-        .await
-        .unwrap();
+    let connections = auth::list_connections(
+        &flow.state.pool,
+        flow.state.config.studio_resource.as_deref(),
+        &principal.account_id,
+    )
+    .await
+    .unwrap();
     assert_eq!(connections.len(), 1);
     assert_eq!(connections[0].grant_id, grant_id);
     assert_eq!(connections[0].client_name.as_deref(), Some("Flow App"));
@@ -3329,11 +3333,23 @@ fn consent_page_never_warns_and_notes_only_self_registered_apps() {
         verified,
         loopback_only: false,
     };
-    let cimd = pages::render(pages::consent_page(&doc(true), "apps", "rid", "csrf"));
+    let cimd = pages::render(pages::consent_page(
+        &doc(true),
+        "apps",
+        false,
+        "rid",
+        "csrf",
+    ));
     assert!(cimd.contains("Perplexity"), "{cimd}");
     assert!(cimd.contains("www.perplexity.ai"), "{cimd}");
     assert!(!cimd.contains("registered itself"), "{cimd}");
-    let dcr = pages::render(pages::consent_page(&doc(false), "apps", "rid", "csrf"));
+    let dcr = pages::render(pages::consent_page(
+        &doc(false),
+        "apps",
+        false,
+        "rid",
+        "csrf",
+    ));
     assert!(dcr.contains("registered itself"), "{dcr}");
     for page in [&cimd, &dcr] {
         // The grant's powers, named plainly.
@@ -3358,6 +3374,7 @@ fn consent_page_never_warns_and_notes_only_self_registered_apps() {
     let offline = pages::render(pages::consent_page(
         &doc(true),
         "apps offline_access",
+        false,
         "rid",
         "csrf",
     ));
