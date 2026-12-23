@@ -38,6 +38,13 @@ export const LOCAL_ORIGIN = "local";
 /** Origin of transactions the agent made through MCP. */
 export const AGENT_ORIGIN = "agent";
 
+/**
+ * Item client for the initial seed: every tab seeds byte-identical items,
+ * so concurrent seeds of a fresh project merge idempotently instead of
+ * duplicating. Restored to the tab's own id right after the seed.
+ */
+export const SEED_CLIENT_ID = 1;
+
 /** The files map, created on first use. */
 export const filesOf = (doc: Y.Doc): Y.Map<Y.Text> => doc.getMap(FILES_MAP);
 

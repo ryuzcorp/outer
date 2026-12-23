@@ -1,6 +1,7 @@
 import {
   AGENT_ORIGIN,
   LOCAL_ORIGIN,
+  SEED_CLIENT_ID,
   applyCanvasOps,
   applyTextEdits,
   decodeCaret,
@@ -133,7 +134,11 @@ export class StudioClient {
   private echoing = false;
   /** Local edits made while the socket is down. Flushed on reconnect. */
   private dirtyWhileDown = false;
-  private version = 0;
+  /**
+   * No version announced yet: the join's full state (version 0 for a fresh
+   * project) still counts as new, so the first sync seeds and renders.
+   */
+  private version = -1;
   private selection: Selection = null;
   private provide: (() => Promise<string>) | null = null;
   private checker: ((file: string, text: string) => string | null) | null = null;
@@ -287,13 +292,27 @@ export class StudioClient {
    * Fill a fresh document with the initial project: loading is not an
    * edit, so the fill runs under the local origin (no remote arrival, no
    * promotion, no reload) and both undo stacks are cleared afterwards.
+   * Items carry the shared seed client id, so two tabs seeding the same
+   * fresh project concurrently write identical updates that merge
+   * idempotently instead of duplicating. The seed flushes at once so a
+   * later joiner finds content and does not seed again.
    */
   seed(fill: (doc: Y.Doc) => void): void {
-    this.doc.transact(() => {
-      fill(this.doc);
-    }, this.origin);
+    const mine = this.doc.clientID;
+
+    this.doc.clientID = SEED_CLIENT_ID;
+
+    try {
+      this.doc.transact(() => {
+        fill(this.doc);
+      }, this.origin);
+    } finally {
+      this.doc.clientID = mine;
+    }
+
     this.localUndo.clear();
     this.agentUndo.clear();
+    this.flush();
   }
 
   /**

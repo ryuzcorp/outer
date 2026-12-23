@@ -13,6 +13,7 @@ export {
   CONNECTIONS_KEY,
   FILES_MAP,
   LOCAL_ORIGIN,
+  SEED_CLIENT_ID,
   applyTextEdits,
   decodeCaret,
   decodeUpdate,

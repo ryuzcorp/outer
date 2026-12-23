@@ -16,13 +16,17 @@
 import { compileEntries } from "areia/compiler";
 import type { CompiledProject } from "areia/compiler";
 import { StudioClient } from "areia/live";
-import type { CanvasOp, PresenceView, Selection as LiveSelection, TextEdit } from "areia/live";
-import { artboardsForFiles, importManifest, readManifest, textOf } from "areia/live";
+import type {
+  CanvasOp,
+  Manifest,
+  PresenceView,
+  Selection as LiveSelection,
+  TextEdit,
+} from "areia/live";
+import { artboardsForFiles, importManifest, parseManifest, readManifest, textOf } from "areia/live";
 import type { FileContent, ProjectFiles } from "areia/project";
 import { readElements, readTracks } from "areia/source";
 import type { SourceElement, Track } from "areia/source";
-import { parseManifest } from "areia/stage";
-import type { Manifest } from "areia/stage";
 import { Schema } from "effect";
 import { atom } from "ilha";
 
@@ -54,8 +58,7 @@ const fixtureFiles = (): Map<string, string> => {
 const seedSample = (client: StudioClient, copies: number): void => {
   const files = fixtureFiles();
 
-  // SAFETY: JSON.parse returns any; unknown is the honest boundary the manifest parser validates.
-  const parsed = parseManifest(JSON.parse(String(files.get("studio.json") ?? "{}")) as unknown);
+  const parsed = parseManifest(String(files.get("studio.json") ?? "{}"));
 
   files.delete("studio.json");
 
@@ -372,7 +375,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
         return;
       }
     } catch {
-      return;
+      // No manifest to preserve in an empty document: seed below.
     }
 
     seeded = true;
