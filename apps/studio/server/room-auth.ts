@@ -5,7 +5,7 @@
  * and the account never leak into the status — and a D1 failure is a
  * 503, never a sign-out.
  */
-import { authorizeSessionHash } from "./accounts.ts";
+import { authorizeSessionHash, isProjectId } from "./accounts.ts";
 import type { StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { hashId, readSessionId } from "./auth.ts";
@@ -19,6 +19,7 @@ export interface RoomGrant {
 
 export type RoomRefusal =
   | { readonly status: 401 }
+  | { readonly status: 404 }
   | { readonly status: 500 }
   | { readonly status: 503 };
 
@@ -74,6 +75,12 @@ export const authorizeRoom = async (
 
     if (id === null) {
       return { refusal: { status: 401 } };
+    }
+
+    // Not a generated id, not an address: 404 before any room is touched,
+    // so the limits room and tombstone keys are unreachable by path.
+    if (!isProjectId(projectId)) {
+      return { refusal: { status: 404 } };
     }
 
     const grant = await proveRoomSession(store, env, await hashId(id), projectId);

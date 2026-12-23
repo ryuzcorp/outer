@@ -13,6 +13,9 @@ import Ws from "ws";
 import { LiveError } from "areia/live";
 import { LivePool } from "../server/live/pool.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
+import { ConnectionRates, leftQuietly } from "../server/live/room.ts";
+import type { RoomSender } from "../server/live/room.ts";
+import type { StoredAnswer } from "../server/live/store.ts";
 import { buildApp } from "./serve.ts";
 import { startFakeOuter } from "./fake-outer.ts";
 import type { FakeOuter } from "./fake-outer.ts";
@@ -79,6 +82,79 @@ test("a buried project refuses loads, applies, agent calls and provisions", asyn
     // eslint-disable-next-line no-await-in-loop -- each refusal lands before the next attempt.
     expect(await refusalOf(run)).toBe("LIVE_GONE");
   }
+});
+
+test("burying between load and use refuses without appending", async () => {
+  const memory = new MemoryStore();
+  let buried = false;
+  let appends = 0;
+
+  const pool = new LivePool(
+    (name) => {
+      const inner = memory.fork(name);
+
+      return {
+        ...inner,
+        append: (update: string, answer: StoredAnswer | null): Promise<void> => {
+          appends += 1;
+
+          return inner.append(update, answer);
+        },
+      };
+    },
+    () => true,
+    () => Promise.resolve(buried),
+  );
+
+  // Cached first, buried after: the hot path refuses and appends nothing.
+  await pool.project("doomed");
+  buried = true;
+
+  expect(await refusalOf(() => pool.apply("doomed", "eA==", null))).toBe("LIVE_GONE");
+  expect(appends).toBe(0);
+  expect(await refusalOf(() => pool.project("doomed"))).toBe("LIVE_GONE");
+
+  let checks = 0;
+
+  // Buried between the load and the recheck: the fresh entry is refused,
+  // never cached, and the next touch refuses the same way.
+  const racing = new LivePool(
+    (name) => memory.fork(name),
+    () => true,
+    () => Promise.resolve((checks += 1) > 1),
+  );
+
+  expect(await refusalOf(() => racing.project("fresh"))).toBe("LIVE_GONE");
+  expect(await refusalOf(() => racing.project("fresh"))).toBe("LIVE_GONE");
+});
+
+test("closing on a buried project is quiet", async () => {
+  const memory = new MemoryStore();
+
+  const pool = new LivePool(
+    (name) => memory.fork(name),
+    () => true,
+    () => Promise.resolve(true),
+  );
+
+  const told: string[] = [];
+
+  const sender: RoomSender = {
+    broadcast: (message) => {
+      told.push(message.type);
+    },
+    close: () => {
+      throw new Error("a buried close must never land");
+    },
+    send: (message) => {
+      told.push(message.type);
+    },
+  };
+
+  await expect(
+    leftQuietly(pool, new ConnectionRates(), "doomed", "c1", sender),
+  ).resolves.toBeUndefined();
+  expect(told).toEqual([]);
 });
 
 const root = path.join(import.meta.dirname, "..");

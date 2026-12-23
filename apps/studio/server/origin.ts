@@ -24,7 +24,25 @@ export const studioOrigin = (env: StudioEnv, req: Request): string | null => {
   const raw = env.STUDIO_ORIGIN?.trim().replace(/\/+$/u, "") ?? "";
 
   if (raw !== "") {
-    return raw;
+    // A set value must be an absolute URL that is its own origin, https
+    // unless loopback; anything else fails closed exactly like unset.
+    let parsed: URL;
+
+    try {
+      parsed = new URL(raw);
+    } catch {
+      console.error(`[studio] STUDIO_ORIGIN is not a URL: ${raw}; refusing.`);
+
+      return null;
+    }
+
+    if (parsed.origin !== raw || (parsed.protocol !== "https:" && !localHost(parsed.hostname))) {
+      console.error(`[studio] STUDIO_ORIGIN must be its own https origin: ${raw}; refusing.`);
+
+      return null;
+    }
+
+    return parsed.origin;
   }
 
   const url = new URL(req.url);

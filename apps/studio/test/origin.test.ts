@@ -30,6 +30,27 @@ test("STUDIO_ORIGIN wins over the request, Host and forwarding headers", () => {
   expect(spoofed).toBe("https://studio.outer.now");
 });
 
+const from = (value: string): string | null =>
+  studioOrigin({ STUDIO_ORIGIN: value }, req("http://localhost:8787/"));
+
+test("a set STUDIO_ORIGIN must be its own https origin", () => {
+  expect(from("https://studio.outer.now")).toBe("https://studio.outer.now");
+  expect(from("https://studio.outer.now/")).toBe("https://studio.outer.now");
+  expect(from("http://localhost:3000")).toBe("http://localhost:3000");
+
+  for (const bad of [
+    "notaurl",
+    "studio.outer.now",
+    "//studio.outer.now/x",
+    "https://studio.outer.now/app",
+    "https://studio.outer.now:443",
+    "http://studio.outer.now",
+    "http://192.168.0.9:3000",
+  ]) {
+    expect(from(bad)).toBeNull();
+  }
+});
+
 test("unset, only loopback answers as itself", () => {
   expect(studioOrigin({}, req("http://localhost:8787/"))).toBe("http://localhost:8787");
   expect(studioOrigin({}, req("http://127.0.0.1:8787/"))).toBe("http://127.0.0.1:8787");

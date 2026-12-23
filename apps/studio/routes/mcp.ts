@@ -3,6 +3,7 @@ import type { JsonValue } from "areia/live";
 import { defineHandler } from "void";
 import { getRoom } from "void/ws/server";
 
+import { isProjectId } from "../server/accounts.ts";
 import type { StudioEnv } from "../server/auth.ts";
 import { accountAllowed } from "../server/auth.ts";
 import { store } from "../server/db.ts";
@@ -144,7 +145,9 @@ export const POST = defineHandler(async (context) => {
   const owned = new Set(projects.map((project) => project.id));
 
   const guard = (project: string): void => {
-    if (!owned.has(project)) {
+    // Only generated ids name a room: anything else answers exactly like
+    // another account's project, before any room is touched.
+    if (!isProjectId(project) || !owned.has(project)) {
       throw new Error(`unknown project ${project}`);
     }
   };

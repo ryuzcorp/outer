@@ -215,6 +215,15 @@ export class LivePool {
 
     try {
       const entry = await this.entry(name);
+
+      // The hot path rechecks: a delete that landed after the entry was
+      // cached refuses here, so no turn ever appends after the wipe. The
+      // stale entry is dropped, so the next touch reloads and refuses.
+      if (await this.buried(name)) {
+        this.projects.delete(name);
+        throw new LiveError("LIVE_GONE", "project deleted");
+      }
+
       const result = run(entry);
 
       if (result.update !== null) {
@@ -268,6 +277,14 @@ export class LivePool {
 
       const store = this.stores(name);
       const stored = await store.load();
+
+      // Recheck after the load: a delete that landed mid-load refuses
+      // instead of caching and serving a wiped project.
+      if (await this.buried(name)) {
+        this.opening.delete(name);
+        throw new LiveError("LIVE_GONE", "project deleted");
+      }
+
       const project = new LiveProject();
       project.restore(stored.state, stored.clock, stored.log);
       project.restoreAnswers(stored.answers);

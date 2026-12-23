@@ -57,16 +57,26 @@ export interface StudioStore {
 /** At most this many projects per account. */
 export const MAX_PROJECTS = 100;
 
+const PROJECT_ID_LENGTH = 16;
+const PROJECT_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+const PROJECT_ID_PATTERN = /^[a-z0-9]{16}$/u;
+
 /**
  * A fresh project id: 16 lowercase letters and digits, 82 bits, never
  * chosen by the user. The name is free text and never part of the address.
  */
 export const newProjectId = (): string => {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(PROJECT_ID_LENGTH));
 
-  return [...bytes].map((byte) => alphabet[byte % alphabet.length]).join("");
+  return [...bytes].map((byte) => PROJECT_ID_ALPHABET[byte % PROJECT_ID_ALPHABET.length]).join("");
 };
+
+/**
+ * A generated project id, never user input: only these name a room. Anything
+ * else — the limits room, a tombstone key, a path probe — is refused before
+ * any room is touched.
+ */
+export const isProjectId = (id: string): boolean => PROJECT_ID_PATTERN.test(id);
 
 /** A project name: free text, 1 to 80 characters. */
 export const validProjectName = (name: string): boolean => name.length >= 1 && name.length <= 80;

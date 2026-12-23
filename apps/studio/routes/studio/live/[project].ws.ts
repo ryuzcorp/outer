@@ -33,7 +33,7 @@ import {
   hears,
   isSessionMark,
   joined,
-  left,
+  leftQuietly,
   onMessage,
   invalidMessage,
 } from "../../../server/live/room.ts";
@@ -247,7 +247,9 @@ export default defineRoom({
   async onClose(ctx) {
     const project = projectOf(ctx.params);
 
-    await left(budgeted(ctx.storage), rates, project, ctx.connection.id, senderOf(ctx));
+    // Burial quiet: a socket closing on a deleted project has nothing left
+    // to leave, and must not throw out of the hook.
+    await leftQuietly(budgeted(ctx.storage), rates, project, ctx.connection.id, senderOf(ctx));
   },
   async onMessage(ctx, event) {
     const project = projectOf(ctx.params);

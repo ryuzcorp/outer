@@ -17,7 +17,7 @@ import type { FakeOuter } from "./fake-outer.ts";
 import { fakeStore } from "./fake-store.ts";
 import type { FakeStore } from "./fake-store.ts";
 
-const STUDIO = "http://studio.test";
+const STUDIO = "https://studio.test";
 
 let outer: FakeOuter;
 let env: StudioEnv;
@@ -37,7 +37,7 @@ const cookiesOf = (response: Response): string =>
     .join("; ");
 
 const loginCookieValue = (setCookie: string): string => {
-  const match = /(?:^|; )studio_login=(?<value>[^;]*)/u.exec(setCookie);
+  const match = /(?:^|; )(?:__Host-)?studio_login=(?<value>[^;]*)/u.exec(setCookie);
 
   return match?.groups?.["value"] === undefined ? "" : decodeURIComponent(match.groups["value"]);
 };
@@ -130,7 +130,7 @@ test("a tampered verifier fails the PKCE check and signs nobody in", async () =>
 
   const answer = await finishSignIn(
     new Request(approval.headers.get("location") ?? "", {
-      headers: { cookie: `studio_login=${encodeURIComponent(forged)}` },
+      headers: { cookie: `__Host-studio_login=${encodeURIComponent(forged)}` },
     }),
     env,
     store,
@@ -148,7 +148,7 @@ test("a fixed session cookie never becomes the session", async () => {
   const answer = await finishSignIn(
     new Request(approval.headers.get("location") ?? "", {
       headers: {
-        cookie: `${cookiesOf(start)}; studio_session=${encodeURIComponent(JSON.stringify("fixed"))}`,
+        cookie: `${cookiesOf(start)}; __Host-studio_session=${encodeURIComponent(JSON.stringify("fixed"))}`,
       },
     }),
     env,
@@ -157,9 +157,9 @@ test("a fixed session cookie never becomes the session", async () => {
 
   const session = answer.headers
     .getSetCookie()
-    .find((cookie) => cookie.startsWith("studio_session="))
+    .find((cookie) => cookie.startsWith("__Host-studio_session="))
     ?.split(";")[0]
-    ?.slice("studio_session=".length);
+    ?.slice("__Host-studio_session=".length);
 
   expect(answer.status).toBe(302);
   expect(session).toBeDefined();
@@ -194,8 +194,9 @@ test("an expired session authorizes nothing and is dropped", async () => {
   // it holds the JSON session id the expiry check below presents.
   const presented = JSON.parse(
     decodeURIComponent(
-      /(?:^|; )studio_session=(?<value>[^;]*)/u.exec(cookiesOf(answer))?.groups?.["value"] ??
-        "null",
+      /(?:^|; )(?:__Host-)?studio_session=(?<value>[^;]*)/u.exec(cookiesOf(answer))?.groups?.[
+        "value"
+      ] ?? "null",
     ),
   ) as string;
 
@@ -248,14 +249,14 @@ test("the client document names Outer Studio with both redirect URIs", () => {
 test("a login cookie that does not parse completes nothing", async () => {
   const answer = await finishSignIn(
     new Request(`${STUDIO}/auth/callback?code=x&state=y`, {
-      headers: { cookie: "studio_login=%%%" },
+      headers: { cookie: "__Host-studio_login=%%%" },
     }),
     env,
     fakeStore(),
   );
 
   expect(await answer.text()).toContain("did not work");
-  expect(readLogin(STUDIO, new Request(STUDIO, { headers: { cookie: "studio_login=%%%" } }))).toBe(
-    null,
-  );
+  expect(
+    readLogin(STUDIO, new Request(STUDIO, { headers: { cookie: "__Host-studio_login=%%%" } })),
+  ).toBe(null);
 });

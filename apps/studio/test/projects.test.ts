@@ -7,8 +7,10 @@ import type { JsonValue } from "areia/live";
 import { Schema } from "effect";
 import { expect, test } from "vite-plus/test";
 
-import { mintSession } from "../server/accounts.ts";
+import { isProjectId, mintSession } from "../server/accounts.ts";
+import { sessionCookie } from "../server/auth.ts";
 import type { StudioEnv } from "../server/auth.ts";
+import { authorizeRoom } from "../server/room-auth.ts";
 import {
   createProject,
   deleteProject,
@@ -21,13 +23,14 @@ import type { KeyStore } from "../server/live/durable.ts";
 import { fakeStore } from "./fake-store.ts";
 import type { FakeStore } from "./fake-store.ts";
 
-const ORIGIN = "http://studio.test";
+const ORIGIN = "https://studio.test";
 const env: StudioEnv = { STUDIO_ACCOUNTS: "*", STUDIO_ORIGIN: ORIGIN };
 
 const signed = async (store: FakeStore, account = "acct-1"): Promise<string> => {
   const id = await mintSession(store, account, "Ada");
 
-  return `studio_session=${encodeURIComponent(JSON.stringify(id))}`;
+  // Like a browser: the pair the real `Set-Cookie` bakes for this origin.
+  return sessionCookie(ORIGIN, id).split(";")[0] ?? "";
 };
 
 const CreatedBody = Schema.Struct({
@@ -144,6 +147,14 @@ test("renaming answers like unknown for another account's project", async () => 
   const missing = await rename(mine, "after", "missing-missing-00");
   expect(missing.status).toBe(404);
 
+  // Malformed ids 404 before the store is read: the limits room is not an
+  // address, and neither is a well-formed id nobody owns.
+  const limits = await rename(mine, "after", "-mcp-limits-");
+  expect(limits.status).toBe(404);
+
+  const unowned = await rename(mine, "after", "0123456789abcdef");
+  expect(unowned.status).toBe(404);
+
   const answer = await rename(mine, "after");
   expect(answer.status).toBe(200);
 
@@ -155,7 +166,7 @@ test("deleting removes the row then the room, and again finishes the job", async
   const store = fakeStore();
   const mine = await signed(store, "acct-1");
   const wiped: string[] = [];
-  const liveRooms = new Set<string>(["ghost-room"]);
+  const liveRooms = new Set<string>(["ghostroom0000000"]);
 
   const rooms = {
     destroy: (id: string): Promise<boolean> => {
@@ -207,14 +218,25 @@ test("deleting removes the row then the room, and again finishes the job", async
   expect(store.projects.has(created.id)).toBe(false);
   expect(wiped).toEqual([created.id]);
 
-  // The row is gone but room storage remains: deleting again completes it.
-  const resumed = await remove(mine, "ghost-room");
-  expect(resumed.status).toBe(200);
-  expect(wiped).toEqual([created.id, "ghost-room"]);
+  // Malformed ids 404 before the room is touched: no destroy runs.
+  const malformed = await remove(mine, "-mcp-limits-");
+  expect(malformed.status).toBe(404);
+  expect(wiped).toEqual([created.id]);
 
-  // Neither row nor room: 404.
+  // The row is gone but room storage remains: deleting again completes it.
+  const resumed = await remove(mine, "ghostroom0000000");
+  expect(resumed.status).toBe(200);
+  expect(wiped).toEqual([created.id, "ghostroom0000000"]);
+
+  // Neither row nor room: 404, for garbage and for well-formed unknown ids.
   const unknown = await remove(mine, "nope-nope-nope-00");
   expect(unknown.status).toBe(404);
+
+  // A well-formed id nobody owns still consults the room — an interrupted
+  // deletion may have left storage behind — but nothing was there.
+  const unowned = await remove(mine, "0123456789abcdef");
+  expect(unowned.status).toBe(404);
+  expect(wiped).toEqual([created.id, "ghostroom0000000", "0123456789abcdef"]);
 });
 
 test("the home props sign out to nobody and list to members", async () => {
@@ -258,8 +280,29 @@ test("a project page opens only for its owner", async () => {
 
   expect(await page("", created.id)).toBe(false);
   expect(await page(mine, "missing-missing-00")).toBe(false);
+  expect(await page(mine, "-mcp-limits-")).toBe(false);
+  expect(await page(mine, "0123456789abcdef")).toBe(false);
   expect(await page(await signed(store, "acct-9"), created.id)).toBe(false);
   expect(await page(mine, created.id)).toBe(true);
+});
+
+test("the upgrade answers 404 for a malformed id, 401 for an unknown one", async () => {
+  const store = fakeStore();
+  const mine = await signed(store, "acct-1");
+
+  const upgrade = (id: string): Promise<{ grant?: object; refusal?: { status: number } }> =>
+    authorizeRoom(
+      store,
+      env,
+      new Request(`http://studio.test/studio/live/${id}`, {
+        headers: { cookie: mine, origin: ORIGIN },
+      }),
+      id,
+    );
+
+  expect(isProjectId("-mcp-limits-")).toBe(false);
+  expect(await upgrade("-mcp-limits-")).toEqual({ refusal: { status: 404 } });
+  expect(await upgrade("0123456789abcdef")).toEqual({ refusal: { status: 401 } });
 });
 
 test("burying a project wipes its keys but keeps the tombstone", async () => {

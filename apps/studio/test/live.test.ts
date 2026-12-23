@@ -103,14 +103,14 @@ const seedRoom = async (accounts: string): Promise<{ env: StudioEnv; store: Fake
   await store.insertProjectCapped({
     accountId: "a1",
     createdAt: now,
-    id: "p1",
+    id: "aaa0000000000001",
     name: "P1",
     updatedAt: now,
   });
   await store.insertProjectCapped({
     accountId: "b9",
     createdAt: now,
-    id: "p2",
+    id: "aaa0000000000002",
     name: "P2",
     updatedAt: now,
   });
@@ -122,19 +122,29 @@ test("the upgrade admits only the project's own signed-in owner", async () => {
   const { env, store } = await seedRoom("a1");
 
   // Browsers always send an Origin; its absence on a socket open refuses.
-  const noOrigin = await authorizeRoom(store, env, roomReq("s1", null), "p1");
+  const noOrigin = await authorizeRoom(store, env, roomReq("s1", null), "aaa0000000000001");
 
   expect("refusal" in noOrigin).toBe(true);
 
-  const foreignOrigin = await authorizeRoom(store, env, roomReq("s1", "https://evil.test"), "p1");
+  const foreignOrigin = await authorizeRoom(
+    store,
+    env,
+    roomReq("s1", "https://evil.test"),
+    "aaa0000000000001",
+  );
 
   expect("refusal" in foreignOrigin).toBe(true);
 
-  const noSession = await authorizeRoom(store, env, roomReq(null, studioOrigin), "p1");
+  const noSession = await authorizeRoom(
+    store,
+    env,
+    roomReq(null, studioOrigin),
+    "aaa0000000000001",
+  );
 
   expect("refusal" in noSession).toBe(true);
 
-  const allowed = await authorizeRoom(store, env, roomReq("s1", studioOrigin), "p1");
+  const allowed = await authorizeRoom(store, env, roomReq("s1", studioOrigin), "aaa0000000000001");
 
   expect("grant" in allowed).toBe(true);
 
@@ -145,15 +155,15 @@ test("the upgrade admits only the project's own signed-in owner", async () => {
     // The room trusts only the upgrade's stamp: the proof re-reads the
     // session while the socket is used, and another account's project
     // answers exactly like an unknown one.
-    const reproved = await proveRoomSession(store, env, allowed.grant.idHash, "p1");
+    const reproved = await proveRoomSession(store, env, allowed.grant.idHash, "aaa0000000000001");
 
     expect(reproved?.accountId).toBe("a1");
-    expect(await proveRoomSession(store, env, allowed.grant.idHash, "p2")).toBe(null);
-    expect(await proveRoomSession(store, env, allowed.grant.idHash, "nope")).toBe(null);
+    expect(await proveRoomSession(store, env, allowed.grant.idHash, "aaa0000000000002")).toBe(null);
+    expect(await proveRoomSession(store, env, allowed.grant.idHash, "nope000000000000")).toBe(null);
   }
 
   // Bo's session is valid but not allowed: his own room refuses too.
-  const stranger = await authorizeRoom(store, env, roomReq("s2", studioOrigin), "p2");
+  const stranger = await authorizeRoom(store, env, roomReq("s2", studioOrigin), "aaa0000000000002");
 
   expect("refusal" in stranger).toBe(true);
 
@@ -165,20 +175,31 @@ test("the upgrade admits only the project's own signed-in owner", async () => {
     store.sessions.set(idHash, { ...session, expiresAt: Date.now() - 1 });
   }
 
-  expect(await proveRoomSession(store, env, idHash, "p1")).toBe(null);
+  expect(await proveRoomSession(store, env, idHash, "aaa0000000000001")).toBe(null);
 });
 
 test("a removed account loses the room with its next heartbeat", async () => {
   const seeded = await seedRoom("a1");
 
-  const first = await authorizeRoom(seeded.store, seeded.env, roomReq("s1", studioOrigin), "p1");
+  const first = await authorizeRoom(
+    seeded.store,
+    seeded.env,
+    roomReq("s1", studioOrigin),
+    "aaa0000000000001",
+  );
 
   expect("grant" in first).toBe(true);
 
   // STUDIO_ACCOUNTS changes without a new sign-in: the check runs on
   // every authorization, so removing the id locks the room at once.
   const locked: StudioEnv = { STUDIO_ACCOUNTS: "" };
-  const second = await authorizeRoom(seeded.store, locked, roomReq("s1", studioOrigin), "p1");
+
+  const second = await authorizeRoom(
+    seeded.store,
+    locked,
+    roomReq("s1", studioOrigin),
+    "aaa0000000000001",
+  );
 
   expect("refusal" in second).toBe(true);
 
@@ -195,7 +216,7 @@ test("a dead database is a 503, never a sign-out", async () => {
     projectById: () => Promise.reject(new Error("d1 down")),
   };
 
-  const answered = await authorizeRoom(down, env, roomReq("s1", studioOrigin), "p1");
+  const answered = await authorizeRoom(down, env, roomReq("s1", studioOrigin), "aaa0000000000001");
 
   expect("refusal" in answered).toBe(true);
 

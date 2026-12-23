@@ -11,7 +11,7 @@ import type { JsonValue } from "areia/live";
 import { afterAll, beforeAll, beforeEach, expect, test } from "vite-plus/test";
 import { createTestApp } from "void/testing";
 
-import { clearTokenCache, clientAddress } from "../server/mcp-auth.ts";
+import { MCP_LIMITS_ROOM, clearTokenCache, clientAddress } from "../server/mcp-auth.ts";
 import type { DurableStorage, StoredValue } from "../server/live/durable.ts";
 import type { RoomActionContext } from "../server/live/room-actions.ts";
 import { mcpTake } from "../server/live/room-actions.ts";
@@ -174,6 +174,34 @@ test("the client address prefers the edge header, then the proxy chain", () => {
       }),
     ),
   ).toBe("10.9.9.9");
+});
+
+test("a tool naming a malformed project answers unknown, like another account's", async () => {
+  const token = await studioToken();
+
+  const unknownOf = async (project: string): Promise<string> => {
+    const answer = await call(token, "10.20.30.50", {
+      id: 2,
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { arguments: { project }, name: "get_canvas" },
+    });
+
+    expect(answer.status).toBe(200);
+
+    // SAFETY: tools/call answers a JSON-RPC object with a result on 200; the shape is asserted next.
+    const json = (await answer.json()) as {
+      result: { content: { text: string }[]; isError?: boolean };
+    };
+
+    expect(json.result.isError).toBe(true);
+
+    return json.result.content[0]?.text ?? "";
+  };
+
+  // The reserved limits room is not an address: no room is touched.
+  expect(await unknownOf(MCP_LIMITS_ROOM)).toContain("unknown project");
+  expect(await unknownOf("0123456789abcdef")).toContain("unknown project");
 });
 
 test("a bad token is 401 with the protected-resource challenge", async () => {

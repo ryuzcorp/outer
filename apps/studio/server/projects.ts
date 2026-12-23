@@ -7,7 +7,7 @@ import type { JsonValue } from "areia/live";
 import { checkName } from "areia/live";
 import { Schema } from "effect";
 
-import { authorizeSession, newProjectId } from "./accounts.ts";
+import { authorizeSession, isProjectId, newProjectId } from "./accounts.ts";
 import type { Authorized, StudioStore } from "./accounts.ts";
 import type { StudioEnv } from "./auth.ts";
 import { readSessionId } from "./auth.ts";
@@ -200,6 +200,11 @@ export const renameProject = async (
     return unauthorized();
   }
 
+  // Not a generated id, not an address: 404 before the room is touched.
+  if (!isProjectId(id)) {
+    return notFound();
+  }
+
   let body: JsonValue;
 
   try {
@@ -248,6 +253,12 @@ export const deleteProject = async (
 
   if (account === null) {
     return unauthorized();
+  }
+
+  // Not a generated id, not an address: 404 before the room is touched,
+  // so an interrupted deletion is only ever finished for a real id.
+  if (!isProjectId(id)) {
+    return notFound();
   }
 
   const removed = await store.deleteProject(id, account.accountId);
@@ -316,6 +327,11 @@ export const projectPageAllowed = async (
   id: string,
   origin: string,
 ): Promise<boolean> => {
+  // Not a generated id, not an address: closed without proving anyone.
+  if (!isProjectId(id)) {
+    return false;
+  }
+
   const account = await caller(origin, req, env, store);
 
   if (account === null) {

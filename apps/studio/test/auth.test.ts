@@ -3,6 +3,7 @@ import { expect, test } from "vite-plus/test";
 import { accountAllowed, safeNext } from "../server/auth.ts";
 import {
   authorizeSession,
+  isProjectId,
   mintSession,
   newProjectId,
   validProjectName,
@@ -20,6 +21,25 @@ test("next accepts only a path on this origin", () => {
   expect(safeNext("/\\evil.test")).toBe("/");
   expect(safeNext("\\evil")).toBe("/");
   expect(safeNext("/p/../auth/callback")).toBe("/auth/callback");
+});
+
+test("only generated ids name a room", () => {
+  expect(isProjectId(newProjectId())).toBe(true);
+  expect(isProjectId("0123456789abcdef")).toBe(true);
+
+  for (const bad of [
+    "",
+    "short",
+    "0123456789abcde",
+    "0123456789abcdefg",
+    "UPPERCASE00000000",
+    "-mcp-limits-",
+    "live:mcp:a:1",
+    "ghost-room",
+    "nope-nope-nope-00",
+  ]) {
+    expect(isProjectId(bad)).toBe(false);
+  }
 });
 
 test("nobody is allowed until STUDIO_ACCOUNTS names them", () => {

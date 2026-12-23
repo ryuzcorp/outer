@@ -1,4 +1,4 @@
-import { decodeVector } from "areia/live";
+import { LiveError, decodeVector } from "areia/live";
 
 import { MAX_MESSAGE_BYTES, RateLimiter } from "./limits.ts";
 import type { LivePool } from "./pool.ts";
@@ -328,6 +328,26 @@ export const left = async (
       presence: project.listPresence(),
       type: "presence.list",
     });
+  }
+};
+
+/**
+ * Leave on the way out: a socket closing on a buried project has nothing
+ * left to leave, so burial is quiet while every other failure still throws.
+ */
+export const leftQuietly = async (
+  pool: LivePool,
+  rates: ConnectionRates,
+  name: string,
+  connection: string,
+  sender: RoomSender,
+): Promise<void> => {
+  try {
+    await left(pool, rates, name, connection, sender);
+  } catch (error) {
+    if (!(error instanceof LiveError && error.code === "LIVE_GONE")) {
+      throw error;
+    }
   }
 };
 
