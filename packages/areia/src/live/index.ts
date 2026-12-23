@@ -32,9 +32,19 @@ export {
   textOf,
 } from "./doc.ts";
 
+export { applyCanvasOps, artboardsForFiles } from "./doc.ts";
+
 export type { CanvasOp, TransactionOrigin } from "./doc.ts";
 
 export type { Artboard, ArtboardConnection, Manifest, Selection, TextEdit } from "./types.ts";
+
+export { StudioClient, snapshotOf } from "./client.ts";
+
+export type { ClientEvents, ClientOptions, ClientStatus, PresenceView } from "./client.ts";
+
+export { cappedText, clientMessage, parseClient, parseServer, serverMessage } from "./protocol.ts";
+
+export type { ClientMessage, PresenceSelection, ServerMessage } from "./protocol.ts";
 
 export { checkArtboard, checkManifestFile } from "./validate.ts";
 

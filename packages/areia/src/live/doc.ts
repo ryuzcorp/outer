@@ -17,6 +17,7 @@
 import * as Y from "yjs";
 
 import { parseManifest, printManifest } from "./manifest.ts";
+import { MAX_COORD, checkId, checkName, checkPagePath, checkProjectPath } from "./paths.ts";
 import type { Artboard, ArtboardConnection, Manifest, TextEdit } from "./types.ts";
 
 /** `Y.Map` name holding path to `Y.Text` for every source file. */
@@ -359,6 +360,225 @@ export const decodeCaret = (doc: Y.Doc, file: string, code: string, fallback: nu
   } catch {
     return fallback;
   }
+};
+
+/**
+ * Which artboards read any of `files`: shared sources pull every board
+ * that roots at another file along. The pump uses this so one file's edit
+ * only reloads or reshoots the boards that depend on it.
+ */
+export const artboardsForFiles = (manifest: Manifest, files: readonly string[]): string[] => {
+  const names = new Set(files);
+  const boards = manifest.artboards;
+  const shared = [...names].some((file) => !boards.some((board) => board.file === file));
+
+  return boards.filter((board) => shared || names.has(board.file)).map((board) => board.id);
+};
+
+const checkOpCoords = (
+  kind: string,
+  fields: readonly (readonly [string, number])[],
+): string | null => {
+  for (const [key, value] of fields) {
+    if (!Number.isFinite(value)) {
+      return `canvas ${kind} needs ${key} as a number`;
+    }
+
+    if (Math.abs(value) > MAX_COORD) {
+      return `canvas ${kind} needs ${key} within ±${String(MAX_COORD)}`;
+    }
+  }
+
+  return null;
+};
+
+const checkOpSize = (kind: string, width: number, height: number): string | null => {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return `canvas ${kind} needs width and height above zero`;
+  }
+
+  return null;
+};
+
+const checkAddOp = (op: Extract<CanvasOp, { op: "add" }>): string | null => {
+  const idProblem = checkId(op.id);
+
+  if (idProblem !== null) {
+    return `canvas add ${idProblem}`;
+  }
+
+  const nameProblem = checkName(op.name ?? op.id);
+
+  if (nameProblem !== null) {
+    return `canvas add ${nameProblem}`;
+  }
+
+  const fileProblem = checkProjectPath(op.file);
+
+  if (fileProblem !== null) {
+    return `canvas add ${fileProblem}`;
+  }
+
+  const geometry = checkOpCoords("add", [
+    ["x", op.x ?? 0],
+    ["y", op.y ?? 0],
+    ["width", op.width],
+    ["height", op.height],
+  ]);
+
+  if (geometry !== null) {
+    return geometry;
+  }
+
+  const size = checkOpSize("add", op.width, op.height);
+
+  if (size !== null) {
+    return size;
+  }
+
+  if (op.path !== undefined) {
+    const pathProblem = checkPagePath(op.path);
+
+    if (pathProblem !== null) {
+      return `canvas add ${pathProblem}`;
+    }
+  }
+
+  if (op.duration !== undefined && (!Number.isFinite(op.duration) || op.duration <= 0)) {
+    return "canvas add needs duration as a positive number of milliseconds";
+  }
+
+  return null;
+};
+
+const checkOneOp = (op: CanvasOp): string | null => {
+  switch (op.op) {
+    case "add": {
+      return checkAddOp(op);
+    }
+
+    case "move": {
+      return checkOpCoords("move", [
+        ["x", op.x],
+        ["y", op.y],
+      ]);
+    }
+
+    case "resize": {
+      return (
+        checkOpCoords("resize", [
+          ["width", op.width],
+          ["height", op.height],
+        ]) ?? checkOpSize("resize", op.width, op.height)
+      );
+    }
+
+    case "rename": {
+      const problem = checkName(op.name);
+
+      return problem === null ? null : `canvas rename ${problem}`;
+    }
+
+    case "remove": {
+      return null;
+    }
+
+    default: {
+      const exhaustive: never = op;
+
+      return `unknown canvas op: ${JSON.stringify(exhaustive)}`;
+    }
+  }
+};
+
+/**
+ * Validate every op against the manifest's rules, then apply the batch in
+ * one transaction so concurrent moves merge field by field. Returns the
+ * reason when the batch is refused, before anything is applied; null when
+ * it landed. Editors send moves and resizes through this; the room
+ * validates agent calls through its own stricter gate first.
+ */
+export const applyCanvasOps = (
+  doc: Y.Doc,
+  ops: readonly CanvasOp[],
+  origin: TransactionOrigin = null,
+): string | null => {
+  const canvas = canvasOf(doc);
+  let artboards = canvas.get(ARTBOARDS_KEY);
+
+  if (artboards === undefined) {
+    artboards = new Y.Array<Y.Map<unknown>>();
+    canvas.set(ARTBOARDS_KEY, artboards);
+  }
+
+  const ids = new Set(artboards.toArray().map((entry) => entry.get("id")));
+
+  for (const op of ops) {
+    const values = checkOneOp(op);
+
+    if (values !== null) {
+      return values;
+    }
+
+    if (op.op === "add") {
+      if (ids.has(op.id)) {
+        return `artboard ${op.id} is already on the canvas`;
+      }
+
+      ids.add(op.id);
+    } else {
+      if (!ids.has(op.id)) {
+        return `no artboard ${op.id} on the canvas`;
+      }
+
+      if (op.op === "remove") {
+        ids.delete(op.id);
+      }
+    }
+  }
+
+  doc.transact(() => {
+    for (const op of ops) {
+      if (op.op === "add") {
+        artboards.push([
+          artboardToMap({
+            duration: op.duration,
+            file: op.file,
+            height: op.height,
+            id: op.id,
+            name: op.name ?? op.id,
+            path: op.path,
+            width: op.width,
+            x: op.x ?? 0,
+            y: op.y ?? 0,
+          }),
+        ]);
+      } else if (op.op === "remove") {
+        const at = artboards.toArray().findIndex((entry) => entry.get("id") === op.id);
+        artboards.delete(at, 1);
+      } else {
+        const entry = artboards.toArray().find((candidate) => candidate.get("id") === op.id);
+
+        if (op.op === "move") {
+          entry?.set("x", op.x);
+          entry?.set("y", op.y);
+        } else if (op.op === "resize") {
+          entry?.set("width", op.width);
+          entry?.set("height", op.height);
+        } else {
+          entry?.set("name", op.name);
+        }
+      }
+    }
+  }, origin);
+
+  try {
+    parseManifest(exportStudioJson(doc));
+  } catch (error) {
+    return error instanceof Error ? error.message : "the canvas is broken";
+  }
+
+  return null;
 };
 
 /**
