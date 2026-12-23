@@ -121,6 +121,7 @@ jobs:
           bun-version: 1.5.0
       - run: bun install --frozen-lockfile
       - run: echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: cd apps/studio && bunx playwright install --with-deps chromium
       - run: vp check
       - run: vp -C packages/areia run check:frame
       - run: vp -C packages/areia run typecheck
