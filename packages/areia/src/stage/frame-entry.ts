@@ -217,7 +217,9 @@ const snapshot = async (
 
   const holder = document.createElement("div");
   holder.setAttribute("drawable", "");
-  holder.style.cssText = `position:relative;overflow:hidden;width:${String(stage.clientWidth)}px;height:${String(stage.clientHeight)}px;`;
+  // White like a page, so an artboard without a background still has a
+  // picture; one that never painted stays transparent.
+  holder.style.cssText = `position:relative;overflow:hidden;background:#fff;width:${String(stage.clientWidth)}px;height:${String(stage.clientHeight)}px;`;
   canvas.append(holder);
   canvas.style.cssText = "position:fixed;left:0;top:0;pointer-events:none;";
   document.body.append(canvas);

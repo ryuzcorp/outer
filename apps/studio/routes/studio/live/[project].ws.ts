@@ -92,16 +92,19 @@ export default defineRoom({
     ): Promise<{ text: string; version: number }> {
       sweepPending(ctx.room.getConnections());
       const adopted = await budgeted(ctx.storage).agentText(name, call);
-      await announce(
-        ctx.room.getConnections(),
-        {
-          origin: "agent",
-          type: "sync.update",
-          update: adopted.update,
-          version: adopted.version,
-        },
-        await tokenGeneration(keyStoreOf(ctx.storage)),
-      );
+
+      if (adopted.update !== null) {
+        await announce(
+          ctx.room.getConnections(),
+          {
+            origin: "agent",
+            type: "sync.update",
+            update: adopted.update,
+            version: adopted.version,
+          },
+          await tokenGeneration(keyStoreOf(ctx.storage)),
+        );
+      }
 
       return { text: adopted.text, version: adopted.version };
     },
@@ -113,16 +116,19 @@ export default defineRoom({
     ): Promise<{ text: string; version: number }> {
       sweepPending(ctx.room.getConnections());
       const adopted = await budgeted(ctx.storage).agentCreate(name, call);
-      await announce(
-        ctx.room.getConnections(),
-        {
-          origin: "agent",
-          type: "sync.update",
-          update: adopted.update,
-          version: adopted.version,
-        },
-        await tokenGeneration(keyStoreOf(ctx.storage)),
-      );
+
+      if (adopted.update !== null) {
+        await announce(
+          ctx.room.getConnections(),
+          {
+            origin: "agent",
+            type: "sync.update",
+            update: adopted.update,
+            version: adopted.version,
+          },
+          await tokenGeneration(keyStoreOf(ctx.storage)),
+        );
+      }
 
       return { text: adopted.text, version: adopted.version };
     },
@@ -134,16 +140,19 @@ export default defineRoom({
     ): Promise<{ text: string; version: number }> {
       sweepPending(ctx.room.getConnections());
       const adopted = await budgeted(ctx.storage).agentCanvas(name, call);
-      await announce(
-        ctx.room.getConnections(),
-        {
-          origin: "agent",
-          type: "sync.update",
-          update: adopted.update,
-          version: adopted.version,
-        },
-        await tokenGeneration(keyStoreOf(ctx.storage)),
-      );
+
+      if (adopted.update !== null) {
+        await announce(
+          ctx.room.getConnections(),
+          {
+            origin: "agent",
+            type: "sync.update",
+            update: adopted.update,
+            version: adopted.version,
+          },
+          await tokenGeneration(keyStoreOf(ctx.storage)),
+        );
+      }
 
       return { text: adopted.text, version: adopted.version };
     },

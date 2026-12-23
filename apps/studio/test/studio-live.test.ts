@@ -1,4 +1,3 @@
-import { execSync, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -11,7 +10,7 @@ import type { Browser, BrowserContext, Page } from "playwright";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 
 import { readProjectContent } from "../server/live/mcp.ts";
-import { buildAndServe } from "./serve.ts";
+import { buildAndServe, serve } from "./serve.ts";
 import type { Served } from "./serve.ts";
 import "./studio-probe.ts";
 
@@ -46,53 +45,6 @@ let pageB: Page;
 const problems: string[] = [];
 
 const base = (): string => app.url;
-
-const serveOnly = async (): Promise<Served> => {
-  const vp = path.join(root, "node_modules/.bin/vp");
-
-  const child = spawn(vp, ["preview", "--port", String(PORT)], {
-    cwd: root,
-    detached: true,
-    env: process.env,
-    stdio: "ignore",
-  });
-
-  const deadline = Date.now() + 60_000;
-
-  for (;;) {
-    try {
-      // eslint-disable-next-line no-await-in-loop -- readiness polls one server until it answers.
-      const response = await fetch(`${base()}/`);
-
-      if (response.ok) {
-        // eslint-disable-next-line no-await-in-loop -- drains the probe body before returning.
-        await response.arrayBuffer();
-
-        return {
-          stop: () => {
-            if (child.pid !== undefined) {
-              try {
-                process.kill(-child.pid, "SIGKILL");
-              } catch {
-                // Already gone.
-              }
-            }
-          },
-          url: base(),
-        };
-      }
-    } catch {
-      // Not up yet.
-    }
-
-    if (Date.now() > deadline) {
-      throw new Error("the preview did not come up");
-    }
-
-    // eslint-disable-next-line no-await-in-loop -- readiness paces its own retries.
-    await sleep(250);
-  }
-};
 
 beforeAll(async () => {
   app = await buildAndServe(root, PORT, { VITE_STUDIO_SETUP_TOKEN: SETUP });
@@ -399,8 +351,18 @@ test("an agent artboard appears on both tabs", async () => {
     );
   }
 
-  await awaitFrameText(pageA, "agent", "Agent board");
-  await awaitFrameText(pageB, "agent", "Agent board");
+  // Nobody touched it on this tab, so it shows as a picture; going there
+  // brings it to life.
+  for (const page of [pageA, pageB]) {
+    // eslint-disable-next-line no-await-in-loop -- one tab at a time.
+    await page.waitForFunction(() => window.__studio.shots().has("agent"), null, {
+      timeout: 10_000,
+    });
+    // eslint-disable-next-line no-await-in-loop -- as above.
+    await page.evaluate(() => window.__studio.center("agent"));
+    // eslint-disable-next-line no-await-in-loop -- as above.
+    await awaitFrameText(page, "agent", "Agent board");
+  }
 }, 240_000);
 
 test("a broken file keeps the last good version and says so, then repairs", async () => {
@@ -459,15 +421,8 @@ test("the server dies and comes back; tabs, server and files agree", async () =>
 
   expect(snapshot.length).toBeGreaterThan(0);
 
-  // SIGKILL the preview child: the tabs must ride out a crash, not a
-  // graceful shutdown.
-  try {
-    execSync(`pkill -f "preview --port ${String(PORT)}"`, { stdio: "ignore" });
-  } catch {
-    // Nothing matched: the server is already gone.
-  }
-
-  await sleep(1000);
+  // The tabs must ride out a crash, not a graceful shutdown.
+  app.kill();
 
   // The connection line while the socket is down.
   await pageA.waitForFunction(
@@ -477,7 +432,7 @@ test("the server dies and comes back; tabs, server and files agree", async () =>
   );
   await pageA.screenshot({ path: "/tmp/live-reconnecting.png" });
 
-  app = await serveOnly();
+  app = await serve(root, PORT);
 
   await pageA.waitForFunction(() => window.__studio.note() === "", null, { timeout: 120_000 });
   await pageB.waitForFunction(() => window.__studio.note() === "", null, { timeout: 120_000 });
@@ -558,6 +513,7 @@ test("an open text editor survives an agent edit of the same file", async () => 
   await openTab(pageA, `${PROJECT}-overlay`, token);
   await openTab(pageB, `${PROJECT}-overlay`, token);
 
+  await pageA.evaluate(() => window.__studio.setZoom(1));
   await pageA.evaluate((id) => window.__studio.center(id), "landing");
   await pageA.evaluate((id) => window.__studio.select(id), "landing");
   await pageA.waitForFunction((id) => window.__studio.hosts.has(id), "landing", {
@@ -583,8 +539,8 @@ test("an open text editor survives an agent edit of the same file", async () => 
 
   await tool(`${PROJECT}-overlay`, token, "edit_artboard", {
     file: "pages/landing.tsx",
-    new: "\n// agent alongside\n",
-    old: "",
+    new: "// agent alongside\nexport default function Landing",
+    old: "export default function Landing",
   });
 
   await pageA.waitForFunction(
@@ -676,10 +632,16 @@ test("both tabs, the server and the exported files are identical", async () => {
     }
   }
 
-  const serverFiles = fileTexts([...seen.entries()]).toSorted(([a], [b]) => (a < b ? -1 : 1));
-  const tabFiles = fileTexts(filesA).toSorted(([a], [b]) => (a < b ? -1 : 1));
+  const tabFiles = new Map(fileTexts(filesA));
 
-  expect(serverFiles).toEqual(tabFiles);
+  for (const [file, source] of seen) {
+    expect(source).toBe(tabFiles.get(file));
+  }
+
+  // The agent reads only what an artboard uses; a tab that starts from
+  // nothing holds everything the server has.
+  await openTab(pageB, `${PROJECT}-final`, token);
+  expect(await filesOf(pageB)).toEqual(filesA);
   expect(problems).toEqual([]);
 }, 240_000);
 

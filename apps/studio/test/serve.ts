@@ -29,6 +29,8 @@ export const run = async (
 };
 
 export interface Served {
+  /** Ends the server and its children at once, like a crash. */
+  readonly kill: () => void;
   readonly stop: () => void;
   readonly url: string;
 }
@@ -96,14 +98,42 @@ const readHolder = async (lock: string): Promise<number | null> => {
   }
 };
 
+/** Serve the last build of the Vite+ app in `cwd`. */
+export const serve = async (
+  cwd: string,
+  port: number,
+  env: NodeJS.ProcessEnv = baseEnv,
+): Promise<Served> => {
+  const vp = path.join(cwd, "node_modules/.bin/vp");
+
+  // `vp` starts a child of its own; a process group lets us stop both.
+  const server = spawn(vp, ["preview", "--port", String(port)], {
+    cwd,
+    detached: true,
+    env,
+  });
+
+  for await (const line of createInterface(server.stdout)) {
+    const url = /http:\/\/localhost:\d+\//u.exec(stripVTControlCharacters(line))?.[0];
+
+    if (url) {
+      // No trailing slash: callers append paths, and a double slash
+      // misses every route.
+      return {
+        kill: () => process.kill(-(server.pid ?? 0), "SIGKILL"),
+        stop: () => process.kill(-(server.pid ?? 0)),
+        url: url.replace(/\/$/u, ""),
+      };
+    }
+  }
+
+  throw new Error(`the preview of ${cwd} stopped before it was ready`);
+};
+
 /**
  * Build the Vite+ app in `cwd` and serve the result, like production.
  * `extraEnv` tweaks the build environment: a key set to undefined drops
  * it, so a test can build without a token the ambient shell carries.
- * `STUDIO_PREVIEW_URL` skips the build and serve entirely, running the
- * file against a preview the operator started (one build, many runs);
- * the address variable is the only fork, the tests themselves do not
- * branch.
  */
 export const buildAndServe = async (
   cwd: string,
@@ -122,35 +152,7 @@ export const buildAndServe = async (
     ),
   );
 
-  const only = process.env["STUDIO_PREVIEW_URL"];
+  await withBuildLock(cwd, () => run(path.join(cwd, "node_modules/.bin/vp"), ["build"], cwd, env));
 
-  if (only !== undefined && only !== "") {
-    // eslint-disable-next-line no-empty-function -- the operator owns this preview: there is nothing to stop.
-    return { stop: () => {}, url: only.replace(/\/$/u, "") };
-  }
-
-  const vp = path.join(cwd, "node_modules/.bin/vp");
-  await withBuildLock(cwd, () => run(vp, ["build"], cwd, env));
-
-  // `vp` starts a child of its own; a process group lets us stop both.
-  const server = spawn(vp, ["preview", "--port", String(port)], {
-    cwd,
-    detached: true,
-    env,
-  });
-
-  for await (const line of createInterface(server.stdout)) {
-    const url = /http:\/\/localhost:\d+\//u.exec(stripVTControlCharacters(line))?.[0];
-
-    if (url) {
-      // No trailing slash: callers append paths, and a double slash
-      // misses every route.
-      return {
-        stop: () => process.kill(-(server.pid ?? 0)),
-        url: url.replace(/\/$/u, ""),
-      };
-    }
-  }
-
-  throw new Error(`the preview of ${cwd} stopped before it was ready`);
+  return await serve(cwd, port, env);
 };

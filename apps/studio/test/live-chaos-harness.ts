@@ -329,7 +329,11 @@ export class Sim {
    * every connection, like the room action does. Delivery still drops,
    * duplicates and reorders through the hostile inbox.
    */
-  agentSend(result: { update: string; version: number }): void {
+  agentSend(result: { update: string | null; version: number }): void {
+    if (result.update === null) {
+      return;
+    }
+
     for (const [conn, wire] of this.wires) {
       if (wire.readyState === 1) {
         this.inbox.push({

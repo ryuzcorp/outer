@@ -116,7 +116,7 @@ export class LivePool {
     project: LiveProject;
     version: number;
     text: string;
-    update: string;
+    update: string | null;
   }> {
     this.takeBudget(name, updateCost(call.file.length + call.old.length + call.next.length));
 
@@ -133,7 +133,7 @@ export class LivePool {
     project: LiveProject;
     version: number;
     text: string;
-    update: string;
+    update: string | null;
   }> {
     this.takeBudget(name, updateCost(call.file.length + call.text.length));
 
@@ -150,7 +150,7 @@ export class LivePool {
     project: LiveProject;
     version: number;
     text: string;
-    update: string;
+    update: string | null;
   }> {
     this.takeBudget(name, updateCost(JSON.stringify(call.ops).length));
 

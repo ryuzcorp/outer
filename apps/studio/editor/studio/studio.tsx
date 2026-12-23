@@ -25,7 +25,7 @@ import { resolveSelection } from "../selection.ts";
 import type { Selection } from "../selection.ts";
 import { Transport } from "../transport.tsx";
 import { InfiniteCanvas } from "./canvas.tsx";
-import type { CardStore, StudioActions, TextDraft } from "./cards.ts";
+import type { CanvasShot, CardStore, StudioActions, TextDraft } from "./cards.ts";
 import { createCardStore, dropCard, syncCard, writeCard } from "./cards.ts";
 import type { FrameHost } from "./frames.ts";
 import { swallowRejection } from "./frames.ts";
@@ -265,7 +265,11 @@ export const Studio = () => {
 
     if (ids.length > 0) {
       touchLive(ids);
-      void changed(ids, liveSet());
+      changed(ids, liveSet());
+    } else {
+      // Only the canvas changed: an artboard someone added or resized
+      // needs its picture.
+      pump();
     }
   });
 
@@ -515,7 +519,7 @@ export const Studio = () => {
    */
   const gapIfDue = (
     board: Artboard,
-    shot: { rev: number; scale: number } | null,
+    shot: CanvasShot | null,
     need: number | undefined,
     inView: boolean,
   ): number | null => {
@@ -529,7 +533,13 @@ export const Studio = () => {
 
     // Compared with the scale this board would really be taken at: asking
     // for more than that would photograph it again forever.
-    if ((shot?.scale ?? -1) >= targetScale(gap) && (need === undefined || shot?.rev === need)) {
+    if (
+      shot !== null &&
+      shot.width === board.width &&
+      shot.height === board.height &&
+      shot.scale >= targetScale(gap) &&
+      (need === undefined || shot.rev === need)
+    ) {
       return null;
     }
 
@@ -689,7 +699,13 @@ export const Studio = () => {
 
       if (scale >= (cards().values.get(board.id)?.shot?.scale ?? -1)) {
         writeCard(cards(), board.id, {
-          shot: { canvas: pictureOf(bitmap), rev: epoch, scale },
+          shot: {
+            canvas: pictureOf(bitmap),
+            height: board.height,
+            rev: epoch,
+            scale,
+            width: board.width,
+          },
         });
         box().stale.delete(board.id);
 

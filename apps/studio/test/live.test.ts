@@ -120,6 +120,73 @@ test("the pool applies updates and survives a restart", async () => {
   expect(reloadedProject.version).toBeGreaterThanOrEqual(1);
 });
 
+test("a resend that holds nothing new makes no version and tells nobody else", async () => {
+  const store = new MemoryStore();
+  const pool = poolOn(store);
+  const doc = new Y.Doc();
+  const text = new Y.Text("one two");
+  doc.getMap("files").set("a.txt", text);
+  await pool.apply("p", encodeUpdate(Y.encodeStateAsUpdate(doc)));
+
+  text.delete(0, 4);
+  // Relative to its own state this still names the deletion, on every beat.
+  const beat = encodeUpdate(Y.encodeStateAsUpdate(doc, Y.encodeStateVector(doc)));
+  const deleted = await pool.apply("p", beat);
+  expect(deleted.version).toBe(2);
+  expect(deleted.project.file("a.txt")).toBe("two");
+
+  const told: ServerMessage[] = [];
+  const answered: ServerMessage[] = [];
+
+  const sender: RoomSender = {
+    broadcast: (message) => told.push(message),
+    close: () => {
+      throw new Error("closed");
+    },
+    send: (message) => answered.push(message),
+  };
+
+  for (let index = 0; index < 20; index += 1) {
+    // oxlint-disable-next-line no-await-in-loop -- one tab sends in order.
+    await onMessage(
+      pool,
+      new ConnectionRates(),
+      "p",
+      "tab",
+      { type: "sync.update", update: beat },
+      sender,
+    );
+  }
+
+  expect(told).toEqual([]);
+  // The sender still learns that its text is safe.
+  expect(answered).toHaveLength(20);
+  expect(answered[19]).toEqual({ type: "sync.update", update: beat, version: 2 });
+
+  const reloaded = await poolOn(store).project("p");
+  expect(reloaded.version).toBe(2);
+
+  // An update that waits for one it depends on changes nothing yet, and
+  // must survive a restart all the same.
+  const early = new Y.Doc();
+  early.getMap("files").set("b.txt", new Y.Text("b"));
+  const before = Y.encodeStateVector(early);
+  const base = encodeUpdate(Y.encodeStateAsUpdate(early));
+  const file = early.getMap("files").get("b.txt");
+
+  if (!(file instanceof Y.Text)) {
+    throw new TypeError("no file");
+  }
+
+  file.insert(1, "c");
+  await pool.apply("p", encodeUpdate(Y.encodeStateAsUpdate(early, before)));
+
+  const restarted = poolOn(store);
+  await restarted.apply("p", base);
+  const whole = await restarted.project("p");
+  expect(whole.file("b.txt")).toBe("bc");
+});
+
 test("an oversize file refuses and the document stands", async () => {
   const pool = poolOn(new MemoryStore());
 
@@ -922,7 +989,7 @@ const mcpNet = (pool: LivePool, token: string): McpNet => ({
   token: () => Promise.resolve(token),
 });
 
-const stripUpdate = <T extends { update: string }>(result: T): Omit<T, "update"> => {
+const stripUpdate = <T extends { update: string | null }>(result: T): Omit<T, "update"> => {
   const { update: _update, ...rest } = result;
 
   return rest;

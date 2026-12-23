@@ -374,11 +374,17 @@ export const onMessage = async (
       // the sender's UndoManager ignores the changeless transaction, and
       // the version on it tells the tab its edit is saved. Without the
       // echo the author would never learn its own version.
-      sender.broadcast({
+      const echo = {
         type: "sync.update",
         update: message.update,
         version: result.version,
-      });
+      } as const;
+
+      if (result.update === null) {
+        sender.send(echo);
+      } else {
+        sender.broadcast(echo);
+      }
 
       return;
     }

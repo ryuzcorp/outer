@@ -23,8 +23,11 @@ import type { FrameHost } from "./frames.ts";
 /** One idle picture: a finished canvas, and the scale it was taken at. */
 export interface CanvasShot {
   readonly canvas: HTMLCanvasElement;
+  /** The artboard's size when it was taken. */
+  readonly height: number;
   readonly rev: number;
   readonly scale: number;
+  readonly width: number;
 }
 
 /** Text being edited in editor DOM over one board, and where it commits. */

@@ -18,7 +18,6 @@ import { handleMcp } from "../server/live/mcp.ts";
 import type { McpNet } from "../server/live/mcp.ts";
 import { MemoryStore } from "../server/live/memory-store.ts";
 import { LivePool } from "../server/live/pool.ts";
-import { EMPTY_UPDATE } from "../server/live/project.ts";
 import { authedPeers } from "../server/live/room.ts";
 import type { AudiencePeer, ConnectionMark } from "../server/live/room.ts";
 import type { ProjectStore } from "../server/live/store.ts";
@@ -594,7 +593,7 @@ test("answers survive an eviction, so a retry answers without applying", async (
 
   expect(retry.text).toBe(`already applied as update ${first.version}`);
   expect(retry.version).toBe(first.version);
-  expect(retry.update).toBe(EMPTY_UPDATE);
+  expect(retry.update).toBeNull();
   const room = await after.project("evict");
   expect(room.file("note.txt")).toBe("A");
 });
@@ -640,7 +639,7 @@ test("a crash before the put remembers nothing, so the retry applies once", asyn
   });
 
   expect(retry.text).toContain("applied as update");
-  expect(retry.update).not.toBe(EMPTY_UPDATE);
+  expect(retry.update).not.toBeNull();
   const room = await after.project("crash");
   expect(room.file("n.txt")).toBe("A");
 });
@@ -670,7 +669,7 @@ test("answers survive a snapshot, so a retry after a restart replays", async () 
 
   expect(retry.text).toBe(`already applied as update ${first.version}`);
   expect(retry.version).toBe(first.version);
-  expect(retry.update).toBe(EMPTY_UPDATE);
+  expect(retry.update).toBeNull();
   const room = await after.project("snap");
   expect(room.file("f.txt")).toBe("hi!");
 });
@@ -717,7 +716,7 @@ test("200 answers of large edits stay tiny in the snapshot meta", async () => {
   });
 
   expect(replayed.text).toContain("already applied as update");
-  expect(replayed.update).toBe(EMPTY_UPDATE);
+  expect(replayed.update).toBeNull();
 
   const recreated = await after.agentCreate("m", {
     file: "f1.txt",

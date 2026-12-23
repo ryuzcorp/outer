@@ -87,7 +87,8 @@ export interface ProjectSnapshot {
 export interface AppliedUpdate {
   readonly changed: readonly string[];
   readonly version: number;
-  readonly update: string;
+  /** Null when the document already held all of it: nothing to keep or tell. */
+  readonly update: string | null;
 }
 
 interface PendingShot {
@@ -106,12 +107,9 @@ interface PendingShot {
 interface AgentAnswer {
   readonly version: number;
   readonly text: string;
-  /** The coded update that applied, for the pool to persist. */
-  readonly update: string;
+  /** The coded update that applied, for the pool to persist; null for a replayed answer. */
+  readonly update: string | null;
 }
-
-/** The coded form of an empty update: a replayed answer changes nothing. */
-export const EMPTY_UPDATE = encodeUpdate(new Uint8Array([0, 0]));
 
 /**
  * The first root name an update touches that the document must never
@@ -308,6 +306,8 @@ const fingerprintArgs = (parts: readonly string[]): string => {
  * anything outside the files map (the canvas) changed with it.
  */
 interface Observed {
+  /** Whether the document took anything from it. */
+  readonly landed: boolean;
   readonly changedPaths: Set<string>;
   readonly canvasTouched: boolean;
 }
@@ -503,6 +503,15 @@ export class LiveProject {
       throw new LiveError("LIVE_CHANGE", "the update does not apply to this document");
     }
 
+    // A tab's diff names every deletion the document ever saw, so most
+    // resends hold nothing new: no version, no log entry, no broadcast. One
+    // that waits for updates it depends on is news, and must be kept.
+    const { pendingDs, pendingStructs } = this.doc.store;
+
+    if (!observed.landed && pendingDs === null && pendingStructs === null) {
+      return { changed: [], update: null, version: this.clock };
+    }
+
     // Browser updates are never judged on syntax: two valid edits can
     // merge into broken code, and resending the same update after every
     // reconnect must not lock the person out. Only structure and limits.
@@ -551,7 +560,7 @@ export class LiveProject {
     if (known !== undefined) {
       return {
         text: `already applied as update ${known}`,
-        update: EMPTY_UPDATE,
+        update: null,
         version: known,
       };
     }
@@ -571,7 +580,7 @@ export class LiveProject {
     if (known !== undefined) {
       return {
         text: `already applied as update ${known}`,
-        update: EMPTY_UPDATE,
+        update: null,
         version: known,
       };
     }
@@ -611,7 +620,7 @@ export class LiveProject {
     if (known !== undefined) {
       return {
         text: `already applied as update ${known}`,
-        update: EMPTY_UPDATE,
+        update: null,
         version: known,
       };
     }
@@ -1023,6 +1032,7 @@ export class LiveProject {
 
     const changedPaths = new Set<string>();
     let canvasTouched = false;
+    let landed = false;
 
     const listener = (
       _update: Uint8Array,
@@ -1030,6 +1040,8 @@ export class LiveProject {
       _doc: Y.Doc,
       transaction: Y.Transaction,
     ): void => {
+      landed = true;
+
       for (const [type, keys] of transaction.changed) {
         if (type === filesObject) {
           for (const key of keys) {
@@ -1061,7 +1073,7 @@ export class LiveProject {
       this.doc.off("update", listener);
     }
 
-    return { canvasTouched, changedPaths, result };
+    return { canvasTouched, changedPaths, landed, result };
   }
 
   /** The files map: values narrow to `Y.Text` with `instanceof` at use. */

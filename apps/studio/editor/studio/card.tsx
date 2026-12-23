@@ -372,6 +372,9 @@ const familyOf = (stack: string): string => {
   return generic ?? "sans-serif";
 };
 
+/** Text fields that already hold their first text. */
+const filled = new WeakSet<HTMLInputElement>();
+
 const TextOverlay = (props: {
   id: string;
   text: AtomHandle<TextDraft | null>;
@@ -392,7 +395,6 @@ const TextOverlay = (props: {
   return (
     <input
       data-text-overlay=""
-      defaultValue={value}
       onblur={(event: FocusEvent) => {
         // SAFETY: the blur target is the input this handler is bound to.
         const next = (event.target as HTMLInputElement | null)?.value ?? "";
@@ -419,14 +421,16 @@ const TextOverlay = (props: {
       onpointerdown={(event: PointerEvent) => event.stopPropagation()}
       onpointerup={(event: PointerEvent) => event.stopPropagation()}
       ref={(element: HTMLInputElement | null) => {
-        // defaultValue paints as an attribute the browser ignores on inputs:
-        // the live value starts empty unless it is assigned here.
-        if (element && element.value !== value) {
-          element.value = value;
+        // Renders call this again with the same element, and by then it
+        // holds what the person typed.
+        if (!element || filled.has(element)) {
+          return;
         }
 
-        element?.focus();
-        element?.select();
+        filled.add(element);
+        element.value = value;
+        element.focus();
+        element.select();
       }}
       style={{
         backgroundColor: "transparent",
