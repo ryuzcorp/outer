@@ -357,12 +357,13 @@ chmod 0700 /run/edge-auth
 
 # studio_exec code runner (the compose `runner` service): restart only when
 # its code or service definition changed, and never block the rollout on
-# it — without the runner the tool just stays hidden and Outer starts
-# either way.
+# it: Outer starts either way, and a run answers that the runner is
+# unreachable. Recreated by force: Compose sees no change when only the
+# mounted code differs, and the runner does not watch its files.
 runner_key="$(sha256sum /srv/outer/compose.yaml /srv/outer/runner/index.js /srv/outer/runner/wrangler.json 2>/dev/null | sha256sum | cut -d' ' -f1 || true)"
 if [[ "$runner_key" != "$(cat /srv/outer/runner.sha 2>/dev/null)" ]]; then
     if docker compose --env-file /srv/outer/release.env \
-        -f /srv/outer/compose.yaml up -d runner; then
+        -f /srv/outer/compose.yaml up -d --force-recreate runner; then
         printf '%s\n' "$runner_key" > /srv/outer/runner.sha
     else
         echo "remote: warning: the runner failed to start; continuing without studio_exec (Outer starts either way)" >&2
