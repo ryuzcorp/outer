@@ -38,6 +38,9 @@ const RATE_WINDOW_MS: i64 = 3_600_000;
 /// `/oauth/authorize` GET budget per IP: one fetch per sign-in plus retries,
 /// generous for CGNAT. The browser calls this from the user's own address.
 const AUTHORIZE_LIMIT: u32 = 120;
+/// `/oauth/account` GET budget per IP: Studio calls it once per agent
+/// session setup, same window as the authorize page.
+const ACCOUNT_LIMIT: u32 = 120;
 /// A public client that retries a refresh with the token it just rotated
 /// away gets the same pair back inside this window instead of a revocation.
 const REFRESH_REUSE_GRACE_MS: i64 = 30_000;
@@ -67,7 +70,7 @@ pub const WELL_KNOWN_PATHS: &[&str] = &[
 ];
 
 pub fn router(state: AuthState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route(PROTECTED_RESOURCE_PATH, get(protected_resource))
         .route(PROTECTED_RESOURCE_MCP_PATH, get(protected_resource))
         .route(AUTHORIZATION_SERVER_PATH, get(authorization_server))
@@ -75,8 +78,16 @@ pub fn router(state: AuthState) -> Router {
         .route("/oauth/register", post(register))
         .route("/oauth/authorize", get(authorize_get).post(authorize_post))
         .route("/oauth/token", post(token))
-        .route("/oauth/revoke", post(revoke))
-        .with_state(state)
+        .route("/oauth/revoke", post(revoke));
+    // Studio's account endpoint only exists when the Studio resource is
+    // configured: unset, the path falls through exactly as before (the
+    // platform fallback, then the site).
+    let router = if state.config.studio_resource.is_some() {
+        router.route("/oauth/account", get(account))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 fn json_nostore(value: serde_json::Value) -> Response {
@@ -1910,6 +1921,117 @@ fn ttl_ms(ttl: std::time::Duration, fallback_ms: i64) -> i64 {
     } else {
         fallback_ms
     }
+}
+
+/// `GET /oauth/account` for Studio: the account behind a valid, unexpired,
+/// unrevoked Studio access token. Only routed when the Studio resource is
+/// configured. Anything else — a missing, unknown, expired or revoked
+/// token, an Outer MCP (`apps`) token, a suspended or deleted account —
+/// gets 401 with a `WWW-Authenticate` challenge, like any invalid token.
+/// Never an email address: Studio has no product need for one. Answers
+/// `Cache-Control: no-store` and is rate limited per IP like the
+/// neighbouring routes.
+async fn account(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    let now = now_ms();
+    let ip = request_ip(&headers, state.config.behind_tunnel, Some(peer))
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Some(retry_after_s) = limits::check_and_record(
+        &state.pool,
+        &format!("ip:{ip}"),
+        "oauth_account",
+        ACCOUNT_LIMIT,
+        RATE_WINDOW_MS,
+        now,
+    )
+    .await
+    .unwrap_or(None)
+    {
+        return rate_limited_json_with(retry_after_s, "too many requests");
+    }
+    let Some(studio) = state.config.studio_resource.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let unauthorized = || {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            super::studio_www_authenticate(),
+        );
+        headers.insert("cache-control", "no-store".parse().unwrap());
+        headers.insert("pragma", "no-cache".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        (
+            StatusCode::UNAUTHORIZED,
+            headers,
+            Json(json!({
+                "error": "invalid_token",
+                "error_description": "a valid Studio token is required",
+            }))
+            .0
+            .to_string(),
+        )
+            .into_response()
+    };
+    let Some(token) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return unauthorized();
+    };
+    // The Studio resource only: pre-Studio rows store NULL and mean Outer's
+    // MCP, so they never match. The `user` join rejects deleted accounts;
+    // a live ban rejects below, an expired temporary one no longer counts.
+    let row: Option<(i64, String, String, Option<String>, String, String, Option<i64>, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT t.expiresAt, t.referenceId, u.id, u.name, u.email, u.plan, c.lastUsedAt, u.banned, u.banExpires \
+         FROM oauthAccessToken t JOIN oauthConsent c ON c.id = t.referenceId \
+         JOIN user u ON u.id = c.userId \
+         WHERE t.token = ? AND t.expiresAt > ? \
+           AND (t.revoked IS NULL OR t.revoked = 0) \
+           AND c.revokedAt IS NULL AND t.resources = ?",
+    )
+    .bind(tokens::sha256_hex(token))
+    .bind(now)
+    .bind(&studio)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((
+        expires_at,
+        grant_id,
+        account_id,
+        name,
+        email,
+        plan,
+        last_used_at,
+        banned,
+        ban_expires,
+    )) = row
+    else {
+        return unauthorized();
+    };
+    if banned != 0 && ban_expires.is_none_or(|until| now < until) {
+        return unauthorized();
+    }
+    super::touch_grant(&state.pool, &grant_id, last_used_at, now)
+        .await
+        .ok();
+    let display_name = match name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => email.split('@').next().unwrap_or(&email).to_string(),
+    };
+    json_nostore(json!({
+        "account_id": account_id,
+        "display_name": display_name,
+        "plan": plan,
+        "expires_at": expires_at,
+    }))
 }
 
 /// `POST /oauth/revoke` (RFC 7009): always 200, even for unknown tokens.

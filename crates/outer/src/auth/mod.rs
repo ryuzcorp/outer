@@ -1237,6 +1237,16 @@ pub fn www_authenticate(cfg: &AuthConfig) -> HeaderValue {
     .expect("issuer is set by config, not the request")
 }
 
+/// The 401 challenge for Studio's `/oauth/account`: the request carries no
+/// usable Studio token. `scope="studio"` names what would be accepted; no
+/// email, no account detail.
+pub fn studio_www_authenticate() -> HeaderValue {
+    HeaderValue::from_str(
+        "Bearer error=\"invalid_token\", error_description=\"A valid Studio token is required\", scope=\"studio\"",
+    )
+    .expect("the Studio challenge is a fixed string")
+}
+
 /// Web sessions (`__Host-outer_sid`, 30 days). Only the hash is stored.
 pub const SESSION_COOKIE: &str = "__Host-outer_sid";
 /// How recently an admin must have signed in to act on an app they don't own
