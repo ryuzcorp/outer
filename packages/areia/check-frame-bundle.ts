@@ -12,16 +12,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 const root = import.meta.dirname;
+
 const committed = path.join(root, "..", "..", "apps", "studio", "public", "areia-frame.min.js");
 
 const scratch = await mkdtemp(path.join(tmpdir(), "areia-frame-"));
+
 try {
   const build = Bun.spawnSync(["bun", "./build-frame.ts"], {
     cwd: root,
     env: { ...process.env, FRAME_OUTDIR: scratch },
   });
+
   if (!build.success) {
     console.error(build.stderr.toString());
+
     throw new Error("frame rebuild failed");
   }
 

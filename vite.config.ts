@@ -1,3 +1,6 @@
+import antiSlop from "ultracite/oxlint/anti-slop";
+import core from "ultracite/oxlint/core";
+import ultracite from "ultracite/oxfmt";
 import { defineConfig } from "vite-plus";
 
 // Workspace root config: owns lint, fmt, staged and the task graph.
@@ -9,6 +12,18 @@ import { defineConfig } from "vite-plus";
 // Globs resolve from this file: use workspace paths (apps/website/**).
 // Vite+ covers the apps, the shared packages and the root scripts. The Rust
 // crates hold byte-exact test fixtures, so they and the rest stay out.
+//
+// Outer Studio (apps/studio, packages/areia) lints under the stricter
+// Areia rules — ultracite oxlint core plus anti-slop and ilha/oxlint —
+// applied through `overrides` scoped to its paths only, so the website
+// and dashboard keep exactly the rules and formatting they have today.
+// The plugin implementations load globally (oxlint cannot scope
+// `jsPlugins` per path), but their rules switch on only inside the
+// Studio override; with no rule enabled elsewhere they change nothing
+// outside it. The formatter scopes the same way through oxfmt
+// `overrides`: the site keeps the root defaults it has today, Studio
+// paths format under ultracite oxfmt (how they arrived). `vp check`
+// must leave website/dashboard files untouched.
 const ignorePatterns = [
   "**/dist/**",
   "**/.astro/**",
@@ -19,6 +34,12 @@ const ignorePatterns = [
   "apps/website/public/**",
   "apps/website/brand-src/**",
   "apps/dashboard/public/**",
+  // Studio build output: the committed frame bundle is generated
+  // (regenerate with `bun ./build-frame.ts` in packages/areia), and
+  // void writes its own state beside the app.
+  "**/*.min.js",
+  "apps/studio/.void/**",
+  "apps/studio/.wrangler/**",
   "dist/**",
   "crates/**",
   "e2e/**",
@@ -27,12 +48,54 @@ const ignorePatterns = [
   ".github/**",
   "*.md",
 ];
+const { ignorePatterns: _ultraciteIgnores, ...ultraciteFmt } = ultracite;
 export default defineConfig({
   fmt: {
-    ignorePatterns,
+    ignorePatterns: [...(ultracite.ignorePatterns ?? []), ...ignorePatterns],
+    overrides: [{ files: ["apps/studio/**", "packages/areia/**"], ...ultraciteFmt }],
   },
   lint: {
     ignorePatterns,
+    jsPlugins: [...(antiSlop.jsPlugins ?? []), "ilha/oxlint"],
+    overrides: [
+      {
+        files: ["apps/studio/**", "packages/areia/**"],
+        rules: {
+          ...antiSlop.rules,
+          ...core.rules,
+          "oxlint-plugin-ilha/function-in-atom": "error",
+          "oxlint-plugin-ilha/no-conditional-primitive": "error",
+          "oxlint-plugin-ilha/no-instruction-outside-generator": "error",
+          "oxlint-plugin-ilha/no-primitive-outside-component": "error",
+          "oxlint-plugin-ilha/no-react-props": "error",
+          "oxlint-plugin-ilha/require-key-in-map": "error",
+        },
+      },
+      {
+        // A network simulation: it must take its steps strictly one after
+        // another and draw bits from its own generator. Rewriting it to fit
+        // these rules changed its schedule and made it report false failures.
+        files: ["apps/studio/test/live-chaos-harness.ts"],
+        rules: {
+          "anti-slop/no-chained-type-assertions": "off",
+          "anti-slop/no-known-value-widening": "off",
+          "anti-slop/no-unknown-returns": "off",
+          "anti-slop/require-safety-comment-for-type-assertion": "off",
+          "eslint/complexity": "off",
+          "eslint/func-style": "off",
+          "eslint/no-await-in-loop": "off",
+          "eslint/no-bitwise": "off",
+          "eslint/no-empty-function": "off",
+          "eslint/no-nested-ternary": "off",
+          "eslint/prefer-named-capture-group": "off",
+          "eslint/require-await": "off",
+          "typescript/consistent-type-imports": "off",
+          "typescript/method-signature-style": "off",
+          "typescript/no-invalid-void-type": "off",
+          "unicorn/no-await-expression-member": "off",
+        },
+      },
+    ],
   },
   staged: {
     "*": "vp check --fix",
