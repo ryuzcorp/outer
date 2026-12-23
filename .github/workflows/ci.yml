@@ -153,6 +153,7 @@ jobs:
       - run: vp -C apps/studio test run test/ilha-scope.test.ts
       - run: vp -C apps/studio test run test/studio-proof.test.ts
       - run: vp -C apps/studio test run test/studio-canvas.test.ts
+      - run: vp -C apps/studio test run test/studio-live.test.ts
       - run: vp -C apps/studio test run test/studio-pictures.test.ts
 
   studio-browser-b:

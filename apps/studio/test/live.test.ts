@@ -1651,3 +1651,122 @@ test("100 parallel screenshots share one provider round trip", async () => {
     expect(answer.provider).toBe("c1");
   }
 });
+
+test("200 quick text edits never show the author older text and converge on a second client", async () => {
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "doc.txt",
+      key: "converge-seed",
+      text: "start\n",
+    });
+
+    const author = new StudioClient(
+      "ws://sim",
+      "c0",
+      "token",
+      "a",
+      {},
+      { heartbeatMs: 0, retryDelay: () => 0 },
+    );
+
+    const other = new StudioClient(
+      "ws://sim",
+      "c1",
+      "token",
+      "b",
+      {},
+      { heartbeatMs: 0, retryDelay: () => 0 },
+    );
+
+    author.connect();
+    other.connect();
+
+    // Both tabs join before the first keystroke: the seed is the base the
+    // 200 appends measure against. Recursion, not await-in-loop: each
+    // pump must settle before the next one runs.
+    const settleJoin = async (remaining: number): Promise<void> => {
+      if (
+        remaining === 0 ||
+        (author.view.get("doc.txt") === "start\n" && other.view.get("doc.txt") === "start\n")
+      ) {
+        return;
+      }
+
+      await sim.pump(2);
+      await settleJoin(remaining - 1);
+    };
+
+    await settleJoin(20);
+
+    expect(author.view.get("doc.txt")).toBe("start\n");
+    expect(other.view.get("doc.txt")).toBe("start\n");
+
+    // The edits apply locally at once, so no await inside the loop: all
+    // 200 land back to back, like fast typing with no room round trip.
+    const sent: Promise<{ version: number }>[] = [];
+
+    for (let i = 0; i < 200; i += 1) {
+      const before = author.view.get("doc.txt") ?? "";
+
+      sent.push(
+        author.submitEdits([
+          { end: before.length, file: "doc.txt", insert: `line ${i}\n`, start: before.length },
+        ]),
+      );
+
+      const after = author.view.get("doc.txt") ?? "";
+
+      // The author's own view moves forward on every keystroke: it never
+      // shows an older text again, even before the room answers.
+      expect(after.endsWith(`line ${i}\n`)).toBe(true);
+      expect(after.length).toBeGreaterThan(before.length);
+    }
+
+    await Promise.all(sent);
+
+    // Both clients and the server end identical, with every line in order.
+    const settleConverged = async (remaining: number): Promise<void> => {
+      if (
+        remaining === 0 ||
+        (other.view.get("doc.txt") === author.view.get("doc.txt") && author.pendingCount === 0)
+      ) {
+        return;
+      }
+
+      await sim.pump(4);
+      await settleConverged(remaining - 1);
+    };
+
+    await settleConverged(50);
+
+    expect(author.pendingCount).toBe(0);
+    expect(other.view.get("doc.txt")).toBe(author.view.get("doc.txt"));
+
+    const text = author.view.get("doc.txt") ?? "";
+    const lines = text.split("\n");
+
+    expect(lines[0]).toBe("start");
+
+    for (let i = 0; i < 200; i += 1) {
+      expect(lines[i + 1]).toBe(`line ${i}`);
+    }
+
+    expect(await sim.serverText("doc.txt")).toBe(text);
+
+    author.close();
+    other.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
