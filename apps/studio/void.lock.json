@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "source": {
+    "name": "areia-editor"
+  },
+  "resolved": {
+    "name": "areia-editor",
+    "durable_objects": {
+      "bindings": [
+        {
+          "name": "StudioLiveProjectWs",
+          "class_name": "StudioLiveProjectWs"
+        }
+      ]
+    },
+    "migrations": [
+      {
+        "tag": "void-ws-v1",
+        "new_sqlite_classes": ["StudioLiveProjectWs"]
+      }
+    ]
+  },
+  "text": "{\n  \"name\": \"areia-editor\",\n  \"durable_objects\": {\n    \"bindings\": [\n      {\n        \"name\": \"StudioLiveProjectWs\",\n        \"class_name\": \"StudioLiveProjectWs\"\n      }\n    ]\n  },\n  \"migrations\": [\n    {\n      \"tag\": \"void-ws-v1\",\n      \"new_sqlite_classes\": [\n        \"StudioLiveProjectWs\"\n      ]\n    }\n  ]\n}\n"
+}

@@ -1,0 +1,124 @@
+/** Outer from the browser, through this app's own `/outer` routes. */
+import type { ProjectFiles } from "areia/project";
+import { createWebsite } from "areia/website";
+
+import { OUTER_CHANNEL } from "./channel.ts";
+
+export interface OuterAccount {
+  readonly apps: readonly { readonly slug: string; readonly url: string }[];
+  readonly email: string;
+}
+
+interface DeployStatus {
+  readonly error?: string;
+  readonly status: string;
+  readonly url?: string;
+  readonly user_message?: string;
+}
+
+const request = async <T>(route: string, init?: RequestInit): Promise<T> => {
+  const response = await fetch(`/outer/${route}`, init);
+
+  // SAFETY: the routes are part of this app; both sides share these shapes.
+  const body = (await response.json()) as T & { error?: string };
+
+  if (!response.ok) {
+    throw new Error(body.error ?? `Outer answered ${response.status}`);
+  }
+
+  return body;
+};
+
+/** The connected account, or null. */
+export const getOuter = async (): Promise<OuterAccount | null> => {
+  const { status } = await fetch("/outer/session");
+
+  return status === 204 ? request<OuterAccount>("apps") : null;
+};
+
+/**
+ * Sign in in a popup, because leaving the page would close a local folder.
+ * Resolves once the popup is done or closed.
+ */
+export const connect = (): Promise<OuterAccount | null> => {
+  const { promise, resolve } = Promise.withResolvers<OuterAccount | null>();
+  const popup = window.open("/outer/connect", "outer", "width=520,height=720");
+  const channel = new BroadcastChannel(OUTER_CHANNEL);
+
+  const finish = (): void => {
+    clearInterval(watch);
+    channel.close();
+    resolve(getOuter());
+  };
+
+  // A closed popup sends no event, so look for it.
+  const watch = setInterval(() => {
+    if (!popup || popup.closed) {
+      finish();
+    }
+  }, 500);
+
+  channel.addEventListener("message", finish);
+
+  return promise;
+};
+
+export const disconnect = async (): Promise<void> => {
+  await fetch("/outer/disconnect", { method: "POST" });
+};
+
+const toBase64 = (bytes: Uint8Array): string => {
+  let binary = "";
+
+  for (const byte of bytes) {
+    binary += String.fromCodePoint(byte);
+  }
+
+  return btoa(binary);
+};
+
+/** Publish the project's website and resolve with its address once live. */
+export const publish = async ({
+  files,
+  isNew,
+  onPhase,
+  slug,
+}: {
+  readonly files: ProjectFiles;
+  readonly isNew: boolean;
+  readonly onPhase: (phase: "building" | "sending") => void;
+  readonly slug: string;
+}): Promise<string> => {
+  const { deletes, writes } = createWebsite(files);
+  onPhase("sending");
+
+  await request("publish", {
+    body: JSON.stringify({
+      deletes,
+      files: [...writes].map(([path, content]) =>
+        content instanceof Uint8Array ? { base64: toBase64(content), path } : { content, path },
+      ),
+      isNew,
+      slug,
+    }),
+    headers: { "Content-Type": "application/json" },
+    method: "POST",
+  });
+  onPhase("building");
+
+  while (true) {
+    // Outer holds each request open while it builds, so this does not spin.
+    // oxlint-disable-next-line no-await-in-loop -- one question at a time.
+    const { error, status, url, user_message } = await request<DeployStatus>(
+      `status?app=${encodeURIComponent(slug)}`,
+    );
+
+    if (status === "success" && url) {
+      return url;
+    }
+
+    if (status === "blocked" || status === "failed") {
+      throw new Error(user_message ?? error ?? "Outer could not build it.");
+    }
+  }
+};

@@ -1,0 +1,308 @@
+import { expect, test } from "vite-plus/test";
+import * as Y from "yjs";
+
+import {
+  MAX_ARTBOARDS,
+  applyTextEdits,
+  checkProjectPath,
+  decodeCaret,
+  decodeUpdate,
+  decodeVector,
+  diffToEdit,
+  docFingerprint,
+  encodeCaret,
+  encodeDiff,
+  encodeState,
+  encodeUpdate,
+  exportStudioJson,
+  importManifest,
+  parseManifest,
+  readFiles,
+  readManifest,
+  readText,
+  textOf,
+} from "../src/live/index.ts";
+import { checkArtboard, checkManifestFile } from "../src/live/validate.ts";
+
+/**
+ * Unit tests for the shared Yjs document: the smallest text change, the
+ * canvas maps, the caret round trip, and convergence under concurrency.
+ * The server's limits and idempotency live in the editor tests.
+ */
+
+/** Move one artboard inside a canvas transaction. */
+const move = (doc: Y.Doc, id: string, x: number): void => {
+  doc.transact(() => {
+    const canvas = doc.getMap<Y.Array<Y.Map<unknown>>>("canvas");
+    const artboards = canvas.get("artboards");
+
+    if (artboards === undefined) {
+      throw new Error("no canvas");
+    }
+
+    artboards
+      .toArray()
+      .find((entry: Y.Map<unknown>) => entry.get("id") === id)
+      ?.set("x", x);
+  });
+};
+
+test("diffToEdit is the smallest change between two texts", () => {
+  expect(diffToEdit("f", "abc", "abc")).toBe(null);
+  expect(diffToEdit("f", "", "hi")).toEqual({
+    end: 0,
+    file: "f",
+    insert: "hi",
+    start: 0,
+  });
+  expect(diffToEdit("f", "hello", "hello!")).toEqual({
+    end: 5,
+    file: "f",
+    insert: "!",
+    start: 5,
+  });
+  expect(diffToEdit("f", "abXXcd", "abYYcd")).toEqual({
+    end: 4,
+    file: "f",
+    insert: "YY",
+    start: 2,
+  });
+});
+
+test("applyTextEdits lands exact offsets in one transaction", () => {
+  const doc = new Y.Doc();
+  textOf(doc, "a.txt").insert(0, "hello world");
+  applyTextEdits(
+    doc,
+    [
+      { end: 5, file: "a.txt", insert: "goodbye", start: 0 },
+      { end: 11, file: "a.txt", insert: "there", start: 6 },
+    ],
+    null,
+  );
+
+  expect(readText(doc, "a.txt")).toBe("goodbye there");
+});
+
+test("the canvas round-trips through studio.json", () => {
+  const doc = new Y.Doc();
+
+  const manifest = parseManifest(
+    JSON.stringify({
+      artboards: [
+        {
+          file: "a.tsx",
+          height: 400,
+          id: "a",
+          name: "A",
+          width: 600,
+          x: 1,
+          y: 2,
+        },
+      ],
+      connections: [{ from: "a", id: "c", to: "a", transition: "fade" }],
+    }),
+  );
+
+  importManifest(doc, manifest);
+
+  expect(readManifest(doc)).toEqual(manifest);
+  expect(JSON.parse(exportStudioJson(doc))).toEqual({
+    artboards: [
+      {
+        file: "a.tsx",
+        height: 400,
+        id: "a",
+        name: "A",
+        width: 600,
+        x: 1,
+        y: 2,
+      },
+    ],
+    connections: [{ from: "a", id: "c", to: "a", transition: "fade" }],
+  });
+});
+
+test("two concurrent canvas moves merge field by field", () => {
+  const first = new Y.Doc();
+  const second = new Y.Doc();
+
+  const manifest = parseManifest(
+    JSON.stringify({
+      artboards: [
+        { file: "a.tsx", height: 1, id: "a", name: "A", width: 1, x: 0, y: 0 },
+        { file: "b.tsx", height: 1, id: "b", name: "B", width: 1, x: 0, y: 0 },
+      ],
+      connections: [],
+    }),
+  );
+
+  importManifest(first, manifest);
+  Y.applyUpdate(second, Y.encodeStateAsUpdate(first));
+
+  // Each side moves a different artboard without seeing the other.
+  move(first, "a", 10);
+  move(second, "b", 20);
+  Y.applyUpdate(first, Y.encodeStateAsUpdate(second));
+  Y.applyUpdate(second, Y.encodeStateAsUpdate(first));
+
+  expect(readManifest(first).artboards).toEqual(readManifest(second).artboards);
+  expect(readManifest(first).artboards.find((entry) => entry.id === "a")?.x).toBe(10);
+  expect(readManifest(first).artboards.find((entry) => entry.id === "b")?.x).toBe(20);
+});
+
+test("the caret survives remote edits through relative positions", () => {
+  const doc = new Y.Doc();
+  textOf(doc, "a.txt").insert(0, "hello world");
+  const code = encodeCaret(doc, "a.txt", 5);
+
+  expect(code).not.toBe(null);
+
+  if (code === null) {
+    throw new Error("no caret");
+  }
+
+  // Someone inserts six characters before the caret: it moves from 5 to 11,
+  // still pointing between the same words.
+  textOf(doc, "a.txt").insert(0, "well, ");
+  expect(decodeCaret(doc, "a.txt", code, 0)).toBe(11);
+});
+
+test("a missing file or position falls back to the offset", () => {
+  const doc = new Y.Doc();
+  textOf(doc, "a.txt").insert(0, "hi");
+
+  expect(encodeCaret(doc, "gone.txt", 0)).toBe(null);
+  expect(encodeCaret(doc, "a.txt", 99)).toBe(null);
+  expect(decodeCaret(doc, "a.txt", "e30=", 7)).toBe(7);
+  expect(decodeCaret(doc, "gone.txt", "e30=", 7)).toBe(7);
+});
+
+test("state vectors diff to the missing updates", () => {
+  const first = new Y.Doc();
+  const second = new Y.Doc();
+  textOf(first, "a.txt").insert(0, "one");
+  Y.applyUpdate(second, Y.encodeStateAsUpdate(first));
+  textOf(second, "a.txt").insert(3, " two");
+
+  const vector = decodeVector(encodeUpdate(Y.encodeStateVector(first)));
+  const missing = decodeUpdate(encodeDiff(second, vector));
+  Y.applyUpdate(first, missing);
+
+  expect(readText(first, "a.txt")).toBe("one two");
+  expect(docFingerprint(first)).toBe(docFingerprint(second));
+  expect(encodeState(first)).toBe(encodeState(second));
+});
+
+test("readFiles sees every file the document holds", () => {
+  const doc = new Y.Doc();
+  textOf(doc, "a.txt").insert(0, "a");
+  textOf(doc, "b.txt").insert(0, "b");
+
+  expect(readFiles(doc)).toEqual({ "a.txt": "a", "b.txt": "b" });
+  expect(readText(doc, "missing")).toBe(null);
+});
+
+test("only boring relative paths reach the document", () => {
+  expect(checkProjectPath("a.tsx")).toBe(null);
+  expect(checkProjectPath("parts/card.tsx")).toBe(null);
+  // An extension makes it an ordinary key, not the prototype itself.
+  expect(checkProjectPath("prototype.ts")).toBe(null);
+  expect(checkProjectPath("caf\u00E9.tsx")).toBe(null);
+
+  // Zip-slip and friends.
+  for (const hostile of [
+    "../evil.ts",
+    "pages/_site/../evil.ts",
+    "/absolute.ts",
+    "a//b.ts",
+    "a/./b.ts",
+    "./a.ts",
+    "trailing/",
+    "",
+    "back\\slash.ts",
+    "colon:name.ts",
+    'quote".ts',
+    "star*.ts",
+    "angle<.ts",
+    "pipe|.ts",
+    "nul.ts",
+    "CON",
+    "aux.tsx",
+    "com1/readme.md",
+    "lpt9.txt",
+    "trailing./x.ts",
+    "trailing /x.ts",
+    "__proto__/polluted.ts",
+    "a/constructor/b.ts",
+    "prototype",
+    `a${String.fromCodePoint(0)}b.ts`,
+    `a${String.fromCodePoint(0x1f)}b.ts`,
+    `a${String.fromCodePoint(0x7f)}b.ts`,
+    `a${String.fromCodePoint(0x20_0e)}b.ts`,
+    `a${String.fromCodePoint(0x20_2e)}b.ts`,
+    `a${String.fromCodePoint(0xfe_ff)}b.ts`,
+    `a${String.fromCodePoint(0x20_0b)}b.ts`,
+    "x".repeat(300),
+  ]) {
+    expect(checkProjectPath(hostile)).not.toBe(null);
+  }
+
+  // ZWJ and ZWNJ stay allowed: some scripts need them.
+  expect(checkProjectPath(`a${String.fromCodePoint(0x20_0d)}b.tsx`)).toBe(null);
+
+  // Case collisions are refused when the siblings are passed along.
+  expect(checkProjectPath("Readme.md", ["readme.md"])).not.toBe(null);
+  expect(checkProjectPath("readme.md", ["readme.md"])).toBe(null);
+  expect(checkProjectPath("other.md", ["readme.md"])).toBe(null);
+});
+
+/** One minimal artboard for the cap probes below: id and file vary. */
+const artboard = (id: string, file = "a.tsx") => ({
+  file,
+  height: 100,
+  id,
+  name: "A",
+  width: 100,
+  x: 0,
+  y: 0,
+});
+
+test("the manifest caps count, names and geometry", () => {
+  // 1,000 artboards parse; the 1,001st does not.
+  const full = Array.from({ length: MAX_ARTBOARDS }, (_, index) => artboard(`a-${index}`));
+
+  expect(() => parseManifest(JSON.stringify({ artboards: full, connections: [] }))).not.toThrow();
+  expect(() =>
+    parseManifest(JSON.stringify({ artboards: [...full, artboard("one-more")] })),
+  ).toThrow();
+
+  // Names, ids, files, addresses and geometry are bounded.
+  for (const manifest of [
+    { artboards: [artboard("x".repeat(200))] },
+    {
+      artboards: [{ ...artboard("a"), name: "n".repeat(300) }],
+    },
+    { artboards: [{ ...artboard("a"), file: "../evil.ts" }] },
+    { artboards: [{ ...artboard("a"), file: "back\\slash.ts" }] },
+    { artboards: [{ ...artboard("a"), path: "/../evil" }] },
+    { artboards: [{ ...artboard("a"), path: "/a//b" }] },
+    { artboards: [{ ...artboard("a"), x: 2_000_000 }] },
+    { artboards: [{ ...artboard("a"), width: -5 }] },
+    {
+      artboards: [artboard("a"), artboard("b")],
+      connections: [{ from: "a", id: "c", to: "b", transition: "t".repeat(300) }],
+    },
+  ]) {
+    expect(() => parseManifest(JSON.stringify(manifest))).toThrow();
+  }
+});
+
+test("the checker still refuses text that stops parsing", () => {
+  expect(() => checkArtboard("a.tsx", "export default ((")).toThrow();
+  expect(() => checkArtboard("a.tsx", "export default 1")).not.toThrow();
+  expect(() => checkManifestFile("{broken")).toThrow();
+  expect(() => checkManifestFile(JSON.stringify({ artboards: [] }))).not.toThrow();
+  expect(() => checkManifestFile(JSON.stringify({}))).not.toThrow();
+  expect(() => checkManifestFile(JSON.stringify({ artboards: {} }))).toThrow();
+});

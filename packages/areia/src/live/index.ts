@@ -1,0 +1,52 @@
+export { LiveError } from "./error.ts";
+
+export type { LiveErrorCode } from "./error.ts";
+
+export { JsonValueSchema, decodeJsonValue, parseManifest, printManifest } from "./manifest.ts";
+
+export type { JsonValue } from "./manifest.ts";
+
+export {
+  AGENT_ORIGIN,
+  ARTBOARDS_KEY,
+  CANVAS_MAP,
+  CONNECTIONS_KEY,
+  FILES_MAP,
+  LOCAL_ORIGIN,
+  applyTextEdits,
+  decodeCaret,
+  decodeUpdate,
+  decodeVector,
+  diffToEdit,
+  docFingerprint,
+  encodeCaret,
+  encodeDiff,
+  encodeState,
+  encodeUpdate,
+  exportStudioJson,
+  filesOf,
+  importManifest,
+  readFiles,
+  readManifest,
+  readText,
+  textOf,
+} from "./doc.ts";
+
+export type { CanvasOp, TransactionOrigin } from "./doc.ts";
+
+export type { Artboard, ArtboardConnection, Manifest, Selection, TextEdit } from "./types.ts";
+
+export { checkArtboard, checkManifestFile } from "./validate.ts";
+
+export {
+  MAX_ARTBOARDS,
+  MAX_CONNECTIONS,
+  MAX_COORD,
+  MAX_ID_LENGTH,
+  MAX_PATH_LENGTH,
+  assertProjectPath,
+  checkId,
+  checkName,
+  checkPagePath,
+  checkProjectPath,
+} from "./paths.ts";

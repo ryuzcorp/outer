@@ -1,0 +1,116 @@
+/**
+ * The test-and-bench handle the studio installs on `window.__studio`.
+ * One declaration for every test file: duplicate `__studio` shapes do not
+ * merge, so this module owns the type and the tests import it for effect.
+ */
+export interface StudioProbe {
+  readonly applyRemote: (change: {
+    author: string;
+    base: number;
+    create?: Record<string, string>;
+    edits: { end: number; file: string; insert: string; start: number }[];
+    id: string;
+    remove?: string[];
+  }) => Promise<boolean>;
+  readonly center: (id: string) => void;
+  readonly panTo: (id: string) => void;
+  readonly dead: (id: string) => string | null;
+  readonly move: (id: string, x: number, y: number) => void;
+  readonly hosts: Map<
+    string,
+    {
+      readonly dropped: Record<string, number>;
+      readonly lastLoad: Promise<unknown>;
+      readonly lastPainted: Promise<unknown>;
+      readonly token: string;
+      load: (job: {
+        artboard: {
+          duration: number | null;
+          file: string;
+          height: number;
+          width: number;
+        };
+        assets: Map<string, string>;
+        compiled: {
+          assets: readonly string[];
+          css: string;
+          entry: string;
+          modules: Map<string, string>;
+        };
+        time: number;
+      }) => Promise<string>;
+      retry: () => void;
+      hitTest: (
+        x: number,
+        y: number,
+      ) => Promise<{
+        box: {
+          height: number;
+          width: number;
+          x: number;
+          y: number;
+        } | null;
+        copy: number;
+        mark: string | null;
+      }>;
+      snapshot: (
+        scale: number,
+        width: number,
+        height: number,
+      ) => Promise<{
+        bitmap: ImageBitmap;
+        height: number;
+        width: number;
+      }>;
+    }
+  >;
+  readonly pick: (id: string, x: number, y: number) => Promise<void>;
+  readonly undo: () => Promise<boolean>;
+  readonly redo: () => Promise<boolean>;
+  readonly reshot: (id: string) => void;
+  readonly unpicture: (id: string) => void;
+  /** True when no board is due a picture: the pump is fully settled. */
+  readonly quiescent: () => boolean;
+  readonly renderCounts: () => { canvas: number; cards: [string, number][] };
+  readonly resetRenderCounts: () => void;
+  readonly revision: () => number;
+  readonly select: (id: string | null) => void;
+  readonly visible: () => string[];
+  readonly setZoom: (value: number) => void;
+  readonly selected: () =>
+    | { element: unknown; id: string | null }
+    | { element: null; id: string | null };
+  readonly shots: () => Map<
+    string,
+    {
+      canvas: HTMLCanvasElement;
+      rev: number;
+      scale: number;
+    }
+  >;
+  readonly state: () => {
+    compiled: {
+      css: string;
+      entry: string;
+      modules: Map<string, string>;
+    } | null;
+    files: Map<string, unknown>;
+    manifest: {
+      artboards: {
+        file: string;
+        height: number;
+        id: string;
+        width: number;
+        x: number;
+        y: number;
+      }[];
+    };
+    revision: number;
+  };
+}
+
+declare global {
+  interface Window {
+    __studio: StudioProbe;
+  }
+}

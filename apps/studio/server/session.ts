@@ -1,0 +1,72 @@
+import type { Option } from "effect";
+import { Effect, Schema } from "effect";
+
+import type { RouteContext } from "./http.ts";
+
+/** The signed-in user's tokens. Page scripts never see them. */
+const SessionSchema = Schema.Struct({
+  accessToken: Schema.String,
+  clientId: Schema.String,
+  expiresAt: Schema.Number,
+  refreshToken: Schema.String,
+});
+
+export type Session = typeof SessionSchema.Type;
+
+/** What has to survive the trip to Outer's sign-in page and back. */
+const LoginSchema = Schema.Struct({
+  clientId: Schema.String,
+  state: Schema.String,
+  verifier: Schema.String,
+});
+
+/** Each cookie's name, shape and lifetime in seconds. */
+const COOKIES = {
+  login: { maxAge: 600, name: "areia_outer_login", schema: LoginSchema },
+  session: { maxAge: 90 * 86_400, name: "areia_outer", schema: SessionSchema },
+} as const;
+
+type Cookies = typeof COOKIES;
+
+/**
+ * With this prefix a browser only accepts the cookie from this exact host, so
+ * a sibling subdomain cannot plant its own session. It needs HTTPS.
+ */
+const cookieName = ({ url }: Request, key: keyof Cookies): string =>
+  (url.startsWith("https:") ? "__Host-" : "") + COOKIES[key].name;
+
+export const readCookie = <K extends keyof Cookies>(
+  { req }: RouteContext,
+  key: K,
+): Effect.Effect<Option.Option<Cookies[K]["schema"]["Type"]>> => {
+  const { schema } = COOKIES[key];
+  const name = cookieName(req.raw, key);
+
+  const pair = req.raw.headers
+    .get("cookie")
+    ?.split("; ")
+    .find((entry) => entry.startsWith(`${name}=`));
+
+  return Effect.try(() =>
+    JSON.parse(decodeURIComponent(pair?.slice(name.length + 1) ?? "null")),
+  ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(schema)), Effect.option);
+};
+
+/** A `Set-Cookie` value; null deletes the cookie. */
+export const writeCookie = <K extends keyof Cookies>(
+  { req }: RouteContext,
+  key: K,
+  value: Cookies[K]["schema"]["Type"] | null,
+): string => {
+  const { maxAge } = COOKIES[key];
+  const isSecure = req.raw.url.startsWith("https:");
+
+  return [
+    `${cookieName(req.raw, key)}=${value === null ? "" : encodeURIComponent(JSON.stringify(value))}`,
+    `Max-Age=${value === null ? 0 : maxAge}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    ...(isSecure ? ["Secure"] : []),
+  ].join("; ");
+};

@@ -1,0 +1,14 @@
+{
+  "extends": ["./.void/tsconfig.json", "../../tsconfig.base.json"],
+  "compilerOptions": {
+    "types": ["void/env", "vite/client", "node"]
+  },
+  "include": [
+    "routes",
+    "server",
+    "pages/*.server.ts",
+    "test/outer.test.ts",
+    "middleware",
+    "test/live.test.ts"
+  ]
+}

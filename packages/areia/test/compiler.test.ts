@@ -1,0 +1,63 @@
+import { expect, test } from "vite-plus/test";
+
+import { compileProject } from "../src/compiler/index.ts";
+import { SOURCE_ATTRIBUTE } from "../src/project.ts";
+import type { FileContent } from "../src/project.ts";
+import { readExample } from "./example.ts";
+
+const single = (source: string, extra: [string, FileContent][] = []) =>
+  new Map<string, FileContent>([["app.composition.tsx", source], ...extra]);
+
+test("the example compiles with its styles, runtime and element marks", async () => {
+  const files = await readExample("launch");
+  const { css, entry, modules } = compileProject(files);
+  const hero = String(files.get("hero.tsx"));
+
+  expect(entry).toBe("launch.composition.tsx");
+  expect([...modules.keys()]).toContain("node_modules/areia/index.ts");
+  expect(css).toContain("animation-delay:.2s");
+  expect(modules.get("hero.tsx")).toContain(
+    `"${SOURCE_ATTRIBUTE}": "hero.tsx:${hero.indexOf("<h1")}"`,
+  );
+});
+
+test("the source mark counts characters the way String.slice does", () => {
+  const source = 'export default { name: "🏝️", view: () => <p>é</p> };';
+  const { modules } = compileProject(single(source));
+
+  expect(modules.get("app.composition.tsx")).toContain(
+    `app.composition.tsx:${source.indexOf("<p>")}`,
+  );
+});
+
+test("imports resolve across folders, extensions, CSS and assets", () => {
+  const { assets, css, modules } = compileProject(
+    single(
+      'import "./base.css";\nimport { Box } from "./parts/box";\nexport default { view: Box };',
+      [
+        ["base.css", "body { margin: 0 }"],
+        [
+          "parts/box.tsx",
+          'import logo from "../logo.png";\nexport const Box = () => <img src={logo} />;',
+        ],
+        ["logo.png", new Uint8Array([1])],
+      ],
+    ),
+  );
+
+  expect(assets).toEqual(["logo.png"]);
+  expect(css).toContain("body { margin: 0 }");
+  expect(modules.get("parts/box.tsx")).toContain('require("logo.png")');
+});
+
+test("failures name the file and the reason", () => {
+  expect(() => compileProject(single("export default {"))).toThrow(
+    /app\.composition\.tsx: Unexpected token \(1:16\)$/u,
+  );
+  expect(() => compileProject(single('import "react";'))).toThrow(
+    'app.composition.tsx: cannot import "react" in the editor',
+  );
+  expect(() => compileProject(new Map())).toThrow(
+    "a project needs exactly one *.composition.tsx file, found 0",
+  );
+});

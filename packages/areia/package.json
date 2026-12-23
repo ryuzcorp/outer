@@ -1,0 +1,50 @@
+{
+  "name": "areia",
+  "version": "0.4.0-alpha.0",
+  "private": true,
+  "description": "One Ilha component as a website, an image or a video",
+  "license": "MIT",
+  "author": "Ryuz <ryuzer@proton.me>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ryuzcorp/areia.git",
+    "directory": "packages/areia"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/runtime/index.ts",
+    "./compiler": "./src/compiler/index.ts",
+    "./run": "./src/compiler/run.ts",
+    "./error": "./src/runtime/error.ts",
+    "./project": "./src/project.ts",
+    "./source": "./src/source/index.ts",
+    "./stage": "./src/stage/index.ts",
+    "./stage/artboard-host": "./src/stage/artboard-host.ts",
+    "./website": "./src/website/index.ts",
+    "./live": "./src/live/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "@babel/standalone": "8.1.9",
+    "@mediabunny/aac-encoder": "^1.66.5",
+    "@oxc-parser/binding-wasm32-wasip1": "0.164.0",
+    "@stylexjs/babel-plugin": "0.19.2",
+    "@stylexjs/stylex": "0.19.2",
+    "effect": "^4.2.1",
+    "ilha": "^0.17.4",
+    "mediabunny": "1.66.5",
+    "oxc-parser": "0.164.0",
+    "yjs": "13.6.33"
+  },
+  "devDependencies": {
+    "@stylexjs/unplugin": "0.19.2",
+    "@types/babel__standalone": "^7.1.9",
+    "@types/node": "26.6.11",
+    "playwright": "1.65.1",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.4000",
+    "vite-plus": "1.11.0"
+  }
+}

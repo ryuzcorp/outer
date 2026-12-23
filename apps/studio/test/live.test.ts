@@ -1,0 +1,1575 @@
+import { readFile } from "node:fs/promises";
+
+import type { JsonValue, TransactionOrigin } from "areia/live";
+import { LiveError, decodeUpdate, encodeUpdate } from "areia/live";
+import { Schema } from "effect";
+import { expect, test } from "vite-plus/test";
+import * as Y from "yjs";
+
+import { originAllowed, tokensEqual } from "../server/live/auth.ts";
+import { readJsonBody } from "../server/live/body.ts";
+import { updateCost, ProjectGates } from "../server/live/budgets.ts";
+import { StudioClient } from "../server/live/client.ts";
+import {
+  DurableStore,
+  rotateStudioToken,
+  studioToken,
+  tokenGeneration,
+} from "../server/live/durable.ts";
+import type { KeyStore, StoredValue } from "../server/live/durable.ts";
+import { AUTH_TIMEOUT_MS, RateLimiter } from "../server/live/limits.ts";
+import { handleMcp, readProjectContent } from "../server/live/mcp.ts";
+import type { McpNet } from "../server/live/mcp.ts";
+import { MemoryStore } from "../server/live/memory-store.ts";
+import { LivePool } from "../server/live/pool.ts";
+import { parseClient, parseServer } from "../server/live/protocol.ts";
+import type { ServerMessage } from "../server/live/protocol.ts";
+import {
+  ConnectionRates,
+  announce,
+  checkConnect,
+  confirmAuth,
+  countPending,
+  everAuthed,
+  hears,
+  isPendingMark,
+  joined,
+  left,
+  onMessage,
+  sweepPending,
+} from "../server/live/room.ts";
+import type { AudiencePeer, ConnectionMark, RoomSender } from "../server/live/room.ts";
+import type { StoredDocument } from "../server/live/store.ts";
+import { Sim, installFakes } from "./live-chaos-harness.ts";
+
+/**
+ * Integration tests for the Yjs live room: validation, persist-before-
+ * broadcast, restart replay, idempotent agent retries, and the MCP tools.
+ * The chaos harness covers convergence under a hostile network; these pin
+ * the room's own contracts.
+ */
+
+test("proof auth compares tokens in constant time and checks origins", () => {
+  expect(tokensEqual("abc", "abc")).toBe(true);
+  expect(tokensEqual("abc", "abd")).toBe(false);
+  expect(tokensEqual("short", "a much longer token")).toBe(false);
+  expect(originAllowed("http://localhost:5250/x", "http://localhost:5250")).toBe(true);
+  // Non-browser clients send no Origin and pass on the token alone.
+  expect(originAllowed("http://localhost:5250/x", null)).toBe(true);
+  expect(originAllowed("http://localhost:5250/x", "https://evil.test")).toBe(false);
+
+  // The socket opens on Origin alone; the token arrives as the first
+  // message and is compared without leaking which prefix is wrong.
+  expect(checkConnect({ origin: null, url: "http://localhost/" }).ok).toBe(true);
+  expect(checkConnect({ origin: "https://evil.test", url: "http://localhost/" }).ok).toBe(false);
+  expect(confirmAuth("t", "t")).toBe(true);
+  expect(confirmAuth("x", "t")).toBe(false);
+  expect(confirmAuth(null, "t")).toBe(false);
+  expect(confirmAuth(undefined, "t")).toBe(false);
+  expect(confirmAuth("", "t")).toBe(false);
+});
+
+test("the rate limiter bursts, then throttles, then refills", () => {
+  const limiter = new RateLimiter();
+  const start = Date.now();
+  let allowed = 0;
+
+  for (let i = 0; i < 200; i += 1) {
+    if (limiter.take(start)) {
+      allowed += 1;
+    }
+  }
+
+  expect(allowed).toBe(100);
+
+  let refilled = 0;
+
+  for (let i = 0; i < 40; i += 1) {
+    if (limiter.take(start + 1000)) {
+      refilled += 1;
+    }
+  }
+
+  expect(refilled).toBe(30);
+});
+
+const poolOn = (store: MemoryStore): LivePool => new LivePool((name) => store.fork(name));
+
+const clientUpdate = (file: string, text: string): string => {
+  const doc = new Y.Doc();
+  doc.getMap("files").set(file, new Y.Text(text));
+
+  return Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+};
+
+test("the pool applies updates and survives a restart", async () => {
+  const store = new MemoryStore();
+  const pool = poolOn(store);
+
+  const first = await pool.apply("p", clientUpdate("a.txt", "one"));
+  expect(first.version).toBe(1);
+
+  // A duplicate delivery merges harmlessly: the text stands.
+  await pool.apply("p", clientUpdate("a.txt", "one"));
+  const dupProject = await pool.project("p");
+  expect(dupProject.file("a.txt")).toBe("one");
+
+  // A restart replays the log over the snapshot.
+  await pool.checkpoint("p");
+  const reloaded = new LivePool((name) => store.fork(name));
+  const reloadedProject = await reloaded.project("p");
+  expect(reloadedProject.file("a.txt")).toBe("one");
+  expect(reloadedProject.version).toBeGreaterThanOrEqual(1);
+});
+
+test("an oversize file refuses and the document stands", async () => {
+  const pool = poolOn(new MemoryStore());
+
+  let threw = false;
+
+  try {
+    await pool.apply("big", clientUpdate("a.txt", "x".repeat(300_000)));
+  } catch {
+    threw = true;
+  }
+
+  expect(threw).toBe(true);
+  const bigProject = await pool.project("big");
+  expect(bigProject.file("a.txt")).toBe(null);
+});
+
+test("a hostile file path refuses and the document stands", async () => {
+  const pool = poolOn(new MemoryStore());
+  await pool.apply("zip", clientUpdate("ok.txt", "one"));
+
+  for (const hostile of [
+    "../evil.ts",
+    "back\\slash.ts",
+    "__proto__/polluted.ts",
+    "CON.txt",
+    `invisible${String.fromCodePoint(0x20_2e)}.ts`,
+  ]) {
+    let threw = false;
+
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- each apply must land before the next is attempted.
+      await pool.apply("zip", clientUpdate(hostile, "evil"));
+    } catch {
+      threw = true;
+    }
+
+    expect(threw).toBe(true);
+  }
+
+  const project = await pool.project("zip");
+  expect(project.file("ok.txt")).toBe("one");
+  expect(project.file("../evil.ts")).toBe(null);
+});
+
+test("two paths that differ only in case refuse together", async () => {
+  const pool = poolOn(new MemoryStore());
+
+  const doc = new Y.Doc();
+  doc.getMap("files").set("Card.tsx", new Y.Text("one"));
+  doc.getMap("files").set("card.tsx", new Y.Text("two"));
+
+  const code = Buffer.from(Y.encodeStateAsUpdate(doc)).toString("base64");
+
+  let threw = false;
+
+  try {
+    await pool.apply("clash", code);
+  } catch {
+    threw = true;
+  }
+
+  expect(threw).toBe(true);
+  const project = await pool.project("clash");
+  expect(project.snapshot().files).toEqual({});
+});
+
+test("an agent file outside the project is refused", async () => {
+  const pool = poolOn(new MemoryStore());
+
+  for (const file of ["../evil.ts", "back\\slash.ts", "__proto__/x.ts"]) {
+    let threw = false;
+
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- each create must land before the next is attempted.
+      await pool.agentCreate("agent-path", {
+        file,
+        key: `seed-${file}`,
+        text: "export default 1\n",
+      });
+    } catch {
+      threw = true;
+    }
+
+    expect(threw).toBe(true);
+  }
+
+  const project = await pool.project("agent-path");
+  expect(project.snapshot().files).toEqual({});
+});
+
+test("an agent edit that stops parsing is refused", async () => {
+  const pool = poolOn(new MemoryStore());
+  await pool.agentCreate("code", {
+    file: "a.tsx",
+    key: "seed",
+    text: "export default 1\n",
+  });
+
+  let reason = "";
+
+  try {
+    await pool.agentText("code", {
+      file: "a.tsx",
+      key: "bad",
+      next: "export default ((",
+      old: "export default 1",
+    });
+  } catch (error) {
+    reason = error instanceof Error ? error.message : "";
+  }
+
+  expect(reason).toContain("a.tsx");
+  const codeProject = await pool.project("code");
+  expect(codeProject.file("a.tsx")).toBe("export default 1\n");
+});
+
+test("project tokens are random and stable", async () => {
+  const backing = new Map<string, StoredValue>();
+
+  const keys: KeyStore = {
+    delete: (key) => {
+      backing.delete(key);
+
+      return Promise.resolve();
+    },
+    get: (key) => Promise.resolve(backing.get(key) ?? null),
+    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
+    put: (key, value) => {
+      backing.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  const first = await studioToken(keys);
+  const second = await studioToken(keys);
+
+  expect(first).toBe(second);
+  expect(first.length).toBeGreaterThan(16);
+});
+
+/** One JSON request body for the cap probes below. */
+const jsonRequest = (text: string, headers?: Record<string, string>): Request =>
+  new Request("http://localhost/studio/mcp/p", {
+    body: text,
+    headers,
+    method: "POST",
+  });
+
+test("request bodies are capped before parsing", async () => {
+  expect(await readJsonBody(jsonRequest('{"a":1}'), 4096)).toEqual({ a: 1 });
+
+  // A declared length past the cap refuses without reading.
+  await expect(
+    readJsonBody(jsonRequest('{"a":1}', { "content-length": "99999" }), 10),
+  ).rejects.toMatchObject({
+    status: 413,
+  });
+
+  // A lying header does not smuggle a bigger body through the stream.
+  await expect(
+    readJsonBody(jsonRequest("x".repeat(100), { "content-length": "3" }), 10),
+  ).rejects.toMatchObject({ status: 413 });
+
+  // Not JSON, and no body at all, refuse as bad requests.
+  await expect(readJsonBody(jsonRequest("nope"), 4096)).rejects.toMatchObject({
+    status: 400,
+  });
+  await expect(readJsonBody(new Request("http://localhost/x"), 4096)).rejects.toMatchObject({
+    status: 400,
+  });
+});
+
+test("one update costs one token plus one per 4 KB", () => {
+  expect(updateCost(0)).toBe(1);
+  expect(updateCost(4095)).toBe(1);
+  expect(updateCost(4096)).toBe(2);
+  expect(updateCost(512 * 1024)).toBe(129);
+});
+
+test("the project budget throttles many sockets as one room", () => {
+  const gates = new ProjectGates();
+  const start = Date.now();
+
+  // The burst absorbs a reconnect storm: 512 one-token updates pass.
+  let passed = 0;
+
+  for (let i = 0; i < 512; i += 1) {
+    if (gates.take("p", 1, start)) {
+      passed += 1;
+    }
+  }
+
+  expect(passed).toBe(512);
+  expect(gates.take("p", 1, start)).toBe(false);
+
+  // A second project spends its own budget, unaffected.
+  expect(gates.take("other", 1, start)).toBe(true);
+
+  // 129-token hostile messages drain the same bucket: ten seconds refill
+  // 640 tokens but the burst caps at 512, so three 129-token messages
+  // pass and the fourth is refused.
+  let hostile = 0;
+
+  for (let i = 0; i < 10; i += 1) {
+    if (gates.take("p", 129, start + 10_000)) {
+      hostile += 1;
+    }
+  }
+
+  expect(hostile).toBe(3);
+
+  // Idle projects are forgotten: the map must not grow on dead rooms.
+  const idle = new ProjectGates();
+  expect(idle.take("gone", 1, start)).toBe(true);
+  expect(idle.size).toBe(1);
+  expect(idle.take("other-gone", 1, start + 700_000)).toBe(true);
+  expect(idle.size).toBe(1);
+});
+
+test("only the current generation hears the audience", async () => {
+  const heard: string[] = [];
+
+  const peer = (id: string, state: ConnectionMark | undefined, dead = false): AudiencePeer => ({
+    close: () => {
+      // Nothing closes mid-announce in these unit tests.
+    },
+    id,
+    send: (message) => {
+      if (dead) {
+        return Promise.reject(new Error("gone"));
+      }
+
+      if (message.type === "sync.update") {
+        heard.push(id);
+      }
+
+      return Promise.resolve();
+    },
+    state,
+  });
+
+  const update = {
+    type: "sync.update" as const,
+    update: "AAA=",
+    version: 1,
+  };
+
+  // Generation 7: the current socket and a dead one hear; the old
+  // generation, the never-authed and the stateless do not, and the dead
+  // socket's failure never reaches anyone else.
+  await announce(
+    [
+      peer("current", { authGen: 7 }),
+      peer("dead", { authGen: 7 }, true),
+      peer("old", { authGen: 6 }),
+      peer("pending", { at: Date.now(), ip: "" }),
+      peer("stateless", undefined),
+    ],
+    update,
+    7,
+  );
+
+  expect(heard).toEqual(["current"]);
+
+  // Excluding one connection spares exactly it.
+  await announce([peer("a", { authGen: 7 }), peer("b", { authGen: 7 })], update, 7, "a");
+
+  expect(heard).toEqual(["current", "b"]);
+
+  // Marks: current hears, older does not, pending never does.
+  expect(hears({ authGen: 7 }, 7)).toBe(true);
+  expect(hears({ authGen: 6 }, 7)).toBe(false);
+  expect(hears({ at: 1, ip: "" }, 7)).toBe(false);
+  expect(hears(undefined, 7)).toBe(false);
+  expect(everAuthed({ authGen: 6 })).toBe(true);
+  expect(everAuthed({ at: 1, ip: "" })).toBe(false);
+  expect(isPendingMark({ at: 1, ip: "x" })).toBe(true);
+  expect(isPendingMark({ at: 1, ip: "x", authGen: 7 })).toBe(false);
+  expect(isPendingMark(undefined)).toBe(false);
+});
+
+test("stale pending sockets sweep past the deadline", () => {
+  const closed: string[] = [];
+
+  const peer = (id: string, state: ConnectionMark | undefined): AudiencePeer => ({
+    close: () => {
+      closed.push(id);
+    },
+    id,
+    send: () => Promise.resolve(),
+    state,
+  });
+
+  sweepPending(
+    [
+      peer("overdue", { at: 1000, ip: "" }),
+      peer("fresh", { at: 9999, ip: "" }),
+      peer("authed", { authGen: 3 }),
+    ],
+    9999 + AUTH_TIMEOUT_MS - 1,
+  );
+
+  expect(closed).toEqual(["overdue"]);
+
+  // Nothing overdue: nobody closes.
+  closed.length = 0;
+  sweepPending([peer("fresh", { at: 9999, ip: "" })], 9999);
+
+  expect(closed).toEqual([]);
+});
+
+/** A socket that never sends or closes: counting needs only its mark. */
+const quietPeer = (id: string, state: ConnectionMark | undefined): AudiencePeer => ({
+  close: () => {
+    // Counting never closes: the socket list is only read.
+  },
+  id,
+  send: () => Promise.resolve(),
+  state,
+});
+
+test("pending counts come from the live sockets", () => {
+  const counted = countPending([
+    quietPeer("a", { at: 1, ip: "x" }),
+    quietPeer("b", { at: 2, ip: "x" }),
+    quietPeer("c", { at: 3, ip: "y" }),
+    quietPeer("authed", { authGen: 9 }),
+    quietPeer("stateless", undefined),
+  ]);
+
+  expect(counted.total).toBe(3);
+  expect(counted.byIp.get("x")).toBe(2);
+  expect(counted.byIp.get("y")).toBe(1);
+});
+
+test("project data never leaves through a raw room broadcast", async () => {
+  // The route's only path to sockets is the audience function: grep the
+  // route source for a raw broadcast and fail the build if one returns.
+  const source = await readFile(
+    new URL("../routes/studio/live/[project].ws.ts", import.meta.url),
+    "utf-8",
+  );
+
+  expect(source).not.toMatch(/\.room\.broadcast/u);
+  expect(source).toMatch(/announce\(/u);
+});
+
+test("rotating the token replaces it at once", async () => {
+  const backing = new Map<string, StoredValue>();
+
+  const keys: KeyStore = {
+    delete: (key) => {
+      backing.delete(key);
+
+      return Promise.resolve();
+    },
+    get: (key) => Promise.resolve(backing.get(key) ?? null),
+    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
+    put: (key, value) => {
+      backing.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  const first = await studioToken(keys);
+
+  // No rotation yet: generation zero, and old rooms need no migration.
+  expect(await tokenGeneration(keys)).toBe(0);
+  expect(hears({ authGen: 0 }, 0)).toBe(true);
+  expect(await studioToken(keys)).toBe(first);
+
+  const rotated = await rotateStudioToken(keys);
+  expect(rotated).not.toBe(first);
+  expect(await studioToken(keys)).toBe(rotated);
+  expect(confirmAuth(first, await studioToken(keys))).toBe(false);
+  expect(confirmAuth(rotated, await studioToken(keys))).toBe(true);
+
+  // The generation bumps once per rotation: marks from before stop
+  // hearing, whatever the sockets themselves do.
+  expect(await tokenGeneration(keys)).toBe(1);
+  expect(hears({ authGen: 0 }, 1)).toBe(false);
+  expect(hears({ authGen: 1 }, 1)).toBe(true);
+  await rotateStudioToken(keys);
+  expect(await tokenGeneration(keys)).toBe(2);
+  expect(hears({ authGen: 1 }, 2)).toBe(false);
+});
+
+test("two projects sharing one storage never meet", async () => {
+  const backing = new Map<string, StoredValue>();
+
+  const keys: KeyStore = {
+    delete: (key) => {
+      backing.delete(key);
+
+      return Promise.resolve();
+    },
+    get: (key) => Promise.resolve(backing.get(key) ?? null),
+    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
+    put: (key, value) => {
+      backing.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  const pool = new LivePool((name) => new DurableStore(keys, name));
+  await pool.apply("a", clientUpdate("a.txt", "alpha"));
+  await pool.apply("b", clientUpdate("b.txt", "beta"));
+
+  const aProject = await pool.project("a");
+  const bProject = await pool.project("b");
+  expect(aProject.file("a.txt")).toBe("alpha");
+  expect(aProject.file("b.txt")).toBe(null);
+  expect(bProject.file("b.txt")).toBe("beta");
+  expect(bProject.file("a.txt")).toBe(null);
+
+  // One shared memory backing partitions the same way.
+  const memory = new MemoryStore();
+  const memoryPool = new LivePool((name) => memory.fork(name));
+  await memoryPool.apply("a", clientUpdate("a.txt", "alpha"));
+  await memoryPool.apply("b", clientUpdate("b.txt", "beta"));
+
+  const memoryA = await memoryPool.project("a");
+  const memoryB = await memoryPool.project("b");
+  expect(memoryA.file("a.txt")).toBe("alpha");
+  expect(memoryA.file("b.txt")).toBe(null);
+  expect(memoryB.file("b.txt")).toBe("beta");
+});
+
+test("the durable store replays the log after a restart", async () => {
+  const backing = new Map<string, StoredValue>();
+
+  const keys: KeyStore = {
+    delete: (key) => {
+      backing.delete(key);
+
+      return Promise.resolve();
+    },
+    get: (key) => Promise.resolve(backing.get(key) ?? null),
+    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
+    put: (key, value) => {
+      backing.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  const store = new DurableStore(keys, "p");
+  const pool = new LivePool(() => store);
+
+  await pool.apply("p", clientUpdate("a.txt", "v1"));
+  await pool.apply("p", clientUpdate("b.txt", "w1"));
+
+  const reloaded = new LivePool(() => new DurableStore(keys, "p"));
+  const project = await reloaded.project("p");
+
+  expect(project.file("a.txt")).toBe("v1");
+  expect(project.file("b.txt")).toBe("w1");
+});
+
+interface RoomRecorder {
+  readonly sender: RoomSender;
+  readonly sent: ServerMessage[];
+  readonly broadcast: { exclude?: string; message: ServerMessage }[];
+  readonly closed: { code: number; reason: string }[];
+}
+
+const recorder = (): RoomRecorder => {
+  const sent: ServerMessage[] = [];
+  const broadcast: { exclude?: string; message: ServerMessage }[] = [];
+  const closed: { code: number; reason: string }[] = [];
+
+  return {
+    broadcast,
+    closed,
+    sender: {
+      broadcast: (message, exclude) => {
+        broadcast.push({ exclude, message });
+      },
+      close: (code, reason) => {
+        closed.push({ code, reason });
+      },
+      send: (message) => {
+        sent.push(message);
+      },
+    },
+    sent,
+  };
+};
+
+test("the room admits the token, applies updates and tracks presence", async () => {
+  const pool = poolOn(new MemoryStore());
+  const rates = new ConnectionRates();
+
+  const join = recorder();
+  await joined(pool, "room", join.sender);
+
+  expect(join.sent.length).toBe(2);
+  expect(join.sent[0]?.type).toBe("sync.sv");
+
+  const forged = {
+    origin: "agent",
+    type: "sync.update" as const,
+    update: clientUpdate("a.txt", "hi"),
+  };
+
+  // A client update persists before it broadcasts, back to the sender too:
+  // the echo carries the version that tells the tab its edit is saved.
+  const room = recorder();
+  await onMessage(
+    pool,
+    rates,
+    "room",
+    "c1",
+    // A tab that claims to be the agent: the claim must not reach anyone.
+    parseClient(forged),
+    room.sender,
+  );
+
+  expect(room.closed.length).toBe(0);
+  expect(room.broadcast.length).toBe(1);
+  expect(room.broadcast[0]?.message).not.toHaveProperty("origin");
+  expect(room.broadcast[0]?.exclude).toBeUndefined();
+  const roomProject = await pool.project("room");
+  expect(roomProject.file("a.txt")).toBe("hi");
+
+  // Presence sets and leaves.
+  await onMessage(
+    pool,
+    rates,
+    "room",
+    "c1",
+    parseClient({
+      selection: { artboard: "a" },
+      type: "presence.set",
+    }),
+    room.sender,
+  );
+
+  expect(
+    room.broadcast.filter((item) => item.message.type === "presence.list").length,
+  ).toBeGreaterThan(0);
+
+  const project = await pool.project("room");
+  expect(project.listPresence().length).toBe(1);
+
+  // Authorship is stamped by the room, in arrival order: a claimed name
+  // never reaches the document.
+  expect(project.listPresence()[0]?.presence.author).toBe("editor-1");
+  expect(project.listPresence()[0]?.presence.author).not.toBe("a");
+
+  // A forged author on the wire is dropped by the schema, not the room.
+  // SAFETY: the probe forges a field the schema never declares; the cast only names the hostile input.
+  const forgedPresence = parseClient({
+    author: "Ryuz",
+    selection: { artboard: "a" },
+    type: "presence.set",
+  } as never);
+
+  expect("author" in forgedPresence).toBe(false);
+
+  // Oversize selection strings never parse.
+  expect(() =>
+    parseClient({
+      selection: { artboard: "x".repeat(200) },
+      type: "presence.set",
+    }),
+  ).toThrow();
+
+  await left(pool, rates, "room", "c1", room.sender);
+
+  expect(project.listPresence().length).toBe(0);
+});
+
+test("screenshots come only from the asked tab, once, as real PNGs", async () => {
+  const pool = poolOn(new MemoryStore());
+  const project = await pool.project("shots");
+  const sent: { connection: string; id: string }[] = [];
+
+  project.setPresence("c1", { at: Date.now(), selection: null, shots: true });
+  project.setPresence("c2", { at: Date.now(), selection: null, shots: true });
+
+  const asked = project.requestShot((connection, message) => {
+    sent.push({ connection, id: message.id });
+  }, 50);
+
+  expect(sent.length).toBe(1);
+  const [first] = sent;
+
+  // A real 1x1 transparent PNG: signature, IHDR, one-deflated-pixel IDAT.
+  const png1x1 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+
+  // A second tab cannot answer for the asked one.
+  expect(project.resolveShot(first?.id ?? "", png1x1, "c2")).toBe(false);
+
+  // The asked tab's real PNG resolves, with its identity attached.
+  expect(project.resolveShot(first?.id ?? "", png1x1, "c1")).toBe(true);
+  const answer = await asked;
+  expect(answer.provider).toBe("c1");
+  expect(answer.png).toBe(png1x1);
+
+  // The same answer counts once: a replay is ignored.
+  expect(project.resolveShot(first?.id ?? "", png1x1, "c1")).toBe(false);
+
+  // Garbage from the provider answers nothing instead of poisoning the agent.
+  const askedBad = project.requestShot((connection, message) => {
+    project.resolveShot(message.id, "not a png", connection);
+  }, 50);
+
+  const badAnswer = await askedBad;
+  expect(badAnswer.png).toBe(null);
+
+  // A PNG larger than the bound answers nothing too.
+  const wide = Buffer.from(png1x1, "base64");
+  wide.writeUInt32BE(5000, 16);
+
+  const askedWide = project.requestShot((connection, message) => {
+    project.resolveShot(message.id, wide.toString("base64"), connection);
+  }, 50);
+
+  const wideAnswer = await askedWide;
+  expect(wideAnswer.png).toBe(null);
+});
+
+test("a refused update answers state and spares the document", async () => {
+  const pool = poolOn(new MemoryStore());
+  const rates = new ConnectionRates();
+  const room = recorder();
+  await pool.agentCreate("safe", {
+    file: "a.txt",
+    key: "seed",
+    text: "keep",
+  });
+  const keptProject = await pool.project("safe");
+  const before = keptProject.fingerprint();
+
+  await Promise.all(
+    ["!!!", "aGVsbG8="].map((update) =>
+      onMessage(
+        pool,
+        rates,
+        "safe",
+        "evil",
+        parseClient({ type: "sync.update", update }),
+        room.sender,
+      ),
+    ),
+  );
+
+  // An oversize message is too big to parse as JSON events, but the room
+  // still answers with state instead of hanging up.
+  await onMessage(
+    pool,
+    rates,
+    "safe",
+    "evil",
+    { type: "sync.update", update: `x${"y".repeat(600_000)}` },
+    room.sender,
+  );
+
+  expect(room.closed.length).toBe(0);
+  expect(room.broadcast.length).toBe(0);
+
+  const states = room.sent.filter((event) => event.type === "sync.update");
+  const errors = room.sent.filter((event) => event.type === "error");
+
+  expect(states.length).toBe(3);
+  expect(errors.length).toBe(3);
+  const safeFingerprint = await pool.project("safe");
+  expect(safeFingerprint.fingerprint()).toBe(before);
+
+  // The author continues on the same socket: a later valid update applies.
+  // It edits the server's own items, so identities line up.
+  const continued = await pool.project("safe");
+  const continuedCopy = new Y.Doc();
+  Y.applyUpdate(continuedCopy, decodeUpdate(continued.checkpoint()));
+  const continuedBefore = Y.encodeStateVector(continuedCopy);
+  continuedCopy.getMap<Y.Text>("files").get("a.txt")?.insert(4, " plus more");
+  await onMessage(
+    pool,
+    rates,
+    "safe",
+    "evil",
+    parseClient({
+      type: "sync.update",
+      update: encodeUpdate(Y.encodeStateAsUpdate(continuedCopy, continuedBefore)),
+    }),
+    room.sender,
+  );
+
+  const safeProject = await pool.project("safe");
+  expect(safeProject.file("a.txt")).toBe("keep plus more");
+});
+
+test("two valid edits can merge into broken code without refusal", async () => {
+  const pool = poolOn(new MemoryStore());
+  await pool.apply("merge", clientUpdate("a.tsx", "export default function A() { return 1; }\n"));
+
+  // One side opens parens in the same text it already holds: the update
+  // carries the server's own item identities, the merge does not parse,
+  // and the room orders it anyway instead of locking the author out.
+  const project = await pool.project("merge");
+  const copy = new Y.Doc();
+  Y.applyUpdate(copy, decodeUpdate(project.checkpoint()));
+  const before = Y.encodeStateVector(copy);
+  copy.getMap<Y.Text>("files").get("a.tsx")?.insert(0, "(((");
+
+  await pool.apply("merge", encodeUpdate(Y.encodeStateAsUpdate(copy, before)));
+
+  const mergeProject = await pool.project("merge");
+  const text = mergeProject.file("a.tsx") ?? "";
+  expect(text.startsWith("(((")).toBe(true);
+});
+
+test("an agent can repair a file it broke", async () => {
+  const pool = poolOn(new MemoryStore());
+  await pool.agentCreate("fix", {
+    file: "a.tsx",
+    key: "seed",
+    text: "export default 1\n",
+  });
+
+  // Breaking a parsing file through MCP refuses.
+  let refused = false;
+
+  try {
+    await pool.agentText("fix", {
+      file: "a.tsx",
+      key: "break",
+      next: "export default ((",
+      old: "export default 1",
+    });
+  } catch {
+    refused = true;
+  }
+
+  expect(refused).toBe(true);
+
+  // Breaking it through a browser update lands anyway; the agent can then
+  // repair step by step through intermediate states that do not parse.
+  const fixProject = await pool.project("fix");
+  const fixCopy = new Y.Doc();
+  Y.applyUpdate(fixCopy, decodeUpdate(fixProject.checkpoint()));
+  const fixBefore = Y.encodeStateVector(fixCopy);
+  const fixText = fixCopy.getMap<Y.Text>("files").get("a.tsx");
+
+  if (fixText === undefined || fixText === null) {
+    throw new Error("no file to break");
+  }
+
+  fixText.delete(15, 2);
+  fixText.insert(15, "((");
+
+  await pool.apply("fix", encodeUpdate(Y.encodeStateAsUpdate(fixCopy, fixBefore)));
+
+  const repair = await pool.agentText("fix", {
+    file: "a.tsx",
+    key: "repair",
+    next: "export default (1)\n",
+    old: "export default ((",
+  });
+
+  expect(repair.text).toContain("applied as update");
+  const fixProjectFinal = await pool.project("fix");
+  expect(fixProjectFinal.file("a.tsx")).toBe("export default (1)\n");
+});
+
+test("the protocol rejects garbage with a reason", () => {
+  // SAFETY: the casts feed unvalidated wire input: the parsers must throw.
+  const badClient = { type: "nope" } as never;
+  // SAFETY: the casts feed unvalidated wire input: the parsers must throw.
+  const badServer = { type: "nope" } as never;
+  expect(() => parseClient(badClient)).toThrow("invalid live message");
+  expect(parseServer({ reason: "x", type: "error" }).type).toBe("error");
+  expect(() => parseServer(badServer)).toThrow("invalid live event from the server");
+  expect(() => decodeUpdate("!!!")).toThrow();
+});
+
+const mcpNet = (pool: LivePool, token: string): McpNet => ({
+  createFile: (_name, call) => pool.agentCreate("mcp", call).then(stripUpdate),
+  editCanvas: (_name, call) => pool.agentCanvas("mcp", call).then(stripUpdate),
+  editText: (_name, call) => pool.agentText("mcp", call).then(stripUpdate),
+  // oxlint-disable-next-line no-empty-function -- the harness has no sockets to send to.
+  sendTo: () => {},
+  shot: () => Promise.resolve({ png: null, provider: "" }),
+  state: async () => {
+    const project = await pool.project("mcp");
+    const { canvas, files, version } = project.snapshot();
+
+    return {
+      canvas,
+      files,
+      presence: [],
+      version,
+    };
+  },
+  token: () => Promise.resolve(token),
+});
+
+const stripUpdate = <T extends { update: string }>(result: T): Omit<T, "update"> => {
+  const { update: _update, ...rest } = result;
+
+  return rest;
+};
+
+const rpc = (name: string, toolArgs: JsonValue): JsonValue => ({
+  id: 1,
+  jsonrpc: "2.0",
+  method: "tools/call",
+  params: { arguments: toolArgs, name },
+});
+
+const McpText = Schema.Struct({
+  result: Schema.Struct({
+    content: Schema.Array(
+      Schema.Struct({
+        text: Schema.optional(Schema.String),
+        type: Schema.String,
+      }),
+    ),
+    isError: Schema.optional(Schema.Boolean),
+  }),
+});
+
+const decodeMcp = Schema.decodeUnknownSync(McpText);
+
+const callTool = async (
+  net: McpNet,
+  token: string,
+  name: string,
+  toolArgs: JsonValue,
+): Promise<{ status: number; text: string; error: boolean }> => {
+  const { json, status } = await handleMcp(net, "mcp", `Bearer ${token}`, rpc(name, toolArgs));
+
+  const decoded = decodeMcp(json);
+  const [first] = decoded.result.content;
+
+  return {
+    error: decoded.result.isError ?? false,
+    status,
+    text: first?.text ?? "",
+  };
+};
+
+test("the MCP endpoint edits exactly, refuses safely, and retries idempotently", async () => {
+  const pool = poolOn(new MemoryStore());
+  // Bearer tokens are alphanumeric: no dashes, or the route 401s.
+  const token = "mcptoken123";
+  const net = mcpNet(pool, token);
+
+  const created = await callTool(net, token, "edit_artboard", {
+    create: "export default function A() { return <main><h1>Hi</h1></main>; }",
+    file: "a.tsx",
+  });
+
+  expect(created.error).toBe(false);
+  expect(created.text).toContain("created a.tsx");
+
+  const added = await callTool(net, token, "update_canvas", {
+    ops: [{ file: "a.tsx", height: 400, id: "a", name: "A", op: "add", width: 600 }],
+  });
+
+  expect(added.error).toBe(false);
+
+  const canvas = await callTool(net, token, "get_canvas", {});
+  expect(canvas.text).toContain('"a"');
+
+  const pricingRead = await callTool(net, token, "read_artboard", {
+    artboard: "a",
+  });
+
+  // SAFETY: read_artboard answers {source, version} by its tool contract.
+  const read = JSON.parse(readProjectContent(pricingRead.text)) as {
+    source: string;
+    version: number;
+  };
+
+  expect(read.source).toContain("<h1>Hi</h1>");
+
+  // A mismatch refuses with the closest current text.
+  const miss = await callTool(net, token, "edit_artboard", {
+    artboard: "a",
+    new: "Bye",
+    old: "no such headline anywhere",
+  });
+
+  expect(miss.error).toBe(true);
+  expect(miss.text).toContain("closest");
+
+  // An edit that stops parsing refuses and the project stays as it was.
+  const broken = await callTool(net, token, "edit_artboard", {
+    artboard: "a",
+    new: "export default ((",
+    old: "export default function A() { return <main><h1>Hi</h1></main>; }",
+  });
+
+  expect(broken.error).toBe(true);
+  const mcpProject = await pool.project("mcp");
+  expect(mcpProject.file("a.tsx")).toContain("<h1>Hi</h1>");
+
+  // The same attempt answers from memory instead of applying twice.
+  const attempt = "retry-1";
+
+  const first = await callTool(net, token, "edit_artboard", {
+    artboard: "a",
+    attempt,
+    new: "<h1>Hey</h1>",
+    old: "<h1>Hi</h1>",
+  });
+
+  const second = await callTool(net, token, "edit_artboard", {
+    artboard: "a",
+    attempt,
+    new: "<h1>Hey</h1>",
+    old: "<h1>Hi</h1>",
+  });
+
+  // The retry replays instead of applying twice: same version, empty update
+  // wording, and the file holds exactly one copy of the edit.
+  expect(second.text).toContain("already applied as update");
+  expect(mcpProject.file("a.tsx")).not.toContain("<h1>Hey</h1><h1>Hey</h1>");
+
+  // The same attempt with different arguments is a different call: both
+  // apply instead of the second wearing the first call's answer.
+  const other = await callTool(net, token, "edit_artboard", {
+    artboard: "a",
+    attempt,
+    new: "<h1>Hey again</h1>",
+    old: "<h1>Hey</h1>",
+  });
+
+  expect(other.error).toBe(false);
+  expect(other.text).not.toBe(first.text);
+
+  // Canvas ops are atomic: the bad op refuses the whole batch.
+  const badBatch = await callTool(net, token, "update_canvas", {
+    ops: [
+      { id: "a", op: "move", x: 5, y: 5 },
+      { id: "ghost", op: "move", x: 1, y: 1 },
+    ],
+  });
+
+  expect(badBatch.error).toBe(true);
+
+  const moved = await callTool(net, token, "update_canvas", {
+    ops: [{ id: "a", op: "move", x: 50, y: 60 }],
+  });
+
+  expect(moved.error).toBe(false);
+  expect(moved.text).toContain("update");
+
+  // No tab open: the screenshot says so instead of failing.
+  const shot = await callTool(net, token, "screenshot", {});
+  expect(shot.text).toContain("No editor tab");
+
+  // A wrong token is refused.
+  const denied = await handleMcp(net, "mcp", "Bearer wrong", rpc("get_canvas", {}));
+
+  expect(denied.status).toBe(401);
+});
+
+test("the MCP endpoint caps its string arguments at decode", async () => {
+  const pool = poolOn(new MemoryStore());
+  const token = "captest123";
+  const net = mcpNet(pool, token);
+
+  // A replacement past the file bound refuses at the schema, before the
+  // room ever sees it: the answer names the tool contract, not the room.
+  const huge = await callTool(net, token, "edit_artboard", {
+    create: "x".repeat(300_000),
+    file: "big.tsx",
+  });
+
+  expect(huge.error).toBe(true);
+  expect(huge.text).toContain("edit_artboard needs");
+
+  const longId = await callTool(net, token, "read_artboard", {
+    artboard: "a".repeat(200),
+  });
+
+  expect(longId.error).toBe(true);
+  expect(longId.text).toContain("artboard is required");
+});
+
+test("the screenshot names whose tab it looked through", async () => {
+  const pool = poolOn(new MemoryStore());
+  const seen = await pool.project("shot-attr");
+  seen.setPresence("c1", { at: Date.now(), selection: null, shots: true });
+
+  const png1x1 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+
+  const named: McpNet = {
+    createFile: (_name, call) => pool.agentCreate("shot-attr", call).then(stripUpdate),
+    editCanvas: (_name, call) => pool.agentCanvas("shot-attr", call).then(stripUpdate),
+    editText: (_name, call) => pool.agentText("shot-attr", call).then(stripUpdate),
+    // oxlint-disable-next-line no-empty-function -- the attribution probe never sends to a socket.
+    sendTo: () => {},
+    shot: () => Promise.resolve({ png: png1x1, provider: "c1" }),
+    state: () => {
+      const { canvas, files, version } = seen.snapshot();
+
+      return Promise.resolve({
+        canvas,
+        files,
+        presence: seen.listPresence().map(({ connection, presence }) => ({ connection, presence })),
+        version,
+      });
+    },
+    token: () => Promise.resolve("shotattr1"),
+  };
+
+  const { json, status } = await handleMcp(
+    named,
+    "shot-attr",
+    "Bearer shotattr1",
+    rpc("screenshot", {}),
+  );
+
+  expect(status).toBe(200);
+
+  const decoded = decodeMcp(json);
+  const [first] = decoded.result.content;
+  expect(first?.text).toContain("editor-1");
+});
+
+test("snapshots keep the document and survive an interrupted rewrite", async () => {
+  const backing = new Map<string, StoredValue>();
+
+  const keys: KeyStore = {
+    delete: (key) => {
+      backing.delete(key);
+
+      return Promise.resolve();
+    },
+    get: (key) => Promise.resolve(backing.get(key) ?? null),
+    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
+    put: (key, value) => {
+      backing.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  const pool = new LivePool(() => new DurableStore(keys, "p"));
+  await pool.apply("p", clientUpdate("a.txt", "v1"));
+  await pool.apply("p", clientUpdate("b.txt", "w1"));
+  const snapshotProject = await pool.project("p");
+  const before = snapshotProject.fingerprint();
+
+  // Snapshot, then crash before the log cleanup: the replay doubles up,
+  // harmlessly.
+  const project = await pool.project("p");
+  await new DurableStore(keys, "p").snapshot(
+    project.checkpoint(),
+    project.version,
+    project.exportAnswers(),
+  );
+
+  const reloaded = new LivePool(() => new DurableStore(keys, "p"));
+
+  const reloadedFingerprintProject = await reloaded.project("p");
+  expect(reloadedFingerprintProject.fingerprint()).toBe(before);
+});
+
+test("snapshots larger than one storage value round-trip in parts", async () => {
+  const backing = new Map<string, StoredValue>();
+
+  const keys: KeyStore = {
+    delete: (key) => {
+      backing.delete(key);
+
+      return Promise.resolve();
+    },
+    get: (key) => Promise.resolve(backing.get(key) ?? null),
+    list: (prefix) => Promise.resolve([...backing.keys()].filter((key) => key.startsWith(prefix))),
+    put: (key, value) => {
+      backing.set(key, value);
+
+      return Promise.resolve();
+    },
+  };
+
+  // Forty 100 KB files: 4 MB total, chunked well above the 1 MB part cap,
+  // every file under its own bound.
+  const pool = new LivePool(() => new DurableStore(keys, "p"));
+
+  await Promise.all(
+    Array.from({ length: 40 }, (_, i) =>
+      pool.agentCreate("p", {
+        file: `bulk-${i}.txt`,
+        key: `bulk-${i}`,
+        text: "x".repeat(100_000),
+      }),
+    ),
+  );
+
+  const reloaded = new LivePool(() => new DurableStore(keys, "p"));
+
+  const bulkProject = await reloaded.project("p");
+  expect(bulkProject.file("bulk-39.txt")?.length).toBe(100_000);
+  const bulkReloaded = await reloaded.project("p");
+  const bulkPool = await pool.project("p");
+  expect(bulkReloaded.fingerprint()).toBe(bulkPool.fingerprint());
+});
+
+const settleOffline = async (sim: Sim, client: StudioClient, remaining: number): Promise<void> => {
+  if (remaining === 0) {
+    return;
+  }
+
+  await sim.pump(2);
+  const serverText = await sim.serverText("doc.txt");
+
+  const synced = client.pendingCount === 0 && serverText.includes("typed offline");
+
+  if (!synced) {
+    await settleOffline(sim, client, remaining - 1);
+  }
+};
+
+test("a delete made while offline reaches the server on reconnect", async () => {
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "doc.txt",
+      key: "offline-delete-seed",
+      text: "keep this\nremove me\n",
+    });
+
+    // No beats during the test: the reconnect alone must carry the delete.
+    const client = new StudioClient(
+      "ws://sim",
+      "c0",
+      "token",
+      "a",
+      {},
+      { heartbeatMs: 60_000, retryDelay: () => 0 },
+    );
+
+    client.connect();
+    await sim.pump(6);
+
+    // The socket dies, then the person deletes a whole line offline.
+    sim.drop("c0");
+    const view = client.view.get("doc.txt") ?? "";
+    const at = view.indexOf("remove me\n");
+
+    expect(at).toBeGreaterThanOrEqual(0);
+    await client.submitEdits([
+      {
+        end: at + "remove me\n".length,
+        file: "doc.txt",
+        insert: "",
+        start: at,
+      },
+    ]);
+    expect(client.pendingCount).toBe(1);
+    expect(await sim.serverText("doc.txt")).toContain("remove me");
+
+    // The reconnect resends the full diff, delete set included, even
+    // though the state vectors never moved: no further typing needed.
+    await sim.pump(10);
+    expect(client.pendingCount).toBe(0);
+    expect(await sim.serverText("doc.txt")).not.toContain("remove me");
+    expect(await sim.serverText("doc.txt")).toContain("keep this");
+
+    client.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
+
+test("a delete lost on a dying socket reaches the server after reconnect", async () => {
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "doc.txt",
+      key: "lost-delete-seed",
+      text: "keep this\nremove me\n",
+    });
+
+    // No beats during the test: the reconnect alone must carry the delete.
+    const client = new StudioClient(
+      "ws://sim",
+      "c0",
+      "token",
+      "a",
+      {},
+      { heartbeatMs: 60_000, retryDelay: () => 0 },
+    );
+
+    client.connect();
+    await sim.pump(6);
+
+    const view = client.view.get("doc.txt") ?? "";
+    const at = view.indexOf("remove me\n");
+
+    expect(at).toBeGreaterThanOrEqual(0);
+    await client.submitEdits([
+      {
+        end: at + "remove me\n".length,
+        file: "doc.txt",
+        insert: "",
+        start: at,
+      },
+    ]);
+
+    // The update dies with the socket: pull it from the outbox, then drop.
+    const lost = sim.outbox.findIndex(
+      (item) => item.conn === "c0" && parseClient(JSON.parse(item.data)).type === "sync.update",
+    );
+
+    expect(lost).toBeGreaterThanOrEqual(0);
+    sim.outbox.splice(lost, 1);
+    sim.drop("c0");
+    expect(await sim.serverText("doc.txt")).toContain("remove me");
+
+    // The reconnect resends what the dead socket swallowed: no further typing.
+    await sim.pump(10);
+    expect(await sim.serverText("doc.txt")).not.toContain("remove me");
+    expect(await sim.serverText("doc.txt")).toContain("keep this");
+
+    client.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
+
+test("a delete refused by the update budget reaches the server without retyping", async () => {
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "doc.txt",
+      key: "budget-delete-seed",
+      text: "keep this\nremove me\n",
+    });
+
+    const client = new StudioClient(
+      "ws://sim",
+      "c0",
+      "token",
+      "a",
+      {},
+      { heartbeatMs: 0, retryDelay: () => 0 },
+    );
+
+    client.connect();
+    await sim.pump(6);
+
+    // The first delivery refuses like an exhausted update budget; the
+    // budget refills, so the resend adopts. The harness has no gates, so
+    // the pool refuses directly at the room's boundary.
+    const realApply = sim.pool.apply.bind(sim.pool);
+    let refused = false;
+
+    sim.pool.apply = (name: string, update: string, origin: TransactionOrigin = null) => {
+      if (!refused) {
+        refused = true;
+
+        return Promise.reject(
+          new LiveError("LIVE_CHANGE", "slow down: the project is over its update budget"),
+        );
+      }
+
+      return realApply(name, update, origin);
+    };
+
+    const view = client.view.get("doc.txt") ?? "";
+    const at = view.indexOf("remove me\n");
+
+    expect(at).toBeGreaterThanOrEqual(0);
+    await client.submitEdits([
+      {
+        end: at + "remove me\n".length,
+        file: "doc.txt",
+        insert: "",
+        start: at,
+      },
+    ]);
+
+    // One-way degradation from here: every server reply is lost, so only
+    // the heartbeat's own resend can carry the delete, never a vector
+    // round trip. Pump by hand to drop the inbox between delivery and
+    // receipt; rounds recurse like settleOffline because each delivery
+    // enables the next.
+    const degrade = async (rounds: number): Promise<void> => {
+      if (rounds === 0) {
+        return;
+      }
+
+      sim.now += 100;
+      await sim.flushOut();
+      sim.inbox.length = 0;
+      sim.flushIn();
+
+      for (const fn of sim.timers.splice(0)) {
+        fn();
+      }
+
+      await degrade(rounds - 1);
+    };
+
+    await degrade(6);
+
+    expect(refused).toBe(true);
+    expect(await sim.serverText("doc.txt")).not.toContain("remove me");
+    expect(await sim.serverText("doc.txt")).toContain("keep this");
+
+    client.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
+
+test("concurrent first loads share one storage read", async () => {
+  let loads = 0;
+  const backing = new MemoryStore();
+
+  const pool = new LivePool((name) => {
+    const slice = backing.fork(name);
+
+    return {
+      append: (update, answer) => slice.append(update, answer),
+      load: (): Promise<StoredDocument> => {
+        loads += 1;
+
+        return slice.load();
+      },
+      shouldSnapshot: () => slice.shouldSnapshot(),
+      snapshot: (state, clock, answers) => slice.snapshot(state, clock, answers),
+    };
+  });
+
+  await Promise.all([pool.project("shared"), pool.project("shared"), pool.project("shared")]);
+
+  expect(loads).toBe(1);
+});
+
+test("an offline client syncs what the socket swallowed", async () => {
+  const sim = new Sim(() => 0, {
+    delayIn: 0,
+    delayOut: 0,
+    dropIn: 0,
+    dropOut: 0,
+    dupIn: 0,
+    dupOut: 0,
+  });
+
+  const restore = installFakes(sim);
+
+  try {
+    await sim.pool.agentCreate("chaos", {
+      file: "doc.txt",
+      key: "offline-seed",
+      text: "start\n",
+    });
+
+    const client = new StudioClient(
+      "ws://sim",
+      "c0",
+      "token",
+      "a",
+      {},
+      { heartbeatMs: 0, retryDelay: () => 0 },
+    );
+
+    client.connect();
+    await sim.pump(6);
+
+    // Kill the socket, type offline, watch the reconnect resend it.
+    sim.drop("c0");
+    await client.submitEdits([{ end: 6, file: "doc.txt", insert: "typed offline\n", start: 6 }]);
+    expect(client.pendingCount).toBe(1);
+    await settleOffline(sim, client, 50);
+
+    expect(client.pendingCount).toBe(0);
+    const finalText = await sim.serverText("doc.txt");
+
+    expect(finalText).toContain("typed offline");
+
+    client.close();
+  } finally {
+    restore();
+  }
+}, 30_000);
+
+test("100 parallel screenshots share one provider round trip", async () => {
+  const pool = poolOn(new MemoryStore());
+  const project = await pool.project("burst");
+  const sent: { connection: string; id: string }[] = [];
+
+  project.setPresence("c1", { at: Date.now(), selection: null, shots: true });
+
+  // A real 1x1 transparent PNG, as in the shot test above.
+  const png1x1 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+
+  const calls = Array.from({ length: 100 }, () =>
+    project.requestShot((connection, message) => {
+      sent.push({ connection, id: message.id });
+      // Answer a tick later, so all 100 callers attach to the flight first.
+      queueMicrotask(() => {
+        project.resolveShot(message.id, png1x1, connection);
+      });
+    }, 15_000),
+  );
+
+  const answers = await Promise.all(calls);
+
+  // One provider round trip, not one PNG encode per caller.
+  expect(sent.length).toBeLessThanOrEqual(3);
+
+  for (const answer of answers) {
+    expect(answer.png).toBe(png1x1);
+    expect(answer.provider).toBe("c1");
+  }
+});

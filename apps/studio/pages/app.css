@@ -1,0 +1,12 @@
+/* The document defaults coatx recipes assume but never set. */
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background-color: #09090b;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}

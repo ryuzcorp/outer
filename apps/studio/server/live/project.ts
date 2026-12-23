@@ -1,0 +1,1975 @@
+import {
+  AGENT_ORIGIN,
+  ARTBOARDS_KEY,
+  CANVAS_MAP,
+  CONNECTIONS_KEY,
+  FILES_MAP,
+  LiveError,
+  MAX_ARTBOARDS,
+  MAX_CONNECTIONS,
+  MAX_COORD,
+  applyTextEdits,
+  checkArtboard,
+  checkId,
+  checkName,
+  checkPagePath,
+  checkProjectPath,
+  decodeUpdate,
+  diffToEdit,
+  docFingerprint,
+  encodeDiff,
+  encodeUpdate,
+  exportStudioJson,
+  importManifest,
+  parseManifest,
+  readFiles,
+  readText,
+  textOf,
+} from "areia/live";
+import type { CanvasOp, Manifest, Selection, TransactionOrigin } from "areia/live";
+import { Schema } from "effect";
+/**
+ * One authoritative live document per project: a `Y.Doc` holding the files
+ * and the canvas, a version counter for human-readable answers, and who
+ * is looking. Pure state, no I/O: the pool persists what `applyUpdate`
+ * and the agent calls return, before the room broadcasts them.
+ *
+ * Trust: nothing from a client is trusted. An update is decoded, then
+ * applied to the live document under a one-shot watch. Only when the
+ * mutated document passes every limit (file count, file size, project
+ * size, the structural allowlist below) does the room keep it; otherwise
+ * the mutation is undone and the caller hears the reason on the still-open
+ * socket. A refused update is never logged, broadcast nor stored. Persons
+ * are never judged on syntax: two valid edits can merge into broken code.
+ */
+import * as Y from "yjs";
+
+import {
+  MAX_ENCODED_BYTES,
+  MAX_FILES,
+  MAX_FILE_SIZE,
+  MAX_IDEMPOTENT_ANSWERS,
+  MAX_MESSAGE_BYTES,
+  MAX_PNG_BYTES,
+  MAX_PROJECT_SIZE,
+  MAX_SHOT_DIMENSION,
+  PRESENCE_TTL_MS,
+} from "./limits.ts";
+import type { StoredAnswer } from "./store.ts";
+
+export interface Presence {
+  /** Server-assigned: `editor-N` in arrival order, never claimed by a client. */
+  readonly author: string;
+  readonly selection: Selection;
+  /** True when this connection renders the canvas and answers screenshots. */
+  readonly shots: boolean;
+  readonly at: number;
+}
+
+/** A screenshot answer the room may hand to an agent. */
+export interface ShotAnswer {
+  /** The connection that provided it: only the asked tab's answer counts. */
+  readonly provider: string;
+  readonly png: string | null;
+}
+
+/** The whole document at one version, for joins and MCP reads. */
+export interface ProjectSnapshot {
+  readonly version: number;
+  readonly files: Record<string, string>;
+  /** The canvas as `studio.json`. */
+  readonly canvas: string;
+}
+
+/** One adopted update: what changed, the new version, and the coded update. */
+export interface AppliedUpdate {
+  readonly changed: readonly string[];
+  readonly version: number;
+  readonly update: string;
+}
+
+interface PendingShot {
+  readonly provider: string;
+  readonly resolve: (answer: ShotAnswer) => void;
+  readonly timer: NodeJS.Timeout;
+}
+
+/**
+ * Agent answers remembered by retry key, so a lost answer never applies
+ * twice. Entries live under operation, key and argument fingerprint: two
+ * callers sharing one attempt value but sending different edits get
+ * independent answers instead of the first caller's result, and neither
+ * ever applies twice.
+ */
+interface AgentAnswer {
+  readonly version: number;
+  readonly text: string;
+  /** The coded update that applied, for the pool to persist. */
+  readonly update: string;
+}
+
+/** The coded form of an empty update: a replayed answer changes nothing. */
+export const EMPTY_UPDATE = encodeUpdate(new Uint8Array([0, 0]));
+
+/**
+ * The first root name an update touches that the document must never
+ * hold, or null when every touched root is `files` or `canvas`. Read off
+ * the decoded structs without applying: a parent that decoded as a
+ * root-name string names the root it integrates under, while parents that
+ * decoded as struct references are nested types, never roots. Garbage that
+ * fails to decode answers null and takes the normal path, which refuses
+ * it after the apply like before.
+ */
+const unknownRoots = (update: Uint8Array): string | null => {
+  let structs: readonly (Y.GC | Y.Item | Y.Skip)[];
+
+  try {
+    ({ structs } = Y.decodeUpdate(update));
+  } catch {
+    return null;
+  }
+
+  for (const struct of structs) {
+    const parent = struct instanceof Y.Item ? struct.parent : null;
+
+    // A struct reference (ID) is a nested type, never a root: anything
+    // else the decoder hands back is a root name. An exotic non-string
+    // still refuses fail-closed, stringified into the reason.
+    if (parent !== null && !(parent instanceof Y.ID)) {
+      const root = String(parent);
+
+      if (root !== FILES_MAP && root !== CANVAS_MAP) {
+        return `unknown document root ${root}`;
+      }
+    }
+  }
+
+  return null;
+};
+
+/** The exact canvas fields a manifest artboard holds. */
+const ARTBOARD_FIELDS = {
+  duration: true,
+  file: true,
+  height: true,
+  id: true,
+  name: true,
+  path: true,
+  width: true,
+  x: true,
+  y: true,
+} as const;
+
+/** The exact canvas fields a manifest connection holds. */
+const CONNECTION_FIELDS = {
+  from: true,
+  id: true,
+  to: true,
+  transition: true,
+} as const;
+
+const decodeStringField = Schema.decodeUnknownSync(Schema.String);
+const decodeNumberField = Schema.decodeUnknownSync(Schema.Number);
+
+const StoredAnswerSchema = Schema.Struct({
+  args: Schema.String,
+  key: Schema.String,
+  op: Schema.String,
+  version: Schema.Number,
+});
+
+/** A decoded string field, or null when the value is not a plain string. */
+const stringField = (entry: Y.Map<unknown>, key: string): string | null => {
+  try {
+    return decodeStringField(entry.get(key));
+  } catch {
+    return null;
+  }
+};
+
+/** A decoded finite number field, or null when the value is not one. */
+const numberField = (entry: Y.Map<unknown>, key: string): number | null => {
+  try {
+    const count = decodeNumberField(entry.get(key));
+
+    return Number.isFinite(count) ? count : null;
+  } catch {
+    return null;
+  }
+};
+
+/** A decoded non-empty op string, or null for anything else at runtime. */
+const opString = (value: string): string | null => {
+  try {
+    const text = decodeStringField(value);
+
+    return text === "" ? null : text;
+  } catch {
+    return null;
+  }
+};
+
+/** A decoded finite op number, or null for anything else at runtime. */
+const opNumber = (value: number): number | null => {
+  try {
+    const count = decodeNumberField(value);
+
+    return Number.isFinite(count) ? count : null;
+  } catch {
+    return null;
+  }
+};
+
+/** True for exactly the shared type: subclasses like XmlText fail. */
+const isPlainText = (value: unknown): value is Y.Text =>
+  value instanceof Y.Text && value.constructor === Y.Text;
+
+/** True for exactly the shared type: no other root kind travels here. */
+const isPlainMap = (value: unknown): value is Y.Map<unknown> =>
+  value instanceof Y.Map && value.constructor === Y.Map;
+
+/** True for exactly the shared type: no other list kind travels here. */
+const isPlainArray = (value: unknown): value is Y.Array<unknown> =>
+  value instanceof Y.Array && value.constructor === Y.Array;
+
+/**
+ * Attributes yjs stores on the type itself, outside its content: set via
+ * `setAttribute`, invisible to `toDelta` and length, but encoded, synced
+ * and snapshotted. Tombstoned attributes do not count: undo marks refused
+ * attributes deleted instead of removing them, and a later honest edit
+ * must not trip over that residue. The storage is public in the pinned
+ * yjs 13.x declarations.
+ */
+const liveAttributes = (type: Y.Text | Y.Array<unknown>): number => {
+  let live = 0;
+
+  for (const item of type._map.values()) {
+    if (item.deleted !== true) {
+      live += 1;
+    }
+  }
+
+  return live;
+};
+
+/**
+ * An unknown root left behind by an undone refusal, or never filled: every
+ * map entry tombstoned, every list and text node tombstoned. Structural,
+ * never by class: remote-created roots do not share the local
+ * constructors, so the check reads liveness flags, not the type. Anything
+ * live is a hiding place and refuses; tombstones are residue the room
+ * counts toward the encoded bound instead of tripping over.
+ */
+/** One root type from the document's share, whatever the update created. */
+type ShareRoot = Y.Doc["share"] extends Map<string, infer Root> ? Root : never;
+
+const isEmptyResidue = (value: ShareRoot): boolean => {
+  for (const item of value._map.values()) {
+    if (item.deleted !== true) {
+      return false;
+    }
+  }
+
+  let node = value._start;
+
+  while (node !== null) {
+    if (node.deleted !== true) {
+      return false;
+    }
+
+    node = node.right;
+  }
+
+  return true;
+};
+
+/**
+ * A short fingerprint distinguishing one call's arguments from another's:
+ * arithmetic djb2, so different argument lists land in different entries.
+ */
+const fingerprintArgs = (parts: readonly string[]): string => {
+  let hash = 5381;
+
+  for (const part of parts) {
+    hash = (hash * 33 + part.length) % 4_294_967_296;
+
+    for (let i = 0; i < part.length; i += 1) {
+      hash = (hash * 33 + (part.codePointAt(i) ?? 0)) % 4_294_967_296;
+    }
+  }
+
+  return hash.toString(36);
+};
+
+/**
+ * What one mutation touched: paths whose file entry changed, and whether
+ * anything outside the files map (the canvas) changed with it.
+ */
+interface Observed {
+  readonly changedPaths: Set<string>;
+  readonly canvasTouched: boolean;
+}
+
+/**
+ * One authoritative live document: the files, the canvas, and who watches.
+ * The pool serializes callers per project, so apply-then-check needs no
+ * lock of its own.
+ */
+export class LiveProject {
+  private doc = new Y.Doc();
+  /** Applied updates so far: human-readable versions, not ordering. */
+  private clock = 0;
+  private readonly answers = new Map<
+    string,
+    { args: string; key: string; op: string; version: number }
+  >();
+  /** The answer the next store append must carry beside its update. */
+  private pendingAnswer: StoredAnswer | null = null;
+  private readonly presence = new Map<string, Presence>();
+  private readonly shots = new Map<string, PendingShot>();
+  /**
+   * The running screenshot round trip, when one is: concurrent callers
+   * share it instead of sending another `shot.request` to the provider.
+   */
+  private shotFlight: Promise<ShotAnswer> | null = null;
+  private readonly authors = new Map<string, string>();
+  private authorSeq = 0;
+  /** Byte length per file, so limits need no full walk per update. */
+  private readonly sizes = new Map<string, number>();
+  private totalBytes = 0;
+  /**
+   * The whole coded document's size: exact wherever it is encoded anyway
+   * (snapshots, checkpoints), estimated between them by adding update
+   * sizes. Only ever gates an exact measure, never a refusal by itself.
+   */
+  private encodedBytes = 0;
+  /** The exact size at the last snapshot: the baseline growth is judged on. */
+  private snapshotExact = 0;
+  /** True while the coded document is past its bound: the pool snapshots. */
+  private compactRequested = false;
+  /**
+   * Reverts the current mutation when validation refuses it. The stack is
+   * cleared after every mutation, so it never holds more than one item and
+   * undo reverts exactly the update under check. Agent transactions carry
+   * the agent origin, so it is tracked beside the default null origin from
+   * the start; browser updates arrive with a null origin and need no branch.
+   */
+  private rebounder = new Y.UndoManager(this.doc, {
+    trackedOrigins: new Set([null, AGENT_ORIGIN]),
+  });
+
+  get version(): number {
+    return this.clock;
+  }
+
+  /** The whole coded document, for snapshots and joins. */
+  checkpoint(): string {
+    const bytes = Y.encodeStateAsUpdate(this.doc);
+    // The document is encoded anyway: record its exact size for the bound.
+    this.encodedBytes = bytes.length;
+
+    return encodeUpdate(bytes);
+  }
+
+  /** True while the coded document is past its bound: the pool snapshots. */
+  get needsCompaction(): boolean {
+    return this.compactRequested;
+  }
+
+  /** The pool snapshotted: the estimate is exact again, growth re-baselined. */
+  noteCompacted(): void {
+    this.compactRequested = false;
+    this.snapshotExact = this.encodedBytes;
+  }
+
+  /** This document's state vector, for the sync handshake. */
+  stateVector(): string {
+    return encodeUpdate(Y.encodeStateVector(this.doc));
+  }
+
+  /** What a peer holding `vector` still misses. */
+  diffSince(vector: Uint8Array): string {
+    return encodeDiff(this.doc, vector);
+  }
+
+  /** Files plus the canvas export: equality for tests. */
+  fingerprint(): string {
+    return docFingerprint(this.doc);
+  }
+
+  snapshot(): ProjectSnapshot {
+    return {
+      canvas: exportStudioJson(this.doc),
+      files: readFiles(this.doc),
+      version: this.clock,
+    };
+  }
+
+  file(path: string): string | null {
+    return readText(this.doc, path);
+  }
+
+  manifest(): Manifest {
+    return parseManifest(exportStudioJson(this.doc));
+  }
+
+  /** Rebuild from storage: the snapshot, then every logged update. */
+  restore(state: string | null, clock: number, log: readonly string[]): void {
+    this.doc = new Y.Doc();
+    this.answers.clear();
+    this.pendingAnswer = null;
+    this.rebounder = new Y.UndoManager(this.doc, {
+      trackedOrigins: new Set([null, AGENT_ORIGIN]),
+    });
+
+    if (state !== null) {
+      Y.applyUpdate(this.doc, decodeUpdate(state));
+    }
+
+    for (const code of log) {
+      Y.applyUpdate(this.doc, decodeUpdate(code));
+    }
+
+    this.clock = clock + log.length;
+    this.rebuildSizes();
+    // The base64 estimate is close enough to gate exact measures only.
+    this.encodedBytes = Math.ceil(
+      ((state?.length ?? 0) + log.reduce((sum, code) => sum + code.length, 0)) * 0.75,
+    );
+    this.snapshotExact = this.encodedBytes;
+    this.compactRequested = false;
+    // The load is not a mutation to revert: a later refusal must undo only
+    // its own update, never the restored document.
+    this.rebounder.clear();
+  }
+
+  /**
+   * Adopt one client update: apply it, then check limits and structure on
+   * the live document, undoing on refusal. A refused update costs the apply
+   * plus its inverse, never a full copy: encoding a 5 MB document per
+   * keystroke would burn the room's whole thread. Malformed, foreign or
+   * oversize updates throw and leave the document untouched.
+   */
+  applyUpdate(code: string, origin: TransactionOrigin = null): AppliedUpdate {
+    let update: Uint8Array;
+
+    try {
+      update = decodeUpdate(code);
+    } catch {
+      throw new LiveError("LIVE_CHANGE", "the update is not base64");
+    }
+
+    if (update.length > MAX_MESSAGE_BYTES) {
+      throw new LiveError("LIVE_CHANGE", "the update is over the size bound");
+    }
+
+    // Updates that name a root the document must never hold are refused
+    // before they touch the live document: undo empties what a refused
+    // update created but cannot remove its root type from the share, so
+    // refusing after the apply would leave one empty stub per hostile
+    // root forever. Decoding names costs ~0.01 ms at 1 KB and ~0.1 ms at
+    // 500 KB — noise beside the apply itself. The `checkRoots` backstop
+    // below still refuses anything this misses.
+    const foreign = unknownRoots(update);
+
+    if (foreign !== null) {
+      throw new LiveError("LIVE_CHANGE", foreign);
+    }
+
+    // Past the bound every update pays one exact measure before it runs, so
+    // growth is judged on numbers, never on the estimate.
+    const preExact = this.encodedBytes > MAX_ENCODED_BYTES ? this.measureEncoded() : null;
+
+    let observed;
+
+    try {
+      observed = this.observe(() => {
+        Y.applyUpdate(this.doc, update, origin);
+      });
+    } catch {
+      this.rebounder.undo();
+      this.rebounder.clear();
+      throw new LiveError("LIVE_CHANGE", "the update does not apply to this document");
+    }
+
+    // Browser updates are never judged on syntax: two valid edits can
+    // merge into broken code, and resending the same update after every
+    // reconnect must not lock the person out. Only structure and limits.
+    const changed = [...observed.changedPaths];
+
+    // Validation itself never leaks a mutation: an unexpected throw refuses
+    // like any other problem, after the undo below.
+    let problem: string | null;
+
+    try {
+      problem = this.validateObserved(changed, observed.canvasTouched, update.length, preExact);
+    } catch {
+      problem = "the update was rejected";
+    }
+
+    if (problem !== null) {
+      // The undone mutation still leaves tombstones behind: count the whole
+      // refused update toward the estimate, so residue cannot hide past the
+      // encoded bound. The next exact measure corrects any overcount. The
+      // undone root types stay in the share as empty stubs (undo cannot
+      // remove them); the root check below lets empty stubs pass, so the
+      // leftover keys never lock the project.
+      this.encodedBytes += update.length;
+      this.rebounder.undo();
+      this.rebounder.clear();
+      throw new LiveError("LIVE_CHANGE", problem);
+    }
+
+    this.commitSizes(changed);
+    this.rebounder.clear();
+    this.clock += 1;
+
+    return { changed, update: code, version: this.clock };
+  }
+
+  /**
+   * An exact old/new replacement against the CURRENT text: no base, no
+   * history. A mismatch throws with no change; unparseable results throw
+   * and the project stays as it was. `key` is the caller's retry key: a
+   * repeat of the same call answers from memory instead of applying twice.
+   */
+  agentText(key: string, file: string, old: string, next: string): AgentAnswer {
+    const args = fingerprintArgs([file, old, next]);
+    const known = this.recall("text", key, args);
+
+    if (known !== undefined) {
+      return {
+        text: `already applied as update ${known}`,
+        update: EMPTY_UPDATE,
+        version: known,
+      };
+    }
+
+    const answer = this.applyAgentText(file, old, next);
+    this.remember("text", key, args, answer.version);
+
+    return answer;
+  }
+
+  /** A new file with its full text; an existing path throws. */
+  agentCreate(key: string, file: string, text: string): AgentAnswer {
+    const args = fingerprintArgs([file, text]);
+    const known = this.recall("create", key, args);
+
+    if (known !== undefined) {
+      return {
+        text: `already applied as update ${known}`,
+        update: EMPTY_UPDATE,
+        version: known,
+      };
+    }
+
+    if (readText(this.doc, file) !== null) {
+      throw new LiveError("LIVE_CHANGE", `${file} already exists`);
+    }
+
+    const problem = LiveProject.checkAgent(file, text, readFiles(this.doc));
+
+    if (problem !== null) {
+      throw new LiveError("LIVE_CHANGE", problem);
+    }
+
+    const update = this.transact(AGENT_ORIGIN, () => {
+      textOf(this.doc, file).insert(0, text);
+    });
+
+    const answer: AgentAnswer = {
+      text: `created ${file} at update ${this.clock}`,
+      update,
+      version: this.clock,
+    };
+
+    this.remember("create", key, args, answer.version);
+
+    return answer;
+  }
+
+  /** Canvas ops as one agent transaction over the canvas maps. */
+  agentCanvas(key: string, ops: readonly CanvasOp[]): AgentAnswer {
+    const args = fingerprintArgs([JSON.stringify(ops)]);
+    const known = this.recall("canvas", key, args);
+
+    if (known !== undefined) {
+      return {
+        text: `already applied as update ${known}`,
+        update: EMPTY_UPDATE,
+        version: known,
+      };
+    }
+
+    const update = this.transact(AGENT_ORIGIN, () => {
+      const problem = LiveProject.applyCanvasOps(this.doc, ops);
+
+      if (problem !== null) {
+        throw new LiveError("LIVE_CHANGE", problem);
+      }
+    });
+
+    const answer: AgentAnswer = {
+      text: `the canvas now holds ${this.manifest().artboards.length} artboard(s) at update ${this.clock}`,
+      update,
+      version: this.clock,
+    };
+
+    this.remember("canvas", key, args, answer.version);
+
+    return answer;
+  }
+
+  /**
+   * The room's neutral name for a connection, assigned in arrival order.
+   * Presence authorship is never a client claim: whoever asks wears the
+   * name the room hands out, until sign-in replaces it with an account.
+   */
+  authorFor(connection: string): string {
+    const known = this.authors.get(connection);
+
+    if (known !== undefined) {
+      return known;
+    }
+
+    this.authorSeq += 1;
+    const author = `editor-${this.authorSeq}`;
+    this.authors.set(connection, author);
+
+    return author;
+  }
+
+  listPresence(): { connection: string; presence: Presence }[] {
+    this.sweepPresence();
+    const now = Date.now();
+    const live: { connection: string; presence: Presence }[] = [];
+
+    for (const [connection, presence] of this.presence) {
+      if (now - presence.at < PRESENCE_TTL_MS) {
+        live.push({ connection, presence });
+      }
+    }
+
+    return live;
+  }
+
+  setPresence(connection: string, presence: Omit<Presence, "author">): void {
+    this.sweepPresence();
+    this.presence.set(connection, {
+      ...presence,
+      author: this.authorFor(connection),
+    });
+  }
+
+  dropPresence(connection: string): Presence | null {
+    const had = this.presence.get(connection) ?? null;
+    this.presence.delete(connection);
+    this.authors.delete(connection);
+
+    return had;
+  }
+
+  /** Forget entries no heartbeat refreshed: maps must not grow on dead sockets. */
+  private sweepPresence(): void {
+    const now = Date.now();
+
+    for (const [connection, presence] of this.presence) {
+      if (now - presence.at >= PRESENCE_TTL_MS) {
+        this.presence.delete(connection);
+        this.authors.delete(connection);
+      }
+    }
+  }
+
+  shotProviders(): string[] {
+    const now = Date.now();
+    const providers: string[] = [];
+
+    for (const [connection, presence] of this.presence) {
+      if (presence.shots && now - presence.at < PRESENCE_TTL_MS) {
+        providers.push(connection);
+      }
+    }
+
+    return providers;
+  }
+
+  /**
+   * Ask an open editor tab for a screenshot. Answers who provided it, or
+   * null pixels when no tab provides shots, nobody answers in time, or the
+   * provider's answer is not a real PNG. Calls that arrive while one shot
+   * is already running share its answer: one provider round trip no matter
+   * how many callers pile on, so a screenshot burst cannot burn a victim
+   * tab with a PNG encode per caller.
+   */
+  requestShot(
+    send: (connection: string, message: { type: "shot.request"; id: string }) => void,
+    timeoutMs: number,
+  ): Promise<ShotAnswer> {
+    const flight = this.shotFlight;
+
+    if (flight !== null) {
+      return flight;
+    }
+
+    const [provider] = this.shotProviders();
+
+    if (provider === undefined) {
+      return Promise.resolve({ png: null, provider: "" });
+    }
+
+    const id = `${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+    const { promise, resolve } = Promise.withResolvers<ShotAnswer>();
+
+    const timer = setTimeout(() => {
+      this.shots.delete(id);
+      resolve({ png: null, provider });
+    }, timeoutMs);
+
+    this.shots.set(id, {
+      provider,
+      resolve: (answer) => {
+        clearTimeout(timer);
+        this.shots.delete(id);
+        resolve(answer);
+      },
+      timer,
+    });
+    send(provider, { type: "shot.request", id });
+
+    // The flight clears whichever way the shot ends, so the next call
+    // starts a fresh round trip; a late answer lands on a deleted id and
+    // is ignored by `resolveShot`.
+    const shared: Promise<ShotAnswer> = promise.finally(() => {
+      if (this.shotFlight === shared) {
+        this.shotFlight = null;
+      }
+    });
+
+    this.shotFlight = shared;
+
+    return shared;
+  }
+
+  /**
+   * Accept one screenshot answer: only from the connection the room asked,
+   * only once, and only a real PNG within size and dimension bounds. A
+   * forged answer from another tab is ignored, and a corrupt one answers
+   * nothing instead of feeding the agent pixels from nowhere.
+   */
+  resolveShot(id: string, png: string | null, from: string): boolean {
+    const pending = this.shots.get(id);
+
+    if (pending === undefined || pending.provider !== from) {
+      return false;
+    }
+
+    pending.resolve({
+      png: png === null ? null : LiveProject.checkPng(png),
+      provider: pending.provider,
+    });
+
+    return true;
+  }
+
+  /**
+   * A base64 PNG (bare, or after a `data:image/png;base64,` prefix) within
+   * the size and dimension bounds, or null when it is not a real PNG.
+   */
+  private static checkPng(png: string): string | null {
+    const bare = png.startsWith("data:image/png;base64,")
+      ? png.slice("data:image/png;base64,".length)
+      : png;
+
+    if (bare.length === 0 || bare.length > MAX_PNG_BYTES) {
+      return null;
+    }
+
+    const bytes = LiveProject.decodeBytes(bare);
+
+    if (bytes === null || !LiveProject.isBoundedPng(bytes)) {
+      return null;
+    }
+
+    return bare;
+  }
+
+  /** Base64 to bytes, or null when it does not decode. */
+  private static decodeBytes(bare: string): Uint8Array | null {
+    try {
+      const text = atob(bare);
+      const bytes = new Uint8Array(text.length);
+
+      for (const [index, char] of [...text].entries()) {
+        bytes[index] = (char.codePointAt(0) ?? 0) % 256;
+      }
+
+      return bytes;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * True for a real PNG within the dimension bounds: signature plus the
+   * IHDR chunk with length (8-11), type (12-15), width (16-19) and
+   * height (20-23).
+   */
+  private static isBoundedPng(bytes: Uint8Array): boolean {
+    // Offset and want, in order: the 8-byte signature, then the IHDR type.
+    const magic = [
+      [0, 137],
+      [1, 80],
+      [2, 78],
+      [3, 71],
+      [4, 13],
+      [5, 10],
+      [6, 26],
+      [7, 10],
+      [12, 73],
+      [13, 72],
+      [14, 68],
+      [15, 82],
+    ] as const;
+
+    if (bytes.length < 29) {
+      return false;
+    }
+
+    for (const [at, want] of magic) {
+      if (bytes[at] !== want) {
+        return false;
+      }
+    }
+
+    const width = LiveProject.uint32(bytes, 16);
+    const height = LiveProject.uint32(bytes, 20);
+
+    return width >= 1 && height >= 1 && width <= MAX_SHOT_DIMENSION && height <= MAX_SHOT_DIMENSION;
+  }
+
+  /** Four big-endian bytes as an unsigned 32-bit number. */
+  private static uint32(bytes: Uint8Array, at: number): number {
+    return (
+      (bytes[at] ?? 0) * 16_777_216 +
+      (bytes[at + 1] ?? 0) * 65_536 +
+      (bytes[at + 2] ?? 0) * 256 +
+      (bytes[at + 3] ?? 0)
+    );
+  }
+
+  private applyAgentText(file: string, old: string, next: string): AgentAnswer {
+    const current = readText(this.doc, file);
+
+    if (current === null) {
+      throw new LiveError(
+        "LIVE_CHANGE",
+        `${file} does not exist. Pass create with its full text to add it.`,
+      );
+    }
+
+    const at = old === "" ? current.length : current.indexOf(old);
+
+    if (at === -1) {
+      throw new LiveError("LIVE_CHANGE", `that text is not in ${file}`);
+    }
+
+    if (old !== "" && current.includes(old, at + 1)) {
+      throw new LiveError(
+        "LIVE_CHANGE",
+        `that text occurs more than once in ${file}. Retry with more surrounding context.`,
+      );
+    }
+
+    const after =
+      old === "" ? current + next : current.slice(0, at) + next + current.slice(at + old.length);
+
+    // Parse checks stay for agent edits, with one exception: when the
+    // current text is already broken, an edit that does not parse is still
+    // allowed, so the agent can repair it step by step instead of being
+    // locked out of the file it broke.
+    const problem = LiveProject.checkAgent(file, after, readFiles(this.doc));
+
+    if (problem !== null) {
+      throw new LiveError("LIVE_CHANGE", problem);
+    }
+
+    // The smallest change between the two texts, so a person's caret and
+    // nearby typing survive as the smallest possible disruption.
+    const edit = diffToEdit(file, current, after);
+
+    const update =
+      edit === null
+        ? encodeUpdate(new Uint8Array([0, 0]))
+        : this.transact(AGENT_ORIGIN, () => {
+            applyTextEdits(this.doc, [edit], AGENT_ORIGIN);
+          });
+
+    return {
+      text: `applied as update ${this.clock} in ${file}`,
+      update,
+      version: this.clock,
+    };
+  }
+
+  /**
+   * One mutation as one coded update: diff against the state vector from
+   * before, so the pool persists exactly what the room broadcasts. Sizes
+   * follow the mutation, so limits never need a full walk.
+   */
+  private transact(origin: TransactionOrigin, fn: () => void): string {
+    const before = Y.encodeStateVector(this.doc);
+
+    const preExact = this.encodedBytes > MAX_ENCODED_BYTES ? this.measureEncoded() : null;
+
+    let observed;
+
+    try {
+      observed = this.observe(() => {
+        this.doc.transact(fn, origin);
+      });
+    } catch (error) {
+      // A throwing agent step leaves nothing behind: the partial mutation
+      // is undone, so the batch stays atomic even past validation.
+      this.rebounder.undo();
+      this.rebounder.clear();
+      throw error;
+    }
+
+    const changed = [...observed.changedPaths];
+    const diff = Y.encodeStateAsUpdate(this.doc, before);
+
+    let problem: string | null;
+
+    try {
+      problem = this.validateObserved(changed, observed.canvasTouched, diff.length, preExact);
+    } catch {
+      problem = "the update was rejected";
+    }
+
+    if (problem !== null) {
+      // The final check still failed (defense in depth past pre-validation):
+      // undo everything instead of keeping the partial mutation, and count
+      // the residue toward the estimate like any other refused update.
+      this.encodedBytes += diff.length;
+      this.rebounder.undo();
+      this.rebounder.clear();
+      throw new LiveError("LIVE_CHANGE", problem);
+    }
+
+    this.commitSizes(changed);
+    this.rebounder.clear();
+    this.clock += 1;
+
+    return encodeUpdate(diff);
+  }
+
+  /**
+   * Run one mutation and report what it touched: paths whose file entry
+   * changed, and whether anything outside the files map changed with it.
+   * The flags are read only after the mutation ran: capturing them with
+   * the call would freeze the canvas flag at false and skip validation.
+   * The listener is one-shot and removed in `finally`, so a throwing
+   * mutation cannot misattribute the next one.
+   */
+  private observe<T>(fn: () => T): { result: T } & Observed {
+    const files = this.filesMap();
+    const filesObject: object = files;
+    const reverse = new Map<Y.Text, string>();
+
+    for (const [path, text] of files) {
+      if (text instanceof Y.Text) {
+        reverse.set(text, path);
+      }
+    }
+
+    const changedPaths = new Set<string>();
+    let canvasTouched = false;
+
+    const listener = (
+      _update: Uint8Array,
+      _origin: TransactionOrigin,
+      _doc: Y.Doc,
+      transaction: Y.Transaction,
+    ): void => {
+      for (const [type, keys] of transaction.changed) {
+        if (type === filesObject) {
+          for (const key of keys) {
+            if (key !== null) {
+              changedPaths.add(key);
+            }
+          }
+        } else if (type instanceof Y.Text && reverse.has(type)) {
+          const path = reverse.get(type);
+
+          if (path !== undefined) {
+            changedPaths.add(path);
+          }
+        } else {
+          // Anything else changed outside the files map: the canvas, an
+          // unknown root, or a text no file points at.
+          canvasTouched = true;
+        }
+      }
+    };
+
+    this.doc.on("update", listener);
+
+    let result: T;
+
+    try {
+      result = fn();
+    } finally {
+      this.doc.off("update", listener);
+    }
+
+    return { canvasTouched, changedPaths, result };
+  }
+
+  /** The files map: values narrow to `Y.Text` with `instanceof` at use. */
+  private filesMap(): Y.Map<unknown> {
+    return this.doc.getMap(FILES_MAP);
+  }
+
+  /**
+   * One validation pass over a mutation: limits from the maintained sizes,
+   * then the structural allowlist, then the encoded-size bound. Every
+   * refusal path undoes the mutation, so the document keeps only what
+   * passed all three.
+   */
+  private validateObserved(
+    changed: readonly string[],
+    canvasTouched: boolean,
+    addedBytes: number,
+    preExact: number | null,
+  ): string | null {
+    const problem = this.checkObserved(changed, canvasTouched);
+
+    if (problem !== null) {
+      return problem;
+    }
+
+    return this.checkEncoded(addedBytes, preExact);
+  }
+
+  /**
+   * Limits from the maintained sizes, not a full walk: the count from the
+   * live map, the total with the changed paths' deltas, the per-file bound
+   * for every changed path that still exists.
+   */
+  private checkObserved(changed: readonly string[], canvasTouched: boolean): string | null {
+    const files = this.filesMap();
+
+    if (files.size > MAX_FILES) {
+      return `over ${MAX_FILES} files`;
+    }
+
+    let total = this.totalBytes;
+    const next = new Map<string, number>();
+
+    for (const path of changed) {
+      const text = files.get(path);
+      const length = text instanceof Y.Text ? text.length : 0;
+      total += length - (this.sizes.get(path) ?? 0);
+      next.set(path, length);
+    }
+
+    if (total > MAX_PROJECT_SIZE) {
+      return "over the project size bound";
+    }
+
+    for (const [path, length] of next) {
+      if (files.get(path) !== undefined && length > MAX_FILE_SIZE) {
+        return `${path} is over the file size bound`;
+      }
+    }
+
+    return this.checkDocument(changed, canvasTouched);
+  }
+
+  /** One exact measure of the whole coded document. */
+  private measureEncoded(): number {
+    const bytes = Y.encodeStateAsUpdate(this.doc).length;
+    this.encodedBytes = bytes;
+
+    return bytes;
+  }
+
+  /**
+   * The encoded-size bound: deleted content, tombstones, refused updates
+   * and client ids all live here, past every visible limit. The estimate
+   * only gates an exact measure, never a refusal. Past the bound the room
+   * flags a snapshot; while still past it, updates that grow the document
+   * refuse, but deletions that shrink it always pass, so a normal project
+   * (whose visible content encodes far below the bound) can never lock
+   * itself.
+   */
+  private checkEncoded(addedBytes: number, preExact: number | null): string | null {
+    this.encodedBytes += addedBytes;
+
+    if (this.encodedBytes <= MAX_ENCODED_BYTES) {
+      return null;
+    }
+
+    const after = this.measureEncoded();
+
+    if (after <= MAX_ENCODED_BYTES) {
+      return null;
+    }
+
+    this.compactRequested = true;
+    const baseline = preExact ?? this.snapshotExact;
+
+    if (after <= baseline) {
+      return null;
+    }
+
+    return "the project is over its encoded size bound: delete content to shrink it";
+  }
+
+  /**
+   * The document's allowlist: exactly what the document may contain, and
+   * nothing else. The root holds exactly the files and canvas maps; files
+   * hold plain text under allowed paths; the canvas holds arrays of maps
+   * with exactly the manifest's fields, checked by the same rules as
+   * `parseManifest`. The manifest export and parse stay as the final
+   * backstop and run only when the canvas changed: a files-only keystroke
+   * cannot have broken it.
+   */
+  private checkDocument(changed: readonly string[], canvasTouched: boolean): string | null {
+    return (
+      this.checkRoots() ??
+      this.checkFilePaths() ??
+      this.checkFileContents(changed) ??
+      (canvasTouched ? this.checkCanvas() : null)
+    );
+  }
+
+  /**
+   * The root holds exactly the files and the canvas: an unknown root key
+   * is unbounded storage on every join, broadcast and snapshot. An empty
+   * unknown root passes: undo empties what a refused update created but
+   * cannot remove the root type from the share, and refusing the leftover
+   * stub would lock the project on the first hostile root. Emptiness reads
+   * liveness flags, never the class: remote-created roots do not share the
+   * local constructors.
+   */
+  private checkRoots(): string | null {
+    for (const [key, value] of this.doc.share) {
+      if (key === FILES_MAP || key === CANVAS_MAP) {
+        continue;
+      }
+
+      if (!isEmptyResidue(value)) {
+        return `unknown document root ${key}`;
+      }
+    }
+
+    return null;
+  }
+
+  /** Every file is plain text under an allowed path, without case clashes. */
+  private checkFilePaths(): string | null {
+    const seen = new Map<string, string>();
+
+    for (const [path, value] of this.filesMap()) {
+      // Exact types, not instanceof: Y.XmlText passes instanceof Y.Text
+      // while carrying formatting and embeds past the text checks.
+      if (!isPlainText(value)) {
+        return `${path} is not text`;
+      }
+
+      const problem = checkProjectPath(path);
+
+      if (problem !== null) {
+        return problem;
+      }
+
+      const folded = path.toLowerCase();
+      const clash = seen.get(folded);
+
+      if (clash !== undefined && clash !== path) {
+        return `${path} differs from ${clash} only in case`;
+      }
+
+      seen.set(folded, path);
+    }
+
+    return null;
+  }
+
+  /**
+   * The changed files hold only plain strings: no formatting attributes
+   * (Y.Text.length does not count them, so they are an unbounded hiding
+   * place), no embeds, no nested types, no subdocuments, and no attributes
+   * on the text itself (invisible to toDelta, still encoded). Only the
+   * files the mutation touched are walked, so a keystroke stays flat in
+   * document size.
+   */
+  private checkFileContents(changed: readonly string[]): string | null {
+    const files = this.filesMap();
+
+    for (const path of changed) {
+      if (!files.has(path)) {
+        continue;
+      }
+
+      const value = files.get(path);
+
+      if (!isPlainText(value)) {
+        return `${path} is not text`;
+      }
+
+      if (liveAttributes(value) !== 0) {
+        return `${path} holds more than plain text`;
+      }
+
+      for (const op of value.toDelta()) {
+        if (op.attributes !== undefined) {
+          return `${path} holds more than plain text`;
+        }
+
+        try {
+          decodeStringField(op.insert);
+        } catch {
+          return `${path} holds more than plain text`;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /** The canvas holds exactly the two lists of manifest-shaped entries. */
+  private checkCanvas(): string | null {
+    const canvas = this.doc.getMap(CANVAS_MAP);
+
+    if (!isPlainMap(canvas)) {
+      return "the canvas is not a map";
+    }
+
+    for (const key of canvas.keys()) {
+      if (key !== ARTBOARDS_KEY && key !== CONNECTIONS_KEY) {
+        return `unknown canvas key ${key}`;
+      }
+    }
+
+    const artboards = LiveProject.canvasEntries(canvas, ARTBOARDS_KEY);
+
+    if (artboards === null) {
+      return `the canvas ${ARTBOARDS_KEY} is not a list`;
+    }
+
+    const connections = LiveProject.canvasEntries(canvas, CONNECTIONS_KEY);
+
+    if (connections === null) {
+      return `the canvas ${CONNECTIONS_KEY} is not a list`;
+    }
+
+    if (artboards.length > MAX_ARTBOARDS) {
+      return `the canvas holds more than ${MAX_ARTBOARDS} artboards`;
+    }
+
+    if (connections.length > MAX_CONNECTIONS) {
+      return `the canvas holds more than ${MAX_CONNECTIONS} connections`;
+    }
+
+    for (const [index, entry] of artboards.entries()) {
+      const problem = LiveProject.checkArtboardEntry(entry, index);
+
+      if (problem !== null) {
+        return problem;
+      }
+    }
+
+    const ids = new Set(artboards.map((entry) => entry.get("id")));
+
+    for (const [index, entry] of connections.entries()) {
+      const problem = LiveProject.checkConnectionEntry(entry, index, ids);
+
+      if (problem !== null) {
+        return problem;
+      }
+    }
+
+    try {
+      parseManifest(exportStudioJson(this.doc));
+    } catch (error) {
+      return error instanceof Error ? error.message : "the canvas is broken";
+    }
+
+    return null;
+  }
+
+  /**
+   * One canvas list as plain entry maps, or null when it is not a plain
+   * list at all. Shared types travel the wire, so anything else refuses.
+   */
+  private static canvasEntries(canvas: Y.Map<unknown>, key: string): Y.Map<unknown>[] | null {
+    const raw = canvas.get(key);
+
+    if (raw === undefined) {
+      return [];
+    }
+
+    if (!isPlainArray(raw)) {
+      return null;
+    }
+
+    if (liveAttributes(raw) !== 0) {
+      return null;
+    }
+
+    const entries: Y.Map<unknown>[] = [];
+
+    for (const entry of raw) {
+      if (!isPlainMap(entry)) {
+        return null;
+      }
+
+      entries.push(entry);
+    }
+
+    return entries;
+  }
+
+  /** One canvas artboard entry, by the same rules `parseManifest` uses. */
+  private static checkArtboardEntry(entry: Y.Map<unknown>, index: number): string | null {
+    const where = `canvas artboards[${index}]`;
+
+    for (const key of entry.keys()) {
+      if (!Object.hasOwn(ARTBOARD_FIELDS, key)) {
+        return `${where} holds unknown field ${key}`;
+      }
+    }
+
+    return (
+      LiveProject.checkArtboardText(entry, where) ??
+      LiveProject.checkArtboardGeometry(entry, where) ??
+      LiveProject.checkArtboardOptional(entry, where)
+    );
+  }
+
+  /** One artboard's id, name and file, by the manifest's rules. */
+  private static checkArtboardText(entry: Y.Map<unknown>, where: string): string | null {
+    const id = stringField(entry, "id");
+    const idProblem = id === null ? null : checkId(id);
+
+    if (idProblem !== null || id === null) {
+      return `${where} ${idProblem ?? "needs id as a non-empty string"}`;
+    }
+
+    const name = stringField(entry, "name");
+    const nameProblem = name === null ? null : checkName(name);
+
+    if (nameProblem !== null || name === null) {
+      return `${where} ${nameProblem ?? "needs name as a non-empty string"}`;
+    }
+
+    const file = stringField(entry, "file");
+    const fileProblem = file === null ? null : checkProjectPath(file);
+
+    if (fileProblem !== null || file === null) {
+      return `${where} ${fileProblem ?? "needs file as a path inside the project"}`;
+    }
+
+    return null;
+  }
+
+  /** One artboard's coordinates and size: finite, bounded, positive. */
+  private static checkArtboardGeometry(entry: Y.Map<unknown>, where: string): string | null {
+    for (const key of ["x", "y", "width", "height"] as const) {
+      const value = numberField(entry, key);
+
+      if (value === null) {
+        return `${where} needs ${key} as a number`;
+      }
+
+      if (Math.abs(value) > MAX_COORD) {
+        return `${where} needs ${key} within ±${MAX_COORD}`;
+      }
+    }
+
+    const width = numberField(entry, "width") ?? 0;
+    const height = numberField(entry, "height") ?? 0;
+
+    if (width <= 0 || height <= 0) {
+      return `${where} needs width and height above zero`;
+    }
+
+    return null;
+  }
+
+  /** One artboard's page address and video length, when present. */
+  private static checkArtboardOptional(entry: Y.Map<unknown>, where: string): string | null {
+    if (entry.has("path")) {
+      const path = stringField(entry, "path");
+      const problem = path === null ? null : checkPagePath(path);
+
+      if (problem !== null || path === null) {
+        return `${where} ${problem ?? "needs path as a page address in the project"}`;
+      }
+    }
+
+    if (entry.has("duration")) {
+      const duration = numberField(entry, "duration");
+
+      if (duration === null || duration <= 0) {
+        return `${where} needs duration as a positive number of milliseconds`;
+      }
+    }
+
+    return null;
+  }
+
+  /** One canvas connection entry, by the same rules `parseManifest` uses. */
+  private static checkConnectionEntry(
+    entry: Y.Map<unknown>,
+    index: number,
+    ids: ReadonlySet<unknown>,
+  ): string | null {
+    const where = `canvas connections[${index}]`;
+
+    for (const key of entry.keys()) {
+      if (!Object.hasOwn(CONNECTION_FIELDS, key)) {
+        return `${where} holds unknown field ${key}`;
+      }
+    }
+
+    for (const key of ["id", "from", "to"] as const) {
+      const value = stringField(entry, key);
+      const problem = value === null ? null : checkId(value);
+
+      if (problem !== null || value === null) {
+        return `${where} ${problem ?? `needs ${key} as a non-empty string`}`;
+      }
+    }
+
+    const transition = stringField(entry, "transition");
+
+    const transitionProblem = transition === null ? null : checkName(transition);
+
+    if (transitionProblem !== null || transition === null) {
+      return `${where} ${transitionProblem ?? "needs transition as a non-empty string"}`;
+    }
+
+    const from = stringField(entry, "from") ?? "";
+    const to = stringField(entry, "to") ?? "";
+
+    if (!ids.has(from)) {
+      return `${where} points from unknown artboard ${from}`;
+    }
+
+    if (!ids.has(to)) {
+      return `${where} points to unknown artboard ${to}`;
+    }
+
+    return null;
+  }
+
+  /** Record the sizes the mutation left behind. */
+  private commitSizes(changed: readonly string[]): void {
+    const files = this.filesMap();
+
+    for (const path of changed) {
+      const text = files.get(path);
+      const length = text instanceof Y.Text ? text.length : 0;
+      this.totalBytes += length - (this.sizes.get(path) ?? 0);
+
+      if (text === undefined) {
+        this.sizes.delete(path);
+      } else {
+        this.sizes.set(path, length);
+      }
+    }
+  }
+
+  /** Sizes from scratch, after a load or a seed. */
+  private rebuildSizes(): void {
+    this.sizes.clear();
+    this.totalBytes = 0;
+    this.commitSizes([...this.filesMap().keys()]);
+  }
+
+  /** The version one operation already applied as, or undefined to apply now. */
+  private recall(op: string, key: string, args: string): number | undefined {
+    if (key === "") {
+      return undefined;
+    }
+
+    return this.answers.get(`${op}:${key}:${args}`)?.version;
+  }
+
+  private remember(op: string, key: string, args: string, version: number): void {
+    if (key === "") {
+      return;
+    }
+
+    const stored = { args, key, op, version };
+    this.answers.set(`${op}:${key}:${args}`, stored);
+    this.pendingAnswer = stored;
+
+    while (this.answers.size > MAX_IDEMPOTENT_ANSWERS) {
+      const [oldest] = this.answers.keys();
+
+      if (oldest === undefined) {
+        break;
+      }
+
+      this.answers.delete(oldest);
+    }
+  }
+
+  /**
+   * The answer the next store append carries beside its update, if the last
+   * turn remembered one. The pool drains it into the same put, so the
+   * answer and the update exist together or not at all.
+   */
+  takePendingAnswer(): StoredAnswer | null {
+    const pending = this.pendingAnswer;
+    this.pendingAnswer = null;
+
+    return pending;
+  }
+
+  /** The last compact answers for the snapshot meta: versions, never files. */
+  exportAnswers(): StoredAnswer[] {
+    return [...this.answers.values()].slice(-MAX_IDEMPOTENT_ANSWERS);
+  }
+
+  /** Answers the store kept across an eviction: retries answer from memory. */
+  restoreAnswers(answers: readonly StoredAnswer[]): void {
+    for (const raw of answers) {
+      let parsed: Schema.Schema.Type<typeof StoredAnswerSchema>;
+
+      try {
+        parsed = Schema.decodeUnknownSync(StoredAnswerSchema)(raw);
+      } catch {
+        continue;
+      }
+
+      if (parsed.key === "") {
+        continue;
+      }
+
+      const { args, key, op, version } = parsed;
+      this.answers.set(`${op}:${key}:${args}`, { args, key, op, version });
+    }
+
+    while (this.answers.size > MAX_IDEMPOTENT_ANSWERS) {
+      const [oldest] = this.answers.keys();
+
+      if (oldest === undefined) {
+        break;
+      }
+
+      this.answers.delete(oldest);
+    }
+
+    this.pendingAnswer = null;
+  }
+
+  private static applyCanvasOps(doc: Y.Doc, ops: readonly CanvasOp[]): string | null {
+    const canvas = doc.getMap<Y.Array<Y.Map<unknown>>>(CANVAS_MAP);
+    const have = canvas.get(ARTBOARDS_KEY);
+
+    const ids = new Set((have?.toArray() ?? []).map((entry) => entry.get("id")));
+
+    // Validate every op before touching the document: a bad op anywhere
+    // refuses the whole call instead of applying half of it.
+    const problem = LiveProject.checkCanvasOps(ops, ids);
+
+    if (problem !== null) {
+      return problem;
+    }
+
+    for (const op of ops) {
+      LiveProject.runCanvasOp(canvas, op);
+    }
+
+    try {
+      parseManifest(exportStudioJson(doc));
+    } catch (error) {
+      return error instanceof Error ? error.message : "the canvas is broken";
+    }
+
+    return null;
+  }
+
+  private static checkCanvasOps(ops: readonly CanvasOp[], ids: Set<unknown>): string | null {
+    for (const op of ops) {
+      // Values first, with the manifest's rules: the post-parse below stays
+      // unreachable, and a bad value refuses the batch before anything is
+      // applied instead of smuggling a broken canvas through a later error.
+      const values = LiveProject.checkOpValues(op);
+
+      if (values !== null) {
+        return values;
+      }
+
+      switch (op.op) {
+        case "add": {
+          if (ids.has(op.id)) {
+            return `artboard ${op.id} is already on the canvas`;
+          }
+
+          ids.add(op.id);
+          break;
+        }
+
+        case "move":
+        case "resize":
+        case "rename":
+        case "remove": {
+          if (!ids.has(op.id)) {
+            return `no artboard ${op.id} on the canvas`;
+          }
+
+          if (op.op === "remove") {
+            ids.delete(op.id);
+          }
+
+          break;
+        }
+
+        default: {
+          const exhaustive: never = op;
+
+          return `unknown canvas op: ${JSON.stringify(exhaustive)}`;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * One canvas op's values, by the same rules `parseManifest` uses: ids,
+   * names, paths, finite coordinates in bounds, positive sizes, a positive
+   * duration. Runs before anything is applied, so the manifest parse after
+   * the batch can only confirm what already passed. Values decode through
+   * the schema first, so a hostile caller smuggling a non-string id or a
+   * NaN coordinate refuses instead of throwing inside a rule.
+   */
+  private static checkOpValues(op: CanvasOp): string | null {
+    switch (op.op) {
+      case "add": {
+        return LiveProject.checkAddValues(op);
+      }
+
+      case "move": {
+        return LiveProject.checkCoordValues("move", [
+          ["x", op.x],
+          ["y", op.y],
+        ]);
+      }
+
+      case "resize": {
+        return (
+          LiveProject.checkCoordValues("resize", [
+            ["width", op.width],
+            ["height", op.height],
+          ]) ?? LiveProject.checkPositiveSize(op, "resize")
+        );
+      }
+
+      case "rename": {
+        const name = opString(op.name);
+
+        if (name === null) {
+          return "canvas rename needs name as a non-empty string";
+        }
+
+        const problem = checkName(name);
+
+        if (problem !== null) {
+          return `canvas rename ${problem}`;
+        }
+
+        return null;
+      }
+
+      case "remove": {
+        return null;
+      }
+
+      default: {
+        const exhaustive: never = op;
+
+        return `unknown canvas op: ${JSON.stringify(exhaustive)}`;
+      }
+    }
+  }
+
+  /** One add op's values: id, name, file, geometry and optionals. */
+  private static checkAddValues(op: Extract<CanvasOp, { op: "add" }>): string | null {
+    const id = opString(op.id);
+    const idProblem = id === null ? null : checkId(id);
+
+    if (idProblem !== null || id === null) {
+      return `canvas add ${idProblem ?? "needs id as a non-empty string"}`;
+    }
+
+    const name = opString(op.name ?? op.id);
+    const nameProblem = name === null ? null : checkName(name);
+
+    if (nameProblem !== null || name === null) {
+      return `canvas add ${nameProblem ?? "needs name as a non-empty string"}`;
+    }
+
+    const file = opString(op.file);
+    const fileProblem = file === null ? null : checkProjectPath(file);
+
+    if (fileProblem !== null || file === null) {
+      return `canvas add ${fileProblem ?? "needs file as a path inside the project"}`;
+    }
+
+    const geometry = LiveProject.checkCoordValues("add", [
+      ["x", op.x ?? 0],
+      ["y", op.y ?? 0],
+      ["width", op.width],
+      ["height", op.height],
+    ]);
+
+    if (geometry !== null) {
+      return geometry;
+    }
+
+    const size = LiveProject.checkPositiveSize(op, "add");
+
+    if (size !== null) {
+      return size;
+    }
+
+    return LiveProject.checkAddOptional(op);
+  }
+
+  /** One add op's page address and video length, when present. */
+  private static checkAddOptional(op: Extract<CanvasOp, { op: "add" }>): string | null {
+    if (op.path !== undefined) {
+      const path = opString(op.path);
+      const problem = path === null ? null : checkPagePath(path);
+
+      if (problem !== null || path === null) {
+        return `canvas add ${problem ?? "needs path as a page address in the project"}`;
+      }
+    }
+
+    if (op.duration !== undefined) {
+      const duration = opNumber(op.duration);
+
+      if (duration === null || duration <= 0) {
+        return "canvas add needs duration as a positive number of milliseconds";
+      }
+    }
+
+    return null;
+  }
+
+  /** Coordinates of one op: finite numbers within the canvas bounds. */
+  private static checkCoordValues(
+    kind: string,
+    fields: readonly (readonly [string, number])[],
+  ): string | null {
+    for (const [key, raw] of fields) {
+      const value = opNumber(raw);
+
+      if (value === null) {
+        return `canvas ${kind} needs ${key} as a number`;
+      }
+
+      if (Math.abs(value) > MAX_COORD) {
+        return `canvas ${kind} needs ${key} within ±${MAX_COORD}`;
+      }
+    }
+
+    return null;
+  }
+
+  /** Width and height of one op: above zero. */
+  private static checkPositiveSize(
+    op: Extract<CanvasOp, { op: "add" } | { op: "resize" }>,
+    kind: string,
+  ): string | null {
+    const width = opNumber(op.width);
+    const height = opNumber(op.height);
+
+    if (width === null || height === null || width <= 0 || height <= 0) {
+      return `canvas ${kind} needs width and height above zero`;
+    }
+
+    return null;
+  }
+
+  private static runCanvasOp(canvas: Y.Map<Y.Array<Y.Map<unknown>>>, op: CanvasOp): void {
+    let artboards = canvas.get(ARTBOARDS_KEY);
+
+    if (artboards === undefined) {
+      artboards = new Y.Array<Y.Map<unknown>>();
+      canvas.set(ARTBOARDS_KEY, artboards);
+    }
+
+    const entries = artboards.toArray();
+    const at = entries.findIndex((entry) => entry.get("id") === op.id);
+
+    switch (op.op) {
+      case "add": {
+        const map = new Y.Map<unknown>();
+        map.set("id", op.id);
+        map.set("name", op.name ?? op.id);
+        map.set("file", op.file);
+        map.set("x", op.x ?? 0);
+        map.set("y", op.y ?? 0);
+        map.set("width", op.width);
+        map.set("height", op.height);
+
+        if (op.path !== undefined) {
+          map.set("path", op.path);
+        }
+
+        if (op.duration !== undefined) {
+          map.set("duration", op.duration);
+        }
+
+        artboards.push([map]);
+        break;
+      }
+
+      case "move": {
+        entries[at]?.set("x", op.x);
+        entries[at]?.set("y", op.y);
+        break;
+      }
+
+      case "resize": {
+        entries[at]?.set("width", op.width);
+        entries[at]?.set("height", op.height);
+        break;
+      }
+
+      case "rename": {
+        entries[at]?.set("name", op.name);
+        break;
+      }
+
+      case "remove": {
+        artboards.delete(at, 1);
+        break;
+      }
+
+      default: {
+        // Validation above refused every unknown op, so this never runs.
+        const exhaustive: never = op;
+        throw new Error(`unknown canvas op: ${JSON.stringify(exhaustive)}`);
+      }
+    }
+  }
+
+  /** Limits plus syntax, for agent edits onto text that parses. */
+  private static checkAgent(
+    file: string,
+    text: string,
+    files: Record<string, string>,
+  ): string | null {
+    const limited = LiveProject.checkOne(file, text, files);
+
+    if (limited !== null) {
+      return limited;
+    }
+
+    const current = files[file] ?? "";
+
+    try {
+      checkArtboard(file, text);
+    } catch (error) {
+      try {
+        checkArtboard(file, current);
+
+        return error instanceof Error ? error.message : String(error);
+      } catch {
+        // The file is already broken: let the repair through.
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  /** Limits only: sizes and counts, never syntax. */
+  private static checkOne(
+    file: string,
+    text: string,
+    files: Record<string, string>,
+  ): string | null {
+    const pathProblem = checkProjectPath(file, Object.keys(files));
+
+    if (pathProblem !== null) {
+      return pathProblem;
+    }
+
+    if (Object.keys(files).length + (files[file] === undefined ? 1 : 0) > MAX_FILES) {
+      return `over ${MAX_FILES} files`;
+    }
+
+    let total = 0;
+
+    for (const [path, entry] of Object.entries(files)) {
+      total += path === file ? text.length : entry.length;
+    }
+
+    if (files[file] === undefined) {
+      total += text.length;
+    }
+
+    if (total > MAX_PROJECT_SIZE) {
+      return "over the project size bound";
+    }
+
+    if (text.length > MAX_FILE_SIZE) {
+      return `${file} is over the file size bound`;
+    }
+
+    return null;
+  }
+}
+
+/** Seed a fresh document from files, importing a legacy `studio.json`. */
+export const seedDoc = (doc: Y.Doc, files: Record<string, string>): void => {
+  const taken = new Set<string>();
+
+  for (const path of Object.keys(files)) {
+    if (path === "studio.json") {
+      continue;
+    }
+
+    const problem = checkProjectPath(path, taken);
+
+    if (problem !== null) {
+      throw new LiveError("LIVE_CHANGE", problem);
+    }
+
+    taken.add(path);
+  }
+
+  doc.transact(() => {
+    for (const [path, text] of Object.entries(files)) {
+      if (path === "studio.json") {
+        continue;
+      }
+
+      textOf(doc, path).insert(0, text);
+    }
+
+    const exported = files["studio.json"];
+
+    if (exported !== undefined) {
+      try {
+        importManifest(doc, parseManifest(exported));
+      } catch {
+        // A broken manifest seeds an empty canvas; the file stays readable
+        // through the files map until someone fixes it.
+      }
+    }
+  });
+};
