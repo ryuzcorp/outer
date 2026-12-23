@@ -1912,7 +1912,7 @@ export function Console() {
                   </li>
                   <li class={x(ui.minW0)}>
                     <a
-                      class={menuItem()}
+                      class={`${menuItem()} ${x(ui.plainLink)}`}
                       href={hrefFor(r, { view: "account", acctab: "account" })}
                       onclick={(e: Event) =>
                         linkTo(e, () => navigate({ view: "account", acctab: "account" }))
@@ -1924,7 +1924,7 @@ export function Console() {
                   </li>
                   <li class={x(ui.minW0)}>
                     <a
-                      class={menuItem()}
+                      class={`${menuItem()} ${x(ui.plainLink)}`}
                       href={hrefFor(r, { view: "account", acctab: "connections" })}
                       onclick={(e: Event) =>
                         linkTo(e, () => navigate({ view: "account", acctab: "connections" }))
@@ -1936,7 +1936,7 @@ export function Console() {
                   </li>
                   <li class={x(ui.minW0)}>
                     <a
-                      class={menuItem()}
+                      class={`${menuItem()} ${x(ui.plainLink)}`}
                       href={hrefFor(r, { view: "account", acctab: "usage" })}
                       onclick={(e: Event) =>
                         linkTo(e, () => navigate({ view: "account", acctab: "usage" }))
@@ -1949,7 +1949,7 @@ export function Console() {
                   {isAdmin() && (
                     <li class={x(ui.minW0)}>
                       <a
-                        class={menuItem()}
+                        class={`${menuItem()} ${x(ui.plainLink)}`}
                         href={hrefFor(r, { view: "admin" })}
                         onclick={(e: Event) => linkTo(e, () => navigate({ view: "admin" }))}
                       >
@@ -2486,7 +2486,7 @@ export function Console() {
                 <li key={t.id} class={x(ui.minW0)}>
                   <a
                     href={hrefFor(r, { view: "account", acctab: t.id })}
-                    class={`${menuItem({ highlighted: r.acctab === t.id })} ${x(ui.minW0)}`}
+                    class={`${menuItem({ highlighted: r.acctab === t.id })} ${x(ui.minW0, ui.plainLink)}`}
                     aria-current={r.acctab === t.id ? "page" : undefined}
                     onclick={(e: Event) =>
                       linkTo(e, () => navigate({ view: "account", acctab: t.id }))
@@ -2556,7 +2556,7 @@ export function Console() {
                       key={t.id}
                       href={hrefFor(r, { view: "account", acctab: t.id })}
                       aria-current={r.acctab === t.id ? "page" : undefined}
-                      class={tabsTab({ selected: r.acctab === t.id })}
+                      class={`${tabsTab({ selected: r.acctab === t.id })} ${x(ui.plainLink)}`}
                       onclick={(e: Event) =>
                         linkTo(e, () => navigate({ view: "account", acctab: t.id }))
                       }

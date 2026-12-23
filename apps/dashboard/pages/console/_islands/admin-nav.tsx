@@ -28,7 +28,7 @@ export function AdminSectionNav({
           key={entry.id}
           href={hrefFor(route, { view: entry.id })}
           aria-current={route.view === entry.id ? "page" : undefined}
-          class={tabsTab({ selected: route.view === entry.id })}
+          class={`${tabsTab({ selected: route.view === entry.id })} ${x(ui.plainLink)}`}
           onclick={(e: Event) => linkTo(e, () => onNavigate({ view: entry.id }))}
         >
           {entry.label}
