@@ -311,7 +311,7 @@ echo "case 7 ok: failed retag aborts before check-config (exit $code)"
 # The outer service must keep its identity (a past edit dropped
 # `restart`), and the preflight's `-v` set must equal the compose `outer`
 # volumes (modes ignored) with every mount read-only, so the two can't drift.
-outer_service="$(awk '/^  [a-z-]+:$/ { inside = ($1 == "outer:") } inside' "$SCRIPT_DIR/compose.yaml")"
+outer_service="$(sed -n '/^  outer:$/,/^  [a-z-]*:$/p' "$SCRIPT_DIR/compose.yaml")"
 for key in "restart: unless-stopped" "pull_policy: never" "stop_grace_period:"; do
     grep -q "$key" <<<"$outer_service" || fail "compose.yaml's outer service lost '$key'"
 done
