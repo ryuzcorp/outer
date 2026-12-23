@@ -32,7 +32,13 @@ COPY package.json bun.lock vite.config.ts ./
 COPY apps/website/package.json ./apps/website/
 COPY apps/dashboard/package.json ./apps/dashboard/
 COPY packages/outer-stylex/package.json ./packages/outer-stylex/
-RUN bun install --frozen-lockfile
+# Studio manifests ride along so the frozen lockfile validates against the
+# whole workspace; the install below still skips them. `--filter './'`
+# keeps the root vp binary and the config's ultracite presets; without it
+# `vp run build` has nothing to run on.
+COPY apps/studio/package.json ./apps/studio/
+COPY packages/areia/package.json ./packages/areia/
+RUN bun install --frozen-lockfile --filter './' --filter outer-website --filter outer-dashboard --filter outer-stylex
 COPY packages/outer-stylex ./packages/outer-stylex
 COPY apps/website ./apps/website
 COPY apps/dashboard ./apps/dashboard

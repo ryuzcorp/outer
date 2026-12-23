@@ -28,6 +28,7 @@
     "@ui-sdk/core": "catalog:",
     "blume": "catalog:",
     "coatx": "catalog:",
+    "effect": "4.1.4",
     "ilha": "catalog:",
     "lucide": "catalog:",
     "outer-stylex": "workspace:*",
