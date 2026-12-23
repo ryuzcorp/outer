@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { StudioClient } from "areia/live";
 import type { JsonValue } from "areia/live";
 import { Schema } from "effect";
 import { chromium } from "playwright";
 import type { Page } from "playwright";
 
 import { readProjectContent } from "../mcp.ts";
-import { backendFlags, resolveBackend } from "./backend.ts";
+import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
 import type { Backend } from "./backend.ts";
 import type { ProofWindowLive } from "./live-window.ts";
 
@@ -77,8 +78,6 @@ const McpSource = Schema.Struct({
   version: Schema.Number,
 });
 
-const McpCanvas = Schema.Struct({ version: Schema.Number });
-
 const McpShot = Schema.Struct({
   result: Schema.Struct({
     content: Schema.Tuple([
@@ -95,7 +94,6 @@ const McpShot = Schema.Struct({
 const decodeText = Schema.decodeUnknownSync(McpText);
 const decodeId = Schema.decodeUnknownSync(McpId);
 const decodeSource = Schema.decodeUnknownSync(McpSource);
-const decodeCanvas = Schema.decodeUnknownSync(McpCanvas);
 const decodeShot = Schema.decodeUnknownSync(McpShot);
 
 const resultText = (answer: { status: number; json: unknown }): string => {
@@ -203,14 +201,12 @@ const makeRpc = (base: string, token: string, project: string): RpcTools => {
 };
 
 /** Seed the proof's own files through the MCP, like an agent would start it. */
-const seedProject = async (tool: RpcTools["tool"]): Promise<void> => {
+const seedProject = async (tool: RpcTools["tool"], watcher: StudioClient): Promise<void> => {
   // A reused name would resync against a previous run's storage and the
-  // verdict would blame the server for our stale markers: fail fast
+  // verdict would blame the server for our stale marks: fail fast
   // instead. The project itself arrives seeded; the proof's files must be
   // new.
-  const before = await tool("get_canvas", {});
-
-  if (before.includes("proof-pricing")) {
+  if (watcher.view.has("proof-pricing.tsx")) {
     throw new Error("the project already holds proof artboards: pick a fresh --seed");
   }
 
@@ -617,25 +613,27 @@ const runLoad = async (
   };
 };
 
-/** Quiesce: the page and the server agree on the version, nothing pending. */
-const quiesce = async (page: Page, tool: RpcTools["tool"], left: number): Promise<PageSnapshot> => {
+/**
+ * Quiesce: the page and the watcher agree on the version, nothing
+ * pending. The watcher is a second tab in this process: every read of
+ * the server's state goes through its socket, never through /mcp.
+ */
+const quiesce = async (page: Page, watcher: StudioClient, left: number): Promise<PageSnapshot> => {
   const state = await snapshot(page);
 
   if (left === 0) {
     return state;
   }
 
-  const serverVersion = decodeCanvas(projectJson(await tool("get_canvas", {}))).version;
-
   const next = await snapshot(page);
 
-  if (next.version === serverVersion && next.pending === 0) {
+  if (next.version === watcher.currentVersion && next.pending === 0) {
     return next;
   }
 
   await sleep(500);
 
-  return quiesce(page, tool, left - 1);
+  return quiesce(page, watcher, left - 1);
 };
 
 const main = async (): Promise<void> => {
@@ -672,8 +670,37 @@ const main = async (): Promise<void> => {
 
     const { rpc, tool } = makeRpc(base, token, id);
 
+    // A second tab in this process watches the room: every state read
+    // below comes through its socket, never through /mcp. Only the
+    // agent's own edits go through the MCP endpoint.
+    const watcher = new StudioClient(
+      `ws://${backend.wsHost}/studio/live`,
+      id,
+      {},
+      {
+        createWebSocket: authedSocket(await backend.cookie(), base),
+      },
+    );
+
+    watcher.connect();
+
+    const syncedWatcher = async (left = 150): Promise<void> => {
+      if (watcher.currentVersion > 0) {
+        return;
+      }
+
+      if (left === 0) {
+        throw new Error("the watcher never joined");
+      }
+
+      await sleep(200);
+      await syncedWatcher(left - 1);
+    };
+
+    await syncedWatcher();
+
     await rpc("initialize", {});
-    await seedProject(tool);
+    await seedProject(tool, watcher);
 
     const browser = await chromium.launch();
     const page = await browser.newPage();
@@ -711,23 +738,22 @@ const main = async (): Promise<void> => {
 
     const runSeconds = Math.max(1, (Date.now() - runStarted) / 1000);
 
-    const pageState = await quiesce(page, tool, 16);
+    const pageState = await quiesce(page, watcher, 16);
 
-    const mcpPricing = await tool("read_artboard", { artboard: "proof-pricing" });
-    const mcpPoster = await tool("read_artboard", { artboard: "proof-poster" });
-
-    const serverVersion = decodeCanvas(projectJson(await tool("get_canvas", {}))).version;
-
-    const sourceOf = (text: string): string => decodeSource(projectJson(text)).source;
+    const serverVersion = watcher.currentVersion;
 
     const serverFiles = {
-      "proof-poster.tsx": sourceOf(mcpPoster),
-      "proof-pricing.tsx": sourceOf(mcpPricing),
+      "proof-poster.tsx": watcher.view.get("proof-poster.tsx") ?? "",
+      "proof-pricing.tsx": watcher.view.get("proof-pricing.tsx") ?? "",
     };
 
     const pageView = Object.fromEntries(pageState.view);
 
-    const identical = canonical(serverFiles) === canonical(pageView);
+    const pageProof = Object.fromEntries(
+      Object.entries(pageView).filter(([file]) => file in serverFiles),
+    );
+
+    const identical = canonical(serverFiles) === canonical(pageProof);
 
     const missingPerson = pageState.acked.filter((entry) => {
       const insert = entry.slice(entry.indexOf(":") + 1);
@@ -828,6 +854,7 @@ const main = async (): Promise<void> => {
       reloaded: outcome.reloaded,
       restartMs: outcome.restartMs,
       restarted: outcome.restarted,
+      rssKb: backend.rssKb(),
       seed,
       serverVersion,
       shotBytes: outcome.shotBytes,
@@ -835,6 +862,7 @@ const main = async (): Promise<void> => {
 
     await writeFile(`${scratch}/report.json`, `${JSON.stringify(report, null, 2)}\n`);
 
+    watcher.close();
     await browser.close();
     await backend.done();
 

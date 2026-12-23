@@ -6,7 +6,7 @@ import type { ProofWindowLive } from "./live-window.ts";
  * 50 ms, answers screenshots, and records what it saw. It runs bundled
  * (see proof/run.ts), with the harness address in the page query.
  *
- * Two modes: `load` appends a marker line to pricing.tsx at 20 Hz while the
+ * Two modes: `load` appends a marker line to proof-pricing.tsx at 20 Hz while the
  * harness counts bytes and messages in both directions at the WebSocket;
  * `keystroke` types one character per call just before the tail sentinel,
  * so the harness can interleave agent edits above and below exactly.
@@ -154,7 +154,7 @@ client.provideShots(() => {
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.fillStyle = "#f5f5f0";
   ctx.font = "32px sans-serif";
-  ctx.fillText(headlineOf(client.view.get("pricing.tsx") ?? ""), 20, 80);
+  ctx.fillText(headlineOf(client.view.get("proof-pricing.tsx") ?? ""), 20, 80);
   ctx.font = "16px sans-serif";
   ctx.fillText(`version ${client.currentVersion}`, 20, 130);
 
@@ -169,7 +169,7 @@ const settle = async (insert: string, file: string, at: number): Promise<void> =
 
 if (mode === "load") {
   const tick = (): void => {
-    const text = client.view.get("pricing.tsx");
+    const text = client.view.get("proof-pricing.tsx");
 
     if (text === undefined || !live.ready) {
       return;
@@ -179,16 +179,16 @@ if (mode === "load") {
     n += 1;
     localStorage.setItem("studio-proof-n", String(n));
 
-    void settle(insert, "pricing.tsx", text.length);
+    void settle(insert, "proof-pricing.tsx", text.length);
   };
 
   const timer = window.setInterval(tick, 50);
 
   const readyTimer = window.setInterval(() => {
-    if (client.currentVersion > 0 && client.view.has("pricing.tsx")) {
+    if (client.currentVersion > 0 && client.view.has("proof-pricing.tsx")) {
       window.clearInterval(readyTimer);
       live.ready = true;
-      client.setSelection({ artboard: "pricing" });
+      client.setSelection({ artboard: "proof-pricing" });
     }
   }, 100);
 

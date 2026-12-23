@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { StudioClient } from "areia/live";
 import type { JsonValue } from "areia/live";
 import { chromium } from "playwright";
 import type { Page } from "playwright";
 
-import { readProjectContent } from "../mcp.ts";
-import { backendFlags, resolveBackend } from "./backend.ts";
+import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
 
 /**
  * The keystroke proof: 2,000 characters typed at 20 per second at one
@@ -113,6 +113,35 @@ const main = async (): Promise<void> => {
     const { id } = provisioned;
     const token = await backend.outerToken();
 
+    // The proof watches the room like a tab: every state read below
+    // comes through this socket, never through /mcp. Only the agent's
+    // own edits go through the MCP endpoint.
+    const watcher = new StudioClient(
+      `ws://${backend.wsHost}/studio/live`,
+      id,
+      {},
+      {
+        createWebSocket: authedSocket(await backend.cookie(), base),
+      },
+    );
+
+    watcher.connect();
+
+    const syncedWatcher = async (left = 150): Promise<void> => {
+      if (watcher.currentVersion > 0) {
+        return;
+      }
+
+      if (left === 0) {
+        throw new Error("the watcher never joined");
+      }
+
+      await sleep(200);
+      await syncedWatcher(left - 1);
+    };
+
+    await syncedWatcher();
+
     let rpcId = 0;
 
     const tool = async (name: string, toolArgs: Record<string, JsonValue>): Promise<string> => {
@@ -142,9 +171,7 @@ const main = async (): Promise<void> => {
     // verdict would blame the server for our stale marks: fail fast
     // instead, like proof/run.ts. The project itself arrives seeded; the
     // proof's own artboard must be new.
-    const before = await tool("get_canvas", {});
-
-    if (before.includes('"keystroke"')) {
+    if (watcher.view.has("keystroke.txt")) {
       throw new Error("the project already holds a keystroke artboard: pick a fresh seed");
     }
 
@@ -184,26 +211,11 @@ const main = async (): Promise<void> => {
       timeout: 20_000,
     });
 
-    const serverVersion = async (): Promise<number> => {
-      try {
-        const canvasText = await tool("get_canvas", {});
-
-        // SAFETY: get_canvas answers {version, ...} by its tool contract.
-        const canvas = JSON.parse(readProjectContent(canvasText)) as {
-          version: number;
-        };
-
-        return canvas.version;
-      } catch {
-        return -1;
-      }
-    };
-
     /** Only type when the page sees what the server sees. */
     const synced = async (left = 300): Promise<boolean> => {
-      const [pageState, server] = await Promise.all([snapshotOf(page), serverVersion()]);
+      const pageState = await snapshotOf(page);
 
-      if (server !== -1 && pageState.version === server && pageState.pending === 0) {
+      if (pageState.version === watcher.currentVersion && pageState.pending === 0) {
         return true;
       }
 
@@ -289,21 +301,12 @@ const main = async (): Promise<void> => {
         return;
       }
 
-      const [pageState, server] = await Promise.all([snapshotOf(page), serverVersion()]);
+      const pageState = await snapshotOf(page);
 
       if (pageState.pending === 0) {
-        const readText = await tool("read_artboard", {
-          artboard: "keystroke",
-        });
+        final = watcher.view.get("keystroke.txt") ?? "";
 
-        // SAFETY: read_artboard answers {source, ...} by its tool contract.
-        const read = JSON.parse(readProjectContent(readText)) as {
-          source: string;
-        };
-
-        final = read.source;
-
-        if (pageState.version === server) {
+        if (pageState.version === watcher.currentVersion) {
           return;
         }
       }
@@ -313,6 +316,7 @@ const main = async (): Promise<void> => {
     };
 
     await quiesce(120);
+    watcher.close();
 
     const expected = `${above.join("")}${SEED_LINE}${typed.join("")}${TAIL_LINE}${below.join("")}`;
 

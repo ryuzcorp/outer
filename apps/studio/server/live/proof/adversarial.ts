@@ -8,7 +8,6 @@ import { Schema } from "effect";
 import * as Y from "yjs";
 
 import { StudioClient } from "areia/live";
-import { readProjectContent } from "../mcp.ts";
 import { authedSocket, backendFlags, resolveBackend } from "./backend.ts";
 import type { Backend } from "./backend.ts";
 
@@ -129,6 +128,53 @@ const captureCheckpoint = async (project: string): Promise<string> => {
   socket.close();
 
   return code;
+};
+
+/**
+ * Read a file through a throwaway tab socket, waiting until `want`
+ * holds: every state read below goes through the room like a tab,
+ * never through /mcp. Only the agent's own edits use the MCP endpoint.
+ */
+const watchText = async (
+  project: string,
+  file: string,
+  want: (text: string) => boolean = () => true,
+  timeoutMs = 30_000,
+): Promise<string> => {
+  const watcher = new StudioClient(
+    `ws://${live.wsHost}/studio/live`,
+    project,
+    {},
+    {
+      createWebSocket: personSocket,
+    },
+  );
+
+  watcher.connect();
+
+  // Poll the synced view, not the rate-limited endpoint: the watch
+  // ends when the text lands, so a slow room only waits longer.
+  const pollText = async (start: number): Promise<string> => {
+    const text = watcher.view.get(file);
+
+    if (text !== undefined && want(text)) {
+      return text;
+    }
+
+    if (Date.now() - start > timeoutMs) {
+      throw new Error(`watch for ${file} timed out`);
+    }
+
+    await sleep(250);
+
+    return pollText(start);
+  };
+
+  try {
+    return await pollText(Date.now());
+  } finally {
+    watcher.close();
+  }
 };
 
 /** One insert against a checkpoint: what a synced tab would send. */
@@ -354,13 +400,6 @@ const waitClosed = (socket: WebSocket, ms = 5000): Promise<boolean> => {
   return gate.promise;
 };
 
-const SourceBody = Schema.Struct({ source: Schema.String });
-const decodeSource = Schema.decodeUnknownSync(SourceBody);
-
-/** Project source inside an MCP tool answer: the block, not the guidance. */
-const projectSource = (answer: string): string =>
-  decodeSource(JSON.parse(readProjectContent(answer))).source;
-
 interface RawChecks {
   readonly mcp: McpCall;
   readonly project: string;
@@ -467,11 +506,9 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
 
   const secondN = /already applied as update (?<version>\d+)/u.exec(second.text)?.groups?.version;
 
-  const reread = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
+  const reread = await watchText(project, "doc.txt");
 
-  const copies = projectSource(reread.text).split("RETRIED").length - 1;
+  const copies = reread.split("RETRIED").length - 1;
 
   record(
     "MCP retry answers from memory",
@@ -482,7 +519,7 @@ const rawUpdateChecks = async (checks: RawChecks): Promise<void> => {
 
 /** Checks 17-19: forged origins, resent refusals and forged client ids. */
 const originClaimCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token: key } = checks;
+  const { project } = checks;
 
   // An update that claims `origin: "agent"` gains nothing: decoding
   // strips the forged origin, the room adopts it as an ordinary person
@@ -510,11 +547,7 @@ const originClaimCheck = async (checks: RawChecks): Promise<void> => {
   );
   await sleep(2000);
 
-  const forgedMcp = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
-
-  const forgedSource = projectSource(forgedMcp.text);
+  const forgedSource = await watchText(project, "doc.txt");
 
   const forgedLanded = forgedSource.includes("FORGED-ORIGIN") && forgedSource.includes("abcdef");
 
@@ -533,7 +566,7 @@ const originClaimCheck = async (checks: RawChecks): Promise<void> => {
 /** A client that keeps resending a refused update is answered, not looped
  * and not disconnected; everyone else keeps editing. */
 const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token: key } = checks;
+  const { project } = checks;
 
   // A path violation refuses small: sixty heavy resends would spend the
   // project's update budget and close by design, which is a different
@@ -600,17 +633,7 @@ const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
   await resendOnce(60);
   await sleep(2000);
 
-  const keptMcp = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
-
-  let keptText = "";
-
-  try {
-    keptText = projectSource(keptMcp.text);
-  } catch {
-    keptText = "";
-  }
+  const keptText = await watchText(project, "doc.txt");
 
   const keptMarks = [...keptText.matchAll(/\/\* keep (?<n>\d+) \*\//gu)].map((match) =>
     Number(match.groups?.n ?? -1),
@@ -634,7 +657,7 @@ const resendRefusalCheck = async (checks: RawChecks): Promise<void> => {
  * drops. The first stands, the rest of the file stands, both sockets stay
  * open, and authorship still comes from the connection. */
 const forgeClientIdCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token: key } = checks;
+  const { project } = checks;
 
   const forgeIdBase = await captureCheckpoint(project);
 
@@ -663,11 +686,7 @@ const forgeClientIdCheck = async (checks: RawChecks): Promise<void> => {
   forgeB.send(JSON.stringify({ type: "sync.update", update: forgeDiff("FORGE-B") }));
   await sleep(2000);
 
-  const forgedIdMcp = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
-
-  const forgedIdSource = projectSource(forgedIdMcp.text);
+  const forgedIdSource = await watchText(project, "doc.txt");
 
   const forgedIdSingle =
     forgedIdSource.includes("FORGE-A") &&
@@ -772,13 +791,31 @@ const signOutCheck = async (
   await synced();
 
   // An edit right before the sign-out proves the socket is live: its
-  // version lands, then nothing more may.
+  // version lands, then nothing more may. The sign-out waits for that
+  // version, so a late echo of the edit itself can never count as
+  // hearing after the sign-out.
+  const proved = watched.currentVersion;
+
   await mcp(project, key, "edit_artboard", {
     create: "revocation base\n",
     file: "revocation.txt",
     old: "",
   });
-  await sleep(2000);
+
+  const waitProved = async (left = 150): Promise<void> => {
+    if (watched.currentVersion > proved) {
+      return;
+    }
+
+    if (left === 0) {
+      throw new Error("the revocation edit never landed");
+    }
+
+    await sleep(200);
+    await waitProved(left - 1);
+  };
+
+  await waitProved();
 
   const gone = await fetch(`${base}/auth/sign-out`, {
     headers: { cookie, origin: base },
@@ -851,15 +888,11 @@ const oversizeMessageCheck = async (checks: RawChecks): Promise<void> => {
 /** Check 9: a malformed update is refused with the room's state and a
  * reason, on the still-open socket; the document stands. */
 const malformedUpdateCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token: key } = checks;
+  const { project } = checks;
 
   const probe = await openSocket(project);
 
-  const beforeMcp = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
-
-  const beforeDoc = projectSource(beforeMcp.text);
+  const beforeDoc = await watchText(project, "doc.txt");
 
   await sleep(1500);
 
@@ -880,11 +913,7 @@ const malformedUpdateCheck = async (checks: RawChecks): Promise<void> => {
     probeHeard.some((text) => text.includes('"type":"error"')) &&
     probeHeard.some((text) => text.includes('"type":"sync.update"'));
 
-  const afterMcp = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
-
-  const afterDoc = projectSource(afterMcp.text);
+  const afterDoc = await watchText(project, "doc.txt");
 
   record(
     "malformed update refused, socket stays open, document stands",
@@ -896,7 +925,7 @@ const malformedUpdateCheck = async (checks: RawChecks): Promise<void> => {
 
 /** Check 11: a replayed update merges harmlessly and never closes. */
 const replayCheck = async (checks: RawChecks): Promise<void> => {
-  const { mcp, project, token: key } = checks;
+  const { project } = checks;
 
   const replayBase = await captureCheckpoint(project);
   const replayUpdate = diffInsert(replayBase, "doc.txt", 0, "REPLAY");
@@ -906,11 +935,7 @@ const replayCheck = async (checks: RawChecks): Promise<void> => {
   replay.send(JSON.stringify({ type: "sync.update", update: replayUpdate }));
   await sleep(1000);
 
-  const replayedMcp = await mcp(project, key, "read_artboard", {
-    artboard: "doc",
-  });
-
-  const replayed = projectSource(replayedMcp.text);
+  const replayed = await watchText(project, "doc.txt");
 
   const replayOnce =
     replayed.includes("REPLAY") &&
@@ -1074,13 +1099,13 @@ const main = async (): Promise<void> => {
         update: diffInsert(base5, "doc.txt", 0, "TWO"),
       }),
     );
-    await sleep(1500);
 
-    const both = await mcp(project, key, "read_artboard", {
-      artboard: "doc",
-    });
+    const source = await watchText(
+      project,
+      "doc.txt",
+      (text) => text.includes("ONE") && text.includes("TWO"),
+    );
 
-    const source = projectSource(both.text);
     const ordered = source.includes("ONE") && source.includes("TWO");
     record("same-offset inserts converge", ordered, source.slice(0, 120));
 
@@ -1300,17 +1325,7 @@ const main = async (): Promise<void> => {
 
     await Promise.all([floodOnce(120), probeOnce(60)]);
 
-    const heard = await mcp(project, key, "read_artboard", {
-      artboard: "doc",
-    });
-
-    let probeText = "";
-
-    try {
-      probeText = projectSource(heard.text);
-    } catch {
-      probeText = "";
-    }
+    const probeText = await watchText(project, "doc.txt");
 
     const marks = [...probeText.matchAll(/\/\* probe (?<n>\d+) \*\//gu)].map((match) =>
       Number(match.groups?.n ?? -1),
@@ -1377,10 +1392,21 @@ const main = async (): Promise<void> => {
 
     // 21. The process dies; the document does not. A client that reconnects
     // after the eviction gets the whole document, not a gap: the synced
-    // files include a bulk file from before the kill. Only a real server
-    // keeps its storage across a kill: the local test app recreates it,
-    // so this check runs only --target.
+    // files include a bulk file from before the kill. A project deleted
+    // before the kill stays gone after it: the upgrade is refused, and a
+    // new project still works. Only a real server keeps its storage
+    // across a kill: the local test app recreates it, so this check runs
+    // only --target.
     if (live.remote) {
+      const doomed = await provision(`doomed-${Date.now() % 100_000}`);
+
+      const deleted = await fetch(`${base}/studio/projects/${doomed}`, {
+        headers: { cookie },
+        method: "DELETE",
+      });
+
+      record("delete removes the project", deleted.status === 200, String(deleted.status));
+
       await live.kill();
       await sleep(1500);
       await live.boot();
@@ -1421,6 +1447,36 @@ const main = async (): Promise<void> => {
         resynced ? "full state with pre-kill content" : "no full state after restart",
       );
       revived.close();
+
+      // A freshly restarted cell answers slowly: retry a hung handshake,
+      // but a join ever is a failure either way.
+      let ghostStatus = "no handshake answer";
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          // eslint-disable-next-line no-await-in-loop -- one knock at a time: a second simultaneous handshake would shed like a crowd.
+          const ghost = await rawUpgrade(`/studio/live/${doomed}`, {
+            Cookie: cookie,
+            Origin: live.base,
+          });
+
+          ghostStatus = ghost.status;
+          ghost.socket.destroy();
+          break;
+        } catch {
+          // Hung: the next attempt knocks again.
+        }
+      }
+
+      record("deleted project stays gone after a kill", !ghostStatus.includes("101"), ghostStatus);
+
+      const reborn = await fetch(`${base}/studio/projects`, {
+        body: JSON.stringify({ name: `reborn-${Date.now() % 100_000}` }),
+        headers: { "content-type": "application/json", cookie },
+        method: "POST",
+      });
+
+      record("new projects work after a kill", reborn.status === 201, String(reborn.status));
     } else {
       console.log("SKIP client resyncs after the process died (local storage is recreated)");
     }
