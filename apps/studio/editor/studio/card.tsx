@@ -10,7 +10,7 @@
  */
 
 import * as stylex from "@stylexjs/stylex";
-import type { Artboard, FrameBox } from "areia/stage";
+import type { Artboard, FrameBox, FrameStyle } from "areia/stage";
 import { atom, watch } from "ilha";
 import type { AtomHandle } from "ilha";
 
@@ -18,7 +18,7 @@ import { FRAME_CSP, acquireFrameId, frameUrl, releaseFrameId } from "./artboard.
 import type { CanvasShot, CardAtoms, ProjectRef, StudioActions, TextDraft } from "./cards.ts";
 import { FrameHost, swallowRejection } from "./frames.ts";
 
-const LABEL_H = 22;
+export const LABEL_H = 22;
 
 /**
  * Labels stay a constant screen size, so zoomed out each strip costs more
@@ -26,13 +26,13 @@ const LABEL_H = 22;
  * units). Below this zoom the strip would paint over the row above, so
  * labels hide and the card gives the room back to the artboard.
  */
-const LABEL_MIN_ZOOM = 0.25;
+export const LABEL_MIN_ZOOM = 0.25;
 
 const styles = stylex.create({
   body: {
     backgroundColor: "#fff",
     boxShadow: "0 2px 16px rgba(15, 23, 42, 0.18)",
-    overflow: "hidden",
+    overflow: "clip",
     position: "relative",
   },
   content: { position: "relative", transformOrigin: "top left" },
@@ -63,7 +63,7 @@ const styles = stylex.create({
     color: "#475569",
     fontSize: 12,
     fontWeight: 600,
-    overflow: "hidden",
+    overflow: "clip",
     padding: "4px 2px",
     textOverflow: "ellipsis",
     userSelect: "none",
@@ -98,7 +98,7 @@ const styles = stylex.create({
     color: "#451a03",
     fontSize: 12,
     fontWeight: 700,
-    overflow: "hidden",
+    overflow: "clip",
     padding: "2px 6px",
     position: "absolute",
     textOverflow: "ellipsis",
@@ -306,6 +306,9 @@ const Live = (props: LiveProps) => {
                 artboard,
                 assets: props.project.current.assets,
                 compiled,
+                // Pool frames photograph: they never host an editor, so
+                // they never hide an element.
+                conceal: null,
                 time: props.time,
               })
               .catch(swallowRejection);
@@ -372,8 +375,72 @@ const familyOf = (stack: string): string => {
   return generic ?? "sans-serif";
 };
 
+/** Grow the overlay with its text: one line or a paragraph, never a scrollbar. */
+const fitText = (element: HTMLTextAreaElement): void => {
+  element.style.height = "auto";
+  element.style.height = `${String(element.scrollHeight)}px`;
+};
+
 /** Text fields that already hold their first text. */
-const filled = new WeakSet<HTMLInputElement>();
+const filled = new WeakSet<HTMLTextAreaElement>();
+
+// The frame hid its own copy, so this is the only visible text: every
+// field below copies the measured style, at the measured box, with no
+// border, padding or outline of its own. The card's selection outline
+// stays the single outline around the edit.
+const overlayText = (style: FrameStyle | null) => {
+  if (!style) {
+    return {
+      color: "inherit",
+      fontFamily: "inherit",
+      fontStyle: "normal",
+      fontWeight: "normal",
+      letterSpacing: "0px",
+      lineHeight: "normal",
+      textAlign: "left",
+    };
+  }
+
+  const align = style.textAlign;
+
+  return {
+    color: style.color,
+    fontFamily: familyOf(style.fontFamily),
+    fontStyle: style.fontStyle,
+    fontWeight: style.fontWeight,
+    letterSpacing: `${String(style.letterSpacing)}px`,
+    lineHeight: `${String(style.lineHeight)}px`,
+    textAlign: align === "center" || align === "right" || align === "justify" ? align : "left",
+  };
+};
+
+const overlayGeometry = (box: FrameBox, style: FrameStyle | null) => ({
+  fontSize: `${String(style?.fontSize ?? Math.max(12, box.height))}px`,
+  left: `${String(box.x)}px`,
+  minHeight: `${String(box.height)}px`,
+  paddingBottom: `${String(style?.paddingBottom ?? 0)}px`,
+  paddingLeft: `${String(style?.paddingLeft ?? 0)}px`,
+  paddingRight: `${String(style?.paddingRight ?? 0)}px`,
+  paddingTop: `${String(style?.paddingTop ?? 0)}px`,
+  top: `${String(box.y)}px`,
+  width: `${String(box.width)}px`,
+});
+
+const overlayStyle = (box: FrameBox, style: FrameStyle | null) => ({
+  backgroundColor: "transparent",
+  border: "0",
+  boxSizing: "border-box",
+  display: "block",
+  margin: "0",
+  outline: "none",
+  overflow: "hidden",
+  position: "absolute",
+  resize: "none",
+  whiteSpace: "pre-wrap",
+  zIndex: "2",
+  ...overlayText(style),
+  ...overlayGeometry(box, style),
+});
 
 const TextOverlay = (props: {
   id: string;
@@ -388,30 +455,34 @@ const TextOverlay = (props: {
 
   const { box, style, value } = draft;
 
-  const align = style?.textAlign;
-
-  const textAlign = align === "center" || align === "right" || align === "justify" ? align : "left";
-
   return (
-    <input
+    <textarea
       data-text-overlay=""
       onblur={(event: FocusEvent) => {
-        // SAFETY: the blur target is the input this handler is bound to.
-        const next = (event.target as HTMLInputElement | null)?.value ?? "";
+        // A blur always commits: an unchanged commit diffs to nothing, so
+        // leaving the field can never lose a keystroke.
+        props.actions.commitText(
+          props.id,
+          // SAFETY: the blur target is the textarea this handler is bound to.
+          (event.target as HTMLTextAreaElement | null)?.value ?? "",
+        );
+      }}
+      oninput={(event: Event) => {
+        // SAFETY: the input target is the textarea this handler is bound to.
+        const element = event.target as HTMLTextAreaElement | null;
 
-        if (next === value) {
-          props.actions.cancelText(props.id);
-        } else {
-          props.actions.commitText(props.id, next);
+        if (element) {
+          props.actions.editDraft(props.id, element.value);
+          fitText(element);
         }
       }}
       onkeydown={(event: KeyboardEvent) => {
-        if (event.key === "Enter") {
+        if (event.key === "Enter" && !event.shiftKey) {
           event.preventDefault();
           props.actions.commitText(
             props.id,
-            // SAFETY: the keydown target is the input this handler is bound to.
-            (event.target as HTMLInputElement | null)?.value ?? "",
+            // SAFETY: the keydown target is the textarea this handler is bound to.
+            (event.target as HTMLTextAreaElement | null)?.value ?? "",
           );
         } else if (event.key === "Escape") {
           event.preventDefault();
@@ -420,7 +491,7 @@ const TextOverlay = (props: {
       }}
       onpointerdown={(event: PointerEvent) => event.stopPropagation()}
       onpointerup={(event: PointerEvent) => event.stopPropagation()}
-      ref={(element: HTMLInputElement | null) => {
+      ref={(element: HTMLTextAreaElement | null) => {
         // Renders call this again with the same element, and by then it
         // holds what the person typed.
         if (!element || filled.has(element)) {
@@ -429,29 +500,12 @@ const TextOverlay = (props: {
 
         filled.add(element);
         element.value = value;
-        element.focus();
+        fitText(element);
+        // The canvas is the scroller: a browser scroll here would pan it.
+        element.focus({ preventScroll: true });
         element.select();
       }}
-      style={{
-        backgroundColor: "transparent",
-        color: style?.color ?? "inherit",
-        fontFamily: style ? familyOf(style.fontFamily) : "inherit",
-        fontSize: `${String(style?.fontSize ?? Math.max(12, box.height))}px`,
-        fontStyle: style?.fontStyle ?? "normal",
-        fontWeight: style?.fontWeight ?? "normal",
-        height: `${String(Math.max(style?.lineHeight ?? 0, box.height) + 8)}px`,
-        left: `${String(box.x - 4)}px`,
-        letterSpacing: `${String(style?.letterSpacing ?? 0)}px`,
-        lineHeight: style ? `${String(style.lineHeight)}px` : "normal",
-        outline: "2px solid #4f46e5",
-        outlineOffset: "-1px",
-        position: "absolute",
-        textAlign,
-        top: `${String(box.y - 4)}px`,
-        width: `${String(box.width + 8)}px`,
-        zIndex: 2,
-      }}
-      type="text"
+      style={overlayStyle(box, style)}
     />
   );
 };
@@ -556,7 +610,7 @@ export const ArtboardCard = (props: CardProps) => {
             props.canvasActions.dragStart(artboard.id, event);
           }
         }}
-        style={{ height: `${String(labelWorld)}px`, overflow: "hidden" }}
+        style={{ height: `${String(labelWorld)}px`, overflow: "clip" }}
       >
         {showLabel ? (
           <div

@@ -204,13 +204,90 @@ test("two tabs share one live project, and presence sees both", async () => {
     { timeout: 60_000 },
   );
 
-  const presenceA = await pageA.evaluate(() => window.__studio.presence().length);
-  const presenceB = await pageB.evaluate(() => window.__studio.presence().length);
+  // Each tab sees only the other tab: its own entry never comes back.
+  const seenA = await pageA.evaluate(() => ({
+    mine: window.__studio.connectionId(),
+    presence: window.__studio.presence(),
+  }));
 
-  expect(presenceA).toBe(2);
-  expect(presenceB).toBe(2);
+  const seenB = await pageB.evaluate(() => ({
+    mine: window.__studio.connectionId(),
+    presence: window.__studio.presence(),
+  }));
+
+  expect(seenA.mine).not.toBeNull();
+  expect(seenB.mine).not.toBeNull();
+  expect(seenA.mine).not.toBe(seenB.mine);
+  expect(seenA.presence.length).toBe(1);
+  expect(seenB.presence.length).toBe(1);
+  expect(seenA.presence[0]?.connection).toBe(seenB.mine);
+  expect(seenB.presence[0]?.connection).toBe(seenA.mine);
+  expect(seenB.presence[0]?.selection).toEqual({ artboard: "pricing" });
 
   await pageB.screenshot({ path: "/tmp/live-presence.png" });
+}, 240_000);
+
+test("every guest on one artboard stays readable, never your own", async () => {
+  const token = await provision(`${PROJECT}-guests`);
+
+  await openTab(pageA, `${PROJECT}-guests`, token);
+  await openTab(pageB, `${PROJECT}-guests`, token);
+
+  await pageA.evaluate((id) => window.__studio.select(id), "landing");
+  await pageB.evaluate((id) => window.__studio.select(id), "landing");
+
+  // The agent touches the landing file, so its presence joins the board.
+  // The next selection announcement carries the fresh list to both tabs.
+  await tool(`${PROJECT}-guests`, token, "edit_artboard", {
+    file: "pages/landing.tsx",
+    new: "Shipping software across the outer fjords",
+    old: "Shipping software across the fjords",
+  });
+  await pageA.evaluate((id) => window.__studio.select(id), "landing");
+
+  await pageB.waitForFunction(() => window.__studio.presence().length === 2, null, {
+    timeout: 60_000,
+  });
+
+  const seenA = await pageA.evaluate(() => ({
+    mine: window.__studio.connectionId(),
+    presence: window.__studio.presence(),
+  }));
+
+  const seenB = await pageB.evaluate(() => ({
+    mine: window.__studio.connectionId(),
+    presence: window.__studio.presence(),
+  }));
+
+  for (const seen of [seenA, seenB]) {
+    expect(seen.presence.length).toBe(2);
+    expect(seen.presence.some((entry) => entry.connection === seen.mine)).toBe(false);
+    expect(seen.presence.some((entry) => entry.author === "agent")).toBe(true);
+  }
+
+  // Both names survive on the board's label: one outline, every guest.
+  const authors = seenA.presence.map((entry) => entry.author).toSorted();
+
+  expect(authors.length).toBe(2);
+
+  // The label paints a render behind the atoms: wait for it to catch up.
+  await pageA.waitForFunction(
+    (names) => {
+      const label =
+        document.querySelector('[data-artboard="landing"] [data-presence]')?.textContent ?? "";
+
+      return names.every((name) => label.includes(name));
+    },
+    authors,
+    { timeout: 60_000 },
+  );
+
+  const labelA = await pageA.evaluate(
+    () => document.querySelector('[data-artboard="landing"] [data-presence]')?.textContent ?? null,
+  );
+
+  expect(labelA).toContain(authors[0]);
+  expect(labelA).toContain(authors[1]);
 }, 240_000);
 
 test("a person text edit and drag reach the other tab", async () => {
@@ -395,6 +472,13 @@ test("a broken file keeps the last good version and says so, then repairs", asyn
   await pageB.waitForFunction(() => window.__studio.note().includes("pages/landing.tsx"), null, {
     timeout: 60_000,
   });
+
+  // The file names itself once, with the line and the last working canvas.
+  const note = await pageA.evaluate(() => window.__studio.note());
+
+  expect(note).toBe(
+    "pages/landing.tsx has an error on line 1: Unexpected token. The canvas shows its last working version.",
+  );
 
   // The canvas keeps showing the last version that compiled.
   await awaitFrameText(pageA, "landing", before);

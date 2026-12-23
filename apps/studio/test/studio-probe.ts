@@ -66,6 +66,7 @@ export interface StudioProbe {
     }
   >;
   readonly pick: (id: string, x: number, y: number) => Promise<void>;
+  readonly connectionId: () => string | null;
   readonly note: () => string;
   readonly presence: () => readonly PresenceView[];
   readonly undo: () => boolean;

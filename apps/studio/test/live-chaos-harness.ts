@@ -212,7 +212,7 @@ export class Sim {
           } else if (!this.joinedConns.has(item.conn)) {
             this.joinedConns.add(item.conn);
             this.pendingAuth.delete(item.conn);
-            await joined(this.pool, this.project, this.senderFor(item.conn));
+            await joined(this.pool, this.project, item.conn, this.senderFor(item.conn));
           }
 
           continue;

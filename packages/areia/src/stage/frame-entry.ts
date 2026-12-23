@@ -71,8 +71,40 @@ const styleOf = (element: Element | null): FrameStyle | null => {
     fontWeight: css.fontWeight,
     letterSpacing: css.letterSpacing === "normal" ? 0 : pixelsOf(css.letterSpacing, 0),
     lineHeight,
+    paddingBottom: pixelsOf(css.paddingBottom, 0),
+    paddingLeft: pixelsOf(css.paddingLeft, 0),
+    paddingRight: pixelsOf(css.paddingRight, 0),
+    paddingTop: pixelsOf(css.paddingTop, 0),
     textAlign: css.textAlign,
   };
+};
+
+/**
+ * Elements the editor hid while their text is edited in editor DOM above
+ * the frame. `visibility` keeps every box exactly where it was, so hiding
+ * never moves the layout; the overlay paints the only visible copy.
+ */
+let hidden: HTMLElement[] = [];
+
+const applyConceal = (mark: string, copy: number): Element | null => {
+  const element = copiesOf(mark)[copy] ?? null;
+
+  if (element instanceof HTMLElement) {
+    // Inline style beats project rules without touching them: the restore
+    // below removes exactly what this set.
+    element.style.visibility = "hidden";
+    hidden.push(element);
+  }
+
+  return element;
+};
+
+const applyReveal = (): void => {
+  for (const element of hidden) {
+    element.style.visibility = "";
+  }
+
+  hidden = [];
 };
 
 const copiesOf = (mark: string): Element[] => {
@@ -312,6 +344,10 @@ const load = async (
     loaded.unmount?.();
   }
 
+  // A new build replaces the hidden node itself: forget the old one before
+  // the mount, and hide the new copy after it renders below.
+  applyReveal();
+
   const assets = new Map(Object.entries(message.assets));
   const modules = new Map(Object.entries(message.modules));
   style.textContent = message.css;
@@ -355,6 +391,10 @@ const load = async (
     // attributes, and the observer below covers whatever is set later.
     stripPings(stage);
     await document.fonts.ready;
+
+    if (message.conceal !== null) {
+      applyConceal(message.conceal.mark, message.conceal.copy);
+    }
   } catch (error) {
     post({
       error: error instanceof Error ? error.message : String(error),
@@ -575,6 +615,21 @@ const main = (): void => {
             token: loaded.token,
           });
         }
+
+        break;
+      }
+
+      case "conceal": {
+        if (loaded) {
+          applyConceal(message.mark, message.copy);
+          post({ kind: "concealed", requestId: message.requestId, token: loaded.token });
+        }
+
+        break;
+      }
+
+      case "reveal": {
+        applyReveal();
 
         break;
       }

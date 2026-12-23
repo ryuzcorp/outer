@@ -24,7 +24,9 @@ export interface FrameBox {
  * How a text element looks in the frame: the editor paints its in-place
  * overlay with exactly these fields, through element style properties,
  * never as raw CSS. Sizes are resolved pixels; `lineHeight` resolves the
- * `normal` keyword against the font size the same way.
+ * `normal` keyword against the font size the same way. Padding is the
+ * element's own, so the overlay's first glyph lands where the original
+ * one's does.
  */
 export interface FrameStyle {
   readonly fontFamily: string;
@@ -35,6 +37,10 @@ export interface FrameStyle {
   readonly letterSpacing: number;
   readonly color: string;
   readonly textAlign: string;
+  readonly paddingTop: number;
+  readonly paddingRight: number;
+  readonly paddingBottom: number;
+  readonly paddingLeft: number;
 }
 
 export const MAX_TEXT = 1024;
@@ -60,6 +66,9 @@ export type EditorMessage =
       /** Viewport the component fills, in artboard pixels. */
       readonly width: number;
       readonly height: number;
+      /** Element to keep hidden once this build renders: the editor is
+       * still editing its text, so a reload must not flash it back. */
+      readonly conceal: { readonly mark: string; readonly copy: number } | null;
       /** CommonJS bodies by resolved path. */
       readonly modules: Readonly<Record<string, string>>;
       readonly css: string;
@@ -87,6 +96,18 @@ export type EditorMessage =
       readonly mark: string;
       readonly copy: number;
     }
+  | {
+      /** Hide one element's own text while the editor edits it in editor
+       * DOM: `visibility` keeps every box (and the layout) exactly where
+       * it was. The frame answers once the element is hidden. */
+      readonly kind: "conceal";
+      readonly token: string;
+      readonly requestId: number;
+      /** `data-areia-source` value, `file:offset`. */
+      readonly mark: string;
+      readonly copy: number;
+    }
+  | { readonly kind: "reveal"; readonly token: string }
   | {
       readonly kind: "snapshot";
       readonly token: string;
@@ -132,6 +153,7 @@ export type FrameMessage =
       readonly box: FrameBox | null;
       readonly style: FrameStyle | null;
     }
+  | { readonly kind: "concealed"; readonly token: string; readonly requestId: number }
   | {
       readonly kind: "shot";
       readonly token: string;
@@ -197,6 +219,9 @@ const isBitmap = (value: unknown): value is ImageBitmap =>
  * pixel sizes inside a sane range. Anything else refuses the whole
  * `measured` answer, and the editor falls back to its own text style.
  */
+const isPadding = (value: unknown): value is number =>
+  isCoord(value) && value >= 0 && value <= 10_000;
+
 const isStyle = (value: unknown): value is FrameStyle => {
   if (!isRecord(value)) {
     return false;
@@ -212,7 +237,11 @@ const isStyle = (value: unknown): value is FrameStyle => {
     value.lineHeight >= 0 &&
     isCoord(value.letterSpacing) &&
     isString(value.color, 128) &&
-    isString(value.textAlign, 32)
+    isString(value.textAlign, 32) &&
+    isPadding(value.paddingTop) &&
+    isPadding(value.paddingRight) &&
+    isPadding(value.paddingBottom) &&
+    isPadding(value.paddingLeft)
   );
 };
 
@@ -236,6 +265,7 @@ const tokenOf = (message: Record<string, unknown>): string | null =>
 
 /** Drop-counter keys: the kinds we count separately, never raw wire input. */
 const DROP_KINDS = {
+  concealed: true,
   "frame-error": true,
   flood: true,
   hit: true,
@@ -359,6 +389,14 @@ export const parseFrameMessage = (data: unknown): FrameMessage | null => {
           : { box, kind: "measured", requestId: data.requestId, style, token };
       }
 
+      case "concealed": {
+        const token = tokenOf(data);
+
+        return token !== null && isInt(data.requestId, 0, 2 ** 31)
+          ? { kind: "concealed", requestId: data.requestId, token }
+          : null;
+      }
+
       case "shot": {
         const token = tokenOf(data);
 
@@ -466,6 +504,19 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
           return null;
         }
 
+        const raw = data.conceal;
+
+        const conceal =
+          raw === null || raw === undefined
+            ? null
+            : isRecord(raw) && isMark(raw.mark) && isInt(raw.copy, 0, 10_000)
+              ? { copy: raw.copy, mark: raw.mark }
+              : undefined;
+
+        if (conceal === undefined) {
+          return null;
+        }
+
         const assetEntries = Object.entries(data.assets);
 
         if (assetEntries.length > MAX_ASSETS) {
@@ -525,6 +576,7 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
 
         return {
           assets,
+          conceal,
           css: data.css,
           duration,
           entry: data.entry,
@@ -582,6 +634,22 @@ export const parseEditorMessage = (data: unknown): EditorMessage | null => {
               token,
             }
           : null;
+      }
+
+      case "conceal": {
+        return isInt(data.requestId, 0, 2 ** 31) && isMark(data.mark) && isInt(data.copy, 0, 10_000)
+          ? {
+              copy: data.copy,
+              kind: "conceal",
+              mark: data.mark,
+              requestId: data.requestId,
+              token,
+            }
+          : null;
+      }
+
+      case "reveal": {
+        return { kind: "reveal", token };
       }
 
       case "snapshot": {

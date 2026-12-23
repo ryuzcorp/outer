@@ -74,11 +74,20 @@ interface Pending {
   timer: number;
 }
 
+/** One element the editor keeps hidden while its text is edited. */
+export interface FrameConceal {
+  /** `data-areia-source` value, `file:offset`. */
+  readonly mark: string;
+  readonly copy: number;
+}
+
 export interface FrameLoad {
   readonly compiled: CompiledProject;
   readonly assets: ReadonlyMap<string, string>;
   readonly artboard: Artboard;
   readonly time: number;
+  /** Kept hidden once the build renders: an open text editor owns it. */
+  readonly conceal: FrameConceal | null;
 }
 
 /** Default hang hook: the card surfaces hangs through its status line. */
@@ -809,6 +818,7 @@ export class FrameHost {
         this.request(
           {
             assets: Object.fromEntries(job.assets),
+            conceal: job.conceal,
             css: job.compiled.css,
             duration: job.artboard.duration ?? null,
             entry: job.artboard.file,
@@ -891,6 +901,33 @@ export class FrameHost {
     }
 
     return { box: message.box, copy: message.copy, mark: message.mark };
+  }
+
+  /**
+   * Hide the element under the open text editor. Resolves once the frame
+   * hid it, so the overlay never paints over a visible original.
+   */
+  async conceal(mark: string, copy: number): Promise<void> {
+    const message = await this.request(
+      {
+        copy,
+        kind: "conceal",
+        mark,
+        requestId: this.nextId(),
+        token: this.token,
+      },
+      "concealed",
+      5000,
+    );
+
+    if (message.kind !== "concealed") {
+      throw new Error("frame did not answer conceal");
+    }
+  }
+
+  /** Show the hidden element again. Fire-and-forget: no load depends on it. */
+  reveal(): void {
+    this.send({ kind: "reveal", token: this.token });
   }
 
   /** The element's box and computed style, for overlays and the panel. */

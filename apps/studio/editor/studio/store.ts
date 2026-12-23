@@ -176,6 +176,8 @@ export interface Studio {
   readonly provideShots: (provide: () => Promise<string>) => void;
   /** Tell the room (and other tabs) where the person looks. */
   readonly select: (selection: LiveSelection) => void;
+  /** This tab's own connection id, once the room welcomed it; null before. */
+  readonly connectionId: () => string | null;
   /**
    * Surface a frame failure in the header: the document holds no trace of
    * it, so the message sticks past refresh until an edit's own note or an
@@ -339,6 +341,25 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
     starting = true;
 
     void (async () => {
+      // A build without a baked-in setup token is production: /p/<name>
+      // 404s at the route, so the live path is unreachable. Say so, and
+      // keep the key handling below out of the bundle entirely: the
+      // import.meta.env comparison folds at build time, and with no other
+      // caller the fragment reader shakes out.
+      if (
+        import.meta.env.VITE_STUDIO_SETUP_TOKEN === undefined ||
+        import.meta.env.VITE_STUDIO_SETUP_TOKEN === ""
+      ) {
+        starting = false;
+
+        state.set({
+          ...state(),
+          note: "This live project needs its key: open it from a development build.",
+        });
+
+        return;
+      }
+
       const seen = takeFragmentKey(name) ?? storedKey(name);
       let token = seen;
 
@@ -350,7 +371,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
 
           state.set({
             ...state(),
-            note: "This live project needs its key: open it with #key=… in a development build.",
+            note: "This live project needs its key: open it from a development build.",
           });
 
           return;
@@ -398,7 +419,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
               if (opened()) {
                 note = "Reconnecting, your changes are kept";
               } else if (misses > 2) {
-                note = "The live key was refused. Reopen with a fresh #key=… in the address.";
+                note = "The live key was refused. Reopen it with a fresh key in the address.";
               }
 
               state.set({ ...state(), note });
@@ -467,6 +488,7 @@ export const useStudio = (arrived?: (files: readonly string[]) => void): Studio 
       frameNote = message;
       refresh();
     },
+    connectionId: () => client?.connectionId ?? null,
     presence: () => present(),
     provideShots: (provide: () => Promise<string>) => {
       current().provideShots(provide);

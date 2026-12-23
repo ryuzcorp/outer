@@ -66,6 +66,21 @@ const valueOf = (event: Event): string =>
     ? event.currentTarget.value
     : "";
 
+/**
+ * The document owns the text, the DOM owns the keystrokes: the field shows
+ * the element's current value, follows other people's edits, and never
+ * overwrites what is being typed. `value` only paints an attribute, which
+ * inputs and textareas ignore after their first paint, so the value rides
+ * the property through a ref instead.
+ */
+const liveValue =
+  (value: string) =>
+  (element: HTMLInputElement | HTMLTextAreaElement | null): void => {
+    if (element !== null && element !== document.activeElement && element.value !== value) {
+      element.value = value;
+    }
+  };
+
 interface PropertyProps {
   readonly dark: boolean;
   readonly onChange: (value: string) => void;
@@ -88,15 +103,15 @@ const Property = ({ dark, onChange, style }: PropertyProps) => {
               {...stylex.attrs(styles.swatch)}
               aria-label={`${property} colour`}
               onchange={(event: Event) => onChange(valueOf(event))}
+              ref={liveValue(value)}
               type="color"
-              value={value}
             />
           ) : null}
           <input
             class={input({ size: "sm" })}
             name={property}
             onchange={(event: Event) => onChange(valueOf(event))}
-            value={value}
+            ref={liveValue(value)}
           />
         </span>
       ) : (
@@ -147,7 +162,7 @@ export const Inspector = ({ dark, element, files, onStyle, onText }: InspectorPr
             disabled={text.locked !== undefined}
             name="text"
             onchange={(event: Event) => onText(valueOf(event))}
-            value={text.value}
+            ref={liveValue(text.value)}
           />
           {text.locked === undefined ? null : (
             <p {...stylex.attrs(styles.hint, dim)}>🔒 {text.locked}</p>

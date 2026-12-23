@@ -100,6 +100,16 @@ const ServerPresence = Schema.Struct({
   type: Schema.Literal("presence.list"),
 });
 
+/**
+ * The room's answer to one socket's join: which presence entry is its
+ * own. Tabs filter by this connection id, never by name, so two people
+ * wearing the same name still only ever see each other.
+ */
+const ServerWelcome = Schema.Struct({
+  connection: cappedText(128),
+  type: Schema.Literal("welcome"),
+});
+
 const ServerShot = Schema.Struct({
   id: Schema.String,
   type: Schema.Literal("shot.request"),
@@ -117,6 +127,7 @@ const ServerMessageSchema = Schema.Union([
   ServerPresence,
   ServerShot,
   ServerError,
+  ServerWelcome,
 ]);
 
 export type ClientMessage = Schema.Schema.Type<typeof ClientMessageSchema>;

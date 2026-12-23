@@ -94,6 +94,9 @@ export interface StudioActions {
   readonly openText: (id: string, x: number, y: number) => void;
   readonly commitText: (id: string, value: string) => void;
   readonly cancelText: (id: string) => void;
+  /** The draft's current text, synced on every keystroke: a deselect that
+   * commits (like blur does) never reaches for the unmounted DOM. */
+  readonly editDraft: (id: string, value: string) => void;
   readonly move: (id: string, x: number, y: number) => void;
   readonly resize: (id: string, width: number, height: number) => void;
   readonly beginDrag: () => void;

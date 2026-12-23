@@ -267,11 +267,19 @@ export const confirmAuth = (have: string | null | undefined, want: string): bool
 /**
  * Send the whole document to a connection that just joined, plus our
  * vector so the joiner answers with what we miss. Either side may be
- * behind; one round trip converges both.
+ * behind; one round trip converges both. The welcome names the joiner's
+ * own connection first, so its tab can tell its presence entry apart
+ * from everyone else's without trusting names.
  */
-export const joined = async (pool: LivePool, name: string, sender: RoomSender): Promise<void> => {
+export const joined = async (
+  pool: LivePool,
+  name: string,
+  connection: string,
+  sender: RoomSender,
+): Promise<void> => {
   const project = await pool.project(name);
 
+  sender.send({ connection, type: "welcome" });
   sender.send({ sv: project.stateVector(), type: "sync.sv" });
   sender.send({
     type: "sync.update",

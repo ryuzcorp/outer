@@ -139,6 +139,12 @@ export class StudioClient {
    */
   private version = -1;
   private selection: Selection = null;
+  /**
+   * The room's welcome names this socket's connection: presence entries
+   * under it are our own and never reach the editor. Null before the
+   * first welcome (local documents never get one), where nothing filters.
+   */
+  private ownConnection: string | null = null;
   private provide: (() => Promise<string>) | null = null;
   private checker: ((file: string, text: string) => string | null) | null = null;
   private readonly hashes = new Map<string, number>();
@@ -185,6 +191,11 @@ export class StudioClient {
     return this.version;
   }
 
+  /** This socket's connection id, once the room welcomed it; null before. */
+  get connectionId(): string | null {
+    return this.ownConnection;
+  }
+
   /** Updates made offline and not yet synced. */
   get pendingCount(): number {
     return this.dirtyWhileDown ? 1 : 0;
@@ -223,7 +234,9 @@ export class StudioClient {
 
   /**
    * Why the canvas may show an older file: the merged source stopped
-   * parsing. Null when everything compiles.
+   * parsing. Null when everything compiles. The checker error already
+   * names the file and position (`file: message (line:col)`), so the note
+   * strips that prefix instead of printing the file twice.
    */
   get compileNote(): string | null {
     const [first] = this.bad.entries();
@@ -232,7 +245,17 @@ export class StudioClient {
       return null;
     }
 
-    return `canvas shows the last version that compiled: ${first[0]}: ${first[1]}`;
+    const [path, reason] = first;
+    const bare = reason.startsWith(`${path}: `) ? reason.slice(path.length + 2) : reason;
+    const position = /^(?<message>.*)\s+\((?<line>\d+)(?::\d+)?\)\s*$/u.exec(bare);
+    const line = position?.groups?.line;
+    const message = (position?.groups?.message ?? bare).trim().replace(/\.+$/u, "");
+
+    if (line === undefined || message === "") {
+      return `${path} has an error: ${bare}. The canvas shows its last working version.`;
+    }
+
+    return `${path} has an error on line ${line}: ${message}. The canvas shows its last working version.`;
   }
 
   connect(): void {
@@ -526,12 +549,22 @@ export class StudioClient {
 
       case "presence.list": {
         this.events.onPresence?.(
-          message.presence.map((entry) => ({
-            author: entry.presence.author,
-            connection: entry.connection,
-            selection: this.resolveSelection(entry.presence.selection),
-          })),
+          message.presence
+            .filter((entry) => entry.connection !== this.ownConnection)
+            .map((entry) => ({
+              author: entry.presence.author,
+              connection: entry.connection,
+              selection: this.resolveSelection(entry.presence.selection),
+            })),
         );
+
+        break;
+      }
+
+      case "welcome": {
+        // The initial presence announcement already went out with the
+        // join; this only teaches the filter which entry is ours.
+        this.ownConnection = message.connection;
 
         break;
       }

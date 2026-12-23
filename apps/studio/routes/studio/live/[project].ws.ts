@@ -478,7 +478,7 @@ const authenticate = async (
   }
 
   ctx.connection.setState({ authGen: auth.gen });
-  await joined(budgeted(ctx.storage), project, senderOf(ctx));
+  await joined(budgeted(ctx.storage), project, ctx.connection.id, senderOf(ctx));
 };
 
 const senderOf = (ctx: AuthContext): RoomSender => {

@@ -1,3 +1,4 @@
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
@@ -62,4 +63,24 @@ test("a build without a setup token never provisions a project", async () => {
 
   expect(rotated.status).toBe(404);
   expect(await rotated.json()).toEqual({ error: "not found" });
+
+  // The live page answers 404 too: no project opens without the setup path.
+  const page = await fetch(`${app.url}/p/prodprobe`);
+
+  expect(page.status).toBe(404);
+
+  // The editor bundle never learned the fragment key: no shipped code
+  // reads it, so a tokenless build cannot be aimed at a live project.
+  const assets = path.join(root, "dist", "client", "assets");
+  const entries = await readdir(assets);
+  const scripts = entries.filter((name) => name.endsWith(".js"));
+
+  expect(scripts.length).toBeGreaterThan(0);
+
+  for (const script of scripts) {
+    // eslint-disable-next-line no-await-in-loop -- one small read per bundle, in order.
+    const code = await readFile(path.join(assets, script), "utf-8");
+
+    expect(code).not.toContain("#key=");
+  }
 }, 60_000);

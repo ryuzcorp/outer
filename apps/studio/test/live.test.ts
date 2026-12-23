@@ -684,10 +684,11 @@ test("the room admits the token, applies updates and tracks presence", async () 
   const rates = new ConnectionRates();
 
   const join = recorder();
-  await joined(pool, "room", join.sender);
+  await joined(pool, "room", "c0", join.sender);
 
-  expect(join.sent.length).toBe(2);
-  expect(join.sent[0]?.type).toBe("sync.sv");
+  expect(join.sent.length).toBe(3);
+  expect(join.sent[0]).toEqual({ connection: "c0", type: "welcome" });
+  expect(join.sent[1]?.type).toBe("sync.sv");
 
   const forged = {
     origin: "agent",

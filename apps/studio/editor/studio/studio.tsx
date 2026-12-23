@@ -12,13 +12,15 @@
 
 import * as stylex from "@stylexjs/stylex";
 import type { CompiledProject } from "areia/compiler";
-import type { CanvasOp, Selection as LiveSelection, TextEdit } from "areia/live";
+import type { CanvasOp, PresenceView, Selection as LiveSelection, TextEdit } from "areia/live";
 import type { ProjectFiles } from "areia/project";
 import { findText, writeStyle, writeText } from "areia/source";
 import { liveIds } from "areia/stage";
 import type { Artboard } from "areia/stage";
 import { colors } from "coatx/tokens.stylex";
+import { theme } from "coatx/themes.stylex";
 import { atom, untrack, watch } from "ilha";
+import type { AtomHandle } from "ilha";
 
 import { stepFrame } from "../math.ts";
 import { resolveSelection } from "../selection.ts";
@@ -37,6 +39,105 @@ import { useStudio } from "./store.ts";
 
 /** A component that renders nothing: Transport only reads the composition's size and timing. */
 const NullView = (): null => null;
+
+/** The document classes behind the dark theme. Referenced here so the
+ * theme CSS ships with the editor bundle, whatever the shell bakes in. */
+const darkClasses = theme("dark").split(" ");
+
+/**
+ * One source of truth for the theme: `?theme=` wins, then the toggle's
+ * last stored choice, then the system setting.
+ */
+const initialDark = (): boolean => {
+  const param = new URLSearchParams(window.location.search).get("theme");
+
+  if (param === "dark") {
+    return true;
+  }
+
+  if (param === "light") {
+    return false;
+  }
+
+  try {
+    const stored = window.localStorage.getItem("studio.theme");
+
+    if (stored === "dark") {
+      return true;
+    }
+
+    if (stored === "light") {
+      return false;
+    }
+  } catch {
+    // A private window forgets the choice: fall through to the system.
+  }
+
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+};
+
+/**
+ * Follow the theme atom on the document: the class paints coatx tokens,
+ * color-scheme and the page background match it. The shell bakes in no
+ * theme, so this (and the first-paint script ahead of it) is what does.
+ * A `?theme=` visit previews without adopting: only the toggle stores.
+ */
+const followTheme = (dark: AtomHandle<boolean>): void => {
+  watch(dark, () => {
+    const root = document.documentElement;
+
+    for (const name of darkClasses) {
+      root.classList.toggle(name, dark());
+    }
+
+    root.style.colorScheme = dark() ? "dark" : "light";
+    root.style.backgroundColor = dark() ? "#09090b" : "#ffffff";
+  });
+};
+
+/** Remember the toggle's choice: a `?theme=` visit never writes. */
+const storeTheme = (value: boolean): void => {
+  try {
+    window.localStorage.setItem("studio.theme", value ? "dark" : "light");
+  } catch {
+    // A private window forgets the choice; the atom still holds it.
+  }
+};
+
+/**
+ * Mirror other people's presence onto the board labels: every entry paints
+ * its board, and several guests on one board stay readable, joined into
+ * the label. Runs in the tracked body, so arrivals repaint the labels on
+ * their own instead of waiting for the next edit.
+ */
+const syncGuests = (presence: readonly PresenceView[], cards: CardStore): void => {
+  const guests = new Map<string, string[]>();
+
+  for (const entry of presence) {
+    const at = entry.selection?.artboard;
+
+    if (at === undefined) {
+      continue;
+    }
+
+    const seen = guests.get(at) ?? [];
+
+    if (!seen.includes(entry.author)) {
+      seen.push(entry.author);
+    }
+
+    guests.set(at, seen);
+  }
+
+  for (const [id, value] of cards.values) {
+    const names = guests.get(id);
+    const want = names !== undefined && names.length > 0 ? names.join(", ") : null;
+
+    if (value.presence !== want) {
+      writeCard(cards, id, { presence: want });
+    }
+  }
+};
 
 const styles = stylex.create({
   column: {
@@ -220,16 +321,6 @@ const pictureOf = (bitmap: ImageBitmap): HTMLCanvasElement => {
   return canvas;
 };
 
-type LiveElement = NonNullable<LiveSelection>["element"];
-
-const elementsEqual = (left: LiveElement, right: LiveElement): boolean => {
-  if (left === undefined || right === undefined) {
-    return left === undefined && right === undefined;
-  }
-
-  return left.file === right.file && left.offset === right.offset;
-};
-
 /** Plain studio box: everything the render cycle must not subscribe to. */
 interface StudioBox {
   readonly blankAttempts: Map<string, number>;
@@ -247,7 +338,6 @@ interface StudioBox {
   readonly cards: CardStore;
   actions: StudioActions | null;
   epoch: number;
-  sentSelection: LiveSelection;
   shotWorker: Worker | null;
   shotQueue: Promise<void>;
   readonly dragSend: { last: number; timer: number; pending: (() => void) | null };
@@ -288,15 +378,22 @@ export const Studio = () => {
     window.matchMedia("(max-width: 700px), (pointer: coarse) and (max-width: 1100px)").matches,
   );
 
-  const dark = atom(new URLSearchParams(window.location.search).get("theme") === "dark");
+  const dark = atom(initialDark());
+
+  followTheme(dark);
 
   /** Benchmark comparison: render every artboard, no virtualization. */
   const flat = new URLSearchParams(window.location.search).get("flat") === "1";
 
+  // The header note always reports something that needs attention (a
+  // reconnect, a refusal, a broken file), so it wears the coatx warning
+  // token, which reads on both themes, not the muted body colour.
   const chrome = (): { background: string; text: string } =>
     dark()
       ? { background: "#1e293b", text: "#e2e8f0" }
       : { background: "#ffffff", text: "#0f172a" };
+
+  const noteColor = colors.warning;
 
   // Plain values would be reborn on every render; this box lives on.
   const box = atom.lazy<StudioBox>(
@@ -327,7 +424,6 @@ export const Studio = () => {
       cards: createCardStore(),
       actions: null,
       epoch: 0,
-      sentSelection: null,
       shotWorker: null,
       shotQueue: Promise.resolve(),
       project: {
@@ -415,6 +511,20 @@ export const Studio = () => {
    * so callers never await another caller's load to start one. Failures
    * surface through the host's `onFailed` (dead card plus header note).
    */
+  /**
+   * The frame's mark for an open draft, recomputed against the current
+   * outline: agent edits move offsets but never reorder elements, so the
+   * index still names the element after a reload. Null when the element
+   * is gone, and the frame then hides nothing.
+   */
+  const markOfDraft = (draft: { file: string; index: number }): string | null => {
+    const start = studio.state().outline.find(({ file }) => file === draft.file)?.elements[
+      draft.index
+    ]?.start;
+
+    return start === undefined ? null : `${draft.file}:${String(start)}`;
+  };
+
   const reloadHost = (id: string): void => {
     const host = box().hosts.get(id);
     const state = studio.state();
@@ -424,12 +534,18 @@ export const Studio = () => {
       return;
     }
 
+    // An open editor stays open across the reload: the new build hides
+    // the same element again, so the typed text never doubles.
+    const draft = cards().values.get(id)?.text ?? null;
+    const mark = draft ? markOfDraft(draft) : null;
+
     // Live cards hear failures through onFailed; the promise only lands here.
     host
       .want({
         artboard: board,
         assets: studio.assets(state.shown),
         compiled: state.compiled,
+        conceal: draft && mark !== null ? { copy: draft.copy, mark } : null,
         time: timeOf(id),
       })
       .catch(swallowRejection);
@@ -661,6 +777,8 @@ export const Studio = () => {
           artboard: board,
           assets: studio.assets(state.shown),
           compiled: state.compiled,
+          // Pool frames photograph: they never host an editor.
+          conceal: null,
           time: timeOf(board.id),
         },
         scale,
@@ -812,7 +930,6 @@ export const Studio = () => {
 
   const sendPresence = (id: string | null): void => {
     if (id === null) {
-      box().sentSelection = null;
       studio.select(null);
 
       return;
@@ -825,11 +942,19 @@ export const Studio = () => {
         ? { artboard: id }
         : { artboard: id, element: { file: element.file, offset: element.source.start } };
 
-    box().sentSelection = next;
     studio.select(next);
   };
 
   const select = (id: string | null): void => {
+    // Leaving a board commits its open editor, exactly like its blur
+    // would: the typed text lands as a normal edit instead of stranding a
+    // hidden element behind.
+    for (const [other, value] of cards().values) {
+      if (other !== id && value.text) {
+        commitText(other, value.text.value);
+      }
+    }
+
     const prev = selectedId();
 
     if (prev !== id) {
@@ -935,11 +1060,17 @@ export const Studio = () => {
         return;
       }
 
+      // The frame hides its own copy first: the overlay paints the only
+      // visible text from here on, at exactly the measured place. A frame
+      // that never answers leaves no draft and no hiding behind.
+      await host.conceal(hit.mark, hit.copy);
+
       selection.set({ copy: hit.copy, file: found.file, index: found.index });
       sendPresence(id);
       studio.note("");
       editing.set(new Set([...editing(), id]));
       writeCard(cards(), id, {
+        box: measured.box,
         text: {
           box: measured.box,
           copy: hit.copy,
@@ -956,6 +1087,15 @@ export const Studio = () => {
     }
   };
 
+  /** The draft's live text, synced on every keystroke. */
+  const editDraft = (id: string, value: string): void => {
+    const draft: TextDraft | null = cards().values.get(id)?.text ?? null;
+
+    if (draft && draft.value !== value) {
+      writeCard(cards(), id, { text: { ...draft, value } });
+    }
+  };
+
   /** Commit the overlay draft as a normal edit; cancel drops it. */
   const commitText = (id: string, value: string): void => {
     const draft: TextDraft | null = cards().values.get(id)?.text ?? null;
@@ -963,6 +1103,9 @@ export const Studio = () => {
 
     if (draft) {
       editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+      // The reveal runs before the commit's own load: the fresh build
+      // carries no concealment, so the text shows again either way.
+      box().hosts.get(id)?.reveal();
       editText(value, {
         copy: draft.copy,
         file: draft.file,
@@ -974,6 +1117,7 @@ export const Studio = () => {
   const cancelText = (id: string): void => {
     writeCard(cards(), id, { text: null });
     editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+    box().hosts.get(id)?.reveal();
   };
 
   /** One replacement of the element's current range: the person's typed
@@ -1304,6 +1448,7 @@ export const Studio = () => {
       beginDrag,
       cancelText,
       commitText,
+      editDraft,
       endDrag: flushDrag,
       host: onHost,
       hover: onHover,
@@ -1332,6 +1477,14 @@ export const Studio = () => {
       undo,
       undoAgent,
       unmount: (id) => {
+        // A board going away drops its editor with it: reveal first, so no
+        // hidden element outlives the draft that owned it.
+        if (cards().values.get(id)?.text) {
+          writeCard(cards(), id, { text: null });
+          editing.set(new Set([...editing()].filter((entry) => entry !== id)));
+          box().hosts.get(id)?.reveal();
+        }
+
         cards().mounted.delete(id);
       },
       viewport: (viewport) => {
@@ -1549,6 +1702,7 @@ export const Studio = () => {
       agent: (edits: readonly TextEdit[]): boolean => studio.agentText(edits),
       agentCanvas: (ops: readonly CanvasOp[]): string | null => studio.agentCanvas(ops),
       note: () => studio.state().note,
+      connectionId: () => studio.connectionId(),
       presence: () => studio.presence(),
       pick,
       revision: () => box().epoch,
@@ -1638,40 +1792,9 @@ export const Studio = () => {
 
       syncLive();
     }
-
-    // Other people's outlines: every presence entry paints its board,
-    // except our own selection looking back at us.
-    const mine = box().sentSelection;
-    const guests = new Map<string, string>();
-
-    for (const entry of studio.presence()) {
-      const at = entry.selection?.artboard;
-
-      if (at === undefined) {
-        continue;
-      }
-
-      if (
-        mine !== null &&
-        mine.artboard === at &&
-        elementsEqual(mine.element, entry.selection?.element)
-      ) {
-        continue;
-      }
-
-      if (!guests.has(at)) {
-        guests.set(at, entry.author);
-      }
-    }
-
-    for (const [id, value] of cards().values) {
-      const want = guests.get(id) ?? null;
-
-      if (value.presence !== want) {
-        writeCard(cards(), id, { presence: want });
-      }
-    }
   });
+
+  syncGuests(studio.presence(), cards());
 
   box().project.current = {
     assets: studio.assets(state.shown),
@@ -1695,7 +1818,12 @@ export const Studio = () => {
         </h1>
         <button
           data-theme-toggle=""
-          onclick={() => dark.set(!dark())}
+          onclick={() => {
+            const next = !dark();
+
+            dark.set(next);
+            storeTheme(next);
+          }}
           style={{
             backgroundColor: "transparent",
             border: "1px solid #94a3b8",
@@ -1769,7 +1897,7 @@ export const Studio = () => {
             Undo what the agent did
           </button>
         ) : null}
-        <span {...stylex.attrs(styles.status)} role="status">
+        <span {...stylex.attrs(styles.status)} role="status" style={{ color: noteColor }}>
           {state.note}
         </span>
       </header>

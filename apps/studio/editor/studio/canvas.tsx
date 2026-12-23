@@ -23,7 +23,7 @@ import type { Artboard } from "areia/stage";
 import { atom, untrack, watch } from "ilha";
 import type { AtomHandle } from "ilha";
 
-import { ArtboardCard } from "./card.tsx";
+import { ArtboardCard, LABEL_H, LABEL_MIN_ZOOM } from "./card.tsx";
 import type { CanvasActions } from "./card.tsx";
 import type { CardStore, ProjectRef, StudioActions } from "./cards.ts";
 import { CELL, emptyGridState, idsInCells, updateGrid } from "./grid.ts";
@@ -43,7 +43,7 @@ const styles = stylex.create({
     backgroundImage: "radial-gradient(#cbd5e1 1px, transparent 1px)",
     backgroundSize: "24px 24px",
     height: "100%",
-    overflow: "hidden",
+    overflow: "clip",
     position: "relative",
     width: "100%",
   },
@@ -51,12 +51,14 @@ const styles = stylex.create({
     backgroundColor: "#0f172a",
     backgroundImage: "radial-gradient(#334155 1px, transparent 1px)",
   },
+  // Bottom left: the first row's labels live at the top, and the zoom
+  // controls must never cover them on open.
   toolbar: {
+    bottom: 12,
     display: "flex",
     gap: 8,
     left: 12,
     position: "absolute",
-    top: 12,
     zIndex: 10,
   },
   viewport: { height: "100%", position: "absolute", width: "100%" },
@@ -529,18 +531,31 @@ export const InfiniteCanvas = (props: CanvasProps) => {
 
     // Fit ignores the interactive floor: a hundred artboards do not fit at
     // 10%, so the zoom goes as low as the content needs (never
-    // degenerating on empty or single-point content).
-    const fitZoom = Math.min(
-      (rect.width - 160) / (right - left),
-      (rect.height - 160) / (bottom - top),
-    );
+    // degenerating on empty or single-point content). Labels ride above
+    // the top row at a constant screen height, so they join the fitted
+    // box: the first row opens fully visible including its names. Two
+    // passes converge the label's world height, which itself depends on
+    // the zoom being fitted.
+    let zoom = MIN_ZOOM;
 
-    const zoom = Number.isFinite(fitZoom) ? Math.min(MAX_ZOOM, Math.max(0.001, fitZoom)) : MIN_ZOOM;
+    for (let pass = 0; pass < 2; pass += 1) {
+      const labelWorld = zoom >= LABEL_MIN_ZOOM ? LABEL_H / zoom : 0;
+
+      const fitZoom = Math.min(
+        (rect.width - 160) / (right - left),
+        (rect.height - 160) / (bottom - top + labelWorld),
+      );
+
+      zoom = Number.isFinite(fitZoom) ? Math.min(MAX_ZOOM, Math.max(0.001, fitZoom)) : MIN_ZOOM;
+    }
+
+    const labelWorld = zoom >= LABEL_MIN_ZOOM ? LABEL_H / zoom : 0;
+    const topWithLabels = top - labelWorld;
 
     actions.setZoom(zoom);
     actions.setPan(
       80 + (rect.width - 160 - (right - left) * zoom) / 2 - left * zoom,
-      80 + (rect.height - 160 - (bottom - top) * zoom) / 2 - top * zoom,
+      80 + (rect.height - 160 - (bottom - topWithLabels) * zoom) / 2 - topWithLabels * zoom,
     );
   };
 
