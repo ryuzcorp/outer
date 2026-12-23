@@ -1,0 +1,680 @@
+import { execSync, spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+import type { JsonValue } from "areia/live";
+import type { FileContent } from "areia/project";
+import { Schema } from "effect";
+import { chromium } from "playwright";
+import type { Browser, BrowserContext, Page } from "playwright";
+import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+
+import { readProjectContent } from "../server/live/mcp.ts";
+import { buildAndServe } from "./serve.ts";
+import type { Served } from "./serve.ts";
+import "./studio-probe.ts";
+
+/**
+ * Two tabs and one MCP agent against a built worker with a live project:
+ * person edits, drags, agent edits, an agent-added artboard, a kill and
+ * restart in between, a broken file and its repair, undo per person and
+ * undo-the-agent, presence, the reconnecting line and an open text editor
+ * that survives an agent edit of the same file. At the end both tabs, the
+ * server and the exported files are identical.
+ *
+ * Runs against `vp preview` of a token-baked build (the setup token never
+ * ships: production builds 404 both routes). Ports: live 5258.
+ */
+
+const root = path.join(import.meta.dirname, "..");
+const PORT = 5258;
+const SETUP = "live-test-setup-token";
+const PROJECT = "studio-live";
+const LATENCY_EDITS = 30;
+
+let browser: Browser;
+let app: Served;
+let ctxA: BrowserContext;
+let ctxB: BrowserContext;
+let pageA: Page;
+let pageB: Page;
+const problems: string[] = [];
+
+const base = (): string => `http://localhost:${PORT}`;
+
+const serveOnly = async (): Promise<Served> => {
+  const vp = path.join(root, "node_modules/.bin/vp");
+
+  const child = spawn(vp, ["preview", "--port", String(PORT)], {
+    cwd: root,
+    detached: true,
+    env: process.env,
+    stdio: "ignore",
+  });
+
+  const deadline = Date.now() + 60_000;
+
+  for (;;) {
+    try {
+      // eslint-disable-next-line no-await-in-loop -- readiness polls one server until it answers.
+      const response = await fetch(`${base()}/`);
+
+      if (response.ok) {
+        // eslint-disable-next-line no-await-in-loop -- drains the probe body before returning.
+        await response.arrayBuffer();
+
+        return {
+          stop: () => {
+            if (child.pid !== undefined) {
+              try {
+                process.kill(-child.pid, "SIGKILL");
+              } catch {
+                // Already gone.
+              }
+            }
+          },
+          url: base(),
+        };
+      }
+    } catch {
+      // Not up yet.
+    }
+
+    if (Date.now() > deadline) {
+      throw new Error("the preview did not come up");
+    }
+
+    // eslint-disable-next-line no-await-in-loop -- readiness paces its own retries.
+    await sleep(250);
+  }
+};
+
+beforeAll(async () => {
+  app = await buildAndServe(root, PORT, { VITE_STUDIO_SETUP_TOKEN: SETUP });
+  browser = await chromium.launch();
+  ctxA = await browser.newContext({ viewport: { height: 1080, width: 1920 } });
+  ctxB = await browser.newContext({ viewport: { height: 1080, width: 1920 } });
+  pageA = await ctxA.newPage();
+  pageB = await ctxB.newPage();
+  pageA.on("pageerror", (error) => problems.push(`A: ${error.message}`));
+  pageB.on("pageerror", (error) => problems.push(`B: ${error.message}`));
+}, 240_000);
+
+afterAll(async () => {
+  await browser?.close();
+  app?.stop();
+});
+
+const Provisioned = Schema.Struct({
+  name: Schema.String,
+  token: Schema.String,
+});
+
+const decodeProvisioned = Schema.decodeUnknownSync(Provisioned);
+
+const provision = async (name: string): Promise<string> => {
+  const response = await fetch(`${base()}/studio/projects`, {
+    body: JSON.stringify({ name }),
+    headers: { "content-type": "application/json", "x-setup-token": SETUP },
+    method: "POST",
+  });
+
+  expect(response.status).toBe(200);
+
+  return decodeProvisioned(await response.json()).token;
+};
+
+let rpcId = 0;
+
+const McpText = Schema.Struct({
+  result: Schema.Struct({
+    content: Schema.Array(
+      Schema.Struct({
+        text: Schema.optional(Schema.String),
+        type: Schema.String,
+      }),
+    ),
+    isError: Schema.optional(Schema.Boolean),
+  }),
+});
+
+const decodeMcp = Schema.decodeUnknownSync(McpText);
+
+const rpc = async (
+  project: string,
+  token: string,
+  method: string,
+  params: JsonValue,
+): Promise<{ error: boolean; text: string }> => {
+  const response = await fetch(`${base()}/studio/mcp/${project}`, {
+    body: JSON.stringify({ id: (rpcId += 1), jsonrpc: "2.0", method, params }),
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    method: "POST",
+  });
+
+  const decoded = decodeMcp(await response.json());
+  const [first] = decoded.result.content;
+
+  return { error: decoded.result.isError ?? false, text: first?.text ?? "" };
+};
+
+const tool = async (
+  project: string,
+  token: string,
+  name: string,
+  toolArgs: JsonValue,
+): Promise<string> => {
+  const answer = await rpc(project, token, "tools/call", { arguments: toolArgs, name });
+
+  expect(answer.error).toBe(false);
+
+  return answer.text;
+};
+
+const openTab = async (page: Page, project: string, token: string): Promise<void> => {
+  await page.goto(`${base()}/p/${project}#key=${token}`, { waitUntil: "load" });
+  await page.waitForSelector("[data-studio]");
+  await page.waitForFunction(
+    () => window.__studio && window.__studio.state().manifest.artboards.length > 0,
+    null,
+    { timeout: 120_000 },
+  );
+  await page.waitForFunction(
+    () => window.__studio && [...window.__studio.hosts.keys()].length > 0,
+    null,
+    { timeout: 120_000 },
+  );
+};
+
+const filesOf = (page: Page): Promise<[string, FileContent][]> =>
+  // SAFETY: the probe returns the store's live file map, keyed by path.
+  page.evaluate(() => [...window.__studio.state().files.entries()] as [string, FileContent][]);
+
+/** File bytes as comparable text: source verbatim, binary by length. */
+const fileText = (content: FileContent): string =>
+  content instanceof Uint8Array ? `bytes:${String(content.byteLength)}` : content;
+
+const fileTexts = (entries: readonly (readonly [string, FileContent])[]): [string, string][] =>
+  entries.map(([filePath, content]) => [filePath, fileText(content)]);
+
+const frameText = (page: Page, id: string): Promise<string | null> =>
+  page
+    .frameLocator(`[data-artboard="${id}"] iframe[title]`)
+    .locator("body")
+    .evaluate((body) => body.textContent)
+    .catch(() => null);
+
+const awaitFrameText = async (page: Page, id: string, want: string): Promise<void> => {
+  const deadline = Date.now() + 60_000;
+
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop -- polls frame pixels until the want lands.
+    const text = await frameText(page, id);
+
+    if (text !== null && text.includes(want)) {
+      return;
+    }
+
+    if (Date.now() > deadline) {
+      throw new Error(`frame ${id} never showed ${want}`);
+    }
+
+    // eslint-disable-next-line no-await-in-loop -- paced pixel poll, not a batch.
+    await sleep(500);
+  }
+};
+
+test("two tabs share one live project, and presence sees both", async () => {
+  const token = await provision(PROJECT);
+
+  await openTab(pageA, PROJECT, token);
+  await openTab(pageB, PROJECT, token);
+
+  const manifestA = await pageA.evaluate(() => window.__studio.state().manifest.artboards.length);
+  const manifestB = await pageB.evaluate(() => window.__studio.state().manifest.artboards.length);
+
+  expect(manifestA).toBeGreaterThan(0);
+  expect(manifestB).toBe(manifestA);
+
+  await pageA.evaluate((id) => window.__studio.select(id), "pricing");
+
+  await pageB.waitForFunction(
+    () =>
+      window.__studio
+        .presence()
+        .some((entry) => JSON.stringify(entry.selection).includes("pricing")),
+    null,
+    { timeout: 60_000 },
+  );
+
+  const presenceA = await pageA.evaluate(() => window.__studio.presence().length);
+  const presenceB = await pageB.evaluate(() => window.__studio.presence().length);
+
+  expect(presenceA).toBe(2);
+  expect(presenceB).toBe(2);
+
+  await pageB.screenshot({ path: "/tmp/live-presence.png" });
+}, 240_000);
+
+test("a person text edit and drag reach the other tab", async () => {
+  const token = await provision(`${PROJECT}-move`);
+
+  await openTab(pageA, `${PROJECT}-move`, token);
+  await openTab(pageB, `${PROJECT}-move`, token);
+
+  const from = "Shipping software across the fjords";
+  const insert = "Shipping software across the outer fjords";
+
+  await pageA.evaluate(
+    ({ fromText, insertText }) => {
+      const studio = window.__studio;
+      const file = "pages/landing.tsx";
+      const source = String(studio.state().files.get(file));
+      const start = source.indexOf(fromText);
+
+      if (start === -1) {
+        throw new Error("anchor gone");
+      }
+
+      studio.text([{ end: start + fromText.length, file, insert: insertText, start }]);
+    },
+    { fromText: from, insertText: insert },
+  );
+
+  await pageB.waitForFunction(
+    (want) => String(window.__studio.state().files.get("pages/landing.tsx")).includes(want),
+    insert,
+    {
+      timeout: 60_000,
+    },
+  );
+  await awaitFrameText(pageB, "landing", insert);
+
+  await pageA.evaluate(() => window.__studio.move("landing", -800, -600));
+
+  await pageB.waitForFunction(
+    () =>
+      window.__studio.state().manifest.artboards.find((board) => board.id === "landing")?.x ===
+      -800,
+    null,
+    { timeout: 60_000 },
+  );
+}, 240_000);
+
+test("thirty agent edits land on pixels; latency p50 and p95", async () => {
+  const token = await provision(`${PROJECT}-latency`);
+
+  await openTab(pageA, `${PROJECT}-latency`, token);
+  await openTab(pageB, `${PROJECT}-latency`, token);
+
+  const file = "pages/landing.tsx";
+
+  const source = await pageA.evaluate(
+    (filePath) => String(window.__studio.state().files.get(filePath)),
+    file,
+  );
+
+  const from = "Shipping software across the fjords";
+
+  expect(source.includes(from)).toBe(true);
+
+  await tool(`${PROJECT}-latency`, token, "edit_artboard", {
+    file,
+    new: "Latency marks the fjords LM-00.",
+    old: from,
+  });
+
+  const samples: number[] = [];
+
+  for (let round = 0; round < LATENCY_EDITS; round += 1) {
+    const want = `LM-${String(round).padStart(2, "0")}.`;
+    const next = `LM-${String(round + 1).padStart(2, "0")}.`;
+
+    // eslint-disable-next-line no-await-in-loop -- sequential edits: each builds on the previous one's text.
+    const started = Date.now();
+
+    // eslint-disable-next-line no-await-in-loop -- the round trip is the measurement.
+    await tool(`${PROJECT}-latency`, token, "edit_artboard", { file, new: next, old: want });
+
+    // eslint-disable-next-line no-await-in-loop -- pixels land after the tool answers.
+    await awaitFrameText(pageA, "landing", next);
+
+    samples.push(Date.now() - started);
+  }
+
+  samples.sort((a, b) => a - b);
+
+  const p50 = samples[Math.floor(samples.length / 2)] ?? 0;
+  const p95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))] ?? 0;
+
+  writeFileSync("/tmp/studio-live-latency.json", JSON.stringify({ edits: samples, p50, p95 }));
+
+  expect(samples.length).toBe(LATENCY_EDITS);
+  expect(p95).toBeLessThan(30_000);
+
+  await pageB.waitForFunction(
+    (want) => String(window.__studio.state().files.get("pages/landing.tsx")).includes(want),
+    `LM-${String(LATENCY_EDITS).padStart(2, "0")}.`,
+    { timeout: 60_000 },
+  );
+}, 600_000);
+
+test("an agent artboard appears on both tabs", async () => {
+  const token = await provision(`${PROJECT}-board`);
+
+  await openTab(pageA, `${PROJECT}-board`, token);
+  await openTab(pageB, `${PROJECT}-board`, token);
+
+  await tool(`${PROJECT}-board`, token, "edit_artboard", {
+    create: "export default function Agent() {\n  return <main><h1>Agent board</h1></main>;\n}",
+    file: "pages/agent.tsx",
+  });
+
+  await tool(`${PROJECT}-board`, token, "update_canvas", {
+    ops: [
+      {
+        file: "pages/agent.tsx",
+        height: 400,
+        id: "agent",
+        name: "Agent",
+        op: "add",
+        width: 600,
+        x: 0,
+        y: 1100,
+      },
+    ],
+  });
+
+  for (const page of [pageA, pageB]) {
+    // eslint-disable-next-line no-await-in-loop -- tabs converge one at a time.
+    await page.waitForFunction(
+      () => window.__studio.state().manifest.artboards.some((board) => board.id === "agent"),
+      null,
+      { timeout: 60_000 },
+    );
+  }
+
+  await awaitFrameText(pageA, "agent", "Agent board");
+  await awaitFrameText(pageB, "agent", "Agent board");
+}, 240_000);
+
+test("a broken file keeps the last good version and says so, then repairs", async () => {
+  const token = await provision(`${PROJECT}-broken`);
+
+  await openTab(pageA, `${PROJECT}-broken`, token);
+  await openTab(pageB, `${PROJECT}-broken`, token);
+
+  const before = "Shipping software across the fjords";
+
+  await awaitFrameText(pageA, "landing", before);
+
+  await pageA.evaluate(() => {
+    const studio = window.__studio;
+    const file = "pages/landing.tsx";
+
+    studio.text([
+      {
+        end: String(studio.state().files.get(file)).length,
+        file,
+        insert: "export default (",
+        start: 0,
+      },
+    ]);
+  });
+
+  await pageA.waitForFunction(() => window.__studio.note().includes("pages/landing.tsx"), null, {
+    timeout: 60_000,
+  });
+  await pageB.waitForFunction(() => window.__studio.note().includes("pages/landing.tsx"), null, {
+    timeout: 60_000,
+  });
+
+  // The canvas keeps showing the last version that compiled.
+  await awaitFrameText(pageA, "landing", before);
+  await pageB.screenshot({ path: "/tmp/live-broken.png" });
+
+  await tool(`${PROJECT}-broken`, token, "edit_artboard", {
+    file: "pages/landing.tsx",
+    new: "export default function Landing() {\n  return <main><h1>Repaired fjords</h1></main>;\n}",
+    old: "export default (",
+  });
+
+  await pageA.waitForFunction(() => window.__studio.note() === "", null, { timeout: 60_000 });
+  await awaitFrameText(pageA, "landing", "Repaired fjords");
+  await awaitFrameText(pageB, "landing", "Repaired fjords");
+}, 240_000);
+
+test("the server dies and comes back; tabs, server and files agree", async () => {
+  const token = await provision(`${PROJECT}-kill`);
+
+  await openTab(pageA, `${PROJECT}-kill`, token);
+  await openTab(pageB, `${PROJECT}-kill`, token);
+
+  const snapshot = await filesOf(pageA);
+
+  expect(snapshot.length).toBeGreaterThan(0);
+
+  // SIGKILL the preview child: the tabs must ride out a crash, not a
+  // graceful shutdown.
+  try {
+    execSync(`pkill -f "preview --port ${String(PORT)}"`, { stdio: "ignore" });
+  } catch {
+    // Nothing matched: the server is already gone.
+  }
+
+  await sleep(1000);
+
+  // The connection line while the socket is down.
+  await pageA.waitForFunction(
+    () => window.__studio.note() === "Reconnecting, your changes are kept",
+    null,
+    { timeout: 60_000 },
+  );
+  await pageA.screenshot({ path: "/tmp/live-reconnecting.png" });
+
+  app = await serveOnly();
+
+  await pageA.waitForFunction(() => window.__studio.note() === "", null, { timeout: 120_000 });
+  await pageB.waitForFunction(() => window.__studio.note() === "", null, { timeout: 120_000 });
+
+  const afterA = await filesOf(pageA);
+  const afterB = await filesOf(pageB);
+
+  expect(afterA).toEqual(snapshot);
+  expect(afterB).toEqual(snapshot);
+}, 300_000);
+
+test("undo per person and undo what the agent did", async () => {
+  const token = await provision(`${PROJECT}-undo`);
+
+  await openTab(pageA, `${PROJECT}-undo`, token);
+  await openTab(pageB, `${PROJECT}-undo`, token);
+
+  const file = "pages/landing.tsx";
+
+  await pageA.evaluate(() => {
+    const studio = window.__studio;
+    const filePath = "pages/landing.tsx";
+    const before = String(studio.state().files.get(filePath));
+
+    studio.text([
+      { end: before.length, file: filePath, insert: "\n// person-undo\n", start: before.length },
+    ]);
+  });
+
+  await pageB.waitForFunction(
+    () => String(window.__studio.state().files.get("pages/landing.tsx")).includes("person-undo"),
+    null,
+    { timeout: 60_000 },
+  );
+
+  expect(await pageA.evaluate(() => window.__studio.undo())).toBe(true);
+
+  await pageA.waitForFunction(
+    () => !String(window.__studio.state().files.get("pages/landing.tsx")).includes("person-undo"),
+    null,
+    { timeout: 60_000 },
+  );
+  await pageB.waitForFunction(
+    () => !String(window.__studio.state().files.get("pages/landing.tsx")).includes("person-undo"),
+    null,
+    { timeout: 60_000 },
+  );
+
+  await tool(`${PROJECT}-undo`, token, "edit_artboard", {
+    file,
+    new: "// agent-undo-me\n",
+    old: "",
+  });
+
+  await pageA.waitForFunction(
+    () => String(window.__studio.state().files.get("pages/landing.tsx")).includes("agent-undo-me"),
+    null,
+    { timeout: 60_000 },
+  );
+
+  expect(await pageB.evaluate(() => window.__studio.undoAgent())).toBe(true);
+
+  await pageA.waitForFunction(
+    () => !String(window.__studio.state().files.get("pages/landing.tsx")).includes("agent-undo-me"),
+    null,
+    { timeout: 60_000 },
+  );
+  await pageB.waitForFunction(
+    () => !String(window.__studio.state().files.get("pages/landing.tsx")).includes("agent-undo-me"),
+    null,
+    { timeout: 60_000 },
+  );
+}, 240_000);
+
+test("an open text editor survives an agent edit of the same file", async () => {
+  const token = await provision(`${PROJECT}-overlay`);
+
+  await openTab(pageA, `${PROJECT}-overlay`, token);
+  await openTab(pageB, `${PROJECT}-overlay`, token);
+
+  await pageA.evaluate((id) => window.__studio.center(id), "landing");
+  await pageA.evaluate((id) => window.__studio.select(id), "landing");
+  await pageA.waitForFunction((id) => window.__studio.hosts.has(id), "landing", {
+    timeout: 60_000,
+  });
+
+  const headline = pageA.frameLocator('[data-artboard="landing"] iframe[title]').locator("h1");
+  await headline.waitFor({ timeout: 60_000 });
+
+  const headlineBox = await headline.boundingBox();
+
+  if (!headlineBox) {
+    throw new Error("no headline box to double-click");
+  }
+
+  await pageA.mouse.dblclick(
+    headlineBox.x + headlineBox.width / 2,
+    headlineBox.y + headlineBox.height / 2,
+  );
+  await pageA.waitForSelector("[data-text-overlay]", { timeout: 30_000 });
+  await pageA.screenshot({ path: "/tmp/live-overlay.png" });
+  await pageA.keyboard.type("X");
+
+  await tool(`${PROJECT}-overlay`, token, "edit_artboard", {
+    file: "pages/landing.tsx",
+    new: "\n// agent alongside\n",
+    old: "",
+  });
+
+  await pageA.waitForFunction(
+    () =>
+      String(window.__studio.state().files.get("pages/landing.tsx")).includes("agent alongside"),
+    null,
+    { timeout: 60_000 },
+  );
+
+  const overlay = await pageA.$("[data-text-overlay]");
+
+  expect(overlay).not.toBeNull();
+
+  const value = await pageA.evaluate(() => {
+    // SAFETY: the overlay renders one input; absence reads as empty.
+    const box = document.querySelector("[data-text-overlay]") as HTMLInputElement | null;
+
+    return box?.value ?? "";
+  });
+
+  expect(value.includes("X")).toBe(true);
+
+  await pageA.keyboard.press("Enter");
+
+  await pageB.waitForFunction(
+    () =>
+      String(window.__studio.state().files.get("pages/landing.tsx")).includes("X") &&
+      String(window.__studio.state().files.get("pages/landing.tsx")).includes("agent alongside"),
+    null,
+    { timeout: 60_000 },
+  );
+}, 240_000);
+
+test("both tabs, the server and the exported files are identical", async () => {
+  const token = await provision(`${PROJECT}-final`);
+
+  await openTab(pageA, `${PROJECT}-final`, token);
+  await openTab(pageB, `${PROJECT}-final`, token);
+
+  await tool(`${PROJECT}-final`, token, "edit_artboard", {
+    file: "pages/landing.tsx",
+    new: "Final fjords",
+    old: "Shipping software across the fjords",
+  });
+
+  await pageA.waitForFunction(
+    () => String(window.__studio.state().files.get("pages/landing.tsx")).includes("Final fjords"),
+    null,
+    { timeout: 60_000 },
+  );
+  await pageB.waitForFunction(
+    () => String(window.__studio.state().files.get("pages/landing.tsx")).includes("Final fjords"),
+    null,
+    { timeout: 60_000 },
+  );
+
+  const filesA = await filesOf(pageA);
+  const filesB = await filesOf(pageB);
+
+  expect(filesB).toEqual(filesA);
+
+  const manifestA = await pageA.evaluate(() => window.__studio.state().manifest);
+  const manifestB = await pageB.evaluate(() => window.__studio.state().manifest);
+
+  expect(manifestB).toEqual(manifestA);
+
+  const seen = new Map<string, string>();
+
+  for (const board of manifestA.artboards) {
+    // eslint-disable-next-line no-await-in-loop -- reads walk every artboard once; order is irrelevant.
+    const answer = await rpc(`${PROJECT}-final`, token, "tools/call", {
+      arguments: { artboard: board.id },
+      name: "read_artboard",
+    });
+
+    expect(answer.error).toBe(false);
+
+    // SAFETY: read_artboard answers project content carrying JSON.
+    const parsed = JSON.parse(readProjectContent(answer.text)) as {
+      file: string;
+      shared: { file: string; source: string }[];
+      source: string;
+    };
+
+    seen.set(parsed.file, parsed.source);
+
+    for (const entry of parsed.shared) {
+      seen.set(entry.file, entry.source);
+    }
+  }
+
+  const serverFiles = fileTexts([...seen.entries()]).toSorted(([a], [b]) => (a < b ? -1 : 1));
+  const tabFiles = fileTexts(filesA).toSorted(([a], [b]) => (a < b ? -1 : 1));
+
+  expect(serverFiles).toEqual(tabFiles);
+  expect(problems).toEqual([]);
+}, 240_000);
