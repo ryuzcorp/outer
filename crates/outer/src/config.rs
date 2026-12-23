@@ -849,27 +849,29 @@ impl Config {
                 }
                 None
             }
-            Some(raw) => match parse_studio_origin(raw) {
-                Ok(origin) => {
-                    let accounts = parse_studio_accounts(get("OUTER_STUDIO_ACCOUNTS"));
-                    let exec = parse_studio_exec(
-                        get("OUTER_STUDIO_ENDPOINT"),
-                        get("OUTER_STUDIO_SECRET"),
-                        get("OUTER_RUNNER"),
-                        &origin,
-                        &mut problems,
-                    );
-                    Some(StudioConfig {
-                        origin,
-                        accounts,
-                        exec,
-                    })
+            Some(raw) => {
+                match parse_studio_origin("OUTER_STUDIO_ORIGIN", "https://studio.outer.now", raw) {
+                    Ok(origin) => {
+                        let accounts = parse_studio_accounts(get("OUTER_STUDIO_ACCOUNTS"));
+                        let exec = parse_studio_exec(
+                            get("OUTER_STUDIO_ENDPOINT"),
+                            get("OUTER_STUDIO_SECRET"),
+                            get("OUTER_RUNNER"),
+                            &origin,
+                            &mut problems,
+                        );
+                        Some(StudioConfig {
+                            origin,
+                            accounts,
+                            exec,
+                        })
+                    }
+                    Err(problem) => {
+                        problems.push(problem);
+                        None
+                    }
                 }
-                Err(problem) => {
-                    problems.push(problem);
-                    None
-                }
-            },
+            }
         };
         let log_filter = get("RUST_LOG").unwrap_or("info").to_string();
         if let Err(err) = tracing_subscriber::EnvFilter::try_new(&log_filter) {
@@ -1654,14 +1656,11 @@ fn is_loopback_origin_host(host: &str) -> bool {
         || !host.contains(['.', ':'])
 }
 
-/// `OUTER_STUDIO_ORIGIN`: an http(s) origin without path, query or
-/// fragment. Plain http only on loopback (tests, dev); anywhere else the
-/// cookie-bearing callback must be https.
-fn parse_studio_origin(raw: &str) -> Result<String, String> {
-    let err = || {
-        "OUTER_STUDIO_ORIGIN must be an http(s) origin without path, e.g. https://studio.outer.now"
-            .to_string()
-    };
+/// `OUTER_STUDIO_ORIGIN` or `OUTER_STUDIO_ENDPOINT` (`name`): an http(s)
+/// origin without path, query or fragment. Plain http only on loopback:
+/// the first carries cookies, the second the shared secret.
+fn parse_studio_origin(name: &str, example: &str, raw: &str) -> Result<String, String> {
+    let err = || format!("{name} must be an http(s) origin without path, e.g. {example}");
     let url = url::Url::parse(raw.trim()).map_err(|_| err())?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(err());
@@ -1675,7 +1674,7 @@ fn parse_studio_origin(raw: &str) -> Result<String, String> {
     }
     let host = url.host_str().expect("checked above");
     if url.scheme() == "http" && !is_loopback_origin_host(host) {
-        return Err("OUTER_STUDIO_ORIGIN must be https outside localhost".to_string());
+        return Err(format!("{name} must be https outside localhost"));
     }
     // Normalized: lowercase host, default ports dropped, never a path.
     Ok(url.origin().ascii_serialization())
@@ -1717,19 +1716,11 @@ fn parse_studio_exec(
     origin: &str,
     problems: &mut Vec<String>,
 ) -> Option<StudioExecConfig> {
-    let endpoint = match endpoint {
-        None => None,
-        Some(raw) => match url::Url::parse(raw) {
-            Ok(url) if url.scheme() == "http" || url.scheme() == "https" => Some(url.to_string()),
-            _ => {
-                problems.push(
-                    "OUTER_STUDIO_ENDPOINT must be an absolute http(s) URL, e.g. http://127.0.0.1:8092"
-                        .to_string(),
-                );
-                None
-            }
-        },
-    };
+    let endpoint = endpoint.and_then(|raw| {
+        parse_studio_origin("OUTER_STUDIO_ENDPOINT", "http://127.0.0.1:8092", raw)
+            .map_err(|problem| problems.push(problem))
+            .ok()
+    });
     let secret = match secret {
         None => None,
         Some(raw) if raw.len() >= 32 => Some(raw.to_string()),
@@ -2698,7 +2689,8 @@ mod tests {
             .exec
             .as_ref()
             .expect("exec");
-        assert_eq!(exec.endpoint, "http://127.0.0.1:8092/");
+        // Never a trailing slash: the tool appends `/agent`.
+        assert_eq!(exec.endpoint, "http://127.0.0.1:8092");
 
         // Half a setup refuses boot, naming the missing variable.
         for (pairs, missing) in [
@@ -2737,6 +2729,8 @@ mod tests {
         for (name, value) in [
             ("OUTER_STUDIO_ORIGIN", "not a url"),
             ("OUTER_STUDIO_ENDPOINT", "ftp://x/"),
+            ("OUTER_STUDIO_ENDPOINT", "http://127.0.0.1:8092/agent"),
+            ("OUTER_STUDIO_ENDPOINT", "http://studio.example"),
             ("OUTER_STUDIO_SECRET", "too-short"),
             ("OUTER_RUNNER", "http://172.30.93.2:8080"),
         ] {
