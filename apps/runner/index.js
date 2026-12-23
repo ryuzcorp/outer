@@ -298,7 +298,7 @@ export class Run extends DurableObject {
     // program.js line numbers are the agent's own, with no rewriting.
     const program =
       form === "expression"
-        ? `export default ((studio) => (${code}\n))`
+        ? `export default (async (studio) => (${code}\n))`
         : `export default async (studio) => {${code}\n}`;
     const out = await this.attempt(cpu, program, form === "expression");
     if (typeof out !== "object" || out === null) {

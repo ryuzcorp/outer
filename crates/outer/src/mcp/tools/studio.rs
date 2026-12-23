@@ -112,7 +112,7 @@ fn check_program(code: &str) -> Result<Form, ToolError> {
     use oxc_allocator::Allocator;
     use oxc_span::SourceType;
     let source_type = SourceType::mjs();
-    let wrapped_expr = format!("((studio) => ({code}\n))");
+    let wrapped_expr = format!("(async (studio) => ({code}\n))");
     let allocator = Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, &wrapped_expr, source_type).parse();
     if parsed.diagnostics.is_empty() {
