@@ -1488,6 +1488,12 @@ test("the frame cannot fetch, but its own source is readable same-realm", async 
   expect(await poison(sniffer)).toBe(true);
   await selectLive(EVIL_ID);
 
+  // The listener must be running first: two edits before the first load
+  // would arrive as one.
+  await expect
+    .poll(() => frameBody(EVIL_ID).evaluate(() => window.__evil !== undefined), { timeout: 30_000 })
+    .toBe(true);
+
   // Force a second load carrying every module: touching the evil file again
   // reloads only that board (a shared-file edit would reload the whole
   // canvas), and the evil listener reads the full bundle from it.
