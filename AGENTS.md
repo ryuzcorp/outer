@@ -44,6 +44,9 @@ Web: `vp check` (root lint/fmt), `vp run -r test` (both apps), `vp run build`
 also in CI's docs job. Per-app: `vp -C apps/website run doctor`. The root
 `vite.config.ts` owns lint/fmt/staged and the task graph; app configs keep
 only their vitest blocks and build tasks. `packageManager` pins bun.
+`dev:dashboard` serves the built console with canned API data on
+127.0.0.1:4422 (`apps/dashboard/test/canned-server.ts`); `vp -C
+apps/dashboard run dev` is the HMR dev server (no API data, skeletons).
 
 ## Noite cloud contract gates (stack spec §4)
 

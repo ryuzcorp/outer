@@ -13,7 +13,7 @@
     "lint": "vp lint",
     "test": "vp run -r --if-present test",
     "dev:website": "vp -C apps/website run dev",
-    "dev:dashboard": "vp -C apps/dashboard run dev"
+    "dev:dashboard": "vp run --filter outer-dashboard build && bun apps/dashboard/test/canned-server.ts 4422 apps/dashboard/dist/client"
   },
   "devDependencies": {
     "coatx": "^0.1.0-beta.5",

@@ -1,11 +1,11 @@
 # Console state machines
 
-Owners and gaps for the implicit machines in `src/pages/console`. One line
+Owners and gaps for the implicit machines in `pages/console`. One line
 each: states, writer, known gap.
 
 ## Shell loaders (stale-while-revalidate)
 
-- Per-tab SWR cache (`_islands/swr.ts`, LRU of 100 entries, keyed by
+- Per-tab SWR cache (`pages/console/_islands/swr.ts`, LRU of 100 entries, keyed by
   request URL): successes write through, so revisits render instantly.
 - `loadViewData` primes its panels from the cache on loud loads (no
   skeleton) and revalidates underneath as a quiet fetch; only a true miss
@@ -16,7 +16,7 @@ each: states, writer, known gap.
   apps. `loadAccountView` primes the account/admin panels the same way
   (epoch guard retained); invite-code writes reload forced.
 - `FetchState` per resource (`idle|loading|ready|stale|failed`): `loadViewData`
-  writes via `startFetch`/`settleFetch` in `_islands/state.ts`; quiet failures
+  writes via `startFetch`/`settleFetch` in `pages/console/_islands/state.ts`; quiet failures
   keep the last value as `stale`, bannered above `.main-body`.
 - `DataKey` (`slug|view|range|epoch`) gate: every `put` lands only on key
   match; late/cross-view/cross-range responses are dropped before they can
@@ -40,7 +40,7 @@ each: states, writer, known gap.
 ## Later machines
 
 - Actions pagination (`loadingMore|moreError`): `loadMoreActions` appends,
-  and the quiet poll merges via `mergeActionsPoll` (`_islands/api.ts`):
+  and the quiet poll merges via `mergeActionsPoll` (`pages/console/_islands/api.ts`):
   fresh rows prepend deduped by id, appended older rows stay, the older
   cursor wins while kept rows exist. Gap: none known.
 - Logs follow (`LogLine[]` + follow flag in `views/logs.tsx`, keyed by
@@ -64,7 +64,7 @@ each: states, writer, known gap.
 
 - One open at a time: shell rail menus share `Ui.openMenu`
   (`create`|`account`|null, toggled via `togglePopover` in
-  `_islands/popover.ts`); D1 filter/sort are native `<details
+  `pages/console/_islands/popover.ts`); D1 filter/sort are native `<details
   data-popover>` and close each other in `onPopoverToggle`. A
   `outer:popover-opened` event bridges the two kinds both ways (shell
   open closes details; details open closes the shell menu).
@@ -73,14 +73,14 @@ each: states, writer, known gap.
 - The WebMCP confirm dialog closes on Escape/backdrop and takes focus on
   open — its tool names and confirm behaviour are unchanged.
 - Viewport: the rail-foot account menu opens upward on desktop
-  (`console.css`, `width >= 768px`); on mobile both rail menus are
+  (`pages/app.css`, `width >= 768px`); on mobile both rail menus are
   `position: fixed` sheets below the top bar pinned to 8px gutters (the
   mid-bar create trigger ran off the left edge with the old
   `right: 0`-only rule); rail menus cap height and scroll on short
   screens; D1 filter/sort pin to the viewport edges under 768px. No new
   dependency: daisyUI dropdown classes + CSS + native `<details>`, with
   the pure placement math (`placePopover`) and `ariaState` unit-tested
-  in `_islands/popover.test.ts`.
+  in `pages/console/_islands/popover.test.ts`.
 - ARIA states: Ilha renders boolean props as `""`/removed, so every
   boolean `aria-expanded`/`aria-pressed`/`aria-selected` in the islands
   goes through `ariaState()` → literal `"true"`/`"false"` (shell menus,
@@ -91,7 +91,7 @@ each: states, writer, known gap.
 ## Information architecture (user + agent friendly)
 
 - Admin destinations live in one list: `ADMIN_VIEWS` in
-  `_islands/admin-views.ts` (Admin, Users, Apps; StyleX-free so the
+  `pages/console/_islands/admin-views.ts` (Admin, Users, Apps; StyleX-free so the
   palette can import it under `vp test`), rendered as the admin
   branch section nav (`AdminSectionNav`) and the command palette entries.
   The rail account menu shows only the single "Admin" entry; Users and
