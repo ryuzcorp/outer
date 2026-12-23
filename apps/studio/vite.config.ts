@@ -45,7 +45,7 @@ const celloConfig = (): Plugin => ({
         main: `ssr/${main}`,
         migrations,
         name,
-        // Worker vars (OUTER_URL, STUDIO_ACCOUNTS) reach the worker and
+        // Worker vars (OUTER_URL, STUDIO_ORIGIN) reach the worker and
         // the live room through `context.env`; the operator sets them.
         ...(vars === undefined ? null : { vars }),
       };
