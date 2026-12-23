@@ -327,7 +327,7 @@ test("display names hold any printable characters", () => {
 
   expect(() => parseManifest(JSON.stringify(named))).not.toThrow();
 
-  const client = new StudioClient("", "", "", "test");
+  const client = new StudioClient("", "test");
 
   const problem = client.submitAgentCanvasOps([
     { file: "a.tsx", height: 100, id: "a", name: "Poster: launch", op: "add", width: 100 },
